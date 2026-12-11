@@ -1,3 +1,3 @@
 ## 2026-12-11 — Repository slots on offline machines
 
-- A linked machine keeps its repository slots through brief outages. After ten minutes without a capacity answer, its slots are parked and new work can start. Capacity reports and refusals show which threads were parked and how old the answer is. Returning work counts again and keeps running even if the repository temporarily exceeds its limit.
+- When a linked machine misses a capacity check, its repository slots are parked if its last successful answer is at least ten minutes old. This can happen on the first missed check. New work can use the slots. Capacity reports and refusals show parked threads and the age of the answer. Returning work counts again and keeps running even if the repository temporarily exceeds its limit.

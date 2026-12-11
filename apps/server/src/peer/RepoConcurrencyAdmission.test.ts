@@ -7,7 +7,7 @@ import type {
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
+import { PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -159,8 +159,9 @@ function makeAdmissionDependencies(input: {
   readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
-  readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
-  readonly peerLinksEnabled?: boolean;
+  readonly onPeerList?: () => PeerLinks.PeerLinks["Service"]["list"];
+  readonly onStoredList?: () => PeerLinks.PeerLinks["Service"]["listStored"];
+  readonly peerLinksEnabled?: () => boolean;
   readonly onPeerCall?: (
     environmentId: EnvironmentId,
   ) => Effect.Effect<unknown, OrchestratorMcpFailure>;
@@ -240,8 +241,11 @@ function makeAdmissionDependencies(input: {
         } as OrchestrationV2ThreadShell),
     }),
     Layer.mock(PeerLinks.PeerLinks)({
-      enabled: Effect.succeed(input.peerLinksEnabled ?? true),
+      enabled: Effect.sync(() => input.peerLinksEnabled?.() ?? true),
       list: Effect.suspend(() => input.onPeerList?.() ?? Effect.succeed(input.peerLinks ?? [])),
+      listStored: Effect.suspend(
+        () => input.onStoredList?.() ?? Effect.succeed(input.peerLinks ?? []),
+      ),
     }),
     Layer.mock(PeerMcpClient.PeerMcpClient)({
       callIfAvailable: (callInput) =>
@@ -255,31 +259,11 @@ function makeAdmissionDependencies(input: {
   );
 }
 
-function makeAdmissionLayer(input: {
-  readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
-  readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
-  readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
-  readonly turnCommands?: ReadonlyArray<ProjectionTurnCommandCheckout>;
-  readonly worktrees?: Effect.Success<
-    ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
-  >;
-  readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
-  readonly awaitingLanding?: ReadonlyArray<ThreadId>;
-  /** Changes under way that are not ready to land: sent back, or with checks still red. */
-  readonly inFlight?: ReadonlyArray<ThreadId>;
-  readonly blocked?: ReadonlySet<ThreadId>;
-  readonly drainSenders?: ReadonlyArray<ThreadId>;
-  readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
-  readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
-  readonly peerLinksEnabled?: boolean;
-  readonly onPeerCall?: (
-    environmentId: EnvironmentId,
-  ) => Effect.Effect<unknown, OrchestratorMcpFailure>;
-  readonly onPeerCallIfAvailable?: (
-    environmentId: EnvironmentId,
-  ) => Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>;
-  readonly options?: RepoConcurrencyAdmission.RepoConcurrencyAdmissionOptions;
-}) {
+function makeAdmissionLayer(
+  input: Parameters<typeof makeAdmissionDependencies>[0] & {
+    readonly options?: RepoConcurrencyAdmission.RepoConcurrencyAdmissionOptions;
+  },
+) {
   return RepoConcurrencyAdmission.layerLive(input.options).pipe(
     Layer.provide(makeAdmissionDependencies(input)),
   );
@@ -1401,6 +1385,184 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
+  it.effect.each(["unlink", "expire", "reject", "disable", "replace"] as const)(
+    "removes parked details on %s directly from status without probing",
+    (change) =>
+      Effect.gen(function* () {
+        const link = makeLink(PEER_A_ID);
+        const offline = { ...link, status: "unreachable" as const };
+        let enabled = true;
+        let stored: PeerLinkSummary[] = [offline];
+        let lists = 0;
+        const layer = makeAdmissionLayer({
+          peerLinksEnabled: () => enabled,
+          onPeerList: () => Effect.succeed([++lists === 1 ? link : offline]),
+          onStoredList: () => Effect.succeed(stored),
+          onPeerCall: () =>
+            Effect.succeed({
+              capacity: { activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: 1 } },
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const status = admission.parkedImplementationSlots!;
+          const check = admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.equal((yield* check).activeCount, 1);
+          // The first miss after an idle interval can park immediately.
+          yield* TestClock.adjust(Duration.minutes(10));
+          assert.equal((yield* check).activeCount, 0);
+          assert.equal((yield* status)[0]?.lastAnswerAgeMs, 600_000);
+          switch (change) {
+            case "unlink":
+              stored = [];
+              break;
+            case "expire":
+              stored = [{ ...offline, expiresAt: yield* DateTime.now }];
+              break;
+            case "reject":
+              stored = [{ ...offline, rejectedAt: yield* DateTime.now }];
+              break;
+            case "disable":
+              enabled = false;
+              break;
+            case "replace":
+              stored = [{ ...offline, linkedAt: DateTime.add(link.linkedAt, { seconds: 1 }) }];
+              break;
+          }
+          assert.deepEqual(yield* status, []);
+          enabled = true;
+          stored = [offline];
+          assert.deepEqual(yield* status, []);
+          assert.equal(lists, 2);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.each(["list", "probe"] as const)(
+    "a delayed %s cannot restore a peer cleared by a newer disabled status read",
+    (delay) =>
+      Effect.gen(function* () {
+        const release = yield* Deferred.make<void>();
+        const link = makeLink(PEER_A_ID);
+        let enabled = true;
+        let delayed = false;
+        let offline = false;
+        const layer = makeAdmissionLayer({
+          peerLinksEnabled: () => enabled,
+          onStoredList: () => Effect.succeed([link]),
+          onPeerList: () =>
+            (delayed && delay === "list" ? Deferred.await(release) : Effect.void).pipe(
+              Effect.as([offline ? makeLink(PEER_A_ID, { status: "unreachable" }) : link]),
+            ),
+          onPeerCall: () =>
+            (delayed && delay === "probe" ? Deferred.await(release) : Effect.void).pipe(
+              Effect.as({
+                capacity: {
+                  activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: 1 },
+                },
+              }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const check = admission.check({ projectId: TARGET_PROJECT_ID });
+          yield* check;
+          delayed = true;
+          const older = yield* check.pipe(Effect.forkChild);
+          yield* TestClock.adjust(Duration.millis(1));
+          enabled = false;
+          assert.deepEqual(yield* admission.parkedImplementationSlots!, []);
+          yield* TestClock.adjust(Duration.millis(1));
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(older);
+          enabled = true;
+          offline = true;
+          assert.equal((yield* check).activeCount, 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("failed link reads hide details without clearing or extending a cached answer", () =>
+    Effect.gen(function* () {
+      const link = makeLink(PEER_A_ID);
+      const offline = makeLink(PEER_A_ID, { status: "unreachable" });
+      const failed = Effect.fail(new PeerLinkError({ reason: "storage", message: "read failed" }));
+      let links = [link];
+      let listFails = false;
+      const layer = makeAdmissionLayer({
+        onPeerList: () => (listFails ? failed : Effect.succeed(links)),
+        onStoredList: () => (listFails ? failed : Effect.succeed([offline])),
+        onPeerCall: () =>
+          Effect.succeed({
+            capacity: { activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: 1 } },
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const check = admission.check({ projectId: TARGET_PROJECT_ID });
+        const status = admission.parkedImplementationSlots!;
+        yield* check;
+        yield* TestClock.adjust(Duration.minutes(9));
+        listFails = true;
+        yield* check;
+        listFails = false;
+        links = [offline];
+        assert.equal((yield* check).activeCount, 1);
+        yield* TestClock.adjust(Duration.minutes(1));
+        assert.equal((yield* check).activeCount, 0);
+        listFails = true;
+        assert.deepEqual(yield* status, []);
+        listFails = false;
+        assert.equal((yield* status)[0]?.lastAnswerAgeMs, 600_000);
+        links = [];
+        yield* check;
+        assert.deepEqual(yield* status, []);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "warns once for a returned repository across aliases and separately for another repository",
+    () =>
+      Effect.gen(function* () {
+        const links = [makeLink(PEER_A_ID)];
+        const counts = {
+          [FORK_ONLY_IDENTITY.canonicalKey]: 2,
+          [UPSTREAM_ONLY_IDENTITY.canonicalKey]: 2,
+          [OTHER_REPO_IDENTITY.canonicalKey]: 3,
+        };
+        const layer = makeAdmissionLayer({
+          options: { limit: 1 },
+          peerLinks: links,
+          onPeerCall: () =>
+            Effect.succeed({ capacity: { activeImplementationThreadsByRepo: counts } }),
+        });
+        const warnings: unknown[] = [];
+        const logger = Logger.make(({ message }) => {
+          if (Array.isArray(message) && message[0] === "repo-capacity.peer-return-overshoot")
+            warnings.push(message[1]);
+        });
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const check = admission.check({ projectId: TARGET_PROJECT_ID });
+          yield* check;
+          links[0] = makeLink(PEER_A_ID, { status: "unreachable" });
+          yield* TestClock.adjust(Duration.minutes(10));
+          yield* check;
+          links[0] = makeLink(PEER_A_ID);
+          for (const checkoutPath of ["/wt/fork-only", "/wt/upstream-only"]) {
+            const result = yield* admission.check({ projectId: TARGET_PROJECT_ID, checkoutPath });
+            assert.equal(result.activeCount, 2);
+          }
+          yield* admission.check({ projectId: OTHER_PROJECT_ID });
+          assert.deepEqual(warnings, [
+            { activeCount: 2, limit: 1, overshoot: 1 },
+            { activeCount: 3, limit: 1, overshoot: 2 },
+          ]);
+        }).pipe(Effect.provide(Layer.merge(layer, Logger.layer([logger]))));
+      }),
+  );
+
   it.effect("admits a replacement when an unreachable peer's grace period expires", () =>
     Effect.gen(function* () {
       const repoKey = REPO_IDENTITY.canonicalKey;
@@ -1576,9 +1738,11 @@ describe("RepoConcurrencyAdmission.check", () => {
         type Probe = Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>;
         const probes: Array<() => Probe> = [];
         const lists: Array<() => Effect.Effect<ReadonlyArray<PeerLinkSummary>>> = [];
+        const releaseStored = yield* Deferred.make<void>();
         const layer = makeAdmissionLayer({
           peerLinks: [makeLink(PEER_A_ID)],
           onPeerList: () => lists.shift()?.() ?? Effect.succeed([makeLink(PEER_A_ID)]),
+          onStoredList: () => Deferred.await(releaseStored).pipe(Effect.as([])),
           onPeerCallIfAvailable: () => probes.shift()?.() ?? Deferred.await(stalled),
         });
 
@@ -1618,6 +1782,16 @@ describe("RepoConcurrencyAdmission.check", () => {
           assert.equal(yield* countAfterRace(olderProbe(revoked), answer(1)), 1);
           assert.equal(yield* countAfterRace(olderProbe(answer(3)), revoked), 0);
           assert.equal(yield* countAfterRace(olderUnreachableListing, answer(3)), 3);
+          const staleStatus = yield* admission.parkedImplementationSlots!.pipe(Effect.forkChild);
+          yield* TestClock.adjust(Duration.millis(1));
+          probes.push(() => answer(2));
+          yield* check;
+          yield* Deferred.succeed(releaseStored, undefined);
+          assert.deepEqual(yield* Fiber.join(staleStatus), []);
+          probes.push(() =>
+            Effect.fail(new OrchestratorMcpFailure({ code: "unreachable", message: "offline" })),
+          );
+          assert.equal((yield* check).activeCount, 2);
         }).pipe(Effect.provide(layer));
       }),
   );

@@ -180,7 +180,12 @@ Set `T3_LANDING_CPU_WEIGHTS=off` to disable weighting or `on` to force it. By de
 
 ### Implementation admission
 
-Under the fleet repository cap, a linked machine keeps its slots through a brief outage. If the link is unreachable or a capacity probe times out, the server reuses the last successful capacity answer for less than ten minutes. At ten minutes the slots are parked and new starts can use them. Missed probes never reset that deadline. Expired or rejected links lose their cached answers immediately.
+Under the fleet repository cap, the ten-minute window starts with the last successful capacity observation.
+When a linked machine is unreachable or its capacity probe times out, its slots still count if that answer is less than ten minutes old.
+At ten minutes or more, a missed probe parks the slots and new starts can use them.
+If the server has gone ten minutes without checking capacity, the first miss can park the slots immediately.
+Further misses never extend the deadline.
+Local status checks the stored links without contacting other machines. It hides parked details when it cannot verify access and discards them when a link is removed, rejected, expired or replaced, or linking is disabled.
 
 Check `orchestrator_capabilities` under `capacity.parkedImplementationSlots` for the machine, repository key, slot count, reported thread IDs and age of the answer in milliseconds. Repository aliases can describe the same slots. A `repo_capacity_full` refusal lists parked holders separately from the active count. The age of the answer tells you when the machine last reported capacity, even if the thread opened days earlier.
 
