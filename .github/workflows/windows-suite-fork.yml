@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [2]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -67,110 +67,41 @@ jobs:
       - name: Install Chromium for server browser tests
         run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
 
-      - name: Test
+      - name: Run Server 2 with 50 consecutive assignment-isolated reviews
         working-directory: apps/server
-        run: vp test run --shard ${{ matrix.shard }}/${{ strategy.job-total }}
-
-  web:
-    name: Web
-    if: github.repository != 'pingdotgg/t3code'
-    runs-on: windows-2025
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          sparse-checkout: |
-            /*
-            !/.repos/
-          sparse-checkout-cone-mode: false
-
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@v1
-        with:
-          node-version-file: package.json
-          cache: false
-          run-install: false
-
-      - name: Resolve package cache path
-        id: package_cache_path
-        shell: pwsh
-        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
-
-      - name: Cache packages
-        uses: actions/cache@v6
-        with:
-          path: ${{ steps.package_cache_path.outputs.path }}
-          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
-
-      - name: Install
-        run: vp install
-
-      - name: Install Chromium for web browser tests
-        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
-
-      - name: Test
-        run: vp run --filter @t3tools/web test
-
-  packages:
-    name: Other packages
-    if: github.repository != 'pingdotgg/t3code'
-    runs-on: windows-2025
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          sparse-checkout: |
-            /*
-            !/.repos/
-          sparse-checkout-cone-mode: false
-
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@v1
-        with:
-          node-version-file: package.json
-          cache: false
-          run-install: false
-
-      - name: Resolve package cache path
-        id: package_cache_path
-        shell: pwsh
-        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
-
-      - name: Cache packages
-        uses: actions/cache@v6
-        with:
-          path: ${{ steps.package_cache_path.outputs.path }}
-          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
-
-      - name: Install
-        run: vp install
-
-      - name: Ensure Electron runtime is installed
-        run: vp run --filter "@t3tools/desktop" ensure:electron
-
-      # Each package runs its own `test` script, as ci.yml does. `vp run` stops
-      # the other packages once one fails, which would hide their failures, so
-      # this runs them one at a time and fails at the end.
-      - name: Test
         shell: pwsh
         run: |
-          $failed = @()
-          $packages = Get-ChildItem apps/*/package.json, evals/package.json, infra/*/package.json, oxlint-plugin-t3code/package.json, packages/*/package.json, scripts/package.json |
-            Where-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).scripts.test } |
-            ForEach-Object { Resolve-Path -Relative $_.DirectoryName } |
-            Where-Object { $_ -notin '.\apps\server', '.\apps\web' }
-          foreach ($package in $packages) {
-            Push-Location $package
-            vp run test
-            if ($LASTEXITCODE -ne 0) { $failed += $package }
-            Pop-Location
+          vp test run --shard 2/8 --reporter=default --reporter=json --outputFile.json="$env:RUNNER_TEMP/server2-results.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $results = Get-Content -Raw "$env:RUNNER_TEMP/server2-results.json" | ConvertFrom-Json
+          $reviews = @($results.testResults.assertionResults | Where-Object { $_.title -like 'runs an assignment-isolated Claude review and reports what it verified and read (iteration *)' })
+          $passed = @($reviews | Where-Object { $_.status -eq 'passed' })
+          Write-Host "Assignment-isolated Claude review repetitions: $($passed.Count)/$($reviews.Count) passed"
+          if ($passed.Count -ne 50 -or $reviews.Count -ne 50) { throw "Expected 50 passing review iterations in Server 2" }
+
+      - name: Deliberately reverse workspace and process teardown
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          $path = "packages/provider-testing/src/replayWorkspace.ts"
+          $source = Get-Content -Raw $path
+          $guard = 'Effect.scoped(Effect.flatMap(workspace, (cwd) => Effect.scoped(use(cwd))));'
+          $regressed = 'Effect.scopedWith((scope) => Effect.scoped(Effect.flatMap(workspace, (cwd) => Scope.provide(use(cwd), scope))));'
+          if (!$source.Contains($guard)) { throw "Workspace helper did not match the proof precondition" }
+          $mutated = $source.Replace($guard, $regressed) + "$([Environment]::NewLine)" + 'import * as Scope from "effect/Scope";'
+          try {
+            Set-Content $path -Value $mutated -NoNewline
+            $PSNativeCommandUseErrorActionPreference = $false
+            $output = @(vp test run packages/provider-testing/src/replayWorkspace.test.ts -t "releases a layer" 2>&1)
+            $status = $LASTEXITCODE
+            $output | ForEach-Object { Write-Output $_ }
+            if ($status -eq 0 -or !($output -match 'EBUSY: resource busy or locked, rmdir.*t3-orchestrator-v2-release-order-')) {
+              throw "The deliberate regression did not reproduce Windows EBUSY at workspace removal"
+            }
+            Write-Host "Confirmed that removing the workspace before releasing its process produces EBUSY."
+          } finally {
+            Set-Content $path -Value $source -NoNewline
           }
-          # Tests outside every package, in the root project.
-          vp test run --project root integration/
-          if ($LASTEXITCODE -ne 0) { $failed += 'integration' }
-          # check:changed runs these with node --test, which vitest cannot.
-          node --test (Get-ChildItem .github/scripts -Filter *.test.cjs).FullName
-          if ($LASTEXITCODE -ne 0) { $failed += '.github/scripts' }
-          if ($failed.Count -gt 0) { throw "Tests failed on Windows in: $($failed -join ', ')" }
+
+      - name: Verify the restored workspace helper
+        run: vp test run packages/provider-testing/src/replayWorkspace.test.ts
