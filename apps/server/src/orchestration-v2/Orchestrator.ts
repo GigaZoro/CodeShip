@@ -98,6 +98,7 @@ import {
 } from "@t3tools/contracts/threadPullRequest";
 import {
   isContinuableFailure,
+  isProviderOverloadFailure,
   latestExecutedRun,
   latestRootProviderFailure,
   limitRecoveryDeclined,
@@ -1161,6 +1162,7 @@ const UNATTRIBUTED_STOP_REASON = "Stopped";
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+const QUEUE_FAILURE_COOLDOWN_MS = 30_000;
 const RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE =
   "T3.CodeShip could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.";
 
@@ -1620,6 +1622,7 @@ function threadMovedOnFrom(run: OrchestrationV2Run, runs: ReadonlyArray<Orchestr
  */
 function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): OrchestrationV2Run {
   const {
+    queueFailureRetryAt: _retryAt,
     queueHeldByRestart: _byRestart,
     queueHeldByUpdateDrain: _byDrain,
     queueHeldByRepoCap: _byRepoCap,
@@ -3561,6 +3564,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
+  const queueFailureRetries = yield* FiberSet.make();
+
+  const scheduleQueueFailureRetry = Effect.fn("Orchestrator.scheduleQueueFailureRetry")(function* (
+    threadId: ThreadId,
+    retryAt: DateTime.Utc,
+  ): Effect.fn.Return<void> {
+    const delay = Math.max(
+      0,
+      DateTime.toEpochMillis(retryAt) - DateTime.toEpochMillis(yield* DateTime.now),
+    );
+    yield* Effect.sleep(delay).pipe(
+      Effect.andThen(
+        Effect.gen(function* () {
+          const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+          const latest = latestExecutedRun(runs);
+          if (latest !== null && (yield* awaitsRestartContinuation(latest))) {
+            yield* effectOutbox.awaitSettled(EffectOutbox.restartContinuationEffectId(latest.id));
+          }
+          yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
+        }),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to admit the queued run after a provider failure", {
+          threadId,
+          cause,
+        }),
+      ),
+      FiberSet.run(queueFailureRetries),
+    );
+  });
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(function* (
     threadId: ThreadId,
     options?: {
@@ -3571,6 +3605,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly latestRunEnded?: boolean;
       readonly userStarted?: boolean;
       readonly admitRepoCapRun?: boolean;
+      readonly releaseFailureHolds?: boolean;
       readonly onUpdateDrainRefused?: () => void;
       readonly onAdmitted?: () => void;
     },
@@ -3591,6 +3626,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) {
           return;
         }
+
+        const retryableHolds =
+          options?.admitRepoCapRun === true
+            ? []
+            : projection.runs.filter(
+                (run) => run.status === "queued" && run.queueFailureRetryAt !== undefined,
+              );
+        const releasedFailureHolds =
+          retryableHolds.length === 0
+            ? []
+            : yield* Effect.gen(function* () {
+                const now = yield* DateTime.now;
+                const ready = retryableHolds.filter(
+                  (run) =>
+                    options?.releaseFailureHolds === true ||
+                    DateTime.isLessThanOrEqualTo(run.queueFailureRetryAt!, now),
+                );
+                if (ready.length > 0 && options?.releaseFailureHolds !== true) {
+                  const latest = latestExecutedRun(projection.runs);
+                  if (latest !== null && (yield* awaitsRestartContinuation(latest))) return [];
+                }
+                if (ready.length > 0) {
+                  yield* writeSystemEvents(
+                    ready.map((run) => ({
+                      type: "run.updated" as const,
+                      threadId,
+                      runId: run.id,
+                      providerInstanceId: run.providerInstanceId,
+                      occurredAt: now,
+                      payload: withQueueHold(run, false),
+                    })),
+                  );
+                }
+                return ready;
+              });
+        if (releasedFailureHolds.length > 0) projection = yield* readCommandProjection(threadId);
 
         if (yield* cancelStaleQuestionWakes(projection)) {
           projection = yield* readCommandProjection(threadId);
@@ -3613,7 +3684,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           isStalePullRequestWatchWake(projection, storedQueuedRun)
         ) {
           yield* writeSystemEvents(
-            queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
+            queuedRunCancellationEvents(
+              projection,
+              {
+                ...withQueueHold(storedQueuedRun, false),
+                queueCancellationReason: "superseded_pull_request_watch",
+              },
+              yield* DateTime.now,
+            ),
           );
           projection = yield* readCommandProjection(threadId);
           storedQueuedRun =
@@ -3720,10 +3798,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           options?.latestRunEnded === true && failedRun?.status === "failed"
             ? failedRun.id
             : options?.failedRunId;
-        const failureClass =
+        const failure =
           failedRun && failedRunId !== undefined && failedRun.id === failedRunId
-            ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
-            : undefined;
+            ? latestRootProviderFailure(failedRun, projection.turnItems)
+            : null;
         const worktreeMissing =
           endedRunId !== undefined &&
           failedRun?.id === endedRunId &&
@@ -3744,13 +3822,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
         };
         const providerFailed =
-          failureClass !== undefined &&
-          failureClass !== "validation_error" &&
+          options?.releaseFailureHolds !== true &&
+          releasedFailureHolds.length === 0 &&
+          failure !== null &&
+          failure.class !== "validation_error" &&
           failedRun?.providerInstanceId === nextRun.providerInstanceId;
-        const queueHeld =
-          worktreeMissing ||
-          providerFailed ||
-          instanceDisabledForProject(nextRun.providerInstanceId);
+        const hardHold = worktreeMissing || instanceDisabledForProject(nextRun.providerInstanceId);
+        const queueHeld = hardHold || providerFailed;
         // A buffered wake is a turn the provider already started; held, it works with no run and
         // its tool calls are refused. So a hold judges each wake by its own provider: it starts the
         // first one that can run, and wakes on a provider turned off for the project end with the
@@ -3781,6 +3859,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             );
         if (queueHeld) {
           const now = yield* DateTime.now;
+          const newlyHeld = projection.runs.filter(
+            (run) =>
+              run.status === "queued" &&
+              (hardHold || run.queueHeld !== true) &&
+              run.id !== wake?.id &&
+              !stoppedWakes.some((stopped) => stopped.id === run.id),
+          );
+          const canRetry =
+            failure?.class === "transport_error" ||
+            isProviderOverloadFailure(failure) ||
+            failure?.retryable === true;
+          const retryAt =
+            canRetry && !hardHold && newlyHeld.length > 0
+              ? DateTime.add(now, { milliseconds: QUEUE_FAILURE_COOLDOWN_MS })
+              : undefined;
           const stoppedSessionIds = new Set(
             stoppedWakes.map(
               (run) =>
@@ -3799,21 +3892,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           yield* writeSystemEvents(
             [
-              ...projection.runs
-                .filter(
-                  (run) =>
-                    run.status === "queued" &&
-                    run.id !== wake?.id &&
-                    !stoppedWakes.some((stopped) => stopped.id === run.id),
-                )
-                .map((run) => ({
-                  type: "run.updated" as const,
-                  threadId,
-                  runId: run.id,
-                  providerInstanceId: run.providerInstanceId,
-                  occurredAt: now,
-                  payload: withQueueHold(run, true),
-                })),
+              ...newlyHeld.map((run) => ({
+                type: "run.updated" as const,
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...withQueueHold(run, true),
+                  ...(retryAt === undefined ? {} : { queueFailureRetryAt: retryAt }),
+                },
+              })),
               ...stoppedWakes.flatMap((run) =>
                 cancelledQueuedRunEvents(projection, threadId, run, now),
               ),
@@ -3841,6 +3930,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               },
             })),
           );
+          if (retryAt !== undefined) yield* scheduleQueueFailureRetry(threadId, retryAt);
           options?.onAdmitted?.();
           if (wake === undefined) return wakes.length > 0;
         }
@@ -5012,6 +5102,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const released = held.filter(
       (run) =>
         run.queueHeldByRestart === true ||
+        run.queueFailureRetryAt !== undefined ||
         unattended.has(run.userMessageId) ||
         queuedDuringRestartCut(run, cutRuns),
     );
@@ -5225,6 +5316,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )
               yield* releaseUnattendedHolds(threadId, latest.id);
             if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
+            const now = yield* DateTime.now;
+            const deadlines = new Map<number, DateTime.Utc>();
+            for (const run of runs) {
+              const retryAt = run.queueFailureRetryAt;
+              if (
+                run.status === "queued" &&
+                retryAt !== undefined &&
+                DateTime.isGreaterThan(retryAt, now)
+              ) {
+                deadlines.set(DateTime.toEpochMillis(retryAt), retryAt);
+              }
+            }
+            for (const retryAt of deadlines.values()) {
+              yield* scheduleQueueFailureRetry(threadId, retryAt);
+            }
             yield* startNextQueuedRun(threadId);
             return true;
           }),
@@ -10662,7 +10768,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !sentByUserFromClient &&
       (projection.runs.some((run) => run.status === "queued" && run.queueHeldByRepoCap === true) ||
         (command.holdForRepoCap === true && queueBehindRun === undefined));
+    const worktreeSetupUnresolved = worktreeSetupPending(projection);
+    const heldRunsToRelease =
+      sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
+        ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
+        : [];
+    const nowForQueue = yield* DateTime.now;
+    // Queue admission sees the dispatch and its mutations together, including a watch's new head.
+    const waitsForQueue =
+      queueBehindRun === undefined &&
+      startsOrQueuesRun &&
+      continuationSourceRunId === undefined &&
+      projection.runs.some((run) => {
+        if (
+          run.status !== "queued" ||
+          (run.queueHeld === true &&
+            (bufferedProviderWake || run.queueFailureRetryAt === undefined) &&
+            heldRunsToRelease.length === 0)
+        )
+          return false;
+        const queuedProvider = queuedRunModelSelection(projection, run).instanceId;
+        return (
+          queuedProvider === modelSelection.instanceId ||
+          !usageLimitHoldsQueue(projection, queuedProvider, nowForQueue)
+        );
+      });
     const shouldQueue =
+      waitsForQueue ||
       (queueBehindRun !== undefined && startsOrQueuesRun) ||
       queueForUpdateDrain ||
       joinsRepoCapQueue;
@@ -10690,14 +10822,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection = queueTailModelSelection(projection);
     }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
-    // Client messages resume held queues; server continuations and scheduled tasks do not.
-    // Provider failure or usage limits re-hold the queue.
-    const worktreeSetupUnresolved = worktreeSetupPending(projection);
-    const heldRunsToRelease =
-      sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
-        ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
-        : [];
-    const releasedAt = yield* DateTime.now;
     for (const held of heldRunsToRelease) {
       yield* emit(
         events,
@@ -10707,7 +10831,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: command.threadId,
         runId: held.id,
         providerInstanceId: held.providerInstanceId,
-        occurredAt: releasedAt,
+        occurredAt: nowForQueue,
         payload: updateDraining
           ? { ...withQueueHold(held, false), queueHeldByUpdateDrain: true }
           : withQueueHold(held, false),
@@ -10812,7 +10936,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
             );
       const queueIsHeld = projection.runs.some(
-        (candidate) => candidate.status === "queued" && candidate.queueHeld === true,
+        (candidate) =>
+          candidate.status === "queued" &&
+          candidate.queueHeld === true &&
+          candidate.queueFailureRetryAt === undefined,
       );
       // Buffered wakes need a T3 run for output the CLI already started producing.
       // Stop still holds wakes that arrive before the active run settles: its runtime restart
@@ -17850,7 +17977,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         run.queueHeld === true &&
         run.queueHeldByRestart !== true &&
-        run.queueHeldByRepoCap !== true
+        run.queueHeldByRepoCap !== true &&
+        run.queueFailureRetryAt === undefined
       )
         continue;
       yield* emitEvent({
@@ -20854,6 +20982,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const admitDispatchedQueue = Effect.fn("Orchestrator.admitDispatchedQueue")(function* (
+    command: OrchestrationV2ServerCommand,
+    storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
+  ) {
+    if (command.type === "message.dispatch" && command.steerFollowUpOfRunId !== undefined) return;
+    const threadId = commandThreadId(command);
+    if (
+      !storedEvents.some(
+        ({ event }) =>
+          event.threadId === threadId &&
+          event.type === "run.created" &&
+          event.payload.status === "queued",
+      )
+    )
+      return;
+
+    const bufferedWake =
+      command.type === "message.dispatch" && isBufferedProviderNotification(command);
+    yield* mapDispatchError(command)(
+      startNextQueuedRun(threadId, {
+        latestRunEnded: true,
+        releaseFailureHolds: !bufferedWake,
+      }),
+    );
+  });
+
   const replayCommandReceipt = Effect.fn("orchestrationV2.dispatch.replayReceipt")(function* (
     command: OrchestrationV2ServerCommand,
     receipt: CommandReceiptV2,
@@ -20881,6 +21035,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+    yield* admitDispatchedQueue(command, storedEvents);
     return {
       sequence: receipt.resultSequence,
       storedEvents,
@@ -20930,10 +21085,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
-    // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
-    // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
-    // A steer follow-up takes its place first and starts the queue after it commits. A send that
-    // beats the run-end reaction places the ended run's unread steers before it starts anything.
+    // A send that beats the run-end reaction places the ended run's unread steers first.
+    // A client send admits the queue after commit, once all the holds it released are visible.
+    // A continuation resumes its run ahead of the queue, as does a steer follow-up taking its place.
     if (
       command.type === "message.dispatch" &&
       command.restartContinuationOfRunId === undefined &&
@@ -20947,7 +21101,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
-          Effect.andThen(startNextQueuedRun(command.threadId, { latestRunEnded: true })),
+          Effect.andThen(
+            typedByPersonInClient(command)
+              ? Effect.void
+              : startNextQueuedRun(command.threadId, { latestRunEnded: true }),
+          ),
         ),
       );
     }
@@ -21287,6 +21445,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId));
     }
+
+    yield* admitDispatchedQueue(command, committed.storedEvents);
 
     if (command.type === "message.dispatch" && command.steerFollowUpOfRunId !== undefined) {
       yield* mapDispatchError(command)(

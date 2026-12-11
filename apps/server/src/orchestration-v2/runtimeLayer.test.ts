@@ -30,6 +30,7 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
+  type OrchestrationV2ServerCommand,
   orchestrationV2RunAwaitsMemory,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ShellSnapshot,
@@ -5614,8 +5615,245 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.isDefined(wakeRun);
       assert.equal(wakeRun.status, "queued");
       assert.notEqual(wakeRun.queueHeld, true);
-      return { threadId, activeRun, wakeRun };
+      return { threadId, activeRun, wakeRun, key, watch: started };
     });
+
+  it.effect.each([
+    "watch",
+    "superseding watch",
+    "client",
+    "client with an unheld completion",
+    "success",
+    "second failure",
+  ] as const)("drains the queue after a transport failure via %s (AB#12051)", (trigger) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const { threadId, activeRun, wakeRun, key, watch } = yield* queuedWatchWake(
+        `queue-after-transport-${trigger.replaceAll(" ", "-")}`,
+      );
+      const send = (
+        name: string,
+        extra: Partial<Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>> = {},
+      ) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:${name}`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:${name}`),
+          text: name,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+          ...extra,
+        });
+      const settle = (run: OrchestrationV2Run, status: "failed" | "completed") =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const failureId = `${run.id}:transport-error`;
+          yield* eventSink.write({
+            events: [
+              ...(status === "completed"
+                ? []
+                : [
+                    {
+                      id: EventId.make(failureId),
+                      type: "turn-item.updated" as const,
+                      threadId,
+                      runId: run.id,
+                      nodeId: run.rootNodeId!,
+                      occurredAt: now,
+                      payload: {
+                        id: TurnItemId.make(failureId),
+                        type: "error" as const,
+                        threadId,
+                        runId: run.id,
+                        nodeId: run.rootNodeId!,
+                        providerThreadId: run.providerThreadId,
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: run.ordinal * 100,
+                        status: "failed" as const,
+                        title: "Provider connection failed",
+                        startedAt: now,
+                        completedAt: now,
+                        updatedAt: now,
+                        failure: {
+                          class: "transport_error" as const,
+                          message: "ENOTFOUND",
+                          code: null,
+                          retryable: true,
+                        },
+                      },
+                    },
+                  ]),
+              {
+                id: EventId.make(`${run.id}:${status}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status, startedAt: now, completedAt: now },
+              },
+            ],
+          });
+        });
+      const nextRunUpdate = (predicate: (run: OrchestrationV2Run) => boolean) =>
+        Effect.gen(function* () {
+          const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+          return yield* eventSink.stream({ threadId, afterSequence }).pipe(
+            Stream.filter(({ event }) => event.type === "run.updated" && predicate(event.payload)),
+            Stream.runHead,
+            Effect.forkScoped,
+          );
+        });
+      // Distinct request times exercise the production ordering of watch and completion wakes.
+      yield* TestClock.adjust(1);
+      if (trigger === "success") yield* send("user follow-up");
+      yield* TestClock.adjust(1);
+      const taskId = NodeId.make(`${threadId}:task`);
+      const completionMessageId = MessageId.make(`${threadId}:completion`);
+      yield* eventSink.write({
+        events: [
+          delegatedCompletionUpdated({
+            id: `${threadId}:cohort`,
+            threadId,
+            runId: activeRun.id,
+            occurredAt: yield* DateTime.now,
+            delegatedCompletion: {
+              disposition: "open",
+              nextGeneration: 2,
+              delivery: { messageId: completionMessageId, generation: 1, taskIds: [taskId] },
+            },
+          }),
+        ],
+      });
+      yield* send("completion", {
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: { parentRunId: activeRun.id, generation: 1, taskIds: [taskId] },
+      });
+      const read = orchestrator.getThreadProjection(threadId);
+      const completion = (yield* read).runs.find(
+        (run) => run.userMessageId === completionMessageId,
+      )!;
+      const providerWakeId = MessageId.make(`${threadId}:provider wake`);
+      if (trigger === "success" || trigger === "second failure") {
+        yield* send("provider wake", {
+          createdBy: "agent",
+          creationSource: "provider",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Task updated",
+          },
+        });
+      }
+      const held = yield* nextRunUpdate(
+        (run) => run.id === completion.id && run.queueHeld === true,
+      );
+      const providerWakeStarted =
+        trigger === "success" || trigger === "second failure"
+          ? yield* nextRunUpdate(
+              (run) => run.userMessageId === providerWakeId && run.status === "starting",
+            )
+          : undefined;
+      yield* settle(
+        (yield* read).runs.find((run) => run.id === activeRun.id)!,
+        "failed",
+      );
+      assert.isTrue(Option.isSome(yield* Fiber.join(held)));
+      assert.isTrue((yield* read).runs.find((run) => run.id === wakeRun.id)?.queueHeld);
+
+      const expectedFirst = trigger === "superseding watch" ? completion.id : wakeRun.id;
+      if (trigger === "client" || trigger === "client with an unheld completion") {
+        if (trigger === "client with an unheld completion") {
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:completion-released`),
+                type: "run.updated",
+                threadId,
+                runId: completion.id,
+                occurredAt: now,
+                payload: { ...completion, queueHeld: false },
+              },
+            ],
+          });
+        }
+        yield* send("later client");
+      } else if (trigger === "watch" || trigger === "superseding watch") {
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make(`${threadId}:later-watch`),
+          threadId,
+          ...key,
+          startedAt: watch.startedAt,
+          watch: trigger === "watch" ? null : { ...watch, headSha: "new-head", wakes: 2 },
+          wake: {
+            messageId: MessageId.make(`${threadId}:later-watch`),
+            text: "Later update",
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "#7 updated",
+            },
+          },
+        });
+      } else {
+        assert.isTrue(Option.isSome(yield* Fiber.join(providerWakeStarted!)));
+        const wake = (yield* read).runs.find((run) => run.userMessageId === providerWakeId)!;
+        const started = yield* nextRunUpdate(
+          (run) => run.id === expectedFirst && run.status === "starting",
+        );
+        yield* settle(wake, trigger === "success" ? "completed" : "failed");
+        if (trigger === "second failure") yield* TestClock.adjust("30 seconds");
+        const update = yield* Fiber.join(started).pipe(
+          Effect.timeoutOrElse({
+            duration: "3 seconds",
+            orElse: () => Effect.succeedNone,
+          }),
+          TestClock.withLive,
+        );
+        assert.isTrue(Option.isSome(update), "the held queue must start within the recovery bound");
+      }
+
+      const after = yield* read;
+      assert.deepEqual(
+        after.runs.filter((run) => run.status === "starting").map((run) => run.id),
+        [expectedFirst],
+        "admission must leave the oldest eligible run active",
+      );
+      if (trigger === "success") {
+        const user = after.runs.find((run) => run.userMessageId === `${threadId}:user follow-up`);
+        assert.isFalse(user?.queueHeld, "a successful turn must also release the user follow-up");
+      }
+      if (trigger === "superseding watch") {
+        assert.deepInclude(
+          after.runs.find((run) => run.id === wakeRun.id),
+          {
+            status: "cancelled",
+            queueCancellationReason: "superseded_pull_request_watch",
+          },
+        );
+      } else {
+        assert.equal(after.runs.find((run) => run.id === completion.id)?.status, "queued");
+      }
+      if (trigger === "second failure") {
+        const completionStarted = yield* nextRunUpdate(
+          (run) => run.id === completion.id && run.status === "starting",
+        );
+        yield* settle(
+          after.runs.find((run) => run.id === wakeRun.id)!,
+          "completed",
+        );
+        assert.isTrue(Option.isSome(yield* Fiber.join(completionStarted)));
+      }
+    }),
+  );
 
   // regression: #29898 settle on merge cancelled a watch wake queued behind the finished run
   it.effect("automatic settlement refuses a held wake only within the queued-turn grace", () =>
@@ -11170,8 +11408,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["a new message", "the held queue"] as const)(
-    "starts %s in the project checkout after a failed turn whose worktree was set up",
+  it.effect.each(["a new message", "resuming the queue"] as const)(
+    "starts the oldest queued turn in the project checkout after %s",
     (next) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -11219,14 +11457,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
         if (next === "a new message") {
           yield* send("second", "user", true);
-          assert.equal((yield* runFor("second")).status, "starting");
-          return;
+          assert.equal((yield* runFor("second")).status, "queued");
+        } else {
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${threadId}:resume`),
+            threadId,
+          });
         }
-        yield* orchestrator.dispatch({
-          type: "queue.resume",
-          commandId: CommandId.make(`${threadId}:resume`),
-          threadId,
-        });
         const queued = yield* runFor("queued");
         assert.equal(queued.status, "starting");
         const projection = yield* orchestrator.getThreadProjection(threadId);
@@ -12910,8 +13148,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const dispatch = (key: string, start: boolean) =>
         orchestrator.dispatch({
           type: "message.dispatch",
-          createdBy: "user",
-          creationSource: "web",
+          createdBy: key === "continue" ? "agent" : "user",
+          creationSource: key === "continue" ? "server" : "web",
           commandId: CommandId.make(`${threadId}:message:${key}`),
           threadId,
           messageId: messageId(key),

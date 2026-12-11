@@ -311,9 +311,11 @@ queues it again, at the end of the queue.
 
 If you stop the agent, queued messages keep their order and are held. After a server
 restart they are held until the interrupted turn resumes and finishes, then they run in
-order; with **Continue threads after restarts** off, they stay held. When a turn fails, queued
-messages are held too, but a notice from the agent's own background work still runs, because the
-agent has already started acting on it.
+order. With **Continue threads after restarts** off, they stay held. A temporary provider failure pauses
+queued messages for up to 30 seconds while the chat is idle. A new message, **Resume**, or a
+successful turn releases the pause sooner. CodeShip starts the oldest ready turn, including
+queued pull request updates and delegated completions. A notice from the agent's own background
+work can still run during the pause because the agent has already started acting on it.
 Press **Resume** in an empty composer to continue. **Resume** also continues a stopped
 run or one that hit a usage limit, lost its connection or met an overloaded provider, even with
 nothing queued. For stopped runs and usage limits, this uses the provider's native continuation
