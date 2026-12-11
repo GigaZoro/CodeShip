@@ -93,6 +93,10 @@ describe("invokesLandCommand", () => {
   it("rejects commands that only name the script or run another step", () => {
     for (const command of [
       "printf 'node .github/scripts/landing-turn.cjs land'",
+      // PowerShell prints a string statement and succeeds; no shell runs it as the script.
+      '"node .github/scripts/landing-turn.cjs land"',
+      "'node .github/scripts/landing-turn.cjs land'",
+      `powershell -Command "'node .github/scripts/landing-turn.cjs land'"`,
       'echo "run node .github/scripts/landing-turn.cjs land next"',
       "grep -n 'landing-turn.cjs land' docs/operations/release.md",
       "node .github/scripts/landing-turn.cjs status",

@@ -9,6 +9,7 @@ export const LANDING_UNIT_MAX_DEPTH = 8;
 const SHELL_SCRIPT =
   /^\s*\S*(?:bash|sh|zsh|pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-\w*c(?:ommand)?\s+(['"])([\s\S]*)\1\s*$/i;
 const SEPARATORS = new Set([";", "&", "|", "(", ")", "\n"]);
+const QUOTED_BLANK = "\u0000";
 
 /**
  * The words a shell runs, without their quoting or comments: quotes and escapes go, and a quoted
@@ -50,7 +51,9 @@ function unquote(command: string): string {
       else words += char;
       continue;
     }
-    words += quote !== null && SEPARATORS.has(char) ? " " : char;
+    // A quoted space or separator stays inside its word: `"node landing-turn.cjs land"` is one word,
+    // which PowerShell prints as a string and no shell runs as the script.
+    words += quote !== null && (SEPARATORS.has(char) || /\s/.test(char)) ? QUOTED_BLANK : char;
   }
   return words;
 }

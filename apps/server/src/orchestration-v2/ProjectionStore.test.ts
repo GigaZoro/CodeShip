@@ -2624,6 +2624,29 @@ it.effect(
       // A merge recorded at the instant of the approval landed it, however each date is read.
       const mergedAtApproval = yield* reviewed("landed:merged-at-approval", 30);
       yield* linkPullRequest(mergedAtApproval, 40, { state: "merged", mergedAt: iso(30) });
+      // A merge another chat records lands the reviews before it of every chat linking the pull
+      // request, one whose own link has not synced yet too.
+      const unsyncedLinkMerged = yield* reviewed("landed:unsynced-link-merged-elsewhere", 30);
+      yield* linkPullRequest(unsyncedLinkMerged, 60, { state: "open" }, undefined, 918);
+      yield* linkPullRequest(
+        yield* create("landed:merge-recorded-918"),
+        60,
+        { state: "merged", mergedAt: iso(10) },
+        undefined,
+        918,
+      );
+      // A stale open copy of a merged pull request no longer speaks for the chat: its review of
+      // newer work counts.
+      const reviewedAfterMerge = yield* create("ready:review-after-merge-elsewhere");
+      yield* addReview(reviewedAfterMerge, 0.5, "completed");
+      yield* linkPullRequest(reviewedAfterMerge, 60, { state: "open" }, undefined, 919);
+      yield* linkPullRequest(
+        yield* create("landed:merge-recorded-919"),
+        60,
+        { state: "merged", mergedAt: iso(10) },
+        undefined,
+        919,
+      );
       // Its own landing counts only from its own checkout, without moving elsewhere first.
       yield* landWithCommand(
         yield* reviewed("ready:own-landing-moved", 30),
@@ -2760,6 +2783,11 @@ it.effect(
       SET payload_json = json_set(payload_json, '$.pullRequests', json('[null]'))
       WHERE thread_id = ${nullLink.id}
     `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests[0].snapshot', json('null'))
+      WHERE thread_id = ${unsyncedLinkMerged.id}
+    `;
       // At this instant a plain conversion to Julian days and SQLite's differ in the last bit.
       const approvalInstant = "2026-12-10T00:01:55.000Z";
       yield* sql`
@@ -2825,6 +2853,7 @@ it.effect(
         "ProjectionStoreSetupError",
       );
       assert.isFalse(yield* store.hasChangeInFlight(mergedAtApproval.id));
+      assert.isFalse(yield* store.hasChangeInFlight(unsyncedLinkMerged.id));
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),
@@ -2862,6 +2891,7 @@ it.effect(
         ThreadId.make("ready:pr-stale-copy-after-block-cleared"),
         ThreadId.make("ready:pr-dated-from-block"),
         ThreadId.make("ready:pr-ready-1m"),
+        ThreadId.make("ready:review-after-merge-elsewhere"),
       ]);
       // A reviewer may send back a change under way, ready or not; nothing else is under way.
       const underWay = [

@@ -1876,6 +1876,9 @@ const decodeLandingLink = Schema.decodeUnknownEffect(Schema.fromJsonString(Threa
 // an ISO date with at most millisecond precision, as the app writes them, equal to it in SQL.
 const julianDay = (iso: string) => (Date.parse(iso) + 210_866_760_000_000) / 86_400_000;
 
+const pullRequestKey = (link: Pick<ThreadPullRequestLink, "host" | "repository" | "number">) =>
+  `${link.host}\u0000${link.repository}\u0000${link.number}`;
+
 interface LandingCopy {
   readonly link: ThreadPullRequestLink;
   readonly snapshot: ThreadPullRequestSnapshot;
@@ -1905,11 +1908,11 @@ const landingDay = (iso: string) => {
     : Effect.fail(new LandingDateError({ date: iso }));
 };
 
-/** One chat's copy of a pull request link, or "unsynced" while it has no snapshot. */
+/** One chat's copy of a pull request link, or its bare link while it has no snapshot. */
 const decodeLandingCopy = Effect.fnUntraced(function* (json: string) {
   const link = yield* decodeLandingLink(json);
   const { snapshot } = link;
-  if (snapshot === null) return "unsynced" as const;
+  if (snapshot === null) return { unsynced: link };
   const linked = yield* landingDay(link.linkedAt);
   const readySince = link.readySince === undefined ? null : yield* landingDay(link.readySince);
   const synced = yield* landingDay(snapshot.syncedAt);
@@ -11908,7 +11911,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       // synced keeps its last failure, which dates a block but cannot hold one; a copy that is no
       // valid link proves nothing, and a candidate with one is passed over.
       const copiesByPullRequest = new Map<string, Array<LandingCopy>>();
-      const ownCopies: Array<LandingCopy> = [];
+      const ownLinks: Array<{ threadId: string; key: string; judges?: boolean }> = [];
       for (const row of candidates) {
         if (row.kind !== "link" || row.link === null) continue;
         const own = row.own === 1;
@@ -11928,8 +11931,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           if (own) unreadable.add(row.thread_id);
           continue;
         }
-        if (copy === "unsynced") continue;
-        const key = `${copy.link.host}\u0000${copy.link.repository}\u0000${copy.link.number}`;
+        if ("unsynced" in copy) {
+          if (own) ownLinks.push({ threadId: row.thread_id, key: pullRequestKey(copy.unsynced) });
+          continue;
+        }
+        const key = pullRequestKey(copy.link);
         const group = copiesByPullRequest.get(key) ?? [];
         copiesByPullRequest.set(key, group);
         const placed = {
@@ -11940,7 +11946,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           own,
         };
         group.push(placed);
-        if (own) ownCopies.push(placed);
+        if (own) {
+          ownLinks.push({
+            threadId: row.thread_id,
+            key,
+            judges: copy.snapshot.state === "open" && copy.link.source !== "stack-dismissed",
+          });
+        }
       }
       const reviewRows = [];
       for (const row of candidates) {
@@ -11956,16 +11968,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         reviewRows.push({ ...row, since: row.since });
       }
       // A chat with an open pull request is ready when that pull request is, whatever was reviewed;
-      // its own merge landed every review before it.
+      // a merge of a pull request it links, recorded on any chat, landed every review before it.
       const judgedByPullRequest = new Set<string>();
       const landedAt = new Map<string, number>();
       const landed = (threadId: string, at: number) =>
         landedAt.set(threadId, Math.max(landedAt.get(threadId) ?? -Infinity, at));
-      for (const copy of ownCopies) {
-        if (copy.snapshot.state === "open" && copy.link.source !== "stack-dismissed") {
-          judgedByPullRequest.add(copy.threadId);
+      const mergedAt = new Map<string, number>();
+      for (const [key, group] of copiesByPullRequest) {
+        for (const copy of group) {
+          if (copy.merged !== null) {
+            mergedAt.set(key, Math.min(mergedAt.get(key) ?? Infinity, copy.merged));
+          }
         }
-        if (copy.merged !== null) landed(copy.threadId, copy.merged);
+      }
+      for (const link of ownLinks) {
+        const merge = mergedAt.get(link.key);
+        if (merge !== undefined) landed(link.threadId, merge);
+        else if (link.judges) judgedByPullRequest.add(link.threadId);
       }
       const reviews = reviewRows
         .filter((row) => !unreadable.has(row.thread_id) && !judgedByPullRequest.has(row.thread_id))
