@@ -1,3 +1,4 @@
+import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
@@ -9,6 +10,9 @@ import * as SqlError from "effect/sql/SqlError";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import { hasPendingMigrations, runMigrations } from "./Migrations.ts";
+import { FailureQueueMigrationSettings } from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { readServerSettingsFromDisk } from "../serverSettings.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
@@ -186,7 +190,17 @@ const makeLayerConfig = <E, R>(
     Effect.gen(function* () {
       const { dbPath } = yield* ServerConfig.ServerConfig;
       yield* initializeV2Database(dbPath);
-      return fromPath(dbPath);
+      const context = yield* Effect.context<
+        ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path
+      >();
+      const settings = readServerSettingsFromDisk.pipe(
+        Effect.provide(ManagedPolicy.layer.pipe(Layer.provide(NodeChildProcessSpawner.layer))),
+        Effect.provideContext(context),
+        Effect.orDie,
+      );
+      return fromPath(dbPath).pipe(
+        Layer.provide(Layer.succeed(FailureQueueMigrationSettings, settings)),
+      );
     }),
   );
 

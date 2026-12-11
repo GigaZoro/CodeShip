@@ -1,3 +1,6 @@
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { FailureQueueMigrationSettings } from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -794,18 +797,33 @@ it.effect("083 assigns legacy queue holds to a failure only when Stop did not ta
     yield* runMigrations({ toCodeShipMigrationInclusive: 82 });
     const requestedAt = "2026-12-10T10:01:00.000Z";
     const failedAt = "2026-12-10T10:02:00.000Z";
-    for (const { thread, stoppedAt, held } of [
+    for (const { thread, stoppedAt, held, hardWorktree, failureClass, status } of [
       { thread: "failure", stoppedAt: null, held: { queueHeld: true } },
       { thread: "old-stop", stoppedAt: "2026-12-10T10:00:00.000Z", held: { queueHeld: true } },
       { thread: "new-stop", stoppedAt: "2026-12-10T10:01:30.000Z", held: { queueHeld: true } },
       { thread: "restart", stoppedAt: null, held: { queueHeld: true, queueHeldByRestart: true } },
       { thread: "released", stoppedAt: null, held: { queueHeld: false } },
+      { thread: "hard-worktree", stoppedAt: null, held: { queueHeld: true }, hardWorktree: true },
+      {
+        thread: "other-error",
+        stoppedAt: null,
+        held: { queueHeld: true },
+        failureClass: "provider_error",
+      },
+      { thread: "completed", stoppedAt: null, held: { queueHeld: true }, status: "completed" },
+      { thread: "disabled-provider", stoppedAt: null, held: { queueHeld: true } },
     ]) {
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+        VALUES (${thread}, ${`project:${thread}`}, ${thread}, 'codex', 'full-access', 'default', ${requestedAt}, ${failedAt},
+          ${JSON.stringify({ worktreePath: hardWorktree ? null : "/worktree" })})
+      `;
       yield* sql`
         INSERT INTO orchestration_v2_projection_runs
           (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
         VALUES
-          (${`failed:${thread}`}, ${thread}, 1, 'codex', 'failed', ${requestedAt}, ${failedAt}, '{}'),
+          (${`failed:${thread}`}, ${thread}, 1, 'codex', ${status ?? "failed"}, ${requestedAt}, ${failedAt}, ${JSON.stringify(hardWorktree ? { workspacePreparation: { type: "worktree" }, startedAt: null } : {})}),
           (${`queued:${thread}`}, ${thread}, 2, 'codex', 'queued', ${requestedAt}, NULL, ${JSON.stringify(held)})
       `;
       yield* sql`
@@ -813,7 +831,7 @@ it.effect("083 assigns legacy queue holds to a failure only when Stop did not ta
           (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
         VALUES
           (${`error:${thread}`}, ${thread}, ${`failed:${thread}`}, 1, 'error', 'failed', ${failedAt},
-            '{"failure":{"class":"transport_error"}}')
+            ${JSON.stringify({ failure: { class: failureClass ?? "transport_error" } })})
       `;
       if (stoppedAt !== null) {
         yield* sql`
@@ -825,15 +843,31 @@ it.effect("083 assigns legacy queue holds to a failure only when Stop did not ta
         `;
       }
     }
-    yield* runMigrations();
+    yield* runMigrations().pipe(
+      Effect.provideService(
+        FailureQueueMigrationSettings,
+        Effect.succeed({
+          providerInstances: {},
+          projectSettingsOverrides: {
+            [ProjectId.make("project:disabled-provider")]: {
+              providerInstances: { [ProviderInstanceId.make("codex")]: { enabled: false } },
+            },
+          },
+        }),
+      ),
+    );
     const holds = yield* sql<{ readonly thread_id: string; readonly owner: string | null }>`
       SELECT thread_id, json_extract(payload_json, '$.queueHeldByFailure') AS owner
       FROM orchestration_v2_projection_runs WHERE status = 'queued' ORDER BY thread_id
     `;
     assert.deepEqual(holds, [
+      { thread_id: "completed", owner: null },
+      { thread_id: "disabled-provider", owner: null },
       { thread_id: "failure", owner: "failed:failure" },
+      { thread_id: "hard-worktree", owner: null },
       { thread_id: "new-stop", owner: null },
       { thread_id: "old-stop", owner: "failed:old-stop" },
+      { thread_id: "other-error", owner: null },
       { thread_id: "released", owner: null },
       { thread_id: "restart", owner: null },
     ]);

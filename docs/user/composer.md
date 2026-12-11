@@ -313,10 +313,14 @@ If you stop the agent, queued messages keep their order and are held. After a se
 restart they are held until the interrupted turn resumes and finishes, then they run in
 order. With **Continue threads after restarts** off, they stay held. After Stop, a new message
 runs after the held messages, so edit or remove those messages if you want to skip them.
-After a lost connection or provider overload, automatic recovery retries the failed turn before
-the queue runs. Pull request updates and delegated completions wait in queue order. A notice
-from the agent's own background work can still run because the agent has already started acting
-on it.
+After a lost connection or provider overload, pull request updates, delegated completions, and
+other automatic sends join the held queue when automatic recovery can retry the failed turn.
+The retry runs first, then the queue runs in order. On an idle thread, a new automatic send can
+start ahead of the held queue if **Retry threads after network errors** is off, the thread is a
+delegated child, the failure is more than 24 hours old, or the retry plan ran out of attempts
+or was refused. After other provider failures, queued messages stay held until you resume or
+send a new message. A notice from the agent's own background work can still run because the
+agent has already started acting on it.
 Press **Resume** in an empty composer to continue. **Resume** also continues a stopped
 run or one that hit a usage limit, lost its connection or met an overloaded provider, even with
 nothing queued. For stopped runs and usage limits, this uses the provider's native continuation

@@ -86,7 +86,6 @@ import {
 import {
   isProviderInstanceBackgroundAllowed,
   resolveProjectProviderInstanceEnabled,
-  resolveProviderInstanceEnabled,
 } from "@t3tools/contracts/settings";
 import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
 import {
@@ -1630,6 +1629,13 @@ function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): Orchestrati
     ...rest
   } = run;
   return { ...rest, queueHeld };
+}
+
+function withFailureQueueHold(run: OrchestrationV2Run, owner: RunId | undefined) {
+  return {
+    ...withQueueHold(run, true),
+    ...(owner === undefined ? {} : { queueHeldByFailure: owner }),
+  };
 }
 
 function cancelledQueuedRunEvents(
@@ -3750,18 +3756,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           failedRun.workspacePreparation?.type === "worktree" &&
           projection.thread.worktreePath === null;
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-        const instanceDisabledForProject = (instanceId: ProviderInstanceId) => {
-          const projectOverride =
-            settings.projectSettingsOverrides[projection.thread.projectId]?.providerInstances?.[
-              instanceId
-            ]?.enabled;
-          const machineInstance = Object.hasOwn(settings.providerInstances, instanceId)
-            ? settings.providerInstances[instanceId]
-            : undefined;
-          return projectOverride !== undefined
-            ? !projectOverride
-            : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
-        };
+        const instanceDisabledForProject = (instanceId: ProviderInstanceId) =>
+          ServerSettings.isProviderInstanceDisabledForQueue(
+            settings,
+            projection.thread.projectId,
+            instanceId,
+          );
         const providerFailed =
           options?.userStarted !== true &&
           failure !== null &&
@@ -3831,10 +3831,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 runId: run.id,
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
-                payload: {
-                  ...withQueueHold(run, true),
-                  ...(failureOwner === undefined ? {} : { queueHeldByFailure: failureOwner }),
-                },
+                payload: withFailureQueueHold(run, failureOwner),
               })),
               ...stoppedWakes.flatMap((run) =>
                 cancelledQueuedRunEvents(projection, threadId, run, now),
@@ -4808,9 +4805,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  // A run that failed after a restart leaves its queue for the person to review, like any failure,
-  // unless a retry of it is already scheduled. No wake is held here: recovery cancels queued
-  // wakes, whose turns ended with the old server.
+  const takeoverFailureOwner = Effect.fn("Orchestrator.takeoverFailureOwner")(function* (
+    projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages" | "turnItems">,
+    failedRun: OrchestrationV2Run,
+    next: OrchestrationV2Run,
+  ) {
+    const failure = latestRootProviderFailure(failedRun, projection.turnItems);
+    const provider = queuedRunModelSelection(projection, next).instanceId;
+    if (
+      failedRun.status !== "failed" ||
+      failure === null ||
+      failure.class === "validation_error" ||
+      failedRun.providerInstanceId !== provider ||
+      (failedRun.startedAt === null &&
+        failedRun.workspacePreparation?.type === "worktree" &&
+        projection.thread.worktreePath === null)
+    )
+      return undefined;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    return ServerSettings.isProviderInstanceDisabledForQueue(
+      settings,
+      projection.thread.projectId,
+      provider,
+    )
+      ? undefined
+      : failedRun.id;
+  });
+
+  // A failure can take over a restart's holds once the restart has no retry scheduled.
+  // Recovery cancels buffered wakes whose turns ended with the old server.
   const adoptRestartHolds = Effect.fn("Orchestrator.adoptRestartHolds")(function* (
     threadId: ThreadId,
     failedRun: OrchestrationV2Run,
@@ -4819,8 +4842,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (run) => run.queueHeldByRestart === true,
     );
     if (held.length === 0 || (yield* awaitsRestartContinuation(failedRun))) return;
-    const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-    if (latestExecutedRun(runs)?.id !== failedRun.id) return;
+    const projection = yield* projectionStore.getThreadRecords(
+      threadId,
+      ["runs", "messages", "turnItems"],
+      {
+        messageIds: held.map((run) => run.userMessageId),
+        turnItemTypes: ["error"],
+        turnItemRunIds: [failedRun.id],
+      },
+    );
+    if (latestExecutedRun(projection.runs)?.id !== failedRun.id) return;
+    const next = queuedRunsInDeliveryOrder({ runs: held, messages: projection.messages })[0]!;
+    const owner = yield* takeoverFailureOwner(projection, failedRun, next);
     const now = yield* DateTime.now;
     yield* writeSystemEvents(
       held.map((run) => ({
@@ -4829,7 +4862,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: run.id,
         providerInstanceId: run.providerInstanceId,
         occurredAt: now,
-        payload: withQueueHold(run, true),
+        payload: withFailureQueueHold(run, owner),
       })),
     );
   });
@@ -4943,6 +4976,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       if (!sameRunCompletion(latestExecutedRun(projection.runs), endedRun)) return;
       if (yield* failureTakesOverRepoCapHolds(projection, endedRun, held)) {
+        const owner = isWorktreeMissing
+          ? undefined
+          : yield* takeoverFailureOwner(projection, endedRun, held[0]!);
         const now = yield* DateTime.now;
         yield* writeSystemEvents(
           held.map((run) => ({
@@ -4951,7 +4987,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: withQueueHold(run, true),
+            payload: withFailureQueueHold(run, owner),
           })),
         );
       }
@@ -16733,13 +16769,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       latest.status === "failed" &&
       !matchesSettledFailure(lastSettledFailureRunByThread.get(command.threadId), latest) &&
       repoCapHeld.some((candidate) => runPredatedOrAccompanied(candidate, latest));
+    const worktreeMissing = worktreeSetupPending(projection);
     if (
-      worktreeSetupPending(projection) ||
+      worktreeMissing ||
       (unsettledFailure &&
         (yield* failureTakesOverRepoCapHolds(projection, latest, repoCapHeld).pipe(
           mapDispatchError(command),
         )))
     ) {
+      const owner =
+        worktreeMissing || latest === null
+          ? undefined
+          : yield* takeoverFailureOwner(projection, latest, repoCapHeld[0]!);
       const now = yield* DateTime.now;
       for (const heldRun of repoCapHeld) {
         yield* emit(
@@ -16751,7 +16792,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           runId: heldRun.id,
           providerInstanceId: heldRun.providerInstanceId,
           occurredAt: now,
-          payload: withQueueHold(heldRun, true),
+          payload: withFailureQueueHold(heldRun, owner),
         });
       }
       return "skip";

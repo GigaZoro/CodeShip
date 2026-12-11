@@ -1191,6 +1191,16 @@ it.effect(
       assert.equal(after?.status, "queued");
       assert.equal(after?.queueHeld, true);
       assert.equal(after?.queueHeldByRepoCap, undefined);
+      const now = yield* DateTime.now;
+      const candidates = yield* projections.getNetworkRecoveryCandidates({
+        now,
+        since: DateTime.subtract(now, { hours: 24 }),
+      });
+      assert.isTrue(
+        candidates.some((candidate) => candidate.run.id === r1.id && candidate.heldQueue),
+        "network recovery never takes the thread",
+      );
+      assert.equal(after?.queueHeldByFailure, r1.id);
       assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
     }).pipe(Effect.provide(layerTest)),
 );
@@ -1245,6 +1255,7 @@ it.effect(
       assert.equal(after?.status, "queued");
       assert.equal(after?.queueHeld, true);
       assert.equal(after?.queueHeldByRepoCap, undefined);
+      assert.isUndefined(after?.queueHeldByFailure);
       assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
     }).pipe(Effect.provide(layerTest)),
 );

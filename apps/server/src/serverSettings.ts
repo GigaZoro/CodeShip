@@ -141,6 +141,20 @@ const foldProviderInstanceEnabledFlags = (settings: ServerSettings): ServerSetti
   };
 };
 
+export function isProviderInstanceDisabledForQueue(
+  settings: Pick<ServerSettings, "projectSettingsOverrides" | "providerInstances">,
+  projectId: ProjectId,
+  instanceId: ProviderInstanceId,
+): boolean {
+  const override =
+    settings.projectSettingsOverrides[projectId]?.providerInstances?.[instanceId]?.enabled;
+  if (override !== undefined) return !override;
+  const instance = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]
+    : undefined;
+  return instance !== undefined && !resolveProviderInstanceEnabled(instance);
+}
+
 const normalizeServerSettings = (
   settings: ServerSettings,
 ): Effect.Effect<ServerSettings, ServerSettingsError> =>

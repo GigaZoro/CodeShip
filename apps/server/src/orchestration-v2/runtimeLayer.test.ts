@@ -14694,90 +14694,137 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("turns a restart's holds into the user's own when the resumed run fails", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
-      const eventSink = yield* EventSink.EventSinkV2;
-      const threadId = ThreadId.make("restart-resumed-run-fails");
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        createdBy: "user",
-        creationSource: "web",
-        commandId: CommandId.make(`${threadId}:create`),
-        threadId,
-        projectId: ProjectId.make(`${threadId}:project`),
-        title: "Resumed run fails",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: process.cwd(),
-      });
-      for (const [index, text] of ["Active", "Queued"].entries()) {
+  it.effect(
+    "gives a restart hold to network recovery when the resumed run loses its connection",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("restart-resumed-run-fails");
         yield* orchestrator.dispatch({
-          type: "message.dispatch",
+          type: "thread.create",
           createdBy: "user",
           creationSource: "web",
-          commandId: CommandId.make(`${threadId}:message:${index}`),
+          commandId: CommandId.make(`${threadId}:create`),
           threadId,
-          messageId: MessageId.make(`${threadId}:message:${index}`),
-          text,
-          attachments: [],
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Resumed run fails",
           modelSelection,
-          dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
         });
-      }
-      yield* recovery.reconcile("startup");
-      // The resume starts the cut run again, and its effect settles as the worker would.
-      const [cut] = (yield* orchestrator.getThreadProjection(threadId)).runs as [
-        OrchestrationV2Run,
-      ];
-      yield* continueRestartedRun({ threadId, sourceRunId: cut.id }).pipe(
-        Effect.provide(ServerSettings.layerTest()),
-      );
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`
+        for (const [index, text] of ["Active", "Queued"].entries()) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:message:${index}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:message:${index}`),
+            text,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
+          });
+        }
+        yield* recovery.reconcile("startup");
+        // The resume starts the cut run again, and its effect settles as the worker would.
+        const [cut] = (yield* orchestrator.getThreadProjection(threadId)).runs as [
+          OrchestrationV2Run,
+        ];
+        yield* continueRestartedRun({ threadId, sourceRunId: cut.id }).pipe(
+          Effect.provide(ServerSettings.layerTest()),
+        );
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
         UPDATE orchestration_v2_effect_outbox
         SET status = 'succeeded', completed_at = updated_at
         WHERE effect_id = ${`effect:restart-continuation:${cut.id}`}
       `;
-      const [active, queued] = (yield* orchestrator.getThreadProjection(threadId)).runs as [
-        OrchestrationV2Run,
-        OrchestrationV2Run,
-      ];
-      assert.equal(active.status, "starting");
-      assert.isTrue(queued.queueHeldByRestart);
-      const adopted = yield* eventSink
-        .stream({ threadId, afterSequence: yield* orchestrator.getThreadEventSequence(threadId) })
-        .pipe(
-          Stream.filter(
-            (stored) =>
-              stored.event.type === "run.updated" &&
-              stored.event.payload.id === queued.id &&
-              stored.event.payload.queueHeld === true &&
-              stored.event.payload.queueHeldByRestart === undefined,
-          ),
-          Stream.runHead,
-          Effect.forkScoped,
+        const [active, queued] = (yield* orchestrator.getThreadProjection(threadId)).runs as [
+          OrchestrationV2Run,
+          OrchestrationV2Run,
+        ];
+        assert.equal(active.status, "starting");
+        assert.isTrue(queued.queueHeldByRestart);
+        const adopted = yield* eventSink
+          .stream({ threadId, afterSequence: yield* orchestrator.getThreadEventSequence(threadId) })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "run.updated" &&
+                stored.event.payload.id === queued.id &&
+                stored.event.payload.queueHeld === true &&
+                stored.event.payload.queueHeldByRestart === undefined,
+            ),
+            Stream.runHead,
+            Effect.forkScoped,
+          );
+        yield* Effect.yieldNow;
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:transport-error`),
+              type: "turn-item.updated",
+              threadId,
+              runId: active.id,
+              nodeId: active.rootNodeId!,
+              providerInstanceId: active.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`${threadId}:transport-error`),
+                type: "error",
+                threadId,
+                runId: active.id,
+                nodeId: active.rootNodeId!,
+                providerThreadId: active.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 100,
+                status: "failed",
+                title: "Connection lost",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                failure: {
+                  class: "transport_error",
+                  message: "ENOTFOUND",
+                  code: null,
+                  retryable: true,
+                },
+              },
+            },
+            {
+              id: EventId.make(`${threadId}:failed`),
+              type: "run.updated",
+              threadId,
+              runId: active.id,
+              providerInstanceId: active.providerInstanceId,
+              occurredAt: now,
+              payload: { ...active, status: "failed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+        assert.isTrue(Option.isSome(yield* Fiber.join(adopted)));
+        const candidates = yield* projections.getNetworkRecoveryCandidates({
+          now,
+          since: DateTime.subtract(now, { hours: 24 }),
+        });
+        assert.isTrue(
+          candidates.some((candidate) => candidate.run.id === active.id && candidate.heldQueue),
+          "network recovery never takes the thread",
         );
-      yield* Effect.yieldNow;
-      const now = yield* DateTime.now;
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make(`${threadId}:failed`),
-            type: "run.updated",
-            threadId,
-            runId: active.id,
-            providerInstanceId: active.providerInstanceId,
-            occurredAt: now,
-            payload: { ...active, status: "failed", startedAt: now, completedAt: now },
-          },
-        ],
-      });
-      assert.isTrue(Option.isSome(yield* Fiber.join(adopted)));
-    }),
+        const held = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === queued.id,
+        );
+        assert.equal(held?.queueHeldByFailure, active.id);
+      }),
   );
 
   it.effect.each([false, true])(
