@@ -1501,6 +1501,46 @@ it.effect(
     }),
 );
 
+it.effect("lets a worker launched by a fenced link report during its run", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("incident-fix:314:1");
+    const shell = {
+      ...McpToolAccessTestkit.liveThreadShell(threadId),
+      linkOrigin: { sessionId: "linked-session", label: "Linked machine", access: "auto" as const },
+    };
+    const { dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "auto",
+      launched: [],
+      callerThreads: [{ shell, attachments: [] }],
+    });
+    const report = { incidentId: 314, threadId, outcome: "fixed" as const };
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+    );
+    const replies = yield* toolkit.handle("t3_incident_fix_outcome", report).pipe(
+      Stream.unwrap,
+      Stream.runCollect,
+      Effect.provide(
+        Layer.merge(
+          dependencies,
+          Layer.mock(IncidentFixes.IncidentFixes)({
+            reportOutcome: (input, callerId) =>
+              Effect.sync(() => {
+                expect(input).toMatchObject(report);
+                expect(callerId).toBe(threadId);
+                return { pending: true };
+              }),
+          }),
+        ),
+      ),
+    );
+    expect(replies.at(-1)).toMatchObject({
+      isFailure: false,
+      result: { recorded: true, message: "Recorded. Checked when the worker’s run ends." },
+    });
+  }),
+);
+
 it.effect("a launch naming the work of an open thread returns that thread", () =>
   Effect.gen(function* () {
     const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];

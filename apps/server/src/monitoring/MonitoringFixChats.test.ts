@@ -27,6 +27,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -143,6 +145,12 @@ interface ExistingChat {
 
 interface Setup {
   readonly environmentId?: EnvironmentId;
+  readonly incidentWorker?: {
+    finished: boolean;
+    archived: number;
+    remoteHead: string;
+    fetchedHead: string;
+  };
   readonly existingProjects: ReadonlyArray<ProjectRecord>;
   /** Chats that already exist, such as one an earlier attempt of the same request started. */
   readonly existingChats?: ReadonlyArray<ExistingChat>;
@@ -169,12 +177,17 @@ const layerFor = (
     repositories = true,
     shells,
     environmentId = testEnvId,
+    incidentWorker,
   }: Setup,
   { launches, prepared }: Seen,
 ) =>
   Layer.merge(MonitoringFixChats.layer, ManualStepChats.layer).pipe(
     Layer.provideMerge(IncidentFixes.layer),
-    Layer.provide(Layer.mock(VcsProcess.VcsProcess)({})),
+    Layer.provideMerge(
+      Layer.mock(VcsProcess.VcsProcess)({
+        run: () => Effect.succeed({ exitCode: 0 } as VcsProcess.VcsProcessOutput),
+      }),
+    ),
     Layer.provide(
       Layer.mock(PeerLinks.PeerLinks)({
         list: Effect.succeed([
@@ -185,7 +198,7 @@ const layerFor = (
         ]),
       }),
     ),
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(environmentId),
       }),
@@ -221,7 +234,7 @@ const layerFor = (
         ensureScratchProject: Effect.succeed({ projectId: scratchProjectId }),
       }),
     ),
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mock(Project.ProjectService)({
         getById: (projectId) =>
           Effect.succeed(
@@ -232,8 +245,13 @@ const layerFor = (
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
     ),
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mock(ThreadManagement.ThreadManagementService)({
+        dispatch: () =>
+          Effect.sync(() => {
+            if (incidentWorker !== undefined) incidentWorker.archived++;
+            return { sequence: 1 } as never;
+          }),
         getThreadShell: (threadId) => {
           const existing =
             shells?.get(threadId) ?? existingChats.find((candidate) => candidate.id === threadId);
@@ -243,6 +261,9 @@ const layerFor = (
               : ({
                   ...existing,
                   status: existing.status ?? "idle",
+                  activeRunId: incidentWorker?.finished === false ? firstRunId : null,
+                  latestRunId: firstRunId,
+                  archivedAt: null,
                   settledOverride: existing.settledOverride ?? null,
                   settledAt: existing.settledAt ?? null,
                   deletedAt: existing.deletedAt ?? null,
@@ -257,6 +278,10 @@ const layerFor = (
           const existing =
             shells?.get(threadId) ?? existingChats.find((candidate) => candidate.id === threadId);
           return Effect.succeed({
+            runs:
+              incidentWorker === undefined
+                ? []
+                : [{ id: firstRunId, status: incidentWorker.finished ? "completed" : "running" }],
             messages:
               existing?.firstMessageId != null &&
               filter?.messageIds?.includes(existing.firstMessageId)
@@ -272,7 +297,7 @@ const layerFor = (
       }),
     ),
     // A repository's remote's default branch is main.
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
         statusDetailsLocal: (cwd) =>
           repositories === "unreadable"
@@ -285,7 +310,13 @@ const layerFor = (
                 }),
               )
             : Effect.succeed({ isRepo: repositories } as GitVcsDriver.GitStatusDetails),
-        resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
+        resolveCommit: () =>
+          Effect.sync(() => ({ commitSha: incidentWorker?.fetchedHead ?? "abc123" })),
+        fetchRemoteTrackingBranch: () =>
+          Effect.sync(() => {
+            if (incidentWorker !== undefined)
+              incidentWorker.fetchedHead = incidentWorker.remoteHead;
+          }),
         resolvePrimaryRemoteName: () => Effect.succeed("origin"),
         resolveDefaultBranchName: () => Effect.succeed("main"),
       }),
@@ -295,7 +326,10 @@ const layerFor = (
         launch: (request) =>
           Ref.update(launches, (seen) => [...seen, request]).pipe(
             Effect.as({
-              threadId: ThreadId.make("thread:fix"),
+              threadId:
+                incidentWorker !== undefined && request.threadId !== undefined
+                  ? request.threadId
+                  : ThreadId.make("thread:fix"),
               resumed: false,
             } as ThreadLaunch.ThreadLaunchResult),
           ),
@@ -373,6 +407,103 @@ describe("MonitoringFixChats", () => {
         ),
       );
     }),
+  );
+
+  it.effect.each(["advanced", "unchanged", "restart"] as const)(
+    "checks a live Monitoring worker’s outcome when it finishes (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const seen = {
+          launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+          prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+        };
+        const incidentWorker = {
+          finished: false,
+          archived: 0,
+          remoteHead: "1".repeat(40),
+          fetchedHead: "1".repeat(40),
+        };
+        const shells = new Map<ThreadId, ExistingChat>();
+        const incidentFix = {
+          environmentId: testEnvId,
+          incidentId: 9688,
+          disposition: "code" as const,
+          reproduced: true,
+        };
+        const setup = { existingProjects: [projectRecord(app, "App")], incidentWorker, shells };
+        yield* Effect.gen(function* () {
+          const claims = yield* IncidentFixes.IncidentFixes;
+          const monitoring = yield* MonitoringFixChats.MonitoringFixChats;
+          const { threadId } = yield* monitoring.start({ ...input, projectId: app, incidentFix });
+          const [launch] = yield* Ref.get(seen.launches);
+          expect(launch?.launchedFrom).toBeUndefined();
+          shells.set(threadId, {
+            id: threadId,
+            projectId: app,
+            firstMessageId: MessageId.make(threadId),
+            latestUserMessageAt: "2026-12-11T00:00:00.000Z",
+          });
+          const report = {
+            incidentId: incidentFix.incidentId,
+            threadId,
+            outcome: "fixed" as const,
+          };
+          expect(
+            (yield* claims.reportOutcome(report, ThreadId.make("unrelated")).pipe(Effect.flip))
+              .reason,
+          ).toBe("outcome-access");
+          yield* claims.reportOutcome(report, threadId);
+          expect(incidentWorker.archived).toBe(0);
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* sql`SELECT outcome, pending_outcome FROM incident_fix_attempts`).toEqual([
+            { outcome: "open", pending_outcome: "fixed" },
+          ]);
+          const complete = () => {
+            incidentWorker.finished = true;
+            if (scenario !== "unchanged") incidentWorker.remoteHead = "2".repeat(40);
+          };
+          const event = {
+            event: { type: "run.updated", threadId, payload: { status: "completed" } },
+          };
+          const runWorker = (service: typeof claims, events: Stream.Stream<never>) =>
+            service.runOutcomeWorker.pipe(
+              Effect.provideService(
+                EventSink.EventSinkV2,
+                EventSink.EventSinkV2.of({
+                  latestSequence: () => Effect.succeed(0),
+                  stream: () => events,
+                } as never),
+              ),
+            );
+          if (scenario === "restart") {
+            complete();
+            const restarted = yield* IncidentFixes.IncidentFixes.pipe(
+              Effect.provide(Layer.fresh(IncidentFixes.layer)),
+            );
+            yield* runWorker(restarted, Stream.empty);
+            yield* runWorker(restarted, Stream.empty);
+          } else {
+            yield* runWorker(
+              claims,
+              Stream.suspend(() => {
+                complete();
+                return Stream.succeed(event as never);
+              }),
+            );
+          }
+          expect(yield* sql`SELECT outcome, outcome_refusal FROM incident_fix_attempts`).toEqual([
+            scenario === "unchanged"
+              ? { outcome: "open", outcome_refusal: "main-unchanged" }
+              : { outcome: "fixed", outcome_refusal: null },
+          ]);
+          expect(incidentWorker.archived).toBe(scenario === "unchanged" ? 0 : 1);
+          if (scenario === "unchanged") {
+            expect((yield* claims.reportOutcome(report, threadId).pipe(Effect.flip)).reason).toBe(
+              "main-unchanged",
+            );
+          }
+        }).pipe(Effect.provide(layerFor(setup, seen).pipe(Layer.orDie)));
+      }),
   );
 
   it.effect.each([

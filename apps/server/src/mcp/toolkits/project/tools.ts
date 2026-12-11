@@ -335,12 +335,16 @@ const IncidentOccurrenceTool = Tool.make("t3_incident_record_occurrence", {
 const IncidentFixOutcomeTool = Tool.make("t3_incident_fix_outcome", {
   ...shared,
   description:
-    "The worker or its launching chat reports the outcome after all turns end. Report fixed only after the fix lands on origin’s default branch.",
+    "As the worker, report before your run ends. Your launching chat can also report. Checked once the run ends. Report fixed after landing on origin’s default branch.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     ...IncidentFixOutcome.fields,
   }),
-  success: Schema.Struct({ recorded: Schema.Literal(true) }),
+  success: Schema.Struct({
+    recorded: Schema.Literal(true),
+    message: Schema.String,
+    previousRefusal: Schema.optionalKey(Schema.String),
+  }),
   dependencies: [...shared.dependencies, IncidentFixes.IncidentFixes],
 }).annotate(Tool.Destructive, true);
 

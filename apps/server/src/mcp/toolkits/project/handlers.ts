@@ -1331,10 +1331,20 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       Effect.gen(function* () {
         const { caller } = yield* readCaller();
         const incidents = yield* IncidentFixes.IncidentFixes;
-        yield* incidents.reportOutcome(input, caller?.id).pipe(Effect.mapError(incidentFailure));
-        return { recorded: true as const };
+        const result = yield* incidents
+          .reportOutcome(input, caller?.id)
+          .pipe(Effect.mapError(incidentFailure));
+        return {
+          recorded: true as const,
+          message: result.pending
+            ? "Recorded. Checked when the worker’s run ends."
+            : "Outcome recorded.",
+          ...(result.previousRefusal === undefined
+            ? {}
+            : { previousRefusal: result.previousRefusal }),
+        };
       }),
-    { linkedAction: "report an incident fix outcome here" },
+    { linkedCallers: "thread-only", linkedAction: "report an incident fix outcome here" },
   ),
   t3_project_list: McpToolAccess.reads((input) =>
     Effect.gen(function* () {

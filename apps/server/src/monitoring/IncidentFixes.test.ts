@@ -116,6 +116,7 @@ const harness = () => {
             Layer.mock(Git.GitVcsDriver)({
               resolveDefaultBranchName: () => Effect.sync(() => branch),
               resolveCommit: () => Effect.sync(() => ({ commitSha: main })),
+              fetchRemoteTrackingBranch: () => Effect.void,
             }),
           ),
         ),
@@ -288,43 +289,59 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
     }),
   );
 
-  it.effect("rejects reports from a running worker before archive dispatch", () =>
+  it.effect("recovers an accepted retirement with the archive receipt time", () =>
     Effect.gen(function* () {
-      const { rebuild, start, advanceMain, refused } = harness();
+      const { rebuild, start, workers, archived } = harness();
       const input = { ...request, incidentId: 9714, reproduced: true };
       const claims = yield* rebuild;
       const worker = yield* claims.withClaim(input, projectId, start);
-      advanceMain();
-      refused.add(worker);
-      const error = yield* claims
-        .reportOutcome({ incidentId: input.incidentId, threadId: worker, outcome: "fixed" }, worker)
-        .pipe(Effect.flip);
-      expect(error.reason).toBe("unfinished-worker");
+      workers.set(worker, "completed");
+      archived.add(worker);
+      const sql = yield* SqlClient.SqlClient;
+      const commandId = `${worker}:retire:123`;
+      yield* sql`
+        UPDATE incident_fix_attempts SET retire_outcome = 'fixed', retire_command_id = ${commandId}
+        WHERE incident_id = ${input.incidentId}
+      `;
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+        VALUES (${commandId}, 'thread', ${worker}, ${createdAt}, 1, 'accepted')
+      `;
+      const restarted = yield* rebuild;
+      expect((yield* restarted.withClaim(input, projectId, start).pipe(Effect.flip)).reason).toBe(
+        "resolved",
+      );
+      expect(
+        yield* sql`SELECT outcome, finished_at FROM incident_fix_attempts WHERE incident_id = ${input.incidentId}`,
+      ).toEqual([{ outcome: "fixed", finished_at: createdAt }]);
     }),
   );
 
-  it.effect("clears the pending outcome when guarded retirement refuses", () =>
-    Effect.gen(function* () {
-      const { rebuild, start, workers, advanceMain, refused } = harness();
-      const input = { ...request, incidentId: 9715, reproduced: true };
-      const claims = yield* rebuild;
-      const worker = yield* claims.withClaim(input, projectId, start);
-      workers.set(worker, "completed");
-      advanceMain();
-      refused.add(worker);
-      expect(
-        (yield* claims
-          .reportOutcome(
-            { incidentId: input.incidentId, threadId: worker, outcome: "fixed" },
-            worker,
-          )
-          .pipe(Effect.flip)).reason,
-      ).toBe("retire-failed");
-      const sql = yield* SqlClient.SqlClient;
-      expect(
-        yield* sql`SELECT retire_outcome FROM incident_fix_attempts WHERE incident_id = ${input.incidentId}`,
-      ).toEqual([{ retire_outcome: null }]);
-    }),
+  it.effect(
+    "clears retirement state while keeping the report when guarded retirement refuses",
+    () =>
+      Effect.gen(function* () {
+        const { rebuild, start, workers, advanceMain, refused } = harness();
+        const input = { ...request, incidentId: 9715, reproduced: true };
+        const claims = yield* rebuild;
+        const worker = yield* claims.withClaim(input, projectId, start);
+        workers.set(worker, "completed");
+        advanceMain();
+        refused.add(worker);
+        expect(
+          (yield* claims
+            .reportOutcome(
+              { incidentId: input.incidentId, threadId: worker, outcome: "fixed" },
+              worker,
+            )
+            .pipe(Effect.flip)).reason,
+        ).toBe("retire-failed");
+        const sql = yield* SqlClient.SqlClient;
+        expect(
+          yield* sql`SELECT retire_outcome, pending_outcome FROM incident_fix_attempts WHERE incident_id = ${input.incidentId}`,
+        ).toEqual([{ retire_outcome: null, pending_outcome: "fixed" }]);
+      }),
   );
 
   it.effect("requires a worker or launcher and branch progress to report a fix", () =>

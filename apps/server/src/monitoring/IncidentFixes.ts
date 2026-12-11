@@ -24,6 +24,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import { forkParked } from "../serverActivation.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -50,7 +53,7 @@ export class IncidentFixError extends Schema.TaggedError<IncidentFixError>()("In
     "no-default-branch",
     "resolved",
     "retire-failed",
-    "unfinished-worker",
+    "fetch-failed",
     "outcome-access",
     "main-unchanged",
     "outcome-recorded",
@@ -81,12 +84,12 @@ export class IncidentFixError extends Schema.TaggedError<IncidentFixError>()("In
         return "The worker reported this incident fixed. A later occurrence can start a new attempt.";
       case "retire-failed":
         return "The previous incident worker could not be retired. Finish its active or queued work before retrying.";
-      case "unfinished-worker":
-        return "Wait for the incident worker’s active and queued runs to finish before reporting its outcome.";
+      case "fetch-failed":
+        return "Could not fetch origin to verify the fix. Check access to origin and report again.";
       case "outcome-access":
         return "Only the incident worker or the chat that launched it can report this outcome.";
       case "main-unchanged":
-        return "Report the fix after origin’s default branch advances beyond the attempt’s starting commit.";
+        return "The fetched default branch on origin must advance to a descendant of the attempt’s starting commit. Report again after the fix lands.";
       case "outcome-recorded":
         return `This attempt already ended as ${this.recordedOutcome}.`;
       case "unknown-project":
@@ -118,7 +121,11 @@ export class IncidentFixes extends Context.Service<
     readonly reportOutcome: (
       input: IncidentFixOutcome,
       callerId?: ThreadId,
-    ) => Effect.Effect<void, IncidentFixError>;
+    ) => Effect.Effect<
+      { readonly pending: boolean; readonly previousRefusal?: string },
+      IncidentFixError
+    >;
+    readonly runOutcomeWorker: Effect.Effect<void, never, EventSink.EventSinkV2>;
     readonly withClaim: <A, E, R>(
       input: IncidentFixRequest,
       projectId: ProjectId,
@@ -141,6 +148,8 @@ interface Attempt {
   readonly retire_command_id: string | null;
   readonly main_sha: string;
   readonly finished_at: string | null;
+  readonly pending_outcome: IncidentFixOutcome["outcome"] | null;
+  readonly outcome_refusal: IncidentFixError["reason"] | null;
 }
 
 interface IncidentRow {
@@ -153,7 +162,7 @@ interface IncidentRow {
 }
 
 export const incidentOutcomeInstructions =
-  "After the worker is idle, the chat that launched it can call t3_incident_fix_outcome with the incident and worker IDs. Report fixed only after the fix lands on origin’s default branch.";
+  "Before your run ends, call t3_incident_fix_outcome with your incident and worker IDs. Report fixed only after the fix lands on origin’s default branch. The server checks the outcome after your run ends.";
 
 const attemptIds = (incidentId: number, ordinal: number) => {
   const id = `incident-fix:${incidentId}:${ordinal}`;
@@ -201,7 +210,10 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const defaultHead = Effect.fn("IncidentFixes.defaultHead")(function* (projectId: ProjectId) {
+  const defaultHead = Effect.fn("IncidentFixes.defaultHead")(function* (
+    projectId: ProjectId,
+    refresh = false,
+  ) {
     const project = yield* projects.getById(projectId).pipe(Effect.mapError(unavailable));
     if (Option.isNone(project)) return yield* new IncidentFixError({ reason: "unknown-project" });
     const cwd = project.value.workspaceRoot;
@@ -209,6 +221,11 @@ const make = Effect.gen(function* () {
       .resolveDefaultBranchName(cwd, DEFAULT_REMOTE)
       .pipe(Effect.mapError(unavailable));
     if (branch === null) return yield* new IncidentFixError({ reason: "no-default-branch" });
+    if (refresh) {
+      yield* git
+        .fetchRemoteTrackingBranch({ cwd, remoteName: DEFAULT_REMOTE, remoteBranch: branch })
+        .pipe(Effect.mapError((cause) => new IncidentFixError({ reason: "fetch-failed", cause })));
+    }
     const { commitSha } = yield* git
       .resolveCommit({ cwd, revision: `refs/remotes/${DEFAULT_REMOTE}/${branch}` })
       .pipe(Effect.mapError(unavailable));
@@ -304,6 +321,29 @@ const make = Effect.gen(function* () {
     }));
   });
 
+  const acceptedArchiveTime = Effect.fn("IncidentFixes.acceptedArchiveTime")(function* (
+    commandId: string,
+  ) {
+    const [receipt] = yield* sql<{ readonly accepted_at: string }>`
+      SELECT accepted_at FROM orchestration_command_receipts
+      WHERE command_id = ${commandId} AND status = 'accepted'
+    `.pipe(Effect.mapError(unavailable));
+    return receipt?.accepted_at;
+  });
+
+  const finishAttempt = (
+    incidentId: number,
+    ordinal: number,
+    outcome: IncidentFixOutcome["outcome"],
+    finishedAt: string,
+  ) =>
+    sql`
+      UPDATE incident_fix_attempts
+      SET outcome = ${outcome}, finished_at = ${finishedAt}, retire_outcome = NULL,
+          retire_command_id = NULL, pending_outcome = NULL, outcome_refusal = NULL
+      WHERE incident_id = ${incidentId} AND ordinal = ${ordinal} AND outcome = 'open'
+    `.pipe(Effect.mapError(unavailable), Effect.asVoid);
+
   const finish = Effect.fn("IncidentFixes.finish")(function* (
     incidentId: number,
     attempt: Attempt,
@@ -311,6 +351,7 @@ const make = Effect.gen(function* () {
     outcome: IncidentFixOutcome["outcome"],
   ) {
     const ids = attemptIds(incidentId, attempt.ordinal);
+    let acceptedAt;
     if (thread !== null && thread.deletedAt === null) {
       const commandId = CommandId.make(`${ids.commandId}:retire:${yield* Random.nextInt}`);
       yield* sql`
@@ -339,36 +380,104 @@ const make = Effect.gen(function* () {
           ),
           Effect.mapError((cause) => new IncidentFixError({ reason: "retire-failed", cause })),
         );
+      acceptedAt = yield* acceptedArchiveTime(commandId);
     }
-    const now = DateTime.formatIso(yield* DateTime.now);
-    yield* sql`
-      UPDATE incident_fix_attempts SET outcome = ${outcome}, finished_at = ${now}, retire_outcome = NULL, retire_command_id = NULL
-      WHERE incident_id = ${incidentId} AND ordinal = ${attempt.ordinal} AND outcome = 'open'
-    `.pipe(Effect.mapError(unavailable));
+    yield* finishAttempt(
+      incidentId,
+      attempt.ordinal,
+      outcome,
+      acceptedAt ?? DateTime.formatIso(yield* DateTime.now),
+    );
   });
 
   const latestAttempt = Effect.fn("IncidentFixes.latestAttempt")(function* (incidentId: number) {
     const [latest] = yield* sql<Attempt>`
-      SELECT ordinal, project_id, main_sha, outcome, finished_at, retire_outcome, retire_command_id FROM incident_fix_attempts
+      SELECT * FROM incident_fix_attempts
       WHERE incident_id = ${incidentId} ORDER BY ordinal DESC LIMIT 1
     `.pipe(Effect.mapError(unavailable));
     return latest;
   });
 
-  const acceptedRetirement = Effect.fn("IncidentFixes.acceptedRetirement")(function* (
+  const recoverRetirement = Effect.fn("IncidentFixes.recoverRetirement")(function* (
+    incidentId: number,
     attempt: Attempt,
   ) {
     if (attempt.retire_command_id === null || attempt.retire_outcome === null) return undefined;
-    const [accepted] = yield* sql`
-      SELECT 1 FROM orchestration_command_receipts WHERE command_id = ${attempt.retire_command_id} AND status = 'accepted'
-    `.pipe(Effect.mapError(unavailable));
-    return accepted === undefined ? undefined : attempt.retire_outcome;
+    const finishedAt = yield* acceptedArchiveTime(attempt.retire_command_id);
+    if (finishedAt === undefined) return undefined;
+    const outcome = attempt.retire_outcome;
+    yield* finishAttempt(incidentId, attempt.ordinal, outcome, finishedAt);
+    return { outcome, finishedAt };
+  });
+
+  const verifyOutcome = Effect.fn("IncidentFixes.verifyOutcome")(function* (
+    attempt: Attempt,
+    outcome: IncidentFixOutcome["outcome"],
+    thread: OrchestrationV2ThreadShell,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    if (outcome === "fixed") {
+      const { commitSha, cwd } = yield* defaultHead(ProjectId.make(attempt.project_id), true);
+      const advanced = yield* isStrictAncestor(
+        (args) =>
+          vcs
+            .run({
+              operation: "IncidentFixes.verifyDefaultBranch",
+              command: "git",
+              cwd,
+              args,
+              allowNonZeroExit: true,
+            })
+            .pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("Could not verify incident fix branch progress", { cause }),
+              ),
+              Effect.orElseSucceed(() => null),
+            ),
+        attempt.main_sha,
+        commitSha,
+      );
+      if (!advanced) return yield* new IncidentFixError({ reason: "main-unchanged" });
+    }
+    if (outcome === "failed") {
+      const runId = thread.activeRunId ?? thread.latestRunId;
+      const run = runs.find((candidate) => candidate.id === runId);
+      if (
+        thread.lastErrorClass === "usage_limit" ||
+        run?.status === "interrupted" ||
+        run?.status === "cancelled"
+      ) {
+        return yield* new IncidentFixError({ reason: "worker-stopped" });
+      }
+    }
+  });
+
+  const applyOutcome = Effect.fn("IncidentFixes.applyOutcome")(function* (
+    incidentId: number,
+    attempt: Attempt,
+    thread: OrchestrationV2ThreadShell,
+    outcome: IncidentFixOutcome["outcome"],
+  ) {
+    const { runs } = yield* threads
+      .getThreadRecords(thread.id, ["runs"], { turnItemTypes: [] })
+      .pipe(Effect.mapError(unavailable));
+    if (runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status))) return false;
+    yield* verifyOutcome(attempt, outcome, thread, runs).pipe(
+      Effect.tapError((error) =>
+        sql`
+          UPDATE incident_fix_attempts SET outcome_refusal = ${error.reason}
+          WHERE incident_id = ${incidentId} AND ordinal = ${attempt.ordinal}
+        `.pipe(Effect.mapError(unavailable)),
+      ),
+    );
+    yield* finish(incidentId, attempt, thread, outcome);
+    return true;
   });
 
   const reportOutcome: IncidentFixes["Service"]["reportOutcome"] = Effect.fn(
     "IncidentFixes.reportOutcome",
   )(function* ({ incidentId, threadId, outcome }, callerId) {
-    yield* gate(
+    return yield* gate(
       String(incidentId),
       Effect.gen(function* () {
         const latest = yield* latestAttempt(incidentId);
@@ -383,56 +492,89 @@ const make = Effect.gen(function* () {
         ) {
           return yield* new IncidentFixError({ reason: "outcome-access" });
         }
-        if (latest.outcome === outcome) return;
-        if (latest.outcome !== "open")
+        const retired =
+          latest.outcome === "open" ? yield* recoverRetirement(incidentId, latest) : undefined;
+        const recorded = retired?.outcome ?? latest.outcome;
+        if (recorded === outcome) return { pending: false };
+        if (recorded !== "open")
           return yield* new IncidentFixError({
             reason: "outcome-recorded",
-            recordedOutcome: latest.outcome,
+            recordedOutcome: recorded,
           });
-        const { runs } = yield* threads
-          .getThreadRecords(threadId, ["runs"], { turnItemTypes: [] })
-          .pipe(Effect.mapError(unavailable));
-        if (runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status))) {
-          return yield* new IncidentFixError({ reason: "unfinished-worker" });
-        }
-        if (outcome === "fixed") {
-          const { commitSha, cwd } = yield* defaultHead(ProjectId.make(latest.project_id));
-          const advanced = yield* isStrictAncestor(
-            (args) =>
-              vcs
-                .run({
-                  operation: "IncidentFixes.verifyDefaultBranch",
-                  command: "git",
-                  cwd,
-                  args,
-                  allowNonZeroExit: true,
-                })
-                .pipe(
-                  Effect.tapError((cause) =>
-                    Effect.logWarning("Could not verify incident fix branch progress", { cause }),
-                  ),
-                  Effect.orElseSucceed(() => null),
-                ),
-            latest.main_sha,
-            commitSha,
-          );
-          if (!advanced) return yield* new IncidentFixError({ reason: "main-unchanged" });
-        }
-        if (outcome === "failed") {
-          const runId = thread.activeRunId ?? thread.latestRunId;
-          const run = runs.find((candidate) => candidate.id === runId);
-          if (
-            thread.lastErrorClass === "usage_limit" ||
-            run?.status === "interrupted" ||
-            run?.status === "cancelled"
-          ) {
-            return yield* new IncidentFixError({ reason: "worker-stopped" });
-          }
-        }
-        yield* finish(incidentId, latest, thread, outcome);
+
+        yield* sql`
+          UPDATE incident_fix_attempts SET pending_outcome = ${outcome}, outcome_refusal = NULL
+          WHERE incident_id = ${incidentId} AND ordinal = ${latest.ordinal}
+        `.pipe(Effect.mapError(unavailable));
+        const applied = yield* applyOutcome(incidentId, latest, thread, outcome);
+        return {
+          pending: !applied,
+          ...(latest.outcome_refusal === null
+            ? {}
+            : {
+                previousRefusal: new IncidentFixError({ reason: latest.outcome_refusal }).message,
+              }),
+        };
       }),
     );
   });
+
+  const applyPending = Effect.fn("IncidentFixes.applyPending")(function* (
+    incidentId: number,
+    expectedThreadId?: ThreadId,
+  ) {
+    yield* gate(
+      String(incidentId),
+      Effect.gen(function* () {
+        const attempt = yield* latestAttempt(incidentId);
+        if (attempt?.outcome !== "open") return;
+        const { threadId } = attemptIds(incidentId, attempt.ordinal);
+        if (expectedThreadId !== undefined && expectedThreadId !== threadId) return;
+        if ((yield* recoverRetirement(incidentId, attempt)) !== undefined) return;
+        if (attempt.pending_outcome === null || attempt.outcome_refusal !== null) return;
+        const thread = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+        if (thread !== null)
+          yield* applyOutcome(incidentId, attempt, thread, attempt.pending_outcome);
+      }),
+    ).pipe(
+      Effect.catchTags({
+        IncidentFixError: (error) =>
+          Effect.logWarning("Could not apply the reported incident outcome", {
+            incidentId,
+            reason: error.reason,
+            cause: error.cause,
+          }),
+      }),
+    );
+  });
+
+  const runOutcomeWorker = Effect.gen(function* () {
+    const events = yield* EventSink.EventSinkV2;
+    // Capture the cursor before recovery so a run ending during the sweep is still observed.
+    const cursor = yield* events.latestSequence();
+    const outstanding = yield* sql<{ readonly incident_id: number }>`
+      SELECT incident_id FROM incident_fix_attempts
+      WHERE outcome = 'open' AND (retire_command_id IS NOT NULL OR
+        (pending_outcome IS NOT NULL AND outcome_refusal IS NULL))
+    `;
+    yield* Effect.forEach(outstanding, ({ incident_id }) => applyPending(incident_id), {
+      discard: true,
+    });
+    yield* events.stream({ afterSequence: cursor, eventType: "run.updated" }).pipe(
+      Stream.runForEach(({ event }) => {
+        if (
+          event.type !== "run.updated" ||
+          !isOrchestrationV2TerminalRunStatus(event.payload.status)
+        )
+          return Effect.void;
+        const worker = /^incident-fix:(\d+):\d+$/.exec(event.threadId);
+        return worker === null ? Effect.void : applyPending(Number(worker[1]), event.threadId);
+      }),
+    );
+  }).pipe(
+    Effect.tapError((cause) => Effect.logWarning("Incident outcome worker stopped", { cause })),
+    Effect.ignore,
+  );
 
   const withClaim: IncidentFixes["Service"]["withClaim"] = Effect.fn("IncidentFixes.withClaim")(
     function* (input, projectId, use) {
@@ -477,15 +619,18 @@ const make = Effect.gen(function* () {
             const thread = yield* threads
               .getThreadShell(ids.threadId)
               .pipe(Effect.mapError(unavailable));
-            const retiredOutcome = yield* acceptedRetirement(latest);
-            if (thread === null) {
+            const retired = yield* recoverRetirement(incidentId, latest);
+            if (retired?.outcome === "fixed" && !(seen > Date.parse(retired.finishedAt))) {
+              return yield* new IncidentFixError({ reason: "resolved" });
+            }
+            if (retired === undefined && thread === null) {
               const [deleted] = yield* sql`
                 SELECT 1 FROM orchestration_v2_projection_threads
                 WHERE thread_id = ${ids.threadId} AND deleted_at IS NOT NULL
               `.pipe(Effect.mapError(unavailable));
               if (deleted === undefined) return yield* use({ ...ids, thread, run: null });
-              yield* finish(incidentId, latest, null, retiredOutcome ?? "abandoned");
-            } else {
+              yield* finish(incidentId, latest, null, "abandoned");
+            } else if (retired === undefined && thread !== null) {
               const runId = thread?.activeRunId ?? thread?.latestRunId ?? null;
               const closed =
                 thread !== null && (thread.deletedAt != null || thread.archivedAt != null);
@@ -503,21 +648,14 @@ const make = Effect.gen(function* () {
               const ended = run !== undefined && isOrchestrationV2TerminalRunStatus(run.status);
               const settledFailure =
                 thread?.settledAt != null && ended && run.status !== "completed";
-              if (!closed && !recurred && !settledFailure) {
+              if (latest.pending_outcome !== null || (!closed && !recurred && !settledFailure)) {
                 if (run === undefined) return yield* unavailable();
                 return yield* use({ ...ids, thread, run });
               }
               const failed =
                 recurred || (run?.status === "failed" && thread?.lastErrorClass !== "usage_limit");
-              yield* finish(
-                incidentId,
-                latest,
-                retiredOutcome === undefined ? thread : null,
-                retiredOutcome ?? (failed ? "failed" : "abandoned"),
-              );
+              yield* finish(incidentId, latest, thread, failed ? "failed" : "abandoned");
             }
-            if (retiredOutcome === "fixed")
-              return yield* new IncidentFixError({ reason: "resolved" });
           }
 
           const { commitSha } = yield* defaultHead(projectId);
@@ -546,7 +684,18 @@ const make = Effect.gen(function* () {
       );
     },
   );
-  return IncidentFixes.of({ recordOccurrence, fromEvidence, reportOutcome, withClaim });
+  return IncidentFixes.of({
+    recordOccurrence,
+    fromEvidence,
+    reportOutcome,
+    runOutcomeWorker,
+    withClaim,
+  });
 });
 
 export const layer = Layer.effect(IncidentFixes, make);
+
+export const layerStarted = Layer.effect(
+  IncidentFixes,
+  make.pipe(Effect.tap((service) => forkParked(service.runOutcomeWorker))),
+);

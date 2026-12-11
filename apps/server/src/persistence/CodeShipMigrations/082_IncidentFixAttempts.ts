@@ -36,6 +36,8 @@ export default Effect.gen(function* () {
       outcome TEXT NOT NULL DEFAULT 'open' CHECK (outcome IN ('open', 'fixed', 'failed', 'abandoned')),
       retire_outcome TEXT CHECK (retire_outcome IN ('fixed', 'failed', 'abandoned')),
       retire_command_id TEXT,
+      pending_outcome TEXT CHECK (pending_outcome IN ('fixed', 'failed', 'abandoned')),
+      outcome_refusal TEXT,
       finished_at TEXT,
       PRIMARY KEY (incident_id, ordinal)
     ) WITHOUT ROWID

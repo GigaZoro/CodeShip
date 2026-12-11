@@ -194,8 +194,8 @@ export const actsAsCaller = <P, A, E, R>(
 export const writes = <P, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
   options?: {
-    /** Whether a linked caller may make it, as for uploads its own sends need. */
-    readonly linkedCallers?: "allowed";
+    /** Thread-only callers must pass the handler's own authorization for the record they change. */
+    readonly linkedCallers?: "allowed" | "thread-only";
     readonly linkedAction?: string;
   },
 ) =>
@@ -203,9 +203,13 @@ export const writes = <P, A, E, R>(
     (params: P) =>
       orchestratingCaller.pipe(
         Effect.tap((caller) =>
-          options?.linkedCallers === "allowed"
+          options?.linkedCallers === "allowed" ||
+          (options?.linkedCallers === "thread-only" && caller.caller !== undefined)
             ? Effect.void
-            : assertNotLinked(caller, options?.linkedAction ?? "change this environment's state"),
+            : assertNotLinked(
+                caller,
+                options?.linkedAction ?? "change this environment's scheduled tasks",
+              ),
         ),
         Effect.flatMap(() => handle(params)),
       ),
