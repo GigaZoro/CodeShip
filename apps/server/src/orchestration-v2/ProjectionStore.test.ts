@@ -2539,6 +2539,42 @@ it.effect(
         910,
       );
       const malformedMerge = yield* create("deleted:pr-malformed-merged-copy");
+      // Nor does one whose optional fields break the contract.
+      yield* linkPullRequest(
+        yield* create("ready:pr-beside-invalid-merged-copy"),
+        2.3,
+        { state: "open" },
+        undefined,
+        911,
+      );
+      const invalidMerge = yield* create("deleted:pr-invalid-merged-copy");
+      yield* linkPullRequest(
+        invalidMerge,
+        6 * 60,
+        { state: "merged", mergedAt: iso(2) },
+        undefined,
+        911,
+      );
+      // With no sync up for merge after the last known block, it is ready from the block, not from
+      // a pass before it.
+      yield* linkPullRequest(
+        yield* create("ready:pr-dated-from-block"),
+        6 * 60,
+        { state: "open", syncedAt: iso(2) },
+        6 * 60,
+        912,
+      );
+      const laterBlock = yield* create("archived:pr-later-block");
+      yield* linkPullRequest(
+        laterBlock,
+        6 * 60,
+        { state: "open", checksState: "failing", syncedAt: iso(1.2) },
+        undefined,
+        912,
+      );
+      // A link whose dates do not parse may hide a block: its chat is passed over.
+      const undatedLink = yield* create("unreadable:link-date");
+      yield* linkPullRequest(undatedLink, 30, { state: "open" }, 30, 913);
       // Its own landing counts only from its own checkout, without moving elsewhere first.
       yield* landWithCommand(
         yield* reviewed("ready:own-landing-moved", 30),
@@ -2636,6 +2672,21 @@ it.effect(
       WHERE thread_id = ${malformedMerge.id}
     `;
       yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests[0].snapshot.checksState', 'unknown'),
+        deleted_at = ${iso(1)}
+      WHERE thread_id = ${invalidMerge.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads SET archived_at = ${iso(1)}
+      WHERE thread_id = ${laterBlock.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests[0].linkedAt', 'soon')
+      WHERE thread_id = ${undatedLink.id}
+    `;
+      yield* sql`
       UPDATE orchestration_v2_projection_subagents SET payload_json = '{}'
       WHERE thread_id = ${shapelessVeto.id} AND subagent_id LIKE '%:review:30'
     `;
@@ -2671,6 +2722,10 @@ it.effect(
         (yield* Effect.flip(store.hasChangeInFlight(shapelessVeto.id)))._tag,
         "ProjectionStoreSetupError",
       );
+      assert.equal(
+        (yield* Effect.flip(store.hasChangeInFlight(undatedLink.id)))._tag,
+        "ProjectionStoreSetupError",
+      );
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),
@@ -2697,13 +2752,15 @@ it.effect(
         ThreadId.make("ready:land-failed"),
         ThreadId.make("ready:rejection-then-approval"),
         ThreadId.make("ready:pr-recovered-stale-copy"),
+        ThreadId.make("ready:pr-beside-malformed-merged-copy"),
+        ThreadId.make("ready:pr-beside-invalid-merged-copy"),
         ThreadId.make("ready:pr-beside-archived-failing-copy"),
         ThreadId.make("ready:pr-beside-dismissed-failing-copy"),
         ThreadId.make("ready:pr-beside-settled-failing-copy"),
-        ThreadId.make("ready:pr-beside-malformed-merged-copy"),
         ThreadId.make("ready:pr-new-beside-old-failing"),
         ThreadId.make("ready:pr-block-cleared-copy"),
         ThreadId.make("ready:pr-stale-copy-after-block-cleared"),
+        ThreadId.make("ready:pr-dated-from-block"),
         ThreadId.make("ready:pr-ready-1m"),
       ]);
       // A reviewer may send back a change under way, ready or not; nothing else is under way.

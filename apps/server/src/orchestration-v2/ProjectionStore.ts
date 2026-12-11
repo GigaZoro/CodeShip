@@ -84,6 +84,11 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
 import { threadFolderKeyOf } from "@t3tools/contracts/threadFolders";
+import {
+  isPullRequestReadyToLand,
+  ThreadPullRequestLink,
+  type ThreadPullRequestSnapshot,
+} from "@t3tools/contracts/threadPullRequest";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { provenTaskResultReadsSql } from "./taskResultReadEvidence.ts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
@@ -1849,14 +1854,68 @@ export function applyToProjection(
 
 interface LandingCandidateRow {
   readonly thread_id: string;
-  readonly kind: "pull_request" | "review" | "unreadable";
+  readonly kind: "link" | "review" | "unreadable";
   readonly since: number;
-  /** For a pull request, whether it is up for merge and nothing newer says otherwise. */
-  readonly ready: number | null;
   readonly verdict: string | null;
   readonly part: number | null;
   readonly round: number | null;
+  /** For a link, one chat's copy of a pull request link, as JSON. */
+  readonly link: string | null;
+  readonly on_live_chat: number | null;
+  /** Whether PullRequestSyncReactor still refreshes the chat's links. */
+  readonly chat_syncs: number | null;
+  /** Whether the link is a candidate chat's own. */
+  readonly own: number | null;
 }
+
+const decodeLandingLink = Schema.decodeUnknownEffect(Schema.fromJsonString(ThreadPullRequestLink));
+const julianDay = (iso: string) => Date.parse(iso) / 86_400_000 + 2_440_587.5;
+
+interface LandingCopy {
+  readonly link: ThreadPullRequestLink;
+  readonly snapshot: ThreadPullRequestSnapshot;
+  readonly upForMerge: boolean;
+  readonly synced: number;
+  /** When a sync last found it not up for merge, kept after it recovers. */
+  readonly blocked: number | null;
+  readonly since: number;
+  readonly threadId: string;
+  readonly onLiveChat: boolean;
+  /** Whether PullRequestSyncReactor still refreshes it, so its failure still holds. */
+  readonly syncs: boolean;
+  readonly own: boolean;
+}
+
+class LandingCopyDateError extends Schema.TaggedError<LandingCopyDateError>()(
+  "LandingCopyDateError",
+  { date: Schema.String },
+) {}
+
+// IsoDateTime is any string, so a date that does not parse is caught here.
+const landingDay = (iso: string) => {
+  const day = julianDay(iso);
+  return Number.isFinite(day)
+    ? Effect.succeed(day)
+    : Effect.fail(new LandingCopyDateError({ date: iso }));
+};
+
+/** One chat's copy of a pull request link, or "unsynced" while it has no snapshot. */
+const decodeLandingCopy = Effect.fnUntraced(function* (json: string) {
+  const link = yield* decodeLandingLink(json);
+  const { snapshot } = link;
+  if (snapshot === null) return "unsynced" as const;
+  const linked = yield* landingDay(link.linkedAt);
+  const readySince = link.readySince === undefined ? null : yield* landingDay(link.readySince);
+  const copy: Omit<LandingCopy, "threadId" | "onLiveChat" | "syncs" | "own"> = {
+    link,
+    snapshot,
+    upForMerge: isPullRequestReadyToLand(snapshot),
+    synced: yield* landingDay(snapshot.syncedAt),
+    blocked: link.blockedAt === undefined ? null : yield* landingDay(link.blockedAt),
+    since: readySince ?? linked,
+  };
+  return copy;
+});
 
 interface LandingRow {
   readonly thread_id: string;
@@ -2020,6 +2079,9 @@ const shellIndexLineage = (row: {
 });
 
 const encodeIdList = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const encodeFirstReviewAt = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Number)),
+);
 // One page of the later models an account's model-scoped refusals are checked against.
 const LATER_MODELS_PAGE = 32;
 
@@ -11639,8 +11701,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
 
     // A change is in flight from its first review or open pull request until it lands, and ready
     // once it is approved or up for merge: its pull request merged, or a landing turn in its
-    // landing unit pushed it. Longest ready first. A pull request is up for merge by
-    // isPullRequestReadyToLand's rules, applied here in SQL. Given a thread, only that one's.
+    // landing unit pushed it. Longest ready first. Given a thread, only that one's.
     const landingStates = Effect.fnUntraced(function* (only: ThreadId | null) {
       const candidates = yield* sql<LandingCandidateRow>`
         WITH RECURSIVE checked AS MATERIALIZED (
@@ -11708,40 +11769,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           SELECT DISTINCT json_extract(link, '$.repository') AS repository FROM own_links
           WHERE json_type(link, '$.repository') = 'text'
         ),
-        pull_request_snapshots AS MATERIALIZED (
-          SELECT thread.thread_id,
-            json_extract(link.value, '$.host') AS host,
-            json_extract(link.value, '$.repository') AS repository,
-            json_extract(link.value, '$.number') AS number,
-            json_extract(link.value, '$.source') AS source,
-            json_extract(link.value, '$.snapshot.state') AS state,
-            json_extract(link.value, '$.snapshot.isDraft') AS draft,
-            julianday(json_extract(link.value, '$.snapshot.syncedAt')) AS synced,
-            julianday(json_extract(link.value, '$.blockedAt')) AS blocked,
+        -- Every chat's copies of links to a repository a live chat links, deleted chats' too, for
+        -- landingStates to decode and judge. The WHERE condition is the partial index of chats with
+        -- pull request links (CodeShip migration 79), so only those are read; JSON text holds a
+        -- quoted state verbatim, so a deleted chat without a merge stays unparsed.
+        pull_request_copies AS MATERIALIZED (
+          SELECT thread.thread_id, link.value AS link,
             thread.deleted_at IS NULL AS on_live_chat,
-            -- PullRequestSyncReactor still refreshes it: a link it no longer syncs keeps its last
-            -- snapshot forever, so it dates a block but cannot hold one.
             (
               thread.deleted_at IS NULL AND thread.archived_at IS NULL
               AND json_extract(thread.payload_json, '$.settledOverride') IS NOT 'settled'
               AND json_extract(thread.payload_json, '$.settledAt') IS NULL
-              AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-            ) AS syncs,
-            julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt'))) AS since,
-            (
-              json_extract(link.value, '$.snapshot.state') = 'open'
-              AND json_extract(link.value, '$.snapshot.isDraft') = 0
-              AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
-              AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'review-required'
-              AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'failing'
-              AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'pending'
-              AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
-              AND json_extract(link.value, '$.snapshot.rebaseRequired') IS NOT 1
-            ) AS up_for_merge
-          -- Every chat's links to a repository a live chat links count, deleted ones too, and an
-          -- unreadable chat or link is passed over. The first condition is the partial index of
-          -- chats with pull request links (CodeShip migration 79), so only those are read; JSON
-          -- text holds a quoted state verbatim, so a deleted chat without a merge stays unparsed.
+            ) AS chat_syncs,
+            thread.thread_id IN (SELECT thread_id FROM live) AS own
           FROM orchestration_v2_projection_threads AS thread
           CROSS JOIN json_each(
             CASE
@@ -11754,68 +11794,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ) AS link
           JOIN linked_repositories AS linked
             ON linked.repository = (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.repository') END)
-            -- A link that is no ThreadPullRequestLink with a snapshot proves no merge or block.
-            AND (CASE WHEN link.type = 'object' THEN
-              json_type(link.value, '$.host') = 'text'
-              AND json_type(link.value, '$.number') = 'integer' AND json_extract(link.value, '$.number') > 0
-              AND json_type(link.value, '$.url') = 'text'
-              AND json_extract(link.value, '$.source') IN ('manual', 'created', 'agent', 'stack', 'stack-dismissed')
-              AND julianday(json_extract(link.value, '$.linkedAt')) IS NOT NULL
-              AND (json_type(link.value, '$.readySince') IS NULL OR julianday(json_extract(link.value, '$.readySince')) IS NOT NULL)
-              AND (json_type(link.value, '$.blockedAt') IS NULL OR julianday(json_extract(link.value, '$.blockedAt')) IS NOT NULL)
-              AND json_type(link.value, '$.stack') IN ('object', 'null')
-              AND json_type(link.value, '$.snapshot') = 'object'
-              AND json_extract(link.value, '$.snapshot.state') IN ('open', 'closed', 'merged')
-              AND json_type(link.value, '$.snapshot.title') = 'text'
-              AND json_type(link.value, '$.snapshot.headBranch') = 'text'
-              AND json_type(link.value, '$.snapshot.baseBranch') = 'text'
-              AND json_type(link.value, '$.snapshot.isDraft') IN ('true', 'false')
-              AND json_type(link.value, '$.snapshot.updatedAt') IN ('text', 'null')
-              AND julianday(json_extract(link.value, '$.snapshot.syncedAt')) IS NOT NULL
-            END) IS 1
           WHERE CASE WHEN json_valid(thread.payload_json) THEN json_type(thread.payload_json, '$.pullRequests[0]') END IS NOT NULL
-        ),
-        -- A pull request is one change however many chats link it: a merge recorded on any of them,
-        -- deleted or not, landed it, and a later sync on a copy still synced that found it not up
-        -- for merge decides. A link no longer synced keeps its last failure, which proves nothing.
-        -- A live copy's last block counts after it recovers too, so the record of a block is not
-        -- lost when the copy that saw it is found up for merge again. A chat is as long ready as
-        -- its longest-ready pull request that is up for merge.
-        pull_request_evidence AS MATERIALIZED (
-          SELECT host, repository, number,
-            MAX(state = 'merged') AS merged,
-            MAX(CASE WHEN on_live_chat THEN CASE WHEN up_for_merge IS NOT 1 THEN synced ELSE blocked END END) AS blocked_synced,
-            MAX(CASE WHEN syncs AND up_for_merge IS NOT 1 THEN synced END) AS blocked_now
-          FROM pull_request_snapshots
-          GROUP BY host, repository, number
-        ),
-        -- A copy that missed a block another live copy saw keeps a stale readySince: the current
-        -- ready period starts after the last block, at a copy's own start when that is later, else
-        -- at the first sync that found it up for merge again.
-        linked_open_pull_requests AS MATERIALIZED (
-          SELECT own.thread_id,
-            CASE WHEN evidence.blocked_synced >= own.since
-              THEN COALESCE((
-                SELECT MIN(CASE WHEN copy.since > evidence.blocked_synced THEN copy.since ELSE copy.synced END)
-                FROM pull_request_snapshots AS copy
-                WHERE copy.host = own.host AND copy.repository = own.repository AND copy.number = own.number
-                  AND copy.on_live_chat AND copy.up_for_merge = 1 AND copy.synced > evidence.blocked_synced
-              ), own.synced)
-              ELSE own.since
-            END AS since,
-            (own.up_for_merge = 1 AND COALESCE(evidence.blocked_now > own.synced, 0) = 0) AS ready
-          FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
-          LEFT JOIN pull_request_evidence AS evidence
-            ON evidence.host = own.host AND evidence.repository = own.repository AND evidence.number = own.number
-          WHERE own.source IS NOT 'stack-dismissed' AND own.state = 'open' AND own.draft = 0
-            AND evidence.merged IS NOT 1
-        ),
-        open_pull_requests AS (
-          SELECT thread_id, 'pull_request' AS kind,
-            COALESCE(MIN(CASE WHEN ready = 1 THEN since END), MIN(since)) AS since,
-            MAX(ready) AS ready, NULL AS verdict, NULL AS part, NULL AS round
-          FROM linked_open_pull_requests
-          GROUP BY thread_id
         ),
         -- A chat with an open pull request is ready when that pull request is, whatever was reviewed.
         -- A review still in progress, failed or interrupted is dated by its last update and holds its
@@ -11824,7 +11803,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         reviews AS (
           SELECT review.thread_id, 'review' AS kind,
             julianday(CASE WHEN review.status = 'completed' THEN review.completed_at ELSE review.updated_at END) AS since,
-            NULL AS ready, review.verdict, review.part, review.round
+            review.verdict, review.part, review.round
           FROM subagents AS review
           WHERE review.is_review
             AND (
@@ -11883,9 +11862,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND julianday(COALESCE(json_extract(own.link, '$.snapshot.mergedAt'), json_extract(own.link, '$.snapshot.syncedAt'))) >= julianday(review.completed_at)
             )
         )
-        SELECT * FROM open_pull_requests UNION ALL SELECT * FROM reviews
+        SELECT thread_id, 'link' AS kind, NULL AS since, NULL AS verdict, NULL AS part, NULL AS round,
+          link, on_live_chat, chat_syncs, own
+        FROM pull_request_copies
         UNION ALL
-        SELECT thread_id, 'unreadable', NULL, NULL, NULL, NULL, NULL FROM checked WHERE NOT readable
+        SELECT thread_id, kind, since, verdict, part, round, NULL, NULL, NULL, NULL FROM reviews
+        UNION ALL
+        SELECT thread_id, 'unreadable', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+        FROM checked WHERE NOT readable
       `;
       for (const row of candidates) {
         if (row.kind !== "unreadable") continue;
@@ -11896,17 +11880,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       const reviews = candidates
         .filter((row) => row.kind === "review")
         .toSorted((a, b) => a.since - b.since);
-      const reviewedThreadIds = [...new Set(reviews.map((row) => row.thread_id))];
+      // Each reviewed chat's first review: a landing before it landed none of its reviews.
+      const firstReviewAt: Record<string, number> = {};
+      for (const row of reviews) firstReviewAt[row.thread_id] ??= row.since;
       // A chat with its own checkout lands through the chats above it in its project, as
       // RepoCapWakeQueue.landingChainOf climbs; landsReviewedChange decides which runs landed it.
       const landings =
         reviews.length === 0
           ? []
           : yield* sql<LandingRow>`
-              WITH RECURSIVE unit(thread_id, member_id, depth) AS (
-                SELECT value, value, 0 FROM json_each(${encodeIdList(reviewedThreadIds)})
+              WITH RECURSIVE unit(thread_id, member_id, depth, cutoff) AS (
+                SELECT key, key, 0, value FROM json_each(${encodeFirstReviewAt(firstReviewAt)})
                 UNION ALL
-                SELECT unit.thread_id, parent.thread_id, unit.depth + 1
+                SELECT unit.thread_id, parent.thread_id, unit.depth + 1, unit.cutoff
                 FROM unit
                 JOIN orchestration_v2_projection_threads AS child ON child.thread_id = unit.member_id
                 JOIN orchestration_v2_projection_threads AS parent
@@ -11923,7 +11909,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 FROM command_runs
                 WHERE thread_id IN (SELECT member_id FROM unit)
                   AND exit_code = 0 AND command LIKE '%landing-turn%'
-                  AND julianday(ended_at) > ${reviews[0]!.since}
+                  AND julianday(ended_at) > (SELECT MIN(cutoff) FROM unit WHERE member_id = command_runs.thread_id)
                 UNION ALL
                 SELECT thread_id, 'shell', json_extract(payload_json, '$.input'), julianday(updated_at), NULL
                 FROM orchestration_v2_projection_turn_items
@@ -11934,7 +11920,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     THEN json_extract(payload_json, '$.exitCode') = 0
                       AND json_extract(payload_json, '$.input') LIKE '%landing-turn%'
                   END)
-                  AND julianday(updated_at) > ${reviews[0]!.since}
+                  AND julianday(updated_at) > (
+                    SELECT MIN(cutoff) FROM unit
+                    WHERE member_id = orchestration_v2_projection_turn_items.thread_id
+                  )
                 UNION ALL
                 SELECT member.thread_id, 'merge', NULL,
                   julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt'))),
@@ -11962,14 +11951,107 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Math.max(landedAt.get(landing.thread_id) ?? -Infinity, landing.at),
         );
       }
+      // Across every chat, one unreadable chat must not cost the others their place in line; asked
+      // about one chat, its read failing is the answer.
+      const readOrPassOver = <A, E>(threadId: string, read: Effect.Effect<A, E>) =>
+        only !== null
+          ? read
+          : read.pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("orchestration-v2.projection.landing-candidate-unreadable", {
+                  threadId,
+                  cause,
+                }),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+      const unreadable = new Set<string>();
       const readySince = new Map<string, number>();
       const inFlight = new Set<string>();
       const ready = (threadId: string, since: number) =>
         readySince.set(threadId, Math.min(readySince.get(threadId) ?? Infinity, since));
+      // A pull request is one change however many chats link it: a merge on any copy, deleted chats'
+      // too, landed it, and a later failing sync of a copy still synced holds it. A copy no longer
+      // synced keeps its last failure, which dates a block but cannot hold one; a copy that is no
+      // valid link proves nothing.
+      const copiesByPullRequest = new Map<string, Array<LandingCopy>>();
       for (const row of candidates) {
-        if (row.kind !== "pull_request") continue;
-        inFlight.add(row.thread_id);
-        if (row.ready === 1) ready(row.thread_id, row.since);
+        if (row.kind !== "link" || row.link === null) continue;
+        const own = row.own === 1;
+        if (own && unreadable.has(row.thread_id)) continue;
+        const read = decodeLandingCopy(row.link);
+        const copy = yield* own
+          ? readOrPassOver(row.thread_id, read)
+          : read.pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("orchestration-v2.projection.landing-evidence-unreadable", {
+                  threadId: row.thread_id,
+                  cause,
+                }),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+        if (copy === null) {
+          // A candidate whose own link cannot be read may hide its veto.
+          if (own) unreadable.add(row.thread_id);
+          continue;
+        }
+        if (copy === "unsynced") continue;
+        const key = `${copy.link.host}\u0000${copy.link.repository}\u0000${copy.link.number}`;
+        const group = copiesByPullRequest.get(key) ?? [];
+        copiesByPullRequest.set(key, group);
+        group.push({
+          ...copy,
+          threadId: row.thread_id,
+          onLiveChat: row.on_live_chat === 1,
+          syncs: row.chat_syncs === 1 && copy.link.source !== "stack-dismissed",
+          own,
+        });
+      }
+      for (const group of copiesByPullRequest.values()) {
+        if (group.some((copy) => copy.snapshot.state === "merged")) continue;
+        let blockedSynced: number | null = null;
+        let blockedNow: number | null = null;
+        for (const copy of group) {
+          const block = copy.upForMerge ? copy.blocked : copy.synced;
+          if (copy.onLiveChat && block !== null) {
+            blockedSynced = Math.max(blockedSynced ?? block, block);
+          }
+          if (copy.syncs && !copy.upForMerge) {
+            blockedNow = Math.max(blockedNow ?? copy.synced, copy.synced);
+          }
+        }
+        // A copy that missed a block another live copy saw keeps a stale readySince: the current
+        // ready period starts after the last block, at a copy's own start when that is later, else
+        // at the first sync that found it up for merge again, and never before the block.
+        let recovered = Infinity;
+        if (blockedSynced !== null) {
+          for (const copy of group) {
+            if (!copy.onLiveChat || !copy.upForMerge || copy.synced <= blockedSynced) continue;
+            recovered = Math.min(recovered, copy.since > blockedSynced ? copy.since : copy.synced);
+          }
+        }
+        for (const copy of group) {
+          if (
+            !copy.own ||
+            unreadable.has(copy.threadId) ||
+            copy.link.source === "stack-dismissed" ||
+            copy.snapshot.state !== "open" ||
+            copy.snapshot.isDraft
+          ) {
+            continue;
+          }
+          inFlight.add(copy.threadId);
+          if (!copy.upForMerge || (blockedNow !== null && blockedNow > copy.synced)) continue;
+          ready(
+            copy.threadId,
+            blockedSynced === null || blockedSynced < copy.since
+              ? copy.since
+              : recovered === Infinity
+                ? blockedSynced
+                : recovered,
+          );
+        }
       }
       // The reviewers of one round judge the same change: the round approves only when every one of
       // them recorded an approval, whichever finished last, and a later round or part overrules it.
@@ -12019,21 +12101,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         SELECT thread_id, payload_json FROM orchestration_v2_projection_subagents
         WHERE thread_id IN (SELECT value FROM json_each(${inFlightIds}))
       `;
-      // Across every chat, one unreadable chat must not cost the others their place in line; asked
-      // about one chat, its read failing is the answer.
-      const readOrPassOver = <A, E>(threadId: string, read: Effect.Effect<A, E>) =>
-        only !== null
-          ? read
-          : read.pipe(
-              Effect.tapError((cause) =>
-                Effect.logWarning("orchestration-v2.projection.landing-candidate-unreadable", {
-                  threadId,
-                  cause,
-                }),
-              ),
-              Effect.orElseSucceed(() => null),
-            );
-      const unreadable = new Set<string>();
       for (const row of subagentRows) {
         if (unreadable.has(row.thread_id)) continue;
         const subagent = yield* readOrPassOver(

@@ -51,6 +51,8 @@ describe("invokesLandCommand", () => {
         "node .github/scripts/landing-turn.cjs land && node .github/scripts/landing-turn.cjs push abc123",
         "cd>/dev/null ../other-repo && node .github/scripts/landing-turn.cjs land",
         "node .github/scripts/landing-turn.cjs land>land.log",
+        "node .github/scripts/landing-turn.cjs land>cd",
+        "node .github/scripts/landing-turn.cjs land 2> pushd 1>&2",
       ].map(landsInPlace),
       [
         true,
@@ -67,6 +69,8 @@ describe("invokesLandCommand", () => {
         true,
         true,
         false,
+        true,
+        true,
         true,
       ],
     );

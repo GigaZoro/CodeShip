@@ -106,6 +106,7 @@ const landingSubcommands = (command: string): ReadonlyArray<string> => {
 
 const CHANGES_DIRECTORY =
   /(?:^|[\s;&|()<>{}])(?:cd|pushd|chdir|set-location|sl)(?=$|[\s;&|()<>{}])/i;
+const REDIRECTION = /\d*(?:&>>?|<<?|>>?)&?\s*[^\s;&|()<>{}]+/g;
 
 /**
  * Whether a command lands the HEAD of the directory it started in: it changes directory nowhere
@@ -114,5 +115,6 @@ const CHANGES_DIRECTORY =
 export const landsInPlace = (command: string): boolean => {
   // `push <commit>` lands the commit it names, whatever the checkout holds.
   if (!landingSubcommands(command).some((subcommand) => subcommand !== "push")) return false;
-  return !CHANGES_DIRECTORY.test(scriptWords(command));
+  // A redirection's target is a file, not a command word: `land>cd` writes to a file named cd.
+  return !CHANGES_DIRECTORY.test(scriptWords(command).replace(REDIRECTION, " "));
 };
