@@ -649,7 +649,7 @@ export type MonitoringFixOutcomeResult = typeof MonitoringFixOutcomeResult.Type;
 
 export const IncidentFixRequest = Schema.Struct({
   incidentId: PositiveInt,
-  environmentId: EnvironmentId,
+  environmentId: EnvironmentId.check(Schema.isMaxLength(200)),
   disposition: Schema.Literals(["code", "tracking"]),
   lastSeenAt: Schema.optional(IsoDateTime),
   reproduced: Schema.optional(Schema.Boolean),
@@ -658,13 +658,20 @@ export type IncidentFixRequest = typeof IncidentFixRequest.Type;
 
 export const IncidentOccurrence = Schema.Struct({
   incidentFix: IncidentFixRequest,
-  projectId: ProjectId,
-  threadId: ThreadId,
+  projectId: ProjectId.check(Schema.isMaxLength(200)),
+  threadId: ThreadId.check(Schema.isMaxLength(200)),
   code: MonitoringFindingCode,
   receiptId: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
   observedAt: IsoDateTime,
 });
 export type IncidentOccurrence = typeof IncidentOccurrence.Type;
+
+export const IncidentFixOutcome = Schema.Struct({
+  incidentId: PositiveInt,
+  threadId: ThreadId.check(Schema.isMaxLength(200)),
+  outcome: Schema.Literals(["fixed", "failed", "abandoned"]),
+});
+export type IncidentFixOutcome = typeof IncidentFixOutcome.Type;
 
 /**
  * Starts a chat that traces one weak point to its root cause and fixes it. The chats are this

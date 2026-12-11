@@ -631,6 +631,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
   archivedAt: Schema.NullOr(Schema.DateTimeUtc),
+  incidentFixRetired: Schema.optionalKey(Schema.Literal(true)),
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -4063,6 +4064,9 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
+    /** Retire an observed worker only while its latest run is unchanged and terminal. */
+    expectedLatestRunId: Schema.optional(Schema.NullOr(RunId)),
+    retireIncidentFix: Schema.optional(Schema.Literal(true)),
     /** Refuse while a message someone sent waits in the queue, as settle does, instead of cancelling it. */
     onlyIfNoQueuedMessage: Schema.optional(Schema.Boolean),
   }),

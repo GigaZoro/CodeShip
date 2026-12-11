@@ -7,6 +7,7 @@ export default Effect.gen(function* () {
     CREATE TABLE monitoring_incidents (
       incident_id INTEGER PRIMARY KEY,
       project_id TEXT NOT NULL,
+      owner_environment_id TEXT NOT NULL,
       disposition TEXT NOT NULL CHECK (disposition IN ('code', 'tracking')),
       reproduced INTEGER NOT NULL CHECK (reproduced IN (0, 1)),
       last_seen_at TEXT NOT NULL
@@ -31,12 +32,14 @@ export default Effect.gen(function* () {
       ordinal INTEGER NOT NULL,
       project_id TEXT NOT NULL,
       main_sha TEXT NOT NULL,
-      failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+      outcome TEXT NOT NULL DEFAULT 'open' CHECK (outcome IN ('open', 'fixed', 'failed', 'abandoned')),
+      retire_outcome TEXT CHECK (retire_outcome IN ('fixed', 'failed', 'abandoned')),
+      finished_at TEXT,
       PRIMARY KEY (incident_id, ordinal)
     ) WITHOUT ROWID
   `;
   yield* sql`
     CREATE INDEX incident_fix_failures_by_head
-    ON incident_fix_attempts (incident_id, main_sha) WHERE failed = 1
+    ON incident_fix_attempts (incident_id, main_sha) WHERE outcome = 'failed'
   `;
 });

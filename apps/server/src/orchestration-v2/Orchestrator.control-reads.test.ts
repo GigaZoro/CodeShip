@@ -4530,3 +4530,52 @@ it.each([
     assert.isAtMost(reads.count, 2 * (size + size));
   },
 );
+
+it.effect("rejects stale retirement and refuses to reopen a retired incident worker", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("incident-fix:314:1");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("incident-retire:create"),
+      threadId,
+      projectId: ProjectId.make("project:incident-retire"),
+      title: "Incident worker",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const archive = {
+      type: "thread.archive",
+      threadId,
+      retireIncidentFix: true,
+      onlyIfNoQueuedMessage: true,
+    } as const;
+    const stale = yield* orchestrator
+      .dispatch({
+        ...archive,
+        commandId: CommandId.make("incident-retire:stale"),
+        expectedLatestRunId: RunId.make("missing-run"),
+      })
+      .pipe(Effect.flip);
+    assert.instanceOf(stale, Orchestrator.OrchestratorDispatchError);
+    yield* orchestrator.dispatch({
+      ...archive,
+      commandId: CommandId.make("incident-retire:archive"),
+      expectedLatestRunId: null,
+    });
+    const reopen = yield* orchestrator
+      .dispatch({
+        type: "thread.unarchive",
+        commandId: CommandId.make("incident-retire:unarchive"),
+        threadId,
+      })
+      .pipe(Effect.flip);
+    assert.instanceOf(reopen, Orchestrator.OrchestratorDispatchError);
+    assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
+  }).pipe(Effect.provide(layerTest)),
+);

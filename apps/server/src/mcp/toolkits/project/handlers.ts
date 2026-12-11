@@ -1282,6 +1282,12 @@ const launchThread =
           );
     });
 
+const incidentFailure = (error: IncidentFixes.IncidentFixError) =>
+  new OrchestratorMcpFailure({
+    code: error.reason === "unavailable" ? "orchestration_error" : "invalid_request",
+    message: error.message,
+  });
+
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
   t3_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
@@ -1296,38 +1302,26 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         return yield* incidents
           .withClaim(incidentFix, input.projectId, (claim) => launchThread(modes)(input, claim))
           .pipe(
-            Effect.catchTags({
-              IncidentFixError: (error) =>
-                Effect.fail(
-                  new OrchestratorMcpFailure({
-                    code:
-                      error.reason === "unavailable" ? "orchestration_error" : "invalid_request",
-                    message: error.message,
-                  }),
-                ),
-            }),
+            Effect.mapError((error) =>
+              error._tag === "IncidentFixError" ? incidentFailure(error) : error,
+            ),
           );
       }),
     "stamped",
   ),
-  t3_incident_record_occurrence: McpToolAccess.writes(
-    (input) =>
-      Effect.gen(function* () {
-        const incidents = yield* IncidentFixes.IncidentFixes;
-        yield* incidents.recordOccurrence(input).pipe(
-          Effect.catchTags({
-            IncidentFixError: (error) =>
-              Effect.fail(
-                new OrchestratorMcpFailure({
-                  code: error.reason === "unavailable" ? "orchestration_error" : "invalid_request",
-                  message: error.message,
-                }),
-              ),
-          }),
-        );
-        return { recorded: true as const };
-      }),
-    { linkedCallers: "allowed" },
+  t3_incident_record_occurrence: McpToolAccess.writes((input) =>
+    Effect.gen(function* () {
+      const incidents = yield* IncidentFixes.IncidentFixes;
+      yield* incidents.recordOccurrence(input).pipe(Effect.mapError(incidentFailure));
+      return { recorded: true as const };
+    }),
+  ),
+  t3_incident_fix_outcome: McpToolAccess.writes((input) =>
+    Effect.gen(function* () {
+      const incidents = yield* IncidentFixes.IncidentFixes;
+      yield* incidents.reportOutcome(input).pipe(Effect.mapError(incidentFailure));
+      return { recorded: true as const };
+    }),
   ),
   t3_project_list: McpToolAccess.reads((input) =>
     Effect.gen(function* () {

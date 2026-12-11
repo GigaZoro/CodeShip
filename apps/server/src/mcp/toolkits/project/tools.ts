@@ -4,7 +4,11 @@ import {
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
 import { LinkedWorkflowSeat } from "@t3tools/contracts/providerWorkflow";
-import { IncidentFixRequest, IncidentOccurrence } from "@t3tools/contracts/monitoring";
+import {
+  IncidentFixOutcome,
+  IncidentFixRequest,
+  IncidentOccurrence,
+} from "@t3tools/contracts/monitoring";
 import {
   clampedPositiveInt,
   EnvironmentId,
@@ -303,12 +307,12 @@ const IncidentFixLaunchTool = Tool.make("t3_incident_fix_launch", {
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     incidentFix: IncidentFixRequest,
-    projectId: ProjectId,
+    projectId: ProjectId.check(Schema.isMaxLength(200)),
     title: ThreadLaunchTool.parametersSchema.fields.title,
     message: TrimmedNonEmptyString.check(Schema.isMaxLength(120000)),
     runtimeMode: ThreadLaunchTool.parametersSchema.fields.runtimeMode,
     interactionMode: ThreadLaunchTool.parametersSchema.fields.interactionMode,
-    workspaceStrategy: ThreadLaunchTool.parametersSchema.fields.workspaceStrategy,
+    workspaceStrategy: Schema.optional(LaunchWorkspaceStrategy),
   }),
   success: ThreadLaunchTool.successSchema,
   dependencies: [...threadLaunchDependencies, IncidentFixes.IncidentFixes],
@@ -328,10 +332,23 @@ const IncidentOccurrenceTool = Tool.make("t3_incident_record_occurrence", {
   dependencies: [...shared.dependencies, IncidentFixes.IncidentFixes],
 }).annotate(Tool.Destructive, false);
 
+const IncidentFixOutcomeTool = Tool.make("t3_incident_fix_outcome", {
+  ...shared,
+  description:
+    "Report the verified outcome for an incident worker after its work ends. Fixed means the fix landed.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    ...IncidentFixOutcome.fields,
+  }),
+  success: Schema.Struct({ recorded: Schema.Literal(true) }),
+  dependencies: [...shared.dependencies, IncidentFixes.IncidentFixes],
+}).annotate(Tool.Destructive, true);
+
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
   IncidentFixLaunchTool,
   IncidentOccurrenceTool,
+  IncidentFixOutcomeTool,
   ProjectListTool,
   ProjectReadTool,
   ProjectCreateTool,

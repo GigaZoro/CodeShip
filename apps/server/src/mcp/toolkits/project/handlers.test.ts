@@ -37,6 +37,7 @@ import { withIsolatedMachineChecks } from "../../../peer/MachinePlacement.testki
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -1347,7 +1348,11 @@ it.effect(
         runtimeModeCeiling: "auto",
         launched,
         callerRuns: [run],
-        launchShell: (shell) => ({ ...shell, activeRunId: runId }),
+        launchShell: (shell) => ({
+          ...shell,
+          activeRunId: runId,
+          settledAt: run.status === "failed" ? DateTime.makeUnsafe(0) : null,
+        }),
         onLaunch: () =>
           Deferred.succeed(openingLaunched, undefined).pipe(
             Effect.andThen(Deferred.await(releaseOpening)),
@@ -1385,6 +1390,7 @@ it.effect(
         Layer.provide(
           Layer.mock(GitVcsDriver.GitVcsDriver)({
             resolveCommit: () => Effect.succeed({ commitSha: "main-fix-base" }),
+            resolveDefaultBranchName: () => Effect.succeed("main"),
           }),
         ),
         Layer.provide(fixtures),

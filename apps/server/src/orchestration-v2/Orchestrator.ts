@@ -6422,7 +6422,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Artifact ${command.attachmentId} was not published by thread ${command.threadId}.`,
       });
     }
-    if (command.type === "thread.archive" && thread.archivedAt !== null) {
+    if (
+      command.type === "thread.archive" &&
+      thread.archivedAt !== null &&
+      command.retireIncidentFix !== true
+    ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -6430,10 +6434,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (command.type === "thread.archive") {
+      if (command.retireIncidentFix === true && !/^incident-fix:\d+:\d+$/.test(thread.id)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Only an incident fix worker can be retired.",
+        });
+      }
       // Archiving detaches the provider session, which would end a live turn as failed.
       // Archiving a parent stops and archives its side chats alongside it.
       if (options?.cascadeSideChat !== true) {
         const { runs } = yield* loadProjectionForCommand(command, ["runs"], { turnItemTypes: [] });
+        const latestRun = runs.at(-1);
+        if (
+          command.expectedLatestRunId !== undefined &&
+          ((latestRun?.id ?? null) !== command.expectedLatestRunId ||
+            runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status)))
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.threadId} changed or has unfinished work.`,
+          });
+        }
         const blocker = runs.some((run) => run.status === "starting" || run.status === "running")
           ? "is still running. Stop it before archiving."
           : command.onlyIfNoQueuedMessage === true &&
@@ -6458,6 +6481,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} has running delegated tasks. Wait for them or cancel them before archiving.`,
         });
       }
+    }
+    if (command.type === "thread.unarchive" && thread.incidentFixRetired === true) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This incident fix worker was retired.",
+      });
     }
     if (command.type === "thread.unarchive" && thread.archivedAt === null) {
       return yield* new OrchestratorDispatchError({
@@ -6913,6 +6943,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             archivedAt: now,
+            ...(command.retireIncidentFix === true ? { incidentFixRetired: true as const } : {}),
             titleRegeneration: null,
             organizeAfterRun: null,
             guestShare: null,
@@ -20300,7 +20331,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           yield* dispatchThreadMutation(
             {
-              ...command,
+              type: command.type,
               commandId: CommandId.make(`${command.commandId}:side-chat:${threadId}`),
               threadId,
             },

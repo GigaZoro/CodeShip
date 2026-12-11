@@ -139,6 +139,7 @@ interface ExistingChat {
 }
 
 interface Setup {
+  readonly environmentId?: EnvironmentId;
   readonly existingProjects: ReadonlyArray<ProjectRecord>;
   /** Chats that already exist, such as one an earlier attempt of the same request started. */
   readonly existingChats?: ReadonlyArray<ExistingChat>;
@@ -164,6 +165,7 @@ const layerFor = (
     projectFile,
     repositories = true,
     shells,
+    environmentId = testEnvId,
   }: Setup,
   { launches, prepared }: Seen,
 ) =>
@@ -171,7 +173,7 @@ const layerFor = (
     Layer.provideMerge(IncidentFixes.layer),
     Layer.provide(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
-        getEnvironmentId: Effect.succeed(testEnvId),
+        getEnvironmentId: Effect.succeed(environmentId),
       }),
     ),
     Layer.provide(
@@ -344,7 +346,7 @@ describe("MonitoringFixChats", () => {
           )
           .pipe(Effect.flip);
         if (!("commandId" in pending)) return yield* pending;
-        yield* service.start({ ...input, projectId: app });
+        yield* service.start({ ...input, projectId: app, threadIds: [input.threadIds[0]!] });
         const launches = yield* Ref.get(seen.launches);
         expect(launches).toHaveLength(1);
         expect(launches[0]).toMatchObject({
@@ -357,6 +359,113 @@ describe("MonitoringFixChats", () => {
         ),
       );
     }),
+  );
+
+  it.effect.each(["overview", "foreign", "mixed", "retry", "retry-empty"] as const)(
+    "applies incident evidence safely to a %s request",
+    (scenario) =>
+      Effect.gen(function* () {
+        const seen: Seen = {
+          launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+          prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+        };
+        const foreign = EnvironmentId.make("incident-owner");
+        const source = input.threadIds[0]!;
+        const setup: Setup = {
+          existingProjects: [projectRecord(app, "App"), projectRecord(site, "Site")],
+          ...(scenario === "retry" || scenario === "retry-empty"
+            ? {
+                existingChats: [
+                  {
+                    id: fixThreadId,
+                    projectId: app,
+                    latestUserMessageAt: scenario === "retry" ? "2026-11-19T12:05:00.000Z" : null,
+                    firstMessageId: scenario === "retry" ? fixMessageId : null,
+                  },
+                ],
+              }
+            : {}),
+        };
+        if (scenario === "foreign") {
+          yield* Effect.gen(function* () {
+            const owner = yield* IncidentFixes.IncidentFixes;
+            const incidentFix = {
+              environmentId: foreign,
+              incidentId: 9700,
+              disposition: "code" as const,
+            };
+            yield* owner.recordOccurrence({
+              incidentFix,
+              projectId: app,
+              threadId: source,
+              code: input.code,
+              receiptId: "receipt-1",
+              observedAt: "1970-01-01T00:00:00.000Z",
+            });
+            expect(
+              yield* owner.withClaim(incidentFix, app, ({ threadId }) => Effect.succeed(threadId)),
+            ).toBe("incident-fix:9700:1");
+          }).pipe(
+            Effect.provide(layerFor({ ...setup, environmentId: foreign }, seen).pipe(Layer.orDie)),
+          );
+        }
+        yield* Effect.gen(function* () {
+          const incidents = yield* IncidentFixes.IncidentFixes;
+          const service = yield* MonitoringFixChats.MonitoringFixChats;
+          const record = (threadId: ThreadId, incidentId: number) =>
+            incidents.recordOccurrence({
+              incidentFix: {
+                environmentId: scenario === "foreign" ? foreign : testEnvId,
+                incidentId,
+                disposition: "tracking" as const,
+              },
+              projectId: app,
+              threadId,
+              code: input.code,
+              receiptId: "receipt-1",
+              observedAt: "1970-01-01T00:00:00.000Z",
+            });
+          yield* record(source, 9700);
+          if (scenario === "overview") yield* record(input.threadIds[1]!, 9701);
+          const result = yield* (
+            scenario === "overview"
+              ? service.start({
+                  commandId: input.commandId,
+                  projectId: app,
+                  code: input.code,
+                  view: { since: "2026-11-01T00:00:00.000Z", until: "2026-12-01T00:00:00.000Z" },
+                })
+              : service.start({
+                  ...input,
+                  projectId: app,
+                  threadIds: scenario === "mixed" ? [source, input.threadIds[2]!] : [source],
+                })
+          ).pipe(Effect.result);
+          const launches = yield* Ref.get(seen.launches);
+          if (scenario === "foreign") {
+            expect(result).toMatchObject({
+              _tag: "Failure",
+              failure: { detail: expect.stringContaining(foreign) },
+            });
+            expect(launches).toHaveLength(0);
+          } else if (scenario === "retry") {
+            expect(result).toMatchObject({
+              _tag: "Success",
+              success: { threadId: fixThreadId, resumed: true },
+            });
+            expect(launches).toHaveLength(0);
+          } else if (scenario === "retry-empty") {
+            expect(result._tag).toBe("Success");
+            expect(launches).toHaveLength(1);
+            expect(launches[0]?.commandId).toBe(fixCommandId);
+          } else {
+            expect(result._tag).toBe("Success");
+            expect(launches).toHaveLength(1);
+            expect(launches[0]?.initialMessage?.text).toContain("AB#9700");
+            expect(launches[0]?.initialMessage?.text).not.toContain(source);
+          }
+        }).pipe(Effect.provide(layerFor(setup, seen).pipe(Layer.orDie)));
+      }),
   );
 
   it.effect("starts a chat that lists every chat with the weak point, most time lost first", () =>

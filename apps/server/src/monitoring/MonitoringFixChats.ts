@@ -238,7 +238,8 @@ function monitoringFixChatMessage(
   code: MonitoringFindingCode,
   hits: ReadonlyArray<Hit>,
   projectTitles: ReadonlyMap<ProjectId, string>,
-  previousFixThreadId?: ThreadId,
+  previousFixThreadId: ThreadId | undefined,
+  linkedIncidents: ReadonlyArray<number>,
 ): string {
   const text = WEAK_POINT_TEXT[code];
   const lostMs = hits.reduce((sum, hit) => sum + hit.wastedMs, 0);
@@ -248,6 +249,11 @@ function monitoringFixChatMessage(
     "",
     `Weak point: ${text.title}`,
     `What it means: ${text.definition}`,
+    ...(linkedIncidents.length === 0
+      ? []
+      : [
+          `Already tracked under ${linkedIncidents.map((id) => `AB#${id}`).join(", ")}. Investigate the unlinked chats below.`,
+        ]),
     ...(previousFixThreadId === undefined
       ? []
       : [
@@ -371,13 +377,17 @@ const make = Effect.gen(function* () {
         .findingScope({ ...input.view, findingCode: input.code })
         .pipe(Effect.mapError((error) => failure("launch-failed", error.message))),
   );
-  type ViewEvidence = Effect.Success<ReturnType<typeof loadView>>;
+  type StartEvidence = {
+    readonly view?: Effect.Success<ReturnType<typeof loadView>>;
+    readonly excluded?: ReadonlySet<ThreadId>;
+    readonly linkedIncidents?: ReadonlyArray<number>;
+  };
 
   const startWeakPoint = Effect.fn("MonitoringFixChats.startWeakPoint")(
     function* (
       input: MonitoringFixChatInput,
       claim: IncidentFixes.IncidentFixClaim | undefined,
-      viewEvidence: ViewEvidence | undefined,
+      evidence: StartEvidence,
     ) {
       const commandId = claim?.commandId ?? CommandId.make(`monitoring-fix:${input.commandId}`);
       const firstMessageId =
@@ -418,7 +428,7 @@ const make = Effect.gen(function* () {
       let chats: ReadonlyArray<MonitoringThreadSummary>;
       let viewSnapshot: MonitoringFixChatSnapshot | null = null;
       if ("view" in input) {
-        const scoped = viewEvidence ?? (yield* loadView(input));
+        const scoped = evidence.view ?? (yield* loadView(input));
         chats = scoped.examples;
         viewSnapshot = {
           hitChats: scoped.hitChats,
@@ -431,6 +441,7 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
       }
       const hits = chats
+        .filter((chat) => !evidence.excluded?.has(chat.threadId))
         .flatMap((chat): ReadonlyArray<Hit> => {
           const [finding, ...duplicates] = chat.findings.filter(
             (candidate) => candidate.code === input.code,
@@ -452,10 +463,14 @@ const make = Effect.gen(function* () {
       if (hits.length === 0) {
         return yield* failure(
           "no-chats",
-          "None of these chats still shows this weak point. Monitoring may have analyzed them again.",
+          evidence.linkedIncidents?.length
+            ? `These examples already belong to ${evidence.linkedIncidents.map((id) => `AB#${id}`).join(", ")}. Open the incident’s evidence chat to fix it.`
+            : "None of these chats still shows this weak point. Monitoring may have analyzed them again.",
         );
       }
-      const snapshot: MonitoringFixChatSnapshot = viewSnapshot ?? {
+      const snapshot: MonitoringFixChatSnapshot = (evidence.excluded?.size
+        ? null
+        : viewSnapshot) ?? {
         hitChats: hits.length,
         scopeChats: "threadIds" in input ? new Set(input.threadIds).size : null,
         wastedMs: hits.reduce((sum, hit) => sum + hit.wastedMs, 0),
@@ -482,7 +497,13 @@ const make = Effect.gen(function* () {
         firstMessageId,
         projectId,
         title: `Fix weak point: ${WEAK_POINT_TEXT[input.code].title}`,
-        text: monitoringFixChatMessage(input.code, hits, projectTitles, input.previousFixThreadId),
+        text: monitoringFixChatMessage(
+          input.code,
+          hits,
+          projectTitles,
+          input.previousFixThreadId,
+          evidence.linkedIncidents ?? [],
+        ),
         creationSource: input.creationSource ?? "web",
         workspace: "project-default",
       }).pipe(
@@ -501,12 +522,14 @@ const make = Effect.gen(function* () {
         threadId: launched.threadId,
         code: input.code,
         startedAt: DateTime.formatIso(yield* DateTime.now),
-        scope,
+        scope: evidence.excluded?.size
+          ? { threadIds: hits.map(({ chat }) => chat.threadId) }
+          : scope,
         snapshot,
       });
       return launched;
     },
-    (effect, input, _claim, _viewEvidence) =>
+    (effect, input, _claim, _evidence) =>
       effect.pipe(
         Effect.tapError((error) =>
           Effect.logWarning("Monitoring fix chat was not started", {
@@ -519,30 +542,58 @@ const make = Effect.gen(function* () {
 
   const start: MonitoringFixChats["Service"]["start"] = Effect.fn("MonitoringFixChats.start")(
     function* (input) {
-      const viewEvidence = "view" in input ? yield* loadView(input) : undefined;
+      const plainId = ThreadId.make(`monitoring-fix:${input.commandId}`);
+      const plain = yield* threads
+        .getThreadShell(plainId)
+        .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the chat.")));
+      if (plain !== null && plain.deletedAt === null) {
+        return yield* startWeakPoint(input, undefined, {});
+      }
+
+      const view =
+        "view" in input && input.incidentFix === undefined ? yield* loadView(input) : undefined;
       const threadIds =
         "threadIds" in input
-          ? input.threadIds
-          : (viewEvidence?.examples.map(({ threadId }) => threadId) ?? []);
-      const canonical = yield* incidents
-        .fromEvidence(threadIds, input.code)
-        .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
-      const incidentFix = canonical?.incidentFix ?? input.incidentFix;
-      return incidentFix === undefined
-        ? yield* startWeakPoint(input, undefined, viewEvidence)
-        : yield* incidents
-            .withClaim(incidentFix, canonical?.projectId ?? input.projectId, (claim) =>
-              startWeakPoint(
-                { ...input, projectId: canonical?.projectId ?? input.projectId },
-                claim,
-                viewEvidence,
-              ),
-            )
-            .pipe(
-              Effect.catchTags({
-                IncidentFixError: (error) => Effect.fail(failure("launch-failed", error.message)),
-              }),
-            );
+          ? [...new Set(input.threadIds)]
+          : (view?.examples.map(({ threadId }) => threadId) ?? []);
+      const links =
+        input.incidentFix === undefined
+          ? yield* incidents
+              .fromEvidence(threadIds, input.code)
+              .pipe(Effect.mapError((error) => failure("launch-failed", error.message)))
+          : [];
+      const excluded = new Set(links.map((link) => link.threadId));
+      const linkedIncidents = [...new Set(links.map((link) => link.incidentFix.incidentId))].sort(
+        (a, b) => a - b,
+      );
+      let selection;
+      if ("threadIds" in input && excluded.size > 0 && excluded.size === threadIds.length) {
+        selection = links[0];
+        if (linkedIncidents.length > 1) {
+          return yield* failure(
+            "launch-failed",
+            new IncidentFixes.IncidentFixError({ reason: "ambiguous" }).message,
+          );
+        }
+      }
+      const incidentFix = input.incidentFix ?? selection?.incidentFix;
+      if (incidentFix === undefined) {
+        return yield* startWeakPoint(input, undefined, {
+          ...(view === undefined ? {} : { view }),
+          excluded,
+          linkedIncidents,
+        });
+      }
+      const projectId = selection?.projectId ?? input.projectId;
+      return yield* incidents
+        .withClaim(incidentFix, projectId, (claim) =>
+          startWeakPoint({ ...input, projectId }, claim, {}),
+        )
+        .pipe(
+          Effect.catchTags({
+            IncidentFixError: (error) => Effect.fail(failure("launch-failed", error.message)),
+          }),
+        );
     },
   );
 
