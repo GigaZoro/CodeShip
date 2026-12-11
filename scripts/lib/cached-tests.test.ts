@@ -474,6 +474,8 @@ describe("cachedTestTasks", () => {
         expect(task.cache && task.cache.untrackedEnv).toEqual([
           "T3CODE_TEST_MAX_WORKERS",
           "T3_TEST_WINDOWS_RECEIPT",
+          "T3_TEST_WINDOWS_OUTLIERS",
+          "T3_TEST_WINDOWS_JOB_START",
           "TMP",
           "TEMP",
           "TMPDIR",
