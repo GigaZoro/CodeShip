@@ -30,8 +30,15 @@ Below the totals, on the web:
   days under 5 chats, **Rare** for low-volume codes, and vertical ticks on fix-chat dates). Select
   one to list only the chats it hit. **Fix root cause** starts a chat that reads
   the chats it hit, up to 20 that lost the most time, traces the weak point to its cause and fixes
-  it. The chat runs on the machine and in the project that lost the most time to it, and starts
-  the way a new chat there would, in a worktree when the project uses them. The button shows
+  it. An overview fix lists any linked incidents in its first message and investigates the
+  remaining chats. For a selection where every chat belongs to one incident, the button can
+  open that incident's existing worker or start one on its owning machine. If you're viewing its
+  evidence on another machine, Monitoring names the owner so you can open it there. Tracking-only
+  incidents and incidents paused after two failed workers show why a fix cannot start. If your
+  selection spans several incidents, open a chat for the incident you want to fix.
+  Replaced incident workers stay archived, and the current worker handles further fixes.
+  Other fix chats run on the machine and in the project that lost the most time, in a worktree
+  when the project uses them. The button shows
   only when that machine runs a version that can start these chats and your connection may start
   chats there. Expand **Fix chats** below the list to see chats started from this button across
   devices, with their start date, scope, live status, and an **Open chat** link. Choose **Not a
