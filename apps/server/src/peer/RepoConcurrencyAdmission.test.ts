@@ -1526,6 +1526,9 @@ describe("RepoConcurrencyAdmission.check", () => {
     () =>
       Effect.gen(function* () {
         const links = [makeLink(PEER_A_ID)];
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        let delay = false;
         const counts = {
           [FORK_ONLY_IDENTITY.canonicalKey]: 2,
           [UPSTREAM_ONLY_IDENTITY.canonicalKey]: 2,
@@ -1535,7 +1538,10 @@ describe("RepoConcurrencyAdmission.check", () => {
           options: { limit: 1 },
           peerLinks: links,
           onPeerCall: () =>
-            Effect.succeed({ capacity: { activeImplementationThreadsByRepo: counts } }),
+            (delay
+              ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)))
+              : Effect.void
+            ).pipe(Effect.as({ capacity: { activeImplementationThreadsByRepo: counts } })),
         });
         const warnings: unknown[] = [];
         const logger = Logger.make(({ message }) => {
@@ -1550,14 +1556,22 @@ describe("RepoConcurrencyAdmission.check", () => {
           yield* TestClock.adjust(Duration.minutes(10));
           yield* check;
           links[0] = makeLink(PEER_A_ID);
+          delay = true;
+          const older = yield* check.pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          delay = false;
+          yield* admission.check({ projectId: OTHER_PROJECT_ID });
+          yield* Deferred.succeed(release, undefined);
+          assert.equal((yield* Fiber.join(older)).activeCount, 2);
+          assert.deepEqual(warnings, [{ activeCount: 3, limit: 1, overshoot: 2 }]);
           for (const checkoutPath of ["/wt/fork-only", "/wt/upstream-only"]) {
             const result = yield* admission.check({ projectId: TARGET_PROJECT_ID, checkoutPath });
             assert.equal(result.activeCount, 2);
           }
           yield* admission.check({ projectId: OTHER_PROJECT_ID });
           assert.deepEqual(warnings, [
-            { activeCount: 2, limit: 1, overshoot: 1 },
             { activeCount: 3, limit: 1, overshoot: 2 },
+            { activeCount: 2, limit: 1, overshoot: 1 },
           ]);
         }).pipe(Effect.provide(Layer.merge(layer, Logger.layer([logger]))));
       }),
@@ -1724,76 +1738,199 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
-  it.effect(
-    "an older concurrent check's late probe outcome or peer listing does not replace a newer one",
-    () =>
+  it.effect.each([
+    { older: "full", newer: "full", gap: 1 },
+    { older: "lower", newer: "full", gap: 1 },
+    { older: "full", newer: "lower", gap: 1 },
+    { older: "definitive", newer: "full", gap: 1 },
+    { older: "transient", newer: "full", gap: 1 },
+    { older: "offline list", newer: "full", gap: 1 },
+    { older: "reachable list", newer: "full", gap: 1 },
+    { older: "empty list", newer: "full", gap: 1 },
+    { older: "lower", newer: "full", gap: 0 },
+    { older: "definitive", newer: "full", gap: 0 },
+    { older: "full", newer: "revoked", gap: 0 },
+    { older: "full", newer: "removed", gap: 0 },
+    { older: "full", newer: "replaced", gap: 0 },
+    { older: "reachable list", newer: "removed", gap: 0 },
+  ] as const)(
+    "a late $older decision respects the newer $newer observation ($gap ms apart)",
+    ({ older, newer, gap }) =>
       Effect.gen(function* () {
-        const stalled = yield* Deferred.make<never>();
-        const answer = (count: number) =>
-          Effect.succeedSome({
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const hold = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        const original = makeLink(PEER_A_ID);
+        const current =
+          newer === "replaced"
+            ? makeLink(PEER_A_ID, { linkedAt: DateTime.add(original.linkedAt, { seconds: 1 }) })
+            : original;
+        const answer = (count: number, id: string) =>
+          Effect.succeed({
             capacity: {
-              activeImplementationThreadsByRepo: { "github.com/gigazoro/codeship": count },
+              activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: count },
+              implementationSlotHoldersByRepo: {
+                [REPO_IDENTITY.canonicalKey]: [
+                  {
+                    threadId: ThreadId.make(id),
+                    title: id,
+                    reason: "active",
+                    createdAt: "",
+                    worktreePath: null,
+                  },
+                ],
+              },
             },
           });
-        type Probe = Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>;
-        const probes: Array<() => Probe> = [];
-        const lists: Array<() => Effect.Effect<ReadonlyArray<PeerLinkSummary>>> = [];
-        const releaseStored = yield* Deferred.make<void>();
+        const revoked = Effect.fail(
+          new OrchestratorMcpFailure({ code: "capability_denied", message: "revoked" }),
+        );
+        const offline = Effect.fail(
+          new OrchestratorMcpFailure({ code: "unreachable", message: "offline" }),
+        );
+        const stale =
+          older === "definitive"
+            ? revoked
+            : older === "transient"
+              ? offline
+              : answer(older === "full" ? 3 : 1, "thread:stale");
+        const count = newer === "removed" || newer === "revoked" ? 0 : newer === "lower" ? 2 : 3;
+        let phase: "older" | "newer" | "final" = "older";
         const layer = makeAdmissionLayer({
-          peerLinks: [makeLink(PEER_A_ID)],
-          onPeerList: () => lists.shift()?.() ?? Effect.succeed([makeLink(PEER_A_ID)]),
-          onStoredList: () => Deferred.await(releaseStored).pipe(Effect.as([])),
-          onPeerCallIfAvailable: () => probes.shift()?.() ?? Deferred.await(stalled),
+          options: { limit: 3 },
+          onPeerList: () => {
+            if (phase === "final")
+              return Effect.succeed([{ ...current, status: "unreachable" as const }]);
+            if (phase === "newer") return Effect.succeed(newer === "removed" ? [] : [current]);
+            if (older === "empty list") return hold.pipe(Effect.as([]));
+            if (older === "offline list" || older === "reachable list") {
+              return hold.pipe(
+                Effect.as([
+                  makeLink(PEER_A_ID, {
+                    status: older === "offline list" ? "unreachable" : "reachable",
+                  }),
+                ]),
+              );
+            }
+            return Effect.succeed([original]);
+          },
+          onPeerCall: () =>
+            phase === "older"
+              ? hold.pipe(Effect.andThen(stale))
+              : phase === "newer"
+                ? newer === "revoked"
+                  ? revoked
+                  : answer(count, "thread:winner")
+                : stale,
         });
-
         yield* Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
           const check = admission.check({ projectId: TARGET_PROJECT_ID });
-          const revoked = Effect.fail(
-            new OrchestratorMcpFailure({ code: "capability_denied", message: "revoked" }),
-          );
-          const countAfterRace = (
-            holdOlder: (release: Deferred.Deferred<void>) => void,
-            newer: Probe,
-          ) =>
-            Effect.gen(function* () {
-              const releaseOlder = yield* Deferred.make<void>();
-              holdOlder(releaseOlder);
-              const olderCheck = yield* check.pipe(Effect.forkChild);
-              yield* TestClock.adjust(Duration.millis(1));
-              probes.push(() => newer);
-              yield* check;
-              yield* Deferred.succeed(releaseOlder, undefined);
-              yield* Fiber.join(olderCheck);
-              const fiber = yield* check.pipe(Effect.forkChild);
-              yield* TestClock.adjust(Duration.millis(1500));
-              return (yield* Fiber.join(fiber)).activeCount;
-            });
-          const olderProbe = (older: Probe) => (release: Deferred.Deferred<void>) =>
-            probes.push(() => Deferred.await(release).pipe(Effect.andThen(older)));
-          const olderUnreachableListing = (release: Deferred.Deferred<void>) =>
-            lists.push(() =>
-              Deferred.await(release).pipe(
-                Effect.as([makeLink(PEER_A_ID, { status: "unreachable" })]),
-              ),
+          const first = yield* check.pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          if (gap) yield* TestClock.adjust(Duration.millis(gap));
+          phase = "newer";
+          const winner = yield* check;
+          phase = "final";
+          yield* Deferred.succeed(release, undefined);
+          const late = yield* Fiber.join(first);
+          const final = yield* check;
+          for (const [name, decision, expected] of [
+            ["newer", winner, count],
+            ["late", late, newer === "replaced" ? 0 : count],
+            ["final", final, count],
+          ] as const) {
+            assert.deepEqual(
+              [decision.activeCount, decision.allowed],
+              [expected, expected < 3],
+              name,
             );
-
-          assert.equal(yield* countAfterRace(olderProbe(answer(3)), answer(2)), 2);
-          assert.equal(yield* countAfterRace(olderProbe(revoked), answer(1)), 1);
-          assert.equal(yield* countAfterRace(olderProbe(answer(3)), revoked), 0);
-          assert.equal(yield* countAfterRace(olderUnreachableListing, answer(3)), 3);
-          const staleStatus = yield* admission.parkedImplementationSlots!.pipe(Effect.forkChild);
-          yield* TestClock.adjust(Duration.millis(1));
-          probes.push(() => answer(2));
-          yield* check;
-          yield* Deferred.succeed(releaseStored, undefined);
-          assert.deepEqual(yield* Fiber.join(staleStatus), []);
-          probes.push(() =>
-            Effect.fail(new OrchestratorMcpFailure({ code: "unreachable", message: "offline" })),
-          );
-          assert.equal((yield* check).activeCount, 2);
+            assert.deepEqual(
+              decision.breakdown[1]?.holders?.map((holder) => holder.threadId) ?? [],
+              expected ? ["thread:winner"] : [],
+              name,
+            );
+          }
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("a late success cannot refresh or count a parked winning answer", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const links = [makeLink(PEER_A_ID)];
+      let delay = true;
+      const layer = makeAdmissionLayer({
+        options: { limit: 3, probeTimeout: Duration.minutes(11) },
+        peerLinks: links,
+        onPeerCall: () =>
+          (delay
+            ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void
+          ).pipe(
+            Effect.as({
+              capacity: {
+                activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: delay ? 1 : 3 },
+              },
+            }),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const check = admission.check({ projectId: TARGET_PROJECT_ID });
+        const first = yield* check.pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        delay = false;
+        assert.isFalse((yield* check).allowed);
+        links[0] = makeLink(PEER_A_ID, { status: "unreachable" });
+        yield* TestClock.adjust(Duration.millis(599_999));
+        assert.isFalse((yield* check).allowed);
+        yield* TestClock.adjust(Duration.millis(1));
+        yield* Deferred.succeed(release, undefined);
+        const late = yield* Fiber.join(first);
+        assert.deepEqual(
+          [late.activeCount, late.allowed, late.breakdown[1]?.parkedCount],
+          [0, true, 3],
+        );
+        const [parked] = yield* admission.parkedImplementationSlots!;
+        assert.deepEqual([parked?.count, parked?.lastAnswerAgeMs], [3, 600_000]);
+        assert.isTrue((yield* check).allowed);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("a late stored listing cannot clear a newer capacity answer", () =>
+    Effect.gen(function* () {
+      const releaseStored = yield* Deferred.make<void>();
+      const links = [makeLink(PEER_A_ID)];
+      let count = 1;
+      const layer = makeAdmissionLayer({
+        peerLinks: links,
+        onStoredList: () => Deferred.await(releaseStored).pipe(Effect.as([])),
+        onPeerCall: () =>
+          Effect.succeed({
+            capacity: {
+              activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: count },
+            },
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const check = admission.check({ projectId: TARGET_PROJECT_ID });
+        yield* check;
+        const staleStatus = yield* admission.parkedImplementationSlots!.pipe(Effect.forkChild);
+        yield* TestClock.adjust(Duration.millis(1));
+        count = 2;
+        yield* check;
+        yield* Deferred.succeed(releaseStored, undefined);
+        assert.deepEqual(yield* Fiber.join(staleStatus), []);
+        links[0] = makeLink(PEER_A_ID, { status: "unreachable" });
+        assert.equal((yield* check).activeCount, 2);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it.effect("releases landed worktrees and names the remaining local and peer slot holders", () =>
