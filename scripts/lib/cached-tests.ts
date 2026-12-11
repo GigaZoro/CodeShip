@@ -270,6 +270,8 @@ const testEnv = [
   "VITEST*",
   "T3_TEST_*",
   "!T3_TEST_WINDOWS_RECEIPT",
+  "!T3_TEST_WINDOWS_OUTLIERS",
+  "!T3_TEST_WINDOWS_JOB_START",
 ];
 
 export function changedTestRuntime(
@@ -653,7 +655,7 @@ const SERVER_SHARD_WEIGHTS_RELATIVE = NodePath.join(
   "shardWeights.json",
 );
 
-function loadServerTestWeightsMs(root: string): ReadonlyMap<string, number> {
+export function loadServerTestWeightsMs(root: string): ReadonlyMap<string, number> {
   const raw = unlessAbsent(() =>
     NodeFS.readFileSync(NodePath.join(root, SERVER_SHARD_WEIGHTS_RELATIVE), "utf8"),
   );
@@ -969,7 +971,15 @@ export function cachedTestTasks(
               // Worker count (scripts/lib/test-workers.ts) and the step's isolated temp directory
               // reach tests without entering the cache key.
               untrackedEnv: changed
-                ? [testWorkersEnv, "T3_TEST_WINDOWS_RECEIPT", "TMP", "TEMP", "TMPDIR"]
+                ? [
+                    testWorkersEnv,
+                    "T3_TEST_WINDOWS_RECEIPT",
+                    "T3_TEST_WINDOWS_OUTLIERS",
+                    "T3_TEST_WINDOWS_JOB_START",
+                    "TMP",
+                    "TEMP",
+                    "TMPDIR",
+                  ]
                 : // Vite+'s untracked defaults lack it; see testEnv.
                   ["PSModulePath"],
             },

@@ -2,6 +2,7 @@
 // landing-turn.cjs runs this before pushing to main; CLI mode `windows-check.cjs <commit>` waits for a landed run (exit 0 pass/none, 3 otherwise).
 const { spawnSync } = require("node:child_process");
 const os = require("node:os");
+const { FAILED_OUTLIERS_TITLE, MINUTE_MS } = require("../../scripts/lib/windows-stall.ts");
 const { desktopPackagingChange } = require("./desktop-package-changes.cjs");
 const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } = require("./git-history.cjs");
 
@@ -140,6 +141,7 @@ const OUT_OF_REQUESTS = "GitHub allows this address no more requests before the 
 
 async function failuresOf(get, repository, run, observations) {
   const failures = [];
+  const failedOutliers = [];
   const read = async (path, what) => {
     try {
       const answer = await get(path);
@@ -193,6 +195,32 @@ async function failuresOf(get, repository, run, observations) {
           failures.push("Could not read the Windows landing observations.");
         }
       }
+      if (
+        annotation.title === FAILED_OUTLIERS_TITLE &&
+        annotation.annotation_level === "notice" &&
+        job.conclusion === "failure"
+      ) {
+        try {
+          const entries = JSON.parse(annotation.message);
+          if (Array.isArray(entries)) {
+            for (const { file, name, minute } of entries.filter((entry) => entry != null)) {
+              if (
+                typeof file === "string" &&
+                typeof name === "string" &&
+                Number.isInteger(minute) &&
+                minute >= 0 &&
+                minute <= FINISH_LIMIT_MS / MINUTE_MS
+              ) {
+                failedOutliers.push(
+                  `${job.name}: slow failed test at job minute ${minute}: ${file} :: ${name}`,
+                );
+              }
+            }
+          }
+        } catch {
+          failures.push("Could not read the Windows failed test outliers.");
+        }
+      }
       if (annotation.annotation_level !== "failure") continue;
       // GitHub files a job-level message, such as an exceeded time limit, under the path ".github".
       const where =
@@ -210,7 +238,7 @@ async function failuresOf(get, repository, run, observations) {
       }
     }
   }
-  return failures.slice(0, MAX_FAILURES);
+  return failures.concat(failedOutliers).slice(0, MAX_FAILURES);
 }
 
 /**

@@ -164,6 +164,25 @@ test("matrix fail-fast preserves the failing shard and structured check observat
   assert.ok(result.failures.every((failure) => !failure.includes("cancelled")));
 });
 
+test("a failed Windows check includes the job minute of a failed duration outlier", async () => {
+  const fixture = structuredClone(failedRun);
+  fixture.annotations[11].unshift({
+    annotation_level: "notice",
+    title: "Windows failed test outliers",
+    message: JSON.stringify([
+      { file: "apps/server/src/Slow.test.ts", name: "creates a worktree", minute: 7 },
+    ]),
+  });
+  const result = await waitForWindowsCheck(github(fixture));
+  assert.deepEqual(result.failures, [
+    'check:changed on Windows: step "Check the pushed commits" failed',
+    "apps/web/src/Preview.browser.test.tsx:858 AssertionError: expected 2 to be 1",
+    "apps/server/src/Slow.test.ts:12 Test timed out in 5000ms",
+    "Process completed with exit code 1.",
+    "check:changed on Windows: slow failed test at job minute 7: apps/server/src/Slow.test.ts :: creates a worktree",
+  ]);
+});
+
 test("a failed run whose jobs or annotations GitHub does not answer reports what it could read", async () => {
   const failing = { status: "completed", conclusion: "failure" };
   const step = { name: "Check the pushed commits", conclusion: "failure" };

@@ -4059,6 +4059,7 @@ function cachedGroupFixture() {
     "scripts/lib/windows-landing.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
+    "scripts/lib/windows-stall.ts",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/git-history.cjs",
   ]) {
@@ -4170,6 +4171,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/windows-landing.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
+    "scripts/lib/windows-stall.ts",
     "scripts/lib/staged-test-cache.ts",
     "scripts/lib/erased-type-edit.ts",
     "scripts/lib/import-targets.ts",
@@ -5674,8 +5676,13 @@ it("invalidates a replay when a file read by the test changes", () => {
 
 it("resumes completed test tasks after another group fails", () => {
   using project = launcherFixture();
-  const testImport = `import { it } from "vite-plus/test";`;
-  project.write("a-quick.test.ts", `${testImport} it("quick", () => {});`);
+  const testImport = `import { writeFileSync } from "node:fs"; import { it } from "vite-plus/test";`;
+  const quickRan = NodePath.join(project.root, "node_modules", "quick.ran");
+  const retried = NodePath.join(project.root, "node_modules", "retry.ran");
+  project.write(
+    "a-quick.test.ts",
+    `${testImport} it("quick", () => writeFileSync(${JSON.stringify(quickRan)}, "ran"));`,
+  );
   const failing = "packages/example/z-failing.test.ts";
   NodeFS.mkdirSync(NodePath.join(project.root, "packages/example/node_modules"));
   project.write(
@@ -5685,15 +5692,20 @@ it("resumes completed test tasks after another group fails", () => {
   const args = ["--concurrency", "1"];
   const first = project.run("", "", project.source, args);
   expect(first.status, first.stdout + first.stderr).toBe(1);
-  expect(first.stdout).toContain("a-quick.test.ts (1 test)");
+  expect(NodeFS.readFileSync(quickRan, "utf8")).toBe("ran");
   expect(first.stdout).toContain("fixture failure");
   expect(first.stdout).toContain("FAIL  test (2 files)");
 
-  project.write(failing, `${testImport} it("passes", () => {});`);
+  NodeFS.unlinkSync(quickRan);
+  project.write(
+    failing,
+    `${testImport} it("passes", () => writeFileSync(${JSON.stringify(retried)}, "ran"));`,
+  );
   const repeat = project.run("", "", project.source, args);
   expect(repeat.status, repeat.stdout + repeat.stderr).toBe(0);
   expect(repeat.stdout).toMatch(/a-quick\.test\.ts.*cache hit, replaying/);
-  expect(repeat.stdout).toContain("z-failing.test.ts (1 test)");
+  expect(NodeFS.existsSync(quickRan)).toBe(false);
+  expect(NodeFS.readFileSync(retried, "utf8")).toBe("ran");
 });
 
 it("keeps test results when a concurrent check writes generated inputs", () => {
@@ -5842,10 +5854,11 @@ it.each([
   ],
 ])("reruns a test group that %s after a commit that leaves its files alone", (_, read) => {
   using project = cachedGroupFixture();
+  const ran = NodePath.join(project.root, "node_modules", "git-reader.ran");
   project.write(
     "fixture.test.ts",
     `import { execFileSync } from "node:child_process";
-    import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+    import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
     import { tmpdir } from "node:os";
     import { join, relative } from "node:path";
     import { it } from "vite-plus/test";
@@ -5855,6 +5868,7 @@ it.each([
       const other = realpathSync(mkdtempSync(join(tmpdir(), "reader-")));
       try {
         ${read};
+        writeFileSync(${JSON.stringify(ran)}, "ran");
       } finally {
         rmSync(other, { recursive: true, force: true });
       }
@@ -5862,12 +5876,14 @@ it.each([
   );
   const first = project.runCachedGroup("fixture.test.ts", project.head());
   expect(first.status, first.stdout + first.stderr).toBe(0);
+  expect(NodeFS.readFileSync(ran, "utf8")).toBe("ran");
+  NodeFS.unlinkSync(ran);
   project.write(project.source, "export const value = 2;\n");
   project.git("add", project.source);
   project.git("commit", "-m", "unread change");
   const next = project.runCachedGroup("fixture.test.ts", project.head());
   expect(next.status, next.stdout + next.stderr).toBe(0);
-  expect(next.stdout).toContain("fixture.test.ts");
+  expect(NodeFS.readFileSync(ran, "utf8")).toBe("ran");
   expect(next.stdout).not.toContain("cache hit, replaying");
 });
 

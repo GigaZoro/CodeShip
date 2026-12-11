@@ -14,8 +14,9 @@ import {
   type TestRunEndReason,
   type TestSpecification,
 } from "vite-plus/test/node";
-import { CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
+import { CHECKOUT_HEAD_ENV, loadServerTestWeightsMs, relativeTestPath } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
+import { testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
 
 export const SLOW_TEST_TIMEOUT_RATIO = 0.25;
@@ -558,6 +559,12 @@ async function runCachedTestGroup(args: string[]) {
   const active = new Map<string, string>();
   const finished = new Set<string>();
   const slowTests = new Map<string, SlowPassingTest>();
+  const outliersPath = allowExcluded ? process.env.T3_TEST_WINDOWS_OUTLIERS : undefined;
+  const jobStarted = Number(process.env.T3_TEST_WINDOWS_JOB_START);
+  const serverWeights =
+    outliersPath && Number.isFinite(jobStarted) ? loadServerTestWeightsMs(checkout) : undefined;
+  const serverPrefix = "apps/server/";
+  let outlierWriteFailed = false;
   let ambiguousModule: string | undefined;
   let completed = false;
   const member = (file: string) => requested.has(NodePath.resolve(file));
@@ -579,11 +586,36 @@ async function runCachedTestGroup(args: string[]) {
         ? test.module.relativeModuleId
         : relative;
     const key = JSON.stringify([test.project.name, file, test.id]);
+    const state = test.result().state;
+    const diagnostic = test.diagnostic();
+    if (outliersPath && serverWeights && file.startsWith(serverPrefix) && !outlierWriteFailed) {
+      // The shard timing data covers whole files. Using the full file duration avoids
+      // guessing how that time is divided among its tests.
+      const outlier = testDurationOutlier(
+        {
+          file,
+          name: test.fullName,
+          state,
+          startTime: diagnostic?.startTime,
+          durationMs: diagnostic?.duration,
+        },
+        serverWeights.get(file.slice(serverPrefix.length)),
+        jobStarted,
+      );
+      if (outlier) {
+        try {
+          NodeFS.appendFileSync(outliersPath, JSON.stringify(outlier) + "\n");
+        } catch {
+          outlierWriteFailed = true;
+          process.stderr.write("Windows diagnostics could not record test duration outliers.\n");
+        }
+      }
+    }
     const slow = classifySlowPassingTest({
-      state: test.result().state,
+      state,
       file,
       name: test.fullName,
-      durationMs: test.diagnostic()?.duration,
+      durationMs: diagnostic?.duration,
       timeoutMs: effectiveTestTimeoutMs(test.options.timeout, test.project.config.testTimeout),
     });
     if (slow !== undefined) slowTests.set(key, slow);
