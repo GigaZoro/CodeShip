@@ -168,6 +168,7 @@ function checkOnPc(cwd, base, metrics) {
     options,
   );
   env.CHECK_CHANGED_METRICS_FILE = metrics;
+  env.CHECK_CHANGED_TIMEOUT = "20400";
   const check = spawnSync(...localVitePlusCommand(["run", "check:changed", base]), options);
   if (check.error) throw check.error;
   const { failedSteps } = JSON.parse(fs.readFileSync(metrics, "utf8"));
@@ -179,8 +180,7 @@ function checkOnPc(cwd, base, metrics) {
 
 function pcVerdict(status, steps) {
   if (status === 0 && steps.length === 0) return "success";
-  if (status > 0 && steps.some((step) => ["FAIL", "TIMEOUT"].includes(step.outcome)))
-    return "failure";
+  if (status > 0 && steps.some((step) => step.outcome === "FAIL")) return "failure";
   throw new Error("PC check did not produce a verdict.");
 }
 

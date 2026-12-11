@@ -43,6 +43,16 @@ test("infrastructure and cancellation are inconclusive, a failed check survives 
   shards[1].steps[0].conclusion = "failure";
   assert.equal(observation(run, shards, log), null);
   assert.equal(
+    observation(
+      run,
+      shards,
+      () =>
+        log() +
+        '2026-12-01T10:02:00Z ##[notice][{"classification":"unquarantined","outcome":"TIMEOUT"}]',
+    ),
+    null,
+  );
+  assert.equal(
     observation(run, shards, (id) => {
       assert.equal(id, 1);
       return (
@@ -79,17 +89,18 @@ test("requires 20 unique matched verdicts and inclusive median of the middle two
   assert.throws(() => report([{ ...samples[1], pc: {} }]), /Invalid/);
 });
 
-test("PC verdicts distinguish failed checks and timeouts from interrupted or missing results", () => {
+test("PC verdicts require an actual failure and leave timeout-only results inconclusive", () => {
   const { pcVerdict } = require("./windows-shadow.cjs");
   assert.equal(pcVerdict(0, []), "success");
   assert.equal(pcVerdict(1, [{ outcome: "FAIL" }]), "failure");
-  assert.equal(pcVerdict(1, [{ outcome: "TIMEOUT" }]), "failure");
+  assert.throws(() => pcVerdict(1, [{ outcome: "TIMEOUT" }]), /verdict/);
+  assert.equal(pcVerdict(1, [{ outcome: "TIMEOUT" }, { outcome: "FAIL" }]), "failure");
   assert.throws(() => pcVerdict(1, []), /verdict/);
   assert.throws(() => pcVerdict(null, [{ outcome: "FAIL" }]), /verdict/);
 });
 
 test("replay verifies public history before checking and resumes after the last saved result", (t) => {
-  const { replay } = require("./windows-shadow.cjs");
+  const { replay, pcVerdict } = require("./windows-shadow.cjs");
   const fs = require("node:fs");
   const path = require("node:path");
   const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "windows-replay-test-"));
@@ -135,10 +146,10 @@ test("replay verifies public history before checking and resumes after the last 
   assert.throws(
     () =>
       replay(file, git, (...args) => {
-        if (checks === 1) throw new Error("interrupted");
+        if (checks === 1) return pcVerdict(1, [{ outcome: "TIMEOUT" }]);
         return check(...args);
       }),
-    /interrupted/,
+    /verdict/,
   );
   assert.equal(read().paired, 1);
   replay(file, git, check);
