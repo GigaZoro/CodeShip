@@ -104,7 +104,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
-import { invokesLandCommand, LANDING_UNIT_MAX_DEPTH, landsInPlace } from "../peer/LandCommand.ts";
+import { LANDING_UNIT_MAX_DEPTH, landsInPlace } from "../peer/LandCommand.ts";
 import { isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
@@ -1950,7 +1950,7 @@ interface LandingRow {
 // directory but starts in its own chat's checkout.
 const landsReviewedChange = (landing: LandingRow): boolean => {
   if (!landsInPlace(landing.command)) return false;
-  if (landing.cwd === null) return landing.depth === 0 && invokesLandCommand(landing.command);
+  if (landing.cwd === null) return landing.depth === 0;
   return (
     landing.reviewed_checkout !== null &&
     normalizeProjectPathForComparison(landing.cwd) ===
@@ -12017,12 +12017,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND (CASE WHEN json_valid(parent.payload_json) THEN json_extract(parent.payload_json, '$.projectId') END)
                     = json_extract(child.payload_json, '$.projectId')
               ),
+              -- The chat's task record outlives the runner's, which goes after a week or sooner
+              -- under its log budget; the run, while kept, dates the end exactly. A task completes
+              -- only on a clean exit.
+              command_task AS (
+                SELECT task.thread_id,
+                  CASE WHEN ${only === null ? sql`json_valid(task.payload_json)` : sql`1`}
+                    THEN json_extract(task.payload_json, '$.command.command') END AS command,
+                  CASE WHEN ${only === null ? sql`json_valid(task.payload_json)` : sql`1`}
+                    THEN json_extract(task.payload_json, '$.command.cwd') END AS cwd,
+                  COALESCE(julianday(run.ended_at), julianday(task.completed_at)) AS at
+                FROM orchestration_v2_projection_subagents AS task
+                LEFT JOIN command_runs AS run ON run.task_id = task.subagent_id
+                WHERE task.thread_id IN (SELECT member_id FROM unit)
+                  AND task.origin = 'app_owned' AND task.status = 'completed'
+              ),
               landing AS (
-                SELECT thread_id, 'command' AS kind, command, julianday(ended_at) AS at, cwd
-                FROM command_runs
-                WHERE thread_id IN (SELECT member_id FROM unit)
-                  AND exit_code = 0 AND command LIKE '%landing-turn%'
-                  AND julianday(ended_at) > (SELECT MIN(cutoff) FROM unit WHERE member_id = command_runs.thread_id)
+                SELECT thread_id, 'command' AS kind, command, at, cwd
+                FROM command_task
+                WHERE command LIKE '%landing-turn%' AND cwd IS NOT NULL
+                  AND at > (SELECT MIN(cutoff) FROM unit WHERE member_id = command_task.thread_id)
                 UNION ALL
                 SELECT thread_id, 'shell', json_extract(payload_json, '$.input'), julianday(updated_at), NULL
                 FROM orchestration_v2_projection_turn_items
@@ -12098,19 +12112,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           );
         }
       }
-      // The reviewers of one round judge the same change: the round approves only when every one of
-      // them recorded an approval, whichever finished last, and a later round or part overrules it.
-      // Ready from the first round since the last landing that approved and was not overruled. A
-      // review recorded without a round predates rounds and sorts first.
+      // A round approves only when each of its reviewers did, and a later round or part overrules
+      // it. Ready from the first approving, unoverruled round finished since the last landing; a
+      // round the landing split keeps its veto. A review without a round sorts first.
       const roundsByThread = new Map<
         string,
         Map<string, { part: number; round: number; approved: boolean; at: number }>
       >();
       for (const row of reviews) {
-        if (row.since <= (landedAt.get(row.thread_id) ?? -Infinity)) continue;
         const rounds = roundsByThread.get(row.thread_id) ?? new Map();
         roundsByThread.set(row.thread_id, rounds);
-        inFlight.add(row.thread_id);
         const recorded = row.part !== null && row.round !== null;
         const key = recorded ? `${row.part}:${row.round}` : `unrecorded:${rounds.size}`;
         const round = rounds.get(key) ?? {
@@ -12124,10 +12135,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         rounds.set(key, round);
       }
       for (const [threadId, rounds] of roundsByThread) {
+        const landing = landedAt.get(threadId) ?? -Infinity;
+        const ordered = [...rounds.values()]
+          .filter((round) => round.at > landing)
+          .toSorted((a, b) => a.part - b.part || a.round - b.round || a.at - b.at);
+        if (ordered.length === 0) continue;
+        inFlight.add(threadId);
         let since: number | null = null;
-        const ordered = [...rounds.values()].toSorted(
-          (a, b) => a.part - b.part || a.round - b.round || a.at - b.at,
-        );
         for (const round of ordered) since = round.approved ? (since ?? round.at) : null;
         if (since !== null) ready(threadId, since);
       }

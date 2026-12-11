@@ -2195,14 +2195,56 @@ it.effect(
         minutesAgo: number,
         exitCode: number,
         command = "node .github/scripts/landing-turn.cjs land",
-        cwd = thread.worktreePath,
-      ) =>
-        sql`
-        INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, exit_code, started_at, deadline_at, ended_at)
-        VALUES (${`task:${thread.id}:land`}, ${thread.id}, ${`run:${thread.id}:land`},
-          ${command}, ${cwd}, '/logs', 'exited',
-          ${exitCode}, ${iso(minutesAgo + 1)}, ${iso(minutesAgo - 60)}, ${iso(minutesAgo)})
-      `;
+        startedIn?: string | null,
+      ) => {
+        const cwd = startedIn ?? thread.worktreePath ?? "/projects/landing-readiness";
+        const nodeId = NodeId.make(`node:${thread.id}:land`);
+        // The chat learns of the end a little after the run records it.
+        const delivered = ago(minutesAgo - 0.5);
+        const status = exitCode === 0 ? "completed" : "failed";
+        return store
+          .apply({
+            id: EventId.make(`event:${thread.id}:land`),
+            type: "subagent.updated",
+            threadId: thread.id,
+            nodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: delivered,
+            payload: {
+              id: nodeId,
+              threadId: thread.id,
+              runId: null,
+              parentNodeId: NodeId.make(`node:${thread.id}:parent`),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              command: { command, cwd, logPath: "/logs/output.log", timeoutMinutes: 60 },
+              nativeTaskRef: null,
+              prompt: command,
+              title: "Land",
+              model: null,
+              status,
+              result: `Exited with code ${exitCode}.`,
+              startedAt: ago(minutesAgo + 1),
+              completedAt: delivered,
+              updatedAt: delivered,
+            },
+          })
+          .pipe(
+            Effect.andThen(
+              sql`
+              INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, exit_code, started_at, deadline_at, ended_at)
+              VALUES (${nodeId}, ${thread.id}, ${`run:${thread.id}:land`},
+                ${command}, ${cwd}, '/logs', 'exited',
+                ${exitCode}, ${iso(minutesAgo + 1)}, ${iso(minutesAgo - 60)}, ${iso(minutesAgo)})
+            `,
+            ),
+          );
+      };
       const landFromShell = (
         thread: Thread,
         minutesAgo: number,
@@ -2236,6 +2278,15 @@ it.effect(
       // Still under review: nothing is ready to land yet.
       yield* addReview(yield* create("not-ready:reviewing"), 5, "running");
       yield* landWithCommand(yield* reviewed("landed:command", 30), 10, 0);
+      // The runner prunes its record of a delivered command; the chat's task still proves it.
+      const prunedLanding = yield* reviewed("landed:command-record-pruned", 30);
+      yield* landWithCommand(prunedLanding, 10, 0);
+      yield* sql`DELETE FROM command_runs WHERE thread_id = ${prunedLanding.id}`;
+      // A landing between the reviewers of one round leaves that round's veto standing.
+      const splitRound = yield* create("not-ready:veto-split-by-landing");
+      yield* addReview(splitRound, 30, "completed", 30, "changes_required");
+      yield* landWithCommand(splitRound, 20, 0);
+      yield* addReview(splitRound, 10, "completed");
       yield* landFromShell(yield* reviewed("landed:shell", 30), 10);
       // Squash-merged on the host after its review: landed, though its chat is not settled yet.
       yield* linkPullRequest(yield* reviewed("landed:squash-merged", 30), 40, {
@@ -2894,6 +2945,8 @@ it.effect(
       assert.isFalse(yield* store.hasChangeInFlight(mergedAtApproval.id));
       assert.isFalse(yield* store.hasChangeInFlight(unsyncedLinkMerged.id));
       assert.isTrue(yield* store.hasChangeInFlight(dismissedMergedElsewhere.id));
+      assert.isFalse(yield* store.hasChangeInFlight(prunedLanding.id));
+      assert.isTrue(yield* store.hasChangeInFlight(splitRound.id));
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),
