@@ -258,10 +258,19 @@ describe("runMigrations", () => {
           [76, "ResetFalseApiCreditEntrypointExhaustion"],
           [77, "SubagentRunIndex"],
           [78, "WorktreeOwnership"],
-          [81, "IncidentFixAttempts"],
+          [82, "IncidentFixAttempts"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("adds the incident ledger after CodeShip migration 81", () =>
+    Effect.gen(function* () {
+      yield* runMigrations({ toCodeShipMigrationInclusive: 81 });
+      assert.deepEqual(yield* runMigrations({ toCodeShipMigrationInclusive: 82 }), [
+        [82, "IncidentFixAttempts"],
+      ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect("refuses to start when another migration took a V2 id", () =>
