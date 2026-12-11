@@ -49,16 +49,13 @@ export function selectStallSamples<Sample extends { at: number; wallGapMs: numbe
   outliers: readonly { startTime: number; durationMs: number }[],
   started: number,
 ) {
-  if (!outliers.length) {
-    return samples.filter(
-      ({ at }) => at >= started + 3 * MINUTE_MS && at < started + 11 * MINUTE_MS,
-    );
-  }
-  return samples.filter(({ at, wallGapMs }) =>
-    outliers.some(
-      ({ startTime, durationMs }) =>
-        at >= startTime - WINDOW_PADDING_MS &&
-        at - wallGapMs <= startTime + durationMs + WINDOW_PADDING_MS,
-    ),
+  return samples.filter(
+    ({ at, wallGapMs }) =>
+      (at >= started + 3 * MINUTE_MS && at < started + 11 * MINUTE_MS) ||
+      outliers.some(
+        ({ startTime, durationMs }) =>
+          at >= startTime - WINDOW_PADDING_MS &&
+          at - wallGapMs <= startTime + durationMs + WINDOW_PADDING_MS,
+      ),
   );
 }

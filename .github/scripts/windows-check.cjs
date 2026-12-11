@@ -141,6 +141,7 @@ const OUT_OF_REQUESTS = "GitHub allows this address no more requests before the 
 
 async function failuresOf(get, repository, run, observations) {
   const failures = [];
+  const failedOutliers = [];
   const read = async (path, what) => {
     try {
       const answer = await get(path);
@@ -210,7 +211,7 @@ async function failuresOf(get, repository, run, observations) {
                 minute >= 0 &&
                 minute <= FINISH_LIMIT_MS / MINUTE_MS
               ) {
-                failures.unshift(
+                failedOutliers.push(
                   `${job.name}: slow failed test at job minute ${minute}: ${file} :: ${name}`,
                 );
               }
@@ -237,7 +238,7 @@ async function failuresOf(get, repository, run, observations) {
       }
     }
   }
-  return failures.slice(0, MAX_FAILURES);
+  return failures.concat(failedOutliers).slice(0, MAX_FAILURES);
 }
 
 /**

@@ -56,6 +56,8 @@ if ($Mode -eq 'Sample') {
     $previousClock = 0
     $previousWall = UtcMs
     $previous = @{}
+    $previousProcessClock = 0
+    $previousProcessWall = $previousWall
     $previousDisk = $null
     $stopFile = Join-Path $directory 'stop'
     $writer = [IO.StreamWriter]::new((Join-Path $directory 'samples.jsonl'), $false)
@@ -75,6 +77,7 @@ if ($Mode -eq 'Sample') {
             } catch {
                 # A CIM timeout can be part of the stall. Keep recording clock gaps and retry next sample.
             }
+            $processSeconds = [Math]::Max(0.001, ($elapsed - $previousProcessClock) / 1000)
             $usage = foreach ($process in $processes) {
                 if ($process.ProcessId -eq 0) { continue }
                 $key = "$($process.ProcessId):$($process.CreationDate.Ticks)"
@@ -85,14 +88,13 @@ if ($Mode -eq 'Sample') {
                 $old = $previous[$key]
                 if (!$old) {
                     if ($previous.Count -eq 0 -or !$process.CreationDate -or
-                        ([DateTimeOffset]$process.CreationDate).ToUnixTimeMilliseconds() -lt $previousWall) { continue }
+                        ([DateTimeOffset]$process.CreationDate).ToUnixTimeMilliseconds() -lt $previousProcessWall) { continue }
                     $startedNames.Add($label)
                 }
-                $seconds = [Math]::Max(0.001, $clockGap / 1000)
                 [pscustomobject]@{
                     label = $label
-                    cpu = [Math]::Round(($cpu - $old.cpu) / 100000 / $seconds)
-                    io = [Math]::Round(($io - $old.io) / 1024 / $seconds)
+                    cpu = [Math]::Round(($cpu - $old.cpu) / 100000 / $processSeconds)
+                    io = [Math]::Round(($io - $old.io) / 1024 / $processSeconds)
                 }
             }
             $disk = Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" -Property DiskReadBytesPersec, DiskWriteBytesPersec -OperationTimeoutSec 4 -ErrorAction SilentlyContinue
@@ -113,7 +115,11 @@ if ($Mode -eq 'Sample') {
                 processCountersMissing = $processes.Count -eq 0
             }
             $writer.WriteLine(($row | ConvertTo-Json -Compress))
-            $previous = $current
+            if ($processes.Count -gt 0) {
+                $previous = $current
+                $previousProcessClock = $elapsed
+                $previousProcessWall = $at
+            }
             $previousDisk = $diskBytes
             $previousWall = $at
             $previousClock = $elapsed

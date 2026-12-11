@@ -73,7 +73,7 @@ function main(env) {
   const samples = readRecords(path.join(directory, "samples.jsonl"));
   const window = selectStallSamples(samples, outliers, started);
   console.log(
-    `Windows stall sampler · ${outliers.length ? "around duration outliers" : "job minutes 3–10"} · ${env.T3_WINDOWS_DIAGNOSTICS_CLOCK}`,
+    `Windows stall sampler · ${outliers.length ? "job minutes 3–10 and duration outlier windows" : "job minutes 3–10"} · ${env.T3_WINDOWS_DIAGNOSTICS_CLOCK}`,
   );
   if (fs.existsSync(path.join(directory, "sampler-error.txt"))) {
     console.log("Process sampling stopped after a Windows counter or file error.");
