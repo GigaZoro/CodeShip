@@ -1,5 +1,6 @@
 // Read existing landing dispatches. The PC may replay only commits already on public main.
 const { execFileSync, spawnSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -150,16 +151,47 @@ function report(samples) {
   };
 }
 
-function replay(file) {
-  if (os.platform() !== "win32" || os.hostname().toLowerCase() !== "zoro-pc")
-    throw new Error("Replay requires Zoro-PC.");
+function checkOnPc(cwd, base, metrics) {
+  const { localVitePlusCommand } = require("../../scripts/check-changed-command.ts");
+  const started = performance.now();
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      /^(path|pathext|systemroot|windir|comspec|temp|tmp|userprofile|appdata|localappdata|programfiles(\(x86\))?|programdata|programw6432|processor_architecture|number_of_processors|home|systemdrive|vp_home)$/i.test(
+        key,
+      ),
+    ),
+  );
+  const options = { cwd, env, stdio: "inherit", timeout: 360 * 60_000 };
+  execFileSync(...localVitePlusCommand(["install", "--frozen-lockfile"]), options);
+  execFileSync(
+    ...localVitePlusCommand(["run", "--filter", "@t3tools/desktop", "ensure:electron"]),
+    options,
+  );
+  env.CHECK_CHANGED_METRICS_FILE = metrics;
+  const check = spawnSync(...localVitePlusCommand(["run", "check:changed", base]), options);
+  if (check.error) throw check.error;
+  const { failedSteps } = JSON.parse(fs.readFileSync(metrics, "utf8"));
+  return {
+    verdict: pcVerdict(check.status, failedSteps),
+    durationMs: Math.round(performance.now() - started),
+  };
+}
+
+function pcVerdict(status, steps) {
+  if (status === 0 && steps.length === 0) return "success";
+  if (status > 0 && steps.some((step) => ["FAIL", "TIMEOUT"].includes(step.outcome)))
+    return "failure";
+  throw new Error("PC check did not produce a verdict.");
+}
+
+function replay(file, gitCommand, check) {
   const { samples } = JSON.parse(fs.readFileSync(file, "utf8"));
   report(samples);
   if (samples.length !== target) throw new Error("Expected 20 different trees.");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "windows-shadow-"));
   const cwd = path.join(root, "public");
   try {
-    git(
+    gitCommand(
       "clone",
       "--no-checkout",
       "--single-branch",
@@ -170,37 +202,18 @@ function replay(file) {
       cwd,
     );
     for (const row of samples) {
-      if (git("-C", cwd, "rev-parse", `${row.head}^{tree}`) !== row.tree)
+      if (gitCommand("-C", cwd, "rev-parse", `${row.head}^{tree}`) !== row.tree)
         throw new Error("Invalid sample.");
-      git("-C", cwd, "merge-base", "--is-ancestor", row.head, "origin/main");
-      git("-C", cwd, "merge-base", "--is-ancestor", row.base, row.head);
+      gitCommand("-C", cwd, "merge-base", "--is-ancestor", row.head, "origin/main");
+      gitCommand("-C", cwd, "merge-base", "--is-ancestor", row.base, row.head);
       if (row.pc) continue;
-      git("-C", cwd, "checkout", "--force", "--detach", row.head);
+      gitCommand("-C", cwd, "checkout", "--force", "--detach", row.head);
       const metrics = path.join(root, `${row.tree}.json`);
-      const started = performance.now();
-      const env = Object.fromEntries(
-        Object.entries(process.env).filter(([key]) =>
-          /^(path|pathext|systemroot|windir|comspec|temp|tmp|userprofile|appdata|localappdata|programfiles|home|systemdrive|vp_home)$/i.test(
-            key,
-          ),
-        ),
-      );
-      env.CHECK_CHANGED_METRICS_FILE = metrics;
-      const options = { cwd, env, stdio: "inherit", timeout: 360 * 60_000 };
-      execFileSync("vp", ["install", "--frozen-lockfile"], options);
-      execFileSync("vp", ["run", "--filter", "@t3tools/desktop", "ensure:electron"], options);
-      const check = spawnSync("vp", ["run", "check:changed", row.base], options);
-      if (check.error) throw check.error;
-      const { failedSteps } = JSON.parse(fs.readFileSync(metrics, "utf8"));
-      if (check.status !== 0 && !failedSteps.some((step) => step.outcome === "FAIL"))
-        throw new Error("PC check did not produce a verdict.");
-      row.pc = {
-        verdict: check.status === 0 ? "success" : "failure",
-        durationMs: Math.round(performance.now() - started),
-      };
-      fs.writeFileSync(file + ".tmp", JSON.stringify(report(samples), null, 2), { flag: "wx" });
-      fs.renameSync(file + ".tmp", file);
-      git("-C", cwd, "clean", "-ffdx");
+      row.pc = check(cwd, row.base, metrics);
+      const temporary = file + "." + randomUUID() + ".tmp";
+      fs.writeFileSync(temporary, JSON.stringify(report(samples), null, 2), { flag: "wx" });
+      fs.renameSync(temporary, file);
+      gitCommand("-C", cwd, "clean", "-ffdx");
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
@@ -219,7 +232,11 @@ if (require.main === module) {
     process.exitCode = 2;
   } else if (mode === "collect")
     fs.writeFileSync(file, JSON.stringify(report(collect()), null, 2), { flag: "wx" });
-  else replay(path.resolve(file));
+  else {
+    if (os.platform() !== "win32" || os.hostname().toLowerCase() !== "zoro-pc")
+      throw new Error("Replay requires Zoro-PC.");
+    replay(path.resolve(file), git, checkOnPc);
+  }
 }
 
-module.exports = { observation, report };
+module.exports = { observation, report, replay, pcVerdict };

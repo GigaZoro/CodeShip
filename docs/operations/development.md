@@ -175,8 +175,8 @@ there it exits 3 as `unreadable`.
 
 With a current `origin/main` and GitHub CLI access to Actions logs, run
 `node .github/scripts/windows-shadow.cjs collect <file>` with a new JSON path outside the checkout.
-It reads the last 100 landing workflow dispatches oldest first, keeping the first conclusive
-attempt per distinct tree that reached public main. Failed candidates that never landed are
+It reads the last 100 workflow dispatches oldest first, excluding reruns. It keeps the first
+conclusive landing dispatch per distinct tree that reached public main. Candidates that never landed are
 absent, so this sample cannot estimate rejection rates. Expired logs require a fresh window.
 No branch is published and no job starts.
 

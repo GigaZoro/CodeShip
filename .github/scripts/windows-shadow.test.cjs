@@ -78,3 +78,70 @@ test("requires 20 unique matched verdicts and inclusive median of the middle two
   assert.throws(() => report([samples[0], samples[0]]), /duplicate/);
   assert.throws(() => report([{ ...samples[1], pc: {} }]), /Invalid/);
 });
+
+test("PC verdicts distinguish failed checks and timeouts from interrupted or missing results", () => {
+  const { pcVerdict } = require("./windows-shadow.cjs");
+  assert.equal(pcVerdict(0, []), "success");
+  assert.equal(pcVerdict(1, [{ outcome: "FAIL" }]), "failure");
+  assert.equal(pcVerdict(1, [{ outcome: "TIMEOUT" }]), "failure");
+  assert.throws(() => pcVerdict(1, []), /verdict/);
+  assert.throws(() => pcVerdict(null, [{ outcome: "FAIL" }]), /verdict/);
+});
+
+test("replay verifies public history before checking and resumes after the last saved result", (t) => {
+  const { replay } = require("./windows-shadow.cjs");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "windows-replay-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "sample.json");
+  const samples = Array.from({ length: 20 }, (_, i) => ({
+    runId: i + 1,
+    tree: String(i + 1).padStart(40, "0"),
+    head: (i + 1).toString(16).padStart(40, "f"),
+    base,
+    verdict: "success",
+    durationMs: 9000,
+  }));
+  fs.writeFileSync(file, JSON.stringify(report(samples)));
+  fs.writeFileSync(file + ".tmp", "stale");
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  let publicHead;
+  function git(...args) {
+    if (args[2] === "rev-parse")
+      return samples.find((row) => args[3] === row.head + "^{tree}").tree;
+    if (args.at(-1) === "origin/main") publicHead = args.at(-2);
+  }
+  let checks = 0;
+  function check(_, from) {
+    assert.equal(publicHead, samples[checks].head);
+    assert.equal(from, base);
+    checks++;
+    return { verdict: "success", durationMs: 8000 };
+  }
+  assert.throws(
+    () =>
+      replay(
+        file,
+        (...args) => {
+          if (args.at(-1) === "origin/main") throw new Error("unpublished");
+          return git(...args);
+        },
+        check,
+      ),
+    /unpublished/,
+  );
+  assert.equal(checks, 0);
+  assert.throws(
+    () =>
+      replay(file, git, (...args) => {
+        if (checks === 1) throw new Error("interrupted");
+        return check(...args);
+      }),
+    /interrupted/,
+  );
+  assert.equal(read().paired, 1);
+  replay(file, git, check);
+  assert.equal(checks, 20);
+  assert.equal(read().decision, "go");
+});
