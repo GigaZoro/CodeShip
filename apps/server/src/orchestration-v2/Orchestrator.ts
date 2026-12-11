@@ -19,7 +19,7 @@ import {
 import { isReadOnlyGuestShare, pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { hasVendorExclusions, type ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   DELEGATED_REVIEW_ROUND_LIMIT,
   idleCompactionOf,
@@ -10012,6 +10012,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? undefined
         : previousRun;
     const autoRoute = boundRun === undefined ? command.autoRoute : undefined;
+    if (
+      boundRun !== undefined &&
+      command.scheduledTaskId !== undefined &&
+      hasVendorExclusions(command.routingConstraints)
+    ) {
+      return yield* new OrchestratorAutoRouteUnavailableError({
+        commandId: command.commandId,
+        detail: "The thread changed before its constrained Auto route was accepted.",
+      });
+    }
     const crossProviderFailoverFrom = staleLaunchRoute
       ? undefined
       : command.crossProviderFailoverFrom;

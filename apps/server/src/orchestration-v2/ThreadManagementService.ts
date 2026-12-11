@@ -49,7 +49,11 @@ import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts/chatAttachment";
-import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  hasVendorExclusions,
+  type AutoRoutingConstraints,
+  type ModelSelection,
+} from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   isProviderInstanceBackgroundAllowed,
@@ -1187,12 +1191,11 @@ const make = Effect.gen(function* () {
               ...(binding.role ? { role: binding.role } : {}),
             }
           : {}),
-        workClass:
-          binding || command.delegatedFrom !== undefined
+        workClass: scheduled
+          ? "scheduled"
+          : binding || command.delegatedFrom !== undefined
             ? "delegated"
-            : scheduled
-              ? "scheduled"
-              : "interactive",
+            : "interactive",
         accepts: (provider, profile) =>
           (!binding ||
             (provider.driver === binding.driver && modelSelectionsEqual(selection, profile))) &&
@@ -1321,6 +1324,9 @@ const make = Effect.gen(function* () {
         thread.delegatedFrom !== undefined ||
         thread.lineage?.relationshipToParent === "subagent";
       const requested = command.requestedModelSelection ?? selection;
+      const restricted = input.scheduled && hasVendorExclusions(input.routingConstraints);
+      const started =
+        !input.newThread && (thread.activeProviderThreadId !== null || thread.latestRunId !== null);
       const projectId = input.projectId ?? thread.projectId;
       const strategy =
         command.type === "delegated_task.request" ? command.workspaceStrategy : undefined;
@@ -1340,7 +1346,13 @@ const make = Effect.gen(function* () {
         requesterThreadId: input.threadId,
         runtimeMode,
         ...(background ? { background: true } : {}),
-        ...(requested.options === undefined ? {} : { requiredOptions: requested.options }),
+        ...(requested.options === undefined ||
+        (started &&
+          restricted &&
+          input.selection === undefined &&
+          command.requestedModelSelection === undefined)
+          ? {}
+          : { requiredOptions: requested.options }),
         ...(input.routingConstraints === undefined
           ? {}
           : { routingConstraints: input.routingConstraints }),
@@ -1370,8 +1382,11 @@ const make = Effect.gen(function* () {
               ...(binding.role ? { role: binding.role } : {}),
             }
           : {}),
-        workClass:
-          binding || input.newThread ? "delegated" : input.scheduled ? "scheduled" : "interactive",
+        workClass: input.scheduled
+          ? "scheduled"
+          : binding || input.newThread
+            ? "delegated"
+            : "interactive",
         accepts: (provider, profile) =>
           (!binding ||
             (provider.driver === binding.driver && modelSelectionsEqual(selection, profile))) &&
@@ -1383,10 +1398,7 @@ const make = Effect.gen(function* () {
       };
       if (selection.quotaAwareAuto === true) {
         if (yield* hasReceipt(command.commandId)) return command;
-        const started =
-          !input.newThread &&
-          (thread.activeProviderThreadId !== null || thread.latestRunId !== null);
-        if (started) {
+        if (started && !restricted) {
           const owner = pinnedModelSelection(
             thread.modelSelection.quotaAwareAuto
               ? (thread.latestRunModelSelection ?? thread.modelSelection)
@@ -1504,6 +1516,9 @@ const make = Effect.gen(function* () {
         return {
           ...command,
           modelSelection: autoRoute.selection,
+          ...(started && thread.latestRunId !== null
+            ? { autoRoutePreviousRunId: thread.latestRunId, requestedModelSelection: selection }
+            : {}),
           ...(excludesQuotaVendor(
             input.routingConstraints,
             autoRoute.driver,

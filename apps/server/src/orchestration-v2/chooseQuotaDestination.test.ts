@@ -862,24 +862,30 @@ it.effect("honors Auto routing constraints over native profiles with available a
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("routes around an excluded vendor family and falls back when no other has room", () =>
-  Effect.gen(function* () {
-    yield* runMigrations();
-    const pick = (excludeVendorFamily: string | string[]) =>
-      chooseQuotaDestination(context, "scheduled", {
-        routingConstraints: { excludeVendorFamily },
-      }).pipe(
-        Effect.map((choice) =>
-          choice.kind === "selected" ? choice.decision.selection.instanceId : null,
-        ),
-      );
-    const unconstrained = yield* pick([]);
-    expect(unconstrained).not.toBeNull();
-    const avoided = yield* pick(unconstrained!);
-    expect(avoided).not.toBeNull();
-    expect(avoided).not.toBe(unconstrained);
-    expect(yield* pick(["a", "b", "c"])).toBe(unconstrained);
-  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+it.effect(
+  "routes around an excluded vendor family and refuses when all families are excluded",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const pick = (excludeVendorFamily: string | string[]) =>
+        chooseQuotaDestination(context, "scheduled", {
+          routingConstraints: { excludeVendorFamily },
+        }).pipe(
+          Effect.map((choice) =>
+            choice.kind === "selected" ? choice.decision.selection.instanceId : null,
+          ),
+        );
+      const unconstrained = yield* pick([]);
+      expect(unconstrained).not.toBeNull();
+      const avoided = yield* pick(unconstrained!);
+      expect(avoided).not.toBeNull();
+      expect(avoided).not.toBe(unconstrained);
+      expect(yield* pick(["a", "b", "c"])).toBeNull();
+      const delegated = yield* chooseQuotaDestination(context, "delegated", {
+        routingConstraints: { excludeVendorFamily: ["a", "b", "c"] },
+      });
+      expect(delegated.kind).toBe("selected");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
 it.effect("rotates a burst on committed decisions before any native turn starts", () =>

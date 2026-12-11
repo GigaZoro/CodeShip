@@ -4,6 +4,7 @@ import type { CommandId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/con
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import {
   AutoRouteExclusion,
+  hasVendorExclusions,
   type AutoRoutingConstraints,
   type ModelSelection,
   type QuotaProfileBinding,
@@ -30,7 +31,11 @@ import * as AccountRouting from "./AccountRouting.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
 import type { WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
-import { chooseQuotaDestination, quotaWorkflowSeats } from "./chooseQuotaDestination.ts";
+import {
+  chooseQuotaDestination,
+  excludesQuotaVendor,
+  quotaWorkflowSeats,
+} from "./chooseQuotaDestination.ts";
 
 const encodeLinkedAllowance = Schema.encodeSync(
   Schema.fromJsonString(
@@ -189,6 +194,8 @@ export const layer = Layer.effect(
         );
         const seats = yield* quotaWorkflowSeats(input.projectId, input);
         const background = input.background ?? input.workClass !== "interactive";
+        const restricted =
+          input.workClass === "scheduled" && hasVendorExclusions(input.routingConstraints);
         const context = yield* accounts.quotaCandidateContext({
           projectId: input.projectId,
           ...(input.requesterThreadId === undefined
@@ -196,7 +203,12 @@ export const layer = Layer.effect(
             : { requesterThreadId: input.requesterThreadId }),
           cwd,
           registered,
-          ...(input.accepts ? { acceptsSelection: input.accepts } : {}),
+          refreshUnavailable: restricted,
+          acceptsSelection: restricted
+            ? (provider, selection) =>
+                !excludesQuotaVendor(input.routingConstraints, provider.driver, selection.model) &&
+                input.accepts(provider, selection)
+            : input.accepts,
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
           includeTierAlternatives:
             input.routingConstraints?.capabilityTier !== undefined ||

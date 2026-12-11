@@ -504,8 +504,8 @@ export function excludesQuotaVendor(
 }
 
 /**
- * Chooses among routes outside excluded vendor families first. An excluded family still runs
- * the work when no other family has room.
+ * Only a scheduled task must wait for an allowed vendor. Interactive and delegated requests
+ * can fall back to the excluded family when no other family has room.
  */
 export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
   context: AutoQuotaCandidateContext,
@@ -520,7 +520,7 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
         !excludesQuotaVendor(routingConstraints, provider.driver, selection.model) &&
         (!options.accepts || options.accepts(provider, selection)),
     });
-    if (dissimilar.kind === "selected") return dissimilar;
+    if (workClass === "scheduled" || dissimilar.kind === "selected") return dissimilar;
   }
   return yield* chooseRoute(context, workClass, options);
 });

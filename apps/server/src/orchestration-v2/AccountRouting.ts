@@ -768,6 +768,8 @@ export interface AutoQuotaCandidateRequest {
   readonly seats: readonly ProviderWorkflowParticipant[];
   /** A pending first prompt re-probes its own destination while using cached observations for peers. */
   readonly refreshWorkspaceInstanceId?: ProviderInstanceId;
+  /** An excluded fallback cannot cover a stale negative snapshot on another provider. */
+  readonly refreshUnavailable?: boolean;
   readonly retrying?: boolean;
   readonly cachedOnly?: boolean;
   readonly background?: boolean;
@@ -3031,7 +3033,7 @@ export const layer = Layer.effect(
               configured(provider) &&
               provider.enabled &&
               provider.installed &&
-              isProviderAvailable(provider) &&
+              (input.refreshUnavailable || isProviderAvailable(provider)) &&
               (!isAccountReady(provider) || provider.auth.status === "unknown") &&
               (!usageObservationFresh(provider.checkedAt, started) ||
                 (input.retrying && provider.auth.status === "unknown")),
@@ -3060,7 +3062,7 @@ export const layer = Layer.effect(
                   .filter(local)
                   .filter((p) => availableById.get(p.instanceId)!.size > 0)
                   .map((p) => p.instanceId),
-                waitMs: 750,
+                waitMs: input.refreshUnavailable ? 8_000 : 750,
                 staleObservations: (provider) => {
                   const models = availableById.get(provider.instanceId) ?? new Set<string>();
                   const limits = provider.usageLimits;
