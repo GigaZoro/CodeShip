@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import * as ThreadIntent from "./ThreadIntent.ts";
-import { protectedCommandWitnesses } from "./ThreadIntent.testkit.ts";
+import { fallbackCommandWitnesses, protectedCommandWitnesses } from "./ThreadIntent.testkit.ts";
 
 const { isLandingOrCheckCommand, isLandingOrCheckRun } = ThreadIntent;
 
@@ -45,6 +45,18 @@ const wrappedChecks = [
 ];
 
 describe("isLandingOrCheckCommand", () => {
+  it.each(fallbackCommandWitnesses)("applies the reader and stem fallback to %s", (command) => {
+    expect(isLandingOrCheckCommand(command)).toBe(true);
+    expect(isLandingOrCheckRun(command)).toBe(false);
+    expect(ThreadIntent.isLandCommand(command)).toBe(false);
+  });
+
+  it("does not attribute landing text read in one step and followed by another command", () => {
+    const command = 'grep "landing-turn.cjs land" log.txt; true';
+    expect(isLandingOrCheckCommand(command)).toBe(true);
+    expect(ThreadIntent.isLandCommand(command)).toBe(false);
+  });
+
   it.each(protectedCommandWitnesses)(
     "refuses a protected command with shell syntax %s",
     (command) => {
@@ -102,15 +114,16 @@ describe("isLandingOrCheckCommand", () => {
     "vp test run scripts/check-changed.test.ts",
     "node --test .github/scripts/landing-turn.land.test.cjs",
     "vp test run scripts/upstream-sync.test.ts",
-    "rg -n landing-turn .github",
     "cat .github/scripts/landing-turn.cjs",
-    "git diff origin/main -- scripts/check-changed.ts",
-    "sed -n '1,5p' scripts/upstream-sync.ts",
     "Get-Content .github/scripts/landing-turn.cjs",
-    "git cat-file -p HEAD:.github/scripts/landing-turn.cjs",
     "cat .github/scripts/landing-turn.cjs | grep -n landing-turn",
     "true # example; vp run check:changed",
     "vp run check:changed:other",
+    "git diff -- src/ordinary.ts",
+    "node scripts/unrelat?d.ts",
+    "node scripts/*.cjs",
+    "node scripts/[a-z]*.ts",
+    "vp test run scripts/landing-t?rn.test.ts",
   ])("ignores %s", (command) => {
     expect(isLandingOrCheckCommand(command)).toBe(false);
     expect(isLandingOrCheckRun(command)).toBe(false);

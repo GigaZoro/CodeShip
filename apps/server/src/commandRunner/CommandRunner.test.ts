@@ -70,7 +70,10 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import { machineCheckTestHome } from "../peer/MachinePlacement.testkit.ts";
-import { protectedCommandWitnesses } from "../peer/ThreadIntent.testkit.ts";
+import {
+  fallbackCommandWitnesses,
+  protectedCommandWitnesses,
+} from "../peer/ThreadIntent.testkit.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -2098,31 +2101,37 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
-  it.effect.each(protectedCommandWitnesses.map((command, index) => [command, index] as const))(
-    "refuses a protected command with shell syntax before starting it: %s",
-    ([command, index]) =>
-      Effect.gen(function* () {
-        const chat = yield* liveChat(`command-passive-shell-syntax-${index}`);
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        yield* orchestrator.dispatch({
-          type: "thread.tag.set",
-          commandId: CommandId.make(`command:tag:passive-shell-syntax-${index}`),
-          threadId: chat.threadId,
-          tag: "Brainstorm",
-          tagged: true,
-        });
-        const refused = yield* withServer((runner) =>
-          runner.run(callerOf(chat.threadId), keyed({ command })),
-        ).pipe(
-          Effect.provide(
-            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
-              getInstance: () => Effect.undefined,
-            }),
-          ),
-          Effect.flip,
-        );
-        assert.equal(refused.code, "passive_intent_cannot_land");
-      }),
+  it.effect.each([
+    ...protectedCommandWitnesses.map(
+      (command, index) => ["established guard", command, index] as const,
+    ),
+    ...fallbackCommandWitnesses.map(
+      (command, index) => ["reader and stem fallback", command, index] as const,
+    ),
+  ])("%s refuses a protected command before starting it: %s", ([group, command, index]) =>
+    Effect.gen(function* () {
+      const fixture = `${group.replaceAll(" ", "-")}-${index}`;
+      const chat = yield* liveChat(`command-passive-shell-syntax-${fixture}`);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* orchestrator.dispatch({
+        type: "thread.tag.set",
+        commandId: CommandId.make(`command:tag:passive-shell-syntax-${fixture}`),
+        threadId: chat.threadId,
+        tag: "Brainstorm",
+        tagged: true,
+      });
+      const refused = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command })),
+      ).pipe(
+        Effect.provide(
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            getInstance: () => Effect.undefined,
+          }),
+        ),
+        Effect.flip,
+      );
+      assert.equal(refused.code, "passive_intent_cannot_land");
+    }),
   );
 
   it.effect("runs landing-script tests from a review assignment but refuses a landing", () =>

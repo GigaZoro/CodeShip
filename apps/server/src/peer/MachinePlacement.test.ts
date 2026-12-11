@@ -1331,6 +1331,22 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     }),
   );
 
+  it.effect.each(["nice node scripts/upstream-sync.ts", 'bash -c "node scripts/upstream-sync.ts"'])(
+    "counts a check slot for wrapped upstream sync %s",
+    (command) =>
+      Effect.gen(function* () {
+        const { capacity } = yield* read({
+          threads: [
+            {
+              name: "wrapped-sync",
+              commands: [{ command, cwd: `/workspace/${PARENT_PROJECT_ID}` }],
+            },
+          ],
+        });
+        assert.equal(capacity.activeLandingCommands, 1);
+      }),
+  );
+
   it.effect("counts a root chat's ready pull request under the repository it lands in", () =>
     Effect.gen(function* () {
       const readyIn = (repository: string): ThreadPullRequestLink => ({

@@ -17,3 +17,24 @@ export const protectedCommandWitnesses = [
   "rg --pre-glob '*.cjs' landing-turn .github",
   "cat .github/scripts/landing-turn.cjs > copy",
 ] as const;
+
+export const fallbackCommandWitnesses = [
+  "rg -n landing-turn .github",
+  "git diff origin/main -- scripts/check-changed.ts",
+  "sed -n '1,5p' scripts/upstream-sync.ts",
+  "git cat-file -p HEAD:.github/scripts/landing-turn.cjs",
+  "git show --ext-dif HEAD:scripts/check-changed.ts",
+  "git diff --output=copy -- scripts/check-changed.ts",
+  "git grep --open-files-in-page=helper landing-turn",
+  "node .github/scripts/landing-t?rn.cjs land",
+  "node .github/scripts/land*-turn.cjs land",
+  "node .github/scripts/landing-t[u]rn.cjs land",
+  "node .github/scripts/[l][a][n][d][i][n][g]-[t][u][r][n].cjs land",
+  String.raw`node C:\repo\.github\scripts\LANDING-T[o-w]RN.cjs land`,
+  String.raw`node .github/scripts/land\ing-t[u]rn.cjs land`,
+  "node .github/scripts/land${part}ing-turn.cjs land",
+  "node .github/scripts/land$(true)ing-turn.cjs land",
+  "node scripts/upstre${part}am-sync.ts",
+  "vp run check:ch[ab]nged",
+  "node scripts/check-chang?d.t*",
+] as const;
