@@ -251,6 +251,9 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
           ...(current.routingConstraints === undefined
             ? {}
             : { routingConstraints: current.routingConstraints }),
+          ...(current.scheduledModelSelections === undefined
+            ? {}
+            : { scheduledModelSelections: current.scheduledModelSelections }),
           ...(input.workflow === undefined ? {} : { workflow: input.workflow }),
           ...(input.declarationTaskId === undefined
             ? {}

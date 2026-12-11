@@ -9987,6 +9987,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? undefined
         : previousRun;
     const autoRoute = boundRun === undefined ? command.autoRoute : undefined;
+    if (
+      boundRun !== undefined &&
+      (command.routingConstraints !== undefined || command.scheduledModelSelections !== undefined)
+    ) {
+      return yield* new OrchestratorAutoRouteUnavailableError({
+        commandId: command.commandId,
+        detail: "The thread changed before its constrained Auto route was accepted.",
+      });
+    }
     const crossProviderFailoverFrom = staleLaunchRoute
       ? undefined
       : command.crossProviderFailoverFrom;

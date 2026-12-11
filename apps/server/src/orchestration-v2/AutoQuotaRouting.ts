@@ -12,8 +12,10 @@ import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type {
   LinkedWorkflowSeat,
+  ProviderWorkflowParticipant,
   ProviderWorkflowParticipation,
 } from "@t3tools/contracts/providerWorkflow";
+import { resolveFallbackProviderDriver } from "@t3tools/shared/serverSettings";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettingsError } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
@@ -30,7 +32,11 @@ import * as AccountRouting from "./AccountRouting.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
 import type { WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
-import { chooseQuotaDestination, quotaWorkflowSeats } from "./chooseQuotaDestination.ts";
+import {
+  chooseQuotaDestination,
+  excludesQuotaVendor,
+  quotaWorkflowSeats,
+} from "./chooseQuotaDestination.ts";
 
 const encodeLinkedAllowance = Schema.encodeSync(
   Schema.fromJsonString(
@@ -103,6 +109,7 @@ export interface QuotaDestinationRequest {
   readonly background?: boolean;
   readonly requiredOptions?: ModelSelection["options"];
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly scheduledModelSelections?: readonly [ModelSelection, ...ModelSelection[]];
   readonly role?: DelegatedTaskRole;
   readonly runtimeMode?: RuntimeMode;
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
@@ -182,11 +189,39 @@ export const layer = Layer.effect(
           return yield* new QuotaRouteUnavailable({
             message: "Auto could not identify the destination workspace.",
           });
+        const allInstances = yield* instances.listInstances;
         const registered = new Set(
-          (yield* instances.listInstances)
-            .filter((account) => account.enabled)
-            .map((account) => account.instanceId),
+          allInstances.filter((account) => account.enabled).map((account) => account.instanceId),
         );
+        const providerRefs = allInstances.map(({ instanceId, driverKind }) => ({
+          instanceId,
+          driver: driverKind,
+        }));
+        const scheduledTarget = (selection: ModelSelection) => {
+          const driverKind = resolveFallbackProviderDriver({
+            instanceId: selection.instanceId,
+            providers: providerRefs,
+          });
+          return {
+            ...(driverKind === undefined
+              ? { providerInstanceId: selection.instanceId }
+              : { driverKind }),
+            model: selection.model,
+            options: selection.options,
+          };
+        };
+        const [primary, ...fallbacks] = input.scheduledModelSelections ?? [];
+        const scheduledSeat: ProviderWorkflowParticipant | undefined = primary
+          ? {
+              id: "scheduled",
+              targets: [
+                scheduledTarget(primary),
+                ...(fallbacks.length
+                  ? fallbacks.map(scheduledTarget)
+                  : [{ anyCompatible: true as const }]),
+              ],
+            }
+          : undefined;
         const seats = yield* quotaWorkflowSeats(input.projectId, input);
         const background = input.background ?? input.workClass !== "interactive";
         const context = yield* accounts.quotaCandidateContext({
@@ -196,17 +231,26 @@ export const layer = Layer.effect(
             : { requesterThreadId: input.requesterThreadId }),
           cwd,
           registered,
-          ...(input.accepts ? { acceptsSelection: input.accepts } : {}),
+          acceptsSelection: (provider, selection) =>
+            !excludesQuotaVendor(input.routingConstraints, provider.driver, selection.model) &&
+            input.accepts(provider, selection),
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
           includeTierAlternatives:
             input.routingConstraints?.capabilityTier !== undefined ||
             input.routingConstraints?.minTier !== undefined,
-          seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
+          seats: [
+            ...seats,
+            ...(input.linkedSeat ? [input.linkedSeat.participant] : []),
+            ...(scheduledSeat ? [scheduledSeat] : []),
+          ],
           ...(input.retryOfRunId === undefined ? {} : { retrying: true }),
           cachedOnly,
           ...(background ? { background: true } : {}),
         });
-        const chosen = yield* chooseQuotaDestination(context, input.workClass, input);
+        const chosen = yield* chooseQuotaDestination(context, input.workClass, {
+          ...input,
+          scheduledSeat,
+        });
         if (chosen.kind === "unavailable") {
           yield* Effect.annotateCurrentSpan({
             "auto.exclusions": chosen.exclusions.map(
@@ -298,6 +342,9 @@ export const layer = Layer.effect(
             ...(input.routingConstraints === undefined
               ? {}
               : { routingConstraints: input.routingConstraints }),
+            ...(input.scheduledModelSelections === undefined
+              ? {}
+              : { scheduledModelSelections: input.scheduledModelSelections }),
           };
         const recovery = chosen.recovery;
         const message =

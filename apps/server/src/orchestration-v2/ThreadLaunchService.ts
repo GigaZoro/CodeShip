@@ -96,6 +96,7 @@ export interface ThreadLaunchInitialMessage {
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly crossProviderFailoverFrom?: ProviderInstanceId;
   readonly routingConstraints?: AutoRoutingConstraints;
+  readonly scheduledModelSelections?: readonly [ModelSelection, ...ModelSelection[]];
   readonly senderThreadId?: ThreadId;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -1729,6 +1730,9 @@ const make = Effect.gen(function* () {
                 ...(input.initialMessage.routingConstraints === undefined
                   ? {}
                   : { routingConstraints: input.initialMessage.routingConstraints }),
+                ...(input.initialMessage.scheduledModelSelections === undefined
+                  ? {}
+                  : { scheduledModelSelections: input.initialMessage.scheduledModelSelections }),
                 attachments: input.initialMessage.attachments,
                 ...(input.initialMessage.context ? { context: input.initialMessage.context } : {}),
                 ...(input.initialMessage.outputSchema === undefined

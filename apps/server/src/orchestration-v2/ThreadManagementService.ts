@@ -87,7 +87,6 @@ import * as Stream from "effect/Stream";
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
-import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -222,6 +221,7 @@ export interface ThreadManagementSendInput {
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
   readonly routingConstraints?: AutoRoutingConstraints;
+  readonly scheduledModelSelections?: readonly [ModelSelection, ...ModelSelection[]];
   readonly mode: ThreadManagementSendMode;
   /** Starts only while this stopped run is still the thread's latest (see the Orchestrator). */
   readonly manualContinuationOfRunId?: RunId;
@@ -1176,7 +1176,12 @@ const make = Effect.gen(function* () {
         requesterThreadId: command.threadId,
         runtimeMode: command.runtimeMode,
         ...(background ? { background: true } : {}),
-        ...(selection.options === undefined ? {} : { requiredOptions: selection.options }),
+        ...(selection.options === undefined || message.scheduledModelSelections !== undefined
+          ? {}
+          : { requiredOptions: selection.options }),
+        ...(message.scheduledModelSelections === undefined
+          ? {}
+          : { scheduledModelSelections: message.scheduledModelSelections }),
         ...(message.routingConstraints === undefined
           ? {}
           : { routingConstraints: message.routingConstraints }),
@@ -1232,13 +1237,6 @@ const make = Effect.gen(function* () {
         modelSelection: { ...autoRoute.selection, quotaAwareAuto: true },
         initialMessage: {
           ...message,
-          ...(excludesQuotaVendor(
-            message.routingConstraints,
-            autoRoute.driver,
-            autoRoute.selection.model,
-          )
-            ? { degradedReason: "no-dissimilar-provider-available" as const }
-            : {}),
           autoRoute: binding ? { ...autoRoute, linkedBinding: binding } : autoRoute,
         },
       };
@@ -1308,6 +1306,7 @@ const make = Effect.gen(function* () {
       readonly scheduled: boolean;
       readonly background: boolean;
       readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly scheduledModelSelections?: readonly [ModelSelection, ...ModelSelection[]];
     }) {
       const thread = yield* orchestrator.getThreadShell(input.threadId);
       if (thread === null) return command;
@@ -1340,7 +1339,17 @@ const make = Effect.gen(function* () {
         requesterThreadId: input.threadId,
         runtimeMode,
         ...(background ? { background: true } : {}),
-        ...(requested.options === undefined ? {} : { requiredOptions: requested.options }),
+        ...(requested.options === undefined ||
+        input.scheduledModelSelections !== undefined ||
+        (input.routingConstraints !== undefined &&
+          input.selection === undefined &&
+          command.requestedModelSelection === undefined &&
+          thread.latestRunId !== null)
+          ? {}
+          : { requiredOptions: requested.options }),
+        ...(input.scheduledModelSelections === undefined
+          ? {}
+          : { scheduledModelSelections: input.scheduledModelSelections }),
         ...(input.routingConstraints === undefined
           ? {}
           : { routingConstraints: input.routingConstraints }),
@@ -1386,7 +1395,9 @@ const make = Effect.gen(function* () {
         const started =
           !input.newThread &&
           (thread.activeProviderThreadId !== null || thread.latestRunId !== null);
-        if (started) {
+        const constrained =
+          input.routingConstraints !== undefined || input.scheduledModelSelections !== undefined;
+        if (started && !constrained) {
           const owner = pinnedModelSelection(
             thread.modelSelection.quotaAwareAuto
               ? (thread.latestRunModelSelection ?? thread.modelSelection)
@@ -1452,13 +1463,6 @@ const make = Effect.gen(function* () {
                 ...command,
                 modelSelection: autoRoute.selection,
                 requestedModelSelection: autoRequest,
-                ...(excludesQuotaVendor(
-                  input.routingConstraints,
-                  autoRoute.driver,
-                  autoRoute.selection.model,
-                )
-                  ? { degradedReason: "no-dissimilar-provider-available" as const }
-                  : {}),
                 autoRoute,
                 ...(thread.latestRunId === null
                   ? {}
@@ -1504,12 +1508,8 @@ const make = Effect.gen(function* () {
         return {
           ...command,
           modelSelection: autoRoute.selection,
-          ...(excludesQuotaVendor(
-            input.routingConstraints,
-            autoRoute.driver,
-            autoRoute.selection.model,
-          )
-            ? { degradedReason: "no-dissimilar-provider-available" as const }
+          ...(started && thread.latestRunId !== null
+            ? { autoRoutePreviousRunId: thread.latestRunId, requestedModelSelection: selection }
             : {}),
           autoRoute: binding ? { ...autoRoute, linkedBinding: binding } : autoRoute,
         };
@@ -1602,6 +1602,9 @@ const make = Effect.gen(function* () {
           ...(command.routingConstraints === undefined
             ? {}
             : { routingConstraints: command.routingConstraints }),
+          ...(command.scheduledModelSelections === undefined
+            ? {}
+            : { scheduledModelSelections: command.scheduledModelSelections }),
         });
       }
       case "delegated_task.request":
@@ -1919,6 +1922,9 @@ const make = Effect.gen(function* () {
           ...(input.routingConstraints === undefined
             ? {}
             : { routingConstraints: input.routingConstraints }),
+          ...(input.scheduledModelSelections === undefined
+            ? {}
+            : { scheduledModelSelections: input.scheduledModelSelections }),
           ...(input.manualContinuationOfRunId === undefined
             ? {}
             : { manualContinuationOfRunId: input.manualContinuationOfRunId }),

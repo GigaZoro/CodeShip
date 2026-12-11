@@ -799,11 +799,12 @@ it.effect("honors Auto routing constraints over native profiles with available a
     }> = [
       { routing: {}, expected: frontier },
       { routing: { capabilityTier: "fast" }, expected: fast },
-      { routing: { capabilityTier: "fast" }, exhausted: fast, expected: frontier },
-      { routing: { capabilityTier: "deep" }, expected: frontier },
-      { routing: { capabilityTier: "fast", minTier: "deep" }, expected: frontier },
+      { routing: { capabilityTier: "fast" }, exhausted: fast, expected: null },
+      { routing: { capabilityTier: "standard" }, expected: fast },
+      { routing: { capabilityTier: "standard" }, exhausted: fast, expected: null },
+      { routing: { capabilityTier: "fast", minTier: "deep" }, expected: null },
       { routing: { minTier: "deep" }, exhausted: frontier, expected: null },
-      { routing: { excludeVendorFamily: "openai", minTier: "deep" }, expected: frontier },
+      { routing: { excludeVendorFamily: "openai", minTier: "deep" }, expected: null },
     ];
     for (const { routing, expected, exhausted } of rows) {
       const { usageLimits } = account;
@@ -834,7 +835,7 @@ it.effect("honors Auto routing constraints over native profiles with available a
         choice.kind === "selected" ? choice.decision.selection.model : null,
         JSON.stringify({ routing, exhausted }),
       ).toBe(expected);
-      if (expected === null) {
+      if (routing.minTier === "deep" && exhausted === frontier) {
         expect(choice).toMatchObject({
           kind: "unavailable",
           recovery: { selection: { model: frontier } },
@@ -854,32 +855,35 @@ it.effect("honors Auto routing constraints over native profiles with available a
         ({ model }) => Effect.succeed(model === fast ? funding : "included"),
         { capabilityTier: "fast" },
       );
-      expect(route).toMatchObject({
-        kind: "selected",
-        decision: { selection: { model: funding === "included" ? fast : frontier } },
-      });
+      expect(route).toMatchObject(
+        funding === "included"
+          ? { kind: "selected", decision: { selection: { model: fast } } }
+          : { kind: "unavailable" },
+      );
     }
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
-it.effect("routes around an excluded vendor family and falls back when no other has room", () =>
-  Effect.gen(function* () {
-    yield* runMigrations();
-    const pick = (excludeVendorFamily: string | string[]) =>
-      chooseQuotaDestination(context, "scheduled", {
-        routingConstraints: { excludeVendorFamily },
-      }).pipe(
-        Effect.map((choice) =>
-          choice.kind === "selected" ? choice.decision.selection.instanceId : null,
-        ),
-      );
-    const unconstrained = yield* pick([]);
-    expect(unconstrained).not.toBeNull();
-    const avoided = yield* pick(unconstrained!);
-    expect(avoided).not.toBeNull();
-    expect(avoided).not.toBe(unconstrained);
-    expect(yield* pick(["a", "b", "c"])).toBe(unconstrained);
-  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+it.effect(
+  "routes around an excluded vendor family and refuses when all families are excluded",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const pick = (excludeVendorFamily: string | string[]) =>
+        chooseQuotaDestination(context, "scheduled", {
+          routingConstraints: { excludeVendorFamily },
+        }).pipe(
+          Effect.map((choice) =>
+            choice.kind === "selected" ? choice.decision.selection.instanceId : null,
+          ),
+        );
+      const unconstrained = yield* pick([]);
+      expect(unconstrained).not.toBeNull();
+      const avoided = yield* pick(unconstrained!);
+      expect(avoided).not.toBeNull();
+      expect(avoided).not.toBe(unconstrained);
+      expect(yield* pick(["a", "b", "c"])).toBeNull();
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
 it.effect("rotates a burst on committed decisions before any native turn starts", () =>

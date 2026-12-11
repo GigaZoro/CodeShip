@@ -85,6 +85,7 @@ interface DestinationOptions {
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly scheduledSeat?: ProviderWorkflowParticipant | undefined;
 }
 
 const workSeries = (workClass: string, role?: DelegatedTaskRole | null) =>
@@ -434,6 +435,9 @@ function normalizeVendorFamily(raw: string): string {
 const KNOWN_SLICE_VENDORS = new Set(["anthropic", "openai", "google", "xai"]);
 
 function vendorFamilyOfDriver(driver: string, modelSlug?: string | null | undefined): string {
+  const driverVendor = normalizeVendorFamily(driver);
+  if (driverVendor === "anthropic" || driverVendor === "openai" || driverVendor === "xai")
+    return driverVendor;
   const trimmedModel = modelSlug?.trim();
   if (trimmedModel !== undefined && trimmedModel.length > 0) {
     const slashIndex = trimmedModel.indexOf("/");
@@ -473,7 +477,7 @@ function vendorFamilyOfDriver(driver: string, modelSlug?: string | null | undefi
       return "xai";
     }
   }
-  return normalizeVendorFamily(String(driver));
+  return driverVendor;
 }
 
 function excludedVendorFamilies(
@@ -502,28 +506,6 @@ export function excludesQuotaVendor(
 ): boolean {
   return excludedVendorFamilies(constraints).has(vendorFamilyOfDriver(driver, model));
 }
-
-/**
- * Chooses among routes outside excluded vendor families first. An excluded family still runs
- * the work when no other family has room.
- */
-export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
-  context: AutoQuotaCandidateContext,
-  workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions = {},
-) {
-  const { routingConstraints } = options;
-  if (excludedVendorFamilies(routingConstraints).size > 0) {
-    const dissimilar = yield* chooseRoute(context, workClass, {
-      ...options,
-      accepts: (provider, selection) =>
-        !excludesQuotaVendor(routingConstraints, provider.driver, selection.model) &&
-        (!options.accepts || options.accepts(provider, selection)),
-    });
-    if (dissimilar.kind === "selected") return dissimilar;
-  }
-  return yield* chooseRoute(context, workClass, options);
-});
 
 function routeExclusions(
   context: AutoQuotaCandidateContext,
@@ -574,10 +556,10 @@ function routeExclusions(
   });
 }
 
-const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
+export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: DestinationOptions,
+  options: DestinationOptions = {},
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
   if (!demand)
@@ -616,7 +598,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     (claim && effectivePlan
       ? workflowParticipant(effectivePlan.rounds, claim.participant)
       : undefined) ??
-    (demand.seat ? applyRolePin(demand.seat) : undefined);
+    (demand.seat ? applyRolePin(demand.seat) : options.scheduledSeat);
   const futureSeats = futurePlans
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
@@ -629,6 +611,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   };
   const preferredTier = (candidate: AutoQuotaCandidate) =>
     tierOf(candidate.route.selection) === capabilityTier;
+  const excluded = excludedVendorFamilies(options.routingConstraints);
   const currentSelections = selectionsForSeat(
     context,
     seat,
@@ -636,12 +619,15 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     capabilityTier !== undefined || minTier !== undefined,
   ).filter((selection) => {
     const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
+    if (excluded.has(vendorFamilyOfDriver(provider.driver, selection.model))) return false;
     if (options.accepts && !options.accepts(provider, selection)) return false;
-    if (minTier === undefined) return true;
+    if (capabilityTier === undefined && minTier === undefined) return true;
     const tier = tierOf(selection);
+    if (tier === null) return false;
+    const rank = AutoCapabilityTier.literals.indexOf(tier);
     return (
-      tier !== null &&
-      AutoCapabilityTier.literals.indexOf(tier) >= AutoCapabilityTier.literals.indexOf(minTier)
+      (minTier === undefined || rank >= AutoCapabilityTier.literals.indexOf(minTier)) &&
+      (capabilityTier === undefined || rank <= AutoCapabilityTier.literals.indexOf(capabilityTier))
     );
   });
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
@@ -819,7 +805,9 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       ? null
       : seat && assigned
         ? workflowTargetRank(seat, a.driver, r.selection, assigned)
-        : 0;
+        : options.scheduledSeat
+          ? workflowTargetRank(options.scheduledSeat, a.driver, r.selection, new Map())
+          : 0;
   const admitted = prepare(currentSelections, workSeries(workClass, role)).flatMap((c) => {
     const score = rank(c.entitlement, c.route);
     return score === null ? [] : [{ c, score }];

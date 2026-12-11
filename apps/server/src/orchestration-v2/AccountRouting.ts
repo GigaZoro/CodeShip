@@ -2963,7 +2963,6 @@ export const layer = Layer.effect(
               configured(provider) &&
               provider.enabled &&
               provider.installed &&
-              isProviderAvailable(provider) &&
               (!isAccountReady(provider) || provider.auth.status === "unknown") &&
               (!usageObservationFresh(provider.checkedAt, started) ||
                 (input.retrying && provider.auth.status === "unknown")),
@@ -2992,7 +2991,7 @@ export const layer = Layer.effect(
                   .filter(local)
                   .filter((p) => availableById.get(p.instanceId)!.size > 0)
                   .map((p) => p.instanceId),
-                waitMs: 750,
+                waitMs: input.background ? 8_000 : 750,
                 staleObservations: (provider) => {
                   const models = availableById.get(provider.instanceId) ?? new Set<string>();
                   const limits = provider.usageLimits;

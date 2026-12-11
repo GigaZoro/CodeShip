@@ -1056,6 +1056,7 @@ export const AutoRouteDecision = Schema.Struct({
   reviewOfInstanceId: Schema.optional(ProviderInstanceId),
   runtimeMode: Schema.optional(RuntimeMode),
   routingConstraints: Schema.optional(AutoRoutingConstraints),
+  scheduledModelSelections: Schema.optional(Schema.NonEmptyArray(ModelSelection)),
   role: Schema.optional(DelegatedTaskRole),
   pool: Schema.optional(Schema.String),
   poolScope: Schema.optional(Schema.Literals(["account", "model", "shared"])),
@@ -5096,6 +5097,7 @@ export type OrchestrationV2ServerCommand =
       /** Server-only: the delegate tool's name for the work, which a later delegation matches. */
       readonly scopeKey?: SpawnScopeKey;
       readonly routingConstraints?: AutoRoutingConstraints;
+      readonly scheduledModelSelections?: readonly [ModelSelection, ...ModelSelection[]];
       readonly degradedReason?: AutoRoutingDegradationReason;
     })
   | (Omit<ThreadCreateCommand, "initialMessage"> & {
@@ -5106,6 +5108,7 @@ export type OrchestrationV2ServerCommand =
             readonly crossProviderFailoverFrom?: ProviderInstanceId;
             readonly launchAlreadyRouted?: true;
             readonly routingConstraints?: AutoRoutingConstraints;
+            readonly scheduledModelSelections?: readonly [ModelSelection, ...ModelSelection[]];
             readonly autoRoute?: AutoRouteDecision;
             readonly degradedReason?: AutoRoutingDegradationReason;
           })
