@@ -22,12 +22,68 @@ const REQUEST_TIMEOUT_MS = 30 * 1000;
 // GitHub asks a client it refuses to wait at least a minute when it names no time, and longer after each refusal.
 const RETRY_MS = 60 * 1000;
 const MAX_FAILURES = 20;
+const MINUTE_MS = 60_000;
+const OUTLIER_EXCESS_MS = 15_000;
+const WINDOW_PADDING_MS = 10_000;
+const FAILED_OUTLIERS_TITLE = "Windows failed test outliers";
 const NOT_PASSED_EXIT = 3;
 // Bounds cancelling a run after the landing stopped waiting, so teardown never waits long on GitHub.
 const CANCEL_LIMIT_MS = 2 * 60 * 1000;
 // GitHub lists a dispatched run within seconds of the dispatch.
 const CANCEL_LOOKUP_MS = 10 * 1000;
 const GH_TOKEN_TIMEOUT_MS = 10 * 1000;
+
+/** @param {number} started @param {number} at */
+function jobMinute(started, at) {
+  return Math.max(0, Math.floor((at - started) / MINUTE_MS));
+}
+
+/**
+ * @param {{file: string, name: string, startTime: number | undefined, durationMs: number | undefined, state: string}} test
+ * @param {number | undefined} recordedMs
+ * @param {number} started
+ */
+function testDurationOutlier(test, recordedMs, started) {
+  const { file, name, startTime, durationMs, state } = test;
+  if (
+    (state !== "passed" && state !== "failed") ||
+    recordedMs === undefined ||
+    !Number.isFinite(recordedMs) ||
+    recordedMs <= 0 ||
+    startTime === undefined ||
+    !Number.isFinite(startTime) ||
+    !Number.isFinite(started) ||
+    durationMs === undefined ||
+    !Number.isFinite(durationMs) ||
+    durationMs - recordedMs <= OUTLIER_EXCESS_MS
+  ) {
+    return null;
+  }
+  return {
+    file,
+    name,
+    failed: state === "failed",
+    startTime,
+    durationMs,
+    recordedMs,
+    minute: jobMinute(started, startTime),
+  };
+}
+
+function selectStallSamples(samples, outliers, started) {
+  if (!outliers.length) {
+    return samples.filter(
+      ({ at }) => at >= started + 3 * MINUTE_MS && at < started + 11 * MINUTE_MS,
+    );
+  }
+  return samples.filter(({ at, wallGapMs }) =>
+    outliers.some(
+      ({ startTime, durationMs }) =>
+        at >= startTime - WINDOW_PADDING_MS &&
+        at - wallGapMs <= startTime + durationMs + WINDOW_PADDING_MS,
+    ),
+  );
+}
 
 /** The GitHub owner and repository a remote URL points at, or null for any other host. */
 function githubRepository(url) {
@@ -191,6 +247,32 @@ async function failuresOf(get, repository, run, observations) {
             );
         } catch {
           failures.push("Could not read the Windows landing observations.");
+        }
+      }
+      if (
+        annotation.title === FAILED_OUTLIERS_TITLE &&
+        annotation.annotation_level === "notice" &&
+        job.conclusion === "failure"
+      ) {
+        try {
+          const entries = JSON.parse(annotation.message);
+          if (Array.isArray(entries)) {
+            for (const { file, name, minute } of entries.filter((entry) => entry != null)) {
+              if (
+                typeof file === "string" &&
+                typeof name === "string" &&
+                Number.isInteger(minute) &&
+                minute >= 0 &&
+                minute <= FINISH_LIMIT_MS / MINUTE_MS
+              ) {
+                failures.unshift(
+                  `${job.name}: slow failed test at job minute ${minute}: ${file} :: ${name}`,
+                );
+              }
+            }
+          }
+        } catch {
+          failures.push("Could not read the Windows failed test outliers.");
         }
       }
       if (annotation.annotation_level !== "failure") continue;
@@ -731,7 +813,11 @@ if (require.main === module) {
 }
 
 module.exports = {
+  FAILED_OUTLIERS_TITLE,
   LocalCheckFailed,
+  jobMinute,
+  selectStallSamples,
+  testDurationOutlier,
   dispatchWindowsCheck,
   githubRepository,
   main,
