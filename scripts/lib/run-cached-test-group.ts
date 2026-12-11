@@ -16,7 +16,6 @@ import {
 } from "vite-plus/test/node";
 import { CHECKOUT_HEAD_ENV, loadServerTestWeightsMs, relativeTestPath } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
-import { testDurationOutlier } from "../../.github/scripts/windows-check.cjs";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
 
 export const SLOW_TEST_TIMEOUT_RATIO = 0.25;
@@ -563,6 +562,9 @@ async function runCachedTestGroup(args: string[]) {
   const jobStarted = Number(process.env.T3_TEST_WINDOWS_JOB_START);
   const serverWeights =
     outliersPath && Number.isFinite(jobStarted) ? loadServerTestWeightsMs(checkout) : undefined;
+  const classifyOutlier = serverWeights
+    ? (await import("../../.github/scripts/windows-check.cjs")).testDurationOutlier
+    : undefined;
   const serverPrefix = "apps/server/";
   let outlierWriteFailed = false;
   let ambiguousModule: string | undefined;
@@ -588,10 +590,16 @@ async function runCachedTestGroup(args: string[]) {
     const key = JSON.stringify([test.project.name, file, test.id]);
     const state = test.result().state;
     const diagnostic = test.diagnostic();
-    if (outliersPath && serverWeights && file.startsWith(serverPrefix) && !outlierWriteFailed) {
+    if (
+      outliersPath &&
+      serverWeights &&
+      classifyOutlier &&
+      file.startsWith(serverPrefix) &&
+      !outlierWriteFailed
+    ) {
       // The shard timing data covers whole files. Using the full file duration avoids
       // guessing how that time is divided among its tests.
-      const outlier = testDurationOutlier(
+      const outlier = classifyOutlier(
         {
           file,
           name: test.fullName,
