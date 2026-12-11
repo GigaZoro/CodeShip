@@ -4061,31 +4061,47 @@ export const layer = Layer.effect(
     ) {
       if (Option.isNone(accountRouting)) return null;
       const delegates = task.delegateProviders ?? [];
-      const selection =
-        task.threadId === null ? launchModelSelection(yield* readSettings, task) : null;
-      const boundAutoThread =
-        task.threadId !== null && quotaRouting !== undefined
-          ? yield* threadManagement.getThreadShell(ThreadId.make(task.threadId)).pipe(
-              Effect.orElseSucceed(() => null),
-              Effect.map((shell) =>
-                shell !== null &&
-                shell.modelSelection !== undefined &&
-                (shell.modelSelection.quotaAwareAuto === true ||
-                  shell.autoRouteOwnerRunId !== undefined)
-                  ? shell
-                  : null,
-              ),
-            )
+      const boundThread =
+        task.threadId !== null
+          ? yield* threadManagement
+              .getThreadShell(ThreadId.make(task.threadId))
+              .pipe(Effect.orElseSucceed(() => null))
           : null;
-      if (task.threadId !== null && boundAutoThread === null && delegates.length === 0) return null;
+      const boundAutoThread =
+        boundThread?.modelSelection &&
+        (boundThread.modelSelection.quotaAwareAuto === true ||
+          boundThread.autoRouteOwnerRunId !== undefined)
+          ? boundThread
+          : null;
+      const boundSelection = boundAutoThread === null ? boundThread?.modelSelection : undefined;
+      const selection =
+        task.threadId === null
+          ? launchModelSelection(yield* readSettings, task)
+          : (boundSelection ?? null);
+      if (selection === null && boundAutoThread === null && delegates.length === 0) return null;
       const block = yield* accountRouting.value.scheduledRunBlock({
         selection,
-        projectId: task.projectId,
+        projectId: boundThread?.projectId ?? task.projectId,
         delegates,
-        ...(task.fallbackModelSelections === undefined
-          ? {}
-          : { fallbackModelSelections: task.fallbackModelSelections }),
-        ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
+        ...(task.threadId === null && task.fallbackModelSelections !== undefined
+          ? { fallbackModelSelections: task.fallbackModelSelections }
+          : {}),
+        ...(boundThread === null ? {} : { requesterThreadId: boundThread.id }),
+        ...(boundSelection !== undefined &&
+        boundThread !== null &&
+        (boundThread.activeProviderThreadId !== null ||
+          boundThread.latestRunId !== null ||
+          boundThread.delegatedFrom !== undefined)
+          ? {
+              continuation: {
+                currentInstanceId:
+                  boundThread.activeProviderThreadId === null
+                    ? null
+                    : boundThread.providerInstanceId,
+              },
+            }
+          : {}),
+        cachedOnly: options.cachedOnly,
       });
       if (!quotaRouting) return block;
       let checkAutoAvailability = selection?.quotaAwareAuto === true;
@@ -4144,6 +4160,7 @@ export const layer = Layer.effect(
         const unresolvedFallbacks =
           block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
         return {
+          ...block,
           driver: recovery.driver,
           until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
           accounts: recovery.accounts ?? [recovery.selection.instanceId],
@@ -4155,6 +4172,7 @@ export const layer = Layer.effect(
         const unresolvedFallbacks =
           block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
         return {
+          ...block,
           driver: recovery.driver,
           until: null,
           accounts: recovery.accounts,
@@ -4179,7 +4197,15 @@ export const layer = Layer.effect(
         const block = yield* usageBlockFor(current, { cachedOnly: false });
         if (block === null) return false;
         const now = yield* localNow;
-        const following = nextRunAt(current, now);
+        const continuationUntil = block.continuationUntil;
+        const following =
+          current.schedule.type === "interval" &&
+          continuationUntil !== undefined &&
+          Date.parse(continuationUntil) > DateTime.toEpochMillis(now) + current.schedule.everyMs
+            ? hasAlignedSlots(current)
+              ? nextRunAt(current, DateTime.makeUnsafe(Date.parse(continuationUntil) - 1))
+              : continuationUntil
+            : nextRunAt(current, now);
         // A daily task would lose its whole day to a limit that lifts within it, so a fixed-time
         // task that catches up runs once the room returns, unless its next time comes first.
         const waitsForRoom =

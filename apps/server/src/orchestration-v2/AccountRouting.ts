@@ -2095,30 +2095,58 @@ export interface UsageBlock {
   readonly until: string | null;
   /** Every out-of-usage account that keeps the run from starting. */
   readonly accounts: ReadonlyArray<ProviderInstanceId>;
+  /** A continuing thread's own account is blocked until this time. */
+  readonly continuationUntil?: string;
   /** Saved fallbacks that resolved to no eligible account for this check, with why. */
   readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback>;
+}
+
+interface ScheduledUsageRequest {
+  readonly selection: ModelSelection | null;
+  readonly projectId: ProjectId;
+  readonly delegates: ReadonlyArray<ProviderDriverKind>;
+  readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+  readonly requesterThreadId?: ThreadId;
+  readonly continuation?: { readonly currentInstanceId: ProviderInstanceId | null };
+  readonly cachedOnly?: boolean;
+}
+
+function continuationWait(
+  input: AccountRoutingContext & { readonly selection: ModelSelection },
+): UsageWait | null {
+  const { instanceId, model } = input.selection;
+  const provider = input.providers.find((entry) => entry.instanceId === instanceId);
+  if (provider === undefined) return null;
+  const limit = knownLimitEnd(accountLimitDetail(provider, input, model));
+  return limit === null
+    ? null
+    : { driver: provider.driver, end: limit.end, accounts: [instanceId] };
 }
 
 /**
  * Why a run should not start now: every account a new thread on `selection` could start on, or
  * every account of a provider it delegates to, is out of usage. Null when it can start, or when
- * no account could run it at all, which is not a usage limit. A null selection judges only the
- * delegates, as for a run sent to an existing thread, which waits for its own account.
+ * no account could run it at all, which is not a usage limit. A continuation uses the resolved
+ * account of the existing thread. A null selection judges only the delegates.
  */
 export function usageBlock(
-  input: AccountRoutingContext & {
-    readonly selection: ModelSelection | null;
-    readonly projectId: ProjectId;
-    readonly delegates: ReadonlyArray<ProviderDriverKind>;
-    readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-    readonly background?: boolean | undefined;
-    readonly scheduled?: boolean | undefined;
-  },
+  input: AccountRoutingContext &
+    ScheduledUsageRequest & {
+      readonly background?: boolean | undefined;
+      readonly scheduled?: boolean | undefined;
+    },
 ): UsageBlock | null {
+  const continuation =
+    input.continuation === undefined || input.selection === null || input.selection.quotaAwareAuto
+      ? null
+      : continuationWait({ ...input, selection: input.selection });
+  const continuationUntil = continuation === null ? null : limitEndIso(continuation.end);
   const waits = [
     input.selection === null || input.selection.quotaAwareAuto
       ? null
-      : launchWait({ ...input, selection: input.selection }),
+      : input.continuation === undefined
+        ? launchWait({ ...input, selection: input.selection })
+        : continuation,
     ...scheduledWorkflowParticipants(input.delegates).map(({ targets }) =>
       delegateWait(input, targets[0].driverKind),
     ),
@@ -2130,6 +2158,7 @@ export function usageBlock(
     driver: last.driver,
     until: limitEndIso(last.end),
     accounts: [...new Set(waits.flatMap((wait) => wait.accounts))],
+    ...(continuationUntil === null ? {} : { continuationUntil }),
     ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
   };
 }
@@ -2322,12 +2351,7 @@ export class AccountRouting extends Context.Service<
      * first, at most once an hour per account, and a reading that shows room lifts its recorded
      * holds. A failed check returns null, so it never keeps a task from running.
      */
-    readonly scheduledRunBlock: (input: {
-      readonly selection: ModelSelection | null;
-      readonly projectId: ProjectId;
-      readonly delegates: ReadonlyArray<ProviderDriverKind>;
-      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-    }) => Effect.Effect<UsageBlock | null>;
+    readonly scheduledRunBlock: (input: ScheduledUsageRequest) => Effect.Effect<UsageBlock | null>;
     /** Saved fallbacks that resolve to no eligible subscription account on this machine, with why. */
     readonly unresolvedFallbacks?: (input: {
       readonly projectId: ProjectId;
@@ -2588,27 +2612,35 @@ export const layer = Layer.effect(
           ),
         ),
       );
-    const readUsageBlock = Effect.fn("AccountRouting.readUsageBlock")(function* (input: {
-      readonly selection: ModelSelection | null;
-      readonly projectId: ProjectId;
-      readonly delegates: ReadonlyArray<ProviderDriverKind>;
-      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-      readonly background?: boolean | undefined;
-      readonly scheduled?: boolean | undefined;
-    }) {
+    const readUsageBlock = Effect.fn("AccountRouting.readUsageBlock")(function* (
+      input: ScheduledUsageRequest & { readonly background: true; readonly scheduled: true },
+    ) {
       const now = yield* DateTime.now;
       const providers = yield* providerRegistry.getProviders;
       const recordedLimits = yield* readLimits(now, providers);
       const settings = yield* serverSettings.getSettings;
-      // An occurrence has no thread yet, so only credits allowed to every thread let it run.
-      const block = usageBlock({
+      const context = {
         ...input,
         settings,
         providers,
         recordedLimits,
         nowMs: DateTime.toEpochMillis(now),
-        creditAccess: yield* readCreditAccess(settings, providers, undefined),
-      });
+        creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
+      };
+      const named = providers.find((entry) => entry.instanceId === input.selection?.instanceId);
+      const selection =
+        input.selection !== null &&
+        input.continuation !== undefined &&
+        named !== undefined &&
+        isPayPerUseAccount(named)
+          ? routeAccount({
+              ...context,
+              ...input.continuation,
+              selection: input.selection,
+              mcpSignInsNeeded: yield* readMcpSignIns(mcp, { ...context, mode: "loaded" }),
+            })
+          : input.selection;
+      const block = usageBlock({ ...context, selection });
       return { block, providers, recordedLimits };
     });
     const probedAt = yield* Ref.make(new Map<ProviderInstanceId, number>());
@@ -2772,9 +2804,9 @@ export const layer = Layer.effect(
       ),
       scheduledRunBlock: Effect.fn("AccountRouting.scheduledRunBlock")(
         function* (input) {
-          const scheduledInput = { ...input, background: true, scheduled: true };
+          const scheduledInput = { ...input, background: true, scheduled: true } as const;
           const read = yield* readUsageBlock(scheduledInput);
-          if (read.block === null) return null;
+          if (read.block === null || input.cachedOnly) return read.block;
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
           const probeable = read.block.accounts.flatMap((instanceId) => {
             const usage = read.providers.find(

@@ -3373,6 +3373,7 @@ it.effect(
       ]);
       const boundThreadId = ThreadId.make("thread:bound-auto-ab10745");
       const boundSends = yield* Ref.make<number>(0);
+      const boundSelection = yield* Ref.make<ModelSelection>(autoSelection);
       const pickedRoutes = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
 
       const settingsLayer = ServerSettings.layerTest({
@@ -3454,29 +3455,24 @@ it.effect(
       );
       const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadShell: (id) =>
-          Effect.succeed(
-            id === boundThreadId
-              ? ({
-                  id: boundThreadId,
-                  projectId,
-                  providerInstanceId: claudeA,
-                  modelSelection: {
-                    instanceId: claudeA,
-                    model: "claude-opus-5-5",
-                    quotaAwareAuto: true,
-                  },
-                  latestRunModelSelection: {
-                    instanceId: claudeA,
-                    model: "claude-opus-5-5",
-                  },
-                  activeProviderThreadId: "provider-thread:bound-auto" as never,
-                  latestRunId: RunId.make("run:bound-auto:1"),
-                  runtimeMode: "full-access",
-                  worktreePath: null,
-                  deletedAt: null,
-                  archivedAt: null,
-                } as never)
-              : null,
+          Ref.get(boundSelection).pipe(
+            Effect.map((selection) =>
+              id === boundThreadId
+                ? ({
+                    id: boundThreadId,
+                    projectId,
+                    providerInstanceId: selection.instanceId,
+                    modelSelection: selection,
+                    latestRunModelSelection: selection,
+                    activeProviderThreadId: "provider-thread:bound-auto" as never,
+                    latestRunId: RunId.make("run:bound-auto:1"),
+                    runtimeMode: "full-access",
+                    worktreePath: null,
+                    deletedAt: null,
+                    archivedAt: null,
+                  } as never)
+                : null,
+            ),
           ),
         getThreadRecords: () =>
           Effect.succeed({
@@ -3791,6 +3787,57 @@ it.effect(
           WHERE request_key = ${quotaEvidenceKey("request", requestId)}`;
         expect(shadow?.funding_evidence).toBe("unknown");
         expect(JSON.parse(shadow!.exclusions_json)).toEqual(exclusionsAfterLoss);
+
+        yield* service.setEnabled(
+          { id: codexTask.id, enabled: false },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const pinned = { instanceId: agB, model: "gemini-4-neon" };
+        yield* Ref.set(boundSelection, pinned);
+        yield* Ref.set(providersRef, [
+          makeAntigravity(agB),
+          makeAntigravity(agA),
+          makeClaude(claudeB),
+        ]);
+        const refusedAtPinned = yield* DateTime.now;
+        const resetAt = DateTime.formatIso(DateTime.add(refusedAtPinned, { hours: 6 }));
+        yield* store.recordUsageLimitRefusal({
+          providerInstanceId: agB,
+          refusedAt: refusedAtPinned,
+          resetAt,
+          code: "RESOURCE_EXHAUSTED",
+          modelScope: "gemini-default",
+        });
+        const { task: pinnedTask } = yield* service.upsert(
+          yield* historyTask("Pinned continuation following the default", {
+            schedule: { type: "interval", everyMs: 2 * 60 * 60_000 },
+            followsDefaultModel: true,
+            threadId: boundThreadId,
+            placement: "pinned",
+            threadMode: "continue",
+            modelSelection: pinned,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        expect(pinnedTask.modelSelection).toEqual(autoSelection);
+        const pinnedHold = yield* waitRuns(pinnedTask.id, 1);
+        yield* TestClock.adjust("4 hours");
+        yield* Fiber.join(pinnedHold);
+        expect(yield* Ref.get(boundSends)).toBe(0);
+        expect((yield* service.listRuns({ id: pinnedTask.id })).runs).toMatchObject([
+          { outcome: "skipped", skipReason: "usage_limited", usageLimit: { until: resetAt } },
+        ]);
+        expect(
+          (yield* service.list()).tasks.find((task) => task.id === pinnedTask.id)?.nextRunAt,
+        ).toBe(resetAt);
+        const resumed = yield* waitRuns(pinnedTask.id, 2);
+        yield* TestClock.adjust("2 hours");
+        yield* Fiber.join(resumed);
+        expect(yield* Ref.get(boundSends)).toBe(1);
+        expect((yield* service.listRuns({ id: pinnedTask.id })).runs[0]).toMatchObject({
+          outcome: "succeeded",
+          scheduledFor: resetAt,
+        });
       }).pipe(Effect.provide(fullLayer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
