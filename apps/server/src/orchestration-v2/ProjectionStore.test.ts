@@ -2635,6 +2635,18 @@ it.effect(
         undefined,
         918,
       );
+      // A stack pull request the chat dismissed is no longer its change: a later merge elsewhere
+      // lands none of its reviews.
+      const dismissedMergedElsewhere = yield* create("ready:review-beside-dismissed-merged-pr");
+      yield* addReview(dismissedMergedElsewhere, 0.75, "completed");
+      yield* linkPullRequest(dismissedMergedElsewhere, 60, { state: "open" }, undefined, 920);
+      yield* linkPullRequest(
+        yield* create("landed:merge-recorded-920"),
+        60,
+        { state: "merged", mergedAt: iso(0.25) },
+        undefined,
+        920,
+      );
       // A stale open copy of a merged pull request no longer speaks for the chat: its review of
       // newer work counts.
       const reviewedAfterMerge = yield* create("ready:review-after-merge-elsewhere");
@@ -2788,6 +2800,11 @@ it.effect(
       SET payload_json = json_set(payload_json, '$.pullRequests[0].snapshot', json('null'))
       WHERE thread_id = ${unsyncedLinkMerged.id}
     `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests[0].source', 'stack-dismissed')
+      WHERE thread_id = ${dismissedMergedElsewhere.id}
+    `;
       // At this instant a plain conversion to Julian days and SQLite's differ in the last bit.
       const approvalInstant = "2026-12-10T00:01:55.000Z";
       yield* sql`
@@ -2854,6 +2871,7 @@ it.effect(
       );
       assert.isFalse(yield* store.hasChangeInFlight(mergedAtApproval.id));
       assert.isFalse(yield* store.hasChangeInFlight(unsyncedLinkMerged.id));
+      assert.isTrue(yield* store.hasChangeInFlight(dismissedMergedElsewhere.id));
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),
@@ -2891,6 +2909,7 @@ it.effect(
         ThreadId.make("ready:pr-stale-copy-after-block-cleared"),
         ThreadId.make("ready:pr-dated-from-block"),
         ThreadId.make("ready:pr-ready-1m"),
+        ThreadId.make("ready:review-beside-dismissed-merged-pr"),
         ThreadId.make("ready:review-after-merge-elsewhere"),
       ]);
       // A reviewer may send back a change under way, ready or not; nothing else is under way.

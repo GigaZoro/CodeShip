@@ -11912,6 +11912,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       // valid link proves nothing, and a candidate with one is passed over.
       const copiesByPullRequest = new Map<string, Array<LandingCopy>>();
       const ownLinks: Array<{ threadId: string; key: string; judges?: boolean }> = [];
+      const ownMerges: Array<{ threadId: string; at: number }> = [];
       for (const row of candidates) {
         if (row.kind !== "link" || row.link === null) continue;
         const own = row.own === 1;
@@ -11932,7 +11933,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           continue;
         }
         if ("unsynced" in copy) {
-          if (own) ownLinks.push({ threadId: row.thread_id, key: pullRequestKey(copy.unsynced) });
+          if (own && copy.unsynced.source !== "stack-dismissed") {
+            ownLinks.push({ threadId: row.thread_id, key: pullRequestKey(copy.unsynced) });
+          }
           continue;
         }
         const key = pullRequestKey(copy.link);
@@ -11946,12 +11949,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           own,
         };
         group.push(placed);
-        if (own) {
-          ownLinks.push({
-            threadId: row.thread_id,
-            key,
-            judges: copy.snapshot.state === "open" && copy.link.source !== "stack-dismissed",
-          });
+        // A dismissed link is no longer the chat's change: only a merge its own copy recorded
+        // before the dismissal speaks for it.
+        if (own && copy.link.source === "stack-dismissed") {
+          if (copy.merged !== null) ownMerges.push({ threadId: row.thread_id, at: copy.merged });
+        } else if (own) {
+          ownLinks.push({ threadId: row.thread_id, key, judges: copy.snapshot.state === "open" });
         }
       }
       const reviewRows = [];
@@ -11981,6 +11984,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           }
         }
       }
+      for (const merge of ownMerges) landed(merge.threadId, merge.at);
       for (const link of ownLinks) {
         const merge = mergedAt.get(link.key);
         if (merge !== undefined) landed(link.threadId, merge);

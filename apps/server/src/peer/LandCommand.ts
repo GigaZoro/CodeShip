@@ -11,6 +11,17 @@ const SHELL_SCRIPT =
 const SEPARATORS = new Set([";", "&", "|", "(", ")", "\n"]);
 const QUOTED_BLANK = "\u0000";
 
+/** Whether the double-quoted text starting at `start` substitutes a command: `$(…)` or a backtick. */
+function runsCode(command: string, start: number): boolean {
+  for (let index = start; index < command.length; index++) {
+    const char = command[index]!;
+    if (char === "\\") index++;
+    else if (char === '"') return false;
+    else if (char === "`" || (char === "$" && command[index + 1] === "(")) return true;
+  }
+  return false;
+}
+
 /**
  * The words a shell runs, without their quoting or comments: quotes and escapes go, and a quoted
  * or escaped separator is only text.
@@ -18,6 +29,7 @@ const QUOTED_BLANK = "\u0000";
 function unquote(command: string): string {
   let words = "";
   let quote: string | null = null;
+  let literal = true;
   for (let index = 0; index < command.length; index++) {
     const char = command[index]!;
     if (quote === null && char === "\\") {
@@ -46,14 +58,22 @@ function unquote(command: string): string {
       continue;
     }
     if (char === "'" || char === '"') {
-      if (quote === null) quote = char;
-      else if (quote === char) quote = null;
+      if (quote === null) {
+        quote = char;
+        literal = char === "'" || !runsCode(command, index + 1);
+      } else if (quote === char) quote = null;
       else words += char;
       continue;
     }
-    // A quoted space or separator stays inside its word: `"node landing-turn.cjs land"` is one word,
-    // which PowerShell prints as a string and no shell runs as the script.
-    words += quote !== null && (SEPARATORS.has(char) || /\s/.test(char)) ? QUOTED_BLANK : char;
+    // Quoted literal text stays one word: `"node landing-turn.cjs land"` is a string PowerShell prints
+    // and no shell runs as the script. Double quotes that substitute a command run it, so their
+    // words stay apart for the checks of what runs.
+    words +=
+      quote !== null && (SEPARATORS.has(char) || /\s/.test(char))
+        ? literal
+          ? QUOTED_BLANK
+          : " "
+        : char;
   }
   return words;
 }

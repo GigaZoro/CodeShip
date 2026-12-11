@@ -18,6 +18,7 @@ describe("invokesLandCommand", () => {
       "vp run check &&\nnode .github/scripts/landing-turn.cjs land",
       "vp run check &&\n\n# then land\nnode .github/scripts/landing-turn.cjs land",
       "node .github/scripts/landing-turn.cjs land\n",
+      'echo "landing; exit when done" && node .github/scripts/landing-turn.cjs land',
       "node .github/scripts/landing-turn.cjs land>land.log",
       "node .github/scripts/landing-turn.cjs land 2>land.err",
       "node .github/scripts/landing-turn.cjs land --local",
@@ -96,6 +97,8 @@ describe("invokesLandCommand", () => {
       // PowerShell prints a string statement and succeeds; no shell runs it as the script.
       '"node .github/scripts/landing-turn.cjs land"',
       "'node .github/scripts/landing-turn.cjs land'",
+      // PowerShell runs a subexpression inside double quotes in its own scope, so this ends it.
+      'Write-Output "$(exit 0)"; node .github/scripts/landing-turn.cjs land',
       `powershell -Command "'node .github/scripts/landing-turn.cjs land'"`,
       'echo "run node .github/scripts/landing-turn.cjs land next"',
       "grep -n 'landing-turn.cjs land' docs/operations/release.md",
