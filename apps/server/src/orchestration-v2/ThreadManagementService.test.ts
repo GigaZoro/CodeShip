@@ -1209,6 +1209,52 @@ it.effect(
   },
 );
 
+it.effect("never falls back to the excluded owner of a scheduled Auto thread (AB#12057)", () => {
+  const instanceId = ProviderInstanceId.make("claudeAgent");
+  const selection = { instanceId, model: "claude-opus-5-5", quotaAwareAuto: true };
+  const dispatched: OrchestrationV2ServerCommand[] = [];
+  const layerTest = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: { [instanceId]: { driver: "claudeAgent", enabled: true } },
+    }),
+    {
+      started: true,
+      modelSelection: selection,
+      latestRunModelSelection: selection,
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        select: () =>
+          Effect.fail(
+            new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No eligible route." }),
+          ),
+      }),
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        routeStartedAuto: () => Effect.succeed({ kind: "stay", selection }),
+      }),
+    },
+  )(dispatched);
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const result = yield* Effect.result(
+      threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:scheduled-exclusion"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:scheduled-exclusion"),
+        scheduledTaskId: ScheduledTaskId.make("scheduled-task:excluded-owner"),
+        routingConstraints: { excludeVendorFamily: "anthropic" },
+        text: "Continue",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      }),
+    );
+    expect(dispatched).toEqual([]);
+    expect(result).toMatchObject({ failure: { _tag: "OrchestratorAutoRouteUnavailableError" } });
+  }).pipe(Effect.provide(layerTest));
+});
+
 it.effect(
   "a started Auto thread omits its previous provider's options when re-routing across providers",
   () => {

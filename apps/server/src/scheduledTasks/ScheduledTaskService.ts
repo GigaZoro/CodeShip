@@ -13,7 +13,11 @@ import {
   managedPolicyDeniedMessage,
   managedRuntimeModeDenial,
 } from "@t3tools/contracts/managedPolicy";
-import { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  AutoRoutingConstraints,
+  hasVendorExclusions,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
 import {
   isOrchestrationV2TerminalRunStatus,
   type OrchestrationV2ThreadShell,
@@ -123,7 +127,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
-import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
+import {
+  AutoQuotaRouting,
+  describeAutoRouteExclusions,
+} from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -138,7 +145,10 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
+import {
+  OrchestratorAutoRouteUnavailableError,
+  OrchestratorDispatchError,
+} from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -195,6 +205,8 @@ const isLostPromptFileRead = (
 ): error is PromptFileReader.PromptFileReadError =>
   error._tag === "PromptFileReadError" && error.lostConnection;
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
+const isAutoRouteUnavailable = Schema.is(OrchestratorAutoRouteUnavailableError);
+const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
 const PROMPT_TOO_LONG = "The filled-in prompt is too long.";
 const witnessNotInOrder = (taskId: ScheduledTaskId) =>
   new ScheduledTaskError({
@@ -248,6 +260,7 @@ const RUN_HISTORY_RETENTION = 50;
 const QUIET_SKIP_REASONS = [
   "no_work",
   "usage_limited",
+  "auto_route_unavailable",
   "live_run_limit",
   "memory",
   "repo_capacity",
@@ -469,9 +482,7 @@ const encodeRoutingConstraintsJson = Schema.encodeSync(RoutingConstraintsJson);
 const hasRoutingConstraints = (constraints: AutoRoutingConstraints): boolean =>
   constraints.capabilityTier !== undefined ||
   constraints.minTier !== undefined ||
-  (constraints.excludeVendorFamily !== undefined &&
-    (typeof constraints.excludeVendorFamily === "string" ||
-      constraints.excludeVendorFamily.length > 0));
+  hasVendorExclusions(constraints);
 const DelegateProvidersJson = Schema.fromJsonString(ScheduledTaskDelegateProviders);
 const decodeDelegateProvidersJson = Schema.decodeUnknownEffect(DelegateProvidersJson);
 const encodeDelegateProvidersSchema = Schema.encodeSync(DelegateProvidersJson);
@@ -1876,9 +1887,17 @@ export const layer = Layer.effect(
     });
 
     const getRows = (id: ScheduledTaskId) =>
-      sql<ScheduledTaskRow>`
+      sql<
+        ScheduledTaskRow & {
+          readonly last_run_webhook_delivery_id: string | null;
+          readonly backoff_interval_ms: number | null;
+        }
+      >`
       SELECT
         task_id,
+        last_run_id,
+        last_run_webhook_delivery_id,
+        backoff_interval_ms,
         title,
         description_json,
         prompt,
@@ -1976,7 +1995,9 @@ export const layer = Layer.effect(
       WHERE task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
 
-    const findTask = Effect.fn("ScheduledTaskService.findTask")(function* (id: ScheduledTaskId) {
+    const findTaskState = Effect.fn("ScheduledTaskService.findTask")(function* (
+      id: ScheduledTaskId,
+    ) {
       const rows = yield* getRows(id).pipe(
         Effect.mapError((cause) =>
           taskError("Could not load schedule task.", { taskId: id, cause }),
@@ -1985,8 +2006,16 @@ export const layer = Layer.effect(
       const row = rows[0];
       if (row === undefined) return null;
       const task = withPolicy(yield* decodeRow(row, yield* readWebhookOrigin));
-      return withRunCheck(yield* Ref.get(runChecks))(withDefaultModel(yield* readSettings)(task));
+      return {
+        task: withRunCheck(yield* Ref.get(runChecks))(withDefaultModel(yield* readSettings)(task)),
+        lastRunId: row.last_run_id ?? null,
+        lastTrigger: row.last_run_trigger,
+        lastDeliveryId: row.last_run_webhook_delivery_id,
+        backoff: row.backoff_interval_ms,
+      };
     });
+    const findTask = (id: ScheduledTaskId) =>
+      findTaskState(id).pipe(Effect.map((state) => state?.task ?? null));
 
     const findWebhookCredentials = (id: ScheduledTaskId) =>
       getRows(id).pipe(
@@ -2660,7 +2689,7 @@ export const layer = Layer.effect(
       id: string,
       result: {
         readonly completedAt: string;
-        readonly outcome: "succeeded" | "failed";
+        readonly outcome: "succeeded" | "failed" | "skipped";
         readonly threadId: ThreadId | null;
         readonly error: string | null;
         readonly failover?: ScheduledTaskRunFailover | null;
@@ -2674,6 +2703,7 @@ export const layer = Layer.effect(
           UPDATE scheduled_task_runs
           SET completed_at = ${result.completedAt},
               outcome = ${result.outcome},
+              skip_reason = ${result.outcome === "skipped" ? "auto_route_unavailable" : null},
               thread_id = ${result.threadId},
               error = ${result.error},
               failover_from = ${result.failover?.from ?? null},
@@ -3151,8 +3181,8 @@ export const layer = Layer.effect(
       let runRecordId = `${task.id}:${DateTime.toEpochMillis(startedAt)}:${recordTrigger}`;
       const run = Effect.gen(function* () {
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
-        const active = yield* findTask(task.id);
-        if (active === null) {
+        const previous = yield* findTaskState(task.id);
+        if (previous === null) {
           if (webhook !== undefined) {
             return yield* new WebhookDeliverySkipped({
               reason: "The task was deleted before this delivery ran.",
@@ -3163,6 +3193,7 @@ export const layer = Layer.effect(
           }
           return { task, threadId: null, dispatchFailed: false };
         }
+        const active = previous.task;
         if (
           webhook !== undefined &&
           (yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId} AND state = 'completed'`.pipe(
@@ -3541,6 +3572,47 @@ export const layer = Layer.effect(
         const runSucceeded = result._tag === "Success";
         if (webhook !== undefined && runSucceeded) yield* Ref.set(webhook.dispatched, true);
         const completedAt = yield* localNow;
+        const failure = result._tag === "Failure" ? Cause.squash<unknown>(result.cause) : null;
+        const routeFailure = isThreadLaunchError(failure) ? failure.cause : failure;
+        if (
+          webhook === undefined &&
+          hasVendorExclusions(active.routingConstraints) &&
+          isAutoRouteUnavailable(routeFailure)
+        ) {
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* finishRunRecord(task.id, runRecordId, {
+                completedAt: iso(completedAt),
+                outcome: "skipped",
+                error: routeFailure.detail,
+                threadId: null,
+              });
+              yield* sql`
+              UPDATE scheduled_tasks
+              SET updated_at = ${iso(completedAt)},
+                  next_run_at = CASE WHEN ${trigger !== "manual"} AND next_run_at IS ${active.nextRunAt}
+                    THEN ${nextRunAt(active, completedAt)} ELSE next_run_at END,
+                  last_run_id = ${previous.lastRunId},
+                  last_run_trigger = ${previous.lastTrigger},
+                  last_run_scheduled_for = ${active.lastRunScheduledFor ?? null},
+                  last_run_webhook_delivery_id = ${previous.lastDeliveryId},
+                  backoff_interval_ms = CASE WHEN next_run_at IS ${active.nextRunAt}
+                    THEN ${previous.backoff} ELSE backoff_interval_ms END,
+                  last_run_at = ${active.lastRunAt},
+                  last_run_status = ${active.lastRunStatus},
+                  last_run_error = ${active.lastRunError}
+              WHERE task_id = ${task.id} AND last_run_id = ${runRecordId} AND last_run_status = 'running'
+            `;
+            }),
+          );
+          yield* milestone("skipped", "auto_route_unavailable");
+          yield* notifyChanged;
+          return {
+            task: (yield* findTask(task.id)) ?? active,
+            threadId: null,
+            dispatchFailed: false,
+          };
+        }
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
         const lastRunError = runSucceeded
           ? null
@@ -3817,6 +3889,7 @@ export const layer = Layer.effect(
         readonly startedAt?: DateTime.DateTime;
         readonly ranOn?: EnvironmentId;
         readonly check?: ScheduledTaskRunCheck;
+        readonly error?: string;
         readonly usageLimit?: ScheduledTaskRunUsageLimit;
         readonly memory?: MemoryShortage;
         readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback>;
@@ -4169,9 +4242,9 @@ export const layer = Layer.effect(
       if (!checkAutoAvailability && boundAutoThread !== null) {
         const started =
           boundAutoThread.activeProviderThreadId !== null || boundAutoThread.latestRunId !== null;
-        if (!started) {
-          checkAutoAvailability = boundAutoThread.modelSelection.quotaAwareAuto === true;
-          autoRequiredOptions = boundAutoThread.modelSelection.options;
+        if (!started || hasVendorExclusions(task.routingConstraints)) {
+          checkAutoAvailability = started || boundAutoThread.modelSelection.quotaAwareAuto === true;
+          autoRequiredOptions = started ? undefined : boundAutoThread.modelSelection.options;
         } else {
           const owner = pinnedModelSelection(
             boundAutoThread.modelSelection.quotaAwareAuto
@@ -4238,6 +4311,17 @@ export const layer = Layer.effect(
           ...(exclusions === undefined ? {} : { exclusions }),
         };
       }
+      if (
+        recovery.kind === "unknown" &&
+        block === null &&
+        hasVendorExclusions(task.routingConstraints)
+      ) {
+        return {
+          autoRouteUnavailable:
+            "Auto has no eligible provider available for this scheduled task." +
+            describeAutoRouteExclusions(exclusions),
+        };
+      }
       return block && exclusions !== undefined ? { ...block, exclusions } : block;
     });
 
@@ -4256,6 +4340,21 @@ export const layer = Layer.effect(
         if (block === null) return false;
         const now = yield* localNow;
         const following = nextRunAt(current, now);
+        const unmoved = fire.localFixedTime
+          ? sql`${occurrenceUnmoved(task)}
+          AND COALESCE(incarnation_id, created_at) = ${fire.localFixedTime.incarnation}
+          AND updated_at = ${current.updatedAt}`
+          : occurrenceUnmoved(task);
+        if ("autoRouteUnavailable" in block) {
+          const skipped = yield* recordQuietSkip(task, fire, unmoved, {
+            reason: "auto_route_unavailable",
+            error: block.autoRouteUnavailable,
+            next: following,
+            now,
+          });
+          if (skipped) yield* notifyChanged;
+          return true;
+        }
         // A daily task would lose its whole day to a limit that lifts within it, so a fixed-time
         // task that catches up runs once the room returns, unless its next time comes first.
         const waitsForRoom =
@@ -4264,11 +4363,6 @@ export const layer = Layer.effect(
             block.until !== null &&
             (current.catchUpMissedRun ?? defaultCatchUpMissedRun(current.schedule)) &&
             (following === null || Date.parse(block.until) < Date.parse(following)));
-        const unmoved = fire.localFixedTime
-          ? sql`${occurrenceUnmoved(task)}
-          AND COALESCE(incarnation_id, created_at) = ${fire.localFixedTime.incarnation}
-          AND updated_at = ${current.updatedAt}`
-          : occurrenceUnmoved(task);
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
           reason: "usage_limited",
           ...(fire.localFixedTime &&
@@ -8620,8 +8714,13 @@ export const layer = Layer.effect(
             AND json_extract(t.schedule_json, '$.type') = 'once'
             AND EXISTS (
               SELECT 1 FROM scheduled_task_runs r WHERE r.task_id = t.task_id
-                AND r.skip_reason = 'usage_limited' AND r.completed_at = t.updated_at
-                AND json_extract(r.usage_limit_json, '$.until') IS t.next_run_at
+                AND r.completed_at = t.updated_at
+                AND (
+                  (r.skip_reason = 'usage_limited'
+                    AND json_extract(r.usage_limit_json, '$.until') IS t.next_run_at)
+                  OR (r.skip_reason = 'auto_route_unavailable' AND t.next_run_at IS NULL
+                    AND r.trigger IN ('scheduled', 'catch_up'))
+                )
             )
           ORDER BY t.task_id LIMIT 100
         `;

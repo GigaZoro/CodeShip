@@ -311,6 +311,8 @@ export const ScheduledTaskRunSkipReason = Schema.Literals([
   "unconfirmed",
   /** Every account the task could start on, or every account of a delegate provider, was out of usage. */
   "usage_limited",
+  /** No eligible Auto route remained after applying the scheduled task's vendor exclusions. */
+  "auto_route_unavailable",
   /** As many of its runs as its live-run limit allows were still working, delegated tasks included. */
   "live_run_limit",
   /** This machine's memory read short, so nothing new started on it. */

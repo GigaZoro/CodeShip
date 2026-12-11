@@ -25,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -38,6 +39,7 @@ import * as AutoQuotaRoutingModule from "../orchestration-v2/AutoQuotaRouting.ts
 import { quotaEvidenceKey } from "../orchestration-v2/AutoQuotaShadow.ts";
 import { codexWorkspaceFunding } from "../provider/CodexProvider.ts";
 import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
+import { OrchestratorAutoRouteUnavailableError } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
@@ -994,14 +996,14 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       expect(runs[1]?.error).toContain("Claude is out of usage until Friday.");
 
       // Each task keeps its latest 50 runs, and older ones from the last 90 days; the list shows
-      // the newest 100, room for 50 runs and the five quiet skip buckets.
+      // the newest 110, room for 50 runs and the six quiet skip buckets.
       const sql = yield* SqlClient.SqlClient;
       const insertRun = (runId: string, startedAt: string) =>
         sql`INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at, outcome)
           VALUES (${runId}, ${task.id}, 'scheduled', ${startedAt}, 'succeeded')`;
       yield* insertRun("expired", "2026-08-01T00:00:00.000Z");
       yield* insertRun("in-window", "2026-08-13T00:00:00.000Z");
-      for (let index = 0; index < 100; index += 1) {
+      for (let index = 0; index < 110; index += 1) {
         yield* insertRun(
           `recent-${index}`,
           DateTime.formatIso(
@@ -1012,14 +1014,14 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       yield* TestClock.adjust("1 minute");
       yield* service.runNow({ id: task.id });
       const kept = (yield* service.listRuns({ id: task.id })).runs;
-      expect(kept).toHaveLength(100);
+      expect(kept).toHaveLength(110);
       expect(kept[0]?.threadId).toBe("thread-second");
       const stored = yield* sql<{ run_id: string }>`
         SELECT run_id FROM scheduled_task_runs WHERE run_id IN ('expired', 'in-window')`;
       expect(stored).toEqual([{ run_id: "in-window" }]);
       const counted = yield* sql<{ count: number }>`
         SELECT COUNT(*) AS count FROM scheduled_task_runs WHERE task_id = ${task.id}`;
-      expect(counted).toEqual([{ count: 104 }]);
+      expect(counted).toEqual([{ count: 114 }]);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -3232,6 +3234,10 @@ it.effect(
 );
 
 it.effect.each([
+  { name: "AB#12057 readmits a one-time task", scenario: "once" },
+  { name: "AB#12057 checks the bound owner", scenario: "bound" },
+  { name: "AB#12057 rejects excluded routes", scenario: "excluded" },
+  { name: "AB#12057 refreshes stale inventory", scenario: "refresh" },
   { name: "keeps scheduled Auto routing quota-aware", scenario: "auto" },
   { name: "dispatches the scheduled continuation on the sibling with room", scenario: "sibling" },
   { name: "keeps the hourly cadence while the continuation is limited", scenario: "cadence" },
@@ -3336,7 +3342,10 @@ it.effect.each([
         skills: [],
       });
 
-      const makeCodex = (instanceId: ProviderInstanceId): ServerProvider => ({
+      const makeCodex = (
+        instanceId: ProviderInstanceId,
+        model = "gpt-6.2-astra",
+      ): ServerProvider => ({
         ...makeClaude(instanceId, {
           checkedAt: start,
           plan: "pro",
@@ -3354,8 +3363,8 @@ it.effect.each([
         },
         models: [
           {
-            slug: "gpt-6.2-astra",
-            name: "GPT-6.2 Astra",
+            slug: model,
+            name: model,
             aliases: [],
             isCustom: false,
             capabilities: {
@@ -3380,6 +3389,8 @@ it.effect.each([
       const boundSends = yield* Ref.make<ReadonlyArray<ProviderInstanceId>>([]);
       const boundSelection = yield* Ref.make<ModelSelection>(autoSelection);
       const pickedRoutes = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
+      const weeklyReading = yield* Ref.make<ServerProvider["usageLimits"]>(undefined);
+      const snapshots = yield* PubSub.unbounded<ReadonlyArray<ServerProvider>>();
 
       const settingsLayer = ServerSettings.layerTest({
         failoverLimitedThreads: true,
@@ -3398,7 +3409,28 @@ it.effect.each([
 
       const registryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: Ref.get(providersRef),
-        refreshUsageIfStale: () => Ref.get(providersRef),
+        streamChanges: Stream.fromPubSub(snapshots),
+        observeAutoStartAccount: (id) =>
+          Ref.modify(providersRef, (all) => {
+            const current = all.find((p) => p.instanceId === id);
+            if (id !== codex || current?.availability !== "unavailable") return [null, all];
+            const ready = { ...current, availability: "available" as const };
+            return [ready, all.map((p) => (p === current ? ready : p))];
+          }),
+        refreshUsageIfStale: ({ instanceIds, staleObservations, waitMs }) =>
+          Effect.gen(function* () {
+            const usageLimits = yield* Ref.get(weeklyReading);
+            if (usageLimits !== undefined && waitMs >= 1_000 && instanceIds.includes(codex)) {
+              yield* Ref.update(providersRef, (all) =>
+                all.map((provider) =>
+                  provider.instanceId === codex && staleObservations(provider).length > 0
+                    ? { ...provider, usageLimits }
+                    : provider,
+                ),
+              );
+            }
+            return yield* Ref.get(providersRef);
+          }),
         autoWorkspaceModels: () => Effect.undefined,
         fundingForWorkspace: (input) => {
           const provider = input.provider;
@@ -3505,18 +3537,35 @@ it.effect.each([
           return ThreadLaunchService.ThreadLaunchService.of({
             launch: (input: ThreadLaunchService.ThreadLaunchInput) =>
               Effect.gen(function* () {
-                const route = yield* autoQuota.select({
-                  requestId: input.commandId,
-                  projectId: input.projectId,
-                  workClass: "scheduled",
-                  runtimeMode: input.runtimeMode,
-                  ...(input.initialMessage?.routingConstraints === undefined
-                    ? {}
-                    : { routingConstraints: input.initialMessage.routingConstraints }),
-                  accepts: (provider) =>
-                    !provider.supportedRuntimeModes?.length ||
-                    provider.supportedRuntimeModes.includes(input.runtimeMode),
-                });
+                const route = yield* autoQuota
+                  .select({
+                    requestId: input.commandId,
+                    projectId: input.projectId,
+                    workClass: "scheduled",
+                    runtimeMode: input.runtimeMode,
+                    ...(input.initialMessage?.routingConstraints === undefined
+                      ? {}
+                      : { routingConstraints: input.initialMessage.routingConstraints }),
+                    accepts: (provider) =>
+                      !provider.supportedRuntimeModes?.length ||
+                      provider.supportedRuntimeModes.includes(input.runtimeMode),
+                  })
+                  .pipe(
+                    Effect.catchTags({
+                      QuotaRouteUnavailable: (error) =>
+                        Effect.fail(
+                          new ThreadLaunchService.ThreadLaunchError({
+                            operation: "create-thread",
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            cause: new OrchestratorAutoRouteUnavailableError({
+                              commandId: input.commandId,
+                              detail: error.message,
+                            }),
+                          }),
+                        ),
+                    }),
+                  );
                 yield* Ref.update(pickedRoutes, (seen) => [...seen, route.selection]);
                 return {
                   threadId: ThreadId.make(`thread-${input.commandId}`),
@@ -3544,6 +3593,7 @@ it.effect.each([
                 isScratchProject: () => Effect.succeed(false),
               }),
               threadsLayer,
+              registryLayer,
               layerSharedTaskDependencies(),
               Layer.mock(SecretRequests.SecretRequests)({}),
               accountRoutingLayer,
@@ -3566,6 +3616,131 @@ it.effect.each([
             Stream.runHead,
             Effect.forkChild,
           );
+
+        if (
+          scenario === "excluded" ||
+          scenario === "refresh" ||
+          scenario === "bound" ||
+          scenario === "once"
+        ) {
+          yield* Ref.set(providersRef, [makeClaude(claudeB)]);
+          const routing = yield* AutoQuotaRouting;
+          const control = yield* routing.select({
+            requestId: CommandId.make("ab12057-control"),
+            projectId,
+            workClass: "scheduled",
+            routingConstraints: { capabilityTier: "standard" },
+            accepts: () => true,
+          });
+          expect(control).toMatchObject({
+            reason: "only_available",
+            selection: { model: "claude-opus-5-5" },
+          });
+          const terra = "gpt-6.1-terra";
+          if (scenario === "refresh") {
+            const observedAt = DateTime.formatIso(
+              DateTime.add(yield* DateTime.now, { minutes: 10 }),
+            );
+            const weekly = {
+              checkedAt: observedAt,
+              plan: "pro",
+              usageAllowed: true,
+              windows: [
+                {
+                  id: "weekly",
+                  kind: "weekly" as const,
+                  label: "Weekly",
+                  usedPercent: 17,
+                  windowDurationMins: 10_080,
+                },
+              ],
+            };
+            const stale = makeCodex(codex, terra);
+            yield* Ref.set(weeklyReading, weekly);
+            yield* Ref.set(providersRef, [
+              makeClaude(claudeB),
+              {
+                ...stale,
+                availability: "unavailable",
+                checkedAt: "2026-11-10T11:00:00.000Z",
+                usageLimits: {
+                  ...weekly,
+                  checkedAt: "2026-11-10T11:00:00.000Z",
+                  usageAllowed: false,
+                  windows: [],
+                },
+              },
+            ]);
+          }
+          const { task: guardedTask } = yield* service.upsert(
+            yield* historyTask("Auto excludes Anthropic", {
+              schedule:
+                scenario === "once"
+                  ? { type: "once", runAt: "2026-11-10T12:10:00.000Z" }
+                  : { type: "interval", everyMs: 10 * 60_000 },
+              ...(scenario === "bound" ? { threadId: boundThreadId, threadMode: "continue" } : {}),
+              modelSelection: { ...autoSelection, model: "claude-sonnet-5-5" },
+              routingConstraints: {
+                capabilityTier: "standard",
+                excludeVendorFamily: ["anthropic"],
+              },
+              fallbackModelSelections: [{ instanceId: codex, model: terra }],
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const first = yield* waitRuns(guardedTask.id, 1);
+          yield* TestClock.adjust("10 minutes");
+          yield* Fiber.join(first);
+          if (scenario === "refresh") {
+            const allowed = { instanceId: codex, model: terra };
+            expect(yield* Ref.get(pickedRoutes)).toMatchObject([allowed]);
+            yield* service.runNow({ id: guardedTask.id });
+            expect(yield* Ref.get(pickedRoutes)).toMatchObject([allowed, allowed]);
+            return;
+          }
+          expect((yield* service.listRuns({ id: guardedTask.id })).runs[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "auto_route_unavailable",
+          });
+          expect(yield* Ref.get(pickedRoutes)).toEqual([]);
+          expect(yield* Ref.get(boundSends)).toEqual([]);
+          if (scenario === "bound") return;
+          if (scenario === "once") {
+            const recovered = [makeClaude(claudeB), makeCodex(codex, terra)];
+            expect((yield* service.list()).tasks[0]).toMatchObject({
+              lastRunAt: null,
+              nextRunAt: null,
+            });
+            yield* Ref.set(providersRef, recovered);
+            yield* PubSub.publish(snapshots, recovered);
+            yield* TestClock.adjust("1 minute");
+            expect((yield* service.listRuns({ id: guardedTask.id })).runs).toMatchObject([
+              { outcome: "succeeded" },
+              { outcome: "skipped" },
+            ]);
+            expect(yield* Ref.get(pickedRoutes)).toMatchObject([
+              { instanceId: codex, model: terra },
+            ]);
+            return;
+          }
+          const manual = yield* service.runNow({ id: guardedTask.id });
+          expect(manual.task).toMatchObject({
+            lastRunAt: null,
+            runCount: 0,
+            nextRunAt: "2026-11-10T12:20:00.000Z",
+          });
+          expect(manual.task?.lastRunScheduledFor).toBeUndefined();
+          expect((yield* service.listRuns({ id: guardedTask.id })).runs).toContainEqual(
+            expect.objectContaining({
+              trigger: "manual",
+              outcome: "skipped",
+              skipReason: "auto_route_unavailable",
+            }),
+          );
+          expect(yield* Ref.get(pickedRoutes)).toEqual([]);
+
+          return;
+        }
 
         if (scenario !== "auto") {
           const pinned = { instanceId: agB, model: "gemini-4-neon" };
