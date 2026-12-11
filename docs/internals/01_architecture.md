@@ -46,6 +46,12 @@ The event log retains only a bounded replay window, so projections cannot be reb
 from the log. Retained events must remain decodable across upgrades: schema changes affect stored
 history at startup, not just live RPC traffic.
 
+A delegated review can name a checkout on the same host. Its task stores the reviewed checkout
+and commit separately from the child thread's working directory. Shared reviews verify the target
+again at verdict submission. Worktree-isolated reviewers inspect their own pinned checkout.
+The review record binds the structured verdict to that same commit.
+See [delegated review records](../orchestration-v2/orchestrator-mcp-server.md#t3_review_records).
+
 ## Turn completion and checkpoints
 
 A provider turn ending and follow-up work settling (checkpoints, diffs, PR sync) are separate

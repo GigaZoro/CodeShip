@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { markdownCodeSpan } from "@t3tools/shared/markdownStandalone";
 import {
   optionSelectionProblem,
   withLegacyOptionSelections,
@@ -306,12 +307,13 @@ export function reviewRequest(
       input.newReviewPart === undefined ? {} : { newPartReason: input.newReviewPart },
     );
   }
-  return input.newReviewPart === undefined
+  const reviewOption = input.reviewTarget === undefined ? "newReviewPart" : "reviewTarget";
+  return input.newReviewPart === undefined && input.reviewTarget === undefined
     ? Effect.undefined
     : Effect.fail(
         new OrchestratorMcpFailure({
           code: "invalid_request",
-          message: 'newReviewPart applies only to role "review".',
+          message: `${reviewOption} applies only to role "review".`,
         }),
       );
 }
@@ -413,22 +415,42 @@ export function reviewDeltaNote(
   }
 }
 
-/** What a reviewer with a pinned checkout is told, so the server can record its answer. */
+/** What a reviewer with a verified subject is told, so the server can record its answer. */
 export function reviewRecordNote(subject: {
   readonly head: string;
   readonly branch?: string | undefined;
+  readonly path?: string | undefined;
+  readonly pinnedWorktree?: true | undefined;
 }): string {
   const branch = subject.branch === undefined ? "" : ` (branch ${subject.branch})`;
-  return `\n\n[T3 review record] Your checkout was created at commit ${subject.head}${branch}, and your verdict is recorded for it. Report your findings in your final message and submit the verdict with \`t3_submit_output\`: one written only in the report records nothing. Only a review finished in this first turn is recorded, so wait for your commands and subagents inside it: nothing is recorded once you are woken or resumed, get another message or have a question answered. Submit \`blocked\` if you were asked to review a different commit or could not review all of this change.`;
+  const pinned = `Your checkout was created at commit ${subject.head}${branch}, and your verdict is recorded for it.`;
+  const checkout =
+    subject.path === undefined
+      ? pinned
+      : (subject.pinnedWorktree
+          ? `${pinned} This is the requested HEAD of ${markdownCodeSpan(subject.path)}. Review the committed tree in your own checkout.`
+          : `Review the full committed change at ${subject.head}${branch} in checkout ${markdownCodeSpan(subject.path)}. Use that checkout explicitly and read the commit by ID.`) +
+        ' Verify the commit you reviewed and include its full ID as "head" in your submission.';
+  return `\n\n[T3 review record] ${checkout} Report your findings in your final message and submit the verdict with \`t3_submit_output\`: one written only in the report records nothing. Only a review finished in this first turn is recorded, so wait for your commands and subagents inside it: nothing is recorded once you are woken or resumed, get another message or have a question answered. Submit \`blocked\` if you were asked to review a different commit or could not review all of this change.`;
 }
 
 /** Whether a stored task prompt is this request's: a review's may also hold the server's notes. */
 export function isSameTaskPrompt(
   stored: {
     readonly prompt: string;
-    readonly review?: { readonly serverNote?: string | undefined } | undefined;
+    readonly review?: OrchestrationV2SubagentReview | undefined;
   },
   input: OrchestratorMcpDelegateTaskInput,
 ): boolean {
-  return stored.prompt === taskPrompt(input) + (stored.review?.serverNote ?? "");
+  return (
+    stored.prompt === taskPrompt(input) + (stored.review?.serverNote ?? "") &&
+    isSameReviewTarget(stored.review?.subject, input.reviewTarget)
+  );
+}
+
+export function isSameReviewTarget(
+  subject: OrchestrationV2SubagentReview["subject"],
+  target: OrchestratorMcpDelegateTaskInput["reviewTarget"],
+): boolean {
+  return subject?.path === target?.path && (target === undefined || subject?.head === target.head);
 }

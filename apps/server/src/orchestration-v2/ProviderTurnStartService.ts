@@ -220,6 +220,15 @@ class ReviewCheckoutError extends Schema.TaggedError<ReviewCheckoutError>()("Rev
   }
 }
 
+class ExplicitReviewCheckoutError extends Schema.TaggedError<ExplicitReviewCheckoutError>()(
+  "ExplicitReviewCheckoutError",
+  { problem: Schema.String },
+) {
+  override get message(): string {
+    return this.problem;
+  }
+}
+
 class ReadOnlyWorktreeRecoveryError extends Schema.TaggedError<ReadOnlyWorktreeRecoveryError>()(
   "ReadOnlyWorktreeRecoveryError",
   {},
@@ -2219,9 +2228,28 @@ export const layer: Layer.Layer<
               ["subagents"],
               { subagentIds: [taskId] },
             );
-            const required = parent.subagents.find((task) => task.id === taskId)?.review?.subject
-              ?.head;
-            if (required === undefined) return;
+            const subject = parent.subagents.find((task) => task.id === taskId)?.review?.subject;
+            if (subject === undefined) return;
+            const required = subject.head;
+            if (subject.path !== undefined) {
+              if (!subject.pinnedWorktree) {
+                const problem = yield* workspaceGuard.reviewCheckoutProblem({
+                  path: subject.path,
+                  head: required,
+                });
+                if (problem !== null) return yield* new ExplicitReviewCheckoutError({ problem });
+                return;
+              }
+              const target = yield* gitWorkflow.resolveCommit({
+                cwd: subject.path,
+                revision: "HEAD",
+              });
+              if (target.commitSha !== required) {
+                return yield* new ExplicitReviewCheckoutError({
+                  problem: `The review target HEAD moved from ${required}.`,
+                });
+              }
+            }
             const cwd = projection.thread.worktreePath;
             const found =
               cwd === null

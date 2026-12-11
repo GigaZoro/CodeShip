@@ -1435,13 +1435,17 @@ export const OrchestrationV2DelegatedReviewRequest = Schema.Struct({
 export type OrchestrationV2DelegatedReviewRequest =
   typeof OrchestrationV2DelegatedReviewRequest.Type;
 
-/** The commit the server created a reviewer's own checkout at, which its verdict is about. */
+/** The commit the server directed a reviewer to, which its verdict is about. */
 export const OrchestrationV2ReviewSubject = Schema.Struct({
   head: GitCommitSha,
+  /** Explicit review checkout; absent when the server pins the reviewer's own worktree. */
+  path: Schema.optional(Schema.String),
+  /** The reviewer reads a separate worktree pinned to the explicit target. */
+  pinnedWorktree: Schema.optional(Schema.Literal(true)),
   /** Where `head` left the default branch. */
   base: Schema.optional(GitCommitSha),
   tree: Schema.optional(GitCommitSha),
-  /** The parent's branch; absent on a detached HEAD. */
+  /** The reviewed checkout's branch; absent on a detached HEAD. */
   branch: Schema.optional(Schema.String),
 });
 export type OrchestrationV2ReviewSubject = typeof OrchestrationV2ReviewSubject.Type;

@@ -73,6 +73,7 @@ import {
   OrchestrationV2DelegatedFrom,
   OrchestrationV2LaunchedFrom,
   OrchestrationV2ReviewOutcome,
+  OrchestrationV2ReviewSubject,
   OrchestrationV2ReviewVerdict,
   SpawnScopeKey,
   ThreadSettledReason,
@@ -330,6 +331,18 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  reviewTarget: Schema.optional(
+    Schema.Struct({
+      path: TrimmedNonEmptyString.check(
+        Schema.isMaxLength(4096),
+        Schema.isPattern(/^[^\0\r\n\u2028\u2029]+$/),
+      ),
+      head: OrchestrationV2ReviewSubject.fields.head,
+    }),
+  ).annotate({
+    description:
+      "Role 'review' only, on this machine. When reviewing another checkout, pass its absolute path and full HEAD commit ID. Round checks and the verdict use that checkout. Shared isolation keeps the child's working directory.",
+  }),
   // Annotate the optional: a description on the trimmed string never reaches the tool schema.
   newReviewPart: Schema.optional(DelegatedReviewNewPartReason).annotate({
     description:

@@ -276,7 +276,7 @@ import {
   type ShellSnapshotOptions,
   type ActiveReviewTask,
 } from "./ProjectionStore.ts";
-import { REVIEW_VERDICT_SCHEMA, withReviewOutcome } from "./reviewRecord.ts";
+import { reviewVerdictSchema, withReviewOutcome } from "./reviewRecord.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -12780,10 +12780,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const placed = yield* reviewRound(command);
-      // Only a pinned reviewer's verdict is recorded, and a provider command takes no request.
+      const subject = command.reviewEvidence?.subject;
+      const verdictSchema = subject === undefined ? undefined : reviewVerdictSchema(subject);
       const asksVerdict =
-        command.reviewEvidence?.subject !== undefined &&
-        outputRequestProblem(REVIEW_VERDICT_SCHEMA, { text: command.task }) === null;
+        verdictSchema !== undefined &&
+        outputRequestProblem(verdictSchema, { text: command.task }) === null;
       const review =
         placed === undefined || command.reviewEvidence === undefined
           ? placed
@@ -12991,7 +12992,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.workspaceStrategy === undefined
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
-        ...(asksVerdict ? { outputSchema: REVIEW_VERDICT_SCHEMA } : {}),
+        ...(asksVerdict ? { outputSchema: verdictSchema } : {}),
       } satisfies Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
       // `mode: "wait"` children (`completionWake: "settled_only"`) block an already-running parent
       // turn, so they must run even while draining. `mode: "async"` children queue until drain clears.

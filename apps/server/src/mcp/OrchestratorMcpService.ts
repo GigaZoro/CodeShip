@@ -207,7 +207,9 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { isLiveThreadCheckout } from "../vcs/projectWorktree.ts";
+import { isLiveThreadCheckout, reviewCheckoutProblem } from "../vcs/projectWorktree.ts";
+import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
+import { reviewVerdictSchema } from "../orchestration-v2/reviewRecord.ts";
 import { makeKeyedGate } from "../keyedGate.ts";
 import { defaultWorktreeStrategy } from "../vcs/defaultWorktreeStrategy.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
@@ -238,6 +240,7 @@ import {
   resolveInteractionMode,
   resolveRuntimeMode,
   reviewDeltaNote,
+  isSameReviewTarget,
   isSameTaskPrompt,
   reviewRecordNote,
   reviewRequest,
@@ -4663,6 +4666,27 @@ const make = Effect.gen(function* () {
         const review = yield* reviewRequest(input);
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        const reviewTarget = input.reviewTarget;
+        const isRemoteTarget =
+          PeerForwarding.remoteTarget(scope, input.target?.environmentId) !== undefined;
+        if (reviewTarget !== undefined) {
+          if (!path.isAbsolute(reviewTarget.path)) {
+            return yield* failure(
+              "invalid_request",
+              "reviewTarget.path must be an absolute checkout path.",
+            );
+          }
+          if (isRemoteTarget || typeof input.isolation === "object") {
+            return yield* failure(
+              "invalid_request",
+              "reviewTarget requires a review on this machine with shared or worktree isolation.",
+            );
+          }
+          const outputProblem = outputRequestProblem(reviewVerdictSchema(reviewTarget), {
+            text: input.task,
+          });
+          if (outputProblem !== null) return yield* failure("invalid_request", outputProblem);
+        }
         if (input.workflowParticipation?.rounds !== undefined) {
           let changed = false;
           const mapNonEmpty = <A, B>(
@@ -4853,11 +4877,12 @@ const make = Effect.gen(function* () {
             // Handing back work of another kind would let an implementation pass as its own review.
             if (
               (running.review !== undefined) !== (review !== undefined) ||
+              !isSameReviewTarget(running.review?.subject, reviewTarget) ||
               runningAssignment?.handle !== reviewAssignment?.handle
             ) {
               return yield* failure(
                 "invalid_request",
-                `Task ${running.id} is still running for scopeKey "${input.scopeKey}" with a different role or isolation. Wait for it, or name this different work with another scopeKey.`,
+                `Task ${running.id} is still running for scopeKey "${input.scopeKey}" with a different role, isolation or review target. Wait for it, or name this different work with another scopeKey.`,
               );
             }
             yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode);
@@ -4877,20 +4902,17 @@ const make = Effect.gen(function* () {
         const reviewsThisCheckout =
           input.target?.projectId === undefined ||
           input.target.projectId === parent.thread.projectId;
-        const isRemoteTarget =
-          PeerForwarding.remoteTarget(scope, input.target?.environmentId) !== undefined;
-        // A record claims its reviewer read the whole commit, and no comparison of commits proves
-        // what an earlier round covered, so one that can be recorded is never narrowed or refused.
-        const canBeRecorded = input.isolation === "worktree" && !isRemoteTarget;
+        // Implicit pinned reviews have always run in full, even on an already reviewed commit.
+        const implicitPinnedReview = input.isolation === "worktree" && reviewTarget === undefined;
         if (
           review !== undefined &&
           original === undefined &&
           !isRemoteTarget &&
-          reviewsThisCheckout
+          (reviewsThisCheckout || reviewTarget !== undefined)
         ) {
-          // Best effort: a checkout that cannot be read reviews as it always did.
           const probed = yield* Effect.gen(function* () {
             const cwd =
+              reviewTarget?.path ??
               parent.thread.worktreePath ??
               (yield* requireProject(parent.thread.projectId)).workspaceRoot;
             const git = (args: ReadonlyArray<string>) =>
@@ -4929,13 +4951,21 @@ const make = Effect.gen(function* () {
             const { head } = checkout;
             // A review of a new part starts fresh, so only a later round of the same part compares.
             const previous =
-              canBeRecorded || review.newPartReason !== undefined
+              implicitPinnedReview || review.newPartReason !== undefined
                 ? undefined
                 : (yield* threadManagement
                     .getThreadRecords(scope.thread.threadId, ["subagents"])
                     .pipe(Effect.mapError(threadManagementFailure))).subagents
                     .filter(
-                      (task) => task.review?.head !== undefined && task.status === "completed",
+                      (task) =>
+                        task.review?.head !== undefined &&
+                        task.status === "completed" &&
+                        (reviewTarget === undefined
+                          ? task.review.subject?.path === undefined
+                          : identity !== undefined &&
+                            task.review.worktree === identity.worktree &&
+                            (task.review.outcome?.verdict === "approved" ||
+                              task.review.outcome?.verdict === "changes_required")),
                     )
                     .toSorted(
                       (a, b) =>
@@ -4945,21 +4975,41 @@ const make = Effect.gen(function* () {
             if (previous?.review?.head === undefined) {
               return { checkout, identity, previous: undefined };
             }
+            const reviewed = previous.review.head;
+            // A record covers the whole commit, so a change of target HEAD always gets a full review.
             const decision =
-              baseRef === undefined
-                ? ({ kind: "full" } as const)
-                : yield* decideReviewCarry({
-                    git,
-                    reviewed: previous.review.head,
-                    head,
-                    baseRef,
-                  });
+              reviewTarget === undefined && baseRef !== undefined
+                ? yield* decideReviewCarry({ git, reviewed, head, baseRef })
+                : reviewTarget !== undefined && reviewed === head
+                  ? ({ kind: "carry", rebased: false } as const)
+                  : ({ kind: "full" } as const);
             return {
               checkout,
               identity,
-              previous: { task: previous, reviewed: previous.review.head, decision },
+              previous: { task: previous, reviewed, decision },
             };
           }).pipe(Effect.catchCause(() => Effect.undefined));
+          if (reviewTarget !== undefined) {
+            if (probed === undefined) {
+              return yield* failure("invalid_request", "Unable to read HEAD in reviewTarget.path.");
+            }
+            if (probed.checkout.head !== reviewTarget.head) {
+              return yield* failure(
+                "invalid_request",
+                `reviewTarget.head is ${reviewTarget.head}, but the target checkout is at ${probed.checkout.head}.`,
+              );
+            }
+            if (probed.identity === undefined) {
+              return yield* failure(
+                "invalid_request",
+                "Unable to verify the target checkout at reviewTarget.head.",
+              );
+            }
+            if (input.isolation !== "worktree") {
+              const problem = yield* reviewCheckoutProblem(gitDriver, reviewTarget);
+              if (problem !== null) return yield* failure("invalid_request", problem);
+            }
+          }
           if (probed !== undefined) {
             const { checkout, identity, previous } = probed;
             reviewedCheckout = checkout;
@@ -5383,10 +5433,31 @@ const make = Effect.gen(function* () {
                   )
                 : "default";
             let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-            // Set only when this server creates the reviewer's checkout at the commit it read:
-            // a shared, restricted or foreign one proves nothing about what the reviewer saw.
-            let subject: OrchestrationV2ReviewSubject | undefined;
-            if (
+            let subject: OrchestrationV2ReviewSubject | undefined =
+              reviewTarget !== undefined && reviewedCheckout !== undefined
+                ? {
+                    ...reviewedCheckout,
+                    path: reviewTarget.path,
+                    ...(input.isolation === "worktree" ? { pinnedWorktree: true as const } : {}),
+                  }
+                : undefined;
+            if (subject !== undefined && input.isolation === "worktree") {
+              const project = yield* requireProject(foreignProjectId ?? parent.thread.projectId);
+              const resolved = yield* gitDriver
+                .resolveCommit({ cwd: project.workspaceRoot, revision: subject.head })
+                .pipe(Effect.orElseSucceed(() => undefined));
+              if (resolved?.commitSha !== subject.head) {
+                return yield* failure(
+                  "invalid_request",
+                  "The worktree project does not contain reviewTarget.head. Choose its project or use shared isolation.",
+                );
+              }
+              workspaceStrategy = {
+                type: "worktree",
+                baseRef: subject.head,
+                startFromOrigin: false,
+              };
+            } else if (
               input.isolation === "worktree" &&
               !isRetryOfAcceptedDelegation &&
               (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
@@ -5560,6 +5631,7 @@ const make = Effect.gen(function* () {
           if (
             original !== undefined ||
             isRetryOfAcceptedDelegation ||
+            reviewTarget !== undefined ||
             explicitEnvironmentId !== undefined ||
             input.target?.environmentId !== undefined ||
             input.isolation !== "worktree" ||

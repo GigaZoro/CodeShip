@@ -1,6 +1,7 @@
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ReviewOutcome,
+  OrchestrationV2ReviewSubject,
   OrchestrationV2Run,
   OrchestrationV2RunAttempt,
   OrchestrationV2RuntimeRequest,
@@ -23,6 +24,23 @@ export const REVIEW_VERDICT_SCHEMA = {
 
 const decodeSubmission = Schema.decodeUnknownOption(
   Schema.Struct({ verdict: Schema.Literals(SUBMITTED_VERDICTS) }),
+  { onExcessProperty: "error" },
+);
+
+export function reviewVerdictSchema(subject: OrchestrationV2ReviewSubject) {
+  if (subject.path === undefined) return REVIEW_VERDICT_SCHEMA;
+  return {
+    ...REVIEW_VERDICT_SCHEMA,
+    properties: {
+      ...REVIEW_VERDICT_SCHEMA.properties,
+      head: { type: "string", enum: [subject.head] },
+    },
+    required: [...REVIEW_VERDICT_SCHEMA.required, "head"],
+  };
+}
+
+const decodeTargetedSubmission = Schema.decodeUnknownOption(
+  Schema.Struct({ verdict: Schema.Literals(SUBMITTED_VERDICTS), head: Schema.String }),
   { onExcessProperty: "error" },
 );
 
@@ -73,9 +91,10 @@ export function withReviewOutcome(
 ): OrchestrationV2Subagent {
   if (task.review === undefined) return task;
   const { outcome: _outcome, ...review } = task.review;
+  const { subject } = review;
   if (
     task.status !== "completed" ||
-    review.subject === undefined ||
+    subject === undefined ||
     answer === undefined ||
     !answeredInOneTurn(task, answer)
   ) {
@@ -84,10 +103,13 @@ export function withReviewOutcome(
   // A result that reached the completed run may or may not be there when the parent reads it.
   const { submitted } = answer;
   const inTime = submitted?.afterRunEnded === true ? undefined : submitted?.value;
-  const verdict = Option.match(decodeSubmission(inTime), {
-    onNone: () => "unstated" as const,
-    onSome: (submission) => submission.verdict,
-  });
+  const submission =
+    subject.path === undefined
+      ? decodeSubmission(inTime)
+      : decodeTargetedSubmission(inTime).pipe(
+          Option.filter((result) => result.head === subject.head),
+        );
+  const verdict = Option.isSome(submission) ? submission.value.verdict : "unstated";
   return { ...task, review: { ...review, outcome: { verdict, reviewer: answer.reviewer } } };
 }
 

@@ -268,12 +268,26 @@ it.effect("keeps previously published tool inputs available", () =>
   Effect.gen(function* () {
     const digest = yield* Digest.Digest;
     const list = yield* mcpToolListJson("win32", true);
-    const tools = JSON.parse(list) as ReadonlyArray<{ name: string; inputSchema: unknown }>;
-    const inputContracts = yield* Effect.forEach(tools, ({ name, inputSchema }) =>
-      digest
-        .digestHex(Digest.sha256, new TextEncoder().encode(stableStringify(inputSchema)))
-        .pipe(Effect.map((hash) => [name, hash] as const)),
-    );
+    const tools = JSON.parse(list) as ReadonlyArray<{
+      name: string;
+      inputSchema: {
+        properties: Record<string, unknown>;
+        required?: ReadonlyArray<string>;
+      };
+    }>;
+    const inputContracts = yield* Effect.forEach(tools, ({ name, inputSchema }) => {
+      let publishedSchema = inputSchema;
+      if (name === "delegate_task") {
+        // Keep hashing the original inputs so pinned catalogs can still send exactly those.
+        const { reviewTarget, ...properties } = inputSchema.properties;
+        expect(reviewTarget).toBeDefined();
+        expect(inputSchema.required ?? []).not.toContain("reviewTarget");
+        publishedSchema = { ...inputSchema, properties };
+      }
+      return digest
+        .digestHex(Digest.sha256, new TextEncoder().encode(stableStringify(publishedSchema)))
+        .pipe(Effect.map((hash) => [name, hash] as const));
+    });
     expect(
       Object.fromEntries(inputContracts),
       "Keep published input contracts unchanged and record every new tool. Introduce a new name for a changed contract.",

@@ -226,6 +226,10 @@ export class WorkspaceGuard extends Context.Service<
       entryPoint: WorkspaceEntryPoint,
     ) => Effect.Effect<void, WorktreeRecoveryError>;
     readonly isReservedCheckout: (worktreePath: string) => Effect.Effect<boolean>;
+    readonly reviewCheckoutProblem: (target: {
+      readonly path: string;
+      readonly head: string;
+    }) => Effect.Effect<string | null>;
     readonly isLiveWorktree: (
       worktreePath: string,
       expectedRepoRoot: string,
@@ -258,6 +262,9 @@ export const layerNoop = Layer.effect(
       }),
       verify: Effect.fn("WorkspaceGuard.noop.verify")(() => Effect.undefined),
       isReservedCheckout,
+      reviewCheckoutProblem: Effect.fn("WorkspaceGuard.noop.reviewCheckoutProblem")(() =>
+        Effect.succeed("Unable to verify the review target checkout."),
+      ),
       isLiveWorktree: Effect.fn("WorkspaceGuard.noop.isLiveWorktree")(() => Effect.succeed(null)),
       restore: Effect.fn("WorkspaceGuard.noop.restore")(() => Effect.void),
       takeRecreated: Effect.fn("WorkspaceGuard.noop.takeRecreated")(() => Effect.undefined),

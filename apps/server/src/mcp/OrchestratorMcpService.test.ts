@@ -5695,6 +5695,288 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect(
+    "a shared review compares the target checkout while the parent HEAD stays unchanged",
+    () =>
+      Effect.gen(function* () {
+        const parentPath = NodePath.resolve("coordinator");
+        const targetPath = NodePath.resolve("review-candidate");
+        const parentHead = "a".repeat(40);
+        const previousHead = "b".repeat(40);
+        const targetHead = "c".repeat(40);
+        const completedReview = (
+          id: string,
+          worktree: string,
+          head: string,
+          verdict: "approved" | "blocked" | "unstated" = "approved",
+        ) => ({
+          id: NodeId.make(id),
+          origin: "app_owned",
+          status: "completed",
+          childThreadId,
+          review: { part: 1, round: 1, head, worktree, outcome: { verdict } },
+        });
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([
+          completedReview("node:parent-review", parentPath, parentHead),
+          completedReview("node:target-review", targetPath, previousHead),
+        ]);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const input = {
+            task: "Review the candidate.",
+            role: "review" as const,
+            isolation: "shared" as const,
+            reviewTarget: { path: targetPath, head: targetHead },
+          };
+          const result = yield* service.delegateTask(scope, input).pipe(Effect.result);
+          assert.isTrue(
+            Result.isSuccess(result),
+            Result.isFailure(result) ? result.failure.message : "",
+          );
+          const [request] = yield* Ref.get(dispatched);
+          assert.propertyVal(request, "type", "delegated_task.request");
+          if (request?.type !== "delegated_task.request") return;
+          assert.deepInclude(request.review, { head: targetHead, worktree: targetPath });
+          assert.deepInclude(request.reviewEvidence?.subject, {
+            head: targetHead,
+            path: targetPath,
+          });
+          assert.include(request.task, targetPath);
+          assert.include(request.task, targetHead);
+
+          yield* Ref.set(tasks, [completedReview("node:target-done", targetPath, targetHead)]);
+          assert.equal(
+            (yield* service.delegateTask(scope, input).pipe(Effect.flip)).code,
+            "review_unchanged",
+          );
+          const stale = { ...input, reviewTarget: { path: targetPath, head: previousHead } };
+          const refused = yield* service.delegateTask(scope, stale).pipe(Effect.flip);
+          assert.equal(refused.code, "invalid_request");
+          assert.include(refused.message, targetHead);
+          assert.lengthOf(yield* Ref.get(dispatched), 1);
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({
+              execute: ({ cwd, args }) => {
+                const head = cwd === targetPath ? targetHead : parentHead;
+                const stdout =
+                  args.join(" ") === "rev-parse HEAD"
+                    ? head
+                    : args.join(" ") === "rev-parse --show-toplevel HEAD --symbolic-full-name HEAD"
+                      ? `${cwd}\n${head}\nHEAD`
+                      : args.join(" ") === "status --porcelain --untracked-files=no"
+                        ? ""
+                        : undefined;
+                return Effect.succeed({
+                  exitCode: stdout === undefined ? 1 : 0,
+                  stdout: stdout ?? "",
+                } as never);
+              },
+              resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+              resolveDefaultBranchName: () => Effect.succeed("main"),
+              listWorktreePaths: () => Effect.succeed([parentPath]),
+            }).pipe(
+              Layer.provide(
+                spawnDependencies({ tasks, dispatched, parentWorktreePath: parentPath }),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
+  const targetPath = NodePath.resolve("review-candidate");
+  const targetHead = "c".repeat(40);
+  const targetInput = {
+    task: "Review the candidate.",
+    role: "review" as const,
+    reviewTarget: { path: targetPath, head: targetHead },
+  };
+  const withReviewCandidate = <A, E, R>(
+    test: (
+      service: OrchestratorMcpService.OrchestratorMcpService["Service"],
+      requests: Ref.Ref<ReadonlyArray<OrchestrationV2ServerCommand>>,
+    ) => Effect.Effect<A, E, R>,
+    options: {
+      dirty?: boolean;
+      unreadable?: boolean;
+      unrelatedProject?: boolean;
+      verdict?: string;
+    } = {},
+  ) =>
+    Effect.gen(function* () {
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>(
+        options.verdict === undefined
+          ? []
+          : [
+              {
+                id: NodeId.make("node:prior-target-review"),
+                origin: "app_owned",
+                status: "completed",
+                childThreadId,
+                review: {
+                  part: 1,
+                  round: 1,
+                  head: targetHead,
+                  worktree: targetPath,
+                  outcome: { verdict: options.verdict },
+                },
+              },
+            ],
+      );
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      return yield* OrchestratorMcpService.OrchestratorMcpService.use((service) =>
+        test(service, dispatched),
+      ).pipe(
+        Effect.provide(
+          layerOrchestratorServiceWithGit({
+            execute: ({ args }) => {
+              const output = options.unreadable
+                ? undefined
+                : {
+                    "rev-parse HEAD": targetHead,
+                    "rev-parse --show-toplevel HEAD --symbolic-full-name HEAD": `${targetPath}\n${targetHead}\nHEAD`,
+                    "status --porcelain --untracked-files=no": options.dirty ? " M app.ts\n" : "",
+                  }[args.join(" ")];
+              return Effect.succeed({
+                exitCode: output === undefined ? 1 : 0,
+                stdout: output ?? "",
+              } as never);
+            },
+            resolveCommit: () =>
+              Effect.succeed({
+                commitSha: options.unrelatedProject ? "e".repeat(40) : targetHead,
+              }),
+            resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+            resolveDefaultBranchName: () => Effect.succeed("main"),
+          }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
+        ),
+      );
+    });
+
+  it.effect.each(["blocked", "unstated"])("permits another targeted review after $0", (verdict) =>
+    withReviewCandidate((service) => service.delegateTask(scope, targetInput), { verdict }),
+  );
+
+  it.effect("rejects a provider command as a targeted review before dispatch", () =>
+    withReviewCandidate((service, requests) =>
+      Effect.gen(function* () {
+        const reply = yield* service
+          .delegateTask(scope, { ...targetInput, task: "/compact" })
+          .pipe(Effect.result);
+        assert.isTrue(Result.isFailure(reply), "provider command should be refused");
+        if (Result.isFailure(reply))
+          assert.include(reply.failure.message, "command cannot be asked for a result");
+        assert.lengthOf(yield* Ref.get(requests), 0);
+      }),
+    ),
+  );
+
+  it.effect("refuses a shared review with tracked changes at admission", () =>
+    withReviewCandidate(
+      (service) =>
+        Effect.gen(function* () {
+          const reply = yield* service.delegateTask(scope, targetInput).pipe(Effect.result);
+          assert.isTrue(Result.isFailure(reply), "dirty checkout should be refused");
+          if (Result.isFailure(reply))
+            assert.include(reply.failure.message, "uncommitted tracked changes");
+        }),
+      { dirty: true },
+    ),
+  );
+
+  it.effect("pins a worktree review and directs it to its own checkout", () =>
+    withReviewCandidate((service, requests) =>
+      Effect.gen(function* () {
+        yield* service.delegateTask(scope, { ...targetInput, isolation: "worktree" });
+        const [request] = yield* Ref.get(requests);
+        if (request?.type !== "delegated_task.request") return assert.fail("no review dispatched");
+        assert.deepInclude(request.workspaceStrategy, { type: "worktree", baseRef: targetHead });
+        assert.include(request.task, "Your checkout was created at commit");
+        assert.include(request.task, targetPath);
+        assert.notInclude(request.task, "Use that checkout explicitly");
+      }),
+    ),
+  );
+
+  it.effect("refuses worktree isolation when its project lacks the target commit", () =>
+    withReviewCandidate(
+      (service) =>
+        Effect.gen(function* () {
+          const error = yield* service
+            .delegateTask(scope, {
+              ...targetInput,
+              isolation: "worktree",
+              target: { projectId: ProjectId.make("project:unrelated") },
+            })
+            .pipe(Effect.flip);
+          assert.include(error.message, "The worktree project does not contain reviewTarget.head");
+        }),
+      { unrelatedProject: true },
+    ),
+  );
+
+  it.effect.each([
+    {
+      settings: { reviewTarget: { ...targetInput.reviewTarget, path: "relative" } },
+      message: "absolute checkout path",
+    },
+    {
+      settings: { target: { environmentId: EnvironmentId.make("environment:peer") } },
+      message: "on this machine",
+    },
+    {
+      settings: { isolation: { type: "assignment", handle: "assignment" } },
+      message: "shared or worktree isolation",
+    },
+  ] satisfies ReadonlyArray<{
+    settings: Partial<OrchestratorMcpDelegateTaskInput>;
+    message: string;
+  }>)("validates the target configuration: $message", ({ settings, message }) =>
+    withReviewCandidate((service, requests) =>
+      Effect.gen(function* () {
+        const error = yield* service
+          .delegateTask(scope, { ...targetInput, ...settings })
+          .pipe(Effect.flip);
+        assert.include(error.message, message);
+        assert.lengthOf(yield* Ref.get(requests), 0);
+      }),
+    ),
+  );
+
+  it.effect("refuses an unreadable target without launching a reviewer", () =>
+    withReviewCandidate(
+      (service, requests) =>
+        Effect.gen(function* () {
+          const error = yield* service.delegateTask(scope, targetInput).pipe(Effect.flip);
+          assert.include(error.message, "Unable to read HEAD in reviewTarget.path");
+          assert.lengthOf(yield* Ref.get(requests), 0);
+        }),
+      { unreadable: true },
+    ),
+  );
+
+  it.effect.each(["clientRequestId", "scopeKey"] as const)(
+    "refuses %s reuse across review targets",
+    (key) =>
+      withReviewCandidate((service, requests) =>
+        Effect.gen(function* () {
+          const input = { ...targetInput, [key]: "review-target-reuse" };
+          yield* service.delegateTask(scope, input);
+          const error = yield* service
+            .delegateTask(scope, {
+              ...input,
+              reviewTarget: { path: targetPath, head: "d".repeat(40) },
+            })
+            .pipe(Effect.flip);
+          assert.equal(error.code, "invalid_request");
+          assert.include(error.message, key);
+          assert.lengthOf(yield* Ref.get(requests), 1);
+        }),
+      ),
+  );
+
   it.effect("an unchanged commit is not compared with a review in another project", () =>
     Effect.gen(function* () {
       const head = "a".repeat(40);

@@ -2,7 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import * as Effect from "effect/Effect";
 
-import { requireOfferedOptions, withRoleEffort } from "./delegatedTaskModes.ts";
+import { requireOfferedOptions, reviewRecordNote, withRoleEffort } from "./delegatedTaskModes.ts";
 
 const effort = (...ids: ReadonlyArray<string>): ProviderOptionDescriptor => ({
   id: "reasoningEffort",
@@ -159,5 +159,24 @@ describe("withRoleEffort", () => {
     expect(withRoleEffort({ role: "research", descriptors: undefined, options: undefined })).toBe(
       undefined,
     );
+  });
+});
+
+describe("reviewRecordNote", () => {
+  const head = "c".repeat(40);
+  // A Windows checkout path: JSON escaping would double each backslash, so the
+  // reviewer would be shown a path that is not the checkout's.
+  const path = "C:\\work\\review candidate";
+
+  it("shows a shared review's checkout path verbatim", () => {
+    const note = reviewRecordNote({ head, path });
+    expect(note).toContain(`in checkout \`${path}\``);
+    expect(note).not.toContain("C:\\\\work");
+  });
+
+  it("shows a pinned worktree review's requested checkout path verbatim", () => {
+    const note = reviewRecordNote({ head, path, pinnedWorktree: true });
+    expect(note).toContain(`requested HEAD of \`${path}\``);
+    expect(note).not.toContain("C:\\\\work");
   });
 });

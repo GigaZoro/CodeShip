@@ -8,6 +8,8 @@ import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { reviewCheckoutProblem } from "../vcs/projectWorktree.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { makeWorktreeRecovery } from "./restoreMissingWorktree.ts";
 import { canonicalize, foldedWorkspacePath, withWorkspaceLease } from "./workspaceLease.ts";
@@ -309,11 +311,15 @@ export const layer = Layer.effect(
   WorkspaceGuard,
   Effect.gen(function* () {
     const path = yield* Path.Path;
+    const git = yield* GitVcsDriver.GitVcsDriver;
     const guard = yield* makeWorkspaceGuard;
     // Sends restore before dispatch, so turn start finds the checkout present and runs setup.
     const recreated = new Map<ThreadId, RecoveredWorktree>();
     return {
       ...guard,
+      reviewCheckoutProblem: Effect.fn("WorkspaceGuard.reviewCheckoutProblem")(
+        (target: Parameters<typeof reviewCheckoutProblem>[1]) => reviewCheckoutProblem(git, target),
+      ),
       restore: Effect.fn("WorkspaceGuard.restore")(function* (thread: WorktreeThread) {
         const worktreePath = thread.worktreePath;
         if (worktreePath === null) return;

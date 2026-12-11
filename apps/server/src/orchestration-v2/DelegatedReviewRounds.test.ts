@@ -37,6 +37,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { REVIEW_VERDICT_SCHEMA, reviewRecordOf } from "./reviewRecord.ts";
+import { checkOutput, rejectionText } from "./runOutput.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
@@ -112,7 +113,13 @@ const requestLocalReview = (parent: Parent, key: string, subject?: Orchestration
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
-      review: subject === undefined ? {} : { head: subject.head },
+      review:
+        subject === undefined
+          ? {}
+          : {
+              head: subject.head,
+              ...(subject.path === undefined ? {} : { worktree: subject.path }),
+            },
       ...(subject === undefined ? {} : { reviewEvidence: { subject } }),
     }),
   );
@@ -603,6 +610,61 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       ]);
       assert.deepEqual(yield* recordsFor(parent, { branch: "cs/another" }), []);
       assert.deepEqual(yield* recordsFor(parent, { head: "d".repeat(40) }), []);
+    }),
+  );
+
+  it.effect("record shared reviews on the requested commits across rounds of the same part", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-target");
+      const parentHead = "0".repeat(40);
+      const path = "/work/review-target";
+      const firstHead = "1".repeat(40);
+      const secondHead = "2".repeat(40);
+      for (const [round, head] of [
+        [1, firstHead],
+        [2, secondHead],
+      ] as const) {
+        const key = `target-${round}`;
+        const target = { head, path };
+        yield* requestLocalReview(parent, key, target);
+        yield* submitOutput(parent, key, { verdict: "approved", head });
+        yield* endReviewerRun(parent, key, 1, "completed");
+        yield* Orchestrator.OrchestratorV2.use(
+          (orchestrator) => orchestrator.recoverDelegatedTasks,
+        );
+
+        const [record] = yield* recordsFor(parent, { head });
+        assert.deepInclude(record, { part: 1, round, head, verdict: "approved" });
+        assert.deepInclude((yield* taskFor(parent, key)).review, { head, worktree: path });
+      }
+      assert.deepEqual(yield* recordsFor(parent, { head: parentHead }), []);
+    }),
+  );
+
+  it.effect("reject a targeted review verdict naming a different commit", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-target-mismatch");
+      const wrongHead = "d".repeat(40);
+      const key = "target-mismatch";
+      yield* requestLocalReview(parent, key, { head: HEAD, path: "/work/review-target" });
+      const task = yield* taskFor(parent, key);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { runs } = yield* orchestrator.getThreadProjection(task.childThreadId!);
+      const wrongVerdict = { verdict: "approved", head: wrongHead };
+      const outputSchema = runs[0]!.outputSchema!;
+      const checked = yield* checkOutput(outputSchema, JSON.stringify(wrongVerdict));
+      assert.equal(checked._tag, "Failure");
+      if (checked._tag === "Failure") assert.include(rejectionText(checked.failure), HEAD);
+
+      // Even if a stored result bypassed the submission check, it cannot approve either commit.
+      yield* submitOutput(parent, key, wrongVerdict);
+      yield* endReviewerRun(parent, key, 1, "completed");
+      yield* orchestrator.recoverDelegatedTasks;
+      assert.deepEqual(
+        (yield* recordsFor(parent, { head: HEAD })).map((r) => r.verdict),
+        ["unstated"],
+      );
+      assert.deepEqual(yield* recordsFor(parent, { head: wrongHead }), []);
     }),
   );
 

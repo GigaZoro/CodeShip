@@ -2094,6 +2094,37 @@ const make = Effect.gen(function* () {
         ...(checked.failure.cause === undefined ? {} : { cause: checked.failure.cause }),
       });
     }
+    const { lineage, forkedFrom } = records.thread;
+    const reviewTaskId =
+      run.delegatedTaskId ?? (forkedFrom?.type === "node" ? forkedFrom.nodeId : undefined);
+    if (
+      reviewTaskId !== undefined &&
+      lineage?.relationshipToParent === "subagent" &&
+      lineage.parentThreadId !== null
+    ) {
+      const { subagents } = yield* orchestrator.getThreadRecords(
+        lineage.parentThreadId,
+        ["subagents"],
+        {
+          subagentIds: [reviewTaskId],
+        },
+      );
+      const subject = subagents.find(
+        (task) => task.id === reviewTaskId && task.childThreadId === input.threadId,
+      )?.review?.subject;
+      if (subject?.path !== undefined && !subject.pinnedWorktree) {
+        const problem = yield* workspaceGuard.reviewCheckoutProblem({
+          path: subject.path,
+          head: subject.head,
+        });
+        if (problem !== null) {
+          return yield* new ThreadManagementRunOutputRejectedError({
+            threadId: input.threadId,
+            problem,
+          });
+        }
+      }
+    }
     yield* dispatch({
       type: "run.output.submit",
       commandId: input.commandId,

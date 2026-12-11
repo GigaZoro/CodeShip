@@ -156,6 +156,9 @@ it("advertises the public workflow and Auto options while keeping linked-peer pr
     ],
   };
   const schema = advertisedJsonSchema(delegate);
+  expect(
+    unknownArguments(schema, { reviewTarget: { path: "/work/candidate", head: "a".repeat(40) } }),
+  ).toEqual([]);
   expect(unknownArguments(schema, { workflowParticipation: workflow })).toEqual([]);
   expect(
     unknownArguments(schema, {

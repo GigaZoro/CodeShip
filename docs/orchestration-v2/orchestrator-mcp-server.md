@@ -67,15 +67,23 @@ split the change. A call with `newReviewPart`, one line saying how the change
 was re-planned or split, starts round 1 of a new part instead. While that round
 is unanswered, more reviewers of the part join it by repeating the same line or
 leaving `newReviewPart` out; a different line starts another part.
-The server records the parent checkout's HEAD on each review task. A later review
+For a review of another local checkout, pass `reviewTarget: { path, head }` with an
+absolute checkout path and its full HEAD commit ID. A stale target is refused before
+launch. The latest answered review of that checkout supplies the commit comparison.
+An earlier approval or request for changes at the same HEAD triggers `review_unchanged`.
+A blocked or unstated verdict leaves that HEAD eligible for another review. A new HEAD
+gets a full review in the next round of the same part. Shared isolation keeps the
+child's working directory and the brief directs the reviewer to the named checkout.
+Worktree isolation pins the child's own checkout to that commit.
+
+With no `reviewTarget`, the server records the parent checkout's HEAD. A later review
 of the same part compares it with the last answered round: when HEAD is unchanged,
 or is a rebase whose commits all have patch-equivalent twins (`git cherry`) and no file
 main changed meanwhile is touched, imported or imported by the change, the call is
 refused with `review_unchanged` and starts no reviewer or round. When only part of the
 change is new, the reviewer's brief names the delta since the reviewed commit. The check
-does not prove CI is green on the commit. A review run in its own worktree here, which can
-[leave a record](#t3_review_records), is never compared: its record claims the whole commit, so it
-is never refused or narrowed. A round is
+does not prove CI is green on the commit. An implicit review run in its own worktree
+always reviews the full change and can [leave a record](#t3_review_records). A round is
 answered once a run in one of its reviewers' threads completes; a failed or
 cancelled reviewer leaves it open for a retry, and follow-up work in a
 reviewer's thread is not a round of its own.
@@ -84,28 +92,28 @@ reviewer's thread is not a round of its own.
 
 A completed review task can leave its verdict as a server object, so an approval can be read after
 the chat moved on. No rebase or landing gate may rely on one until AB#10400 closes. A record exists
-only when the server knows what the reviewer saw and what answered: a task whose call passed
-`role: "review"` (a role declared only by a workflow records nothing), in this environment and
-project, with `isolation: "worktree"`.
-The server creates that checkout at the asking thread's HEAD (commits only, so uncommitted edits are
-not covered), and every provider turn that owes the verdict starts only while the reviewer's own
-checkout is at that commit, however it was prepared, released or recreated. The check is made as
-the turn starts: it does not hold HEAD still while the turn runs, where the reviewer or a setup
-script still running can move it. A verdict is recorded
+for an explicit `role: "review"` in this environment with a verified `reviewTarget`,
+or a same-project review with its own worktree pinned to the asking thread's HEAD.
+For shared isolation, the target must have the expected HEAD and no uncommitted tracked
+changes at admission, turn start, and verdict submission. For worktree isolation, turn
+start checks the named target and the reviewer's own pinned checkout. The reviewer
+reads the committed tree at the requested HEAD.
+A verdict is recorded
 only when the reviewer's first turn is all that happened in its thread: one run with one attempt,
 the task as its only instruction, unedited, and no question answered or approval commented on. So a
 wake (from the server or the provider), a resume, a restarted turn, a follow-up or steering message,
 even one cancelled before delivery, records nothing: which later turns are harmless is never judged,
 because each could carry a verdict about another request or an unverified checkout. The reviewer is
-told to finish in that turn, and a review that did not has to be asked again. A shared,
-assignment-isolated, linked-environment or foreign-project review, and a failed or cancelled run,
-record nothing either. A submission with any field besides the verdict reads as `unstated`.
+told to finish in that turn, and a review that did not has to be asked again. Assignment-isolated
+and linked-environment reviews, and failed or cancelled runs, record nothing.
 The record keeps HEAD, where it left the default branch, its tree,
 the branch and the account and model that ran, written in the event that completes the task. Only
 the delegation tool can pin that commit: a client's command cannot.
 
 The verdict is data, never read from the report: the server asks a pinned reviewer's run for
-`approved`, `changes_required` or `blocked` through `t3_submit_output`. A run that completes without
+`approved`, `changes_required` or `blocked` through `t3_submit_output`. For an explicit target,
+the submission must also name the matching `head`. A mismatched commit is rejected.
+A run that completes without
 submitting is recorded as `unstated`, which approves nothing, and a submission that reaches
 the completed run does not count. Review rounds do not read the verdict yet: a `blocked` reviewer still answers its round.
 `t3_review_records` lists a project's records, newest first, by `branch` and/or `head` (`projectId`

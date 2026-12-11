@@ -1697,6 +1697,83 @@ it.effect(
     }),
 );
 
+it.effect("refuses a shared review verdict after its target HEAD moves", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:shared-review");
+    const parentId = ThreadId.make("thread:review-coordinator");
+    const taskId = NodeId.make("node:shared-review");
+    const runId = RunId.make("run:shared-review");
+    const head = "a".repeat(40);
+    const subject = { head, path: "/checkout/candidate" };
+    let checkoutHead = head;
+    const submitted: Array<unknown> = [];
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(
+        ThreadManagementService.layerWithLegacyImporter.pipe(
+          Layer.provide(
+            Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+              ensureTranscript: () =>
+                Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(WorkspaceGuard.WorkspaceGuard)({
+              reviewCheckoutProblem: (target) =>
+                Effect.sync(() =>
+                  target.head === checkoutHead ? null : "The review target HEAD moved.",
+                ),
+            }),
+          ),
+          Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              getThreadRecords: (id) =>
+                Effect.succeed(
+                  (id === parentId
+                    ? { subagents: [{ id: taskId, childThreadId: threadId, review: { subject } }] }
+                    : {
+                        thread: {
+                          lineage: { relationshipToParent: "subagent", parentThreadId: parentId },
+                          forkedFrom: { type: "node", nodeId: taskId },
+                        },
+                        runs: [
+                          {
+                            id: runId,
+                            ordinal: 1,
+                            status: "running",
+                            outputSchema: { type: "object" },
+                          },
+                        ],
+                      }) as never,
+                ),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  submitted.push(command);
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            }),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(layerReceiptsTest),
+        ),
+      ),
+    );
+    checkoutHead = "b".repeat(40);
+    const result = yield* service
+      .submitRunOutput({
+        threadId,
+        commandId: CommandId.make("command:shared-review-moved"),
+        json: JSON.stringify({ verdict: "approved", head }),
+      })
+      .pipe(Effect.result);
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { problem: "The review target HEAD moved." },
+    });
+    expect(submitted).toEqual([]);
+  }),
+);
+
 it.effect("waitForThread settles delegated work on a thread rolled back past its only run", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-rolled-back");

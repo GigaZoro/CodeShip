@@ -124,7 +124,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. For a review of another local checkout, pass `reviewTarget:{path,head}`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -209,7 +209,7 @@ const CommandReceiptsTool = Tool.make("t3_command_receipts", {
 
 const ReviewRecordsTool = Tool.make("t3_review_records", {
   description:
-    'List verdicts T3.CodeShip recorded for `delegate_task` with `role:"review"`, `isolation:"worktree"`; newest first, by `branch` and/or `head`: commit, base, tree, reviewer model and verdict.',
+    "List verdicts T3.CodeShip recorded for `delegate_task` reviews with an explicit `reviewTarget` or a pinned reviewer worktree. Filter newest first by `branch` and/or `head`: commit, base, tree, reviewer model and verdict.",
   parameters: OrchestratorMcpReviewRecordsInput,
   success: OrchestratorMcpReviewRecordsResult,
   failure: OrchestratorMcpFailure,

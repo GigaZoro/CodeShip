@@ -363,6 +363,9 @@ function makeLocalCommandHarness(input: {
   readonly delegatedChild?: boolean;
   /** The thread is a delegated review pinned to this commit, and the run owes its verdict. */
   readonly pinnedReviewHead?: string;
+  readonly pinnedReviewPath?: string;
+  readonly pinnedReviewWorktree?: true;
+  readonly reviewCheckoutProblem?: WorkspaceGuard.WorkspaceGuard["Service"]["reviewCheckoutProblem"];
   /** The thread is an assignment-isolated review. */
   readonly reviewAssignment?: boolean;
   /** A restart cut this run before its provider turn was recorded, and it starts again. */
@@ -1294,7 +1297,16 @@ function makeLocalCommandHarness(input: {
         ? ({
             ...parentRecords,
             subagents: [
-              { id: reviewTaskId, review: { subject: { head: input.pinnedReviewHead } } },
+              {
+                id: reviewTaskId,
+                review: {
+                  subject: {
+                    head: input.pinnedReviewHead,
+                    path: input.pinnedReviewPath,
+                    pinnedWorktree: input.pinnedReviewWorktree,
+                  },
+                },
+              },
             ],
           } as never)
         : id === parentThreadId
@@ -1395,6 +1407,9 @@ function makeLocalCommandHarness(input: {
             const guard = yield* WorkspaceGuard.WorkspaceGuard;
             return {
               ...guard,
+              ...(input.reviewCheckoutProblem === undefined
+                ? {}
+                : { reviewCheckoutProblem: input.reviewCheckoutProblem }),
               takeRecreated: () =>
                 Effect.sync(() => {
                   if (!recreatedBeforeDispatch.pending || input.worktreePath === undefined) return;
@@ -8522,6 +8537,77 @@ effectIt.effect("starts a pinned reviewer whose checkout is at the commit", () =
 
     expect(resolveCommit).toHaveBeenCalledWith({ cwd: "/tmp/review", revision: "HEAD" });
     expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+  }),
+);
+
+effectIt.effect.each([
+  { head: pinnedHead, dirty: false, starts: 1 },
+  { head: "b".repeat(40), dirty: false, starts: 0 },
+  { head: pinnedHead, dirty: true, starts: 0 },
+])(
+  "checks a shared review's target checkout before starting ($starts, dirty=$dirty)",
+  ({ head, dirty, starts }) =>
+    Effect.gen(function* () {
+      const targetPath = "/tmp/review-target";
+      const resolveCommit = vi.fn((_input: { cwd: string; revision: string }) =>
+        Effect.succeed({ commitSha: head }),
+      );
+      const harness = makeLocalCommandHarness({
+        text: "Review the commit",
+        nativeTurn: true,
+        delegatedChild: true,
+        pinnedReviewHead: pinnedHead,
+        pinnedReviewPath: targetPath,
+        reviewCheckoutProblem: ({ path, head: expected }) =>
+          resolveCommit({ cwd: path, revision: "HEAD" }).pipe(
+            Effect.map(({ commitSha }) =>
+              commitSha !== expected
+                ? "The review target HEAD moved."
+                : dirty
+                  ? "Uncommitted tracked changes."
+                  : null,
+            ),
+          ),
+        worktreePath: "/tmp/coordinator",
+        gitWorkflowMock: {
+          currentBranch: () => Effect.succeed("feature/restore"),
+          resolveCommit,
+        },
+      });
+
+      yield* harness.start;
+
+      expect(resolveCommit).toHaveBeenCalledWith({ cwd: targetPath, revision: "HEAD" });
+      expect(harness.startRootRun).toHaveBeenCalledTimes(starts);
+    }),
+);
+
+effectIt.effect("refuses an isolated targeted review when its own checkout has moved", () =>
+  Effect.gen(function* () {
+    const targetPath = "/tmp/review-target";
+    const worktreePath = "/tmp/reviewer";
+    const resolveCommit = vi.fn(({ cwd }: { cwd: string }) =>
+      Effect.succeed({ commitSha: cwd === targetPath ? pinnedHead : "d".repeat(40) }),
+    );
+    const harness = makeLocalCommandHarness({
+      text: "Review the commit",
+      nativeTurn: true,
+      delegatedChild: true,
+      pinnedReviewHead: pinnedHead,
+      pinnedReviewPath: targetPath,
+      pinnedReviewWorktree: true,
+      worktreePath,
+      gitWorkflowMock: {
+        currentBranch: () => Effect.succeed("feature/restore"),
+        resolveCommit,
+      },
+    });
+
+    yield* harness.start;
+
+    expect(harness.startRootRun).not.toHaveBeenCalled();
+    expect(resolveCommit).toHaveBeenCalledWith({ cwd: worktreePath, revision: "HEAD" });
+    expect(harness.settledRuns).toEqual(["failed"]);
   }),
 );
 

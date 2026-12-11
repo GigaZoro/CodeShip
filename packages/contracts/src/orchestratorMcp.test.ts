@@ -294,6 +294,18 @@ it.each(["First line\nsecond line", "First line second line", "x".repeat(301)]
   },
 );
 
+it("preserves the review checkout and full commit in a delegation request", () => {
+  const input = {
+    task: "Review the candidate.",
+    role: "review",
+    reviewTarget: { path: "/work/candidate", head: "a".repeat(40) },
+  };
+  expect(decodeDelegateTaskInput(input)).toEqual(input);
+  expect(() =>
+    decodeDelegateTaskInput({ ...input, reviewTarget: { ...input.reviewTarget, head: "main" } }),
+  ).toThrow();
+});
+
 it.each([
   {},
   { modelSelection: { instanceId: "codex", model: "astra" }, followsDefaultModel: false },
