@@ -149,6 +149,11 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["HEAD", UNREAD], 2, "usage: windows-check.cjs <commit>"],
     [[UNREAD], 2, "usage: windows-check.cjs <commit>"],
   ],
+  "../.github/scripts/windows-shadow.cjs": [
+    [["collect", "sample.json", UNREAD], 2, "usage: windows-shadow.cjs collect|replay <file>"],
+    [["replay", UNREAD], 2, "usage: windows-shadow.cjs collect|replay <file>"],
+    [["collect"], 2, "usage: windows-shadow.cjs collect|replay <file>"],
+  ],
   "../apps/mobile/scripts/upload-sourcemaps.mts": [
     [
       ["ota", "dist", UNREAD],

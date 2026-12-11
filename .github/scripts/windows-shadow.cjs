@@ -209,10 +209,17 @@ function replay(file) {
 
 if (require.main === module) {
   const [mode, file] = process.argv.slice(2);
-  if (mode === "collect" && file)
+  if (
+    process.argv.length !== 4 ||
+    !file ||
+    file.startsWith("-") ||
+    !["collect", "replay"].includes(mode)
+  ) {
+    console.error("usage: windows-shadow.cjs collect|replay <file>");
+    process.exitCode = 2;
+  } else if (mode === "collect")
     fs.writeFileSync(file, JSON.stringify(report(collect()), null, 2), { flag: "wx" });
-  else if (mode === "replay" && file) replay(path.resolve(file));
-  else throw new Error("Usage: windows-shadow.cjs collect|replay <local JSON file>");
+  else replay(path.resolve(file));
 }
 
 module.exports = { observation, report };
