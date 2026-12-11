@@ -1,3 +1,5 @@
+import { AUTHENTICATION_FAILED_FAILURE_CODE } from "@t3tools/contracts/orchestrationV2";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import * as Schema from "effect/Schema";
 import type * as CodexSchema from "effect-codex-app-server/schema";
@@ -38,6 +40,14 @@ export function isCodexLoginRejected(error: {
     namesRejectedLogin(error.additionalDetails)
   );
 }
+
+/** The account failover moves a run that stopped here before doing any work to another account. */
+export const codexSignedOutFailure = () =>
+  makeProviderFailure({
+    message: "This account's sign-in was rejected. Sign in again in Settings → Providers & models.",
+    code: AUTHENTICATION_FAILED_FAILURE_CODE,
+    class: "provider_error",
+  });
 
 /** The operation of a failure where ChatGPT refused a connection's token and renewing it did not help. */
 export const CHATGPT_TOKEN_REVOKED = "token-revoked";

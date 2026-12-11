@@ -127,6 +127,7 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
+import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
 import * as ServerSettings from "../serverSettings.ts";
 import { AutoQuotaRouting, QuotaRouteUnavailable } from "./AutoQuotaRouting.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -6210,6 +6211,136 @@ effectIt.effect.each([
     ]);
   }),
 );
+effectIt.effect.each([
+  {
+    label: "transient",
+    message: "workspace routing discovery failed",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+    failureClass: "transport_error",
+  },
+  {
+    label: "forbidden",
+    message: "workspace routing discovery failed: HTTP 403 Forbidden",
+    code: null,
+    failureClass: "permission_error",
+  },
+  {
+    label: "rejected login",
+    message: "workspace routing discovery unauthorized (401)",
+    code: "authentication_failed",
+    failureClass: "provider_error",
+  },
+])("classifies a fresh Codex turn/start rejection ($label)", (test) =>
+  Effect.gen(function* () {
+    const prompt = "Keep the original prompt.";
+    const harness = makeLocalCommandHarness({ text: prompt, nativeTurn: true });
+    const rejection = CodexAppServerRequestError.fromProtocolError(
+      { code: -32603, message: test.message },
+      "turn/start",
+      "1",
+    );
+    const startTurn = vi.fn<ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"]>((turn) =>
+      Effect.fail(
+        new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver: turn.providerThread.driver,
+          threadId: turn.threadId,
+          providerThreadId: turn.providerThread.id,
+          runId: turn.runId,
+          beforePrompt: true,
+          cause: rejection,
+        }),
+      ),
+    );
+    const executionLayer = RunExecutionService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          McpAppModelContext.layerEmpty,
+          PreviewAgentActivity.layer,
+          Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
+          Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({}),
+          Layer.mock(EventSink.EventSinkV2)({
+            consumeProviderEvents: () => Effect.never,
+            writeIfRunCurrent: harness.writeIfRunCurrent,
+          }),
+          IdAllocator.layer,
+          ThreadCommandExecutor.layer,
+          ServerSettings.layerTest(),
+        ),
+      ),
+    );
+    harness.startRootRun.mockImplementation((input) =>
+      Effect.gen(function* () {
+        const execution = yield* RunExecutionService.RunExecutionServiceV2;
+        yield* execution.startRootRun({
+          ...input,
+          session: { ...input.session, events: Stream.never, startTurn },
+        });
+      }).pipe(Effect.provide(executionLayer.pipe(Layer.orDie))),
+    );
+    yield* harness.start;
+    const projection = harness.projection();
+    expect(projection.runs.at(-1)?.status).toBe("failed");
+    expect(startTurn).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: expect.objectContaining({ text: prompt }) }),
+    );
+    const terminal = projection.turnItems.find((item) => item.type === "error");
+    expect(terminal?.failure).toMatchObject({ class: test.failureClass, code: test.code });
+    if (test.label === "rejected login")
+      expect(terminal?.failure.message).toContain("Sign in again");
+  }),
+);
+
+effectIt.effect(
+  "commits one recovery effect with a delegated Codex continuation start rejection",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue the delegated task.",
+        delegatedChild: true,
+        ensureThreadFailure: CodexAppServerRequestError.fromProtocolError(
+          { code: -32603, message: "workspace routing discovery failed" },
+          "thread/start",
+          "1",
+        ),
+      });
+      const projection = harness.projection();
+      const run = projection.runs[0]!;
+      harness.setProjection({
+        ...projection,
+        runs: [{ ...run, restartContinuationOfRunId: RunId.make("cut-delegated-run") }],
+      });
+      yield* harness.start;
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      const writes = harness.writeIfRunCurrent.mock.calls.map(([write]) => write);
+      const failed = writes.find((write) =>
+        write.events.some(
+          (event) => event.type === "run.updated" && event.payload.status === "failed",
+        ),
+      );
+      expect(failed?.events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: "turn-item.updated",
+            payload: expect.objectContaining({
+              type: "error",
+              failure: expect.objectContaining({
+                class: "transport_error",
+                code: "codex_workspace_routing_unavailable",
+              }),
+            }),
+          }),
+        ]),
+      );
+      expect(failed?.effects).toEqual([
+        expect.objectContaining({
+          request: { type: "provider-runtime.continue", processLossCount: 0, sourceRunId: run.id },
+        }),
+      ]);
+    }),
+);
+
 effectIt.effect("fails rather than retries a provider thread request with an unknown outcome", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({

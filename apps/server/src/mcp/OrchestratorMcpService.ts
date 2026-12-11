@@ -152,6 +152,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
+import { isCodexWorkspaceRoutingFailure } from "../provider/CodexWorkspaceRouting.ts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -1754,7 +1755,11 @@ function turnItemText(item: OrchestrationV2TurnItem): string | null {
     case "system_notice":
       return item.message;
     case "error":
-      return item.failure.message;
+      return item.status === "failed" &&
+        item.runId !== null &&
+        isCodexWorkspaceRoutingFailure(item.failure)
+        ? `${item.failure.message}\n\nResume the thread with continuationOfRunId: ${item.runId}`
+        : item.failure.message;
     case "compaction":
       return item.summary ?? null;
     case "handoff":

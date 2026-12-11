@@ -903,7 +903,7 @@ function withConfigReadBeforeTurnStart(
           { config: {}, origins: {} },
         ]);
       }
-      if (frame.method === "turn/start") {
+      if (frame.method === "turn/start" && entry.label !== "turn/start retry") {
         if (!namedThreads.has(params.threadId)) {
           namedThreads.add(params.threadId);
           exchanges.push(["thread/name/set", { threadId: params.threadId, name: threadName }, {}]);
@@ -7091,6 +7091,248 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each([
+    { method: "turn/start", rejected: 1, slow: false },
+    { method: "thread/resume", rejected: 1, slow: false },
+    { method: "turn/start", rejected: 4, slow: true },
+  ] as const)("retries Codex routing RPC $method (slow: $slow)", (test) =>
+    Effect.gen(function* () {
+      const scenario = `workspace-routing-rpc-${test.method.replace("/", "-")}-${test.rejected}`;
+      const nativeThreadId = `native-${scenario}`;
+      const prompt = "Continue the delegated task.";
+      const preamble = codexReplayPreamble({
+        nativeThreadId,
+        nativeTurnId: "accepted-turn",
+        prompt,
+      });
+      const entries = preamble.slice(0, 5);
+      const message = test.slow
+        ? "workspace routing discovery timed out"
+        : "workspace routing discovery failed";
+      const next =
+        test.method === "turn/start"
+          ? preamble[5]!
+          : {
+              type: "expect_outbound" as const,
+              frame: {
+                id: 3,
+                method: "thread/resume",
+                params: {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                },
+              },
+            };
+      for (let index = 0; index < test.rejected; index++) {
+        const id = 3 + index;
+        entries.push(
+          withReplayRequestId(
+            index === 0 || test.method !== "turn/start" || next.type !== "expect_outbound"
+              ? next
+              : { ...next, label: "turn/start retry" },
+            id,
+          ),
+          {
+            type: "emit_inbound",
+            frame: { id, error: { code: -32603, message } },
+            ...(test.slow ? { afterMs: 30_000 } : {}),
+          },
+        );
+      }
+      const acceptedId = 3 + test.rejected;
+      if (test.method === "turn/start") {
+        entries.push(
+          ...preamble
+            .slice(5)
+            .map((entry, index) =>
+              index < 2
+                ? withReplayRequestId(
+                    index === 0 && !test.slow && entry.type === "expect_outbound"
+                      ? { ...entry, label: "turn/start retry" }
+                      : entry,
+                    acceptedId,
+                  )
+                : entry,
+            ),
+        );
+      } else {
+        entries.push(withReplayRequestId(next, acceptedId), {
+          type: "emit_inbound",
+          frame: {
+            id: acceptedId,
+            result: { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+          },
+        });
+      }
+      const requests: string[] = [];
+      const started = yield* Deferred.make<void>();
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({ scenario, entries }),
+        undefined,
+        (method) =>
+          Effect.sync(() => {
+            requests.push(method);
+          }).pipe(
+            Effect.andThen(
+              method === test.method ? Deferred.succeed(started, undefined) : Effect.void,
+            ),
+          ),
+      );
+      const turn = makeCodexTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make(scenario),
+        text: prompt,
+      });
+      const resume = harness.runtime.resumeThread({
+        providerThread: harness.providerThread,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      if (test.method === "thread/resume") {
+        const fiber = yield* resume.pipe(Effect.result, Effect.forkScoped);
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("5 seconds");
+        const resumed = yield* TestClock.withLive(
+          Fiber.join(fiber).pipe(Effect.timeout("8 seconds")),
+        );
+        assert.equal(resumed._tag, "Success");
+        if (resumed._tag === "Success")
+          assert.equal(resumed.success.nativeThreadRef?.nativeId, nativeThreadId);
+      } else {
+        const fiber = yield* harness.runtime.startTurn(turn).pipe(Effect.result, Effect.forkScoped);
+        yield* Deferred.await(started);
+        yield* TestClock.adjust(test.slow ? "140 seconds" : "5 seconds");
+        const result = yield* TestClock.withLive(
+          Fiber.join(fiber).pipe(Effect.timeout("8 seconds")),
+        );
+        if (test.slow) {
+          assert.equal(result._tag, "Failure");
+          if (result._tag === "Failure")
+            assert.match(String(result.failure.cause), /workspace routing discovery timed out/i);
+          yield* harness.runtime.startTurn({
+            ...turn,
+            attemptId: RunAttemptId.make(`${scenario}:next`),
+          });
+        } else {
+          assert.equal(result._tag, "Success");
+        }
+      }
+      assert.lengthOf(
+        requests.filter((method) => method === test.method),
+        test.rejected + 1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
+  );
+
+  it.effect.each([
+    { outcome: "recovery", retries: 1, status: "completed", failureClass: undefined },
+    { outcome: "exhaustion", retries: 3, status: "failed", failureClass: "transport_error" },
+    { outcome: "forbidden", retries: 0, status: "failed", failureClass: "permission_error" },
+    { outcome: "missing", retries: 0, status: "failed", failureClass: "validation_error" },
+    { outcome: "healthy", retries: 0, status: "completed", failureClass: undefined },
+  ] as const)("handles workspace routing discovery $outcome", (test) =>
+    Effect.gen(function* () {
+      const scenario = `workspace-routing-${test.outcome}`;
+      const nativeThreadId = `native-${scenario}`;
+      const prompt = "Continue the delegated task.";
+      const preamble = (attempt: number) =>
+        codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: `${nativeThreadId}-${attempt}`,
+          prompt,
+        });
+      const entries = preamble(0);
+      for (let attempt = 0; attempt <= test.retries; attempt++) {
+        if (attempt > 0) {
+          for (const [index, entry] of preamble(attempt).slice(-3).entries()) {
+            const start = index < 2 ? withReplayRequestId(entry, 3 + attempt) : entry;
+            entries.push(
+              start.type === "expect_outbound" &&
+                Predicate.isObject(start.frame) &&
+                Predicate.isObject(start.frame.params)
+                ? {
+                    ...start,
+                    frame: { ...start.frame, params: { ...start.frame.params, input: [] } },
+                  }
+                : start,
+            );
+          }
+        }
+        const status = attempt === test.retries ? test.status : "failed";
+        entries.push({
+          type: "emit_inbound",
+          frame: {
+            method: "turn/completed",
+            params: {
+              threadId: nativeThreadId,
+              turn: {
+                ...makeCodexReplayTurn({ id: `${nativeThreadId}-${attempt}`, status }),
+                ...(status === "completed"
+                  ? {}
+                  : {
+                      error: {
+                        message:
+                          test.outcome === "missing"
+                            ? "selected workspace missing from routing discovery"
+                            : "workspace routing discovery failed",
+                        ...(test.outcome === "forbidden"
+                          ? { additionalDetails: "HTTP 403 Forbidden" }
+                          : {}),
+                        codexErrorInfo: "other",
+                      },
+                    }),
+              },
+            },
+          },
+        });
+      }
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({ scenario, entries }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(scenario),
+          text: prompt,
+        }),
+      );
+      for (let attempt = 1; attempt <= test.retries; attempt++) {
+        yield* harness.until(
+          () =>
+            harness.terminalEvents().length > 0 ||
+            harness.events.some(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "error" &&
+                event.turnItem.retry?.attempt === attempt,
+            ),
+        );
+        assert.isEmpty(
+          harness.terminalEvents(),
+          "transient discovery cannot end the run during backoff",
+        );
+        yield* TestClock.adjust(2_000 * 2 ** (attempt - 1));
+      }
+      yield* harness.awaitTerminal(1);
+      const terminal = harness.terminalEvents()[0]!;
+      assert.equal(terminal.status, test.status);
+      assert.equal(terminal.failure?.class, test.failureClass);
+      if (test.outcome === "exhaustion") assert.isTrue(terminal.failure?.retryable);
+      assert.lengthOf(
+        harness.events.filter(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        ),
+        1 + test.retries,
+      );
+    }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
+  );
+
+  it.effect.each([
     "recover",
     "completion-only",
     "exhaust",
@@ -11499,10 +11741,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       willRetry: false,
       expectedClass: "transport_error",
     },
+    {
+      code: "responseStreamDisconnected",
+      notificationStatus: null,
+      completionStatus: null,
+      willRetry: true,
+      expectedClass: "transport_error",
+      completionDetails: "The connection was closed.",
+    },
   ] as const)(
     "honors $code completion HTTP status from $notificationStatus to $completionStatus (retry: $willRetry)",
-    ({ code, notificationStatus, completionStatus, expectedClass, willRetry }) =>
+    (row) =>
       Effect.gen(function* () {
+        const { code, notificationStatus, completionStatus, expectedClass, willRetry } = row;
+        const completionDetails = "completionDetails" in row ? row.completionDetails : undefined;
         const name = `${code}-${notificationStatus}-${completionStatus}-${willRetry}`;
         const nativeThreadId = `native-exhaustion-status-${name}`;
         const nativeTurnId = `turn-exhaustion-status-${name}`;
@@ -11545,6 +11797,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                       codexErrorInfo: {
                         [code]: { httpStatusCode: completionStatus },
                       },
+                      ...(completionDetails === undefined
+                        ? {}
+                        : { additionalDetails: completionDetails }),
                     },
                   },
                 },
@@ -11582,6 +11837,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           expectedClass === notificationClass ? additionalDetails : message,
         );
         if (willRetry) assert.equal(terminal.retry?.attempt, 1);
+        if (completionDetails !== undefined) assert.isTrue(terminal.failure.retryable);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

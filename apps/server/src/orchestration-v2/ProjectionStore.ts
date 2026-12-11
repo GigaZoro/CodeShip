@@ -1,4 +1,5 @@
 import { AgentSessionSource } from "@t3tools/contracts/agentSessions";
+import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
 import {
   CheckpointId,
   CheckpointScopeId,
@@ -7099,6 +7100,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND julianday(r.completed_at) >= julianday(${sinceIso})
             -- A delegated child is its parent's call: the parent may already have replaced it.
             AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+            -- Linked routing failures use the restart continuation lane, which the parent follows.
+            AND NOT (
+              json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL
+              AND json_extract(item.payload_json, '$.failure.code') IS ${CODEX_WORKSPACE_ROUTING_FAILURE_CODE}
+            )
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
             AND (

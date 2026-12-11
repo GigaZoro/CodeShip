@@ -20,6 +20,8 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
+import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -47,6 +49,7 @@ const runDelegation = (input: {
   readonly parentEndsFirst: boolean;
   readonly failRead?: (read: ParentRead) => Effect.Effect<boolean>;
   readonly failChildRunMessage?: boolean;
+  readonly routingOutcome?: "recover" | "exhaust" | "stop";
 }) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace(input.name);
@@ -82,7 +85,7 @@ const runDelegation = (input: {
             },
             events: Stream.fromQueue(events),
             ensureThread: ({ threadId }) =>
-              IdAllocator.isDelegatedTaskThread(threadId)
+              input.routingOutcome === undefined && IdAllocator.isDelegatedTaskThread(threadId)
                 ? Effect.fail(
                     new ProviderAdapter.ProviderAdapterEnsureThreadError({
                       driver,
@@ -142,6 +145,7 @@ const runDelegation = (input: {
       {
         runEffectWorker: false,
         runContinuationWorker: true,
+        ...(input.routingOutcome === undefined ? {} : { runMemoryAdmission: true }),
         wrapProjectionStore: (store) => ({
           ...store,
           getThreadRecords: (threadId, fields, filter) =>
@@ -263,6 +267,184 @@ const runDelegation = (input: {
         yield* Fiber.join(parentEnded);
       }
 
+      if (input.routingOutcome !== undefined) {
+        const runStatus = (threadId: ThreadId, status: string) =>
+          watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.threadId === threadId &&
+              event.payload.status === status,
+          );
+        const childStatus = (status: string) =>
+          watch(
+            (event) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === task.id &&
+              event.payload.status === status,
+          );
+        const routingError = "workspace routing discovery failed";
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const delays = [60_000, 300_000, 1_500_000];
+        const expectEvent = <E>(fiber: Fiber.Fiber<void, E>, message: string) =>
+          TestClock.withLive(Fiber.join(fiber).pipe(Effect.timeoutOption("5 seconds"))).pipe(
+            Effect.map((outcome) => assert.equal(outcome._tag, "Some", message)),
+          );
+        const stop = input.routingOutcome === "stop";
+        const attempts = stop ? 1 : input.routingOutcome === "recover" ? 2 : 4;
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          const running = yield* watch(
+            (event) =>
+              event.type === "provider-turn.updated" &&
+              event.threadId === childThreadId &&
+              event.payload.status === "running",
+          );
+          if (attempt > 0) {
+            yield* TestClock.adjust(delays[attempt - 1]!);
+            yield* worker.drain();
+            assert.lengthOf(
+              (yield* orchestrator.getThreadProjection(childThreadId)).runs,
+              attempt + 1,
+              "the existing restart continuation effect started the successor",
+            );
+            yield* TestClock.adjust(0);
+          }
+          yield* worker.drain();
+          yield* expectEvent(running, `the child attempt ${attempt + 1} started its provider turn`);
+
+          const child = yield* orchestrator.getThreadProjection(childThreadId);
+          const run = child.runs.at(-1)!;
+          const providerTurn = child.providerTurns.find(
+            (turn) => turn.runAttemptId === run.activeAttemptId,
+          )!;
+          const entry = turns.find((entry) => entry.turn.runId === run.id)!;
+          const done: boolean = input.routingOutcome === "recover" && attempt > 0;
+          const status = done ? "completed" : "failed";
+          const ended = yield* runStatus(childThreadId, status);
+          const notified = attempt === attempts - 1 ? yield* childStatus(status) : undefined;
+          const parentWake =
+            notified === undefined
+              ? undefined
+              : yield* watch(
+                  (event) =>
+                    event.type === "message.updated" &&
+                    event.threadId === parentThreadId &&
+                    event.payload.delegatedCompletion?.taskIds.includes(task.id) === true,
+                );
+          yield* Queue.offer(entry.events, {
+            type: "provider_turn.updated",
+            driver,
+            providerTurn: { ...providerTurn, status, completedAt: yield* DateTime.now },
+          });
+          yield* Queue.offer(entry.events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: providerTurn.providerThreadId,
+            providerTurnId: providerTurn.id,
+            runOrdinal: run.ordinal,
+            threadDisposition: "reusable",
+            ...(done
+              ? { status: "completed", failure: null }
+              : {
+                  status: "failed",
+                  failureItemOrdinal: 1,
+                  failure: {
+                    class: "transport_error",
+                    code: CODEX_WORKSPACE_ROUTING_FAILURE_CODE,
+                    message: routingError,
+                    retryable: true,
+                  },
+                }),
+          });
+          yield* expectEvent(ended, `the child attempt ${attempt + 1} settled`);
+          const effectId = EffectOutbox.restartContinuationEffectId(run.id);
+          const effect = yield* outbox.get(effectId);
+          assert.equal(
+            effect._tag,
+            stop || attempt < attempts - 1 ? "Some" : "None",
+            "the failed run and its pending continuation commit together",
+          );
+          if (effect._tag === "Some") {
+            const projection = yield* orchestrator.getThreadProjection(childThreadId);
+            const notice = projection.turnItems.find(
+              (item) =>
+                item.runId === run.id &&
+                item.type === "system_notice" &&
+                item.title === "Workspace routing retry scheduled",
+            );
+            assert.equal(
+              notice?.type === "system_notice" ? notice.message : undefined,
+              `Retrying workspace routing at ${effect.value.availableAt}`,
+            );
+          }
+          if (stop) {
+            yield* orchestrator.dispatch({
+              type: "thread.stop",
+              commandId: CommandId.make("stop-workspace-routing-retry"),
+              threadId: childThreadId,
+              stopDelegatedTasks: false,
+            });
+            const cancelled = yield* outbox.get(effectId);
+            assert.equal(
+              cancelled._tag === "Some" ? cancelled.value.status : undefined,
+              "cancelled",
+            );
+            yield* TestClock.adjust(delays[0]!);
+            yield* worker.drain();
+            const projection = yield* orchestrator.getThreadProjection(childThreadId);
+            assert.lengthOf(projection.runs, 1, "Stop prevented the scheduled continuation");
+            assert.isTrue(
+              projection.turnItems.some(
+                (item) =>
+                  item.runId === run.id &&
+                  item.type === "system_notice" &&
+                  item.message === "Stopped retrying workspace routing.",
+              ),
+            );
+            yield* expectEvent(notified!, "the stopped retry released the child's result");
+            yield* expectEvent(parentWake!, "stopping the retry notified the parent");
+            return;
+          }
+          if (notified !== undefined) {
+            yield* expectEvent(notified, "the terminal child notified its parent");
+          }
+          if (parentWake !== undefined) {
+            yield* expectEvent(parentWake, "the final outcome was written to the parent's input");
+          }
+          const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+          const result = parent.subagents.find((row) => row.id === task.id);
+          if (attempt < attempts - 1) {
+            assert.isNull(result?.result, "recovery still owns the child's result");
+          } else if (!done) {
+            assert.equal(result?.status, "failed");
+            assert.include(result?.result, routingError);
+            assert.include(result?.result, `continuationOfRunId: ${run.id}`);
+            const resumeMessageId = MessageId.make("message:resume-routing-exhaustion");
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("resume-routing-exhaustion"),
+              threadId: childThreadId,
+              messageId: resumeMessageId,
+              text: "Continue the delegated task.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              manualContinuationOfRunId: run.id,
+              senderThreadId: parentThreadId,
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+            assert.equal(
+              (yield* orchestrator.getThreadProjection(childThreadId)).runs.at(-1)?.userMessageId,
+              resumeMessageId,
+              "the parent can use the reported ID to resume the failed child",
+            );
+          } else {
+            assert.equal(result?.status, "completed");
+          }
+        }
+
+        return;
+      }
+
       armed = true;
       const childFailed = yield* watch(
         (event) =>
@@ -295,6 +477,16 @@ const runDelegation = (input: {
       );
     }).pipe(Effect.provide(layerTest));
   });
+
+it.effect.each(["recover", "exhaust", "stop"] as const)(
+  "a delegated child's workspace routing retries %s",
+  (routingOutcome) =>
+    runDelegation({
+      name: `delegated-workspace-routing-${routingOutcome}`,
+      parentEndsFirst: true,
+      routingOutcome,
+    }),
+);
 
 it.effect("a delegated child that fails to start reaches its parent after a failed read", () =>
   runDelegation({

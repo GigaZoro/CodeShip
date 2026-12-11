@@ -23,6 +23,8 @@ import type {
   ProjectionRuntimeRecoveryState,
 } from "./ProjectionStore.ts";
 
+import { isCodexWorkspaceRoutingFailure } from "../provider/CodexWorkspaceRouting.ts";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -121,13 +123,13 @@ export function restartContinuationBlocked(
   >,
   source: OrchestrationV2Run,
   now: DateTime.Utc,
-  settled: boolean,
+  allowTerminalTurn: boolean,
 ): boolean {
   const { thread } = projection;
   if (restartLeavesThreadAsIs(thread, now)) return true;
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
   if (
-    !settled &&
+    !allowTerminalTurn &&
     turn !== undefined &&
     (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted")
   )
@@ -372,20 +374,37 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       ["messages", "runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
       { messageIds: [messageId], turnItemTypes: ["user_input_request"] },
     );
-    if (!continuesAfterRestart(resumeRequested, enabled, projection.thread.projectId)) return;
     if (projection.messages.some((message) => message.id === messageId)) return;
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
+    const routingRetry =
+      enabled?.retryThreadsAfterNetworkErrors === true &&
+      source?.status === "failed" &&
+      isCodexWorkspaceRoutingFailure(
+        latestRootProviderFailure(
+          source,
+          (yield* threads.getThreadRecords(input.threadId, ["turnItems"], {
+            turnItemRunIds: [source.id],
+            turnItemTypes: ["error"],
+          })).turnItems,
+        ),
+      );
+    if (
+      !routingRetry &&
+      !continuesAfterRestart(resumeRequested, enabled, projection.thread.projectId)
+    )
+      return;
     if (
       !source ||
       !(
         isRestartContinuationSource(source, projection.providerTurns) ||
-        continuationFailedBeforePrompt(source, projection.providerTurns)
+        continuationFailedBeforePrompt(source, projection.providerTurns) ||
+        routingRetry
       ) ||
       restartContinuationBlocked(
         projection,
         source,
         yield* DateTime.now,
-        isRestartNoteSource(source, projection.providerTurns),
+        routingRetry || isRestartNoteSource(source, projection.providerTurns),
       )
     )
       return;
@@ -587,8 +606,9 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         notification: {
           source: { kind: "system" },
           outcome: "updated",
-          summary:
-            input.cause === "provider_exit"
+          summary: routingRetry
+            ? "CodeShip retried Codex workspace routing"
+            : input.cause === "provider_exit"
               ? "The agent runtime exited and stopped background work"
               : note.settled
                 ? "Background work stopped before it finished"

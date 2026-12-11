@@ -52,6 +52,7 @@ import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
+import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
@@ -743,6 +744,16 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   /** How a provider turn that failed to start is recorded: the starter knows what it waited through. */
   readonly startFailure: (error: unknown) => Effect.Effect<OrchestrationV2ProviderFailure>;
+  readonly planFailureRecovery?: (
+    failure: OrchestrationV2ProviderFailure,
+    now: DateTime.Utc,
+  ) => Effect.Effect<
+    | {
+        readonly effects: ReadonlyArray<PendingOrchestrationEffectV2>;
+        readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+      }
+    | undefined
+  >;
   readonly retryRefusedAutoStart?: () => Effect.Effect<boolean>;
   /** Builds the turn the provider gets, such as context handoffs; a Stop meanwhile ends the start. */
   readonly prepareTurn?: (
@@ -835,6 +846,7 @@ export const layer: Layer.Layer<
         // Stored root tool calls still open when the provider runtime was lost; nothing else ends them.
         readonly lostToolCalls?: ReadonlyArray<OrchestrationV2TurnItem>;
         readonly restoredHandoffs?: ReadonlyArray<OrchestrationV2ContextHandoff>;
+        readonly planFailureRecovery?: RunExecutionServiceV2StartRootRunInput["planFailureRecovery"];
         readonly terminal: ProviderTerminalEvent;
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
@@ -960,6 +972,12 @@ export const layer: Layer.Layer<
         const checkpointCaptureCommandId = CommandId.make(
           `command:effect:checkpoint.capture:${input.run.id}`,
         );
+        const recovery =
+          input.terminal.status === "failed" &&
+          input.terminal.failure !== null &&
+          input.planFailureRecovery !== undefined
+            ? yield* input.planFailureRecovery(input.terminal.failure, completedAt)
+            : undefined;
         // Stopped runs capture rollback points for the next message; enqueue before later starts on this effect lane.
         const finalization = {
           effects:
@@ -978,8 +996,9 @@ export const layer: Layer.Layer<
                     },
                   },
                 ]
-              : [],
+              : (recovery?.effects ?? []),
           events: [
+            ...(recovery?.events ?? []),
             ...cascadedSubagentEvents,
             ...(yield* interruptLostToolCalls({
               run: input.run,
@@ -1543,6 +1562,7 @@ export const layer: Layer.Layer<
                   : { abandonedTurnItems }),
                 ...(restoredHandoffs === undefined ? {} : { restoredHandoffs }),
                 terminal: settledTerminal,
+                planFailureRecovery: input.planFailureRecovery,
                 completedAt,
                 failureItemPersisted: settledTerminal.status === "failed",
                 refreshAfterTurn,
@@ -2919,6 +2939,7 @@ export const layer: Layer.Layer<
                         },
                         openRunOwnedSubagents: openSubagents,
                         terminal: makeFailedTerminalEvent(failure, latestItemOrdinal + 1),
+                        planFailureRecovery: input.planFailureRecovery,
                         failureItemPersisted: false,
                         refreshAfterTurn,
                       });

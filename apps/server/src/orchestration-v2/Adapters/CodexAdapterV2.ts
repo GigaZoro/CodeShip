@@ -72,8 +72,17 @@ import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts"
 import {
   isChatGptRefreshFailed,
   isChatGptTokenRevoked,
+  codexSignedOutFailure,
   isCodexLoginRejected,
 } from "../../provider/CodexLoginRejected.ts";
+import {
+  CODEX_WORKSPACE_ROUTING_FAILURE_CODE,
+  codexWorkspaceRoutingPermanent,
+  codexWorkspaceRoutingRequest,
+  codexWorkspaceRoutingReplyFailure,
+  codexWorkspaceRoutingRetryCause,
+  isCodexWorkspaceRoutingFailure,
+} from "../../provider/CodexWorkspaceRouting.ts";
 import {
   buildCodexInitializeParams,
   CODEX_KNOWN_REASONING_EFFORTS,
@@ -130,6 +139,7 @@ import * as Option from "effect/Option";
 import * as Random from "effect/Random";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Clock from "effect/Clock";
@@ -207,6 +217,7 @@ import * as SessionHostService from "../../sessionHost/SessionHostService.ts";
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
+const CODEX_WORKSPACE_ROUTING_MAX_RETRIES = 3;
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
 
 // How long Stop waits for Codex to end the turn before the user is offered Force stop.
@@ -1734,14 +1745,6 @@ function withCodexManagedFailure(
       };
 }
 
-/** The account failover moves a run that stopped here before doing any work to another account. */
-const codexSignedOutFailure = () =>
-  makeProviderFailure({
-    message: "This account's sign-in was rejected. Sign in again in Settings → Providers & models.",
-    code: AUTHENTICATION_FAILED_FAILURE_CODE,
-    class: "provider_error",
-  });
-
 /** Codex names the refused model in this 400, so the hold needs no model from the turn. */
 const CODEX_MODEL_NOT_SUPPORTED = /The '([^']+)' model is not supported when using Codex/;
 
@@ -1764,6 +1767,25 @@ function codexTurnFailure(
 ): OrchestrationV2ProviderFailure {
   const code = codexErrorInfoCode(error.codexErrorInfo);
   const details = error.additionalDetails?.trim() || error.message;
+  const routing = codexWorkspaceRoutingRetryCause(
+    error.message,
+    error.additionalDetails,
+    codexErrorHttpStatus(error.codexErrorInfo),
+  );
+  if (routing !== undefined && !isCodexLoginRejected(error)) {
+    return makeProviderFailure({
+      class: "transport_error",
+      code: CODEX_WORKSPACE_ROUTING_FAILURE_CODE,
+      message: error.message,
+      detail: routing,
+      retryable: true,
+    });
+  }
+  const permanentRouting = codexWorkspaceRoutingPermanent(
+    error.message,
+    error.additionalDetails,
+    codexErrorHttpStatus(error.codexErrorInfo),
+  );
   return withCodexManagedFailure(
     // Codex retries a refused login before giving up, so only the final failure is a sign-out.
     retryable === undefined && isCodexLoginRejected(error)
@@ -1775,7 +1797,7 @@ function codexTurnFailure(
             class:
               retryable && (code?.startsWith("http") || code?.startsWith("responseStream"))
                 ? "transport_error"
-                : codexTerminalFailureClass(error.codexErrorInfo, code),
+                : (permanentRouting ?? codexTerminalFailureClass(error.codexErrorInfo, code)),
             ...(retryable === undefined ? {} : { retryable }),
           })),
     nativeError,
@@ -3027,6 +3049,31 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 },
               }),
             );
+        const withWorkspaceRoutingRetries =
+          (method: string) =>
+          <A, E, R>(request: Effect.Effect<A, E, R>) =>
+            Effect.gen(function* () {
+              for (let attempt = 1; ; attempt++) {
+                const result = yield* Effect.result(request.pipe(withAppServerDeadline(method)));
+                if (Result.isSuccess(result)) return result.success;
+                const error = result.failure;
+                const reply = codexWorkspaceRoutingRequest(error);
+                const cause =
+                  reply === undefined
+                    ? undefined
+                    : codexWorkspaceRoutingRetryCause(reply.message, reply.details, reply.status);
+                if (cause === undefined || attempt > CODEX_WORKSPACE_ROUTING_MAX_RETRIES)
+                  return yield* Effect.fail(error);
+                const retryDelayMs = 2_000 * 2 ** (attempt - 1);
+                yield* Effect.logInfo("orchestration-v2.codex-workspace-routing-retry", {
+                  method,
+                  attempt,
+                  cause,
+                  retryDelayMs,
+                });
+                yield* Effect.sleep(retryDelayMs);
+              }
+            });
         // Read per thread: a workspace's project config can add its own servers.
         const readStdioMcpServers = (cwd: string | null | undefined) =>
           ensureInitialized.pipe(
@@ -7635,6 +7682,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             readonly completedAt: DateTime.Utc;
             readonly promptDropped?: true;
             readonly failureMessage?: string;
+            readonly failureDetails?: string;
+            readonly failureOverride?: OrchestrationV2ProviderFailure;
             readonly failureErrorInfo?: CodexErrorInfo;
             readonly providerRetry?: ActiveCodexProviderRetry;
           }): Effect.fn.Return<CodexRootTerminalEvent> {
@@ -7653,8 +7702,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const completionHasClass =
                 failureCode != null &&
                 !codexTerminalErrorNeedsEvidence(input.failureErrorInfo, failureCode);
+              const routingDetails =
+                input.failureDetails !== undefined &&
+                (isCodexWorkspaceRoutingFailure(previousFailure?.failure ?? null) ||
+                  codexWorkspaceRoutingRetryCause(input.failureMessage, input.failureDetails) !==
+                    undefined ||
+                  codexWorkspaceRoutingPermanent(input.failureMessage, input.failureDetails) !==
+                    undefined);
               let failure =
                 previousFailure !== undefined &&
+                !routingDetails &&
                 (input.failureMessage === undefined ||
                   input.failureMessage === previousFailure.nativeMessage) &&
                 (failureCode === undefined || failureCode === previousFailure.nativeCode) &&
@@ -7664,10 +7721,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       ...(input.failureMessage === undefined
                         ? {}
                         : { message: input.failureMessage }),
+                      ...(input.failureDetails === undefined
+                        ? {}
+                        : { additionalDetails: input.failureDetails }),
                       ...(input.failureErrorInfo === undefined
                         ? {}
                         : { codexErrorInfo: input.failureErrorInfo }),
                     });
+              if (input.failureOverride !== undefined) failure = input.failureOverride;
               const retry = input.providerRetry;
               const notification = input.context.latestProviderFailure;
               // Codex 0.164 reports an exhausted stream error as `other` with the same details.
@@ -7861,6 +7922,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             readonly completedAt: DateTime.Utc;
             readonly promptDropped?: true;
             readonly failureMessage?: string;
+            readonly failureDetails?: string;
+            readonly failureOverride?: OrchestrationV2ProviderFailure;
             readonly failureErrorInfo?: CodexErrorInfo;
             readonly providerRetry?: ActiveCodexProviderRetry;
             readonly goalHoldTurn?: OrchestrationV2ProviderTurn;
@@ -8084,6 +8147,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly completedAt: DateTime.Utc;
           readonly promptDropped?: true;
           readonly failureMessage?: string;
+          readonly failureDetails?: string;
           readonly failureErrorInfo?: CodexErrorInfo;
           readonly continueRun?: boolean;
           readonly stalledRetry?: {
@@ -8500,31 +8564,50 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           },
         );
 
-        // Codex can end an overloaded turn without retry advice. Continue its
-        // persisted history with empty input instead of resending the user message.
-        const retryCapacityFailure = Effect.fn("CodexAdapterV2.retryCapacityFailure")(function* (
+        // Continue the persisted history of a rejected model request without resending the prompt.
+        const retryTerminalFailure = Effect.fn("CodexAdapterV2.retryTerminalFailure")(function* (
           terminal: Parameters<typeof finalizeCodexTurn>[0],
         ) {
           const context = terminal.context;
-          const code =
-            terminal.failureErrorInfo == null
-              ? context.latestProviderFailure?.nativeCode
-              : codexErrorInfoCode(terminal.failureErrorInfo);
           if (
             terminal.status !== "failed" ||
-            code !== "serverOverloaded" ||
             context.subagent !== null ||
             (context.input.message.attachments.length === 0 &&
               context.input.message.text.trim().toLowerCase() === "/compact")
           )
             return false;
+          const code =
+            terminal.failureErrorInfo == null
+              ? (context.latestProviderFailure?.nativeCode ?? null)
+              : codexErrorInfoCode(terminal.failureErrorInfo);
+          const notification = context.latestProviderFailure;
+          const message = terminal.failureMessage ?? notification?.nativeMessage;
+          const errorInfo = terminal.failureErrorInfo ?? notification?.errorInfo;
+          const failure =
+            notification !== undefined &&
+            terminal.failureDetails === undefined &&
+            message === notification.nativeMessage &&
+            errorInfo === notification.errorInfo
+              ? notification.failure
+              : codexTurnFailure({
+                  ...(message === undefined ? {} : { message }),
+                  ...(terminal.failureDetails === undefined
+                    ? {}
+                    : { additionalDetails: terminal.failureDetails }),
+                  ...(errorInfo === undefined ? {} : { codexErrorInfo: errorInfo }),
+                });
+          const routing = isCodexWorkspaceRoutingFailure(failure);
+          const maxAttempts = routing
+            ? CODEX_WORKSPACE_ROUTING_MAX_RETRIES
+            : CODEX_CAPACITY_MAX_RETRIES;
+          if (!routing && code !== "serverOverloaded") return false;
 
           return yield* turnTerminalizationPermit.withPermits(1)(
             Effect.gen(function* () {
               if ((yield* Ref.get(activeTurns)).get(terminal.nativeTurnId) !== context) return true;
               if (context.capacityRetryPending !== undefined) return true;
               if (
-                (context.capacityRetryAttempt ?? 0) >= CODEX_CAPACITY_MAX_RETRIES ||
+                (context.capacityRetryAttempt ?? 0) >= maxAttempts ||
                 (yield* Ref.get(interruptingNativeTurns)).has(terminal.nativeTurnId)
               )
                 return false;
@@ -8534,6 +8617,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const pending = yield* Deferred.make<ActiveCodexTurnContext | undefined>();
               context.capacityRetryPending = pending;
               const retryDelayMs = Math.min(2_000 * 2 ** (attempt - 1), 30_000);
+              if (routing) {
+                yield* Effect.logInfo("orchestration-v2.codex-workspace-routing-retry", {
+                  runId: context.input.runId,
+                  attempt,
+                  retryDelayMs,
+                  cause: failure.detail ?? "discovery_failed",
+                });
+              }
               const now = yield* DateTime.now;
               const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
               const state: ActiveCodexProviderRetry = {
@@ -8543,14 +8634,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   context.latestProviderFailure?.nativeMessage ??
                   "Selected model is at capacity.",
                 nativeCode: code,
-                failure: makeProviderFailure({
-                  message:
-                    context.latestProviderFailure?.failure.message ?? terminal.failureMessage,
-                  code,
-                  class: "provider_error",
-                  retryable: true,
-                }),
-                retry: { attempt, maxAttempts: CODEX_CAPACITY_MAX_RETRIES, retryDelayMs },
+                failure: routing
+                  ? failure
+                  : makeProviderFailure({
+                      message:
+                        context.latestProviderFailure?.failure.message ?? terminal.failureMessage,
+                      code,
+                      class: "provider_error",
+                      retryable: true,
+                    }),
+                retry: { attempt, maxAttempts, retryDelayMs },
                 itemOrdinal:
                   previous?.itemOrdinal ??
                   (yield* resolveItemOrdinal(context, codexFailureItemKey(context))),
@@ -8610,25 +8703,38 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         Effect.gen(function* () {
                           if (yield* Deferred.isDone(pending)) return;
                           yield* Effect.logWarning(
-                            "orchestration-v2.codex-capacity-retry-start-failed",
+                            "orchestration-v2.codex-terminal-retry-start-failed",
                             {
                               providerTurnId: context.providerTurnId,
-                              cause,
+                              ...(routing
+                                ? { attempt, cause: "workspace_routing_retry_start_failed" }
+                                : { cause }),
                             },
                           );
+                          const failureOverride = routing
+                            ? codexWorkspaceRoutingReplyFailure(cause)
+                            : undefined;
+                          const stopped =
+                            failureOverride === undefined
+                              ? state
+                              : { ...state, failure: failureOverride };
                           yield* emitProviderEvent({
                             type: "turn_item.updated",
                             driver: CODEX_PROVIDER,
                             turnItem: codexRetryTurnItem(
                               context,
-                              state,
+                              stopped,
                               "failed",
                               yield* DateTime.now,
                             ),
                           });
                           yield* Deferred.succeed(pending, undefined);
                           yield* turnTerminalizationPermit.withPermits(1)(
-                            emitOrDeferRootTerminal({ ...terminal, providerRetry: state }),
+                            emitOrDeferRootTerminal({
+                              ...terminal,
+                              providerRetry: stopped,
+                              ...(failureOverride === undefined ? {} : { failureOverride }),
+                            }),
                           );
                         }),
                       ),
@@ -8686,12 +8792,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ? {}
                 : {
                     failureMessage: payload.turn.error.message,
+                    ...(payload.turn.error.additionalDetails == null
+                      ? {}
+                      : { failureDetails: payload.turn.error.additionalDetails }),
                     ...(payload.turn.error.codexErrorInfo == null
                       ? {}
                       : { failureErrorInfo: payload.turn.error.codexErrorInfo }),
                   }),
             };
-            if (!(yield* retryCapacityFailure(terminal))) yield* finalizeCodexTurn(terminal);
+            if (!(yield* retryTerminalFailure(terminal))) yield* finalizeCodexTurn(terminal);
           }),
         );
 
@@ -8984,7 +9093,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ]);
             const started = yield* client
               .request("turn/start", turnStartParams)
-              .pipe(withAppServerDeadline("turn/start"));
+              .pipe(withWorkspaceRoutingRetries("turn/start"));
             const previousTurn =
               previousTurns.get(started.turn.id) ??
               (yield* Ref.get(activeTurns)).get(started.turn.id);
@@ -9482,7 +9591,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   thread: response.thread,
                 }),
               ),
-              withAppServerDeadline("thread/start"),
+              withWorkspaceRoutingRetries("thread/start"),
               Effect.catch(sessionStartupFailure),
               Effect.mapError(
                 (cause) =>
@@ -9520,7 +9629,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               goalUpdatesHeld.add(nativeThreadId);
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(appThreadId == null ? resume : reportingResume(appThreadId, resume)),
-                withAppServerDeadline("thread/resume"),
+                withWorkspaceRoutingRetries("thread/resume"),
                 Effect.flatMap(decodeCodexResumeMetadata),
                 // Stay registered: a lost or undecodable response may still have resumed the thread.
                 Effect.onError(() =>

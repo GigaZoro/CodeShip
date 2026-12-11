@@ -2203,23 +2203,30 @@ const make = Effect.gen(function* () {
         progress.resultRun === undefined &&
         records.runs.every((run) => isOrchestrationV2TerminalRunStatus(run.status))
       ) {
-        return latestRun(records);
+        return { resultRun: latestRun(records), pendingRun: undefined };
       }
-      if (progress.state !== "result_available") return undefined;
+      if (progress.state !== "result_available" || progress.resultRun === undefined)
+        return { resultRun: undefined, pendingRun: undefined };
+      if (yield* orchestrator.restartContinuationPending(progress.resultRun))
+        return { resultRun: undefined, pendingRun: progress.resultRun };
       const pending = yield* orchestrator
         .delegatedTaskResultPending(input.threadId)
         .pipe(Effect.mapError(loadError));
-      return pending ? undefined : progress.resultRun;
+      return { resultRun: pending ? undefined : progress.resultRun, pendingRun: undefined };
     });
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       runs: ReadonlyArray<OrchestrationV2Run>,
     ) {
       const current = yield* outcome(runs);
       if (!current.settled || !untilDelegatedWorkSettled) {
-        return { ...current, resultRun: undefined };
+        return {
+          ...current,
+          resultRun: undefined,
+          pendingRun: current.pending ? current.run : undefined,
+        };
       }
-      const resultRun = yield* delegatedWorkResult;
-      return { ...current, settled: resultRun !== undefined, resultRun };
+      const result = yield* delegatedWorkResult;
+      return { ...current, ...result, settled: result.resultRun !== undefined };
     });
     const settledResult = (current: Effect.Success<ReturnType<typeof evaluate>>) => ({
       threadId: input.threadId,
@@ -2232,45 +2239,46 @@ const make = Effect.gen(function* () {
 
     // A declined continuation records no event, so its effect settling wakes
     // the wait too.
-    const wait = Stream.merge(
-      Stream.mergeAll(
-        (
-          [
-            "run.updated",
-            "thread.deleted",
-            ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
-            // What delegated work reads besides runs: tasks and their
-            // deliveries, and a provider thread's background tasks.
-            ...(untilDelegatedWorkSettled
-              ? (["subagent.updated", "provider-thread.updated"] as const)
-              : []),
-          ] as const
-        ).map((eventType) =>
-          orchestrator.streamStoredEventsFrom({
-            threadId: input.threadId,
-            afterSequence,
-            eventType,
-          }),
-        ),
-        { concurrency: "unbounded" },
-      ).pipe(
-        Stream.mapError(loadError),
-        Stream.filter(
-          (stored) =>
-            untilDelegatedWorkSettled ||
-            stored.event.type !== "run.updated" ||
-            stored.event.payload.id === selectedRun.id ||
-            stored.event.payload.restartContinuationOfRunId !== undefined,
-        ),
+    const evaluateCurrent = Effect.suspend(() => getProjectThreadRecords(input, ["runs"])).pipe(
+      Effect.flatMap((current) => evaluate(current.runs)),
+    );
+    const wait = Stream.mergeAll(
+      (
+        [
+          "run.updated",
+          "thread.deleted",
+          ...(input.untilOutput === true ? (["run.output-submitted"] as const) : []),
+          // What delegated work reads besides runs: tasks and their
+          // deliveries, and a provider thread's background tasks.
+          ...(untilDelegatedWorkSettled
+            ? (["subagent.updated", "provider-thread.updated"] as const)
+            : []),
+        ] as const
+      ).map((eventType) =>
+        orchestrator.streamStoredEventsFrom({
+          threadId: input.threadId,
+          afterSequence,
+          eventType,
+        }),
       ),
-      initial.pending
-        ? Stream.fromEffect(orchestrator.awaitRestartContinuation(initial.run))
-        : Stream.empty,
+      { concurrency: "unbounded" },
     ).pipe(
-      Stream.mapEffect(() =>
-        getProjectThreadRecords(input, ["runs"]).pipe(
-          Effect.flatMap((current) => evaluate(current.runs)),
-        ),
+      Stream.mapError(loadError),
+      Stream.filter(
+        (stored) =>
+          untilDelegatedWorkSettled ||
+          stored.event.type !== "run.updated" ||
+          stored.event.payload.id === selectedRun.id ||
+          stored.event.payload.restartContinuationOfRunId !== undefined,
+      ),
+      Stream.mapEffect(() => evaluateCurrent),
+      Stream.prepend([initial]),
+      Stream.switchMap((current) =>
+        current.pendingRun !== undefined
+          ? Stream.fromEffect(orchestrator.awaitRestartContinuation(current.pendingRun)).pipe(
+              Stream.mapEffect(() => evaluateCurrent),
+            )
+          : Stream.succeed(current),
       ),
       Stream.filter((current) => current.settled),
       Stream.runHead,

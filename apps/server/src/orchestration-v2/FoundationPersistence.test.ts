@@ -3181,6 +3181,48 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
+  it.effect("lets ready work pass a delayed restart continuation on the same thread", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const now = yield* DateTime.now;
+      const future = DateTime.add(now, { minutes: 25 });
+      const threadId = ThreadId.make("thread:delayed-restart-continuation");
+      const sourceRunId = RunId.make("run:delayed-restart-continuation");
+      const commandId = CommandId.make("command:delayed-restart-continuation");
+      const continuation = EffectOutbox.restartContinuationEffect({
+        commandId,
+        threadId,
+        sourceRunId,
+        availableAt: future,
+      });
+      const start = {
+        id: "effect:ready-provider-start",
+        commandId,
+        threadId,
+        request: {
+          type: "provider-turn.start" as const,
+          runId: RunId.make("run:ready-provider-start"),
+        },
+      };
+      yield* outbox.enqueue([continuation, start]);
+      const next = yield* outbox.nextClaimableAt();
+      assert.equal(
+        Option.map(next, DateTime.formatIso).pipe(Option.getOrNull),
+        DateTime.formatIso(now),
+      );
+      const workerId = "delayed-continuation-worker";
+      const claimed = yield* outbox.claimNext({ workerId });
+      assert.equal(Option.map(claimed, (effect) => effect.id).pipe(Option.getOrNull), start.id);
+      yield* outbox.succeed({ effectId: start.id, workerId });
+      assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+      yield* outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-runtime.continue"],
+        reason: "fixture complete",
+      });
+    }),
+  );
+
   it.effect("ignores deadlines blocked by a running effect on the same thread", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;

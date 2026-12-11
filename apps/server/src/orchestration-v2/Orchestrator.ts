@@ -305,6 +305,7 @@ import {
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { isCodexWorkspaceRoutingFailure } from "../provider/CodexWorkspaceRouting.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -4751,7 +4752,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       { turnItemTypes: ["error"], turnItemRunIds: [runId] },
     );
     const run = projection.runs.find((candidate) => candidate.id === runId);
-    if (run === undefined) return;
+    if (
+      run === undefined ||
+      (yield* awaitsRestartContinuation(run)) ||
+      (yield* projectionStore.hasRunInterruptRequest(threadId, run.id))
+    )
+      return;
     const delayMs = continuationStartRetryDelayMs(run, projection);
     if (delayMs === undefined) return;
     const commandId = CommandId.make(`command:restart-continuation-retry:${run.id}`);
@@ -9802,7 +9808,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         !source ||
         !(
           isRestartContinuationSource(source, projection.providerTurns) ||
-          continuationFailedBeforePrompt(source, projection.providerTurns)
+          continuationFailedBeforePrompt(source, projection.providerTurns) ||
+          isCodexWorkspaceRoutingFailure(latestRootProviderFailure(source, projection.turnItems))
         ) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
@@ -17639,7 +17646,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly now: DateTime.Utc;
   }) {
     const { command, events, thread, run, now } = input;
-    if (run.rootNodeId === null || run.providerThreadId === null) return;
+    if (run.rootNodeId === null) return;
     const pendingItems = (yield* Ref.get(events)).flatMap((event) =>
       event.type === "turn-item.updated" ? [event.payload] : [],
     );
@@ -17678,6 +17685,65 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         message: command.reason ?? UNATTRIBUTED_STOP_REASON,
       },
     });
+  });
+
+  const stopPendingRestartContinuation = Effect.fnUntraced(function* (input: {
+    readonly command: Extract<
+      OrchestrationV2ServerCommand,
+      { readonly type: "run.interrupt" | "thread.stop" }
+    >;
+    readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
+    readonly thread: OrchestrationV2AppThread;
+    readonly run: OrchestrationV2Run | undefined;
+    readonly now: DateTime.Utc;
+  }) {
+    const { command, events, thread, run, now } = input;
+    if (
+      run === undefined ||
+      !(yield* awaitsRestartContinuation(run).pipe(mapDispatchError(command)))
+    )
+      return;
+    const emitEvent = emit(events, command);
+    const notice = yield* projectionStore
+      .getTurnItem({
+        threadId: thread.id,
+        itemId: idAllocator.derive.runSignalTurnItem({
+          runId: run.id,
+          signal: "workspace-routing-retry",
+        }),
+      })
+      .pipe(mapDispatchError(command));
+    if (notice?.type === "system_notice") {
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: thread.id,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...notice,
+          title: "Workspace routing retry cancelled",
+          message: "Stopped retrying workspace routing.",
+          updatedAt: now,
+        },
+      });
+    }
+    // A linked waiter observes the outbox cancellation. The local delegate reactor observes run updates.
+    yield* emitEvent({
+      type: "run.updated",
+      threadId: thread.id,
+      runId: run.id,
+      providerInstanceId: run.providerInstanceId,
+      occurredAt: now,
+      payload: run,
+    });
+    return {
+      effectTypes: ["provider-runtime.continue"],
+      reason: "Restart continuation stopped.",
+    } satisfies {
+      readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
+      readonly reason: string;
+    };
   });
 
   const holdStoppedThread = Effect.fn("Orchestrator.holdStoppedThread")(function* (input: {
@@ -18210,6 +18276,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (candidate) => candidate.providerThreadId === run?.providerThreadId,
           )
         : undefined);
+    const now = yield* DateTime.now;
+    const continuationCancellation =
+      run?.status === "failed" && latestExecutedRun(projection.runs)?.id === run.id
+        ? yield* stopPendingRestartContinuation({
+            command,
+            events,
+            thread: projection.thread,
+            run,
+            now,
+          })
+        : undefined;
+    if (providerTurn === undefined && continuationCancellation !== undefined && run !== undefined) {
+      yield* markStoppedRun({ command, events, thread: projection.thread, run, now });
+      if (command.holdQueue === true)
+        yield* holdStoppedThread({ command, events, projection, cohortRunIds: [run.id], now });
+      return continuationCancellation;
+    }
     if (run === undefined || rootNode === undefined || providerThread === undefined) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -18217,7 +18300,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is not interruptible.`,
       });
     }
-    const now = yield* DateTime.now;
     const completionMessage = projection.messages.find(
       (candidate) => candidate.id === run.userMessageId,
     );
@@ -18517,7 +18599,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now,
       });
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
-      return undefined;
+      return continuationCancellation;
     }
     if (providerThread.providerSessionId === null) {
       return yield* new OrchestratorDispatchError({
@@ -18561,7 +18643,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies PendingOrchestrationEffectV2,
       ...otherProviderInterrupts,
     ]);
-    return undefined;
+    return continuationCancellation;
   });
 
   /** Writes a parent's app-owned task, and sets its node and turn items to the task's status. */
@@ -18881,7 +18963,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
     yield* cancelIdleOrphans({ command, events, projection });
     yield* stopDelegatedTasks;
-    return undefined;
+    return yield* stopPendingRestartContinuation({
+      command,
+      events,
+      thread: projection.thread,
+      run: executed ?? undefined,
+      now,
+    });
   });
 
   const dispatchCheckpointRollback = Effect.fn("Orchestrator.dispatchCheckpointRollback")(
@@ -19660,6 +19748,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
       const now = yield* DateTime.now;
       const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const resultText = isCodexWorkspaceRoutingFailure(
+        latestRootProviderFailure(childRun, childProjection.turnItems),
+      )
+        ? `${result.text}\n\nResume the child with continuationOfRunId: ${childRun.id}`
+        : result.text;
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
         task,
@@ -19676,11 +19769,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...task,
         providerThreadId: childRun.providerThreadId,
         status: terminalStatus,
-        result: result.text,
+        result: resultText,
         ...((task.completionDelivery?.state === "disposed" ||
           task.completionDelivery?.state === "acknowledged") &&
         task.completionDelivery.observedByRunId !== null &&
-        task.result !== result.text
+        task.result !== resultText
           ? { completionDelivery: { state: task.completionDelivery.state, observedByRunId: null } }
           : {}),
         completedAt: now,
@@ -19799,7 +19892,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 payload: {
                   ...parentTurnItem,
                   status: terminalStatus,
-                  result: result.text,
+                  result: resultText,
                   completedAt: now,
                   updatedAt: now,
                 },

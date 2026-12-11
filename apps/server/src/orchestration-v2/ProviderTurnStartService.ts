@@ -14,6 +14,7 @@ import {
   isListedThreadLineage,
   latestProviderTurnForAttempt,
   type OrchestrationV2AppThread,
+  isDelegatedAppThread,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
@@ -106,6 +107,12 @@ import * as ProviderSkills from "../provider/ProviderSkills.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { WorktreeRecreateError } from "../workspace/WorkspaceGuardService.ts";
+import {
+  codexWorkspaceRoutingReplyFailure,
+  isCodexWorkspaceRoutingFailure,
+} from "../provider/CodexWorkspaceRouting.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -543,6 +550,16 @@ function unstartedTurnFailure(
     : makeProviderFailure({ cause: error, message: shown?.message, class: "provider_error" });
 }
 
+function routingStartFailure(error: unknown, run: OrchestrationV2Run) {
+  if (refusedUntilChanged(error)) return;
+  const failure = codexWorkspaceRoutingReplyFailure(error);
+  if (!isCodexWorkspaceRoutingFailure(failure ?? null)) return failure;
+  // A continuation already has native history. A fresh prompt still needs to be sent.
+  return run.restartContinuationOfRunId !== undefined || run.manualContinuationOfRunId !== undefined
+    ? failure
+    : promptNotSentFailure(failure?.message);
+}
+
 interface UnstartedRunContext {
   readonly projection: Effect.Success<
     ReturnType<ProjectionStore.ProjectionStoreV2["Service"]["getTurnStartContext"]>
@@ -739,6 +756,103 @@ export const layer: Layer.Layer<
     const providerSkills = yield* ProviderSkills.ProviderSkills;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const planRoutingRecovery = Effect.fn("ProviderTurnStartService.planRoutingRecovery")(
+      function* (
+        thread: Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom">,
+        run: OrchestrationV2Run,
+        failure: OrchestrationV2ProviderFailure,
+        now: DateTime.Utc,
+      ) {
+        if (!isDelegatedAppThread(thread) || !isCodexWorkspaceRoutingFailure(failure)) return;
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+        if (settings?.retryThreadsAfterNetworkErrors !== true) return;
+        const delays = [60_000, 300_000, 1_500_000];
+        let attempt = 1;
+        let previousRunId = run.restartContinuationOfRunId;
+        while (previousRunId !== undefined && attempt <= delays.length) {
+          const prior = yield* projectionStore.getThreadRecords(
+            run.threadId,
+            ["runs", "turnItems"],
+            {
+              runIds: [previousRunId],
+              turnItemRunIds: [previousRunId],
+              turnItemTypes: ["error"],
+            },
+          );
+          const previous = prior.runs[0];
+          if (
+            previous === undefined ||
+            !isCodexWorkspaceRoutingFailure(latestRootProviderFailure(previous, prior.turnItems))
+          )
+            break;
+          attempt++;
+          previousRunId = previous.restartContinuationOfRunId;
+        }
+        const delayMs = delays[attempt - 1];
+        if (delayMs === undefined) return;
+        yield* Effect.logInfo("orchestration-v2.codex-workspace-routing-recovery", {
+          runId: run.id,
+          attempt,
+          retryDelayMs: delayMs,
+          cause: failure.detail ?? failure.code,
+        });
+        const availableAt = DateTime.add(now, { milliseconds: delayMs });
+        const notice = {
+          id: idAllocator.derive.runSignalTurnItem({
+            runId: run.id,
+            signal: "workspace-routing-retry",
+          }),
+          type: "system_notice",
+          threadId: run.threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          providerThreadId: run.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: run.ordinal * 100 + 99,
+          status: "completed",
+          title: "Workspace routing retry scheduled",
+          message: `Retrying workspace routing at ${DateTime.formatIso(availableAt)}`,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        } satisfies OrchestrationV2TurnItem;
+        return {
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId: run.threadId }),
+              type: "turn-item.updated",
+              threadId: run.threadId,
+              runId: run.id,
+              ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: notice,
+            } satisfies OrchestrationV2DomainEvent,
+          ],
+          effects: [
+            EffectOutbox.restartContinuationEffect({
+              commandId: CommandId.make(`command:restart-continuation-retry:${run.id}`),
+              threadId: run.threadId,
+              sourceRunId: run.id,
+              // A routing wait does not consume the process-loss budget.
+              processLossCount: 0,
+              availableAt,
+            }),
+          ],
+        };
+      },
+      (effect, _thread, run) =>
+        effect.pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not read the previous workspace routing failure", {
+              runId: run.id,
+              cause: cause._tag,
+            }).pipe(Effect.as(undefined)),
+          ),
+        ),
+    );
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
     const terminals = yield* TerminalManager.TerminalManager;
@@ -868,12 +982,17 @@ export const layer: Layer.Layer<
             } satisfies OrchestrationV2DomainEvent;
           }),
         );
+        const recovery =
+          item.type === "error" && status === "failed"
+            ? yield* planRoutingRecovery(projection.thread, run, item.failure, now)
+            : undefined;
         const written = yield* eventSink.writeIfRunCurrent({
           threadId: projection.thread.id,
           runId: run.id,
           activeAttemptId: run.activeAttemptId,
           expectedStatus: "starting",
-          events,
+          events: [...events, ...(recovery?.events ?? [])],
+          effects: recovery?.effects ?? [],
         });
         // A steering restart that cannot start still ends a run whose earlier turns counted.
         runFailoverStates.delete(run.id);
@@ -912,10 +1031,12 @@ export const layer: Layer.Layer<
           failed.wait?.stalled === true && !providerMessage.includes(STALL_LOG_NOTE)
             ? `${providerMessage}${/[.!?]$/.test(providerMessage) ? "" : "."} The server stalled while this turn started. ${STALL_LOG_NOTE}`
             : providerMessage;
-        const failure = unstartedTurnFailure(failed.error, failed.wait, {
-          message,
-          explained: failed.message !== undefined,
-        });
+        const failure =
+          routingStartFailure(failed.error, context.run) ??
+          unstartedTurnFailure(failed.error, failed.wait, {
+            message,
+            explained: failed.message !== undefined,
+          });
         yield* Effect.logError("orchestration-v2.provider-turn-start.failed", {
           runId: context.run.id,
           providerInstanceId: context.run.providerInstanceId,
@@ -4996,6 +5117,8 @@ export const layer: Layer.Layer<
             }),
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: runningThread,
+        planFailureRecovery: (failure, now) =>
+          planRoutingRecovery(runningThread, runningRun, failure, now),
         providerSessionId: activeProviderSessionId,
         session,
         prepareTurn,
@@ -5055,10 +5178,13 @@ export const layer: Layer.Layer<
         modelSelection: activeRun.modelSelection,
         runtimePolicy: activeRuntimePolicy,
         // Only a start the adapter knows stopped before the prompt can be resent without running it twice.
-        startFailure: (error) =>
-          refusedBeforePrompt(error)
+        startFailure: (error) => {
+          const routing = routingStartFailure(error, runningRun);
+          if (routing !== undefined) return Effect.succeed(routing);
+          return refusedBeforePrompt(error)
             ? Effect.map(input.waitDuringStart, (wait) => unstartedTurnFailure(error, wait))
-            : Effect.succeed(makeProviderFailure({ cause: error, class: "provider_error" })),
+            : Effect.succeed(makeProviderFailure({ cause: error, class: "provider_error" }));
+        },
       });
     });
 
@@ -5174,6 +5300,8 @@ export const layer: Layer.Layer<
           .startRootRun({
             commandId: CommandId.make(`command:effect:provider-turn.adopt:${run.id}`),
             appThread: projection.thread,
+            planFailureRecovery: (failure, now) =>
+              planRoutingRecovery(projection.thread, run, failure, now),
             providerSessionId,
             session,
             run,

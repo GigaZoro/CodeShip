@@ -50,6 +50,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistrySync from "../provider/ProviderInstanceRegistrySync.ts";
@@ -2528,6 +2529,109 @@ const queueCompletionWakeBesideRunningSibling = (key: string) =>
   });
 
 it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
+  it.effect("keeps a child's delivered result when the receiving parent run fails", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:parent-overloaded-after-delivery");
+      const runId = RunId.make("run:parent-overloaded-after-delivery");
+      const taskId = NodeId.make("node:child-result-before-overload");
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId: ProjectId.make("project:parent-overloaded-after-delivery"),
+        runId,
+        rootNodeId: NodeId.make("node:parent-overloaded-after-delivery"),
+        taskId,
+        parentRunStatus: "completed",
+        deliveryState: "claimed",
+        deliveryTaskIds: [taskId],
+        completionWake: "always",
+        now,
+      });
+      const parent = yield* orchestrator.getThreadProjection(threadId);
+      const delivery = parent.runs[0]!.delegatedCompletion!.delivery!;
+      const since = yield* sink.latestSequence();
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* sink.stream({ afterSequence: since, threadId, eventType: "message.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "message.updated" && event.payload.id === delivery.messageId,
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      const delivered = yield* orchestrator.getThreadProjection(threadId);
+      const message = delivered.messages.find((candidate) => candidate.id === delivery.messageId)!;
+      const wake = delivered.runs.find((candidate) => candidate.id === message.runId)!;
+      assert.include(message.text, "child finished");
+      const afterDelivery = yield* sink.latestSequence();
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:parent-overloaded-after-delivery:error"),
+            type: "turn-item.updated",
+            threadId,
+            runId: wake.id,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("turn-item:parent-overloaded-after-delivery"),
+              type: "error",
+              threadId,
+              runId: wake.id,
+              nodeId: wake.rootNodeId,
+              providerThreadId: wake.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "failed",
+              title: "Provider overloaded",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              failure: {
+                class: "provider_error",
+                code: "api_error_529",
+                message: "Provider overloaded.",
+                retryable: true,
+              },
+            },
+          },
+          {
+            ...runEvent({ threadId, runId: wake.id, ordinal: wake.ordinal, status: "failed", now }),
+            payload: { ...wake, status: "failed", completedAt: now },
+          },
+        ],
+      });
+      yield* sink
+        .stream({ afterSequence: afterDelivery, threadId, eventType: "subagent.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === taskId &&
+              event.payload.completionDelivery?.state === "delivered",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+      yield* orchestrator.recoverDelegatedTasks;
+      const stopped = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(stopped.subagents.find((row) => row.id === taskId)?.result, "child finished");
+      assert.deepEqual(
+        stopped.messages
+          .filter((row) => row.delegatedCompletion?.taskIds.includes(taskId))
+          .map((row) => row.id),
+        [delivery.messageId],
+      );
+      assert.equal(
+        stopped.messages.find((row) => row.id === delivery.messageId)?.text,
+        message.text,
+      );
+    }),
+  );
+
   it.effect.each([
     { name: "an interrupt keeps", holdQueue: false, siblingFinishesFirst: false },
     { name: "Stop disposes", holdQueue: true, siblingFinishesFirst: false },
@@ -7246,6 +7350,128 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
       const queued = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.at(-1)!;
       assert.equal(queued.status, "queued");
       assert.isTrue(queued.queueHeld);
+    }),
+  );
+
+  it.effect("retries a rejected continuation start with network recovery disabled", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:restart-routing-start-parent");
+      const projectId = ProjectId.make("project:restart-routing-start-parent");
+      const runId = RunId.make("run:restart-routing-start-parent");
+      const rootNodeId = NodeId.make("node:restart-routing-start-parent");
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId,
+        runId,
+        rootNodeId,
+        taskId: NodeId.make("node:restart-routing-start-settled"),
+        deliveryState: "delivered",
+        now,
+      });
+      const child = yield* seedRestartCancelledChild({
+        parentThreadId: threadId,
+        projectId,
+        parentRunId: runId,
+        rootNodeId,
+        name: "restart-routing-start-child",
+        completionWake: "always",
+        continuationPending: false,
+        now,
+      });
+      const firstFailed = runEvent({
+        threadId: child.childThreadId,
+        runId: RunId.make("run:restart-routing-start-child:2"),
+        ordinal: 2,
+        status: "failed",
+        now,
+      });
+      let failed: OrchestrationV2Run = {
+        ...firstFailed.payload,
+        restartContinuationOfRunId: child.childRunId,
+      };
+      for (const delay of [60_000, 180_000]) {
+        const failedAt = yield* DateTime.now;
+        const id = failed.id;
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:reject-routing-start:${id}`),
+          events: [
+            {
+              id: EventId.make(`event:reject-routing-start:${id}`),
+              type: "turn-item.updated",
+              threadId: child.childThreadId,
+              runId: id,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: failedAt,
+              payload: {
+                id: TurnItemId.make(`turn-item:reject-routing-start:${id}`),
+                type: "error",
+                threadId: child.childThreadId,
+                runId: id,
+                nodeId: failed.rootNodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                status: "failed",
+                title: "Workspace routing discovery",
+                startedAt: failedAt,
+                completedAt: failedAt,
+                updatedAt: failedAt,
+                failure: {
+                  class: "transport_error",
+                  message: "workspace routing discovery failed",
+                  code: CODEX_WORKSPACE_ROUTING_FAILURE_CODE,
+                  retryable: true,
+                },
+              },
+            },
+            {
+              ...firstFailed,
+              id: EventId.make(`event:failed-routing-start:${id}`),
+              runId: id,
+              occurredAt: failedAt,
+              payload: { ...failed, status: "failed", completedAt: failedAt },
+            },
+          ],
+        });
+        const effectId = EffectOutbox.restartContinuationEffectId(id);
+        const awaitRetry = Effect.gen(function* () {
+          for (;;) {
+            const effect = yield* outbox.get(effectId);
+            if (effect._tag === "Some") return effect.value;
+            yield* outbox.awaitAvailable;
+          }
+        });
+        const retry = yield* TestClock.withLive(awaitRetry.pipe(Effect.timeoutOption("5 seconds")));
+        assert.equal(retry._tag, "Some", "the failed continuation kept its startup retry");
+        if (retry._tag !== "Some") return;
+        assert.equal(
+          retry.value.availableAt,
+          DateTime.formatIso(DateTime.add(failedAt, { milliseconds: delay })),
+        );
+        yield* TestClock.adjust(delay);
+        yield* continueRestartedRun({
+          threadId: child.childThreadId,
+          sourceRunId: id,
+        }).pipe(
+          Effect.provide(
+            ServerSettings.layerTest({
+              continueThreadsAfterServerUpdate: true,
+              retryThreadsAfterNetworkErrors: false,
+            }),
+          ),
+        );
+        const successor = (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.at(
+          -1,
+        )!;
+        assert.equal(successor.restartContinuationOfRunId, id);
+        failed = { ...successor, restartContinuationOfRunId: id };
+      }
     }),
   );
 
