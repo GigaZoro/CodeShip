@@ -359,6 +359,7 @@ export interface ProjectionNetworkRecoveryCandidate {
   readonly lastWorkAt: DateTime.Utc | null;
   /** The run failed before its agent received the message, so it is retried, not continued. */
   readonly undelivered: boolean;
+  readonly heldQueue?: boolean;
 }
 
 export type ProjectionThreadPullRequests = Pick<
@@ -7053,11 +7054,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly failure_code: string | null;
           readonly failure_detail: string | null;
           readonly last_work_at: string | null;
+          readonly held_queue: number;
         }>`
           SELECT t.thread_id, r.payload_json AS run_payload_json,
             json_extract(item.payload_json, '$.failure.class') AS failure_class,
             json_extract(item.payload_json, '$.failure.code') AS failure_code,
             json_extract(item.payload_json, '$.failure.detail') AS failure_detail,
+            EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs queued
+              WHERE queued.thread_id = t.thread_id AND queued.status = 'queued'
+                AND json_extract(queued.payload_json, '$.queueHeld') IS 1
+            ) AS held_queue,
             -- By run alone: the thread's index would walk every earlier run of one that did nothing.
             (
               SELECT work.updated_at FROM orchestration_v2_projection_turn_items work
@@ -7121,10 +7128,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               WHERE stop.thread_id = t.thread_id AND stop.run_id = r.run_id
                 AND stop.type = 'run_interrupt_request'
             )
-            -- A queued message starts on its own once the failed run ends.
+            -- An eligible queued run already has an admission path. A failure-held queue
+            -- waits until its failed run retries, including holds stored by older servers.
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runs queued
               WHERE queued.thread_id = t.thread_id AND queued.status = 'queued'
+                AND (
+                  json_extract(queued.payload_json, '$.queueHeld') IS NOT 1
+                  OR json_extract(queued.payload_json, '$.queueHeldByRestart') IS 1
+                )
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_effect_outbox continuation
+              WHERE continuation.effect_id = 'effect:restart-continuation:' || r.run_id
+                AND continuation.status IN ('pending', 'running')
             )
           ORDER BY r.completed_at, t.thread_id
           LIMIT 50
@@ -7141,6 +7158,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               }) || row.failure_detail === ACP_CATALOG_UNAVAILABLE_FAILURE_DETAIL,
             lastWorkAt: row.last_work_at === null ? null : DateTime.makeUnsafe(row.last_work_at),
             undelivered: isUndeliveredFailure({ code: row.failure_code }),
+            heldQueue: row.held_queue === 1,
           });
         }
         return candidates;
@@ -8878,8 +8896,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE thread.thread_id = ${threadId} AND thread.archived_at IS NULL AND thread.deleted_at IS NULL
             AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
               WHERE thread_id = ${threadId} AND status = 'queued'
-                AND (json_extract(payload_json, '$.queueHeld') IS NOT 1
-                  OR json_type(payload_json, '$.queueFailureRetryAt') IS 'text'))
+                AND json_extract(payload_json, '$.queueHeld') IS NOT 1)
             AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs
               WHERE thread_id = ${threadId}
                 AND status IN ('preparing', 'starting', 'running', 'waiting'))`;

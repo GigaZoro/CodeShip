@@ -496,6 +496,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const drain = yield* UpdateDrain.UpdateDrain;
       const threadId = yield* createIdleThread("drain-defer-start");
@@ -522,16 +523,18 @@ it.effect(
       assert.equal(whileDraining.runs[0]?.queueHeldByUpdateDrain, true);
       assert.equal(whileDraining.runs[0]?.workspacePreparation?.type, "worktree");
 
-      const promoted = yield* orchestrator.streamDomainEvents.pipe(
+      const subscribed = yield* Deferred.make<void>();
+      const promoted = yield* eventSink.stream({ threadId }).pipe(
+        Stream.tap(({ event }) =>
+          event.type === "run.created" ? Deferred.succeed(subscribed, undefined) : Effect.void,
+        ),
         Stream.filter(
-          (event) =>
-            event.threadId === threadId &&
-            event.type === "run.updated" &&
-            event.payload.status === "preparing",
+          ({ event }) => event.type === "run.updated" && event.payload.status === "preparing",
         ),
         Stream.runHead,
         Effect.forkChild,
       );
+      yield* Deferred.await(subscribed);
       yield* releaseDrain(lease);
       yield* Fiber.join(promoted);
 

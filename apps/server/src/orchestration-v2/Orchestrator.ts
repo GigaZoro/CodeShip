@@ -99,6 +99,7 @@ import {
 import {
   isContinuableFailure,
   isProviderOverloadFailure,
+  isUndeliveredFailure,
   latestExecutedRun,
   latestRootProviderFailure,
   limitRecoveryDeclined,
@@ -200,7 +201,7 @@ import {
   visibleConversationItems,
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
-import { continuesAfterRestart } from "./RestartContinuation.ts";
+import { CONTINUE_PROMPT, continuesAfterRestart } from "./RestartContinuation.ts";
 import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
 import { commonSource, notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
@@ -1162,7 +1163,6 @@ const UNATTRIBUTED_STOP_REASON = "Stopped";
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
-const QUEUE_FAILURE_COOLDOWN_MS = 30_000;
 const RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE =
   "T3.CodeShip could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.";
 
@@ -1622,7 +1622,6 @@ function threadMovedOnFrom(run: OrchestrationV2Run, runs: ReadonlyArray<Orchestr
  */
 function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): OrchestrationV2Run {
   const {
-    queueFailureRetryAt: _retryAt,
     queueHeldByRestart: _byRestart,
     queueHeldByUpdateDrain: _byDrain,
     queueHeldByRepoCap: _byRepoCap,
@@ -3343,9 +3342,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly projection: Pick<OrchestrationV2ThreadProjection, "nodes" | "attempts">;
       readonly run: OrchestrationV2Run;
       readonly now: DateTime.Utc;
+      readonly reason: NonNullable<OrchestrationV2Run["queueCancellationReason"]>;
     }) {
       const emitEvent = emit(input.events, input.command);
-      for (const event of queuedRunCancellationEvents(input.projection, input.run, input.now)) {
+      const run = { ...withQueueHold(input.run, false), queueCancellationReason: input.reason };
+      for (const event of queuedRunCancellationEvents(input.projection, run, input.now)) {
         yield* emitEvent(event);
       }
     },
@@ -3556,43 +3557,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection,
         run,
         now: yield* DateTime.now,
+        reason: "stale_delegated_question",
       });
     }
     const cancellations = yield* Ref.get(events);
     if (cancellations.length === 0) return false;
     yield* writeSystemEvents(cancellations);
     return true;
-  });
-
-  const queueFailureRetries = yield* FiberSet.make();
-
-  const scheduleQueueFailureRetry = Effect.fn("Orchestrator.scheduleQueueFailureRetry")(function* (
-    threadId: ThreadId,
-    retryAt: DateTime.Utc,
-  ): Effect.fn.Return<void> {
-    const delay = Math.max(
-      0,
-      DateTime.toEpochMillis(retryAt) - DateTime.toEpochMillis(yield* DateTime.now),
-    );
-    yield* Effect.sleep(delay).pipe(
-      Effect.andThen(
-        Effect.gen(function* () {
-          const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-          const latest = latestExecutedRun(runs);
-          if (latest !== null && (yield* awaitsRestartContinuation(latest))) {
-            yield* effectOutbox.awaitSettled(EffectOutbox.restartContinuationEffectId(latest.id));
-          }
-          yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
-        }),
-      ),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Failed to admit the queued run after a provider failure", {
-          threadId,
-          cause,
-        }),
-      ),
-      FiberSet.run(queueFailureRetries),
-    );
   });
 
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(function* (
@@ -3605,7 +3576,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly latestRunEnded?: boolean;
       readonly userStarted?: boolean;
       readonly admitRepoCapRun?: boolean;
-      readonly releaseFailureHolds?: boolean;
       readonly onUpdateDrainRefused?: () => void;
       readonly onAdmitted?: () => void;
     },
@@ -3626,42 +3596,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) {
           return;
         }
-
-        const retryableHolds =
-          options?.admitRepoCapRun === true
-            ? []
-            : projection.runs.filter(
-                (run) => run.status === "queued" && run.queueFailureRetryAt !== undefined,
-              );
-        const releasedFailureHolds =
-          retryableHolds.length === 0
-            ? []
-            : yield* Effect.gen(function* () {
-                const now = yield* DateTime.now;
-                const ready = retryableHolds.filter(
-                  (run) =>
-                    options?.releaseFailureHolds === true ||
-                    DateTime.isLessThanOrEqualTo(run.queueFailureRetryAt!, now),
-                );
-                if (ready.length > 0 && options?.releaseFailureHolds !== true) {
-                  const latest = latestExecutedRun(projection.runs);
-                  if (latest !== null && (yield* awaitsRestartContinuation(latest))) return [];
-                }
-                if (ready.length > 0) {
-                  yield* writeSystemEvents(
-                    ready.map((run) => ({
-                      type: "run.updated" as const,
-                      threadId,
-                      runId: run.id,
-                      providerInstanceId: run.providerInstanceId,
-                      occurredAt: now,
-                      payload: withQueueHold(run, false),
-                    })),
-                  );
-                }
-                return ready;
-              });
-        if (releasedFailureHolds.length > 0) projection = yield* readCommandProjection(threadId);
 
         if (yield* cancelStaleQuestionWakes(projection)) {
           projection = yield* readCommandProjection(threadId);
@@ -3688,7 +3622,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               projection,
               {
                 ...withQueueHold(storedQueuedRun, false),
-                queueCancellationReason: "superseded_pull_request_watch",
+                queueCancellationReason: "stale_pull_request_watch",
               },
               yield* DateTime.now,
             ),
@@ -3822,8 +3756,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
         };
         const providerFailed =
-          options?.releaseFailureHolds !== true &&
-          releasedFailureHolds.length === 0 &&
+          options?.userStarted !== true &&
           failure !== null &&
           failure.class !== "validation_error" &&
           failedRun?.providerInstanceId === nextRun.providerInstanceId;
@@ -3866,14 +3799,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               run.id !== wake?.id &&
               !stoppedWakes.some((stopped) => stopped.id === run.id),
           );
-          const canRetry =
-            failure?.class === "transport_error" ||
-            isProviderOverloadFailure(failure) ||
-            failure?.retryable === true;
-          const retryAt =
-            canRetry && !hardHold && newlyHeld.length > 0
-              ? DateTime.add(now, { milliseconds: QUEUE_FAILURE_COOLDOWN_MS })
-              : undefined;
           const stoppedSessionIds = new Set(
             stoppedWakes.map(
               (run) =>
@@ -3898,10 +3823,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 runId: run.id,
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
-                payload: {
-                  ...withQueueHold(run, true),
-                  ...(retryAt === undefined ? {} : { queueFailureRetryAt: retryAt }),
-                },
+                payload: withQueueHold(run, true),
               })),
               ...stoppedWakes.flatMap((run) =>
                 cancelledQueuedRunEvents(projection, threadId, run, now),
@@ -3930,7 +3852,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               },
             })),
           );
-          if (retryAt !== undefined) yield* scheduleQueueFailureRetry(threadId, retryAt);
           options?.onAdmitted?.();
           if (wake === undefined) return wakes.length > 0;
         }
@@ -5102,7 +5023,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const released = held.filter(
       (run) =>
         run.queueHeldByRestart === true ||
-        run.queueFailureRetryAt !== undefined ||
         unattended.has(run.userMessageId) ||
         queuedDuringRestartCut(run, cutRuns),
     );
@@ -5316,21 +5236,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )
               yield* releaseUnattendedHolds(threadId, latest.id);
             if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
-            const now = yield* DateTime.now;
-            const deadlines = new Map<number, DateTime.Utc>();
-            for (const run of runs) {
-              const retryAt = run.queueFailureRetryAt;
-              if (
-                run.status === "queued" &&
-                retryAt !== undefined &&
-                DateTime.isGreaterThan(retryAt, now)
-              ) {
-                deadlines.set(DateTime.toEpochMillis(retryAt), retryAt);
-              }
-            }
-            for (const retryAt of deadlines.values()) {
-              yield* scheduleQueueFailureRetry(threadId, retryAt);
-            }
             yield* startNextQueuedRun(threadId);
             return true;
           }),
@@ -5619,6 +5524,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : yield* loadProjectionForCommand(command, ["nodes", "attempts"], rootNodeFilter),
           run: deliveryRun,
           now,
+          reason: "delegated_completion_disposed",
         });
         return;
       }
@@ -5841,6 +5747,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection: input.projection,
         run: deliveryRun,
         now: input.now,
+        reason: "delegated_completion_disposed",
       });
     }
   });
@@ -10780,12 +10687,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       startsOrQueuesRun &&
       continuationSourceRunId === undefined &&
       projection.runs.some((run) => {
-        if (
-          run.status !== "queued" ||
-          (run.queueHeld === true &&
-            (bufferedProviderWake || run.queueFailureRetryAt === undefined) &&
-            heldRunsToRelease.length === 0)
-        )
+        if (run.status !== "queued" || (run.queueHeld === true && heldRunsToRelease.length === 0))
           return false;
         const queuedProvider = queuedRunModelSelection(projection, run).instanceId;
         return (
@@ -10793,7 +10695,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           !usageLimitHoldsQueue(projection, queuedProvider, nowForQueue)
         );
       });
+    const latestFailure =
+      latestRun?.status === "failed"
+        ? latestRootProviderFailure(latestRun, projection.turnItems)
+        : null;
+    // Automatic sends leave the failed run at the head of the recovery worker's queue.
+    const queueForProviderRecovery =
+      queueBehindRun === undefined &&
+      startsOrQueuesRun &&
+      continuationSourceRunId === undefined &&
+      !sentByUserFromClient &&
+      !isBufferedProviderNotification({ ...command, delegatedCompletion }) &&
+      (latestFailure?.class === "transport_error" || isProviderOverloadFailure(latestFailure)) &&
+      projection.runs.some((run) => run.status === "queued" && run.queueHeld === true);
     const shouldQueue =
+      queueForProviderRecovery ||
       waitsForQueue ||
       (queueBehindRun !== undefined && startsOrQueuesRun) ||
       queueForUpdateDrain ||
@@ -10936,10 +10852,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
             );
       const queueIsHeld = projection.runs.some(
-        (candidate) =>
-          candidate.status === "queued" &&
-          candidate.queueHeld === true &&
-          candidate.queueFailureRetryAt === undefined,
+        (candidate) => candidate.status === "queued" && candidate.queueHeld === true,
       );
       // Buffered wakes need a T3 run for output the CLI already started producing.
       // Stop still holds wakes that arrive before the active run settles: its runtime restart
@@ -16009,7 +15922,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : {}),
       });
     }
-    yield* emitQueuedRunCancellation({ command, events, projection, run: queuedRun, now });
+    yield* emitQueuedRunCancellation({
+      command,
+      events,
+      projection,
+      run: queuedRun,
+      now,
+      reason: "cancelled_by_request",
+    });
     const emitEvent = emit(events, command);
     const guest = queuedMessage?.context?.guest;
     if (guest !== undefined) {
@@ -17977,8 +17897,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         run.queueHeld === true &&
         run.queueHeldByRestart !== true &&
-        run.queueHeldByRepoCap !== true &&
-        run.queueFailureRetryAt === undefined
+        run.queueHeldByRepoCap !== true
       )
         continue;
       yield* emitEvent({
@@ -20685,6 +20604,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause: "The thread was stopped.",
             });
           }
+          const target = projection.runs.find((run) => run.id === command.runId);
+          const failure = latestRootProviderFailure(target ?? null, projection.turnItems);
+          if (
+            target?.status === "failed" &&
+            !isUndeliveredFailure(failure) &&
+            (failure?.class === "transport_error" || isProviderOverloadFailure(failure))
+          ) {
+            cancelUnsettledEffects = yield* dispatchMessage(
+              {
+                type: "message.dispatch",
+                commandId: command.commandId,
+                threadId: command.threadId,
+                messageId: MessageId.make(command.commandId),
+                manualContinuationOfRunId: target.id,
+                automaticContinuationOfRunId: target.id,
+                text: CONTINUE_PROMPT,
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "server",
+              },
+              events,
+              effects,
+            );
+            yield* releaseFailureHolds(command, projection.runs, yield* DateTime.now, events);
+            break;
+          }
         }
         yield* dispatchPreparedRunRetry(command, events, effects);
         break;
@@ -20998,12 +20944,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     )
       return;
 
-    const bufferedWake =
-      command.type === "message.dispatch" && isBufferedProviderNotification(command);
     yield* mapDispatchError(command)(
       startNextQueuedRun(threadId, {
         latestRunEnded: true,
-        releaseFailureHolds: !bufferedWake,
+        userStarted: command.type === "message.dispatch" && typedByPersonInClient(command),
       }),
     );
   });

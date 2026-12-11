@@ -1013,7 +1013,7 @@ export const make = Effect.gen(function* () {
           continue;
         }
         if (!requeued) {
-          // Existing holds keep their owner, including a provider failure with a retry deadline.
+          // Existing holds keep their owner across a restart.
           if (run.queueHeld === true) continue;
           // A run queued solely for update drain when no active run was cut starts right after restart.
           if (run.queueHeldByUpdateDrain === true && runs.every((cut) => cut.status === "queued"))
@@ -1039,7 +1039,7 @@ export const make = Effect.gen(function* () {
           )
             continue;
         }
-        const { queueHeldByRestart: _byRestart, queueFailureRetryAt: _retryAt, ...unmarked } = run;
+        const { queueHeldByRestart: _byRestart, ...unmarked } = run;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",

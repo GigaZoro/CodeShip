@@ -122,6 +122,7 @@ import { LATER_RUN_ACTIVE_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
+import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
@@ -5623,8 +5624,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     "superseding watch",
     "client",
     "client with an unheld completion",
-    "success",
-    "second failure",
+    "offline",
+    "overload",
+    "setting off",
+    "legacy recovery",
   ] as const)("drains the queue after a transport failure via %s (AB#12051)", (trigger) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5681,9 +5684,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                         completedAt: now,
                         updatedAt: now,
                         failure: {
-                          class: "transport_error" as const,
-                          message: "ENOTFOUND",
-                          code: null,
+                          class:
+                            trigger === "overload"
+                              ? ("provider_error" as const)
+                              : ("transport_error" as const),
+                          message: trigger === "overload" ? "Overloaded" : "ENOTFOUND",
+                          code:
+                            trigger === "overload"
+                              ? "overloaded"
+                              : trigger === "legacy recovery"
+                                ? ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE
+                                : null,
                           retryable: true,
                         },
                       },
@@ -5711,7 +5722,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       // Distinct request times exercise the production ordering of watch and completion wakes.
       yield* TestClock.adjust(1);
-      if (trigger === "success") yield* send("user follow-up");
       yield* TestClock.adjust(1);
       const taskId = NodeId.make(`${threadId}:task`);
       const completionMessageId = MessageId.make(`${threadId}:completion`);
@@ -5739,27 +5749,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const completion = (yield* read).runs.find(
         (run) => run.userMessageId === completionMessageId,
       )!;
-      const providerWakeId = MessageId.make(`${threadId}:provider wake`);
-      if (trigger === "success" || trigger === "second failure") {
-        yield* send("provider wake", {
-          createdBy: "agent",
-          creationSource: "provider",
-          notification: {
-            source: { kind: "background_task" },
-            outcome: "updated",
-            summary: "Task updated",
-          },
-        });
-      }
       const held = yield* nextRunUpdate(
         (run) => run.id === completion.id && run.queueHeld === true,
       );
-      const providerWakeStarted =
-        trigger === "success" || trigger === "second failure"
-          ? yield* nextRunUpdate(
-              (run) => run.userMessageId === providerWakeId && run.status === "starting",
-            )
-          : undefined;
       yield* settle(
         (yield* read).runs.find((run) => run.id === activeRun.id)!,
         "failed",
@@ -5803,22 +5795,87 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             },
           },
         });
+        const pending = yield* read;
+        assert.isFalse(pending.runs.some((run) => run.status === "starting"));
+        assert.equal(
+          pending.runs.find((run) => run.userMessageId === `${threadId}:later-watch`)?.status,
+          "queued",
+        );
+        yield* send("later client");
       } else {
-        assert.isTrue(Option.isSome(yield* Fiber.join(providerWakeStarted!)));
-        const wake = (yield* read).runs.find((run) => run.userMessageId === providerWakeId)!;
-        const started = yield* nextRunUpdate(
-          (run) => run.id === expectedFirst && run.status === "starting",
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        if (trigger === "legacy recovery") {
+          const occurredAt = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [wakeRun, completion].map((run) => ({
+              type: "run.updated" as const,
+              id: EventId.make(`${run.id}:legacy-hold`),
+              threadId,
+              runId: run.id,
+              occurredAt,
+              payload: { ...run, queueHeld: true },
+            })),
+          });
+        }
+        let online = trigger !== "offline";
+        let sweep = Effect.void;
+        const scheduler = Scheduler.Scheduler.of({
+          register: <E, R>(_name: string, run: Effect.Effect<void, E, R>) =>
+            Effect.gen(function* () {
+              const context = yield* Effect.context<R>();
+              sweep = run.pipe(Effect.provideContext(context), Effect.orDie);
+            }),
+        });
+        yield* Layer.build(
+          NetworkRecoveryWorker.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(Scheduler.Scheduler, scheduler),
+                Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                Layer.succeed(ProjectionStore.ProjectionStoreV2, projections),
+                Layer.succeed(
+                  NetworkRecoveryWorker.NetworkProbe,
+                  Effect.sync(() => online),
+                ),
+                Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+                  retryPreparation: (command) =>
+                    orchestrator.dispatch({ type: "prepared-run.retry", ...command }),
+                }),
+                Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  dispatch: orchestrator.dispatch,
+                }),
+                ServerSettings.layerTest({
+                  retryThreadsAfterNetworkErrors: trigger !== "setting off",
+                }),
+              ),
+            ),
+          ),
         );
-        yield* settle(wake, trigger === "success" ? "completed" : "failed");
-        if (trigger === "second failure") yield* TestClock.adjust("30 seconds");
-        const update = yield* Fiber.join(started).pipe(
-          Effect.timeoutOrElse({
-            duration: "3 seconds",
-            orElse: () => Effect.succeedNone,
-          }),
-          TestClock.withLive,
+        yield* sweep;
+        if (trigger !== "legacy recovery") {
+          yield* TestClock.adjust("31 seconds");
+          yield* sweep;
+          const stalled = yield* read;
+          assert.isFalse(
+            stalled.runs.some((run) => run.status === "starting"),
+            "the queue must wait for recovery",
+          );
+        }
+        if (trigger === "setting off") return;
+        if (trigger === "offline") {
+          online = true;
+          yield* TestClock.adjust("30 seconds");
+        }
+        if (trigger === "overload") yield* TestClock.adjust("3 minutes");
+        yield* sweep;
+        const retry = (yield* read).runs.find((run) => run.status === "starting");
+        assert.isDefined(retry, "the failed run must retry before the queue");
+        assert.equal(retry.automaticContinuationOfRunId ?? retry.id, activeRun.id);
+        const firstStarted = yield* nextRunUpdate(
+          (run) => run.id === wakeRun.id && run.status === "starting",
         );
-        assert.isTrue(Option.isSome(update), "the held queue must start within the recovery bound");
+        yield* settle(retry, "completed");
+        assert.isTrue(Option.isSome(yield* Fiber.join(firstStarted)));
       }
 
       const after = yield* read;
@@ -5827,22 +5884,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         [expectedFirst],
         "admission must leave the oldest eligible run active",
       );
-      if (trigger === "success") {
-        const user = after.runs.find((run) => run.userMessageId === `${threadId}:user follow-up`);
-        assert.isFalse(user?.queueHeld, "a successful turn must also release the user follow-up");
-      }
       if (trigger === "superseding watch") {
         assert.deepInclude(
           after.runs.find((run) => run.id === wakeRun.id),
           {
             status: "cancelled",
-            queueCancellationReason: "superseded_pull_request_watch",
+            queueCancellationReason: "stale_pull_request_watch",
           },
         );
       } else {
         assert.equal(after.runs.find((run) => run.id === completion.id)?.status, "queued");
       }
-      if (trigger === "second failure") {
+      if (trigger === "legacy recovery") {
         const completionStarted = yield* nextRunUpdate(
           (run) => run.id === completion.id && run.status === "starting",
         );

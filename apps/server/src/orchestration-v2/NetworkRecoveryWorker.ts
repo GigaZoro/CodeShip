@@ -207,20 +207,28 @@ export function networkRecoveryPlan(
   const id = `${kind}-resume:${attempt}:${run.id}`;
   return {
     dueAtMs: failedAtMs + delayMs + jitterMs,
-    command: {
-      type: "message.dispatch",
-      commandId: CommandId.make(id),
-      messageId: MessageId.make(id),
-      threadId: candidate.threadId,
-      // The manual resume guard: the failed run must still be the thread's latest.
-      manualContinuationOfRunId: run.id,
-      automaticContinuationOfRunId: run.id,
-      text: CONTINUE_PROMPT,
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "server",
-    },
+    command: candidate.heldQueue
+      ? {
+          type: "prepared-run.retry",
+          automatic: true,
+          commandId: CommandId.make(id),
+          threadId: candidate.threadId,
+          runId: run.id,
+        }
+      : {
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          messageId: MessageId.make(id),
+          threadId: candidate.threadId,
+          // The manual resume guard: the failed run must still be the thread's latest.
+          manualContinuationOfRunId: run.id,
+          automaticContinuationOfRunId: run.id,
+          text: CONTINUE_PROMPT,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "server",
+        },
   };
 }
 
