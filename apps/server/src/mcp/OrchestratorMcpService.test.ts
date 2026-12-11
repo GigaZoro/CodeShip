@@ -13825,8 +13825,23 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
     Effect.gen(function* () {
       const implThread = ThreadId.make("thread:active-impl");
       const planThread = ThreadId.make("thread:active-plan");
+      const parked = [
+        {
+          environmentId: peerEnvId,
+          label: "Laptop",
+          repoKey: repoIdentity.canonicalKey,
+          count: 1,
+          threadIds: [ThreadId.make("thread:parked")],
+          lastAnswerAgeMs: 700_000,
+        },
+      ];
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
+        Layer.mock(RepoConcurrencyAdmission.RepoConcurrencyAdmission)({
+          parkedImplementationSlots: Effect.succeed(parked),
+          lastObservedFleetSeats: Effect.succeed(2),
+          recentDecisions: Effect.succeed([]),
+        }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
@@ -13893,6 +13908,16 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.deepEqual(result.capacity?.activeImplementationThreadsByRepo, {
           "github.com/gigazoro/codeship": 1,
         });
+        assert.deepEqual(
+          (yield* encodeCapabilities(result)).capacity?.parkedImplementationSlots,
+          parked,
+        );
+        const forwarded = yield* service.capabilities({
+          ...scope,
+          thread: undefined,
+          client: { sessionId: "peer", label: "Peer", linked: true, access: "full-access" },
+        });
+        assert.isUndefined(forwarded.capacity?.parkedImplementationSlots);
       }).pipe(
         Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))),
         withIsolatedMachineChecks,

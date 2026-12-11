@@ -4637,6 +4637,14 @@ const make = Effect.gen(function* () {
           : {}),
         capacity: {
           ...capacity,
+          ...(scope.client?.linked !== true &&
+          Option.isSome(repoConcurrencyAdmission) &&
+          repoConcurrencyAdmission.value.parkedImplementationSlots
+            ? {
+                parkedImplementationSlots:
+                  yield* repoConcurrencyAdmission.value.parkedImplementationSlots,
+              }
+            : {}),
           ...(Option.isSome(repoConcurrencyAdmission) &&
           repoConcurrencyAdmission.value.lastObservedFleetSeats
             ? {
