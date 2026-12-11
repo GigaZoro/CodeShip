@@ -2754,7 +2754,7 @@ it.effect(
 
 it.effect.each([
   {
-    name: "full landing buffer",
+    name: "changes waiting to land",
     seats: 4,
     shortage: null,
     reviewOutcome: "succeeded",
@@ -2905,11 +2905,12 @@ it.effect.each([
         expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
           { outcome: reviewOutcome, skipReason: reviewSkip },
         ]);
+        // Changes waiting to land hold back no start; only a full machine does.
         if (implementation !== null)
           expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
-            shortage
-              ? { outcome: "succeeded", skipReason: null }
-              : { outcome: "skipped", skipReason: "repo_capacity" },
+            seats === 0
+              ? { outcome: "skipped", skipReason: "repo_capacity" }
+              : { outcome: "succeeded", skipReason: null },
           ]);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
