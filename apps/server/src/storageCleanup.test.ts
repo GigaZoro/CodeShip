@@ -106,6 +106,7 @@ import * as TerminalManager from "./terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ServerActivation } from "./serverActivation.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
+import { writeLegacySetupProof } from "./workspace/legacySetupProof.testkit.ts";
 import { afterAll, describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
@@ -1740,7 +1741,7 @@ it.live("recovers the original Windows checkout after a file blocks receipt remo
       const pointer = yield* Effect.promise(() =>
         NodeFSP.lstat(NodePath.join(checkout, ".git"), { bigint: true }),
       );
-      expect([pointer.dev, pointer.ino, pointer.birthtimeNs, pointer.ctimeNs].join("/")).toBe(
+      expect(["v2", pointer.ino, pointer.birthtimeNs, pointer.ctimeNs].join("/")).toBe(
         request.identity,
       );
       expect(yield* fixture.ownershipStore.getWorkspace(checkout)).toMatchObject({
@@ -1847,7 +1848,7 @@ it.live.each([
       const pointer = yield* Effect.promise(() =>
         NodeFSP.lstat(NodePath.join(original ? checkout : stage, ".git"), { bigint: true }),
       );
-      expect([pointer.dev, pointer.ino, pointer.birthtimeNs, pointer.ctimeNs].join("/")).toBe(
+      expect(["v2", pointer.ino, pointer.birthtimeNs, pointer.ctimeNs].join("/")).toBe(
         request.identity,
       );
       expect(yield* fixture.ownershipStore.getWorkspace(checkout)).toMatchObject({
@@ -2013,6 +2014,66 @@ it.live.each(["direct land", "no change"] as const)(
     ),
 );
 
+it.live.skipIf(isWindowsHost)("releases a pre-reboot POSIX setup proof and queued receipt", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* cleanupFixture(undefined, true);
+      fixture.disable();
+      const { fs, command, repo } = fixture;
+      const checkout = yield* fs.realPath(fixture.worktree);
+      yield* fs.writeFileString(NodePath.join(repo, ".gitignore"), ".env\nnode_modules/\n.t3/\n");
+      yield* command(repo, ["commit", "-am", "Ignore setup output"]);
+      yield* command(checkout, ["merge", "--ff-only", "main"]);
+      const admin = (yield* command(checkout, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+      const head = (yield* command(checkout, ["rev-parse", "HEAD"])).stdout.trim();
+      const { identity, installed } = yield* Effect.promise(() =>
+        writeLegacySetupProof(checkout, repo, admin, head),
+      );
+      const runId = RunId.make("finished-before-reboot");
+      const owner = shell({
+        worktreePath: checkout,
+        branch: "feature",
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(0),
+      });
+      fixture.setThreads([owner]);
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: checkout,
+        durableRef: "refs/heads/main",
+      });
+      const queued = yield* decodeReleaseRequest(
+        (yield* fixture.ownershipStore.getWorkspace(checkout))!.requestJson!,
+      );
+      expect(queued.requiresSetupProof).toBe(true);
+      yield* fixture.ownershipStore.queueRelease({ request: { ...queued, identity } });
+
+      yield* fs.writeFileString(installed, "B");
+      yield* Effect.promise(() => NodeFSP.utimes(installed, 1, 1));
+      const held = (yield* fixture.service.runNow).entries[0];
+      expect(held).toMatchObject({
+        outcome: "kept",
+        reason: "Standard setup output changed or could not be verified",
+      });
+      expect(yield* fs.readFileString(installed)).toBe("B");
+      yield* fs.writeFileString(installed, "A");
+      yield* Effect.promise(() => NodeFSP.utimes(installed, 1, 1));
+      const released = (yield* fixture.service.runNow).entries[0];
+      expect(released).toMatchObject({
+        outcome: "removed",
+        reason: "Owner released the completed run",
+      });
+      expect(yield* fs.exists(checkout)).toBe(false);
+      expect((yield* command(repo, ["worktree", "list", "--porcelain"])).stdout).not.toContain(
+        checkout,
+      );
+    }),
+  ),
+);
+
 describe("owned setup output", () => {
   const scenarios = [
     "standard setup only",
@@ -2145,6 +2206,7 @@ describe("owned setup output", () => {
             "scripts/setup-worktree.ts",
             "scripts/lib/install-worktree-dependencies.ts",
             "scripts/lib/worktree-setup-proof.ts",
+            "scripts/lib/worktree-identity.ts",
             "scripts/lib/posix-worktree-metadata.ts",
             "scripts/lib/windows-worktree-files.ts",
             "packages/shared/src/processProbe.ts",
@@ -7252,13 +7314,13 @@ it.live.each([
       const newer = {
         ...request,
         runId: RunId.make("newer-run"),
-        identity: "replacement checkout",
+        identity: "v2/2/3/4",
       };
       const next = yield* encodeRequest(newer);
       const newest = {
         ...request,
         runId: RunId.make("newest-run"),
-        identity: "next checkout",
+        identity: "v2/5/6/7",
       };
       const successor = yield* encodeRequest(newest);
       if (scenario.startsWith("interrupted withdrawing claim")) {
@@ -7682,7 +7744,7 @@ it.live.each([
       }
       const olderReceipt = yield* encodeRequest({
         ...current,
-        identity: "other checkout identity",
+        identity: "v2/2/3/4",
       });
       if (scenario === "receipt exists") {
         yield* ownershipStore.setReleaseStage({
@@ -9819,7 +9881,13 @@ it.effect("keeps saved usage data when removing a settled checkout", () =>
   ),
 );
 
-it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as const)(
+it.live.each([
+  "backup deleted",
+  "legacy plan missing saved",
+  "backup intact",
+  "legacy plan after remount",
+  "legacy plan with a foreign device",
+] as const)(
   "verifies saved user file backup links before unlinking during interrupted Windows setup removal (%s)",
   (mode) =>
     runCleanupTest(
@@ -9919,6 +9987,7 @@ it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as
         );
         yield* Effect.flip(prepared);
         expect(yield* fs.exists(NodePath.join(stage, "private.txt"))).toBe(true);
+        let resumeStage = stage;
         if (mode === "backup deleted") {
           yield* fs.remove(NodePath.join(savedFiles!, "private.txt"));
         } else if (mode === "legacy plan missing saved") {
@@ -9926,12 +9995,49 @@ it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as
           const parsed = JSON.parse(yield* fs.readFileString(planPath));
           delete parsed.saved;
           yield* fs.writeFileString(planPath, JSON.stringify(parsed));
+        } else if (
+          mode === "legacy plan after remount" ||
+          mode === "legacy plan with a foreign device"
+        ) {
+          const current = yield* Effect.promise(() => NodeFSP.lstat(stage, { bigint: true }));
+          const oldDevice = current.dev + 1n;
+          const legacyStamp = (stamp: string, device = oldDevice) =>
+            stamp.replace(/^(linked\/)?(?:v2|\d+)\//, (_, linked = "") => `${linked}${device}/`);
+          const identity = legacyStamp(request.identity);
+          const requestJson = yield* encodeRequest({
+            ...request,
+            identity,
+            directoryIdentity: legacyStamp(request.directoryIdentity!),
+          });
+          const planPath = NodePath.join(admin, windowsRemovalPlanName);
+          const plan = JSON.parse(yield* fs.readFileString(planPath)) as {
+            root: string;
+            checkout: Record<string, string>;
+            admin: Record<string, string>;
+            receiptHash: string;
+          };
+          plan.root = legacyStamp(plan.root);
+          for (const entries of [plan.checkout, plan.admin]) {
+            for (const [name, stamp] of Object.entries(entries)) entries[name] = legacyStamp(stamp);
+          }
+          if (mode === "legacy plan with a foreign device")
+            plan.checkout["private.txt"] = legacyStamp(plan.checkout["private.txt"]!, current.dev);
+          plan.receiptHash = releaseDigest(requestJson);
+          yield* fs.writeFileString(planPath, JSON.stringify(plan));
+          yield* fixture.ownershipStore.setReleaseStage({
+            worktreePath: fixture.worktree,
+            state: "quarantined",
+            releaseStage: "releasing",
+            requestJson,
+          });
+          resumeStage = windowsRemovalStage(fixture.worktree, identity);
+          yield* fs.rename(stage, resumeStage);
         }
 
         const report = yield* fixture.service.runNow;
-        if (mode === "backup intact") {
+        if (mode === "backup intact" || mode === "legacy plan after remount") {
           expect(report.entries).toEqual([]);
-          expect(yield* fs.exists(stage)).toBe(false);
+          expect(yield* fs.exists(resumeStage)).toBe(false);
           expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
             state: "released",
             releaseStage: "released",
@@ -9941,7 +10047,7 @@ it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as
           );
           expect(yield* fs.readFileString(NodePath.join(savedFiles!, "..env"))).toBe("SECRET=1");
         } else {
-          expect(yield* fs.readFileString(NodePath.join(stage, "private.txt"))).toBe(
+          expect(yield* fs.readFileString(NodePath.join(resumeStage, "private.txt"))).toBe(
             "irreplaceable user data",
           );
           expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({

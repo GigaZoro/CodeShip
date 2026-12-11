@@ -78,6 +78,8 @@ it("reports a whole added cache subtree and rejects simultaneous edits to instal
     const marker = "3fde450a-8182-405c-aab1-551634a00012\n";
     const signal = new AbortController().signal;
     await NodeFSP.mkdir(NodePath.dirname(installed));
+    const gitFile = NodePath.join(cwd, ".git");
+    await NodeFSP.writeFile(gitFile, "gitdir: admin");
     await NodeFSP.writeFile(installed, "setup");
     // Use whole seconds so restoring mtime does not lose filesystem precision.
     await NodeFSP.utimes(installed, 1, 1);
@@ -88,7 +90,7 @@ it("reports a whole added cache subtree and rejects simultaneous edits to instal
     await NodeFSP.writeFile(NodePath.join(existingCache, "installed.txt"), "from setup");
     const proof = {
       root: cwd,
-      checkout: "1/2/3/4/5/6",
+      checkout: setup.setupFileStamp(await NodeFSP.lstat(gitFile, { bigint: true })),
       head: "a".repeat(40),
       links: [],
       marker,
@@ -109,13 +111,13 @@ it("reports a whole added cache subtree and rejects simultaneous edits to instal
     await NodeFSP.writeFile(NodePath.join(cache, "personal.txt"), "keep this");
     expect(await inspect()).toEqual(["node_modules/.vite-temp"]);
     // Read a saved four-slot proof as the release service would after an upgrade.
-    const admin = NodePath.join(cwd, ".git");
+    const admin = NodePath.join(cwd, "admin");
     await NodeFSP.mkdir(admin);
     await setup.writeSetupProof(admin, NodePath.join(admin, "pending"), {
       ...proof,
       cacheSlots: { node_modules: proof.cacheSlots.node_modules! & 15 },
     });
-    const oldProof = await setup.readSetupProof(admin, cwd, proof.checkout);
+    const oldProof = await setup.readSetupProof(admin, cwd, cwd);
     if (!oldProof) throw new Error("Expected the saved four-slot setup proof");
     expect(await setup.inspectSetupProof(oldProof, cwd, status, signal)).toEqual([
       "node_modules/.vite-temp",
@@ -159,7 +161,7 @@ it.skipIf(isWindowsHost)(
       await NodeFSP.writeFile(running, "fixture");
       const proof = {
         root,
-        checkout: "1/2/3/4/5/6",
+        checkout: "v2/2/3/4/5/6",
         head: "a".repeat(40),
         links: [],
         marker: "3fde450a-8182-405c-aab1-551634a00012\n",

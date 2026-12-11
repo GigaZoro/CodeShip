@@ -17,8 +17,12 @@ import {
   windowsSetupHost,
 } from "../../../../scripts/lib/windows-worktree-files.ts";
 import {
+  filesystemIdentity,
+  matchesFilesystemIdentity,
+} from "../../../../scripts/lib/worktree-identity.ts";
+import {
   missingSetupPath,
-  setupFileStamp,
+  sameSetupFile,
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
@@ -93,9 +97,13 @@ export const listWindowsRemovalStages = Effect.fn("WorktreeRemoval.listStages")(
 export const gitFileIdentity = (file: string) =>
   Effect.tryPromise({
     try: async () => {
-      const stat = await NodeFSP.lstat(file, { bigint: true });
-      if (!stat.isFile() || stat.ino === 0n) throw new Error("Expected a linked worktree");
-      return [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs].join("/");
+      const [stat, checkout] = await Promise.all([
+        NodeFSP.lstat(file, { bigint: true }),
+        NodeFSP.lstat(NodePath.dirname(file), { bigint: true }),
+      ]);
+      if (!stat.isFile() || stat.ino === 0n || !checkout.isDirectory() || stat.dev !== checkout.dev)
+        throw new Error("Expected a linked worktree");
+      return filesystemIdentity(stat.ino, stat.birthtimeNs, stat.ctimeNs);
     },
     catch: removalIoError("inspect gitfile", file),
   });
@@ -103,9 +111,13 @@ export const gitFileIdentity = (file: string) =>
 export const checkoutDirectoryIdentity = (directory: string) =>
   Effect.tryPromise({
     try: async () => {
-      const stat = await NodeFSP.lstat(directory, { bigint: true });
-      if (!stat.isDirectory() || stat.ino === 0n) throw new Error("Expected a worktree directory");
-      return [stat.dev, stat.ino, stat.birthtimeNs].join("/");
+      const [stat, parent] = await Promise.all([
+        NodeFSP.lstat(directory, { bigint: true }),
+        NodeFSP.stat(NodePath.dirname(directory), { bigint: true }),
+      ]);
+      if (!stat.isDirectory() || stat.ino === 0n || stat.dev !== parent.dev)
+        throw new Error("Expected a worktree directory on its parent's filesystem");
+      return filesystemIdentity(stat.ino, stat.birthtimeNs);
     },
     catch: removalIoError("inspect directory", directory),
   });
@@ -146,16 +158,17 @@ export const removeEmptyWindowsRemovalStage = Effect.fn("WorktreeRemoval.removeE
     const observed = yield* checkoutDirectoryIdentity(stage);
     const files = yield* fs.readDirectory(stage);
     if (files.length === 0) {
-      if (observed !== directoryIdentity) return true;
+      if (!matchesFilesystemIdentity(observed, directoryIdentity)) return true;
     } else {
       if (
         files.length !== 1 ||
         files[0] !== ".git" ||
-        (directoryIdentity !== undefined && observed !== directoryIdentity)
+        (directoryIdentity !== undefined && !matchesFilesystemIdentity(observed, directoryIdentity))
       )
         return false;
       const pointer = NodePath.join(stage, ".git");
-      if ((yield* gitFileIdentity(pointer)) !== pointerIdentity) return false;
+      if (!matchesFilesystemIdentity(yield* gitFileIdentity(pointer), pointerIdentity))
+        return false;
       yield* fs.remove(pointer);
     }
     if ((yield* checkoutDirectoryIdentity(stage)) !== observed) return false;
@@ -282,24 +295,26 @@ const adminIgnored = new Set(["gitdir", "locked", windowsRemovalPlanName]);
 
 const entryIdentity = async (
   target: string,
+  device: bigint,
   retainHardlinkIdentity: boolean | "capture" = false,
   signal?: AbortSignal,
 ) => {
   const stat = await NodeFSP.lstat(target, { bigint: true });
-  if (stat.ino === 0n) throw new Error("File has no removal identity");
+  if (stat.ino === 0n || stat.dev !== device)
+    throw new Error("Entry has no removal identity on the checkout filesystem");
   const directory = stat.isDirectory();
   // Unlinking a child changes its parent's timestamps, but not its directory identity.
-  const fileId = [stat.dev, stat.ino, stat.birthtimeNs, stat.mode];
-  if (directory) return { directory, identity: fileId.join("/") };
+  const fileId = filesystemIdentity(stat.ino, stat.birthtimeNs, stat.mode);
+  if (directory) return { directory, identity: fileId };
   if (
     retainHardlinkIdentity === false ||
     (retainHardlinkIdentity === "capture" && stat.nlink === 1n)
   ) {
-    return { directory, identity: [...fileId, stat.ctimeNs, stat.mtimeNs, stat.size].join("/") };
+    return { directory, identity: [fileId, stat.ctimeNs, stat.mtimeNs, stat.size].join("/") };
   }
 
   // Other entries in the plan can alias this inode. Their removal changes its ctime and link count.
-  const stable = [stat.dev, stat.ino, stat.birthtimeNs, stat.mode, stat.mtimeNs, stat.size];
+  const stable = [fileId, stat.mtimeNs, stat.size];
   const stamp = (value: typeof stat) =>
     [
       value.dev,
@@ -346,12 +361,15 @@ const entryIdentity = async (
 
 const listRemovalEntries = async (
   root: string,
+  device: bigint,
   signal: AbortSignal,
   ignored: ReadonlySet<string>,
   captureHardlinks: boolean,
   approved?: RemovalPlan,
 ): Promise<RemovalEntry[]> => {
   const entries: RemovalEntry[] = [];
+  if ((await NodeFSP.lstat(root, { bigint: true })).dev !== device)
+    throw new Error("Removal root is on a different filesystem");
   let count = 0;
   const visit = async (directory: string, parent: string, depth: number) => {
     for (const name of (await NodeFSP.readdir(directory)).sort()) {
@@ -365,8 +383,8 @@ const listRemovalEntries = async (
       const hardlink = approved
         ? typeof expected === "string" && expected.startsWith("linked/")
         : captureHardlinks && "capture";
-      const info = await entryIdentity(target, hardlink, signal);
-      if (approved && info.identity !== expected)
+      const info = await entryIdentity(target, device, hardlink, signal);
+      if (approved && !matchesFilesystemIdentity(info.identity, expected))
         throw new Error(`Checkout entry changed during removal: ${relative}`);
       if (info.directory) await visit(target, relative, depth + 1);
       entries.push({ relative, ...info });
@@ -381,6 +399,7 @@ const identities = (entries: readonly RemovalEntry[]): RemovalPlan =>
 
 const readRemovalPlan = async (
   file: string,
+  requestIdentity: string,
   expectedReceiptHash: string | undefined,
   requiresSaved: boolean,
 ) => {
@@ -389,8 +408,7 @@ const readRemovalPlan = async (
     throw new Error("Unrecognized Windows removal plan");
   const handle = await NodeFSP.open(file, "r");
   try {
-    const stamp = setupFileStamp(before);
-    if (setupFileStamp(await handle.stat({ bigint: true })) !== stamp)
+    if (!sameSetupFile(await handle.stat({ bigint: true }), before))
       throw new Error("Windows removal plan changed before reading");
     const buffer = Buffer.alloc(Number(before.size) + 1);
     let bytesRead = 0;
@@ -401,7 +419,7 @@ const readRemovalPlan = async (
     }
     if (
       BigInt(bytesRead) !== before.size ||
-      setupFileStamp(await NodeFSP.lstat(file, { bigint: true })) !== stamp
+      !sameSetupFile(await NodeFSP.lstat(file, { bigint: true }), before)
     )
       throw new Error("Windows removal plan changed while reading");
     const plan = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8"));
@@ -421,6 +439,23 @@ const readRemovalPlan = async (
         (!Array.isArray(plan.saved) || !plan.saved.every(isValidSavedRelativePath)))
     )
       throw new Error("Unrecognized Windows removal plan");
+    // Setup seals the checkout and Git admin folder on one volume. A pre-upgrade plan
+    // with a different device on any entry cannot be rebound to the checkout's volume.
+    const scope = /^(v2|0|[1-9]\d*)\/[1-9]\d*\/-?\d+$/.exec(plan.root)?.[1];
+    if (!scope || (scope !== "v2" && !requestIdentity.startsWith(scope + "/")))
+      throw new Error("Removal plan does not match the release filesystem");
+    for (const entries of [plan.checkout, plan.admin]) {
+      for (const name in entries) {
+        const stamp = entries[name];
+        if (
+          typeof stamp !== "string" ||
+          (stamp.startsWith("linked/")
+            ? /^linked\/([^/]+)\/[1-9]\d*\/-?\d+\/\d+\/-?\d+\/\d+\/[a-f0-9]{64}$/.exec(stamp)?.[1]
+            : /^([^/]+)\/[1-9]\d*\/-?\d+\/\d+(?:\/-?\d+\/-?\d+\/\d+)?$/.exec(stamp)?.[1]) !== scope
+        )
+          throw new Error("Removal plan spans filesystems or has an invalid identity");
+      }
+    }
     return plan as {
       root: string;
       checkout: RemovalPlan;
@@ -522,8 +557,10 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       );
       if (!isPointerFile) continue;
       if (
-        (yield* gitFileIdentity(candidatePointer).pipe(Effect.orElseSucceed(() => undefined))) ===
-        input.release.identity
+        matchesFilesystemIdentity(
+          yield* gitFileIdentity(candidatePointer).pipe(Effect.orElseSucceed(() => undefined)),
+          input.release.identity,
+        )
       ) {
         foundStage = candidate;
         break;
@@ -738,7 +775,12 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   }
   const approved = input.release;
   const changed = refuse(`contents of '${worktreePath}' changed during removal`);
-  if ((yield* gitFileIdentity(pointer).pipe(Effect.mapError(inspectError))) !== approved.identity)
+  if (
+    !matchesFilesystemIdentity(
+      yield* gitFileIdentity(pointer).pipe(Effect.mapError(inspectError)),
+      approved.identity,
+    )
+  )
     return yield* changed;
   // A sibling can be renamed atomically even when the repository is on another volume.
   // Git may prune its own registration, so no checkout contents belong inside the admin directory.
@@ -758,7 +800,9 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     );
   const savedRoot = approved.savedFiles;
   const plan = resuming
-    ? yield* inspect(() => readRemovalPlan(planFile, setupReceiptHash, savedRoot !== undefined))
+    ? yield* inspect(() =>
+        readRemovalPlan(planFile, approved.identity, setupReceiptHash, savedRoot !== undefined),
+      )
     : undefined;
   const savedList = resuming
     ? plan?.saved
@@ -769,15 +813,17 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     (savedList ?? []).map((relative) => [windows ? relative.toLowerCase() : relative, relative]),
   );
   const root = yield* checkoutDirectoryIdentity(checkout).pipe(Effect.mapError(inspectError));
+  const device = yield* inspect(async () => (await NodeFSP.lstat(checkout, { bigint: true })).dev);
   if (
     plan &&
-    (root !== plan.root ||
+    (!matchesFilesystemIdentity(root, plan.root) ||
       (yield* fileSystem.exists(worktreePath).pipe(Effect.mapError(inspectError))))
   )
     return yield* changed;
   const entries = yield* inspect((signal) =>
     listRemovalEntries(
       checkout,
+      device,
       signal,
       checkoutIgnored,
       setupReceiptHash !== undefined,
@@ -787,7 +833,9 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   const admin = setupReceiptHash
     ? (plan?.admin ??
       identities(
-        yield* inspect((signal) => listRemovalEntries(adminDir, signal, adminIgnored, false)),
+        yield* inspect((signal) =>
+          listRemovalEntries(adminDir, device, signal, adminIgnored, false),
+        ),
       ))
     : undefined;
   const tracked = new Set(
@@ -807,7 +855,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   const sameCheckout = Effect.gen(function* () {
     if (
       !(yield* ownsWindowsRemovalLock(adminDir)) ||
-      (yield* gitFileIdentity(stagedPointer)) !== approved.identity
+      !matchesFilesystemIdentity(yield* gitFileIdentity(stagedPointer), approved.identity)
     )
       return false;
     const back = gitOutputLine(yield* fileSystem.readFileString(path.join(adminDir, "gitdir")));
@@ -828,7 +876,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   const verifyAdmin = Effect.gen(function* () {
     if (!admin) return;
     const remaining = yield* inspect((signal) =>
-      listRemovalEntries(adminDir, signal, adminIgnored, false, admin),
+      listRemovalEntries(adminDir, device, signal, adminIgnored, false, admin),
     );
     if (remaining.length !== Object.keys(admin).length) return yield* changed;
   });
@@ -890,7 +938,8 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
         return yield* changed;
       if (
         (yield* Effect.tryPromise({
-          try: (signal) => entryIdentity(target, entry.identity.startsWith("linked/"), signal),
+          try: (signal) =>
+            entryIdentity(target, device, entry.identity.startsWith("linked/"), signal),
           catch: removalIoError("inspect entry", target),
         })).identity !== entry.identity
       )
@@ -961,7 +1010,10 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   return Effect.gen(function* () {
     if (
       approved.directoryIdentity !== undefined &&
-      (yield* checkoutDirectoryIdentity(checkout)) !== approved.directoryIdentity
+      !matchesFilesystemIdentity(
+        yield* checkoutDirectoryIdentity(checkout),
+        approved.directoryIdentity,
+      )
     )
       return yield* changed;
     if (resuming) {

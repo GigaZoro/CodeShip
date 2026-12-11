@@ -23,7 +23,7 @@ import {
   workspaceIdForPath,
 } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import { foldedWorkspacePath, resolveWorkspacePath } from "./workspaceLease.ts";
-import { missingSetupPath, setupFileStamp } from "../../../../scripts/lib/worktree-setup-proof.ts";
+import { missingSetupPath, sameSetupFile } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
 export const CODESHIP_WORKTREE_OWNERS_V1 = "codeship_worktree_owners_v1" as const;
 
@@ -70,7 +70,16 @@ export const ReleaseRequest = Schema.Struct({
   head: Schema.String.check(Schema.isPattern(gitObjectIdPattern)),
   identity: Schema.String,
   directoryIdentity: Schema.optional(Schema.String),
-});
+}).check(
+  Schema.makeFilter(({ identity, directoryIdentity }) => {
+    if (directoryIdentity === undefined) return true;
+    const scope = /^(v2|0|[1-9]\d*)\//.exec(identity)?.[0];
+    return (
+      (scope !== undefined && directoryIdentity.startsWith(scope)) ||
+      "The checkout directory and Git pointer must have been recorded on the same volume."
+    );
+  }),
+);
 export type ReleaseRequest = typeof ReleaseRequest.Type;
 const requestJsonSchema = Schema.fromJsonString(ReleaseRequest);
 export const validateRequest = Schema.decodeEffect(ReleaseRequest);
@@ -326,7 +335,7 @@ const sameCheckoutOnVolume = (canonical: string, original: string) =>
         return true;
       const after = await NodeFSP.stat(canonical, { bigint: true }).catch(missingSetupPath);
       if (!after) return volumeFoldsCase(canonical);
-      return setupFileStamp(current) !== setupFileStamp(after);
+      return !sameSetupFile(current, after);
     },
     catch: (cause) =>
       new WorktreeOwnershipError({

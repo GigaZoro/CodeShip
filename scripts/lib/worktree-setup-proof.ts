@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeWorkerThreads from "node:worker_threads";
 import { inspectPosixMetadata } from "./posix-worktree-metadata.ts";
+import { filesystemIdentity, matchesFilesystemIdentity } from "./worktree-identity.ts";
 import { windowsSetupHost } from "./windows-worktree-files.ts";
 
 export const setupProofName = "t3-setup-proof-v1";
@@ -27,7 +28,13 @@ export const missingSetupPath = (error: unknown) => {
 };
 
 export const setupFileStamp = (stat: NodeFS.BigIntStats) =>
-  [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mode, stat.size].join("/");
+  filesystemIdentity(stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mode, stat.size);
+
+export const sameSetupFile = (left: NodeFS.BigIntStats, right: NodeFS.BigIntStats) =>
+  left.dev === right.dev && setupFileStamp(left) === setupFileStamp(right);
+
+// A legacy checkout stamp carries the device used in every digest when setup sealed it.
+const legacyProofDevice = (checkout: string) => /^(\d+)\//.exec(checkout)?.[1];
 
 const scan = function (
   root: string,
@@ -39,7 +46,14 @@ const scan = function (
   cacheNames: readonly string[],
   cacheSlots: CacheSlots | "seal" | undefined,
   windows: boolean,
+  legacyDevice: bigint | undefined,
 ): TreeScan {
+  const rootDevice = fs.lstatSync(root, { bigint: true }).dev;
+  const statEntry = (file: string) => {
+    const stat = fs.lstatSync(file, { bigint: true });
+    if (stat.dev !== rootDevice) throw new Error("Setup output crosses filesystems");
+    return stat;
+  };
   const validPath = (name: string) =>
     name.length > 0 &&
     !name.includes("\\") &&
@@ -153,8 +167,7 @@ const scan = function (
     let parent = root;
     for (const segment of name.split("/").slice(0, -1)) {
       parent = path.join(parent, segment);
-      if (!fs.lstatSync(parent).isDirectory())
-        throw new Error("Setup output has a redirected parent");
+      if (!statEntry(parent).isDirectory()) throw new Error("Setup output has a redirected parent");
     }
     const tree = crypto.createHash("sha256");
     const pending: Array<string | { file: string; stat: NodeFS.BigIntStats }> = [""];
@@ -167,13 +180,14 @@ const scan = function (
         continue;
       }
       const file = path.join(base, relative);
-      const stat = fs.lstatSync(file, { bigint: true });
+      const stat = statEntry(file);
       if (stat.ino === 0n || stat.ctimeNs <= 0n)
         throw new Error("Setup entry has no filesystem change stamp");
       // NTFS reports no POSIX owner or mode, and its change time moves with hardlink aliases.
       const stamp = windows
-        ? [stat.dev, stat.ino, stat.birthtimeNs]
-        : [stat.dev, stat.ino, stat.mode, stat.uid, stat.gid, stat.birthtimeNs];
+        ? [stat.ino, stat.birthtimeNs]
+        : [stat.ino, stat.mode, stat.uid, stat.gid, stat.birthtimeNs];
+      if (legacyDevice !== undefined) stamp.unshift(legacyDevice);
       // A root's immediate child list is sealed by the digest. Root times and size can
       // change when a reserved cache is added or when setup publishes the root by rename.
       if (!cacheSlots || relative !== "") stamp.push(stat.mtimeNs, stat.size);
@@ -190,7 +204,7 @@ const scan = function (
         for (const child of children) {
           const index = relative === "" && slots !== 0 ? cacheNames.indexOf(child) : -1;
           if (index >= 0 && (slots & (1 << index)) !== 0) {
-            const extra = fs.lstatSync(path.join(file, child), { bigint: true });
+            const extra = statEntry(path.join(file, child));
             if (!extra.isDirectory() || extra.ino === 0n || extra.ctimeNs <= 0n)
               throw new Error("Uninspectable setup cache");
             results.additions.push(name + "/" + child);
@@ -249,6 +263,7 @@ const scanSetupTrees = (
   signal?: AbortSignal,
   stagingPath?: string,
   cacheSlots?: CacheSlots | "seal",
+  legacyDevice?: string,
 ) =>
   new Promise<TreeScan>((resolve, reject) => {
     signal?.throwIfAborted();
@@ -257,7 +272,7 @@ const scanSetupTrees = (
       `
         const { parentPort, workerData } = require("node:worker_threads");
         const scan = (${scan.toString()});
-        parentPort.postMessage(scan(workerData.root, workerData.modules, require("node:fs"), require("node:path"), require("node:crypto"), workerData.stagingPath, workerData.cacheNames, workerData.cacheSlots, workerData.windows));
+        parentPort.postMessage(scan(workerData.root, workerData.modules, require("node:fs"), require("node:path"), require("node:crypto"), workerData.stagingPath, workerData.cacheNames, workerData.cacheSlots, workerData.windows, workerData.legacyDevice));
       `,
       {
         eval: true,
@@ -269,6 +284,7 @@ const scanSetupTrees = (
           cacheNames,
           cacheSlots,
           windows: windowsSetupHost,
+          legacyDevice: legacyDevice === undefined ? undefined : BigInt(legacyDevice),
         },
       },
     );
@@ -285,7 +301,12 @@ const scanSetupTrees = (
     });
   });
 
-const inspectModuleMetadata = (root: string, slots: CacheSlots, signal: AbortSignal) =>
+const inspectModuleMetadata = (
+  root: string,
+  slots: CacheSlots,
+  signal: AbortSignal,
+  legacyDevice?: string,
+) =>
   inspectPosixMetadata(
     root,
     {
@@ -297,6 +318,7 @@ const inspectModuleMetadata = (root: string, slots: CacheSlots, signal: AbortSig
       ),
     },
     signal,
+    legacyDevice,
   );
 
 export const sealSetupMarkers = async (
@@ -331,6 +353,16 @@ export const setupEnvTarget = async (projectRoot: string, name: string) => {
   return (await NodeFSP.lstat(source).catch(missingSetupPath))?.isFile() ? source : undefined;
 };
 
+export const setupLinkParent = async (cwd: string, name: string, rootDevice: bigint) => {
+  let parent = cwd;
+  for (const segment of name.split("/").slice(0, -1)) {
+    parent = NodePath.join(parent, segment);
+    const stat = await NodeFSP.lstat(parent, { bigint: true }).catch(missingSetupPath);
+    if (!stat?.isDirectory() || stat.dev !== rootDevice) return false;
+  }
+  return (await NodeFSP.realpath(parent)) === parent;
+};
+
 interface SetupProof {
   readonly root: string;
   readonly checkout: string;
@@ -347,22 +379,31 @@ interface SetupProof {
   readonly links: ReadonlyArray<{ readonly name: string; readonly stamp: string }>;
 }
 
-const stampPattern = /^(?:\d+\/){5}\d+$/;
+const stampPattern = /^(?:v2|\d+)\/[1-9]\d*(?:\/\d+){4}$/;
 const markerPattern = /^[a-f0-9-]{36}\n$/;
 const modulePathPattern = /^(?:[a-z0-9_-]+\/)*node_modules$/i;
 
-export const readSetupProof = async (admin: string, projectRoot: string, checkout: string) => {
+export const readSetupProof = async (admin: string, projectRoot: string, cwd: string) => {
   const file = NodePath.join(admin, setupProofName);
   const stat = await NodeFSP.lstat(file, { bigint: true }).catch(missingSetupPath);
   if (!stat) return null;
+  const [directory, checkout, root] = await Promise.all([
+    NodeFSP.lstat(admin, { bigint: true }),
+    NodeFSP.lstat(NodePath.join(cwd, ".git"), { bigint: true }),
+    NodeFSP.lstat(cwd, { bigint: true }),
+  ]);
   if (
+    !directory.isDirectory() ||
+    !root.isDirectory() ||
+    !checkout.isFile() ||
+    directory.dev !== root.dev ||
+    stat.dev !== root.dev ||
+    checkout.dev !== root.dev ||
     !stat.isFile() ||
     stat.ino === 0n ||
     stat.nlink !== 1n ||
     stat.size > maxProofBytes ||
-    (!windowsSetupHost &&
-      ((stat.mode & 0o077n) !== 0n ||
-        stat.uid !== (await NodeFSP.lstat(admin, { bigint: true })).uid))
+    (!windowsSetupHost && ((stat.mode & 0o077n) !== 0n || stat.uid !== directory.uid))
   )
     throw new Error("Unrecognized setup proof");
   const handle = await NodeFSP.open(
@@ -375,7 +416,7 @@ export const readSetupProof = async (admin: string, projectRoot: string, checkou
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     if (
       BigInt(bytesRead) !== stat.size ||
-      setupFileStamp(await handle.stat({ bigint: true })) !== setupFileStamp(stat)
+      !sameSetupFile(await handle.stat({ bigint: true }), stat)
     )
       throw new Error("Setup proof changed while reading");
     proof = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8"));
@@ -384,7 +425,9 @@ export const readSetupProof = async (admin: string, projectRoot: string, checkou
   }
   if (
     proof?.root !== projectRoot ||
-    proof.checkout !== checkout ||
+    typeof proof.checkout !== "string" ||
+    !stampPattern.test(proof.checkout) ||
+    !matchesFilesystemIdentity(setupFileStamp(checkout), proof.checkout) ||
     typeof proof.head !== "string" ||
     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(proof.head) ||
     typeof proof.marker !== "string" ||
@@ -419,6 +462,7 @@ export const readSetupProof = async (admin: string, projectRoot: string, checkou
       (link) =>
         typeof link?.stamp === "string" &&
         stampPattern.test(link.stamp) &&
+        legacyProofDevice(link.stamp) === legacyProofDevice(proof.checkout) &&
         setupEnvFiles.some((candidate) => candidate === link.name),
     )
   )
@@ -453,26 +497,36 @@ export const hasSetupOnlyStatus = (proof: SetupProof, status: string) => {
 };
 
 const inspectSetupFiles = async (proof: SetupProof, cwd: string, signal: AbortSignal) => {
+  const rootDevice = (await NodeFSP.lstat(cwd, { bigint: true })).dev;
+  const legacyDevice = legacyProofDevice(proof.checkout);
   for (const { name, stamp } of proof.links) {
     const source = await setupEnvTarget(proof.root, name);
     const target = NodePath.join(cwd, name);
-    if (!source || (await NodeFSP.realpath(NodePath.dirname(target))) !== NodePath.dirname(target))
-      return null;
+    if (!source || !(await setupLinkParent(cwd, name, rootDevice))) return null;
     const link = await NodeFSP.lstat(target, { bigint: true });
     if (
       !link.isSymbolicLink() ||
-      setupFileStamp(link) !== stamp ||
+      link.dev !== rootDevice ||
+      !matchesFilesystemIdentity(setupFileStamp(link), stamp) ||
       (await NodeFSP.readlink(target)) !== source
     )
       return null;
   }
   const modules = Object.keys(proof.modules);
-  const current = await scanSetupTrees(cwd, modules, signal, undefined, proof.cacheSlots);
+  const current = await scanSetupTrees(
+    cwd,
+    modules,
+    signal,
+    undefined,
+    proof.cacheSlots,
+    legacyDevice,
+  );
   if (!modules.every((name) => current.modules[name] === proof.modules[name])) return null;
   if (
     !windowsSetupHost &&
     proof.posixMetadataV1 !== undefined &&
-    (await inspectModuleMetadata(cwd, current.cacheSlots, signal)) !== proof.posixMetadataV1
+    (await inspectModuleMetadata(cwd, current.cacheSlots, signal, legacyDevice)) !==
+      proof.posixMetadataV1
   )
     return null;
   return current.additions.sort();
@@ -481,12 +535,13 @@ const inspectSetupFiles = async (proof: SetupProof, cwd: string, signal: AbortSi
 export const matchesSetupFiles = async (proof: SetupProof, cwd: string, signal: AbortSignal) =>
   (await inspectSetupFiles(proof, cwd, signal))?.length === 0;
 
-export const hasSetupDone = async (marker: string, expected: string) => {
-  const stat = await NodeFSP.lstat(marker).catch(missingSetupPath);
+export const hasSetupDone = async (marker: string, expected: string, rootDevice: bigint) => {
+  const stat = await NodeFSP.lstat(marker, { bigint: true }).catch(missingSetupPath);
   return (
     stat?.isFile() === true &&
-    stat.nlink === 1 &&
-    stat.size === expected.length &&
+    stat.dev === rootDevice &&
+    stat.nlink === 1n &&
+    stat.size === BigInt(expected.length) &&
     (await NodeFSP.readFile(marker, "utf8")) === expected
   );
 };
@@ -500,12 +555,14 @@ export const inspectSetupProof = async (
 ): Promise<readonly string[] | null> => {
   if (proof.inPlace || !hasSetupOnlyStatus(proof, status)) return null;
   const markerDir = NodePath.join(cwd, ".t3");
-  if (!(await NodeFSP.lstat(markerDir)).isDirectory()) return null;
+  const rootDevice = (await NodeFSP.lstat(cwd, { bigint: true })).dev;
+  const directory = await NodeFSP.lstat(markerDir, { bigint: true });
+  if (!directory.isDirectory() || directory.dev !== rootDevice) return null;
   const markers = await NodeFSP.readdir(markerDir);
   if (
     markers.length !== 1 ||
     markers[0] !== "setup-done" ||
-    !(await hasSetupDone(NodePath.join(markerDir, "setup-done"), proof.marker))
+    !(await hasSetupDone(NodePath.join(markerDir, "setup-done"), proof.marker, rootDevice))
   )
     return null;
   if (
@@ -513,7 +570,12 @@ export const inspectSetupProof = async (
     (!proof.cacheSlots ||
       !proof.posixMetadataV1 ||
       !proof.markerMetadataV1 ||
-      (await sealSetupMarkers(cwd, "setup-done", signal)) !== proof.markerMetadataV1)
+      (await inspectPosixMetadata(
+        cwd,
+        { marker: "setup-done" },
+        signal,
+        legacyProofDevice(proof.checkout),
+      )) !== proof.markerMetadataV1)
   )
     return null;
   return inspectSetupFiles(proof, cwd, signal);

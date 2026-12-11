@@ -232,6 +232,8 @@ it.live("holds a damaged release record in SQLite and accepts a valid setup reco
       "not-json",
       JSON.stringify({ ...request, worktreePath: path.join(root, "other") }),
       JSON.stringify({ ...request, unknownReleaseFormat: true }),
+      JSON.stringify({ ...request, identity: "7/2/3/4", directoryIdentity: "8/9/10" }),
+      JSON.stringify({ ...request, identity: "v2/2/3/4", directoryIdentity: "7/9/10" }),
     ]) {
       yield* sql`UPDATE workspaces SET request_json = ${invalid} WHERE canonical_path = ${checkout}`;
       expect(yield* Effect.flip(lookup)).toMatchObject(hold);

@@ -53,12 +53,13 @@ export {
 } from "./WorktreeOwnershipStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
+import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
 import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
 import {
   hasSetupOnlyStatus,
   inspectSetupProof,
   readSetupProof,
-  setupFileStamp,
+  sameSetupFile,
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import {
@@ -406,11 +407,13 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
 // A network volume stamps new files with its server's clock.
 const CHECKOUT_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000;
 
+const pointerStamp = /^(?:v2|0|[1-9]\d*)\/([1-9]\d*\/(0|[1-9]\d*))\/(?:0|[1-9]\d*)$/;
+
 // Git writes a linked checkout's pointer file before any of its files, so no work inside the
 // checkout predates it. Null when the volume records no creation time.
 export const checkoutActivityFloor = (identity: string) => {
-  const birth = /^\d+\/[1-9]\d*\/([1-9]\d*)\/\d+$/.exec(identity)?.[1];
-  return birth === undefined
+  const birth = pointerStamp.exec(identity)?.[2];
+  return birth === undefined || birth === "0"
     ? null
     : DateTime.formatIso(
         DateTime.makeUnsafe(Number(BigInt(birth) / 1_000_000n) - CHECKOUT_CLOCK_SKEW_MS),
@@ -574,11 +577,14 @@ const stagedWindowsCheckout = Effect.fn("WorktreeRelease.stagedWindowsCheckout")
     if (!(yield* fs.exists(stage)) || (yield* existingWorkspacePath(stage)) !== stage) continue;
     if (
       request.directoryIdentity &&
-      (yield* checkoutDirectoryIdentity(stage)) !== request.directoryIdentity
+      !matchesFilesystemIdentity(yield* checkoutDirectoryIdentity(stage), request.directoryIdentity)
     )
       continue;
     const pointer = NodePath.join(stage, ".git");
-    if (!(yield* fs.exists(pointer)) || (yield* gitFileIdentity(pointer)) !== request.identity)
+    if (
+      !(yield* fs.exists(pointer)) ||
+      !matchesFilesystemIdentity(yield* gitFileIdentity(pointer), request.identity)
+    )
       continue;
     const line = gitOutputLine(yield* fs.readFileString(pointer));
     if (!line.startsWith("gitdir: ")) continue;
@@ -705,7 +711,7 @@ export const restoreStagedWindowsCheckout = Effect.fn(
       entries.some((entry) => !entry.startsWith(" D ") || entry.includes("\uFFFD")) ||
       (yield* stagedGit(["ls-files", "--killed", "-z"])) ||
       (yield* fs.exists(cwd)) ||
-      (yield* gitFileIdentity(pointer)) !== request.identity
+      !matchesFilesystemIdentity(yield* gitFileIdentity(pointer), request.identity)
     )
       return false;
     yield* stagedGit(["diff-index", "--cached", "--quiet", request.head, "--"]);
@@ -718,7 +724,7 @@ export const restoreStagedWindowsCheckout = Effect.fn(
   if (
     (yield* stagedStatus("normal")) ||
     (yield* fs.exists(cwd)) ||
-    (yield* gitFileIdentity(pointer)) !== request.identity
+    !matchesFilesystemIdentity(yield* gitFileIdentity(pointer), request.identity)
   )
     return false;
   yield* fs.rename(stage, cwd);
@@ -1067,7 +1073,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                   NodeFSP.lstat(target, { bigint: true }),
                 ]);
                 if (
-                  setupFileStamp(current) !== setupFileStamp(stat) ||
+                  !sameSetupFile(current, stat) ||
                   !saved.isDirectory() ||
                   current.mode !== saved.mode ||
                   current.uid !== saved.uid ||
@@ -1265,12 +1271,7 @@ type SetupProof = NonNullable<Awaited<ReturnType<typeof readSetupProof>>>;
 
 const readCheckoutSetupProof = (cwd: string, admin: string, projectRoot: string) =>
   Effect.tryPromise({
-    try: async () =>
-      readSetupProof(
-        admin,
-        await NodeFSP.realpath(projectRoot),
-        setupFileStamp(await NodeFSP.lstat(NodePath.join(cwd, ".git"), { bigint: true })),
-      ),
+    try: async () => readSetupProof(admin, await NodeFSP.realpath(projectRoot), cwd),
     catch: releaseIoError("read setup proof", admin),
   }).pipe(Effect.timeout("5 seconds"));
 
@@ -1526,7 +1527,7 @@ const readAutoMergeMarker = Effect.fn("WorktreeRelease.readAutoMergeMarker")(fun
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
         if (
           BigInt(bytesRead) !== before.size ||
-          setupFileStamp(await handle.stat({ bigint: true })) !== setupFileStamp(before)
+          !sameSetupFile(await handle.stat({ bigint: true }), before)
         )
           return null;
         return buffer.subarray(0, bytesRead).toString("utf8");
@@ -1613,15 +1614,19 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
   const identity = yield* gitFileIdentity(path.join(cwd, ".git"));
   if (options.replacementOf !== undefined) {
     // A timestamp or permission change updates ctime on the same Git pointer.
-    const previous = /^(\d+\/[1-9]\d*\/\d+)\/\d+$/.exec(options.replacementOf);
-    if (!previous || identity.startsWith(previous[1] + "/"))
+    const previous = pointerStamp.exec(options.replacementOf)?.[1];
+    const current = pointerStamp.exec(identity)?.[1];
+    if (previous === undefined || current === undefined || previous === current)
       return yield* refuse("Cannot verify a new Git checkout at the released path.");
   }
   if (
     options.original &&
-    (identity !== options.original.identity ||
+    (!matchesFilesystemIdentity(identity, options.original.identity) ||
       (options.original.directoryIdentity !== undefined &&
-        (yield* checkoutDirectoryIdentity(cwd)) !== options.original.directoryIdentity) ||
+        !matchesFilesystemIdentity(
+          yield* checkoutDirectoryIdentity(cwd),
+          options.original.directoryIdentity,
+        )) ||
       (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim() !== options.original.head)
   )
     return yield* refuse("The original checkout or its HEAD changed during removal.");
@@ -1793,9 +1798,9 @@ const registeredReleaseCheckout = Effect.fn("WorktreeRelease.registeredCheckout"
   )
     return "working directory changed";
   if (
-    (yield* gitFileIdentity(path.join(cwd, ".git"))) !== request.identity ||
+    !matchesFilesystemIdentity(yield* gitFileIdentity(path.join(cwd, ".git")), request.identity) ||
     (request.directoryIdentity !== undefined &&
-      (yield* checkoutDirectoryIdentity(cwd)) !== request.directoryIdentity)
+      !matchesFilesystemIdentity(yield* checkoutDirectoryIdentity(cwd), request.directoryIdentity))
   )
     return "checkout was replaced";
   return (yield* worktreeRegistration(cwd, projectRoot)) ?? "checkout registration changed";

@@ -93,6 +93,8 @@ def opened(name, parent, directory):
     try:
         st = os.fstat(fd)
         require(stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode), "unexpected file type")
+        if parent is not None and not spec.get("tracked"):
+            require(st.st_dev == root_st.st_dev, "setup output crosses filesystems")
         yield fd, st
         after = os.stat(name, dir_fd=parent, follow_symlinks=False)
         require(os.path.samestat(st, after), "entry replaced during inspection")
@@ -228,11 +230,17 @@ def inspect_tracked(root, root_st):
     walk(root, tracked_entries(), 0)
     current_path = b"."
 
+def record_identity(fields):
+    legacy = spec.get("legacyDevice")
+    if legacy is not None:
+        fields = (int(legacy),) + fields
+    record(str(fields).encode("ascii"))
+
 def scan(fd, st, path, is_dir, skipped, depth):
     global count
     require(depth <= 128)
     record(path)
-    record(str((st.st_dev, st.st_ino)).encode("ascii"))
+    record_identity((st.st_ino,))
     record(stable_metadata(fd, st))
     if is_dir:
         names = []
@@ -271,7 +279,7 @@ with opened(".", None, True) as (root, root_st):
                 # of our newly created running marker. Never adopt an unrelated stamp.
                 require(not dmeta or dmeta == fmeta)
                 require(ds.st_mode & 0o7000 == 0 and fs.st_nlink == 1)
-                record(str((ds.st_dev, ds.st_ino, ds.st_mode, ds.st_uid, ds.st_gid)).encode("ascii"))
+                record_identity((ds.st_ino, ds.st_mode, ds.st_uid, ds.st_gid))
                 record(str((fs.st_mode, fs.st_uid, fs.st_gid)).encode("ascii"))
                 record(dmeta)
                 record(fmeta)
@@ -328,6 +336,7 @@ export async function inspectPosixMetadata(
     | { marker: "setup-running" | "setup-done" }
     | { tracked: string; allowFlagged?: boolean; symlinks?: boolean },
   signal: AbortSignal,
+  legacyDevice?: string,
 ): Promise<string | undefined> {
   try {
     const command = runFile(
@@ -344,7 +353,7 @@ export async function inspectPosixMetadata(
                 ...(selection.allowFlagged ? { allowFlagged: true } : {}),
                 ...(selection.symlinks === undefined ? {} : { symlinks: selection.symlinks }),
               }
-            : selection,
+            : { ...selection, legacyDevice },
         ),
         String(inspectorTimeoutMs / 1000 - 1),
       ],

@@ -29,10 +29,12 @@ import {
   hasSetupOnlyStatus,
   matchesSetupFiles,
   readSetupProof,
+  sameSetupFile,
   sealSetupMarkers,
   setupEnvFiles,
   setupEnvTarget,
   setupFileStamp,
+  setupLinkParent,
   setupProofName,
   setupStageName,
   writeSetupProof,
@@ -120,7 +122,7 @@ const clearEmptyWindowsClaim = async (directory: string) => {
   }
   const current = NodeFS.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
   if (!current) return;
-  if (setupFileStamp(current) !== setupFileStamp(before)) return preserved;
+  if (!sameSetupFile(current, before)) return preserved;
   try {
     NodeFS.rmdirSync(directory);
   } catch (error) {
@@ -185,21 +187,23 @@ const installInPlace = async (verified: ReadonlySet<string>) => {
   }
 };
 
-const linkEnvFiles = async (project: string) => {
+const linkEnvFiles = async (project: string, rootDevice: bigint) => {
   const links: Array<{ name: string; stamp: string }> = [];
   for (const name of setupEnvFiles) {
     const source = await setupEnvTarget(project, name);
     if (!source) continue;
     const target = NodePath.join(worktree, name);
-    const parent = NodePath.dirname(target);
-    if ((await NodeFSP.realpath(parent).catch(() => null)) !== parent) continue;
+    if (!(await setupLinkParent(worktree, name, rootDevice))) continue;
     try {
       await NodeFSP.symlink(source, target, "file");
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "EEXIST") continue;
       throw error;
     }
-    links.push({ name, stamp: setupFileStamp(await NodeFSP.lstat(target, { bigint: true })) });
+    const link = await NodeFSP.lstat(target, { bigint: true });
+    if (!link.isSymbolicLink() || link.dev !== rootDevice)
+      throw new Error("Setup link changed before sealing");
+    links.push({ name, stamp: setupFileStamp(link) });
   }
   return links;
 };
@@ -248,8 +252,10 @@ const setup = async () => {
 
   NodeFS.mkdirSync(markerDir, { recursive: true });
   const markerDirectory = NodeFS.lstatSync(markerDir, { bigint: true });
+  const rootDevice = NodeFS.lstatSync(worktree, { bigint: true }).dev;
   if (
     !markerDirectory.isDirectory() ||
+    markerDirectory.dev !== rootDevice ||
     (isWindows && NodePath.relative(markerDir, await NodeFSP.realpath(markerDir)) !== "")
   )
     throw new Error("Setup marker directory is redirected");
@@ -266,8 +272,7 @@ const setup = async () => {
         !(error instanceof WindowsWorktreeInspectionError) ||
         error.check === "reparse-root" ||
         error.check === "reparse-parent" ||
-        setupFileStamp(await NodeFSP.lstat(markerDir, { bigint: true })) !==
-          setupFileStamp(markerDirectory)
+        !sameSetupFile(await NodeFSP.lstat(markerDir, { bigint: true }), markerDirectory)
       )
         throw error;
       process.stderr.write(`${error.message} for setup markers. Setup proof is unavailable.\n`);
@@ -318,10 +323,10 @@ const setup = async () => {
         context = null;
       }
     }
-    const checkout = setupFileStamp(
-      await NodeFSP.lstat(NodePath.join(worktree, ".git"), { bigint: true }),
-    );
-    const priorProof = context && (await readSetupProof(context.admin, projectRoot, checkout));
+    const gitFile = await NodeFSP.lstat(NodePath.join(worktree, ".git"), { bigint: true });
+    if (context && (!gitFile.isFile() || gitFile.dev !== rootDevice || gitFile.ino === 0n))
+      throw new Error("Setup checkout identity could not be verified");
+    const priorProof = context && (await readSetupProof(context.admin, projectRoot, worktree));
     const previousDone = readMarker(doneMarker, 128, isWindows);
     if (previousDone !== undefined && previousDone !== "" && previousDone !== priorProof?.marker)
       throw new Error("Unrecognized setup success marker");
@@ -358,7 +363,7 @@ const setup = async () => {
         requireActive();
         if (previousDone === priorProof.marker) return;
         // A run that stopped after writing the proof left no success marker.
-        if (!(await hasSetupDone(doneMarker, priorProof.marker))) {
+        if (!(await hasSetupDone(doneMarker, priorProof.marker, rootDevice))) {
           if (previousDone !== undefined) NodeFS.unlinkSync(doneMarker);
           publishDone(priorProof.marker);
         }
@@ -397,7 +402,7 @@ const setup = async () => {
     }
     // Once the dependencies are published, only the proof makes them releasable, so nothing that can
     // fail or be cancelled runs between them and the proof.
-    const links = await linkEnvFiles(projectRoot);
+    const links = await linkEnvFiles(projectRoot, rootDevice);
     const recorded =
       sealed ||
       (isWindows && canRecordProof && context
@@ -414,7 +419,7 @@ const setup = async () => {
     if (context && recorded) {
       await writeSetupProof(context.admin, NodePath.join(claim, "proof"), {
         root: projectRoot,
-        checkout,
+        checkout: setupFileStamp(gitFile),
         head: context.head,
         marker,
         ...recorded,
