@@ -1707,7 +1707,7 @@ it("loads a font attachment through the lazy preview", async () => {
       file={file}
     />,
   );
-  // Two cold lazy chunks plus decoding a 600 KB font can take longer than waitFor's default on CI.
+  // Decoding a 600 KB font can take longer than waitFor's default on CI.
   await vi.waitFor(
     () => {
       const frame = screen.container.querySelector("iframe");
@@ -2066,7 +2066,7 @@ it("mounts a bounded set of saved notebook outputs as the reader scrolls", async
       />
     </div>,
   );
-  // The first outputs wait on the lazy notebook viewer and the conversion worker, not on a frame.
+  // The first outputs wait on the conversion worker, not on a frame.
   await vi.waitFor(
     () => expect(screen.container.querySelectorAll("iframe").length).toBeGreaterThan(0),
     { timeout: 10_000 },
@@ -2252,7 +2252,7 @@ it.each(["rtf", "epub", "ods"] as const)(
           const frame = screen.container.querySelector("iframe");
           expect(frame?.srcdoc).toContain(kind === "rtf" ? "10–20" : "first<br>second<br>third");
         }
-        // The viewer runs its own conversion worker behind lazy chunks.
+        // The viewer starts its own conversion worker.
       },
       { timeout: 10_000 },
     );
