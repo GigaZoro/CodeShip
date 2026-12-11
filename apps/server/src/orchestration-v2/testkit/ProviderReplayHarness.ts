@@ -333,6 +333,9 @@ export function layerWithRegistry<Error>(
       const workspace = yield* checkpointWorkspace(
         scenario.name.replace(/[^a-z0-9_-]+/gi, "-"),
       ).pipe(Effect.orDie);
+      if (scenario.name === "restricted-claude-review") {
+        console.info("[review trace] replay workspace:", workspace);
+      }
       return {
         resolve: (input) =>
           Effect.succeed({

@@ -355,6 +355,9 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
   readonly reviewRunner: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape;
 }) {
   const cwd = yield* checkpointWorkspace(options.name);
+  if (options.name === "restricted-claude-review") {
+    console.info("[review trace] parent workspace:", cwd);
+  }
   const credentials = yield* McpSessionRegistry.McpSessionRegistry;
   const assignments = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -433,7 +436,17 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
     Layer.provide(layerSharedRegistries),
     Layer.provide(layerOrchestration),
   );
+  if (options.name === "restricted-claude-review") {
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => console.info("[review trace] graph released:", cwd)),
+    );
+  }
   const context = yield* Layer.build(Layer.merge(layerToolkit, layerReviewRoute));
+  if (options.name === "restricted-claude-review") {
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => console.info("[review trace] releasing graph:", cwd)),
+    );
+  }
   const orchestrator = Context.get(context, Orchestrator.OrchestratorV2);
   const server = Context.get(context, McpServer.McpServer);
 
@@ -1501,218 +1514,225 @@ describe("orchestrator MCP toolkit", () => {
     }),
   );
 
-  it.live("runs an assignment-isolated Claude review and reports what it verified and read", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const credentials = yield* McpSessionRegistry.McpSessionRegistry;
-        const assignments = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
-        const claudeModel = "claude-sonnet-4-6";
-        const handle = "restricted-review-assignment";
-        const pin = { handle, side: "head", path: "src/app.ts" } as const;
-        const frame = (value: unknown) => value as SDKMessage;
-        const answer = (sessionId: string, text: string) => [
-          frame({
-            type: "assistant",
-            uuid: `${sessionId}:answer`,
-            session_id: sessionId,
-            parent_tool_use_id: null,
-            message: {
-              id: `${sessionId}:message`,
-              role: "assistant",
-              type: "message",
-              model: claudeModel,
-              content: [{ type: "text", text }],
+  it.live.each(Array.from({ length: 50 }, (_, index) => index + 1))(
+    "runs an assignment-isolated Claude review and reports what it verified and read (iteration %s)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const credentials = yield* McpSessionRegistry.McpSessionRegistry;
+          const assignments = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
+          const claudeModel = "claude-sonnet-4-6";
+          const handle = "restricted-review-assignment";
+          const pin = { handle, side: "head", path: "src/app.ts" } as const;
+          const frame = (value: unknown) => value as SDKMessage;
+          const answer = (sessionId: string, text: string) => [
+            frame({
+              type: "assistant",
+              uuid: `${sessionId}:answer`,
+              session_id: sessionId,
+              parent_tool_use_id: null,
+              message: {
+                id: `${sessionId}:message`,
+                role: "assistant",
+                type: "message",
+                model: claudeModel,
+                content: [{ type: "text", text }],
+                stop_reason: "end_turn",
+                stop_sequence: null,
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            }),
+            frame({
+              type: "result",
+              subtype: "success",
+              uuid: `${sessionId}:result`,
+              session_id: sessionId,
+              is_error: false,
+              num_turns: 1,
+              result: text,
               stop_reason: "end_turn",
-              stop_sequence: null,
+              terminal_reason: "completed",
+              permission_denials: [],
+              duration_ms: 1,
+              duration_api_ms: 1,
+              total_cost_usd: 0,
               usage: { input_tokens: 1, output_tokens: 1 },
-            },
-          }),
-          frame({
-            type: "result",
-            subtype: "success",
-            uuid: `${sessionId}:result`,
-            session_id: sessionId,
-            is_error: false,
-            num_turns: 1,
-            result: text,
-            stop_reason: "end_turn",
-            terminal_reason: "completed",
-            permission_denials: [],
-            duration_ms: 1,
-            duration_api_ms: 1,
-            total_cost_usd: 0,
-            usage: { input_tokens: 1, output_tokens: 1 },
-            modelUsage: {},
-          }),
-        ];
-        let sessionCount = 0;
-        const reviewLaunches: Array<string | undefined> = [];
-        // A fake Claude reviewer: it reads its pin through the credential the session manager
-        // issued before it answers.
-        const reviewRunner: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape = {
-          allocateSessionId: Effect.sync(() => `restricted-review-session-${++sessionCount}`),
-          open: ({ options }) =>
-            Effect.gen(function* () {
-              const sdkMessages = yield* Queue.unbounded<SDKMessage>();
-              const sessionId = options.sessionId ?? options.resume ?? "unallocated";
-              const review = options.mcpServers?.[reviewServer];
-              const authorization =
-                review !== undefined && "headers" in review
-                  ? review.headers?.["Authorization"]
-                  : undefined;
-              reviewLaunches.push(options.cwd);
-              const readPin = Effect.gen(function* () {
-                const scope = yield* credentials.resolve(
-                  (authorization ?? "").replace(/^Bearer /, ""),
-                );
-                if (scope?.assignment === undefined) {
-                  return yield* Effect.die("the review credential did not resolve");
-                }
-                const material = yield* assignments
-                  .readMaterial(
-                    { threadId: scope.thread.threadId, handle: scope.assignment.handle },
-                    { ...pin, handle: scope.assignment.handle },
-                  )
-                  .pipe(Effect.orDie);
-                yield* Queue.offerAll(sdkMessages, answer(sessionId, `Reviewed ${material}`));
-              });
-              return {
-                messages: Stream.fromQueue(sdkMessages),
-                inspect: Effect.succeed({
-                  model: claudeModel,
-                  account: { email: "reviewer@example.com" },
-                  mcpServers: [{ name: reviewServer, status: "connected", tools: [reviewTool] }],
-                  mcpTools: [
-                    { name: `mcp__${reviewServer}__${reviewTool}`, serverName: reviewServer },
-                  ],
-                  builtinTools: [],
-                  memoryFiles: [],
-                  agents: [],
-                  skills: 0,
-                  systemPromptSections: [],
-                  contextRows: ["system_prompt", "mcp_tools"],
-                }),
-                offer: () => readPin,
-                setModel: () => Effect.void,
-                applyFlagSettings: () => Effect.void,
-                setPermissionMode: () => Effect.void,
-                backgroundTasks: () => Effect.succeed(false),
-                stopTask: () => Effect.void,
-                renameSession: () => Effect.void,
-                mcpServerStatus: Effect.succeed([]),
-                readMcpResource: () => Effect.succeed({ contents: [] }),
-                mcpAuthenticate: () => Effect.succeed(null),
-                mcpSubmitOAuthCallbackUrl: () => Effect.void,
-                reconnectMcpServer: () => Effect.void,
-                callMcpTool: () => Effect.die("unused"),
-                listPermissionRules: Effect.succeed([]),
-                interrupt: Effect.void,
-                close: Effect.void,
-              } satisfies ClaudeAdapterV2.ClaudeAgentSdkQuerySession;
+              modelUsage: {},
             }),
-          forkSession: () => Effect.die("unused"),
-          subagentLaunchToolUseId: () => Effect.succeed(null),
-          subagentModel: () => Effect.succeed(null),
-          assertComplete: Effect.void,
-        };
-        const review = yield* openRestrictedClaudeReview({
-          name: "restricted-claude-review",
-          model: claudeModel,
-          environment: {},
-          reviewRunner,
-        });
-        const recorded: Array<unknown> = [];
-        yield* assignments
-          .register({
-            handle,
-            owner: parentThreadId,
-            allowedReads: [pin],
-            read: async () => new TextEncoder().encode("const answer = 42;\n"),
-            record: async (receipt) => void recorded.push(receipt),
-          })
-          .pipe(Effect.orDie);
-
-        // Review records are asked for by what was reviewed, never as a project's whole history.
-        expect((yield* review.invoke("t3_review_records", {})).isError).toBe(true);
-        const records = yield* review.invoke("t3_review_records", { branch: "cs/unreviewed" });
-        expect(records.structuredContent).toEqual({ records: [] });
-
-        const status = yield* review.runReview(handle, "delegate-restricted-review-1");
-        expect(status).toMatchObject({
-          status: "completed",
-          summary: "Reviewed const answer = 42;\n",
-        });
-        // The reviewer ran in the assignment's own empty workspace, never the parent's checkout.
-        expect(reviewLaunches).toHaveLength(1);
-        const reviewCwd = reviewLaunches[0];
-        expect(reviewCwd).not.toBe(review.cwd);
-        expect(status.reviewEvidence).toEqual({
-          sessions: [
-            expect.objectContaining({
-              assignmentHandle: handle,
-              runId: status.childRunId,
-              providerInstanceId: review.instanceId,
-              driver: "claudeAgent",
-              model: claudeModel,
-              effectiveTools: [`${reviewServer}/${reviewTool}`],
-              mcpServers: [reviewServer],
-              cwd: reviewCwd,
-              verifiedBeforeInference: true,
-            }),
-          ],
-          receipts: [
-            expect.objectContaining({
-              runId: status.childRunId,
+          ];
+          let sessionCount = 0;
+          const reviewLaunches: Array<string | undefined> = [];
+          // A fake Claude reviewer: it reads its pin through the credential the session manager
+          // issued before it answers.
+          const reviewRunner: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape = {
+            allocateSessionId: Effect.sync(() => `restricted-review-session-${++sessionCount}`),
+            open: ({ options }) =>
+              Effect.gen(function* () {
+                const sdkMessages = yield* Queue.unbounded<SDKMessage>();
+                const sessionId = options.sessionId ?? options.resume ?? "unallocated";
+                const review = options.mcpServers?.[reviewServer];
+                const authorization =
+                  review !== undefined && "headers" in review
+                    ? review.headers?.["Authorization"]
+                    : undefined;
+                reviewLaunches.push(options.cwd);
+                const readPin = Effect.gen(function* () {
+                  const scope = yield* credentials.resolve(
+                    (authorization ?? "").replace(/^Bearer /, ""),
+                  );
+                  if (scope?.assignment === undefined) {
+                    return yield* Effect.die("the review credential did not resolve");
+                  }
+                  const material = yield* assignments
+                    .readMaterial(
+                      { threadId: scope.thread.threadId, handle: scope.assignment.handle },
+                      { ...pin, handle: scope.assignment.handle },
+                    )
+                    .pipe(Effect.orDie);
+                  yield* Queue.offerAll(sdkMessages, answer(sessionId, `Reviewed ${material}`));
+                });
+                return {
+                  messages: Stream.fromQueue(sdkMessages),
+                  inspect: Effect.succeed({
+                    model: claudeModel,
+                    account: { email: "reviewer@example.com" },
+                    mcpServers: [{ name: reviewServer, status: "connected", tools: [reviewTool] }],
+                    mcpTools: [
+                      { name: `mcp__${reviewServer}__${reviewTool}`, serverName: reviewServer },
+                    ],
+                    builtinTools: [],
+                    memoryFiles: [],
+                    agents: [],
+                    skills: 0,
+                    systemPromptSections: [],
+                    contextRows: ["system_prompt", "mcp_tools"],
+                  }),
+                  offer: () => readPin,
+                  setModel: () => Effect.void,
+                  applyFlagSettings: () => Effect.void,
+                  setPermissionMode: () => Effect.void,
+                  backgroundTasks: () => Effect.succeed(false),
+                  stopTask: () => Effect.void,
+                  renameSession: () => Effect.void,
+                  mcpServerStatus: Effect.succeed([]),
+                  readMcpResource: () => Effect.succeed({ contents: [] }),
+                  mcpAuthenticate: () => Effect.succeed(null),
+                  mcpSubmitOAuthCallbackUrl: () => Effect.void,
+                  reconnectMcpServer: () => Effect.void,
+                  callMcpTool: () => Effect.die("unused"),
+                  listPermissionRules: Effect.succeed([]),
+                  interrupt: Effect.void,
+                  close: Effect.void,
+                } satisfies ClaudeAdapterV2.ClaudeAgentSdkQuerySession;
+              }),
+            forkSession: () => Effect.die("unused"),
+            subagentLaunchToolUseId: () => Effect.succeed(null),
+            subagentModel: () => Effect.succeed(null),
+            assertComplete: Effect.void,
+          };
+          const review = yield* openRestrictedClaudeReview({
+            name: "restricted-claude-review",
+            model: claudeModel,
+            environment: {},
+            reviewRunner,
+          });
+          const recorded: Array<unknown> = [];
+          yield* assignments
+            .register({
               handle,
-              side: "head",
-              path: "src/app.ts",
-              byteLength: "const answer = 42;\n".length,
+              owner: parentThreadId,
+              allowedReads: [pin],
+              read: async () => new TextEncoder().encode("const answer = 42;\n"),
+              record: async (receipt) => void recorded.push(receipt),
+            })
+            .pipe(Effect.orDie);
+
+          // Review records are asked for by what was reviewed, never as a project's whole history.
+          expect((yield* review.invoke("t3_review_records", {})).isError).toBe(true);
+          const records = yield* review.invoke("t3_review_records", { branch: "cs/unreviewed" });
+          expect(records.structuredContent).toEqual({ records: [] });
+
+          const status = yield* review.runReview(handle, "delegate-restricted-review-1");
+          expect(status).toMatchObject({
+            status: "completed",
+            summary: "Reviewed const answer = 42;\n",
+          });
+          // The reviewer ran in the assignment's own empty workspace, never the parent's checkout.
+          expect(reviewLaunches).toHaveLength(1);
+          const reviewCwd = reviewLaunches[0];
+          expect(reviewCwd).not.toBe(review.cwd);
+          expect(status.reviewEvidence).toEqual({
+            sessions: [
+              expect.objectContaining({
+                assignmentHandle: handle,
+                runId: status.childRunId,
+                providerInstanceId: review.instanceId,
+                driver: "claudeAgent",
+                model: claudeModel,
+                effectiveTools: [`${reviewServer}/${reviewTool}`],
+                mcpServers: [reviewServer],
+                cwd: reviewCwd,
+                verifiedBeforeInference: true,
+              }),
+            ],
+            receipts: [
+              expect.objectContaining({
+                runId: status.childRunId,
+                handle,
+                side: "head",
+                path: "src/app.ts",
+                byteLength: "const answer = 42;\n".length,
+              }),
+            ],
+          });
+          expect(recorded).toEqual(status.reviewEvidence?.receipts);
+          expect(JSON.stringify(status.reviewEvidence)).not.toContain("reviewer@example.com");
+
+          // A retry of the accepted request returns the same review and its evidence.
+          const retried = yield* decodeDelegateTaskResult(
+            (yield* review.delegate(handle, "delegate-restricted-review-1")).structuredContent,
+          ).pipe(Effect.orDie);
+          expect(retried.taskId).toBe(status.taskId);
+          expect(retried.reviewEvidence).toEqual(status.reviewEvidence);
+
+          // An evaluator outside the server registers files through the tool, under a handle it is given.
+          const registered = yield* review.registerFile("src/app.ts", "const answer = 43;\n");
+          expect(registered.handle).not.toBe(handle);
+          // The accepted key keeps its assignment: a retry cannot turn this review into another one.
+          const switched = yield* review.delegate(
+            registered.handle,
+            "delegate-restricted-review-1",
+          );
+          expect(switched.isError).toBe(true);
+          expect(switched.content).toEqual([
+            expect.objectContaining({
+              text: expect.stringMatching(
+                /invalid_request[\s\S]*accepted with different isolation/,
+              ),
             }),
-          ],
-        });
-        expect(recorded).toEqual(status.reviewEvidence?.receipts);
-        expect(JSON.stringify(status.reviewEvidence)).not.toContain("reviewer@example.com");
-
-        // A retry of the accepted request returns the same review and its evidence.
-        const retried = yield* decodeDelegateTaskResult(
-          (yield* review.delegate(handle, "delegate-restricted-review-1")).structuredContent,
-        ).pipe(Effect.orDie);
-        expect(retried.taskId).toBe(status.taskId);
-        expect(retried.reviewEvidence).toEqual(status.reviewEvidence);
-
-        // An evaluator outside the server registers files through the tool, under a handle it is given.
-        const registered = yield* review.registerFile("src/app.ts", "const answer = 43;\n");
-        expect(registered.handle).not.toBe(handle);
-        // The accepted key keeps its assignment: a retry cannot turn this review into another one.
-        const switched = yield* review.delegate(registered.handle, "delegate-restricted-review-1");
-        expect(switched.isError).toBe(true);
-        expect(switched.content).toEqual([
-          expect.objectContaining({
-            text: expect.stringMatching(/invalid_request[\s\S]*accepted with different isolation/),
-          }),
-        ]);
-        const secondStatus = yield* review.runReview(
-          registered.handle,
-          "delegate-restricted-review-2",
-        );
-        expect(secondStatus.summary).toBe("Reviewed const answer = 43;\n");
-        expect(secondStatus.reviewEvidence?.receipts).toEqual([
-          expect.objectContaining({ handle: registered.handle, ...registered.material?.[0] }),
-        ]);
-        expect((yield* review.revoke(registered.handle)).revoked).toBe(true);
-        expect((yield* review.revoke(registered.handle)).revoked).toBe(false);
-        const afterRevoke = yield* review.delegate(
-          registered.handle,
-          "delegate-restricted-review-3",
-        );
-        expect(afterRevoke.isError).toBe(true);
-        expect(afterRevoke.content).toEqual([
-          expect.objectContaining({
-            text: expect.stringMatching(/invalid_request[\s\S]*registered no review assignment/),
-          }),
-        ]);
-      }),
-    ).pipe(Effect.provide(layerReviewRegistries)),
+          ]);
+          const secondStatus = yield* review.runReview(
+            registered.handle,
+            "delegate-restricted-review-2",
+          );
+          expect(secondStatus.summary).toBe("Reviewed const answer = 43;\n");
+          expect(secondStatus.reviewEvidence?.receipts).toEqual([
+            expect.objectContaining({ handle: registered.handle, ...registered.material?.[0] }),
+          ]);
+          expect((yield* review.revoke(registered.handle)).revoked).toBe(true);
+          expect((yield* review.revoke(registered.handle)).revoked).toBe(false);
+          const afterRevoke = yield* review.delegate(
+            registered.handle,
+            "delegate-restricted-review-3",
+          );
+          expect(afterRevoke.isError).toBe(true);
+          expect(afterRevoke.content).toEqual([
+            expect.objectContaining({
+              text: expect.stringMatching(/invalid_request[\s\S]*registered no review assignment/),
+            }),
+          ]);
+        }),
+      ).pipe(Effect.provide(layerReviewRegistries)),
   );
 
   // Opt-in, because it spends a real turn on the default Claude login: set

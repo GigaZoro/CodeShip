@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [2]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -64,113 +64,20 @@ jobs:
       - name: Install
         run: vp install
 
-      - name: Install Chromium for server browser tests
-        run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
-
-      - name: Test
+      - name: Trace assignment-isolated Claude review cleanup
         working-directory: apps/server
-        run: vp test run --shard ${{ matrix.shard }}/${{ strategy.job-total }}
-
-  web:
-    name: Web
-    if: github.repository != 'pingdotgg/t3code'
-    runs-on: windows-2025
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          sparse-checkout: |
-            /*
-            !/.repos/
-          sparse-checkout-cone-mode: false
-
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@v1
-        with:
-          node-version-file: package.json
-          cache: false
-          run-install: false
-
-      - name: Resolve package cache path
-        id: package_cache_path
-        shell: pwsh
-        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
-
-      - name: Cache packages
-        uses: actions/cache@v6
-        with:
-          path: ${{ steps.package_cache_path.outputs.path }}
-          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
-
-      - name: Install
-        run: vp install
-
-      - name: Install Chromium for web browser tests
-        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
-
-      - name: Test
-        run: vp run --filter @t3tools/web test
-
-  packages:
-    name: Other packages
-    if: github.repository != 'pingdotgg/t3code'
-    runs-on: windows-2025
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          sparse-checkout: |
-            /*
-            !/.repos/
-          sparse-checkout-cone-mode: false
-
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@v1
-        with:
-          node-version-file: package.json
-          cache: false
-          run-install: false
-
-      - name: Resolve package cache path
-        id: package_cache_path
-        shell: pwsh
-        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
-
-      - name: Cache packages
-        uses: actions/cache@v6
-        with:
-          path: ${{ steps.package_cache_path.outputs.path }}
-          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
-
-      - name: Install
-        run: vp install
-
-      - name: Ensure Electron runtime is installed
-        run: vp run --filter "@t3tools/desktop" ensure:electron
-
-      # Each package runs its own `test` script, as ci.yml does. `vp run` stops
-      # the other packages once one fails, which would hide their failures, so
-      # this runs them one at a time and fails at the end.
-      - name: Test
         shell: pwsh
         run: |
-          $failed = @()
-          $packages = Get-ChildItem apps/*/package.json, evals/package.json, infra/*/package.json, oxlint-plugin-t3code/package.json, packages/*/package.json, scripts/package.json |
-            Where-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).scripts.test } |
-            ForEach-Object { Resolve-Path -Relative $_.DirectoryName } |
-            Where-Object { $_ -notin '.\apps\server', '.\apps\web' }
-          foreach ($package in $packages) {
-            Push-Location $package
-            vp run test
-            if ($LASTEXITCODE -ne 0) { $failed += $package }
-            Pop-Location
+          $archive = Join-Path $env:RUNNER_TEMP Handle.zip
+          $tools = Join-Path $env:RUNNER_TEMP handles
+          try {
+            Invoke-WebRequest https://download.sysinternals.com/files/Handle.zip -OutFile $archive -TimeoutSec 30
+            Expand-Archive $archive $tools
+            $env:REVIEW_HANDLE_TOOL = Join-Path $tools handle64.exe
+            & $env:REVIEW_HANDLE_TOOL -accepteula -nobanner -p $PID | Out-Null
+          } catch {
+            Write-Host "Handle unavailable: $_"
           }
-          # Tests outside every package, in the root project.
-          vp test run --project root integration/
-          if ($LASTEXITCODE -ne 0) { $failed += 'integration' }
-          # check:changed runs these with node --test, which vitest cannot.
-          node --test (Get-ChildItem .github/scripts -Filter *.test.cjs).FullName
-          if ($LASTEXITCODE -ne 0) { $failed += '.github/scripts' }
-          if ($failed.Count -gt 0) { throw "Tests failed on Windows in: $($failed -join ', ')" }
+          $trace = Join-Path $env:GITHUB_WORKSPACE .github/scripts/claude-review-windows-trace.cjs
+          $env:NODE_OPTIONS = "$env:NODE_OPTIONS --require=`"$trace`""
+          vp test run src/mcp/OrchestratorMcpToolkit.integration.test.ts -t "runs an assignment-isolated Claude review" --reporter=verbose
