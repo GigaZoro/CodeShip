@@ -2777,11 +2777,13 @@ it.effect.each([
   {
     name: "a remote that does not answer in time",
     detail: GIT_REMOTE_TIMED_OUT_DETAIL,
+    reason: "timed_out",
     failureClass: "transport_error",
   },
 ] as const)(
   "shows the fetch diagnosis when preparing a worktree from origin fails at $name",
-  ({ detail, failureClass }) => {
+  (testCase) => {
+    const { detail, failureClass } = testCase;
     const diagnostics = "Phases: credential helper git-credential-test get 1.2 s; transfer 0.4 s.";
     const harness = makeHarness({
       fetchWorktreeBaseCommit: () =>
@@ -2791,6 +2793,7 @@ it.effect.each([
             command: "git",
             cwd: project.workspaceRoot,
             detail,
+            ...("reason" in testCase ? { reason: testCase.reason } : {}),
             diagnostics,
             exitCode: 128,
           }),

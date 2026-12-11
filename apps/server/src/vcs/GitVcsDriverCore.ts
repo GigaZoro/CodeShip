@@ -774,7 +774,9 @@ export const GIT_REMOTE_TIMED_OUT_DETAIL =
 /** A remote command failed for the network, which works again once it is back, as after a wake from sleep. */
 export function isLostConnection(error: GitCommandError): boolean {
   return (
-    error.detail === GIT_REMOTE_UNREACHABLE_DETAIL || error.detail === GIT_REMOTE_TIMED_OUT_DETAIL
+    error.detail === GIT_REMOTE_UNREACHABLE_DETAIL ||
+    // Only the remote runner attaches diagnostics to a deadline failure.
+    (error.reason === "timed_out" && error.diagnostics !== undefined)
   );
 }
 
@@ -1797,6 +1799,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   () =>
                     new GitCommandError({
                       ...gitCommandContext(commandInput),
+                      reason: "timed_out",
                       detail: GIT_COMMAND_TIMED_OUT_DETAIL,
                     }),
                 ),
@@ -2117,12 +2120,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     }).pipe(
       Effect.catchIf(
-        (error) => error.detail === GIT_COMMAND_TIMED_OUT_DETAIL,
-        () =>
+        (error) => error.reason === "timed_out",
+        (error) =>
           Effect.flatMap(timeline.describe, (diagnostics) =>
             Effect.fail(
               new GitCommandError({
-                ...gitCommandContext(input),
+                ...error,
                 detail: GIT_REMOTE_TIMED_OUT_DETAIL,
                 diagnostics,
               }),
@@ -8312,7 +8315,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // tracking ref from an earlier fetch is a usable, possibly stale, base.
         // Without one the timeout still fails, and preparation retries it.
         Effect.catchIf(
-          (error) => error.detail === GIT_REMOTE_TIMED_OUT_DETAIL,
+          (error) => error.reason === "timed_out",
           (error) =>
             resolveTrackingRef.pipe(
               Effect.flatMap((local) =>

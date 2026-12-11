@@ -43,6 +43,7 @@ export class ThreadForkWorkspaceError extends Schema.TaggedError<ThreadForkWorks
   },
 ) {
   override get message(): string {
+    if (WorkspaceGuard.isWorkspaceGitTimeout(this.cause)) return this.cause.message;
     const why =
       this.reason === undefined
         ? ""

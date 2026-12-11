@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -14,6 +15,7 @@ import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { gitObjectIdPattern } from "./WorktreeOwnershipStore.ts";
 import {
+  isWorkspaceGitTimeout,
   isWorkspaceMissingDiagnostic,
   MANAGED_WORKTREE_LOCK_REASON,
   WorkspaceMissingDiagnostic,
@@ -29,6 +31,7 @@ import { canonicalize } from "./workspaceLease.ts";
 
 // Bounds how many set-aside copies of one worktree can pile up next to it.
 const MAX_RESCUE_FOLDERS = 3;
+const isWorktreeRecreateNoBaseError = Schema.is(WorktreeRecreateNoBaseError);
 
 export const makeWorktreeRecovery = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -40,16 +43,20 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const taskFolders = yield* TaskFolders.TaskFolders;
 
-  const readGit = (cwd: string, args: ReadonlyArray<string>) =>
+  const runGit = (cwd: string, args: ReadonlyArray<string>, allowNonZeroExit: boolean) =>
     git.execute({
       operation: "WorkspaceGuard.git",
       cwd,
       args,
-      allowNonZeroExit: true,
+      allowNonZeroExit,
+      env: { LANGUAGE: "C" },
       timeoutMs: 15_000,
     });
-  const gitOrFail = (cwd: string, args: ReadonlyArray<string>) =>
-    git.execute({ operation: "WorkspaceGuard.git", cwd, args, timeoutMs: 15_000 });
+  const readGit = (cwd: string, args: ReadonlyArray<string>, allowNonZeroExit = true) =>
+    runGit(cwd, args, allowNonZeroExit).pipe(
+      Effect.retry({ times: 1, while: (error) => error.reason === "timed_out" }),
+    );
+  const gitOrFail = (cwd: string, args: ReadonlyArray<string>) => runGit(cwd, args, false);
   // A missing worktree under a symlinked parent still matches Git's resolved entry.
   const canonical = (target: string) => canonicalize(fileSystem, path, path.resolve(target));
   const samePath = Effect.fn("WorkspaceGuard.samePath")(function* (left: string, right: string) {
@@ -57,11 +64,16 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     return path.sep === "\\" ? a.toLowerCase() === b.toLowerCase() : a === b;
   });
 
-  const commonDirOf = (cwd: string) =>
-    readGit(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).pipe(
-      Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : null)),
-      Effect.orElseSucceed(() => null),
+  const probeGit = (cwd: string, args: ReadonlyArray<string>, allowNonZeroExit: boolean) =>
+    readGit(cwd, args, allowNonZeroExit).pipe(
+      Effect.catchIf(isWorkspaceGitTimeout, Effect.fail, (cause) =>
+        Effect.logDebug("could not inspect Git workspace layout", { cause }).pipe(Effect.as(null)),
+      ),
     );
+  const readLayout = (cwd: string, args: ReadonlyArray<string>) =>
+    probeGit(cwd, args, false).pipe(Effect.map((result) => result?.stdout.trim() ?? null));
+  const commonDirOf = (cwd: string) =>
+    readLayout(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
 
   /**
    * Live means all three: `<path>/.git` itself exists (no walk-up into a parent repository),
@@ -77,32 +89,32 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => false)))
     )
       return null;
-    const result = yield* readGit(worktreePath, [
-      "rev-parse",
-      "--path-format=absolute",
-      "--show-toplevel",
-      "--git-common-dir",
-      "HEAD",
-      "--symbolic-full-name",
-      "HEAD",
-    ]).pipe(Effect.orElseSucceed(() => null));
+    const result = yield* probeGit(
+      worktreePath,
+      [
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-common-dir",
+        "HEAD",
+        "--symbolic-full-name",
+        "HEAD",
+      ],
+      true,
+    );
+    if (result === null) return null;
     // An unborn HEAD fails the HEAD lookups; the layout lines still decide liveness.
-    const lines =
-      result === null
-        ? []
-        : result.exitCode === 0
-          ? result.stdout.split(/\r?\n/)
-          : yield* readGit(worktreePath, [
-              "rev-parse",
-              "--path-format=absolute",
-              "--show-toplevel",
-              "--git-common-dir",
-            ]).pipe(
-              Effect.map((fallback) =>
-                fallback.exitCode === 0 ? fallback.stdout.split(/\r?\n/) : [],
-              ),
-              Effect.orElseSucceed((): Array<string> => []),
-            );
+    const layout =
+      result.exitCode === 0
+        ? result.stdout
+        : yield* readLayout(worktreePath, [
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+          ]);
+    if (layout === null) return null;
+    const lines = layout.split(/\r?\n/);
     const [topLevel, commonDir, headLine, symbolic] = lines.map((line) => line.trim());
     if (!topLevel || !commonDir) return null;
     if (!(yield* samePath(topLevel, worktreePath))) return null;
@@ -245,9 +257,12 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     const createOptions = { refreshIndexInBackground: input.refreshIndexInBackground };
     const lastKnown =
       input.lastKnownHeadSha === null ? null : yield* commitOf(cwd, input.lastKnownHeadSha);
-    const primaryRemoteName = yield* gitWorkflow
-      .resolvePrimaryRemoteName(cwd)
-      .pipe(Effect.orElseSucceed(() => null));
+    const primaryRemoteName = yield* gitWorkflow.resolvePrimaryRemoteName(cwd).pipe(
+      Effect.catchIf(
+        (error) => error.reason !== "timed_out",
+        () => Effect.succeed(null),
+      ),
+    );
     if (branch === null || input.detached) {
       if (lastKnown !== null) {
         yield* gitWorkflow.createWorktree(
@@ -392,19 +407,27 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
         rescue === undefined ? Effect.void : putBackZombie(worktreePath, rescue),
       ),
     );
-    return yield* commitOf(worktreePath, "HEAD").pipe(Effect.orElseSucceed(() => null));
+    return yield* commitOf(worktreePath, "HEAD").pipe(
+      Effect.tap((headSha) =>
+        headSha === null
+          ? Effect.logWarning("could not find HEAD after recovering a workspace", { worktreePath })
+          : Effect.void,
+      ),
+      Effect.catch((cause) =>
+        Effect.logWarning("could not record HEAD after recovering a workspace", { cause }).pipe(
+          Effect.as(null),
+        ),
+      ),
+    );
   });
 
   const mapRecreateError =
     (worktreePath: string, branch: string | null) =>
-    (cause: unknown): WorktreeRecoveryError =>
-      isWorkspaceMissingDiagnostic(cause) ||
-      (typeof cause === "object" &&
-        cause !== null &&
-        "_tag" in cause &&
-        cause._tag === "WorktreeRecreateNoBaseError")
-        ? (cause as WorkspaceMissingDiagnostic | WorktreeRecreateNoBaseError)
-        : new WorktreeRecreateError({ worktreePath, branch, cause });
+    (cause: unknown): WorktreeRecoveryError => {
+      if (isWorkspaceGitTimeout(cause) || isWorkspaceMissingDiagnostic(cause)) return cause;
+      if (isWorktreeRecreateNoBaseError(cause)) return cause;
+      return new WorktreeRecreateError({ worktreePath, branch, cause });
+    };
 
   // A task folder can miss one repository's worktree while the thread's own folder is there.
   const restoreTaskFolder = Effect.fn("WorkspaceGuard.restoreTaskFolder")(function* (
