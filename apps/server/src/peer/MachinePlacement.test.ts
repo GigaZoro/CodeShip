@@ -1311,6 +1311,26 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       }),
   );
 
+  it.effect.each([
+    "timeout 1.5m vp run check:changed",
+    "nice vp run check:changed",
+    "env FOO=1 vp run check:changed",
+    'bash -c "vp run check:changed"',
+    "vp run -w check:changed",
+  ])("counts a check slot for %s", (command) =>
+    Effect.gen(function* () {
+      const { capacity } = yield* read({
+        threads: [
+          {
+            name: "wrapped-check",
+            commands: [{ command, cwd: `/workspace/${PARENT_PROJECT_ID}` }],
+          },
+        ],
+      });
+      assert.equal(capacity.activeLandingCommands, 1);
+    }),
+  );
+
   it.effect("counts a root chat's ready pull request under the repository it lands in", () =>
     Effect.gen(function* () {
       const readyIn = (repository: string): ThreadPullRequestLink => ({
@@ -1595,23 +1615,25 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     }),
   );
 
-  it.effect("lets a child land another repository than its landing chat's", () =>
-    Effect.gen(function* () {
-      const parent = slotThread("landing-parent");
-      const child = slotThread("child-of-root", { parent: "landing-parent" });
-      const getThread = (threadId: ThreadId) =>
-        Effect.succeed(threadId === parent.id ? parent : null);
-      const refusalIn = (cwd: string) =>
-        MachinePlacement.landingTurnRefusal(
-          child,
-          LAND,
-          cwd,
-          getThread,
-          MachinePlacement.makeSlotRepositoryResolver(slotDeps, []),
-        );
-      assert.isUndefined(yield* refusalIn("/checkouts/agent-config"));
-      assert.isString(yield* refusalIn(`/workspace/${PARENT_PROJECT_ID}`));
-    }),
+  it.effect.each([LAND, `bash -c "${LAND}"`])(
+    "allows %s from a child only in another repository than its landing chat's",
+    (command) =>
+      Effect.gen(function* () {
+        const parent = slotThread("landing-parent");
+        const child = slotThread("child-of-root", { parent: "landing-parent" });
+        const getThread = (threadId: ThreadId) =>
+          Effect.succeed(threadId === parent.id ? parent : null);
+        const refusalIn = (cwd: string) =>
+          MachinePlacement.landingTurnRefusal(
+            child,
+            command,
+            cwd,
+            getThread,
+            MachinePlacement.makeSlotRepositoryResolver(slotDeps, []),
+          );
+        assert.isUndefined(yield* refusalIn("/checkouts/agent-config"));
+        assert.isString(yield* refusalIn(`/workspace/${PARENT_PROJECT_ID}`));
+      }),
   );
 
   it.effect("wakes a thread into its worktree's repository, whatever its open commands", () =>
