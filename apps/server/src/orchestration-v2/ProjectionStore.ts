@@ -1873,7 +1873,7 @@ interface LandingCandidateRow {
 
 const decodeLandingLink = Schema.decodeUnknownEffect(Schema.fromJsonString(ThreadPullRequestLink));
 // SQLite's julianday divides whole milliseconds since the Julian epoch once; the same division keeps
-// a date read here equal to the same date read in SQL.
+// an ISO date with at most millisecond precision, as the app writes them, equal to it in SQL.
 const julianDay = (iso: string) => (Date.parse(iso) + 210_866_760_000_000) / 86_400_000;
 
 interface LandingCopy {

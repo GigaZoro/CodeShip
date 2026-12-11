@@ -58,6 +58,8 @@ describe("invokesLandCommand", () => {
         "node .github/scripts/landing-turn.cjs land>'cd'",
         'printf "\\""; cd ../other-repo && node .github/scripts/landing-turn.cjs land',
         'node .github/scripts/landing-turn.cjs land >"build\\" cd"',
+        '"c\\\nd" ../other-repo && node .github/scripts/landing-turn.cjs land',
+        "c\\\r\nd ../other-repo && node .github/scripts/landing-turn.cjs land",
       ].map(landsInPlace),
       [
         true,
@@ -82,6 +84,8 @@ describe("invokesLandCommand", () => {
         true,
         false,
         true,
+        false,
+        false,
       ],
     );
   });

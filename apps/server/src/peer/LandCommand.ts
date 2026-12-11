@@ -107,6 +107,10 @@ const landingSubcommands = (command: string): ReadonlyArray<string> => {
   return landings.flatMap((landing) => (landing === null ? [] : [landing[1]!.toLowerCase()]));
 };
 
+/** How many characters of the line break at `index` a preceding backslash removes, 0 if none. */
+const continuationLength = (script: string, index: number) =>
+  script.startsWith("\r\n", index) ? 2 : script[index] === "\n" ? 1 : 0;
+
 const CHANGES_DIRECTORY = /^(?:cd|pushd|chdir|set-location|sl)$/i;
 const OPERATOR_CHARS = new Set([";", "&", "|", "(", ")", "<", ">", "`", "{", "}", "\n"]);
 
@@ -130,7 +134,8 @@ function wordsOutsideRedirections(script: string): ReadonlyArray<string> {
   for (let index = 0; index < script.length; index++) {
     const char = script[index]!;
     if (char === "\\") {
-      if (script[index + 1] === "\n") index++;
+      const continuation = continuationLength(script, index + 1);
+      if (continuation > 0) index += continuation;
       else if (index + 1 < script.length) word += script[++index];
       continue;
     }
@@ -143,8 +148,16 @@ function wordsOutsideRedirections(script: string): ReadonlyArray<string> {
       continue;
     }
     if (char === '"') {
-      // Inside double quotes a backslash escapes `"`, `\`, `$` and a backtick, so `\"` closes nothing.
+      // Inside double quotes a backslash escapes `"`, `\`, `$` and a backtick, so `\"` closes nothing,
+      // and before a line break joins the lines, so `"c\<newline>d"` is `cd`.
       for (index++; index < script.length && script[index] !== '"'; index++) {
+        if (script[index] === "\\") {
+          const continuation = continuationLength(script, index + 1);
+          if (continuation > 0) {
+            index += continuation;
+            continue;
+          }
+        }
         const escaped = script[index] === "\\" && /["\\$`]/.test(script[index + 1] ?? "");
         word += script[escaped ? ++index : index];
       }
