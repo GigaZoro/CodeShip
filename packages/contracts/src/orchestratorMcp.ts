@@ -74,6 +74,7 @@ import {
   OrchestrationV2LaunchedFrom,
   OrchestrationV2ReviewOutcome,
   OrchestrationV2ReviewSubject,
+  DelegatedWorktreeCommit,
   OrchestrationV2ReviewVerdict,
   SpawnScopeKey,
   ThreadSettledReason,
@@ -363,6 +364,10 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
         "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out. With `target.projectId` of another local project, or of another repository in a linked environment: a worktree of that repository from its default branch. Assignment isolation requires a provider that can verify all inputs before inference; `t3_review_assignment` registers its handle.",
     }),
   ),
+  worktreeCommit: Schema.optional(DelegatedWorktreeCommit).annotate({
+    description:
+      "With isolation 'worktree': full lowercase commit SHA in the target project's repository. The destination fetches it if needed and refuses an unavailable SHA. For a pinned review, pass the SHA here instead of asking the reviewer to change HEAD.",
+  }),
   mode: Schema.optional(
     Schema.Literals(["async", "wait"]).annotate({
       description:
@@ -2132,6 +2137,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "thread_not_sendable",
       "thread_not_interruptible",
       "invalid_request",
+      "worktree_commit_unavailable",
       "orchestration_error",
       "thread_credential_required",
       "target_required",

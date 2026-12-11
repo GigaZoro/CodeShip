@@ -35,6 +35,7 @@ import {
   setupEnvTarget,
   setupFileStamp,
   setupLinkParent,
+  setupMarkers,
   setupProofName,
   setupStageName,
   writeSetupProof,
@@ -44,9 +45,9 @@ const worktree = (isWindows ? NodeFS.realpathSync.native : NodeFS.realpathSync)(
   NodePath.dirname(import.meta.dirname),
 );
 const markerDir = NodePath.join(worktree, ".t3");
-const runningMarker = NodePath.join(markerDir, "setup-running");
-const doneMarker = NodePath.join(markerDir, "setup-done");
-const failedMarker = NodePath.join(markerDir, "setup-failed");
+const runningMarker = NodePath.join(markerDir, setupMarkers.running);
+const doneMarker = NodePath.join(markerDir, setupMarkers.done);
+const failedMarker = NodePath.join(markerDir, setupMarkers.failed);
 const inPlaceMarker = NodePath.join(markerDir, "setup-install-in-place");
 const claimName = `setup-owner-${process.pid}`;
 const claim = NodePath.join(markerDir, claimName);

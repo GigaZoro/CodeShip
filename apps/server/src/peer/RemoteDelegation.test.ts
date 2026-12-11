@@ -3214,6 +3214,71 @@ it.effect.each([
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect.each(["available", "unavailable"] as const)(
+  "checks the %s requested commit in a named project on a linked environment",
+  (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const commit = "b".repeat(40);
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread, [...boxProjects, otherRepository], {
+          checkWorktreeBase: ({ projectId, workspaceStrategy }) => {
+            expect(projectId).toBe(otherRepository.id);
+            expect(workspaceStrategy).toMatchObject({ baseRef: commit, exactCommit: true });
+            return scenario === "available"
+              ? Effect.void
+              : Effect.fail(
+                  new ThreadLaunch.ThreadLaunchBaseRefError({
+                    projectId,
+                    projectTitle: otherRepository.title,
+                    workspaceRoot: otherRepository.workspaceRoot,
+                    baseRef: commit,
+                    lookup: "remotes-lack-commit",
+                    remoteNames: ["origin"],
+                  }),
+                );
+          },
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "auto");
+        yield* seedParent(a);
+        const input = {
+          task: "Review this commit on the box.",
+          role: "review",
+          target: { environmentId: box.environmentId, projectId: otherRepository.id },
+          isolation: "worktree",
+          worktreeCommit: commit,
+          clientRequestId: "pinned-linked-review",
+        };
+
+        const result = yield* a.call("delegate_task", input);
+        if (scenario === "unavailable") {
+          expect(result.isError).toBe(true);
+          expect(JSON.stringify(result.content)).toContain("worktree_commit_unavailable");
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+          return;
+        }
+        expect(result.isError, JSON.stringify(result.content)).toBe(false);
+        expect((yield* Ref.get(thread.launched))?.workspaceStrategy).toEqual({
+          type: "worktree",
+          baseRef: commit,
+          exactCommit: true,
+          startFromOrigin: true,
+        });
+        const conflict = yield* a.call("delegate_task", {
+          ...input,
+          worktreeCommit: "c".repeat(40),
+        });
+        expect(conflict.isError).toBe(true);
+        expect(JSON.stringify(conflict.content)).toContain("different worktree commit");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 // Taken for a project with no repository, a failed read asked for a target the thread did not need,
 // or started a named project's worktree from its default branch instead of this thread's commit.
 it.effect.each([

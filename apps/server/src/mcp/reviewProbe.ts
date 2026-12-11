@@ -9,6 +9,7 @@ const SHA = /^[0-9a-f]{40,64}$/;
 export const probeReviewedCheckout = Effect.fn("reviewProbe.probeReviewedCheckout")(function* (
   git: ReviewGit,
   baseRef: string | undefined,
+  pinnedHead?: string,
 ) {
   const sha = (args: ReadonlyArray<string>) =>
     git(args).pipe(
@@ -17,11 +18,14 @@ export const probeReviewedCheckout = Effect.fn("reviewProbe.probeReviewedCheckou
         return value !== undefined && SHA.test(value) ? value : undefined;
       }),
     );
-  const head = yield* sha(["rev-parse", "HEAD"]);
+  const head = pinnedHead ?? (yield* sha(["rev-parse", "HEAD"]));
   if (head === undefined) return undefined;
   const base = baseRef === undefined ? undefined : yield* sha(["merge-base", baseRef, head]);
   const tree = yield* sha(["rev-parse", `${head}^{tree}`]);
-  const branch = (yield* git(["symbolic-ref", "--quiet", "--short", "HEAD"]))?.trim();
+  const branch =
+    pinnedHead === undefined
+      ? (yield* git(["symbolic-ref", "--quiet", "--short", "HEAD"]))?.trim()
+      : undefined;
   return {
     head,
     ...(base === undefined ? {} : { base }),

@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import {
+  DelegatedWorktreeCommit,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
@@ -156,7 +157,7 @@ const LaunchWorkspaceStrategy = OrchestrationV2ThreadLaunchWorkspaceStrategy.map
   ([root, existingWorktree, worktree]) => [
     root,
     existingWorktree,
-    worktree.mapFields(({ preferredRemote: _peerRemote, ...fields }) => ({
+    worktree.mapFields(({ preferredRemote: _peerRemote, exactCommit: _peerCommit, ...fields }) => ({
       ...fields,
       baseRef: Schema.optional(fields.baseRef),
     })),
@@ -241,6 +242,8 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     }),
     /** Set by a linked environment launching its agent's delegated task here; ignored otherwise. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+    /** A linked delegate requires this exact worktree base. */
+    requiredWorktreeCommit: Schema.optional(DelegatedWorktreeCommit),
     /** Set by a linked environment that recorded its delegated task before launching it here; ignored otherwise. */
     launchId: Schema.optional(Schema.String.check(Schema.isPattern(REMOTE_DELEGATE_THREAD_ID))),
     /** Set by a linked environment for the `modelSelection` options its delegated task inherited rather than named; ignored otherwise. */

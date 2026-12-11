@@ -917,9 +917,29 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               )
             : Effect.succeed(project),
         );
+        const requiredCommit = input.requiredWorktreeCommit;
+        if (
+          requiredCommit !== undefined &&
+          (delegatedFrom === undefined ||
+            base?.type !== "worktree" ||
+            base.baseRef !== requiredCommit)
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "A required worktree commit must be the worktree base of a linked delegation.",
+          });
+        }
         const strategy =
-          delegatedFrom && base?.type === "worktree" && input.matchedRemote !== undefined
-            ? { ...base, preferredRemote: input.matchedRemote }
+          delegatedFrom !== undefined && base?.type === "worktree"
+            ? {
+                ...base,
+                ...(input.matchedRemote === undefined
+                  ? {}
+                  : { preferredRemote: input.matchedRemote }),
+                ...(requiredCommit === undefined
+                  ? {}
+                  : { exactCommit: true as const, startFromOrigin: true }),
+              }
             : base;
         // Reject unresolved base refs and blocked branch names before accepting a launch; worktree provisioning happens later.
         // A keyed launch already placed replays where it went, whatever this machine's refs are now.
@@ -931,7 +951,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             Effect.mapError(
               (error) =>
                 new OrchestratorMcpFailure({
-                  code: "invalid_request",
+                  code:
+                    requiredCommit === undefined
+                      ? "invalid_request"
+                      : "worktree_commit_unavailable",
                   message: `${error.message} No thread was created. ${worktreeCheckHint(error)}`,
                 }),
             ),

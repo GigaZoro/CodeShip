@@ -149,6 +149,20 @@ identity from Git. A read that fails, such as Git timing out, fails the task wit
 reason instead of passing for a different repository. This is how a Windows-only test
 run happens at an exact commit.
 
+With `worktreeCommit`, the target repository must resolve the requested SHA before
+launch. The peer must support the requirement, and uses the SHA even if the
+project named by `target.projectId` belongs to a different repository. The task
+retains that commit and destination for retries. If the SHA is unavailable,
+the peer refuses the launch without creating a checkout.
+
+For a delegate pinned with `worktreeCommit`, the launch service waits for the
+configured setup action and the standard checkout installer under one 10-minute
+deadline. The installer writes its PID to `.t3/setup-running` and publishes
+`.t3/setup-done` or `.t3/setup-failed` before removing the running marker. The
+installer and launch service share the marker names. The launch stops waiting
+on timeout while the setup action retains its terminal. Unpinned delegates
+honor the action's async setting.
+
 **Linking both ways is one grant made on the linking side.** A link is one-way: the linking
 environment's agents reach the other, not the reverse. When the user also lets the other
 machine reach this one, [`PeerLinkBack`](../../apps/server/src/peer/PeerLinkBack.ts) mints a

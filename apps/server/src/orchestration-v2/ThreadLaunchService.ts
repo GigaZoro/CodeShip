@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - the setup marker needs a bounded read with O_NOFOLLOW and O_NONBLOCK.
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import { setupMarkers } from "../../../../scripts/lib/worktree-setup-proof.ts";
+import { isProcessAlive } from "@t3tools/shared/processProbe";
 import {
   CommandId,
   type MessageId,
@@ -21,6 +26,7 @@ import {
   type SpawnScopeKey,
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2ProviderThreadNativeMetadata,
+  isDelegatedAppThread,
   orchestrationV2RunAwaitsMemory,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2ThreadProjection,
@@ -157,7 +163,8 @@ type PreparationInput = Pick<
   ThreadLaunchInput,
   "commandId" | "projectId" | "workspaceStrategy" | "initialMessage" | "linkOrigin"
 > & {
-  readonly reusedWorktree?: { readonly baseRef: string };
+  readonly reusedWorktree?: { readonly baseRef: string; readonly exactCommit?: true };
+  readonly delegated: boolean;
   /** Set when an agent asked for this run, with the thread it asked from if it has one. */
   readonly askedByAgent?: { readonly threadId: ThreadId | undefined };
 };
@@ -286,6 +293,61 @@ type BaseRefRefusal = Pick<ThreadLaunchBaseRefError, "lookup" | "remoteNames">;
 
 export const isCommitSha = (ref: string) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref);
 
+export const resolveExactWorktreeCommit = Effect.fn(
+  "ThreadLaunchService.resolveExactWorktreeCommit",
+)(function* (
+  git: Pick<GitVcsDriver.GitVcsDriver["Service"], "resolveCommit" | "fetchCommit">,
+  cwd: string,
+  commit: string,
+  options: { readonly fetch?: boolean; readonly preferredRemote?: string } = {},
+) {
+  if (!isCommitSha(commit)) return false;
+  const resolves = git.resolveCommit({ cwd, revision: commit }).pipe(
+    Effect.map(({ commitSha }) => commitSha === commit),
+    Effect.orElseSucceed(() => false),
+  );
+  if (yield* resolves) return true;
+  if (!options.fetch) return false;
+  yield* git
+    .fetchCommit({
+      cwd,
+      commitSha: commit,
+      preferredRemote: options.preferredRemote,
+    })
+    .pipe(Effect.ignore);
+  return yield* resolves;
+});
+
+const DELEGATED_SETUP_TIMEOUT = "10 minutes" as const;
+
+// The marker is worktree content. A nonblocking, bounded read keeps a replaced marker from holding startup.
+const readSetupPid = async (directory: string, marker: string) => {
+  try {
+    if (!(await NodeFSP.lstat(directory)).isDirectory()) return null;
+    if (!(await NodeFSP.lstat(marker)).isFile()) return null;
+    const file = await NodeFSP.open(
+      marker,
+      NodeFS.constants.O_RDONLY |
+        (NodeFS.constants.O_NOFOLLOW ?? 0) |
+        (NodeFS.constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      if (!(await file.stat()).isFile()) return null;
+      const buffer = Buffer.alloc(32);
+      const { bytesRead } = await file.read(buffer);
+      const text = buffer.toString("utf8", 0, bytesRead);
+      const pid = Number(text);
+      return /^[1-9]\d*\n?$/.test(text) && pid <= 2_147_483_647 ? pid : null;
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
+      return null;
+    throw error;
+  }
+};
+
 export class ThreadLaunchService extends Context.Service<
   ThreadLaunchService,
   {
@@ -377,7 +439,11 @@ const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
 
   const mapError =
-    (input: PreparationInput, operation: ThreadLaunchError["operation"], threadId?: ThreadId) =>
+    (
+      input: Pick<PreparationInput, "commandId" | "projectId">,
+      operation: ThreadLaunchError["operation"],
+      threadId?: ThreadId,
+    ) =>
     (cause: unknown) =>
       new ThreadLaunchError({
         operation,
@@ -532,12 +598,33 @@ const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded" },
     );
-    // launch() turns a Scratch worktree request into a root launch.
-    if (isScratch) return;
     if (Option.isSome(receipt) && receipt.value.status === "accepted") return;
     const project = Option.getOrUndefined(projectOption);
     if (project === undefined) return;
     const cwd = project.workspaceRoot;
+    if (strategy.exactCommit) {
+      if (
+        isScratch ||
+        (yield* isNonGitProject(project.id)) ||
+        !(yield* resolveExactWorktreeCommit(git, cwd, strategy.baseRef, {
+          fetch: true,
+          ...(strategy.preferredRemote === undefined
+            ? {}
+            : { preferredRemote: strategy.preferredRemote }),
+        }))
+      ) {
+        return yield* new ThreadLaunchBaseRefError({
+          projectId: project.id,
+          projectTitle: project.title,
+          workspaceRoot: cwd,
+          baseRef: strategy.baseRef,
+          lookup: "checkout",
+          remoteNames: [],
+        });
+      }
+    }
+    // launch() turns a Scratch worktree request into a root launch.
+    if (isScratch) return;
     const taskPlan = yield* taskFolders.plan({
       projectId: project.id,
       repositories: strategy.repositories,
@@ -550,7 +637,7 @@ const make = Effect.gen(function* () {
       [
         git.repositoryRoot(cwd).pipe(Effect.orElseSucceed(() => undefined)),
         // `:/text` is a commit search, which cannot be asked for a commit type.
-        baseRef.startsWith(":")
+        strategy.exactCommit || baseRef.startsWith(":")
           ? Effect.succeed(true)
           : // `git worktree add` reads `-` as the previous checkout.
             git
@@ -735,12 +822,19 @@ const make = Effect.gen(function* () {
     );
 
     const reused = input.reusedWorktree;
+    const pinnedCommit =
+      input.workspaceStrategy.type === "worktree" && input.workspaceStrategy.exactCommit
+        ? input.workspaceStrategy.baseRef
+        : reused?.exactCommit
+          ? reused.baseRef
+          : undefined;
+    const waitForPinnedSetup = runId !== null && input.delegated && pinnedCommit !== undefined;
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
     let createdBranch: string | null = null;
     let createdTaskFolder: string | null = null;
     let setupTerminalId: string | null = null;
-    let asyncSetup: Fiber.Fiber<void> | null = null;
+    let stopSetupObserver = Effect.void;
     let workspaceRecorded = false;
     let workspaceReleased = false;
     // Stop background renames before forgetting worktrees; completed renames record them again.
@@ -945,16 +1039,26 @@ const make = Effect.gen(function* () {
         // `:/text` bases are commit searches, not refs; `hasCommit` treats the appended
         // `^{commit}` as part of the pattern (same guard as checkWorktreeBase).
         const recordedBaseResolves =
-          !projectIsRepository ||
-          fetchedBase ||
-          startRef.startsWith(":") ||
-          (yield* git
-            .hasCommit({
-              cwd: project.workspaceRoot,
-              // `git worktree add` reads `-` as the previous checkout.
-              refName: startRef === "-" ? "@{-1}" : startRef,
-            })
-            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
+          pinnedCommit !== undefined
+            ? projectIsRepository &&
+              (yield* resolveExactWorktreeCommit(git, project.workspaceRoot, pinnedCommit))
+            : !projectIsRepository ||
+              fetchedBase ||
+              startRef.startsWith(":") ||
+              (yield* git
+                .hasCommit({
+                  cwd: project.workspaceRoot,
+                  // `git worktree add` reads `-` as the previous checkout.
+                  refName: startRef === "-" ? "@{-1}" : startRef,
+                })
+                .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
+        if (pinnedCommit !== undefined && !recordedBaseResolves) {
+          return yield* mapError(
+            input,
+            "provision-worktree",
+            threadId,
+          )(`The target repository no longer contains worktree commit ${pinnedCommit}.`);
+        }
         if (!recordedBaseResolves) {
           const remoteName =
             remote?.remoteName ??
@@ -1119,6 +1223,20 @@ const make = Effect.gen(function* () {
         }
       }
 
+      const verifyPinnedCheckout = Effect.gen(function* () {
+        if (pinnedCommit === undefined || worktreePath === null) return;
+        const actual = yield* git
+          .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
+          .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+        if (actual.commitSha !== pinnedCommit) {
+          return yield* mapError(
+            input,
+            "provision-worktree",
+            threadId,
+          )(`The delegated checkout is at ${actual.commitSha}, expected ${pinnedCommit}.`);
+        }
+      });
+      yield* verifyPinnedCheckout;
       // Do not rewrite reused worktrees; that could undo the original branch rename.
       if (reused === undefined) {
         yield* threads
@@ -1292,40 +1410,94 @@ const make = Effect.gen(function* () {
             ).pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
 
       let awaitAsyncSetup = Effect.void;
-      if (setup) {
-        setupTerminalId = setup.terminalId;
-        if (setup.completion) {
-          if (setup.async) {
-            // Record the result when the script ends, not after the agent starts.
-            const recording = yield* setup.completion.pipe(
-              Effect.asVoid,
-              Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.void
-                  : setupTracker.stageStatus(
-                      threadId,
-                      "setup-script",
-                      "failed",
-                      failureDetail(Cause.squash(cause)),
-                    ),
-              ),
-              Effect.forkChild,
-            );
-            asyncSetup = recording;
-            awaitAsyncSetup = Fiber.join(recording);
-          } else {
-            const { exitCode } = yield* setup.completion;
-            if (exitCode !== 0)
-              return yield* mapError(
-                input,
-                "run-setup-script",
-                threadId,
-              )(`Setup script exited with ${exitCode ?? "no exit code"}.`);
+      const setupError = mapError(input, "run-setup-script", threadId);
+      const completion = setup?.completion;
+      if (setup) setupTerminalId = setup.terminalId;
+      const requireSuccessfulSetup = (exitCode: number | null) =>
+        exitCode === 0
+          ? Effect.void
+          : Effect.fail(setupError(`Setup script exited with ${exitCode ?? "no exit code"}.`));
+      if (waitForPinnedSetup && worktreePath !== null) {
+        const markerDir = path.join(worktreePath, ".t3");
+        const running = path.join(markerDir, setupMarkers.running);
+        const readPid = Effect.tryPromise({
+          try: () => readSetupPid(markerDir, running),
+          catch: setupError,
+        }).pipe(
+          Effect.tapError(({ cause }) =>
+            Effect.logWarning("Could not read the worktree setup marker", {
+              threadId,
+              running,
+              cause,
+            }),
+          ),
+        );
+        // Joining the observer can time out independently of the action it observes.
+        const recording =
+          completion === undefined ? null : yield* completion.pipe(Effect.forkIn(preparationScope));
+        if (recording !== null) stopSetupObserver = Fiber.interrupt(recording);
+        yield* Effect.gen(function* () {
+          if (recording !== null) {
+            const { exitCode } = yield* Fiber.join(recording);
+            yield* requireSuccessfulSetup(exitCode);
           }
+          let pid = yield* readPid;
+          while (pid !== null && isProcessAlive(pid)) {
+            yield* Effect.sleep("250 millis");
+            pid = yield* readPid;
+          }
+          if (
+            (yield* fileSystem
+              .exists(path.join(markerDir, setupMarkers.failed))
+              .pipe(Effect.mapError(setupError))) ||
+            (pid !== null &&
+              !(yield* fileSystem
+                .exists(path.join(markerDir, setupMarkers.done))
+                .pipe(Effect.mapError(setupError))))
+          ) {
+            return yield* setupError(
+              "Worktree setup failed. Check Worktree setup before retrying.",
+            );
+          }
+        }).pipe(
+          Effect.timeoutOrElse({
+            duration: DELEGATED_SETUP_TIMEOUT,
+            orElse: () => {
+              stopSetupObserver = Effect.void;
+              return Effect.fail(
+                setupError(
+                  `Worktree setup timed out after ${DELEGATED_SETUP_TIMEOUT}. The wait stopped. Check Worktree setup before retrying.`,
+                ),
+              );
+            },
+          }),
+        );
+      } else if (completion !== undefined) {
+        if (setup?.async) {
+          const recording = yield* completion.pipe(
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.void
+                : setupTracker.stageStatus(
+                    threadId,
+                    "setup-script",
+                    "failed",
+                    failureDetail(Cause.squash(cause)),
+                  ),
+            ),
+            Effect.forkChild,
+          );
+          stopSetupObserver = Fiber.interrupt(recording);
+          awaitAsyncSetup = Fiber.join(recording);
+        } else {
+          const { exitCode } = yield* completion;
+          yield* requireSuccessfulSetup(exitCode);
         }
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
+      yield* verifyPinnedCheckout;
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {
@@ -1351,7 +1523,7 @@ const make = Effect.gen(function* () {
           const cancelled = Cause.hasInterruptsOnly(cause);
           // The launch's outcome is the setup's too: closing the setup terminal below ends the
           // script without an exit code, which its observer would otherwise record as failed.
-          if (asyncSetup !== null) yield* Fiber.interrupt(asyncSetup);
+          yield* stopSetupObserver;
           // Not yet handed to a rename, so nothing will use the name.
           if (branchRename === null) yield* stopBranchName;
           yield* setupTracker.finish(
@@ -1608,11 +1780,22 @@ const make = Effect.gen(function* () {
       const requestedAtMs = request.requestedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
-      const input: ThreadLaunchInput =
+      const scratchWorktree =
         request.workspaceStrategy.type === "worktree" &&
-        (yield* managedFolders.isScratchProject(request.projectId))
-          ? { ...request, workspaceStrategy: { type: "root" } }
-          : request;
+        (yield* managedFolders.isScratchProject(request.projectId));
+      if (
+        scratchWorktree &&
+        request.workspaceStrategy.type === "worktree" &&
+        request.workspaceStrategy.exactCommit
+      ) {
+        return yield* mapError(
+          request,
+          "resolve-project",
+        )("An exact worktree commit requires a Git project.");
+      }
+      const input: ThreadLaunchInput = scratchWorktree
+        ? { ...request, workspaceStrategy: { type: "root" } }
+        : request;
       yield* ProjectCloneTracker.rejectCommandsDuringClone(cloneTracker, {
         type: "thread.create",
         projectId: input.projectId,
@@ -1929,6 +2112,7 @@ const make = Effect.gen(function* () {
               {
                 ...preparation,
                 ...askedBy,
+                delegated: isDelegatedAppThread(committedThread),
                 workspaceStrategy: preparationStrategy,
                 ...(committedThread.linkOrigin === undefined
                   ? {}
@@ -2040,7 +2224,10 @@ const make = Effect.gen(function* () {
               worktreePath: thread.worktreePath,
               branch: thread.branch,
             },
-            reusedWorktree: { baseRef: workspacePreparation.baseRef },
+            reusedWorktree: {
+              baseRef: workspacePreparation.baseRef,
+              ...(workspacePreparation.exactCommit ? { exactCommit: true as const } : {}),
+            },
           }
         : null;
     return yield* schedulePreparation(
@@ -2048,6 +2235,7 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         projectId: thread.projectId,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
+        delegated: isDelegatedAppThread(thread),
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),

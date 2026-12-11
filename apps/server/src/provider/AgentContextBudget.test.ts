@@ -277,11 +277,20 @@ it.effect("keeps previously published tool inputs available", () =>
     }>;
     const inputContracts = yield* Effect.forEach(tools, ({ name, inputSchema }) => {
       let publishedSchema = inputSchema;
-      if (name === "delegate_task") {
-        // Keep hashing the original inputs so pinned catalogs can still send exactly those.
-        const { reviewTarget, ...properties } = inputSchema.properties;
-        expect(reviewTarget).toBeDefined();
-        expect(inputSchema.required ?? []).not.toContain("reviewTarget");
+      // Keep hashing the original inputs so pinned catalogs can still send exactly those.
+      const added =
+        name === "delegate_task"
+          ? ["reviewTarget", "worktreeCommit"]
+          : name === "t3_thread_launch"
+            ? ["requiredWorktreeCommit"]
+            : [];
+      if (added.length > 0) {
+        const properties = { ...inputSchema.properties };
+        for (const field of added) {
+          expect(properties[field]).toBeDefined();
+          expect(inputSchema.required ?? []).not.toContain(field);
+          delete properties[field];
+        }
         publishedSchema = { ...inputSchema, properties };
       }
       return digest

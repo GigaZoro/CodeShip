@@ -21,6 +21,21 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 const decodeWorkflowRounds = Schema.decodeSync(ProviderWorkflowRounds);
 const decodeScheduledTask = Schema.decodeUnknownSync(OrchestratorMcpScheduledTask);
 const decodeDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
+
+it("decodes a delegated worktree's full commit ID", () => {
+  for (const worktreeCommit of ["a".repeat(40), "b".repeat(64)]) {
+    expect(
+      decodeDelegateTaskInput({ task: "Review this", isolation: "worktree", worktreeCommit }),
+    ).toHaveProperty("worktreeCommit", worktreeCommit);
+  }
+  expect(() =>
+    decodeDelegateTaskInput({
+      task: "Review this",
+      isolation: "worktree",
+      worktreeCommit: "origin/main",
+    }),
+  ).toThrow();
+});
 const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
 const decodeCapabilitiesResult = Schema.decodeUnknownSync(OrchestratorMcpCapabilitiesResult);

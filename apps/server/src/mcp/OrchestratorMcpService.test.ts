@@ -5346,6 +5346,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               startedAt: null,
               completedAt: null,
               ...(request?.scopeKey === undefined ? {} : { scopeKey: request.scopeKey }),
+              ...(request?.worktreeTarget === undefined
+                ? {}
+                : { worktreeTarget: request.worktreeTarget }),
               ...(request?.review === undefined
                 ? {}
                 : { review: { ...request.review, ...request.reviewEvidence } }),
@@ -5569,6 +5572,142 @@ describe("OrchestratorMcpService provider resolution", () => {
                 } as never),
               resolveCommit: () => Effect.succeed({ commitSha: head }),
             }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["explicit", "fetched", "missing", "default"] as const)(
+    "uses the %s worktree starting commit at delegation admission",
+    (scenario) =>
+      Effect.gen(function* () {
+        const parentHead = "a".repeat(40);
+        const requested = "b".repeat(40);
+        const tree = "c".repeat(40);
+        let fetched = false;
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const input = {
+            task: "Review it.",
+            role: "review" as const,
+            isolation: "worktree" as const,
+            ...(scenario === "default" ? {} : { worktreeCommit: requested }),
+          };
+          const result = yield* Effect.result(service.delegateTask(scope, input));
+          if (scenario === "missing") {
+            assert.equal(
+              result._tag === "Failure" && result.failure.code,
+              "worktree_commit_unavailable",
+            );
+            assert.deepEqual(yield* Ref.get(dispatched), []);
+            return;
+          }
+          assert.equal(result._tag, "Success");
+          const [command] = yield* Ref.get(dispatched);
+          assert.equal(command?.type, "delegated_task.request");
+          if (command?.type !== "delegated_task.request") return;
+          const head = scenario === "default" ? parentHead : requested;
+          assert.deepInclude(command.workspaceStrategy, { type: "worktree", baseRef: head });
+          assert.equal(command.review?.head, head);
+          assert.equal(command.reviewEvidence?.subject?.head, head);
+          assert.equal(fetched, scenario === "fetched");
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({
+              execute: ({ args }) => {
+                const answers: Record<string, string> = {
+                  "rev-parse HEAD": parentHead,
+                  [`rev-parse ${requested}^{tree}`]: tree,
+                };
+                const stdout = answers[args.join(" ")];
+                return Effect.succeed({
+                  exitCode: stdout === undefined ? 1 : 0,
+                  stdout: stdout ?? "",
+                } as never);
+              },
+              resolveCommit: ({ revision }) =>
+                Effect.sync(() => ({
+                  commitSha:
+                    scenario === "missing" || (scenario === "fetched" && !fetched)
+                      ? parentHead
+                      : revision,
+                })),
+              fetchCommit: ({ commitSha }) =>
+                Effect.sync(() => {
+                  assert.equal(commitSha, requested);
+                  fetched = true;
+                  return { fetchedFrom: "origin", remoteNames: ["origin"] };
+                }),
+            }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
+          ),
+        );
+      }),
+  );
+
+  it.effect("refuses a reused local request ID with a different worktree commit", () =>
+    Effect.gen(function* () {
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      const dependencies = spawnDependencies({ tasks, dispatched });
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const input = {
+          task: "Check this revision.",
+          isolation: "worktree" as const,
+          worktreeCommit: "b".repeat(40),
+          clientRequestId: "local-pinned-replay",
+        };
+        yield* service.delegateTask(scope, input);
+        const error = yield* service
+          .delegateTask(scope, {
+            ...input,
+            worktreeCommit: "c".repeat(40),
+          })
+          .pipe(Effect.flip);
+        assert.equal(error.code, "invalid_request");
+        assert.include(error.message, "different worktree commit");
+        assert.equal((yield* Ref.get(dispatched)).length, 1);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorServiceWithGit({
+            resolveCommit: ({ revision }) => Effect.succeed({ commitSha: revision }),
+          }).pipe(Layer.provide(dependencies)),
+        ),
+      );
+    }),
+  );
+
+  it.effect.each(["isolation", "reviewTarget"] as const)(
+    "reports the specific worktreeCommit conflict with %s",
+    (conflict) =>
+      Effect.gen(function* () {
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const head = "b".repeat(40);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const error = yield* service
+            .delegateTask(scope, {
+              task: "Review this revision.",
+              role: "review",
+              worktreeCommit: head,
+              ...(conflict === "reviewTarget"
+                ? { isolation: "worktree" as const, reviewTarget: { path: "/checkout", head } }
+                : {}),
+            })
+            .pipe(Effect.flip);
+          assert.equal(error.code, "invalid_request");
+          assert.equal(
+            error.message,
+            conflict === "isolation"
+              ? 'worktreeCommit requires isolation "worktree".'
+              : "Pass either worktreeCommit or reviewTarget.",
+          );
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorService.pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
           ),
         );
       }),

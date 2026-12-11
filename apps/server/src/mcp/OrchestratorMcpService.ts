@@ -4667,8 +4667,31 @@ const make = Effect.gen(function* () {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         const reviewTarget = input.reviewTarget;
-        const isRemoteTarget =
-          PeerForwarding.remoteTarget(scope, input.target?.environmentId) !== undefined;
+        const remoteEnvironmentId = PeerForwarding.remoteTarget(scope, input.target?.environmentId);
+        const isRemoteTarget = remoteEnvironmentId !== undefined;
+        const worktreeCommit = input.worktreeCommit;
+        if (worktreeCommit !== undefined && input.isolation !== "worktree") {
+          return yield* failure("invalid_request", 'worktreeCommit requires isolation "worktree".');
+        }
+        if (worktreeCommit !== undefined && reviewTarget !== undefined) {
+          return yield* failure("invalid_request", "Pass either worktreeCommit or reviewTarget.");
+        }
+        const worktreeTarget =
+          worktreeCommit === undefined
+            ? undefined
+            : {
+                commit: worktreeCommit,
+                ...(input.target?.projectId === undefined
+                  ? {}
+                  : { projectId: input.target.projectId }),
+                ...(remoteEnvironmentId === undefined
+                  ? {}
+                  : { environmentId: remoteEnvironmentId }),
+              };
+        const matchesWorktreeTarget = (task: OrchestrationV2Subagent) =>
+          task.worktreeTarget?.commit === worktreeTarget?.commit &&
+          task.worktreeTarget?.projectId === worktreeTarget?.projectId &&
+          task.worktreeTarget?.environmentId === worktreeTarget?.environmentId;
         if (reviewTarget !== undefined) {
           if (!path.isAbsolute(reviewTarget.path)) {
             return yield* failure(
@@ -4825,6 +4848,12 @@ const make = Effect.gen(function* () {
           original = sharedSequence < legacySequence ? current : legacy;
         }
         if (original !== undefined) {
+          if (!matchesWorktreeTarget(original)) {
+            return yield* failure(
+              "invalid_request",
+              "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.",
+            );
+          }
           yield* requireAcceptedIsolation({
             accepted:
               original.remoteChild !== undefined
@@ -4878,6 +4907,7 @@ const make = Effect.gen(function* () {
             if (
               (running.review !== undefined) !== (review !== undefined) ||
               !isSameReviewTarget(running.review?.subject, reviewTarget) ||
+              !matchesWorktreeTarget(running) ||
               runningAssignment?.handle !== reviewAssignment?.handle
             ) {
               return yield* failure(
@@ -4898,6 +4928,26 @@ const make = Effect.gen(function* () {
         let reviewForDispatch = review;
         let deltaNote = "";
         let reviewedCheckout: OrchestrationV2ReviewSubject | undefined;
+        const pinnedProject =
+          worktreeCommit !== undefined && original === undefined && !isRemoteTarget
+            ? yield* requireProject(input.target?.projectId ?? parent.thread.projectId)
+            : undefined;
+        if (pinnedProject !== undefined && worktreeCommit !== undefined) {
+          if (
+            (yield* threadLaunch.isNonGitProject(pinnedProject.id)) ||
+            !(yield* ThreadLaunchService.resolveExactWorktreeCommit(
+              gitDriver,
+              pinnedProject.workspaceRoot,
+              worktreeCommit,
+              { fetch: true },
+            ))
+          ) {
+            return yield* failure(
+              "worktree_commit_unavailable",
+              `Commit ${worktreeCommit} is unavailable in project "${pinnedProject.title}". Push it to a remote configured there or select the project that contains it. No worktree was created.`,
+            );
+          }
+        }
         // Another project's task runs in a repository this checkout says nothing about.
         const reviewsThisCheckout =
           input.target?.projectId === undefined ||
@@ -4908,11 +4958,12 @@ const make = Effect.gen(function* () {
           review !== undefined &&
           original === undefined &&
           !isRemoteTarget &&
-          (reviewsThisCheckout || reviewTarget !== undefined)
+          (reviewsThisCheckout || reviewTarget !== undefined || pinnedProject !== undefined)
         ) {
           const probed = yield* Effect.gen(function* () {
             const cwd =
               reviewTarget?.path ??
+              pinnedProject?.workspaceRoot ??
               parent.thread.worktreePath ??
               (yield* requireProject(parent.thread.projectId)).workspaceRoot;
             const git = (args: ReadonlyArray<string>) =>
@@ -4942,12 +4993,15 @@ const make = Effect.gen(function* () {
             const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
               Effect.catchCause(() => Effect.undefined),
             ))?.baseRef;
-            const checkout = yield* probeReviewedCheckout(git, baseRef);
+            const checkout = yield* probeReviewedCheckout(git, baseRef, worktreeCommit);
             if (checkout === undefined) return undefined;
-            const identity = yield* captureCheckoutPushWatch(watchGit, {
-              normalizePath: (value) => path.normalize(value),
-              expectedHead: checkout.head,
-            }).pipe(Effect.catchCause(() => Effect.undefined));
+            const identity =
+              worktreeCommit !== undefined
+                ? undefined
+                : yield* captureCheckoutPushWatch(watchGit, {
+                    normalizePath: (value) => path.normalize(value),
+                    expectedHead: checkout.head,
+                  }).pipe(Effect.catchCause(() => Effect.undefined));
             const { head } = checkout;
             // A review of a new part starts fresh, so only a later round of the same part compares.
             const previous =
@@ -5441,7 +5495,15 @@ const make = Effect.gen(function* () {
                     ...(input.isolation === "worktree" ? { pinnedWorktree: true as const } : {}),
                   }
                 : undefined;
-            if (subject !== undefined && input.isolation === "worktree") {
+            if (worktreeCommit !== undefined && !isRetryOfAcceptedDelegation) {
+              if (review !== undefined) subject = reviewedCheckout ?? { head: worktreeCommit };
+              workspaceStrategy = {
+                type: "worktree",
+                baseRef: worktreeCommit,
+                exactCommit: true,
+                startFromOrigin: true,
+              };
+            } else if (subject !== undefined && input.isolation === "worktree") {
               const project = yield* requireProject(foreignProjectId ?? parent.thread.projectId);
               const resolved = yield* gitDriver
                 .resolveCommit({ cwd: project.workspaceRoot, revision: subject.head })
@@ -5561,6 +5623,7 @@ const make = Effect.gen(function* () {
                 runtimeMode,
                 interactionMode,
                 ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+                ...(worktreeTarget === undefined ? {} : { worktreeTarget }),
                 // Async delegations wake the parent on every child terminal; wait
                 // delegations deliver through the blocking tool call until `awaitTask`
                 // gives up the wait (timeout, cancelled call) and upgrades the wake.
@@ -5602,6 +5665,12 @@ const make = Effect.gen(function* () {
                 "Delegated task command did not produce a task projection.",
               );
             }
+            if (!matchesWorktreeTarget(taskEvent.event.payload)) {
+              return yield* failure(
+                "invalid_request",
+                "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.",
+              );
+            }
             const taskId = taskEvent.event.payload.id;
             const childThreadId = taskEvent.event.payload.childThreadId;
             const childRunEvent = result.storedEvents.find(
@@ -5632,6 +5701,7 @@ const make = Effect.gen(function* () {
             original !== undefined ||
             isRetryOfAcceptedDelegation ||
             reviewTarget !== undefined ||
+            worktreeCommit !== undefined ||
             explicitEnvironmentId !== undefined ||
             input.target?.environmentId !== undefined ||
             input.isolation !== "worktree" ||

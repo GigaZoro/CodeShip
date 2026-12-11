@@ -1004,6 +1004,8 @@ export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
         }),
     ),
     preferredRemote: Schema.optional(TrimmedNonEmptyString),
+    /** A delegated commit must resolve exactly through preparation and retries. */
+    exactCommit: Schema.optional(Schema.Literal(true)),
   }),
 ]);
 export type OrchestrationV2ThreadLaunchWorkspaceStrategy =
@@ -1493,7 +1495,17 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 
+export const DelegatedWorktreeCommit = Schema.String.check(
+  Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+);
+export const DelegatedWorktreeTarget = Schema.Struct({
+  commit: DelegatedWorktreeCommit,
+  projectId: Schema.optional(ProjectId),
+  environmentId: Schema.optional(EnvironmentId),
+});
+
 export const OrchestrationV2Subagent = Schema.Struct({
+  worktreeTarget: Schema.optional(DelegatedWorktreeTarget),
   workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
   workflowRole: Schema.optional(DelegatedTaskRole),
   /** Accounting owner: the parent run's demand when the task was accepted. */
@@ -4570,6 +4582,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
+    worktreeTarget: Schema.optional(DelegatedWorktreeTarget),
     workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
     role: Schema.optional(DelegatedTaskRole),
     ...OrchestrationV2CreationFields,
@@ -4771,6 +4784,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.request"),
+    worktreeTarget: Schema.optional(DelegatedWorktreeTarget),
     workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
     role: Schema.optional(DelegatedTaskRole),
     commandId: CommandId,

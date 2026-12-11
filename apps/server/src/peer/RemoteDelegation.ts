@@ -528,8 +528,17 @@ const make = Effect.gen(function* () {
           ? undefined
           : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
       const worktree = input.isolation === "worktree";
+      const commit = input.worktreeCommit;
+      const worktreeTarget =
+        commit === undefined
+          ? undefined
+          : {
+              commit,
+              environmentId: target.environmentId,
+              ...(target.projectId === undefined ? {} : { projectId: target.projectId }),
+            };
       const automaticBase =
-        worktree && target.projectId === undefined
+        worktree && commit === undefined && target.projectId === undefined
           ? yield* parentCommitWorktree(parent.thread)
           : undefined;
       const where = yield* resolveRemoteProject(
@@ -541,15 +550,21 @@ const make = Effect.gen(function* () {
       );
       const workspaceStrategy = !worktree
         ? undefined
-        : where.differentRepository
-          ? ({ type: "worktree" } as const)
-          : (automaticBase ?? (yield* parentCommitWorktree(parent.thread)));
+        : commit !== undefined
+          ? ({ type: "worktree", baseRef: commit, startFromOrigin: true } as const)
+          : where.differentRepository
+            ? ({ type: "worktree" } as const)
+            : (automaticBase ?? (yield* parentCommitWorktree(parent.thread)));
       // One key for the launch there and the record here, so a retry finds both.
       // Both are scoped to the provider session, as every key a caller passes is:
       // the forwarder scopes the launch's, and the record's names it.
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
-      const review = yield* reviewRequest(input);
+      const reviewRequestInfo = yield* reviewRequest(input);
+      const review =
+        reviewRequestInfo !== undefined && commit !== undefined
+          ? { ...reviewRequestInfo, head: commit }
+          : reviewRequestInfo;
       // The thread there is named here, from the same scope and key, so the task is recorded
       // before the launch: a crash or lost reply after the launch leaves a task whose follower
       // finds its thread, and one before it a task whose thread is gone, which the follower fails.
@@ -687,6 +702,10 @@ const make = Effect.gen(function* () {
             ...(runtimeMode ? { runtimeMode } : {}),
             ...(interactionMode ? { interactionMode } : {}),
             ...(workspaceStrategy ? { workspaceStrategy } : {}),
+            ...(commit === undefined ? {} : { requiredWorktreeCommit: commit }),
+            ...(commit === undefined || where.matchedRemote === undefined
+              ? {}
+              : { matchedRemote: where.matchedRemote }),
             auto: {
               quotaAware: "preview",
               seat,
@@ -753,6 +772,7 @@ const make = Effect.gen(function* () {
           remoteChild: requestedChild,
           completionWake: input.mode === "wait" ? "settled_only" : "always",
           ...(review === undefined ? {} : { review }),
+          ...(worktreeTarget === undefined ? {} : { worktreeTarget }),
           // Recorded here only: the remote launch must not match that machine's unrelated threads.
           ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
         })
@@ -809,12 +829,25 @@ const make = Effect.gen(function* () {
         record,
         (recorded) =>
           Effect.gen(function* () {
-            if (recorded.replayed) return { taskId };
             const stored = recorded.storedEvents.find(
               ({ event }) => event.type === "subagent.updated" && event.payload.id === taskId,
             );
             const accepted =
               stored?.event.type === "subagent.updated" ? stored.event.payload : undefined;
+            if (recorded.replayed) {
+              if (
+                accepted?.worktreeTarget?.commit !== worktreeTarget?.commit ||
+                accepted?.worktreeTarget?.projectId !== worktreeTarget?.projectId ||
+                accepted?.worktreeTarget?.environmentId !== worktreeTarget?.environmentId
+              ) {
+                return yield* new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message:
+                    "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.",
+                });
+              }
+              return { taskId };
+            }
             const remoteChild = accepted?.remoteChild;
             if (
               accepted === undefined ||
@@ -856,7 +889,12 @@ const make = Effect.gen(function* () {
                   ...(runtimeMode === undefined ? {} : { runtimeMode }),
                   ...(interactionMode === undefined ? {} : { interactionMode }),
                   ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-                  message: task,
+                  // Required argument so an older peer cannot silently choose another base.
+                  ...(commit === undefined ? {} : { requiredWorktreeCommit: commit }),
+                  message:
+                    commit === undefined
+                      ? task
+                      : `${task}\n\n[T3 worktree] Your checkout was created at commit ${commit}.`,
                   clientRequestId,
                   launchId: remoteThreadId,
                   ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),

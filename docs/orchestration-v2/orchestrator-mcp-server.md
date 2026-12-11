@@ -47,11 +47,20 @@ runs, stays Auto there and routes by that machine's accounts. A linked machine
 running a T3.CodeShip without Auto refuses it with `auto_mode_unavailable`
 before any thread is made; update it, or name a model in `target`.
 
-For local delegation, use `isolation: "worktree"` for a separate prepared checkout from
-the parent's commit; the default `"shared"` uses the parent's checkout. Uncommitted parent
-edits are not copied. A linked-environment target (`target.environmentId`) runs in the remote
-project's checkout and rejects worktree isolation. To launch an isolated thread there, use
-`t3_thread_launch` with `environmentId` and a worktree `workspaceStrategy`.
+Use `isolation: "worktree"` for a separate, prepared checkout. By default it
+starts from the parent's commit, or the target repository's default branch if
+the target names a different repository. The default `"shared"` uses the
+existing checkout. Uncommitted parent edits stay out of new worktrees.
+
+To review a particular commit, pass `role: "review", isolation: "worktree",
+worktreeCommit: "<full lowercase SHA>"`. The child starts on that commit, so
+the brief can ask for the review directly. `target.projectId` selects the
+repository, and `target.environmentId` can select a linked environment. The
+destination fetches the commit if needed and refuses an unavailable commit with
+`worktree_commit_unavailable` before creating a worktree. The pinned delegate's
+first turn waits up to 10 minutes for setup. If the wait times out, the launch
+reports the failure and the setup action can continue. Worktree delegates
+without an explicit commit follow the project's action settings.
 
 Each independent delegated review round uses a new `delegate_task` call with the
 original brief, prior findings, responses, and unresolved objections. Track each
@@ -76,7 +85,7 @@ gets a full review in the next round of the same part. Shared isolation keeps th
 child's working directory and the brief directs the reviewer to the named checkout.
 Worktree isolation pins the child's own checkout to that commit.
 
-With no `reviewTarget`, the server records the parent checkout's HEAD. A later review
+For a local review with neither `reviewTarget` nor `worktreeCommit`, the server records the parent checkout's HEAD. A later review
 of the same part compares it with the last answered round: when HEAD is unchanged,
 or is a rebase whose commits all have patch-equivalent twins (`git cherry`) and no file
 main changed meanwhile is touched, imported or imported by the change, the call is
@@ -93,7 +102,10 @@ reviewer's thread is not a round of its own.
 A completed review task can leave its verdict as a server object, so an approval can be read after
 the chat moved on. No rebase or landing gate may rely on one until AB#10400 closes. A record exists
 for an explicit `role: "review"` in this environment with a verified `reviewTarget`,
-or a same-project review with its own worktree pinned to the asking thread's HEAD.
+or a local review whose own worktree is pinned to `worktreeCommit` or the asking
+thread's HEAD. For a linked review with `worktreeCommit`, the parent tracks
+the requested SHA in the delegated review round. Structured verdict records
+are supported on this environment's local reviews.
 For shared isolation, the target must have the expected HEAD and no uncommitted tracked
 changes at admission, turn start, and verdict submission. For worktree isolation, turn
 start checks the named target and the reviewer's own pinned checkout. The reviewer

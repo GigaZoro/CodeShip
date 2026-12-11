@@ -83,6 +83,13 @@ it("offers create_threads only the provider and model of a delegated task's targ
   ]);
 });
 
+it("advertises how to pin a delegated worktree to a commit", () => {
+  expect(advertisedJsonSchema(OrchestratorToolkit.tools.delegate_task)).toHaveProperty(
+    "properties.worktreeCommit.description",
+    expect.stringContaining("full lowercase commit SHA"),
+  );
+});
+
 it("advertises the webhook guidance on the schedule tag and both signature alternatives", () => {
   const schema = advertisedJsonSchema(OrchestratorToolkit.tools.schedule_task);
   const properties = "properties.schedule.properties";

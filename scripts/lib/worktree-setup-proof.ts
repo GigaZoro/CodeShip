@@ -9,6 +9,11 @@ import { windowsSetupHost } from "./windows-worktree-files.ts";
 
 export const setupProofName = "t3-setup-proof-v1";
 export const setupStageName = "setup-stage";
+export const setupMarkers = {
+  running: "setup-running",
+  done: "setup-done",
+  failed: "setup-failed",
+} as const;
 export const setupEnvFiles = [".env", "infra/relay/.env"] as const;
 const digestPattern = /^[a-f0-9]{64}$/;
 const maxProofBytes = 128 * 1024;

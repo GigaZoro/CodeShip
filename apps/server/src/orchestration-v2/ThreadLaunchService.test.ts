@@ -1,3 +1,7 @@
+import { setupMarkers } from "../../../../scripts/lib/worktree-setup-proof.ts";
+// @effect-diagnostics nodeBuiltinImport:off - the dependency publisher takes a native Promise installer.
+import * as NodeFSP from "node:fs/promises";
+import { installWorktreeDependencies } from "../../../../scripts/lib/install-worktree-dependencies.ts";
 import {
   CommandId,
   EnvironmentId,
@@ -2498,6 +2502,166 @@ const withRealGitRepo = <A, E, R>(
       ),
     ),
   );
+
+it.live(
+  "publishes dependencies from the pinned delegated checkout while the parent stays put",
+  () =>
+    withRealGitRepo(({ cwd, worktreePath, command, harness }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.writeFileString(path.join(cwd, ".gitignore"), ".t3/\nnode_modules/\n");
+        yield* fs.writeFileString(path.join(cwd, "package.json"), "{}");
+        yield* fs.writeFileString(path.join(cwd, "pnpm-workspace.yaml"), "packages:\n  - apps/*\n");
+        yield* fs.writeFileString(path.join(cwd, "pnpm-lock.yaml"), "# review inputs\n");
+        yield* command(cwd, ["add", "."]);
+        yield* command(cwd, ["commit", "-m", "Review this revision"]);
+        const headAt = (at: string) =>
+          command(at, ["rev-parse", "HEAD"]).pipe(Effect.map(({ stdout }) => stdout.trim()));
+        const reviewed = yield* headAt(cwd);
+        yield* fs.writeFileString(path.join(cwd, "pnpm-lock.yaml"), "# parent inputs\n");
+        yield* command(cwd, ["commit", "-am", "Advance the parent"]);
+        const parent = yield* headAt(cwd);
+        const launchedHarness = harness({
+          git: {
+            resolveCommit: ({ cwd: at, revision }) =>
+              command(at === worktreePath ? at : cwd, ["rev-parse", "--verify", revision]).pipe(
+                Effect.map(({ stdout }) => ({ commitSha: stdout.trim() })),
+              ),
+          },
+          runSetup: () =>
+            Effect.gen(function* () {
+              const markerDir = path.join(worktreePath, ".t3");
+              yield* fs.makeDirectory(markerDir);
+              const setupHead = yield* headAt(worktreePath);
+              const install = async (stage: string) => {
+                const input = await NodeFSP.readFile(path.join(stage, "pnpm-lock.yaml"), "utf8");
+                const modules = path.join(stage, "node_modules");
+                await NodeFSP.mkdir(modules);
+                await NodeFSP.writeFile(path.join(modules, ".modules.yaml"), "{}");
+                await NodeFSP.writeFile(path.join(modules, "install-input"), input);
+              };
+              const published = yield* Effect.promise(() =>
+                installWorktreeDependencies(
+                  worktreePath,
+                  setupHead,
+                  path.join(markerDir, "setup-stage"),
+                  `setup-owner-${process.pid}`,
+                  install,
+                ),
+              );
+              assert.isNotNull(published);
+              return { status: "no-script" as const };
+            }).pipe(Effect.orDie),
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+          const launched = yield* launches.launch({
+            ...launchInput({
+              command: "command:launch:pinned-dependencies",
+              thread: "thread:launch:pinned-dependencies",
+              message: "Review this revision",
+              workspace: {
+                type: "worktree",
+                baseRef: reviewed,
+                exactCommit: true,
+                branch: "review",
+              },
+            }),
+            linkOrigin: { sessionId: "mcp-session:linked", label: "Linked laptop" },
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("environment:linked"),
+              threadId: ThreadId.make("thread:remote-parent"),
+              title: "Remote parent",
+            },
+          });
+          yield* tracker.stream(launched.threadId).pipe(
+            Stream.filter((snapshot) => snapshot?.phase === "done" || snapshot?.phase === "failed"),
+            Stream.runHead,
+          );
+          assert.equal(yield* headAt(cwd), parent);
+          assert.equal(yield* headAt(worktreePath), reviewed);
+          assert.equal(
+            yield* fs.readFileString(path.join(worktreePath, "node_modules/install-input")),
+            "# review inputs\n",
+          );
+          assert.isFalse(yield* fs.exists(path.join(worktreePath, ".t3/setup-failed")));
+        }).pipe(Effect.provide(launchedHarness.layer));
+      }),
+    ),
+);
+
+it.live("refuses an unavailable exact worktree commit in a real repository", () =>
+  withRealGitRepo(({ cwd, command, harness }) =>
+    Effect.gen(function* () {
+      yield* command(cwd, ["commit", "--allow-empty", "-m", "Available parent"]);
+      const head = "b".repeat(40);
+      const configured = harness({
+        git: {
+          resolveCommit: ({ revision }) =>
+            command(cwd, ["rev-parse", "--verify", `${revision}^{commit}`]).pipe(
+              Effect.map(({ stdout }) => ({ commitSha: stdout.trim() })),
+            ),
+          fetchCommit: () => Effect.succeed({ fetchedFrom: null, remoteNames: [] }),
+        },
+      });
+      const result = yield* ThreadLaunch.ThreadLaunchService.pipe(
+        Effect.flatMap((launches) =>
+          launches.checkWorktreeBase({
+            projectId,
+            workspaceStrategy: { type: "worktree", baseRef: head, exactCommit: true },
+          }),
+        ),
+        Effect.result,
+        Effect.provide(configured.layer),
+      );
+      assert.isTrue(Result.isFailure(result));
+      if (Result.isFailure(result)) {
+        assert.include(result.failure, { _tag: "ThreadLaunchBaseRefError", baseRef: head });
+      }
+      assert.equal(configured.createWorktree.mock.calls.length, 0);
+    }),
+  ),
+);
+
+it.effect("refuses a pinned worktree whose checkout returned a different HEAD before setup", () => {
+  const head = "b".repeat(40);
+  const harness = makeHarness({
+    hasCommit: () => Effect.succeed(true),
+    git: {
+      resolveCommit: ({ revision }) =>
+        Effect.succeed({ commitSha: revision === "HEAD" ? "a".repeat(40) : head }),
+    },
+  });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const launched = yield* launches.launch(
+      launchInput({
+        command: "command:unexpected-worktree-head",
+        thread: "thread:unexpected-worktree-head",
+        message: "Review this revision",
+        workspace: { type: "worktree", baseRef: head, exactCommit: true, branch: "review" },
+      }),
+    );
+    yield* threads.streamStoredEventsFrom({ threadId: launched.threadId }).pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "run.updated" && ["starting", "failed"].includes(event.payload.status),
+      ),
+      Stream.runHead,
+    );
+    const settled = yield* threads.getThreadProjection(launched.threadId);
+    assert.equal(settled.runs[0]?.status, "failed");
+    assert.equal(harness.runSetup.mock.calls.length, 0);
+    assert.isTrue(
+      settled.turnItems.some(
+        (item) => item.type === "command_execution" && item.output?.includes(`expected ${head}`),
+      ),
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
 
 const launchFromBase = (harness: ReturnType<typeof makeHarness>, baseRef: string) =>
   Effect.gen(function* () {
@@ -5161,6 +5325,130 @@ it.effect("attributes worktree branch name generation to the launch run's demand
       });
     }).pipe(Effect.provide(harness.layer));
   }),
+);
+
+it.effect.each([
+  "finishes",
+  "hangs",
+  "leaves a live marker",
+  "has a shared deadline",
+  "runs unpinned",
+] as const)("bounds delegated setup without stopping the action when it %s", (scenario) =>
+  Effect.gen(function* () {
+    const completion = yield* Deferred.make<{ exitCode: number | null; durationMs: number }>();
+    const entered = yield* Deferred.make<void>();
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "delegated-setup-marker-" });
+    const pinned = scenario !== "runs unpinned";
+    const head = "b".repeat(40);
+    let actionInterrupted = false;
+    if (scenario === "leaves a live marker" || scenario === "has a shared deadline") {
+      yield* fs.makeDirectory(path.join(cwd, ".t3"));
+      yield* fs.writeFileString(path.join(cwd, ".t3", setupMarkers.running), `${process.pid}\n`);
+    }
+    const harness = makeHarness({
+      git: { resolveCommit: () => Effect.succeed({ commitSha: head }) },
+      hasCommit: () => Effect.succeed(true),
+      createWorktree: ({ newRefName }) =>
+        Effect.succeed({ worktree: { path: cwd, refName: newRefName ?? "feature" } }),
+      runSetup: () =>
+        Deferred.succeed(entered, undefined).pipe(
+          Effect.as(
+            scenario === "leaves a live marker"
+              ? { status: "no-script" as const }
+              : {
+                  status: "started" as const,
+                  async: true,
+                  scriptId: "setup",
+                  scriptName: "Setup",
+                  scriptCommand: "vp install",
+                  terminalId: "setup",
+                  cwd,
+                  completion: Deferred.await(completion).pipe(
+                    Effect.onInterrupt(() =>
+                      Effect.sync(() => {
+                        actionInterrupted = true;
+                      }),
+                    ),
+                  ),
+                },
+          ),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launched = yield* launches.launch({
+        ...launchInput({
+          command: "command:delegated-setup",
+          thread: "thread:delegated-setup",
+          message: "Review this worktree",
+          workspace: pinned
+            ? { type: "worktree", baseRef: head, exactCommit: true, branch: "review" }
+            : { type: "worktree", baseRef: "main", branch: "review" },
+        }),
+        linkOrigin: { sessionId: "mcp-session:linked", label: "Linked laptop" },
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("environment:linked"),
+          threadId: ThreadId.make("thread:remote-parent"),
+          title: "Remote parent",
+        },
+      });
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust("1 second");
+      const projection = () => threads.getThreadProjection(launched.threadId);
+      if (scenario === "runs unpinned") {
+        yield* TestClock.adjust("11 minutes");
+        assert.isFalse(actionInterrupted, "timeout interrupted the action's completion observer");
+        assert.equal((yield* projection()).runs[0]?.status, "starting");
+        assert.equal(harness.closeTerminal.mock.calls.length, 0);
+        yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
+        return;
+      }
+      assert.equal((yield* projection()).runs[0]?.status, "preparing");
+      if (scenario === "finishes") {
+        yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
+        yield* threads.streamStoredEventsFrom({ threadId: launched.threadId }).pipe(
+          Stream.filter(
+            ({ event }) => event.type === "run.updated" && event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
+        assert.equal((yield* projection()).runs[0]?.status, "starting");
+      } else {
+        if (scenario === "has a shared deadline") {
+          yield* TestClock.adjust("9 minutes");
+          yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
+          yield* TestClock.adjust("2 minutes");
+        } else {
+          yield* TestClock.adjust("11 minutes");
+        }
+        assert.isFalse(actionInterrupted, "timeout interrupted the action's completion observer");
+        assert.equal(harness.closeTerminal.mock.calls.length, 0);
+        if (scenario === "has a shared deadline") {
+          assert.equal((yield* projection()).runs[0]?.status, "failed");
+        } else {
+          yield* threads.streamStoredEventsFrom({ threadId: launched.threadId }).pipe(
+            Stream.filter(
+              ({ event }) => event.type === "run.updated" && event.payload.status === "failed",
+            ),
+            Stream.runHead,
+          );
+        }
+        const failed = yield* projection();
+        assert.equal(failed.runs[0]?.status, "failed");
+        assert.isTrue(
+          failed.turnItems.some(
+            (item) =>
+              item.type === "command_execution" &&
+              item.output?.includes("Worktree setup timed out"),
+          ),
+        );
+        yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
+      }
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect.each([0, 1])("releases an async setup before its completion with exit %s", (exitCode) =>
