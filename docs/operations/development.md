@@ -207,6 +207,7 @@ so `vp i --frozen-lockfile --prefer-offline` and Vite+'s cached typechecks start
 a slot left dirty by a killed holder or whose `vp i` fails is rebuilt cleanly).
 Pre-turn checks never create overflow checkouts.
 While every warm slot is busy they wait in a local first-come, first-served queue backed by OS-released SQLite locks.
+Git-locked checkouts are skipped. If every warm checkout has a Git lock, the pre-turn check reports the paths and lock reasons. Use `git worktree unlock <path>` when that checkout can be used again.
 If the local check passes first, the slot is available while the lander waits on Windows.
 When Windows rejects the candidate first, the lander stops the local work before returning its checkout slot and releasing any turn it holds.
 Once a waiting lander takes a slot, it re-checks its worktree and rebases onto fresh `origin/main` in place if main moved while it waited.

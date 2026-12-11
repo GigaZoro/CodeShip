@@ -111,7 +111,7 @@ test("an unreadable pre-turn Windows plan skips the local check", async () => {
   }
 });
 
-test("a landing recovers a warm checkout left locked by an interrupted add", async () => {
+test("a landing preserves an offline warm checkout with an ambiguous initialization lock", async () => {
   const { root, origin, git, clone, commit } = setup();
   try {
     const lander = clone("lander");
@@ -126,7 +126,11 @@ test("a landing recovers a warm checkout left locked by an interrupted add", asy
       slot.release();
     }
 
-    const result = await land({ cwd: lander, remote: origin, warmLimit: 1, check: () => true });
+    const options = { cwd: lander, remote: origin, check: () => true };
+    await assert.rejects(land({ ...options, warmLimit: 1 }), /locked initializing/);
+    const result = await land({ ...options, warmLimit: 2 });
+    assert.equal(fs.existsSync(directory), false);
+    assert.match(git(lander, "worktree", "list", "--porcelain"), /^locked initializing$/m);
     assert.equal(result.status, "landed");
     assert.equal(git(origin, "rev-parse", "main"), git(lander, "rev-parse", "HEAD"));
   } finally {

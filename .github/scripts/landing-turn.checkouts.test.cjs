@@ -682,3 +682,38 @@ test("refuses a checkout with the reason its declared check policy cannot run it
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("pre-turn queue polls avoid running Git while all warm slots are busy", async () => {
+  const { root, dir } = checkoutFixture();
+  const holder = await acquireCheckoutSlot({ cwd: dir, warmLimit: 1 });
+  const oldTrace = process.env.GIT_TRACE2_EVENT;
+  const trace = path.join(root, "queue-events.jsonl");
+  try {
+    process.env.GIT_TRACE2_EVENT = trace;
+    const controller = new AbortController();
+    let queuedSize;
+    let polls = 0;
+    await assert.rejects(
+      acquireCheckoutSlot({
+        cwd: dir,
+        warmLimit: 1,
+        signal: controller.signal,
+        onWaitStart: () => {
+          queuedSize = fs.statSync(trace).size;
+        },
+        waitSlot: async () => {},
+        onWaitPoll: () => {
+          assert.equal(fs.statSync(trace).size, queuedSize);
+          if (++polls === 3) controller.abort();
+        },
+      }),
+      { name: "AbortError" },
+    );
+    assert.equal(polls, 3);
+  } finally {
+    if (oldTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = oldTrace;
+    holder.release();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
