@@ -34,20 +34,30 @@ fs.rm = function (directory, options, callback) {
   if (typeof directory !== "string" || !path.basename(directory).startsWith(prefix)) {
     return rm.apply(this, arguments);
   }
+  const started = Date.now();
   console.info("[review trace] removing", directory, [...active.values()]);
   return rm.call(this, directory, options, (error) => {
+    if (processTrace && fs.existsSync(processTrace)) {
+      const match = directory.toLowerCase();
+      const matching = fs
+        .readFileSync(processTrace, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line.endsWith("}"))
+        .map((line) => JSON.parse(line))
+        .filter((child) => child.cwd.toLowerCase().startsWith(match));
+      const pending = new Map();
+      for (const child of matching) {
+        if (child.time > started) continue;
+        if (child.event === "spawn") pending.set(child.pid, child);
+        else pending.delete(child.pid);
+      }
+      if (pending.size || error) {
+        console.info("[review trace] process events at removal", started, JSON.stringify(matching));
+      }
+    }
     if (error) {
       console.info("[review trace] rm", Date.now(), error.code, directory, [...active.values()]);
-      if (processTrace && fs.existsSync(processTrace)) {
-        const matching = fs
-          .readFileSync(processTrace, "utf8")
-          .trim()
-          .split("\n")
-          .filter((line) => line.endsWith("}"))
-          .map((line) => JSON.parse(line))
-          .filter((child) => child.cwd.startsWith(directory));
-        console.info("[review trace] related process events", JSON.stringify(matching));
-      }
       if (process.env.REVIEW_HANDLE_TOOL) {
         const handles = childProcess.spawnSync(
           process.env.REVIEW_HANDLE_TOOL,

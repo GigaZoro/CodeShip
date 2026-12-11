@@ -64,6 +64,9 @@ jobs:
       - name: Install
         run: vp install
 
+      - name: Install Chromium for server browser tests
+        run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
+
       - name: Trace assignment-isolated Claude review cleanup
         working-directory: apps/server
         shell: pwsh
@@ -82,4 +85,4 @@ jobs:
           $trace = $trace.Replace([char]92, [char]47)
           $env:REVIEW_PROCESS_TRACE = Join-Path $env:RUNNER_TEMP review-processes.jsonl
           $env:NODE_OPTIONS = "$env:NODE_OPTIONS --require=`"$trace`""
-          vp test run src/mcp/OrchestratorMcpToolkit.integration.test.ts -t "runs an assignment-isolated Claude review" --reporter=verbose
+          vp test run --shard 2/8
