@@ -1,6 +1,10 @@
-// @effect-diagnostics nodeBuiltinImport:off - Exercise the read-only replay queries on a SQLite fixture.
+// @effect-diagnostics nodeBuiltinImport:off - Replay a SQLite fixture and a temporary landing journal.
 import { describe, expect, it } from "vite-plus/test";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import { startLandingRecord } from "../.github/scripts/landing-record.cjs";
 import { readSnapshot, reconcileDaily, recoverHolders } from "./repo-capacity-replay.ts";
 import {
   HOUR_MS,
@@ -311,5 +315,68 @@ describe("repo capacity replay", () => {
       },
       { repo, branch: "topic", head: "remote", startedAt: start, at: start + 5_000 },
     ]);
+  });
+
+  it("replays the current landing writer alongside legacy rows without inferring a full repository", () => {
+    using folder = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "replay-landing-"));
+    let elapsed = 0;
+    const record = startLandingRecord({ now: () => start, clock: () => elapsed });
+    record.note({ branch: "topic", head: "current" });
+    record.measure("waitForTurn", 0);
+    record.measure("underTurnCheck", 100);
+    elapsed = 100;
+    record.write(() => folder.path, "landed");
+    const current = NodeFS.readFileSync(
+      NodePath.join(folder.path, "t3-landing", "landings.jsonl"),
+      "utf8",
+    );
+    const base = {
+      schema: 2,
+      startedAt: startIso,
+      durationMs: 500,
+      branch: "topic",
+      status: "landed",
+    };
+    const lines = [
+      "{truncated",
+      JSON.stringify({ ...base, head: "legacy", schema: 1, phases: {} }),
+      current,
+      JSON.stringify({ ...base, head: "remote", remote: true, phases: { underTurnCheck: 100 } }),
+      JSON.stringify({ ...base, head: "failed", status: "check-failed" }),
+      JSON.stringify({ ...base, head: "invalid", durationMs: -1 }),
+      JSON.stringify({ ...base, head: "unknown", schema: 99 }),
+      JSON.stringify({ ...base, head: "string", schema: "2" }),
+    ];
+    const landings = parseLandings(repo, lines.join("\n"));
+    expect(landings.map((row) => row.head)).toEqual(["legacy", "current", "remote"]);
+    expect(landings[1]).toEqual({
+      repo,
+      branch: "topic",
+      head: "current",
+      startedAt: start,
+      at: start + 100,
+      waitMs: 0,
+      rechecked: true,
+    });
+    const full = skip("full");
+    const evidence: DecisionEvidence = {
+      quota: "available",
+      otherRepos: "full",
+      placement: "no-opening",
+      liveSlots: 3,
+      limit: 3,
+    };
+    const report = replayCapacity({
+      since,
+      until,
+      landings,
+      skips: [full, skip("no-evidence")],
+      evidence: new Map([[skipKey(full), evidence]]),
+    });
+    expect(report).toMatchObject({
+      counts: { trulyFull: 1, unknown: 1 },
+      full: { nextHourLandings: 1, waitSamples: 1, meanWaitForTurnMs: 0 },
+      landings: { landed: 3, rechecked: 1, measuredRechecks: 2, recheckedShare: 0.5 },
+    });
   });
 });

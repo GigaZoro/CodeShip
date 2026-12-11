@@ -1,3 +1,5 @@
+import { isLandingRecordSchema } from "@t3tools/shared/landingMetrics";
+
 export const HOUR_MS = 3_600_000;
 const RETRY_MS = 120_000;
 
@@ -52,7 +54,7 @@ export function parseLandings(repo: string, lines: string) {
   for (const line of lines.split(/\r?\n/)) {
     if (!line.trim()) continue;
     const row = readJson(line);
-    if (row?.schema !== 1 || row.status !== "landed") continue;
+    if (row?.status !== "landed" || !isLandingRecordSchema(row.schema)) continue;
     const startedAt = timestamp(row.startedAt);
     if (
       startedAt === undefined ||

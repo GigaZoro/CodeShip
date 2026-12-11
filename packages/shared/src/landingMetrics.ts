@@ -2,7 +2,7 @@
 /** Bump when a field of `LandingMetrics` changes meaning or goes away; the server and fleet reports parse this shape. */
 export const METRICS_SCHEMA = 1;
 // The record schemas landing-record.cjs has written; 2 names `failedStep` and measures a gate wait of zero.
-const RECORD_SCHEMAS = new Set([1, 2]);
+export const isLandingRecordSchema = (value: unknown) => value === 1 || value === 2;
 
 export const REPORTED_PHASES = [
   "waitForTurn",
@@ -256,7 +256,7 @@ function parseRecord(line: string): LandingRecord | null {
   if (value === null || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   const started = typeof record.startedAt === "string" ? Date.parse(record.startedAt) : NaN;
-  if (!RECORD_SCHEMAS.has(record.schema as number) || !Number.isFinite(started)) return null;
+  if (!isLandingRecordSchema(record.schema) || !Number.isFinite(started)) return null;
   if (typeof record.status !== "string" || !isMs(record.durationMs)) return null;
   const phases =
     record.phases !== null && typeof record.phases === "object"
@@ -267,7 +267,7 @@ function parseRecord(line: string): LandingRecord | null {
         )
       : {};
   return {
-    schema: record.schema as number,
+    schema: record.schema,
     startedMs: started,
     date: new Date(started).toISOString().slice(0, 10),
     status: STATUS_RE.test(record.status) ? record.status : "other",
