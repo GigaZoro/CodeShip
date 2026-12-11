@@ -506,6 +506,11 @@ it.live("reports the offline relay through the link list and forwarded tools", (
       for (const edge of [
         { status: 530, body: "error code: 1033" },
         { status: 502, body: "<html>Bad gateway: canary-secret</html>" },
+        {
+          status: 502,
+          body: '{"error":"upstream unavailable","detail":"canary-secret"}',
+          contentType: "application/json",
+        },
       ]) {
         yield* Ref.set(b.relayError, edge);
         const [failed, listed] = yield* Effect.all([read, list], { concurrency: "unbounded" });

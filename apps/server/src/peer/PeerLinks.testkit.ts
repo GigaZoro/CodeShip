@@ -102,7 +102,9 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     const probes = yield* Ref.make(0);
     const renewalError = yield* Ref.make<AuthMcpTokenError["error"] | undefined>(undefined);
     const asleep = yield* Ref.make(false);
-    const relayError = yield* Ref.make<{ status: number; body: string } | undefined>(undefined);
+    const relayError = yield* Ref.make<
+      { status: number; body: string; contentType?: string } | undefined
+    >(undefined);
     const unanswered = yield* Queue.unbounded<void>();
     const wake = yield* Deferred.make<void>();
     const contacts = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
@@ -122,7 +124,10 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
           const request = yield* HttpServerRequest.HttpServerRequest;
           const edge = yield* Ref.get(relayError);
           if (edge !== undefined)
-            return HttpServerResponse.text(edge.body, { status: edge.status });
+            return HttpServerResponse.text(edge.body, {
+              status: edge.status,
+              contentType: edge.contentType,
+            });
           if (request.url === "/oauth/mcp/token") {
             const error = yield* Ref.get(renewalError);
             if (

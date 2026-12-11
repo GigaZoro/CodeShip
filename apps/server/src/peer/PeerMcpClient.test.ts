@@ -122,6 +122,13 @@ it.effect.each([
     executed: "no",
   },
   {
+    name: "initialize 500 with a CodeShip error",
+    status: 500,
+    body: '{"_tag":"EnvironmentHttpInternalServerError","message":"Unavailable"}',
+    code: "no_answer",
+    executed: "no",
+  },
+  {
     name: "same-version multi-event framing",
     sse: true,
     body: 'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\ndata: {truncated\n\n',
@@ -166,7 +173,10 @@ it.effect.each([
         methods.push(method);
         const response =
           method === "initialize"
-            ? new Response("", { status: status ?? 200, headers: { "mcp-session-id": "s" } })
+            ? new Response(status === undefined ? "" : body, {
+                status: status ?? 200,
+                headers: { "mcp-session-id": "s", "content-type": "application/json" },
+              })
             : method === "notifications/initialized"
               ? new Response("", { status: 202 })
               : new Response(body, {

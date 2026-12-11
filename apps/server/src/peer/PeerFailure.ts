@@ -2,6 +2,7 @@ import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp"
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
@@ -118,24 +119,49 @@ export const peerVersionSkewMessage = (peer: {
 export const PEER_OFFLINE_MESSAGE =
   "The peer is offline: the relay has no connected origin. Bring the machine or its T3.CodeShip app back online.";
 
+const EDGE_BODY_PREFIX_BYTES = 1024;
+
+const decodeCodeShipErrorFrame = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Union([
+      Schema.Struct({ jsonrpc: Schema.Literal("2.0") }),
+      Schema.Struct({
+        _tag: Schema.Literals([
+          "EnvironmentInternalError",
+          "EnvironmentHttpInternalServerError",
+          "OrchestratorMcpFailure",
+        ]),
+      }),
+    ]),
+  ),
+);
+
 export const isPeerRelayFailure = (
   response: HttpClientResponse.HttpClientResponse,
 ): Effect.Effect<boolean> => {
   if (response.status < 500) return Effect.succeed(false);
   if (response.status === 530) return Effect.succeed(true);
-  // Inspect a prefix only. The gateway's body and headers can contain arbitrary strings.
-  return Stream.runHead(response.stream).pipe(
+  // Inspect a bounded prefix even if the gateway splits it across chunks. Echo none of it.
+  return response.stream.pipe(
+    Stream.scan(
+      () => Buffer.alloc(0),
+      (prefix, chunk) =>
+        Buffer.concat([prefix, chunk.subarray(0, EDGE_BODY_PREFIX_BYTES - prefix.length)]),
+    ),
+    Stream.takeUntil((prefix) => prefix.length === EDGE_BODY_PREFIX_BYTES),
+    Stream.runLast,
     Effect.map(
-      Option.match({
-        onNone: () => false,
-        onSome: (chunk) => {
-          const prefix = new TextDecoder().decode(chunk.subarray(0, 256)).trimStart();
-          const type = response.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
-          return (
-            /^error code:\s*1033\b/i.test(prefix) ||
-            (prefix.length > 0 && type !== "application/json" && type !== "text/event-stream")
-          );
-        },
+      Option.exists((prefix) => {
+        const text = prefix.toString("utf8").trim();
+        if (text.length === 0) return false;
+        const frames = text.startsWith("{")
+          ? [text]
+          : text
+              .split(/\r\n|\r|\n/u)
+              .flatMap((line) =>
+                line.startsWith("data:") ? [line.slice("data:".length).trim()] : [],
+              );
+        return !frames.some((frame) => Option.isSome(decodeCodeShipErrorFrame(frame)));
       }),
     ),
     Effect.orElseSucceed(() => false),
