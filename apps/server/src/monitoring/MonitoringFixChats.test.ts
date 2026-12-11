@@ -40,6 +40,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ManualStepChats from "../threadPage/ManualStepChats.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as MonitoringFixChats from "./MonitoringFixChats.ts";
+import * as IncidentFixes from "./IncidentFixes.ts";
 import * as Monitoring from "./MonitoringService.ts";
 import { ANALYZER_VERSION } from "./ThreadAnalyzer.ts";
 
@@ -167,6 +168,7 @@ const layerFor = (
   { launches, prepared }: Seen,
 ) =>
   Layer.merge(MonitoringFixChats.layer, ManualStepChats.layer).pipe(
+    Layer.provideMerge(IncidentFixes.layer),
     Layer.provide(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(testEnvId),
@@ -313,6 +315,50 @@ const start = (setup: Setup, request: MonitoringFixChatInput = input) =>
   });
 
 describe("MonitoringFixChats", () => {
+  it.effect("the Monitoring button recovers the incident recorded for the selected evidence", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {
+        launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+        prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+      };
+      const incidentFix = {
+        environmentId: testEnvId,
+        incidentId: 9688,
+        disposition: "code" as const,
+        reproduced: true,
+      };
+      yield* Effect.gen(function* () {
+        const claims = yield* IncidentFixes.IncidentFixes;
+        const service = yield* MonitoringFixChats.MonitoringFixChats;
+        yield* claims.recordOccurrence({
+          incidentFix,
+          projectId: app,
+          threadId: input.threadIds[0]!,
+          code: input.code,
+          receiptId: "receipt-1",
+          observedAt: "1970-01-01T00:00:00.000Z",
+        });
+        const pending = yield* claims
+          .withClaim(incidentFix, app, (claim) =>
+            Effect.fail({ commandId: claim.commandId, firstMessageId: claim.firstMessageId }),
+          )
+          .pipe(Effect.flip);
+        if (!("commandId" in pending)) return yield* pending;
+        yield* service.start({ ...input, projectId: app });
+        const launches = yield* Ref.get(seen.launches);
+        expect(launches).toHaveLength(1);
+        expect(launches[0]).toMatchObject({
+          commandId: pending.commandId,
+          initialMessage: { messageId: pending.firstMessageId },
+        });
+      }).pipe(
+        Effect.provide(
+          layerFor({ existingProjects: [projectRecord(app, "App")] }, seen).pipe(Layer.orDie),
+        ),
+      );
+    }),
+  );
+
   it.effect("starts a chat that lists every chat with the weak point, most time lost first", () =>
     Effect.gen(function* () {
       const { result, launches } = yield* start({

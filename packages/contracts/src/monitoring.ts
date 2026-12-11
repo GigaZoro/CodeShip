@@ -2,9 +2,11 @@ import * as Schema from "effect/Schema";
 
 import {
   CommandId,
+  EnvironmentId,
   ForwardCompatibleArray,
   IsoDateTime,
   NonNegativeInt,
+  PositiveInt,
   ProjectId,
   RunId,
   ThreadId,
@@ -645,6 +647,25 @@ export const MonitoringFixOutcomeResult = Schema.Struct({
 });
 export type MonitoringFixOutcomeResult = typeof MonitoringFixOutcomeResult.Type;
 
+export const IncidentFixRequest = Schema.Struct({
+  incidentId: PositiveInt,
+  environmentId: EnvironmentId,
+  disposition: Schema.Literals(["code", "tracking"]),
+  lastSeenAt: Schema.optional(IsoDateTime),
+  reproduced: Schema.optional(Schema.Boolean),
+});
+export type IncidentFixRequest = typeof IncidentFixRequest.Type;
+
+export const IncidentOccurrence = Schema.Struct({
+  incidentFix: IncidentFixRequest,
+  projectId: ProjectId,
+  threadId: ThreadId,
+  code: MonitoringFindingCode,
+  receiptId: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+  observedAt: IsoDateTime,
+});
+export type IncidentOccurrence = typeof IncidentOccurrence.Type;
+
 /**
  * Starts a chat that traces one weak point to its root cause and fixes it. The chats are this
  * environment's; the server reads their analyses, so the chat sees what Monitoring saw.
@@ -652,6 +673,7 @@ export type MonitoringFixOutcomeResult = typeof MonitoringFixOutcomeResult.Type;
 const fixChatFields = {
   /** A retry with this id opens the fix chat that the first attempt started. */
   commandId: CommandId,
+  incidentFix: Schema.optional(IncidentFixRequest),
   /** Where the user asked; absent means web. */
   creationSource: Schema.optional(Schema.Literals(["web", "mobile"])),
   code: MonitoringFindingCode,

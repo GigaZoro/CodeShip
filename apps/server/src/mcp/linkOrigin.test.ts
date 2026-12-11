@@ -55,6 +55,7 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
+import * as IncidentFixes from "../monitoring/IncidentFixes.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
@@ -140,6 +141,7 @@ const layerTools = Layer.mergeAll(
   Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provide(layerLaunches),
+  Layer.provide(Layer.mock(IncidentFixes.IncidentFixes)({})),
   Layer.provideMerge(SettlementRequests.layer),
   Layer.provideMerge(AuthSessions.layer),
   Layer.provide(NodeCrypto.layer),

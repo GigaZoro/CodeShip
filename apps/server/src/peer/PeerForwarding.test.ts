@@ -43,6 +43,7 @@ import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as IncidentFixes from "../monitoring/IncidentFixes.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { liveThreadShell, threadRecordsFromShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
@@ -279,7 +280,7 @@ const serveBox = (
       Layer.provide(NodeCrypto.layer),
       Layer.provide(threads),
       Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
-      Layer.provide(boxLaunches(seen)),
+      Layer.provide(Layer.merge(boxLaunches(seen), Layer.mock(IncidentFixes.IncidentFixes)({}))),
       Layer.provide(
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
       ),
@@ -349,6 +350,7 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
     Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
+    Layer.provide(Layer.mock(IncidentFixes.IncidentFixes)({})),
     Layer.provide(
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
     ),

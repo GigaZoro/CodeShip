@@ -13,5 +13,10 @@
     "linux": "81e3919c82b7373b3df91aedc2a109c5a733c4fd583434ede07145976cecaab2",
     "darwin": "81e3919c82b7373b3df91aedc2a109c5a733c4fd583434ede07145976cecaab2",
     "win32": "fdf8c215f302d5ca24682c597a85869623a64093ec25a022750844c1f6b02e0b"
+  },
+  {
+    "linux": "da3ccf8daa2e85436bfbce8a8cfd59946adcb272f034cf25c5f5236a100aae38",
+    "darwin": "da3ccf8daa2e85436bfbce8a8cfd59946adcb272f034cf25c5f5236a100aae38",
+    "win32": "dcc41f749f93ba1f11cd23651024894ceb10d1ed4b27774ba887a6bb87bca7ff"
   }
 ]

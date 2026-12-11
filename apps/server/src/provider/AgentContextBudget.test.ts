@@ -73,11 +73,13 @@ import { ProviderMcp } from "./ProviderMcp.ts";
 import { EnvironmentThemeService } from "../environmentTheme.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
+import { IncidentFixes } from "../monitoring/IncidentFixes.ts";
 import catalogRevisions from "./mcpToolCatalogRevisions.json" with { type: "json" };
 import publishedInputs from "./mcpToolInputContracts.json" with { type: "json" };
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
+  Layer.mock(IncidentFixes)({}),
   Layer.mock(AccountRouting)({}),
   Layer.mock(AnalyticsService)({}),
   Layer.mock(AssetSigner)({}),

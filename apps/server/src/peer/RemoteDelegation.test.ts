@@ -57,6 +57,7 @@ import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { resultFingerprint } from "../orchestration-v2/taskResultReadEvidence.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as IncidentFixes from "../monitoring/IncidentFixes.ts";
 import * as ProjectHandlers from "../mcp/toolkits/project/handlers.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
@@ -854,7 +855,7 @@ const boxToolkitLayer = (
     Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
     Layer.provide(NodeCrypto.layer),
     Layer.provide(layerBoxThreads),
-    Layer.provide(layerBoxLaunches),
+    Layer.provide(Layer.merge(layerBoxLaunches, Layer.mock(IncidentFixes.IncidentFixes)({}))),
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),

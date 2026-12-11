@@ -128,6 +128,7 @@ import * as SharedSettingsPull from "./sharedSettings/SharedSettingsPull.ts";
 import * as LaunchJournal from "./scheduledTasks/LaunchJournal.ts";
 import * as LinkedScheduledTasks from "./scheduledTasks/LinkedScheduledTasks.ts";
 import * as MonitoringFixChats from "./monitoring/MonitoringFixChats.ts";
+import * as IncidentFixes from "./monitoring/IncidentFixes.ts";
 import * as MonitoringService from "./monitoring/MonitoringService.ts";
 import * as ScheduledTaskStats from "./scheduledTasks/ScheduledTaskStats.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
@@ -1248,6 +1249,7 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(layerPullRequestService),
     Layer.provide(layerThreadIssueService),
     Layer.provide(layerIssueService),
+    Layer.provide(IncidentFixes.layer),
     // The same activity instance RunExecutionService reports to, by layer memoization.
     Layer.provide(
       ServerBrowser.layer.pipe(

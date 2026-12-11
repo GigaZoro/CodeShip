@@ -1,6 +1,14 @@
-import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  NodeId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import { GitCommandError } from "@t3tools/contracts/git";
+import type { IncidentFixRequest, MonitoringThreadSummary } from "@t3tools/contracts/monitoring";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2AppThread,
@@ -38,6 +46,7 @@ import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -47,6 +56,12 @@ import * as AccountRouting from "../../../orchestration-v2/AccountRouting.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
+import * as IncidentFixes from "../../../monitoring/IncidentFixes.ts";
+import * as MonitoringFixChats from "../../../monitoring/MonitoringFixChats.ts";
+import * as Monitoring from "../../../monitoring/MonitoringService.ts";
+import * as T3ProjectFileLoader from "../../../project/T3ProjectFileLoader.ts";
+import * as Sqlite from "../../../persistence/Sqlite.ts";
+import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import { originalDemandId } from "../../../orchestration-v2/demandId.ts";
 import * as ServerConfig from "../../../config.ts";
@@ -153,7 +168,8 @@ const clientLaunchHarness = (input: {
   }>;
   /** The caller's runs, and the commands the launch dispatched on it. */
   readonly callerRuns?: ReadonlyArray<
-    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "rootNodeId">
+    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "rootNodeId"> &
+      Partial<Pick<OrchestrationV2Run, "modelSelection">>
   >;
   readonly dispatched?: Array<OrchestrationV2ServerCommand>;
   /** Projection reads beyond usage limits, such as the ones the user exemption makes. */
@@ -185,6 +201,7 @@ const clientLaunchHarness = (input: {
     return input.launchShell?.(shell, read) ?? shell;
   };
   const layerDependencies = Layer.mergeAll(
+    Layer.mock(IncidentFixes.IncidentFixes)({}),
     ProviderAdapterRegistry.layerFromAdapters([]),
     ServerSettings.layerTest({
       fallbackModelSelection: input.fallbackModel ?? null,
@@ -1306,6 +1323,176 @@ it.effect("a launch reusing a clientRequestId with a different message is refuse
     expect(JSON.stringify(refused?.result)).toContain("clientRequestId-reused");
     expect(launched).toHaveLength(1);
   }),
+);
+
+it.effect(
+  "the starter, Chat Doctor and Monitoring share one worker while receipts arrive (AB#9688)",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const openingLaunched = yield* Deferred.make<void>();
+      const releaseOpening = yield* Deferred.make<void>();
+      const runId = RunId.make("incident-run");
+      const run = {
+        id: runId,
+        status: "running" as OrchestrationV2Run["status"],
+        ordinal: 1,
+        rootNodeId: null,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus",
+        },
+      };
+      const { projectId, dependencies: base } = clientLaunchHarness({
+        runtimeModeCeiling: "auto",
+        launched,
+        callerRuns: [run],
+        launchShell: (shell) => ({ ...shell, activeRunId: runId }),
+        onLaunch: () =>
+          Deferred.succeed(openingLaunched, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseOpening)),
+          ),
+      });
+      const environmentId = EnvironmentId.make("env-local");
+      const incidentFix = { incidentId: 9688, environmentId, disposition: "code" as const };
+      const tracking = { ...incidentFix, incidentId: 9689, disposition: "tracking" as const };
+      const evidence = ThreadId.make("evidence");
+      const trackingEvidence = ThreadId.make("tracking");
+      const code = "run_failures" as const;
+      const fixtures = Layer.mergeAll(
+        base,
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(environmentId),
+        }),
+        Layer.mock(T3ProjectFileLoader.T3ProjectFileLoader)({ load: () => Effect.succeedNone }),
+        Layer.mock(Monitoring.MonitoringService)({
+          summaries: (ids) =>
+            Effect.succeed(
+              ids.map(
+                (threadId) =>
+                  ({
+                    threadId,
+                    projectId,
+                    title: "Evidence",
+                    findings: [{ code, count: 1, wastedMs: 1, detail: null }],
+                  }) as unknown as MonitoringThreadSummary,
+              ),
+            ),
+        }),
+        Sqlite.layerMemory,
+      );
+      const incidentFixes = IncidentFixes.layer.pipe(
+        Layer.provide(
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            resolveCommit: () => Effect.succeed({ commitSha: "main-fix-base" }),
+          }),
+        ),
+        Layer.provide(fixtures),
+        Layer.orDie,
+      );
+      const dependencies = Layer.merge(fixtures, incidentFixes);
+      const provided = yield* Layer.build(dependencies);
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+      );
+      const monitor = yield* MonitoringFixChats.MonitoringFixChats.pipe(
+        Effect.provide(MonitoringFixChats.layer),
+        Effect.provide(provided),
+      );
+      type Selection = Pick<IncidentFixRequest, "incidentId" | "environmentId" | "disposition">;
+      const record = (index: number, entry: Selection = incidentFix, threadId = evidence) =>
+        toolkit
+          .handle("t3_incident_record_occurrence", {
+            incidentFix: entry,
+            projectId,
+            threadId,
+            code,
+            receiptId: `receipt-${index}`,
+            observedAt: "1970-01-01T00:00:00.000Z",
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provide(provided),
+            Effect.tap((replies) =>
+              Effect.sync(() => {
+                expect(replies.at(-1)).toMatchObject({
+                  isFailure: false,
+                  result: { recorded: true },
+                });
+              }),
+            ),
+          );
+      const fix = (message: string, entry: Selection = incidentFix) =>
+        toolkit
+          .handle("t3_incident_fix_launch", {
+            incidentFix: entry,
+            title: "Fix incident",
+            projectId,
+            message,
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provide(provided),
+            Effect.map((replies) => replies.at(-1)),
+          );
+      const fromMonitoring = (threadId: ThreadId) =>
+        monitor.start({
+          projectId,
+          code,
+          threadIds: [threadId],
+          commandId: CommandId.make("button"),
+          creationSource: "web",
+        });
+      yield* record(0);
+      yield* record(0, tracking, trackingEvidence);
+
+      const starter = yield* fix("Starter").pipe(Effect.forkChild);
+      yield* Deferred.await(openingLaunched);
+      const doctor = yield* fix("Chat Doctor").pipe(Effect.forkChild);
+      const monitoring = yield* fromMonitoring(evidence).pipe(Effect.forkChild);
+      yield* Effect.forEach(
+        Array.from({ length: 20 }, (_, index) => index),
+        (index) => record(index),
+        {
+          concurrency: "unbounded",
+        },
+      );
+      yield* Deferred.succeed(releaseOpening, undefined);
+      const results = [yield* Fiber.join(starter), yield* Fiber.join(doctor)];
+      expect(launched).toHaveLength(1);
+      expect(yield* Fiber.join(monitoring)).toMatchObject({ threadId: launched[0]?.threadId });
+      for (const result of results) {
+        expect(result).toMatchObject({
+          isFailure: false,
+          result: { threadId: launched[0]?.threadId },
+        });
+      }
+      const sql = yield* SqlClient.SqlClient.pipe(Effect.provide(provided));
+      expect(
+        yield* sql`
+      SELECT COUNT(*) AS count FROM monitoring_incident_occurrences WHERE incident_id = ${incidentFix.incidentId}
+    `,
+      ).toEqual([{ count: 20 }]);
+      // The recorded tracking disposition also wins over a later caller that asks for a code fix.
+      expect(yield* fix("Try tracking", { ...tracking, disposition: "code" })).toMatchObject({
+        isFailure: true,
+      });
+      expect(yield* fromMonitoring(trackingEvidence).pipe(Effect.flip)).toMatchObject({
+        reason: "launch-failed",
+      });
+      expect(launched).toHaveLength(1);
+
+      run.status = "failed";
+      expect(yield* fix("Second cycle")).toMatchObject({ isFailure: false });
+      expect(launched).toHaveLength(2);
+      expect(yield* fix("Third cycle")).toMatchObject({
+        isFailure: true,
+        result: { message: expect.stringContaining("Blocked-Needs-Human") },
+      });
+      expect(launched).toHaveLength(2);
+    }),
 );
 
 it.effect("a launch naming the work of an open thread returns that thread", () =>

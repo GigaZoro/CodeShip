@@ -45,6 +45,7 @@ export const MAX_WAIT_TIMEOUT_MS = 45_000;
 const TOOL_REQUEST_DEADLINES: Readonly<Record<string, Duration.Duration>> = {
   // Worktree preparation is asynchronous, but preflighting a base can fetch and retry a ref lock.
   t3_thread_launch: Duration.seconds(90),
+  t3_incident_fix_launch: Duration.seconds(90),
   // A page can carry up to 100 items of 50,000 characters plus metadata and MCP encoding.
   t3_thread_read: Duration.minutes(2),
   // The synchronous clone can try both SSH and HTTPS, with up to 120 s per attempt.

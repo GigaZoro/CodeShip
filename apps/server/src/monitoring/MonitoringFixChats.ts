@@ -37,10 +37,12 @@ import {
   type StartChatAsUserResult,
 } from "../orchestration-v2/startChatAsUser.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as Monitoring from "./MonitoringService.ts";
 import { computeFixOutcome } from "./MonitoringFixOutcome.ts";
+import * as IncidentFixes from "./IncidentFixes.ts";
 import {
   ANALYZER_VERSION,
   APPROVAL_WAIT_MS,
@@ -314,6 +316,8 @@ const make = Effect.gen(function* () {
   const projects = yield* Project.ProjectService;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const threadLaunch = yield* ThreadLaunch.ThreadLaunchService;
+  const incidents = yield* IncidentFixes.IncidentFixes;
   const startChatAsUser = yield* makeStartChatAsUser;
   const resumeChatAsUser = yield* makeResumeChatAsUser;
 
@@ -361,24 +365,46 @@ const make = Effect.gen(function* () {
     `.pipe(Effect.mapError(() => failure("launch-failed", "Could not record the fix chat.")));
   });
 
-  const start: MonitoringFixChats["Service"]["start"] = Effect.fn("MonitoringFixChats.start")(
-    function* (input) {
-      const commandId = CommandId.make(`monitoring-fix:${input.commandId}`);
-      const firstMessageId = MessageId.make(`monitoring-fix-message:${input.commandId}`);
+  const loadView = Effect.fn("MonitoringFixChats.loadView")(
+    (input: Extract<MonitoringFixChatInput, { view: unknown }>) =>
+      monitoring
+        .findingScope({ ...input.view, findingCode: input.code })
+        .pipe(Effect.mapError((error) => failure("launch-failed", error.message))),
+  );
+  type ViewEvidence = Effect.Success<ReturnType<typeof loadView>>;
+
+  const startWeakPoint = Effect.fn("MonitoringFixChats.startWeakPoint")(
+    function* (
+      input: MonitoringFixChatInput,
+      claim: IncidentFixes.IncidentFixClaim | undefined,
+      viewEvidence: ViewEvidence | undefined,
+    ) {
+      const commandId = claim?.commandId ?? CommandId.make(`monitoring-fix:${input.commandId}`);
+      const firstMessageId =
+        claim?.firstMessageId ?? MessageId.make(`monitoring-fix-message:${input.commandId}`);
       const threadId = ThreadId.make(commandId);
       const scope: MonitoringFixChatScope =
         "view" in input ? { view: input.view } : { threadIds: [...new Set(input.threadIds)] };
-      const shell = yield* threads
-        .getThreadShell(threadId)
-        .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the chat.")));
+      const shell =
+        claim !== undefined
+          ? claim.thread
+          : yield* threads
+              .getThreadShell(threadId)
+              .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the chat.")));
       const started = shell === null || shell.deletedAt !== null ? null : shell;
       // A retry of a start whose answer was lost opens its chat once the first message, sent as
       // the user, went in, even after its chats were analyzed again. Before that the chat has
       // nothing to work from, so the start goes on and the launch sends the message.
-      if (started !== null && started.latestUserMessageAt !== null) {
-        const resumed = yield* resumeChatAsUser({ commandId, firstMessageId }).pipe(
-          Effect.mapError((error) => failure(error.reason, error.detail)),
-        );
+      if (started !== null && (claim?.run != null || started.latestUserMessageAt !== null)) {
+        const resumed =
+          claim?.run != null
+            ? { threadId, resumed: true as const }
+            : yield* resumeChatAsUser({ commandId, firstMessageId }).pipe(
+                Effect.mapError((error) => failure(error.reason, error.detail)),
+              );
+        if (claim?.run?.status === "preparing") {
+          yield* threadLaunch.prepareRun({ commandId, threadId, runId: claim.run.id });
+        }
         const now = DateTime.formatIso(yield* DateTime.now);
         yield* recordFixChat({
           threadId: resumed.threadId,
@@ -392,9 +418,7 @@ const make = Effect.gen(function* () {
       let chats: ReadonlyArray<MonitoringThreadSummary>;
       let viewSnapshot: MonitoringFixChatSnapshot | null = null;
       if ("view" in input) {
-        const scoped = yield* monitoring
-          .findingScope({ ...input.view, findingCode: input.code })
-          .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
+        const scoped = viewEvidence ?? (yield* loadView(input));
         chats = scoped.examples;
         viewSnapshot = {
           hitChats: scoped.hitChats,
@@ -449,8 +473,10 @@ const make = Effect.gen(function* () {
       // The client picked the project that lost the most time, where the cause most likely
       // lives; the chat can still reach the others.
       const projectId =
-        started?.projectId ??
-        (projectTitles.has(input.projectId) ? input.projectId : yield* scratchProject);
+        claim !== undefined
+          ? input.projectId
+          : (started?.projectId ??
+            (projectTitles.has(input.projectId) ? input.projectId : yield* scratchProject));
       const launched = yield* startChatAsUser({
         commandId,
         firstMessageId,
@@ -480,7 +506,7 @@ const make = Effect.gen(function* () {
       });
       return launched;
     },
-    (effect, input) =>
+    (effect, input, _claim, _viewEvidence) =>
       effect.pipe(
         Effect.tapError((error) =>
           Effect.logWarning("Monitoring fix chat was not started", {
@@ -489,6 +515,35 @@ const make = Effect.gen(function* () {
           }),
         ),
       ),
+  );
+
+  const start: MonitoringFixChats["Service"]["start"] = Effect.fn("MonitoringFixChats.start")(
+    function* (input) {
+      const viewEvidence = "view" in input ? yield* loadView(input) : undefined;
+      const threadIds =
+        "threadIds" in input
+          ? input.threadIds
+          : (viewEvidence?.examples.map(({ threadId }) => threadId) ?? []);
+      const canonical = yield* incidents
+        .fromEvidence(threadIds, input.code)
+        .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
+      const incidentFix = canonical?.incidentFix ?? input.incidentFix;
+      return incidentFix === undefined
+        ? yield* startWeakPoint(input, undefined, viewEvidence)
+        : yield* incidents
+            .withClaim(incidentFix, canonical?.projectId ?? input.projectId, (claim) =>
+              startWeakPoint(
+                { ...input, projectId: canonical?.projectId ?? input.projectId },
+                claim,
+                viewEvidence,
+              ),
+            )
+            .pipe(
+              Effect.catchTags({
+                IncidentFixError: (error) => Effect.fail(failure("launch-failed", error.message)),
+              }),
+            );
+    },
   );
 
   const list: MonitoringFixChats["Service"]["list"] = Effect.fn("MonitoringFixChats.list")(

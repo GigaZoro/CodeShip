@@ -39,6 +39,7 @@ import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
+import * as IncidentFixes from "../../../monitoring/IncidentFixes.ts";
 import * as MachinePlacement from "../../../peer/MachinePlacement.ts";
 import * as RepoCapTuner from "../../../peer/RepoCapTuner.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
@@ -548,10 +549,13 @@ const withSavedProjectSettingsAfterCreate = withSavedProjectSettings.pipe(
   Effect.orElseSucceed(() => (project: ProjectRecord) => project),
 );
 
-export const layer = McpToolAccess.toLayer(ProjectToolkit, {
-  t3_thread_launch: McpToolAccess.startsThreads(
-    (input) => input,
-    (input, { runtimeMode, interactionMode, linkOrigin }) => {
+const launchThread =
+  ({ runtimeMode, interactionMode, linkOrigin }: McpToolAccess.StartedModes) =>
+  (
+    input: typeof ProjectToolkit.tools.t3_thread_launch.parametersSchema.Type,
+    claim?: IncidentFixes.IncidentFixClaim,
+  ) =>
+    Effect.suspend(() => {
       let releaseHere: ((failure: OrchestratorMcpFailure) => Effect.Effect<void>) | undefined;
       const launch = Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
@@ -561,9 +565,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // from the caller and the key, and the launch service replays a
         // command it already accepted.
         const commandId =
-          input.clientRequestId === undefined
+          claim?.commandId ??
+          (input.clientRequestId === undefined
             ? yield* newCommandId()
-            : yield* launchCommandId(scope.requestNamespace, input.clientRequestId);
+            : yield* launchCommandId(scope.requestNamespace, input.clientRequestId));
         // Only a link's own session launches its agent's delegated task, and only that launch may
         // set the fields that come with it; an agent in a thread the link started may not.
         const delegatedFrom =
@@ -584,7 +589,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             code: "invalid_request",
             message: "A route preview does not accept a prompt.",
           });
-        const messageId = MessageId.make(commandId);
+        const messageId = claim?.firstMessageId ?? MessageId.make(commandId);
         const attachments = input.attachments ?? [];
         if (input.generateTitle === true && !input.message?.trim() && attachments.length === 0)
           return yield* new OrchestratorMcpFailure({
@@ -635,11 +640,27 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // with and skips the checks only a new launch needs, which the project
         // may no longer pass, such as a base branch deleted since.
         const launched =
-          input.clientRequestId === undefined
-            ? null
-            : yield* context.threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+          claim !== undefined
+            ? claim.thread
+            : input.clientRequestId === undefined
+              ? null
+              : yield* context.threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
         const limits = { runtimeMode, interactionMode };
         if (launched !== null) yield* checkKeyedLaunchTarget(context, limits, projectId, launched);
+        if (claim?.run != null && launched !== null) {
+          if (claim.run.status === "preparing") {
+            const threadLaunch = yield* ThreadLaunch.ThreadLaunchService;
+            yield* threadLaunch.prepareRun({ commandId, threadId, runId: claim.run.id });
+          }
+          return {
+            threadId,
+            link: McpInvocationContext.threadLinkFor(scope, threadId),
+            projectId,
+            modelSelection: claim.run.modelSelection,
+            runId: claim.run.id,
+            status: claim.run.status,
+          };
+        }
         if (launched !== null && input.message !== undefined) {
           const earlier = (yield* context.threads
             .getMessagesById(threadId, [messageId])
@@ -975,7 +996,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           });
         // A scoped launch stays here, where the next launch with its key can find it.
         const placement =
-          replaying || delegatedFrom !== undefined || input.scopeKey !== undefined
+          replaying ||
+          claim !== undefined ||
+          delegatedFrom !== undefined ||
+          input.scopeKey !== undefined
             ? undefined
             : yield* placeLaunch({
                 scope,
@@ -1224,7 +1248,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               });
         const thread = result.projection.thread;
         // A concurrent request can accept the key after the shell lookup.
-        if (input.clientRequestId !== undefined)
+        if (claim !== undefined || input.clientRequestId !== undefined)
           yield* checkKeyedLaunchTarget(context, limits, projectId, thread);
         const run = result.projection.runs.find((run) => run.userMessageId === messageId);
         if (caller !== undefined && thread.launchedFrom?.threadId === caller.id)
@@ -1246,6 +1270,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       const launchOnce = launch.pipe(
         Effect.tapError((failure) => releaseHere?.(failure) ?? Effect.void),
       );
+      if (claim !== undefined) return launchOnce;
       if (input.scopeKey !== undefined) return scopedLaunchGate(input.scopeKey, launchOnce);
       const { clientRequestId } = input;
       return clientRequestId === undefined
@@ -1255,9 +1280,54 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               keyedLaunchGate(`${scope.requestNamespace}\0${clientRequestId}`, launchOnce),
             ),
           );
-    },
-    // The launched thread carries the caller's link, if it has one.
+    });
+
+export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+  t3_thread_launch: McpToolAccess.startsThreads(
+    (input) => input,
+    (input, modes) => launchThread(modes)(input),
     "stamped",
+  ),
+  t3_incident_fix_launch: McpToolAccess.startsThreads(
+    (input) => input,
+    ({ incidentFix, ...input }, modes) =>
+      Effect.gen(function* () {
+        const incidents = yield* IncidentFixes.IncidentFixes;
+        return yield* incidents
+          .withClaim(incidentFix, input.projectId, (claim) => launchThread(modes)(input, claim))
+          .pipe(
+            Effect.catchTags({
+              IncidentFixError: (error) =>
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code:
+                      error.reason === "unavailable" ? "orchestration_error" : "invalid_request",
+                    message: error.message,
+                  }),
+                ),
+            }),
+          );
+      }),
+    "stamped",
+  ),
+  t3_incident_record_occurrence: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const incidents = yield* IncidentFixes.IncidentFixes;
+        yield* incidents.recordOccurrence(input).pipe(
+          Effect.catchTags({
+            IncidentFixError: (error) =>
+              Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: error.reason === "unavailable" ? "orchestration_error" : "invalid_request",
+                  message: error.message,
+                }),
+              ),
+          }),
+        );
+        return { recorded: true as const };
+      }),
+    { linkedCallers: "allowed" },
   ),
   t3_project_list: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
