@@ -45,27 +45,55 @@ function someShellStep(
   return tokens.length > 0 && matches(tokens);
 }
 
-const PROTECTED_NAME =
-  /(?<![\w.:-])(?:landing-turn\.cjs|check-changed\.ts|upstream-sync\.ts|check:changed)(?![\w.:-])/i;
+const CHANGED_FILES_CHECK_NAME = /check-changed|check:changed(?![\w:-])/i;
+const PROTECTED_NAME = new RegExp(
+  `landing-turn|upstream-sync|${CHANGED_FILES_CHECK_NAME.source}`,
+  "i",
+);
 const LAND_COMMAND_PATTERN =
   /(?<![\w.:-])landing-turn\.cjs\s+(?:land|land-rebased|push)(?=[\s;&|)`]|$)/i;
-const FILE_READERS = /^(?:cat|head|tail|rg|grep|sed|git|wc|ls|diff|get-content|printf)$/i;
+const FILE_READERS = /^(?:cat|head|tail|grep|wc|ls|diff|get-content)$/i;
 const TEST_FILE = /(?:^|[/\\])[^/\\]+\.test\.[a-z\d]+$/i;
+const SED_PRINT_SCRIPT = /^(?:\d+|\$)(?:,(?:\d+|\$))?p$/;
+
+function isSedPrint(args: ReadonlyArray<string>): boolean {
+  if (args[0] !== "-n") return false;
+  let index = 1;
+  if (args[index] === "-e") {
+    while (args[index] === "-e" && SED_PRINT_SCRIPT.test(args[index + 1] ?? "")) index += 2;
+    if (index === 1) return false;
+  } else {
+    if (!SED_PRINT_SCRIPT.test(args[index] ?? "")) return false;
+    index += 1;
+  }
+  return args[index] === "--" || args.slice(index).every((arg) => !arg.startsWith("-"));
+}
 
 function isFileReadOrFocusedTest(tokens: ReadonlyArray<string>): boolean {
-  if (tokens.some((token) => /\$\(|`/.test(token))) return false;
+  if (
+    tokens.some(
+      (token) =>
+        /^&?[<>]/.test(token) ||
+        /[$`]|%[^%]+%/.test(
+          token.replace(SHELL_QUOTING, (raw, _escape, single?: string) =>
+            single === undefined ? raw : "",
+          ),
+        ),
+    )
+  )
+    return false;
   const [program, ...args] = tokens.map(unquoteWord);
   const executable = program?.toLowerCase();
   if (executable === "git") {
     return (
-      /^(?:diff|show|log|grep|status|ls-files)$/.test(args[0] ?? "") &&
-      !args.some((arg) => arg === "--ext-diff" || arg === "--textconv")
+      /^(?:show|log|diff|cat-file|ls-files|grep)$/.test(args[0] ?? "") &&
+      !args.some((arg) =>
+        /^(?:--(?:config-env|open-files-in-pager|ext-diff|textconv)(?:=|$)|-[^-]*[cO])/.test(arg),
+      )
     );
   }
-  if (executable === "rg") return !args.some((arg) => /^--pre(?:=|$)/.test(arg));
-  if (executable === "sed") {
-    return args[0] === "-n" && /^\d+(?:,\d+)?p$/.test(args[1] ?? "");
-  }
+  if (executable === "rg") return !args.some((arg) => /^--pre(?:-glob)?(?:=|$)/.test(arg));
+  if (executable === "sed") return isSedPrint(args);
   if (FILE_READERS.test(executable ?? "")) return true;
   const files =
     executable === "node" && args[0] === "--test"
@@ -78,28 +106,30 @@ function isFileReadOrFocusedTest(tokens: ReadonlyArray<string>): boolean {
   return files.length > 0 && files.every((file) => !file.startsWith("-") && TEST_FILE.test(file));
 }
 
-function matchesProtectedStep(command: string, pattern: RegExp): boolean {
-  return someShellStep(command, (tokens) => {
-    // Inside a wrapper's quoted script, separators and backslashes may become shell syntax.
-    const text = tokens
-      .join(" ")
-      .replace(/['"]/g, "")
-      .replace(/\\\r?\n/g, "");
-    return (
-      (pattern.test(text) || pattern.test(text.replaceAll("\\", ""))) &&
-      !isFileReadOrFocusedTest(tokens)
-    );
-  });
+function matchesProtectedCommand(command: string, pattern: RegExp): boolean {
+  return (
+    someShellStep(command, (tokens) => {
+      const text = tokens.join(" ").replace(/['"`]/g, "");
+      return pattern.test(text) || pattern.test(text.replaceAll("\\", ""));
+    }) &&
+    // A reader can send a protected name or script to another step, so every step must be safe.
+    someShellStep(command, (tokens) => !isFileReadOrFocusedTest(tokens))
+  );
 }
 
 /** Admission recognizes protected names even when a wrapper controls how the command runs. */
 export function isLandingOrCheckCommand(command: string): boolean {
-  return matchesProtectedStep(command, PROTECTED_NAME);
+  return matchesProtectedCommand(command, PROTECTED_NAME);
 }
 
 /** Landing attribution needs a push subcommand in a step the admission guard would protect. */
 export function isLandCommand(command: string): boolean {
-  return matchesProtectedStep(command, LAND_COMMAND_PATTERN);
+  return matchesProtectedCommand(command, LAND_COMMAND_PATTERN);
+}
+
+/** A wrapped changed-files check can reserve capacity even without a settle receipt. */
+export function isChangedFilesCheckCommand(command: string): boolean {
+  return matchesProtectedCommand(command, CHANGED_FILES_CHECK_NAME);
 }
 
 function isLandingOrCheckStep(words: ReadonlyArray<string>): boolean {

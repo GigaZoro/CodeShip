@@ -58,6 +58,7 @@ import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import {
+  isChangedFilesCheckCommand,
   isCheckOrTestCommand,
   isLandCommand,
   isLandingOrCheckRun,
@@ -803,7 +804,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       activeLandingCommands = liveCommands.filter(
         ({ command }) =>
           !isLandCommand(command) &&
-          (isLandingOrCheckRun(command) || isCheckOrTestCommand(command)),
+          (isLandingOrCheckRun(command) ||
+            isCheckOrTestCommand(command) ||
+            isChangedFilesCheckCommand(command)),
       ).length;
       const landingCommands = liveCommands.filter(
         (task) => isLandingOrCheckRun(task.command) || isLandCommand(task.command),

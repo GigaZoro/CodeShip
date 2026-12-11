@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import * as ThreadIntent from "./ThreadIntent.ts";
+import { protectedCommandWitnesses } from "./ThreadIntent.testkit.ts";
 
 const { isLandingOrCheckCommand, isLandingOrCheckRun } = ThreadIntent;
 
@@ -44,6 +45,13 @@ const wrappedChecks = [
 ];
 
 describe("isLandingOrCheckCommand", () => {
+  it.each(protectedCommandWitnesses)(
+    "refuses a protected command with shell syntax %s",
+    (command) => {
+      expect(isLandingOrCheckCommand(command)).toBe(true);
+    },
+  );
+
   it.each(wrappedLandings)("refuses and attributes landing %s", (command) => {
     expect(isLandingOrCheckCommand(command)).toBe(true);
     expect(ThreadIntent.isLandCommand(command)).toBe(true);
@@ -99,9 +107,8 @@ describe("isLandingOrCheckCommand", () => {
     "git diff origin/main -- scripts/check-changed.ts",
     "sed -n '1,5p' scripts/upstream-sync.ts",
     "Get-Content .github/scripts/landing-turn.cjs",
-    'printf "%s" "example; node .github/scripts/landing-turn.cjs land"',
-    "printf '%s' '(vp run check:changed)'",
-    String.raw`printf %s \; node scripts/check-changed.ts`,
+    "git cat-file -p HEAD:.github/scripts/landing-turn.cjs",
+    "cat .github/scripts/landing-turn.cjs | grep -n landing-turn",
     "true # example; vp run check:changed",
     "vp run check:changed:other",
   ])("ignores %s", (command) => {
@@ -121,6 +128,9 @@ describe("isLandingOrCheckRun", () => {
   });
 
   it.each([
+    'printf "%s" "example; node .github/scripts/landing-turn.cjs land"',
+    "printf '%s' '(vp run check:changed)'",
+    String.raw`printf %s \; node scripts/check-changed.ts`,
     '"node scripts/check-changed.ts"',
     "node .github/scripts/landing-turn.cjs",
     "node .github/scripts/landing-turn.cjs > land",
