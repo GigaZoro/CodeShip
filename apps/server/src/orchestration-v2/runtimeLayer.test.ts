@@ -5627,7 +5627,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     "offline",
     "overload",
     "setting off",
-    "legacy recovery",
+    "undelivered recovery",
   ] as const)("drains the queue after a transport failure via %s (AB#12051)", (trigger) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5692,7 +5692,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                           code:
                             trigger === "overload"
                               ? "overloaded"
-                              : trigger === "legacy recovery"
+                              : trigger === "undelivered recovery"
                                 ? ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE
                                 : null,
                           retryable: true,
@@ -5804,19 +5804,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* send("later client");
       } else {
         const projections = yield* ProjectionStore.ProjectionStoreV2;
-        if (trigger === "legacy recovery") {
-          const occurredAt = yield* DateTime.now;
-          yield* eventSink.write({
-            events: [wakeRun, completion].map((run) => ({
-              type: "run.updated" as const,
-              id: EventId.make(`${run.id}:legacy-hold`),
-              threadId,
-              runId: run.id,
-              occurredAt,
-              payload: { ...run, queueHeld: true },
-            })),
-          });
-        }
         let online = trigger !== "offline";
         let sweep = Effect.void;
         const scheduler = Scheduler.Scheduler.of({
@@ -5852,7 +5839,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           ),
         );
         yield* sweep;
-        if (trigger !== "legacy recovery") {
+        if (trigger !== "undelivered recovery") {
           yield* TestClock.adjust("31 seconds");
           yield* sweep;
           const stalled = yield* read;
@@ -5889,13 +5876,22 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           after.runs.find((run) => run.id === wakeRun.id),
           {
             status: "cancelled",
-            queueCancellationReason: "stale_pull_request_watch",
           },
+        );
+        const cancellation = yield* eventSink
+          .readByCommandId({
+            commandId: CommandId.make(`command:system:stale_pull_request_watch:${wakeRun.id}`),
+          })
+          .pipe(Stream.runCollect);
+        assert.isTrue(
+          cancellation.some(
+            ({ event }) => event.type === "run.updated" && event.payload.status === "cancelled",
+          ),
         );
       } else {
         assert.equal(after.runs.find((run) => run.id === completion.id)?.status, "queued");
       }
-      if (trigger === "legacy recovery") {
+      if (trigger === "undelivered recovery") {
         const completionStarted = yield* nextRunUpdate(
           (run) => run.id === completion.id && run.status === "starting",
         );

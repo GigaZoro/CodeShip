@@ -261,6 +261,7 @@ describe("runMigrations", () => {
           [79, "AutoQuotaExclusions"],
           [80, "ScheduledTaskIntervalBackoff"],
           [81, "ThreadPullRequestLinksIndex"],
+          [83, "FailureQueueHoldOwnership"],
         ]);
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },
@@ -784,5 +785,57 @@ it.effect("rolls back ledger reconciliation if a destination row conflicts", () 
       yield* sql`SELECT name FROM sqlite_master WHERE name = 'codeship_migrations'`,
       [],
     );
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("083 assigns legacy queue holds to a failure only when Stop did not take ownership", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toCodeShipMigrationInclusive: 82 });
+    const requestedAt = "2026-12-10T10:01:00.000Z";
+    const failedAt = "2026-12-10T10:02:00.000Z";
+    for (const { thread, stoppedAt, held } of [
+      { thread: "failure", stoppedAt: null, held: { queueHeld: true } },
+      { thread: "old-stop", stoppedAt: "2026-12-10T10:00:00.000Z", held: { queueHeld: true } },
+      { thread: "new-stop", stoppedAt: "2026-12-10T10:01:30.000Z", held: { queueHeld: true } },
+      { thread: "restart", stoppedAt: null, held: { queueHeld: true, queueHeldByRestart: true } },
+      { thread: "released", stoppedAt: null, held: { queueHeld: false } },
+    ]) {
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+        VALUES
+          (${`failed:${thread}`}, ${thread}, 1, 'codex', 'failed', ${requestedAt}, ${failedAt}, '{}'),
+          (${`queued:${thread}`}, ${thread}, 2, 'codex', 'queued', ${requestedAt}, NULL, ${JSON.stringify(held)})
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES
+          (${`error:${thread}`}, ${thread}, ${`failed:${thread}`}, 1, 'error', 'failed', ${failedAt},
+            '{"failure":{"class":"transport_error"}}')
+      `;
+      if (stoppedAt !== null) {
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items
+            (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          VALUES
+            (${`stop:${thread}`}, ${thread}, ${`older:${thread}`}, 2, 'run_interrupt_request',
+             'completed', ${stoppedAt}, ${JSON.stringify({ startedAt: stoppedAt })})
+        `;
+      }
+    }
+    yield* runMigrations();
+    const holds = yield* sql<{ readonly thread_id: string; readonly owner: string | null }>`
+      SELECT thread_id, json_extract(payload_json, '$.queueHeldByFailure') AS owner
+      FROM orchestration_v2_projection_runs WHERE status = 'queued' ORDER BY thread_id
+    `;
+    assert.deepEqual(holds, [
+      { thread_id: "failure", owner: "failed:failure" },
+      { thread_id: "new-stop", owner: null },
+      { thread_id: "old-stop", owner: "failed:old-stop" },
+      { thread_id: "released", owner: null },
+      { thread_id: "restart", owner: null },
+    ]);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

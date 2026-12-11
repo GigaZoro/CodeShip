@@ -1,3 +1,4 @@
+import { MAX_NETWORK_FAILURE_AGE_MS, networkRecoveryPlan } from "./NetworkRecoveryPlan.ts";
 import { assert, describe, it } from "@effect/vitest";
 import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
@@ -17,11 +18,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
-import {
-  MAX_NETWORK_FAILURE_AGE_MS,
-  networkRecoveryPlan,
-  probeTargets,
-} from "./NetworkRecoveryWorker.ts";
+import { probeTargets } from "./NetworkRecoveryWorker.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";

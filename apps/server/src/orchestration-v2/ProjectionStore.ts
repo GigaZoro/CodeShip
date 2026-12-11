@@ -1053,6 +1053,7 @@ export interface ProjectionStoreV2Shape {
    * unsafe. Delegated children are left out.
    */
   readonly getNetworkRecoveryCandidates: (options: {
+    readonly threadId?: ThreadId;
     readonly now: DateTime.Utc;
     readonly since: DateTime.Utc;
   }) => Effect.Effect<ReadonlyArray<ProjectionNetworkRecoveryCandidate>, ProjectionStoreV2Error>;
@@ -7063,7 +7064,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runs queued
               WHERE queued.thread_id = t.thread_id AND queued.status = 'queued'
-                AND json_extract(queued.payload_json, '$.queueHeld') IS 1
+                AND json_extract(queued.payload_json, '$.queueHeldByFailure') = r.run_id
             ) AS held_queue,
             -- By run alone: the thread's index would walk every earlier run of one that did nothing.
             (
@@ -7095,6 +7096,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             LIMIT 1
           )
           WHERE t.deleted_at IS NULL
+            ${options.threadId === undefined ? sql`` : sql`AND t.thread_id = ${options.threadId}`}
             -- Only recent failures of these kinds qualify; this keeps the per-tick latest-run
             -- lookup off every other thread.
             AND t.thread_id IN (
@@ -7114,6 +7116,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+            AND json_extract(t.payload_json, '$.settledAt') IS NULL
             AND (
               json_extract(t.payload_json, '$.snoozedUntil') IS NULL
               OR julianday(json_extract(t.payload_json, '$.snoozedUntil')) <= julianday(${nowIso})
@@ -7135,7 +7138,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               WHERE queued.thread_id = t.thread_id AND queued.status = 'queued'
                 AND (
                   json_extract(queued.payload_json, '$.queueHeld') IS NOT 1
-                  OR json_extract(queued.payload_json, '$.queueHeldByRestart') IS 1
+                  OR json_extract(queued.payload_json, '$.queueHeldByFailure') IS NOT r.run_id
                 )
             )
             AND NOT EXISTS (

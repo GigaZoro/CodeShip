@@ -1105,15 +1105,7 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
-  queueCancellationReason: Schema.optional(
-    Schema.Literals([
-      "superseded_pull_request_watch",
-      "stale_pull_request_watch",
-      "stale_delegated_question",
-      "delegated_completion_disposed",
-      "cancelled_by_request",
-    ]),
-  ),
+  queueHeldByFailure: Schema.optional(RunId),
   /** Held by a restart, not a person: the thread's next completed run releases it. */
   queueHeldByRestart: Schema.optional(Schema.Boolean),
   /** Held by an update drain, not a person: released when drain clears or right after restart. */

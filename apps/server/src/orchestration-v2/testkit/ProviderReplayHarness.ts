@@ -285,6 +285,7 @@ export function layerWithRegistry<Error>(
     readonly runContinuationWorker?: boolean;
     readonly recoverOnStartup?: boolean;
     readonly continueThreadsAfterServerUpdate?: boolean;
+    readonly retryThreadsAfterNetworkErrors?: boolean;
     /**
      * Admits held automatic starts as production does, with memory always to spare. On by default
      * only with an effect worker or a recovery: a test that drives the effect worker itself owns
@@ -366,6 +367,9 @@ export function layerWithRegistry<Error>(
       ServerSettings.layerTest(
         {
           responseStreamingMode: "turn",
+          ...(options.retryThreadsAfterNetworkErrors === undefined
+            ? {}
+            : { retryThreadsAfterNetworkErrors: options.retryThreadsAfterNetworkErrors }),
           ...(options.continueThreadsAfterServerUpdate === undefined
             ? {}
             : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),

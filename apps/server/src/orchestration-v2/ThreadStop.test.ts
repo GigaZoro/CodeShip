@@ -1,3 +1,4 @@
+import { recordNetworkRecoveryRefusal } from "./NetworkRecoveryPlan.ts";
 import { assert, it, vi } from "@effect/vitest";
 import {
   CommandId,
@@ -57,23 +58,26 @@ const adapter = {
   openSession: () => Effect.die("Runs here never reach a provider"),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 const layerDatabase = SqlitePersistence.layerMemory;
-const layerTest = ThreadManagementService.layer.pipe(
-  Layer.provideMerge(
-    Layer.mergeAll(
-      layerDatabase,
-      ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
-      EventStore.layer.pipe(Layer.provide(layerDatabase)),
-      EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
-      ProviderReplayHarness.layerWithRegistry(
-        { name: "thread-stop" },
-        ProviderAdapterRegistry.layerFromAdapters([adapter]),
-        { databaseLayer: layerDatabase, runEffectWorker: false },
+const makeLayerTest = (retryThreadsAfterNetworkErrors = true) =>
+  ThreadManagementService.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        layerDatabase,
+        ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+        EventStore.layer.pipe(Layer.provide(layerDatabase)),
+        EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "thread-stop" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          { databaseLayer: layerDatabase, runEffectWorker: false, retryThreadsAfterNetworkErrors },
+        ),
       ),
     ),
-  ),
-  Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-);
+    Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+  );
+
+const layerTest = makeLayerTest();
 
 const encodeEffectRequest = Schema.encodeSync(Schema.fromJsonString(OrchestrationEffectRequestV2));
 
@@ -2558,4 +2562,221 @@ it.effect(
         [childTask.id],
       );
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("AB#12051 round 2: automatic recovery leaves a person's Stop hold alone", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:witness-stop-hold");
+    const runFor = (text: string) =>
+      orchestrator
+        .getThreadProjection(threadId)
+        .pipe(
+          Effect.map(({ runs }) =>
+            runs.find((run) => run.userMessageId === `message:${threadId}:${text}`)!,
+          ),
+        );
+    yield* createWatchingThread(threadId, 7);
+    yield* send(threadId, "active", "start_immediately");
+    yield* send(threadId, "queued before the stop", "queue_after_active");
+    const active = yield* runFor("active");
+    const queued = yield* runFor("queued before the stop");
+    yield* projections.apply({
+      id: EventId.make("event:witness:prior-failure-hold"),
+      type: "run.updated",
+      threadId,
+      runId: queued.id,
+      occurredAt: yield* DateTime.now,
+      payload: { ...queued, queueHeld: true, queueHeldByFailure: active.id },
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("witness-stop"),
+      threadId,
+    });
+    assert.deepEqual((yield* threadState(threadId)).runs, ["interrupted", "queued:held"]);
+
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("witness-agent-send"),
+      threadId,
+      messageId: MessageId.make(`message:${threadId}:agent nudge`),
+      text: "agent nudge",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const nudge = yield* runFor("agent nudge");
+    assert.equal(nudge.status, "starting");
+
+    const now = yield* DateTime.now;
+    const failureId = `${nudge.id}:transport-error`;
+    yield* projections.apply({
+      id: EventId.make(`event:${failureId}`),
+      type: "turn-item.updated",
+      threadId,
+      runId: nudge.id,
+      nodeId: nudge.rootNodeId!,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make(failureId),
+        type: "error",
+        threadId,
+        runId: nudge.id,
+        nodeId: nudge.rootNodeId!,
+        providerThreadId: nudge.providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: nudge.ordinal * 100,
+        status: "failed",
+        title: "Provider connection failed",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        failure: { class: "transport_error", message: "ENOTFOUND", code: null, retryable: true },
+      },
+    } as OrchestrationV2DomainEvent);
+    yield* projections.apply({
+      id: EventId.make("event:witness:nudge-failed"),
+      type: "run.updated",
+      threadId,
+      runId: nudge.id,
+      occurredAt: now,
+      payload: { ...nudge, status: "failed", startedAt: now, completedAt: now },
+    });
+    assert.deepEqual((yield* threadState(threadId)).runs, ["interrupted", "queued:held", "failed"]);
+
+    const candidates = yield* projections.getNetworkRecoveryCandidates({
+      now,
+      since: DateTime.subtract(now, { hours: 24 }),
+    });
+
+    // What NetworkRecoveryWorker sends for a held-queue candidate.
+    yield* orchestrator.dispatch({
+      type: "prepared-run.retry",
+      automatic: true,
+      commandId: CommandId.make(`network-resume:1:${nudge.id}`),
+      threadId,
+      runId: nudge.id,
+    });
+    const held = yield* runFor("queued before the stop");
+    assert.equal(
+      candidates.some((candidate) => candidate.threadId === threadId),
+      false,
+      "the Stop-held thread must not be a recovery candidate",
+    );
+    assert.equal(held.queueHeld, true, "automatic recovery released the person's Stop hold");
+    assert.isUndefined(held.queueHeldByFailure, "Stop takes over the hold");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  "delegated child",
+  "setting off",
+  "expired failure",
+  "exhausted chain",
+  "refused plan",
+] as const)("AB#12051 round 2: an automatic send can start despite %s", (excluded) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* Effect.gen(function* () {
+      const threadId = ThreadId.make(`thread:failure-hold:${excluded}`);
+      yield* createWatchingThread(threadId, 8);
+      yield* send(threadId, "active", "start_immediately");
+      if (excluded === "delegated child") return yield* delegate(threadId, "failure-hold child");
+      return threadId;
+    });
+    const runs = () => orchestrator.getThreadProjection(threadId).pipe(Effect.map((p) => p.runs));
+    const agentSend = (text: string, type: "start_immediately" | "queue_after_active") =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`witness-child:${text}`),
+        threadId,
+        messageId: MessageId.make(`message:${threadId}:${text}`),
+        text,
+        attachments: [],
+        dispatchMode: { type },
+        createdBy: excluded === "setting off" ? "user" : "agent",
+        creationSource: excluded === "setting off" ? "server" : "mcp",
+        ...(excluded === "setting off"
+          ? { scheduledTaskId: ScheduledTaskId.make("scheduled:failure-hold") }
+          : {}),
+      });
+    const childRun = (yield* runs()).find((run) => run.status !== "queued")!;
+    yield* agentSend("follow-up", "queue_after_active");
+    const followUp = (yield* runs()).find(
+      (run) => run.userMessageId === `message:${threadId}:follow-up`,
+    )!;
+    const now = yield* DateTime.now;
+    const failureAt = excluded === "expired failure" ? DateTime.subtract(now, { hours: 25 }) : now;
+    const failureId = `${childRun.id}:transport-error`;
+    yield* projections.apply({
+      id: EventId.make(`event:${failureId}`),
+      type: "turn-item.updated",
+      threadId,
+      runId: childRun.id,
+      nodeId: childRun.rootNodeId!,
+      occurredAt: failureAt,
+      payload: {
+        id: TurnItemId.make(failureId),
+        type: "error",
+        threadId,
+        runId: childRun.id,
+        nodeId: childRun.rootNodeId!,
+        providerThreadId: childRun.providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: childRun.ordinal * 100,
+        status: "failed",
+        title: "Provider connection failed",
+        startedAt: failureAt,
+        completedAt: failureAt,
+        updatedAt: failureAt,
+        failure: { class: "transport_error", message: "ENOTFOUND", code: null, retryable: true },
+      },
+    } as OrchestrationV2DomainEvent);
+    yield* projections.apply({
+      id: EventId.make("event:witness-child:failed"),
+      type: "run.updated",
+      threadId,
+      runId: childRun.id,
+      occurredAt: failureAt,
+      payload: {
+        ...childRun,
+        ...(excluded === "exhausted chain"
+          ? { userMessageId: MessageId.make(`network-resume:3:${childRun.id}`) }
+          : {}),
+        status: "failed",
+        startedAt: failureAt,
+        completedAt: failureAt,
+      },
+    });
+    // The hold startNextQueuedRun applies after a provider failure.
+    yield* projections.apply({
+      id: EventId.make("event:witness-child:held"),
+      type: "run.updated",
+      threadId,
+      runId: followUp.id,
+      occurredAt: now,
+      payload: { ...followUp, queueHeld: true, queueHeldByFailure: childRun.id },
+    });
+
+    if (excluded === "refused plan") {
+      recordNetworkRecoveryRefusal(projections, CommandId.make(`network-resume:1:${childRun.id}`));
+    }
+    yield* agentSend("parent asks again", "start_immediately");
+    const again = (yield* runs()).find(
+      (run) => run.userMessageId === `message:${threadId}:parent asks again`,
+    )!;
+    assert.equal(
+      again.status,
+      "starting",
+      "a send must start if recovery will never take the thread",
+    );
+  }).pipe(Effect.provide(excluded === "setting off" ? makeLayerTest(false) : layerTest)),
 );

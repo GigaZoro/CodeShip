@@ -1039,7 +1039,7 @@ export const make = Effect.gen(function* () {
           )
             continue;
         }
-        const { queueHeldByRestart: _byRestart, ...unmarked } = run;
+        const { queueHeldByRestart: _byRestart, queueHeldByFailure: _byFailure, ...unmarked } = run;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",

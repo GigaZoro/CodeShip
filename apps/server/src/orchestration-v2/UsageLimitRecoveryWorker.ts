@@ -54,6 +54,7 @@ import {
 } from "./StopDecisionEvidence.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { hashUnit } from "./NetworkRecoveryPlan.ts";
 import { CONTINUE_PROMPT } from "./RestartContinuation.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -71,15 +72,6 @@ const LIFT_RECHECK_MS = 60_000;
 // provider that keeps reporting a near reset cannot be hammered. The cap bounds the wait.
 const RESUME_BACKOFF_BASE_MS = 30_000;
 const RESUME_BACKOFF_CAP_MS = 30 * 60_000;
-
-/** A number from 0 to 1 that is always the same for this text, for jitter every sweep agrees on. */
-export function hashUnit(text: string): number {
-  let hash = 2166136261;
-  for (let index = 0; index < text.length; index += 1) {
-    hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);
-  }
-  return (hash >>> 0) / 0x1_0000_0000;
-}
 
 /**
  * Full-jitter backoff after `failures` resumes in a row hit a limit again, derived from the stop so
