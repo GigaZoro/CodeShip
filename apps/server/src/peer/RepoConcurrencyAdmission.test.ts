@@ -20,6 +20,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -151,6 +152,8 @@ function makeAdmissionDependencies(input: {
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly awaitingLanding?: ReadonlyArray<ThreadId>;
+  /** Changes under way that are not ready to land: sent back, or with checks still red. */
+  readonly inFlight?: ReadonlyArray<ThreadId>;
   /** Threads whose turn only waits on another thread. */
   readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
@@ -218,6 +221,10 @@ function makeAdmissionDependencies(input: {
         ),
       getRepoCapacityWorktrees: () => Effect.succeed(input.worktrees ?? []),
       getThreadsAwaitingLanding: Effect.succeed(input.awaitingLanding ?? []),
+      hasChangeInFlight: (threadId) =>
+        Effect.succeed(
+          [...(input.awaitingLanding ?? []), ...(input.inFlight ?? [])].includes(threadId),
+        ),
       hasDrainSender: (threadIds) =>
         Effect.succeed(threadIds.some((id) => input.drainSenders?.includes(id) === true)),
       getThread: (threadId) => {
@@ -257,6 +264,8 @@ function makeAdmissionLayer(input: {
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly awaitingLanding?: ReadonlyArray<ThreadId>;
+  /** Changes under way that are not ready to land: sent back, or with checks still red. */
+  readonly inFlight?: ReadonlyArray<ThreadId>;
   readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
@@ -314,7 +323,7 @@ describe("RepoConcurrencyAdmission helpers", () => {
     assert.include(failure.message, 'capExemption: "broken_main" or "incident"');
   });
 
-  it.each(["machine_full", "main_red", "landing_buffer_full"] as const)(
+  it.each(["machine_full", "main_red"] as const)(
     "names the %s gate on the refusal so callers can tell the gates apart",
     (gateFailure) => {
       const failure = RepoConcurrencyAdmission.formatRepoConcurrencyFailure({
@@ -627,7 +636,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
-  it.effect("shadows a full landing buffer and refuses new work when enforcement is enabled", () =>
+  it.effect("admits new work while changes wait to land, in shadow and enforced admission", () =>
     Effect.gen(function* () {
       for (const mode of ["shadow", "enforce"] as const) {
         const layer = makeAdmissionLayer({
@@ -643,7 +652,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         const result = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((service) =>
           service.check({ projectId: TARGET_PROJECT_ID }),
         ).pipe(Effect.provide(layer));
-        assert.equal(result.allowed, mode === "shadow");
+        assert.isTrue(result.allowed, mode);
       }
     }),
   );
@@ -903,7 +912,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
-  it.effect("passes a full landing buffer only for a reviewer's message to a finished chat", () =>
+  it.effect("refuses no wake for changes waiting to land; only the machine's seats do", () =>
     Effect.gen(function* () {
       const first = ThreadId.make("thread:finished-1");
       const second = ThreadId.make("thread:finished-2");
@@ -926,11 +935,8 @@ describe("RepoConcurrencyAdmission.check", () => {
               wakeThreadId: first,
               senderThreadIds,
             });
-          assert.equal(
-            (yield* wake([peer])).gateFailure,
-            seats === 0 ? "machine_full" : "landing_buffer_full",
-          );
-          assert.equal((yield* wake([])).allowed, false);
+          assert.equal((yield* wake([peer])).gateFailure, seats === 0 ? "machine_full" : undefined);
+          assert.equal((yield* wake([])).allowed, seats > 0);
           // Rework still occupies a machine seat.
           assert.equal((yield* wake([peer, reviewer])).allowed, seats > 0);
         }).pipe(Effect.provide(layer));
@@ -938,7 +944,42 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
-  it.effect("passes a full landing buffer for a linked environment's drain sender only", () =>
+  it.effect(
+    "lets a reviewer send a change back past red checks on main, though it is not ready to land",
+    () =>
+      Effect.gen(function* () {
+        const sentBack = ThreadId.make("thread:sent-back");
+        const idle = ThreadId.make("thread:no-change");
+        const reviewer = ThreadId.make("thread:reviewer");
+        const person = ThreadId.make("thread:person");
+        const redMain = Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+          string: () => Effect.succeed("FAILURE"),
+        });
+        const layer = makeAdmissionLayer({
+          threads: new Map([
+            [sentBack, gateThread],
+            [idle, gateThread],
+          ]),
+          inFlight: [sentBack],
+          drainSenders: [reviewer],
+        }).pipe(Layer.provide(Layer.merge(gateSettings("enforce", 4), redMain)));
+        const failures = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const wake = (wakeThreadId: ThreadId, senderThreadIds: ReadonlyArray<ThreadId>) =>
+            admission
+              .check({ projectId: TARGET_PROJECT_ID, wakeThreadId, senderThreadIds })
+              .pipe(Effect.map((decision) => decision.gateFailure ?? "admitted"));
+          return [
+            yield* wake(sentBack, [reviewer]),
+            yield* wake(sentBack, [person]),
+            yield* wake(idle, [reviewer]),
+          ];
+        }).pipe(Effect.provide(layer));
+        assert.deepEqual(failures, ["admitted", "main_red", "main_red"]);
+      }),
+  );
+
+  it.effect("admits a linked environment's wake whether or not its sender drains", () =>
     Effect.gen(function* () {
       const finished = ThreadId.make("thread:finished-1");
       const other = ThreadId.make("thread:finished-2");
@@ -957,7 +998,7 @@ describe("RepoConcurrencyAdmission.check", () => {
             wakeThreadId: finished,
             linkedSenderDrains,
           });
-        assert.equal((yield* wake(false)).gateFailure, "landing_buffer_full");
+        assert.isTrue((yield* wake(false)).allowed);
         assert.isTrue((yield* wake(true)).allowed);
       }).pipe(Effect.provide(layer));
     }),
@@ -3563,7 +3604,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
   );
 
   it.effect(
-    "gates a child sharing its landing chat's seat on the repository it adds a slot to",
+    "admits a child sharing its landing chat's seat while changes wait in the repository it joins",
     () =>
       Effect.gen(function* () {
         const lander = thread("seat-sharing-lander");
@@ -3585,7 +3626,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
             checkoutPath: "/wt/other-move",
           }),
         ).pipe(Effect.provide(layer));
-        assert.equal(decision.gateFailure, "landing_buffer_full");
+        assert.deepEqual([decision.allowed, decision.gateFailure], [true, undefined]);
       }),
   );
 

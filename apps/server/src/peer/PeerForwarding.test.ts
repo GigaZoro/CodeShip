@@ -569,13 +569,13 @@ it.effect("an agent here works on a linked environment's threads within its own 
 );
 
 it.effect(
-  "the box passes a full landing buffer for the laptop's reviewer, not for its ordinary chat",
+  "the box passes red checks on main for the laptop's reviewer, not for its ordinary chat",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
         const seen = yield* Ref.make<Seen>(nothingSeen);
         const linkSession = yield* Ref.make("");
-        // The box enforces its gates: only a drain sender's message passes its full landing buffer.
+        // The box enforces its gates: only a drain sender's message passes red checks on main.
         const admission = RepoConcurrencyAdmission.layerTest({
           withReservation: (input, use) =>
             Effect.gen(function* () {
@@ -587,7 +587,7 @@ it.effect(
                 limit: 4,
                 repoKey: "github.com/gigazoro/codeship",
                 breakdown: [],
-                ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+                ...(drains ? {} : { gateFailure: "main_red" as const }),
               };
               if (!drains) return { admitted: false as const, decision };
               return { admitted: true as const, decision, value: yield* use(decision) };

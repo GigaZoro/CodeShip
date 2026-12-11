@@ -218,6 +218,7 @@ import CodeShipMigration0077 from "./CodeShipMigrations/077_SubagentRunIndex.ts"
 import CodeShipMigration0078 from "./CodeShipMigrations/078_WorktreeOwnership.ts";
 import CodeShipMigration0079 from "./CodeShipMigrations/079_AutoQuotaExclusions.ts";
 import CodeShipMigration0080 from "./CodeShipMigrations/080_ScheduledTaskIntervalBackoff.ts";
+import CodeShipMigration0081 from "./CodeShipMigrations/081_ThreadPullRequestLinksIndex.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -423,6 +424,7 @@ const codeShipMigrationEntries = [
   [78, "WorktreeOwnership", CodeShipMigration0078],
   [79, "AutoQuotaExclusions", CodeShipMigration0079],
   [80, "ScheduledTaskIntervalBackoff", CodeShipMigration0080],
+  [81, "ThreadPullRequestLinksIndex", CodeShipMigration0081],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

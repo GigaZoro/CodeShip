@@ -90,6 +90,7 @@ import {
 } from "@t3tools/contracts/settings";
 import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
 import {
+  isPullRequestReadyToLand,
   type PullRequestWatchUntil,
   ThreadLinkedPullRequest,
   type ThreadPullRequestLink,
@@ -7237,11 +7238,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : links.filter((link) => link !== existing);
           } else {
             if (!existing) return thread;
-            pullRequests = links.map((link) =>
-              link === existing
-                ? { ...link, snapshot: command.snapshot, stack: command.stack }
-                : link,
-            );
+            pullRequests = links.map((link) => {
+              if (link !== existing) return link;
+              const { readySince, ...synced } = link;
+              if (!isPullRequestReadyToLand(command.snapshot)) {
+                return {
+                  ...synced,
+                  blockedAt: command.snapshot?.syncedAt ?? DateTime.formatIso(now),
+                  snapshot: command.snapshot,
+                  stack: command.stack,
+                };
+              }
+              // Kept across ready syncs, so its wait to land counts from when it became ready. A
+              // link synced ready before this was recorded keeps the age it was ranked by.
+              return {
+                ...synced,
+                readySince: isPullRequestReadyToLand(link.snapshot)
+                  ? (readySince ?? link.linkedAt)
+                  : DateTime.formatIso(now),
+                snapshot: command.snapshot,
+                stack: command.stack,
+              };
+            });
           }
           return {
             ...thread,

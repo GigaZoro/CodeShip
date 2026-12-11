@@ -84,9 +84,17 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
 import { threadFolderKeyOf } from "@t3tools/contracts/threadFolders";
+import {
+  isPullRequestReadyToLand,
+  ThreadPullRequestLink,
+  type ThreadPullRequestSnapshot,
+} from "@t3tools/contracts/threadPullRequest";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { provenTaskResultReadsSql } from "./taskResultReadEvidence.ts";
-import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
+import {
+  applyThreadPullRequestLinkUpdate,
+  threadPullRequestKeyOf,
+} from "../sourceControl/threadPullRequests.ts";
 import {
   ACP_CATALOG_UNAVAILABLE_FAILURE_DETAIL,
   MODEL_NOT_SUPPORTED_FAILURE_CODE,
@@ -99,6 +107,8 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
+import { LANDING_UNIT_MAX_DEPTH, landsInPlace } from "../peer/LandCommand.ts";
+import { isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
   isProviderOverloadFailure,
@@ -1115,10 +1125,19 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
     ProjectionStoreV2Error
   >;
+  /** Implementation chats with a change ready to land and not landed yet, longest ready first. */
   readonly getThreadsAwaitingLanding: Effect.Effect<
     ReadonlyArray<ThreadId>,
     ProjectionStoreSetupError
   >;
+  /**
+   * Whether this live implementation chat has a change under way that a reviewer may send it back
+   * to: an open, non-draft pull request not merged yet, whatever its checks, or a review since its
+   * last landing.
+   */
+  readonly hasChangeInFlight: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionStoreSetupError>;
   /**
    * Whether any of these threads exists to move finished changes on: a reviewer, or one whose
    * latest started prompt from a person or a schedule came from a schedule exempt as `drain`.
@@ -1837,6 +1856,106 @@ export function applyToProjection(
   }
 }
 
+interface LandingCandidateRow {
+  readonly thread_id: string;
+  readonly kind: "link" | "review" | "unreadable";
+  /** For a review, its date; null when its recorded time does not parse. */
+  readonly since: number | null;
+  /** For a review, its recorded time as written. */
+  readonly stamp: string | null;
+  readonly verdict: string | null;
+  readonly part: number | null;
+  readonly round: number | null;
+  /** For a link, one chat's copy of a pull request link, as JSON. */
+  readonly link: string | null;
+  readonly on_live_chat: number | null;
+  /** Whether PullRequestSyncReactor still refreshes the chat's links. */
+  readonly chat_syncs: number | null;
+  /** Whether the link is a candidate chat's own. */
+  readonly own: number | null;
+}
+
+const decodeLandingLink = Schema.decodeUnknownEffect(Schema.fromJsonString(ThreadPullRequestLink));
+// SQLite's julianday divides whole milliseconds since the Julian epoch once; the same division keeps
+// an ISO date with at most millisecond precision, as the app writes them, equal to it in SQL.
+const julianDay = (iso: string) => (Date.parse(iso) + 210_866_760_000_000) / 86_400_000;
+
+interface LandingCopy {
+  readonly link: ThreadPullRequestLink;
+  readonly snapshot: ThreadPullRequestSnapshot;
+  readonly upForMerge: boolean;
+  readonly synced: number;
+  /** When a sync last found it not up for merge, kept after it recovers. */
+  readonly blocked: number | null;
+  readonly since: number;
+  /** When a merged pull request landed: its merge, else the sync that found it merged. */
+  readonly merged: number | null;
+  readonly threadId: string;
+  readonly onLiveChat: boolean;
+  /** Whether PullRequestSyncReactor still refreshes it, so its failure still holds. */
+  readonly syncs: boolean;
+  readonly own: boolean;
+}
+
+class LandingDateError extends Schema.TaggedError<LandingDateError>()("LandingDateError", {
+  date: Schema.String,
+}) {}
+
+// IsoDateTime is any string, so a date that does not parse is caught here.
+const landingDay = (iso: string) => {
+  const day = julianDay(iso);
+  return Number.isFinite(day)
+    ? Effect.succeed(day)
+    : Effect.fail(new LandingDateError({ date: iso }));
+};
+
+/** One chat's copy of a pull request link, or its bare link while it has no snapshot. */
+const decodeLandingCopy = Effect.fnUntraced(function* (json: string) {
+  const link = yield* decodeLandingLink(json);
+  const { snapshot } = link;
+  if (snapshot === null) return { unsynced: link };
+  const linked = yield* landingDay(link.linkedAt);
+  const readySince = link.readySince === undefined ? null : yield* landingDay(link.readySince);
+  const synced = yield* landingDay(snapshot.syncedAt);
+  const copy: Omit<LandingCopy, "threadId" | "onLiveChat" | "syncs" | "own"> = {
+    link,
+    snapshot,
+    upForMerge: isPullRequestReadyToLand(snapshot),
+    synced,
+    blocked: link.blockedAt === undefined ? null : yield* landingDay(link.blockedAt),
+    since: readySince ?? linked,
+    merged:
+      snapshot.state !== "merged"
+        ? null
+        : snapshot.mergedAt == null
+          ? synced
+          : yield* landingDay(snapshot.mergedAt),
+  };
+  return copy;
+});
+
+interface LandingRow {
+  readonly thread_id: string;
+  readonly command: string;
+  readonly at: number | null;
+  /** Where the command task started. */
+  readonly cwd: string;
+  /** The reviewed chat's checkout, or its project's root when it has none of its own. */
+  readonly reviewed_checkout: string | null;
+}
+
+// The landing script lands the HEAD of the checkout it runs in, so a run counts only when it
+// started in the reviewed chat's checkout and moved nowhere else first. A provider's shell records
+// neither where nor when a command started, so only the chat's command tasks prove a landing.
+const landsReviewedChange = (landing: LandingRow): boolean => {
+  if (!landsInPlace(landing.command)) return false;
+  return (
+    landing.reviewed_checkout !== null &&
+    normalizeProjectPathForComparison(landing.cwd) ===
+      normalizeProjectPathForComparison(landing.reviewed_checkout)
+  );
+};
+
 type PayloadRow = {
   readonly payload_json: string;
 };
@@ -1972,6 +2091,9 @@ const shellIndexLineage = (row: {
 });
 
 const encodeIdList = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const encodeFirstReviewAt = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Number)),
+);
 // One page of the later models an account's model-scoped refusals are checked against.
 const LATER_MODELS_PAGE = 32;
 
@@ -11589,32 +11711,481 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
-    // MachinePlacement's isReadyPullRequest reads the same pull requests as ready to land.
-    const getThreadsAwaitingLanding = sql<{ thread_id: string }>`
-      SELECT t.thread_id FROM orchestration_v2_projection_threads AS t
-      WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-        AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
-        AND json_extract(t.payload_json, '$.settledAt') IS NULL
-        AND (
-          EXISTS (
-            SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') AS link
-            WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-              AND json_extract(link.value, '$.snapshot.state') = 'open'
-              AND json_extract(link.value, '$.snapshot.isDraft') = 0
-              AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
+    // A change is in flight from its first review or open pull request until it lands, and ready
+    // once it is approved or up for merge: its pull request merged, or a landing turn in its
+    // landing unit pushed it. Longest ready first. Given a thread, only that one's.
+    const landingStates = Effect.fnUntraced(function* (only: ThreadId | null) {
+      const candidates = yield* sql<LandingCandidateRow>`
+        WITH RECURSIVE checked AS MATERIALIZED (
+          -- Across every chat, a chat whose payload or one of whose subagents cannot be read is
+          -- reported and passed over, so a missing veto cannot approve it; asked about one chat,
+          -- its read fails. Only the pull request links are kept: copying whole payloads costs more.
+          SELECT thread_id, readable,
+            CASE WHEN readable AND json_type(payload_json, '$.pullRequests') = 'array'
+              THEN json_extract(payload_json, '$.pullRequests')
+            END AS pull_requests
+          FROM (
+            SELECT thread_id, payload_json,
+              ${
+                only === null
+                  ? sql`json_valid(payload_json) AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+                      WHERE subagent.thread_id = thread.thread_id AND NOT json_valid(subagent.payload_json)
+                    )`
+                  : sql`1`
+              } AS readable
+            FROM orchestration_v2_projection_threads AS thread
+            WHERE deleted_at IS NULL AND archived_at IS NULL
+              ${only === null ? sql`` : sql`AND thread_id = ${only}`}
           )
-          OR EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_subagents AS review
-            WHERE review.thread_id = t.thread_id
-              AND (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
-              AND review.status IN ('pending', 'running', 'waiting', 'completed')
-              AND julianday(review.updated_at) >= julianday('now', '-2 hours')
-          )
+          WHERE CASE WHEN readable
+            THEN json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
+              AND json_extract(payload_json, '$.settledAt') IS NULL
+            ELSE 1
+          END
+        ),
+        live AS MATERIALIZED (SELECT thread_id, pull_requests FROM checked WHERE readable),
+        -- The live chats' subagents, each payload read once. CROSS JOIN keeps the chats the outer
+        -- loop, so only a readable chat's subagent is ever parsed; later steps compare columns.
+        subagents AS MATERIALIZED (
+          SELECT subagent.subagent_id, subagent.thread_id, subagent.status, subagent.completed_at,
+            subagent.updated_at, subagent.started_at,
+            (
+              json_type(subagent.payload_json, '$.review') = 'object'
+              OR json_extract(subagent.payload_json, '$.workflowRole') = 'review'
+            ) AS is_review,
+            json_extract(subagent.payload_json, '$.review.outcome.verdict') AS verdict,
+            json_extract(subagent.payload_json, '$.review.part') AS part,
+            json_extract(subagent.payload_json, '$.review.round') AS round,
+            json_extract(subagent.payload_json, '$.replacedByTaskId') AS replaced_by
+          FROM live
+          CROSS JOIN orchestration_v2_projection_subagents AS subagent ON subagent.thread_id = live.thread_id
+        ),
+        -- What each failed reviewer was replaced by, through retries that were cancelled in turn.
+        -- UNION drops a row already reached, so a cycle of replacements ends the walk.
+        review_replacements(origin_id, thread_id, target_id) AS (
+          SELECT subagent_id, thread_id, replaced_by FROM subagents
+          WHERE status IN ('failed', 'interrupted') AND replaced_by IS NOT NULL
+          UNION
+          SELECT chain.origin_id, chain.thread_id, next.replaced_by
+          FROM review_replacements AS chain
+          JOIN subagents AS next ON next.subagent_id = chain.target_id AND next.thread_id = chain.thread_id
+          WHERE next.status = 'cancelled' AND next.replaced_by IS NOT NULL
+        ),
+        -- Every entry of a candidate's links, as JSON, for landingStates to decode: one that is no
+        -- link at all may hide the chat's veto.
+        own_links AS MATERIALIZED (
+          SELECT live.thread_id,
+            CASE WHEN link.type IN ('object', 'array') THEN link.value ELSE json_quote(link.value) END AS link
+          FROM live, json_each(live.pull_requests) AS link
+        ),
+        -- Matched by number alone: one pull request's links spell its host and repository in
+        -- several ways, and landingStates groups the copies by their canonical identity.
+        linked_numbers AS MATERIALIZED (
+          SELECT DISTINCT json_extract(link, '$.number') AS number
+          FROM own_links
+          WHERE json_type(link) = 'object'
+        ),
+        -- Other chats' copies of a pull request a candidate links, deleted chats' too. The WHERE
+        -- condition is the partial index of chats with pull request links (CodeShip migration 81);
+        -- JSON text holds a quoted state verbatim, so a deleted chat without a merge stays unparsed.
+        foreign_copies AS MATERIALIZED (
+          SELECT thread.thread_id, link.value AS link,
+            thread.deleted_at IS NULL AS on_live_chat,
+            (
+              thread.deleted_at IS NULL AND thread.archived_at IS NULL
+              AND json_extract(thread.payload_json, '$.settledOverride') IS NOT 'settled'
+              AND json_extract(thread.payload_json, '$.settledAt') IS NULL
+            ) AS chat_syncs
+          FROM orchestration_v2_projection_threads AS thread
+          CROSS JOIN json_each(
+            CASE
+              WHEN (thread.deleted_at IS NULL OR instr(thread.payload_json, '"merged"') > 0)
+                AND json_valid(thread.payload_json)
+              THEN thread.payload_json
+              ELSE '{}'
+            END,
+            '$.pullRequests'
+          ) AS link
+          JOIN linked_numbers AS linked
+            ON linked.number = (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.number') END)
+          WHERE CASE WHEN json_valid(thread.payload_json) THEN json_type(thread.payload_json, '$.pullRequests[0]') END IS NOT NULL
+            AND thread.thread_id NOT IN (SELECT thread_id FROM live)
+        ),
+        -- A review still in progress, failed or interrupted is dated by its last update and holds its
+        -- round back until a retry of its round starts after it; a cancelled one was replaced and
+        -- judges nothing.
+        reviews AS (
+          SELECT review.thread_id, 'review' AS kind,
+            CASE WHEN review.status = 'completed' THEN review.completed_at ELSE review.updated_at END AS stamp,
+            review.verdict, review.part, review.round
+          FROM subagents AS review
+          WHERE review.is_review
+            AND (
+              (review.status = 'completed' AND review.completed_at IS NOT NULL)
+              OR review.status IN ('idle', 'pending', 'running', 'waiting', 'failed', 'interrupted')
+            )
+            -- The retry is the one the failure records as its replacement, or that replacement's own
+            -- when it was cancelled; without that record, a
+            -- later review of the round no other failure claims, when no other failure is unrecorded.
+            AND NOT (
+              review.status IN ('failed', 'interrupted')
+              AND EXISTS (
+                SELECT 1 FROM subagents AS retry
+                WHERE retry.thread_id = review.thread_id
+                  AND retry.subagent_id <> review.subagent_id
+                  AND retry.status <> 'cancelled'
+                  AND retry.is_review
+                  AND (
+                    retry.subagent_id IN (
+                      SELECT target_id FROM review_replacements WHERE origin_id = review.subagent_id
+                    )
+                    OR (
+                      review.replaced_by IS NULL
+                      AND retry.part IS review.part
+                      AND retry.round IS review.round
+                      AND julianday(COALESCE(retry.started_at, retry.updated_at)) >= julianday(review.updated_at)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM subagents AS claimant
+                        WHERE claimant.thread_id = review.thread_id
+                          AND claimant.replaced_by = retry.subagent_id
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM subagents AS twin
+                        WHERE twin.thread_id = review.thread_id
+                          AND twin.subagent_id <> review.subagent_id
+                          AND twin.status IN ('failed', 'interrupted')
+                          AND twin.replaced_by IS NULL
+                          AND twin.is_review
+                          AND twin.part IS review.part
+                          AND twin.round IS review.round
+                      )
+                    )
+                  )
+              )
+            )
         )
-    `.pipe(
-      Effect.map((rows) => rows.map((row) => ThreadId.make(row.thread_id))),
+        SELECT thread_id, 'link' AS kind, NULL AS since, NULL AS stamp, NULL AS verdict, NULL AS part,
+          NULL AS round, link, 1 AS on_live_chat, 1 AS chat_syncs, 1 AS own
+        FROM own_links
+        UNION ALL
+        SELECT thread_id, 'link', NULL, NULL, NULL, NULL, NULL, link, on_live_chat, chat_syncs, 0
+        FROM foreign_copies
+        UNION ALL
+        SELECT thread_id, kind, julianday(stamp), stamp, verdict, part, round, NULL, NULL, NULL, NULL
+        FROM reviews
+        UNION ALL
+        SELECT thread_id, 'unreadable', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+        FROM checked WHERE NOT readable
+      `;
+      for (const row of candidates) {
+        if (row.kind !== "unreadable") continue;
+        yield* Effect.logWarning("orchestration-v2.projection.landing-candidate-unreadable", {
+          threadId: row.thread_id,
+        });
+      }
+      // Across every chat, one unreadable chat must not cost the others their place in line; asked
+      // about one chat, its read failing is the answer.
+      const readOrPassOver = <A, E>(threadId: string, read: Effect.Effect<A, E>) =>
+        only !== null
+          ? read
+          : read.pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("orchestration-v2.projection.landing-candidate-unreadable", {
+                  threadId,
+                  cause,
+                }),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+      const unreadable = new Set<string>();
+      const readySince = new Map<string, number>();
+      const inFlight = new Set<string>();
+      const ready = (threadId: string, since: number) =>
+        readySince.set(threadId, Math.min(readySince.get(threadId) ?? Infinity, since));
+      // A pull request is one change however many chats link it: a merge on any copy, deleted chats'
+      // too, landed it, and a later failing sync of a copy still synced holds it. A copy no longer
+      // synced keeps its last failure, which dates a block but cannot hold one; a copy that is no
+      // valid link proves nothing, and a candidate with one is passed over.
+      const copiesByPullRequest = new Map<string, Array<LandingCopy>>();
+      const ownLinks: Array<{ threadId: string; key: string; judges?: boolean }> = [];
+      const ownMerges: Array<{ threadId: string; key: string }> = [];
+      for (const row of candidates) {
+        if (row.kind !== "link" || row.link === null) continue;
+        const own = row.own === 1;
+        const read = decodeLandingCopy(row.link);
+        const copy = yield* own
+          ? readOrPassOver(row.thread_id, read)
+          : read.pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("orchestration-v2.projection.landing-evidence-unreadable", {
+                  threadId: row.thread_id,
+                  cause,
+                }),
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+        if (copy === null) {
+          if (own) unreadable.add(row.thread_id);
+          continue;
+        }
+        if ("unsynced" in copy) {
+          if (own && copy.unsynced.source !== "stack-dismissed") {
+            ownLinks.push({ threadId: row.thread_id, key: threadPullRequestKeyOf(copy.unsynced) });
+          }
+          continue;
+        }
+        const key = threadPullRequestKeyOf(copy.link);
+        const group = copiesByPullRequest.get(key) ?? [];
+        copiesByPullRequest.set(key, group);
+        const placed = {
+          ...copy,
+          threadId: row.thread_id,
+          onLiveChat: row.on_live_chat === 1,
+          syncs: row.chat_syncs === 1 && copy.link.source !== "stack-dismissed",
+          own,
+        };
+        group.push(placed);
+        // A dismissed link is no longer the chat's change: only a merge its own copy saw speaks for
+        // it, dated by the earliest record of that merge.
+        if (own && copy.link.source === "stack-dismissed") {
+          if (copy.merged !== null) ownMerges.push({ threadId: row.thread_id, key });
+        } else if (own) {
+          ownLinks.push({ threadId: row.thread_id, key, judges: copy.snapshot.state === "open" });
+        }
+      }
+      const reviewRows = [];
+      for (const row of candidates) {
+        if (row.kind !== "review") continue;
+        if (row.since === null) {
+          yield* readOrPassOver(
+            row.thread_id,
+            Effect.fail(new LandingDateError({ date: row.stamp ?? "" })),
+          );
+          unreadable.add(row.thread_id);
+          continue;
+        }
+        reviewRows.push({ ...row, since: row.since });
+      }
+      // A chat with an open pull request is ready when that pull request is, whatever was reviewed;
+      // a merge of a pull request it links, recorded on any chat, landed every review before it.
+      const judgedByPullRequest = new Set<string>();
+      const landedAt = new Map<string, number>();
+      const landed = (threadId: string, at: number) =>
+        landedAt.set(threadId, Math.max(landedAt.get(threadId) ?? -Infinity, at));
+      const mergedAt = new Map<string, number>();
+      for (const [key, group] of copiesByPullRequest) {
+        for (const copy of group) {
+          if (copy.merged !== null) {
+            mergedAt.set(key, Math.min(mergedAt.get(key) ?? Infinity, copy.merged));
+          }
+        }
+      }
+      for (const merge of ownMerges) landed(merge.threadId, mergedAt.get(merge.key) ?? -Infinity);
+      for (const link of ownLinks) {
+        const merge = mergedAt.get(link.key);
+        if (merge !== undefined) landed(link.threadId, merge);
+        else if (link.judges) judgedByPullRequest.add(link.threadId);
+      }
+      const reviews = reviewRows
+        .filter((row) => !unreadable.has(row.thread_id) && !judgedByPullRequest.has(row.thread_id))
+        .toSorted((a, b) => a.since - b.since);
+      // Each reviewed chat's first review: a landing before it landed none of its reviews.
+      const firstReviewAt: Record<string, number> = {};
+      for (const row of reviews) firstReviewAt[row.thread_id] ??= row.since;
+      // A chat with its own checkout lands through the chats above it in its project, as
+      // RepoCapWakeQueue.landingChainOf climbs; landsReviewedChange decides which runs landed it.
+      const landings =
+        reviews.length === 0
+          ? []
+          : yield* sql<LandingRow>`
+              WITH RECURSIVE unit(thread_id, member_id, depth, cutoff) AS (
+                SELECT key, key, 0, value FROM json_each(${encodeFirstReviewAt(firstReviewAt)})
+                UNION ALL
+                SELECT unit.thread_id, parent.thread_id, unit.depth + 1, unit.cutoff
+                FROM unit
+                JOIN orchestration_v2_projection_threads AS child ON child.thread_id = unit.member_id
+                JOIN orchestration_v2_projection_threads AS parent
+                  ON parent.thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
+                WHERE unit.depth < ${LANDING_UNIT_MAX_DEPTH}
+                  AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                  AND json_extract(child.payload_json, '$.worktreePath') IS NOT NULL
+                  -- An unreadable parent ends only its own chain.
+                  AND (CASE WHEN json_valid(parent.payload_json) THEN json_extract(parent.payload_json, '$.projectId') END)
+                    = json_extract(child.payload_json, '$.projectId')
+              ),
+              -- The chat's task record outlives the runner's, which goes after a week or sooner
+              -- under its log budget. A task completes only on a clean exit; dated by its start, it
+              -- lands only reviews finished before the script could have pushed. A record that is
+              -- no command task proves no landing.
+              command_task AS (
+                SELECT task.thread_id,
+                  CASE WHEN json_valid(task.payload_json)
+                    AND json_type(task.payload_json, '$.command.command') = 'text'
+                    AND json_type(task.payload_json, '$.command.cwd') = 'text'
+                  THEN json_extract(task.payload_json, '$.command.command') END AS command,
+                  json_extract(CASE WHEN json_valid(task.payload_json) THEN task.payload_json END,
+                    '$.command.cwd') AS cwd,
+                  julianday(task.started_at) AS at
+                FROM orchestration_v2_projection_subagents AS task
+                WHERE task.thread_id IN (SELECT member_id FROM unit)
+                  AND task.origin = 'app_owned' AND task.status = 'completed'
+              ),
+              landing AS (
+                SELECT thread_id, 'command' AS kind, command, at, cwd
+                FROM command_task
+                WHERE command LIKE '%landing-turn%' AND cwd IS NOT NULL
+                  AND at > (SELECT MIN(cutoff) FROM unit WHERE member_id = command_task.thread_id)
+              ),
+              placed AS (
+                SELECT unit.thread_id, landing.command, landing.at, landing.cwd,
+                  -- A checkout that is no path proves no landing in it.
+                  CASE
+                    WHEN NOT json_valid(reviewed.payload_json) THEN NULL
+                    WHEN json_type(reviewed.payload_json, '$.worktreePath') = 'text'
+                      THEN json_extract(reviewed.payload_json, '$.worktreePath')
+                    WHEN COALESCE(json_type(reviewed.payload_json, '$.worktreePath'), 'null') = 'null'
+                      THEN project.workspace_root
+                  END AS reviewed_checkout
+                FROM unit
+                JOIN landing ON landing.thread_id = unit.member_id
+                JOIN orchestration_v2_projection_threads AS reviewed ON reviewed.thread_id = unit.thread_id
+                LEFT JOIN projection_projects AS project
+                  ON project.project_id = json_extract(reviewed.payload_json, '$.projectId')
+              )
+              SELECT thread_id, command, at, cwd, reviewed_checkout FROM placed
+            `;
+      for (const landing of landings) {
+        if (landing.at !== null && landsReviewedChange(landing))
+          landed(landing.thread_id, landing.at);
+      }
+      for (const group of copiesByPullRequest.values()) {
+        if (group.some((copy) => copy.snapshot.state === "merged")) continue;
+        let blockedSynced: number | null = null;
+        let blockedNow: number | null = null;
+        for (const copy of group) {
+          const block = copy.upForMerge ? copy.blocked : copy.synced;
+          if (copy.onLiveChat && block !== null) {
+            blockedSynced = Math.max(blockedSynced ?? block, block);
+          }
+          if (copy.syncs && !copy.upForMerge) {
+            blockedNow = Math.max(blockedNow ?? copy.synced, copy.synced);
+          }
+        }
+        // A copy that missed a block another live copy saw keeps a stale readySince: the current
+        // ready period starts after the last block, at a copy's own start when that is later, else
+        // at the first sync that found it up for merge again, and never before the block.
+        let recovered = Infinity;
+        if (blockedSynced !== null) {
+          for (const copy of group) {
+            if (!copy.onLiveChat || !copy.upForMerge || copy.synced <= blockedSynced) continue;
+            recovered = Math.min(recovered, copy.since > blockedSynced ? copy.since : copy.synced);
+          }
+        }
+        for (const copy of group) {
+          if (
+            !copy.own ||
+            unreadable.has(copy.threadId) ||
+            copy.link.source === "stack-dismissed" ||
+            copy.snapshot.state !== "open" ||
+            copy.snapshot.isDraft
+          ) {
+            continue;
+          }
+          inFlight.add(copy.threadId);
+          if (!copy.upForMerge || (blockedNow !== null && blockedNow > copy.synced)) continue;
+          ready(
+            copy.threadId,
+            blockedSynced === null || blockedSynced < copy.since
+              ? copy.since
+              : recovered === Infinity
+                ? blockedSynced
+                : recovered,
+          );
+        }
+      }
+      // A round approves only when each of its reviewers did, and a later round or part overrules
+      // it. Ready from the first approving, unoverruled round finished since the last landing; a
+      // round the landing split keeps its veto. A review without a round sorts first.
+      const roundsByThread = new Map<
+        string,
+        Map<string, { part: number; round: number; approved: boolean; at: number }>
+      >();
+      for (const row of reviews) {
+        const rounds = roundsByThread.get(row.thread_id) ?? new Map();
+        roundsByThread.set(row.thread_id, rounds);
+        const recorded = row.part !== null && row.round !== null;
+        const key = recorded ? `${row.part}:${row.round}` : `unrecorded:${rounds.size}`;
+        const round = rounds.get(key) ?? {
+          part: recorded ? row.part! : 0,
+          round: recorded ? row.round! : 0,
+          approved: true,
+          at: row.since,
+        };
+        round.approved &&= row.verdict === "approved";
+        round.at = Math.max(round.at, row.since);
+        rounds.set(key, round);
+      }
+      for (const [threadId, rounds] of roundsByThread) {
+        const landing = landedAt.get(threadId) ?? -Infinity;
+        const ordered = [...rounds.values()]
+          .filter((round) => round.at > landing)
+          .toSorted((a, b) => a.part - b.part || a.round - b.round || a.at - b.at);
+        if (ordered.length === 0) continue;
+        inFlight.add(threadId);
+        let since: number | null = null;
+        for (const round of ordered) since = round.approved ? (since ?? round.at) : null;
+        if (since !== null) ready(threadId, since);
+      }
+      if (inFlight.size === 0) return { ready: [], inFlight: new Set<ThreadId>() };
+      const inFlightIds = encodeIdList([...inFlight]);
+      const rows = yield* sql<{ readonly thread_id: string; readonly payload_json: string }>`
+        SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
+        WHERE thread_id IN (SELECT value FROM json_each(${inFlightIds}))
+      `;
+      // The SQL reads reviewer records field by field, so one that parses but is not a reviewer
+      // record (`{}`) would drop its veto: every subagent of a candidate must decode.
+      const subagentRows = yield* sql<{
+        readonly thread_id: string;
+        readonly payload_json: string;
+      }>`
+        SELECT thread_id, payload_json FROM orchestration_v2_projection_subagents
+        WHERE thread_id IN (SELECT value FROM json_each(${inFlightIds}))
+      `;
+      for (const row of subagentRows) {
+        if (unreadable.has(row.thread_id)) continue;
+        const subagent = yield* readOrPassOver(
+          row.thread_id,
+          decodeSubagentPayload(row.payload_json),
+        );
+        if (subagent === null) unreadable.add(row.thread_id);
+      }
+      const decoded = yield* Effect.forEach(rows, (row) =>
+        unreadable.has(row.thread_id)
+          ? Effect.succeed(null)
+          : readOrPassOver(row.thread_id, decodeThreadPayload(row.payload_json)),
+      );
+      const threads = decoded.filter((thread) => thread !== null);
+      // A review, plan or research chat lands nothing, whatever it reviewed or linked.
+      const implementations = threads.filter((thread) => !isNonImplementationThread(thread));
+      const sinceOf = (thread: { readonly id: ThreadId }) => readySince.get(thread.id) ?? 0;
+      return {
+        ready: implementations
+          .filter((thread) => readySince.has(thread.id))
+          .toSorted((a, b) => sinceOf(a) - sinceOf(b) || a.id.localeCompare(b.id))
+          .map((thread) => thread.id),
+        inFlight: new Set(implementations.map((thread) => thread.id)),
+      };
+    });
+    const getThreadsAwaitingLanding = landingStates(null).pipe(
+      Effect.map((states) => states.ready),
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
+    const hasChangeInFlight: ProjectionStoreV2Shape["hasChangeInFlight"] = (threadId) =>
+      landingStates(threadId).pipe(
+        Effect.map((states) => states.inFlight.has(threadId)),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
     const hasDrainSender: ProjectionStoreV2Shape["hasDrainSender"] = (threadIds) =>
       threadIds.length === 0
         ? Effect.succeed(false)
@@ -13019,6 +13590,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRepoCapacityWorktrees: readOnReader(getRepoCapacityWorktrees),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadsAwaitingLanding: getThreadsAwaitingLanding.pipe(NodeSqliteClient.readOnly),
+      hasChangeInFlight: (threadId) => hasChangeInFlight(threadId).pipe(NodeSqliteClient.readOnly),
       hasDrainSender: (threadIds) => hasDrainSender(threadIds).pipe(NodeSqliteClient.readOnly),
       getOpenCommandTasks: readOpenCommandTasks(undefined).pipe(NodeSqliteClient.readOnly),
       getThreadOpenCommandTasks: (threadId) =>

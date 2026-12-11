@@ -174,7 +174,7 @@ export const OrchestrationV2LinkedSender = Schema.Struct({
   title: Schema.String,
   /**
    * The sending environment judged that thread to move finished changes on (a review thread or a
-   * drain schedule's chat) when it sent, so the message may pass a full landing buffer here.
+   * drain schedule's chat) when it sent, so the message may pass red checks on main here.
    */
   drains: Schema.optional(Schema.Literal(true)),
 });

@@ -245,7 +245,7 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.catch((cause) =>
               Effect.logWarning(
-                "Could not read whether the sender drains the landing buffer; the message goes as ordinary work",
+                "Could not read whether the sender drains finished changes; the message goes as ordinary work",
                 { threadId: callerId, cause },
               ).pipe(Effect.as(false)),
             ),

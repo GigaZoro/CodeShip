@@ -56,6 +56,20 @@ export const ThreadPullRequestSnapshot = Schema.Struct({
 });
 export type ThreadPullRequestSnapshot = typeof ThreadPullRequestSnapshot.Type;
 
+/**
+ * Up for merge: open, out of draft, and blocked by no change request, missing required review,
+ * failing or pending check, conflict or required rebase.
+ */
+export const isPullRequestReadyToLand = (snapshot: ThreadPullRequestSnapshot | null) =>
+  snapshot?.state === "open" &&
+  !snapshot.isDraft &&
+  snapshot.reviewDecision !== "changes-requested" &&
+  snapshot.reviewDecision !== "review-required" &&
+  snapshot.checksState !== "failing" &&
+  snapshot.checksState !== "pending" &&
+  snapshot.mergeability !== "conflicting" &&
+  snapshot.rebaseRequired !== true;
+
 export const ThreadPullRequestStackLayer = Schema.Struct({
   number: PositiveInt,
   headBranch: GitRefName,
@@ -138,6 +152,13 @@ export const ThreadPullRequestLink = Schema.Struct({
   repositoryWebUrl: Schema.optional(TrimmedNonEmptyString),
   source: ThreadPullRequestLinkSource,
   linkedAt: IsoDateTime,
+  /** When its snapshot last turned ready to land; absent while it is not. */
+  readySince: Schema.optional(IsoDateTime),
+  /**
+   * When a sync last found it not ready to land, kept once it is ready again, so a copy in another
+   * chat that missed the block still dates its ready period from after it.
+   */
+  blockedAt: Schema.optional(IsoDateTime),
   snapshot: Schema.NullOr(ThreadPullRequestSnapshot),
   stack: Schema.NullOr(ThreadPullRequestStack),
   watch: Schema.optional(ThreadPullRequestWatch),

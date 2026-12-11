@@ -23,10 +23,6 @@ export function machineHasSeats(limit: number, occupied: number, requested: numb
   return occupied + requested <= limit;
 }
 
-export function repoAllowsImplementation(finishedChanges: number, mainRed: boolean) {
-  return finishedChanges < 2 && !mainRed;
-}
-
 /**
  * The machine judges the seats a start takes; the repository gates judge only the slot it adds to
  * that repository. A child sharing a seat with another repository's work still opens a slot here.
@@ -37,7 +33,6 @@ export function implementationGateFailure(input: {
   readonly requestedSeats: number;
   readonly requestedSlots: number;
   readonly drainsBuffer: boolean;
-  readonly finishedChanges: number;
   readonly mainHealth: "red" | "green" | "unknown";
 }) {
   if (
@@ -48,8 +43,7 @@ export function implementationGateFailure(input: {
   }
   // Draining passes only the repository gates: the machine still has to run it.
   if (input.requestedSlots === 0 || input.drainsBuffer) return null;
-  if (!repoAllowsImplementation(input.finishedChanges, input.mainHealth === "red")) {
-    return input.mainHealth === "red" ? "main_red" : "landing_buffer_full";
-  }
-  return null;
+  // Changes waiting to land never refuse a start: a stale pull request would stop every start in
+  // the repository. Their count and age order the work instead.
+  return input.mainHealth === "red" ? "main_red" : null;
 }
