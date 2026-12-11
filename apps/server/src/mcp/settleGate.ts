@@ -1,6 +1,6 @@
 import type { OrchestratorMcpCommandReceipt } from "@t3tools/contracts/orchestratorMcp";
 
-import { isCheckOrTestCommand, isLandingOrCheckCommand } from "../peer/ThreadIntent.ts";
+import { isCheckOrTestCommand, isLandingOrCheckRun } from "../peer/ThreadIntent.ts";
 
 export type SettleGateUnmergedWork =
   | { readonly unmergedCommitCount: number; readonly changedFileCount: number }
@@ -24,7 +24,7 @@ const RECEIPTS_NAMED_MAX = 5;
 const COMMAND_SHOWN_MAX_CHARS = 120;
 
 const isVerification = (command: string) =>
-  isCheckOrTestCommand(command) || isLandingOrCheckCommand(command);
+  isCheckOrTestCommand(command) || isLandingOrCheckRun(command);
 
 const shown = (receipt: SettleGateReceipt) => {
   const command =

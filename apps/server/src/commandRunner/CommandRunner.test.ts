@@ -2078,7 +2078,10 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       });
       for (const command of [
         "node .github/scripts/landing-turn.cjs land",
+        'bash -c "node .github/scripts/landing-turn.cjs land"',
+        String.raw`node .github\scripts\landing-turn.cjs land`,
         "vp run check:changed",
+        "npm run check:changed",
         "node scripts/check-changed.ts",
         "vp run 'check':'changed'",
         "node .github/scripts/landing-turn''.cjs land",
