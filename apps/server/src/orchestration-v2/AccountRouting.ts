@@ -895,14 +895,6 @@ export function accountsWithRoom(
     return [];
   }
   const eligible = input.providers.flatMap((provider) => {
-    if (provider.driver !== input.driver) {
-      observe?.(provider.instanceId, "driver_pinned");
-      return [];
-    }
-    if (input.funding !== "verified" && !providerKnowsModelRoom(provider, input, input.model)) {
-      observe?.(provider.instanceId, "unsupported_driver");
-      return [];
-    }
     const admission = accountSearchEligibility(provider, input);
     observe?.(provider.instanceId, admission.kind);
     if (admission.kind !== "eligible") return [];
@@ -946,7 +938,10 @@ export function accountsWithRoom(
 }
 
 function accountSearchEligibility(provider: ServerProvider, input: AccountSearch) {
+  if (provider.driver !== input.driver) return { kind: "driver_pinned" } as const;
   if (input.funding === "verified") return automaticAccountEligibility(provider, input);
+  if (!providerKnowsModelRoom(provider, input, input.model))
+    return { kind: "unsupported_driver" } as const;
   const model = usableModel(provider, input);
   if (model === null) return { kind: "account_unavailable" } as const;
   const limitedUntilMs = accountLimitEnd(provider, input, model);
@@ -964,10 +959,6 @@ function accountsByLimitEnd(input: AccountSearch) {
     return [];
   }
   return input.providers.flatMap((provider) => {
-    if (provider.driver !== input.driver) return [];
-    if (input.funding !== "verified" && !providerKnowsModelRoom(provider, input, input.model)) {
-      return [];
-    }
     const admission = accountSearchEligibility(provider, input);
     return admission.kind === "eligible" ||
       (admission.kind === "usage_limited" && admission.limitedUntilMs !== null)
@@ -1954,27 +1945,33 @@ function selectionAccounts(
 ) {
   const own = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
-  const switching =
-    input.settings.failoverLimitedThreads &&
-    driverKnowsModelRoom(input, own.driver, selection.model);
+  const search = { ...input, driver: own.driver, model: selection.model, background: true };
   const accounts = input.providers.flatMap((provider) => {
-    const model =
-      provider.instanceId === own.instanceId
-        ? runnableModel(provider, { ...input, model: selection.model })
-        : switching &&
-            provider.driver === own.driver &&
-            supportsRuntimeMode(provider, input.runtimeMode)
-          ? usableModel(provider, { ...input, background: true, model: selection.model })
-          : null;
-    return model === null
-      ? []
-      : [
-          {
-            instanceId: provider.instanceId,
-            end: accountLimitEnd(provider, input, model),
-            planEnd: accountLimitDetail(provider, input, model, usedUpWindowEnd)?.end ?? null,
-          },
-        ];
+    let model: string;
+    let end: number | null;
+    if (provider === own) {
+      const selectedModel = runnableModel(own, { ...input, model: selection.model });
+      if (selectedModel === null) return [];
+      model = selectedModel;
+      end = accountLimitEnd(own, input, model);
+    } else {
+      if (
+        !input.settings.failoverLimitedThreads ||
+        !supportsRuntimeMode(provider, input.runtimeMode)
+      )
+        return [];
+      const admission = accountSearchEligibility(provider, search);
+      if (admission.kind !== "eligible" && admission.kind !== "usage_limited") return [];
+      model = admission.model;
+      end = admission.limitedUntilMs;
+    }
+    return [
+      {
+        instanceId: provider.instanceId,
+        end,
+        planEnd: accountLimitDetail(provider, input, model, usedUpWindowEnd)?.end ?? null,
+      },
+    ];
   });
   return { driver: own.driver, accounts };
 }
