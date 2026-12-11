@@ -6384,6 +6384,52 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
     );
   });
 
+  it.each([
+    { authType: "gemini-api-key", allowed: false },
+    { authType: "agent-platform", allowed: false },
+    { authType: "oauth-personal", allowed: true },
+  ] as const)("rechecks $authType when an Auto fallback carries stale included funding", ({ authType, allowed }) => {
+    const driver = ProviderDriverKind.make("antigravity");
+    const model = "gemini-3.1-pro";
+    const current = ProviderInstanceId.make("ag_current");
+    const target = ProviderInstanceId.make("ag_candidate");
+    const models = [{ slug: model, name: "Gemini", isCustom: false, capabilities: null, funding: "included" as const }];
+    const candidate = provider(target, {
+      driver,
+      models,
+      auth: { status: "authenticated", type: authType, funding: allowed ? "included" : "metered" },
+      usageLimits: healthyReading,
+    });
+    const context = {
+      settings: {
+        ...settings([current, target]),
+        providerInstances: { [current]: { driver }, [target]: { driver } },
+      },
+      providers: [
+        provider(current, {
+          driver, models, auth: { status: "authenticated", type: "oauth-personal", funding: "included" },
+          usageLimits: limitedReading,
+        }),
+        candidate,
+      ],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      driver,
+      model,
+      background: true,
+      selection: { instanceId: current, model, quotaAwareAuto: true },
+    };
+    const retry = autoLimitFailoverTarget(context, { instanceId: target, model, onCredits: false });
+    assert.equal(retry?.instanceId, allowed ? target : undefined);
+    assert.equal(automaticAccountEligibility(candidate, context).kind, allowed ? "eligible" : "metered");
+    for (const scheduled of [true, false]) {
+      const accounts = accountsWithRoom({ ...context, scheduled, funding: "verified" });
+      assert.equal(accounts.some((entry) => entry.instanceId === target), allowed);
+    }
+  });
+
   it("skips pay-per-use accounts and respects runtimeMode during cross-provider Auto limit failover", () => {
     const codexId = ProviderInstanceId.make("codex_plan");
     const apiId = ProviderInstanceId.make("claude_api");

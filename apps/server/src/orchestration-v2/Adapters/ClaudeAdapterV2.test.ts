@@ -42,6 +42,8 @@ import * as NodePath from "node:path";
 
 import * as NodeStream from "node:stream";
 
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { layerWithSpend } from "../../provider/ApiCreditBalance.testkit.ts";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
 import { ClaudeBillingConfigurationError } from "../../provider/Drivers/ClaudeHome.ts";
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
@@ -5883,6 +5885,54 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       expect(ApiCreditBalance.apiCreditChargeReported(failed)).toBe(true);
       expect(ApiCreditBalance.apiCreditChargeReported(text)).toBe(false);
     }),
+  );
+
+  it.effect("keeps the turn that reached the grant cap completed and blocks its successor", () =>
+    Effect.gen(function* () {
+      const instanceId = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
+      let spend = 0;
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(layerWithSpend(Effect.sync(() => spend))),
+      );
+      yield* balance.configure(instanceId, {
+        linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+        grantUsd: 10,
+        cycleEnd: "2026-12-01T00:00:00.000Z",
+      });
+      const harness = yield* makeWakeHarnessWithOptions({
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, billingKind: "payPerUse", apiKey: "synthetic-key" },
+      }).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+      const input = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("last-funded"),
+        text: "Finish the work",
+        attachments: [],
+        nativeThreadHasTurns: false,
+      });
+      yield* harness.runtime.startTurn(input);
+      yield* harness.offerAndWait(makeAssistantTextFrame({ uuid: "funded", text: "Done" }));
+      spend = 9;
+      yield* harness.offerAndWait(makeResultFrame({ uuid: "funded-result", result: "Done" }));
+      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+      assert.isTrue((yield* balance.snapshot(instanceId))?.grantStopped);
+      const sent = harness.offeredMessages.length;
+      yield* harness.runtime.startTurn({
+        ...input,
+        attemptId: RunAttemptId.make("over-the-cap"),
+      }).pipe(Effect.flip);
+      assert.equal(harness.offeredMessages.length, sent);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(
+        SqlitePersistence.layerMemory,
+        IdAllocator.layer,
+        McpProviderSessions.layer,
+        NodeServices.layer,
+        NodeCrypto.layer,
+      )),
+    ),
   );
 
   it.effect(

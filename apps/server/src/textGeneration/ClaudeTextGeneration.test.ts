@@ -253,6 +253,89 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
     }),
   );
 
+  it.effect("re-prices a cold-rate title request once and never guesses an unknown cost", () =>
+    Effect.gen(function* () {
+      let price: number | null = null;
+      const pricing = { priceTokens: () => Effect.sync(() => [price]) };
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(layerNoSpend()),
+        Effect.provideService(TokenPricing, pricing),
+      );
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      yield* balance.configure(instanceId, {
+        linkedPlanInstanceId: ProviderInstanceId.make("plan"),
+        grantUsd: 100,
+        cycleEnd: "2026-12-01T00:00:00.000Z",
+      });
+      yield* withFakeClaudeEnv(
+        {
+          claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key" },
+          output: JSON.stringify({
+            type: "result",
+            is_error: false,
+            modelUsage: {
+              "cold-model": {
+                inputTokens: 21, outputTokens: 3, cacheReadInputTokens: 8, cacheCreationInputTokens: 1,
+              },
+            },
+            structured_output: { title: "Meter tokens" },
+          }),
+        },
+        (service) =>
+          service.generateThreadTitle({
+            cwd: process.cwd(),
+            message: "Meter tokens",
+            modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+          }),
+      ).pipe(
+        Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+        Effect.provideService(TokenPricing, pricing),
+      );
+      yield* balance.assertAvailable(instanceId).pipe(Effect.flip);
+      price = 0.25;
+      yield* balance.assertAvailable(instanceId);
+      const metered = (yield* balance.meter).get(instanceId);
+      expect(metered?.spendUsd).toBe(0.25);
+      expect(metered?.unpricedUsage).toBe(false);
+      yield* balance.recordCheckSpend(instanceId, null);
+      yield* balance.assertAvailable(instanceId).pipe(Effect.flip);
+      expect((yield* balance.meter).get(instanceId)?.stopKind).toBe("missing_usage");
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("keeps an interrupted paid branch request stopped when no tokens were reported", () =>
+    Effect.gen(function* () {
+      const probe = yield* makeProcessProbe;
+      const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      yield* balance.configure(instanceId, {
+        linkedPlanInstanceId: ProviderInstanceId.make("plan"),
+        grantUsd: 100,
+        cycleEnd: "2026-12-01T00:00:00.000Z",
+      });
+      yield* withFakeClaudeEnv(
+        { claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key" },
+          output: "", lifecyclePort: probe.port },
+        (service) => Effect.gen(function* () {
+          const fiber = yield* service.generateBranchName({
+            cwd: process.cwd(),
+            message: "Name the branch",
+            modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+          }).pipe(Effect.forkScoped);
+          yield* probe.started;
+          const interrupted = yield* Fiber.interrupt(fiber).pipe(Effect.forkScoped);
+          yield* probe.exited;
+          yield* Fiber.join(interrupted);
+        }),
+      ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+      yield* balance.assertAvailable(instanceId).pipe(Effect.flip);
+      const restarted = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+      const stopped = (yield* restarted.meter).get(instanceId);
+      expect(stopped?.balanceState).toBe("exhausted");
+      expect(stopped?.stopKind).toBe("missing_usage");
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
   it.effect("meters auxiliary tokens using configured rates rather than CLI reported dollars", () =>
     Effect.gen(function* () {
       const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));

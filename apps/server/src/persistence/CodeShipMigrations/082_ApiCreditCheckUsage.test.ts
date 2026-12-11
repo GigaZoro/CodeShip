@@ -1,0 +1,26 @@
+import { assert, it } from "@effect/vitest";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import { runMigrations } from "../Migrations.ts";
+
+it.effect("keeps legacy costs and stops intact when auxiliary receipt tracking starts", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* runMigrations({ toCodeShipMigrationInclusive: 81 });
+    yield* sql`INSERT INTO api_credit_balances (
+      instance_id, linked_plan_instance_id, grant_usd, cycle_anchor, cycle_start, cycle_end,
+      balance_state, checked_at, metering_started_at, check_spend_usd, unpriced_checks,
+      grant_stopped_at, charge_stopped_at
+    ) VALUES ('owner','owner',200,'2026-12-26','2026-11-26','2026-12-26','available',
+      '2026-12-10','2026-11-26',0.0520619,1,'2026-12-10','2026-12-11')`;
+    const before = yield* sql`SELECT * FROM api_credit_balances`;
+    yield* runMigrations();
+    assert.deepStrictEqual(yield* sql`SELECT * FROM api_credit_balances`, before);
+    assert.deepStrictEqual(yield* sql`SELECT * FROM api_credit_check_usage`, []);
+    const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN
+      SELECT model FROM text_generation_usage WHERE provider_instance_id='owner'
+      AND occurred_at >= '2026-11-26' AND occurred_at < '2026-12-26'`;
+    assert.include(plan.map((row) => row.detail).join(" "), "text_generation_usage_provider_time_idx");
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
