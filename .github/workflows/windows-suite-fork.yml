@@ -79,5 +79,7 @@ jobs:
             Write-Host "Handle unavailable: $_"
           }
           $trace = Join-Path $env:GITHUB_WORKSPACE .github/scripts/claude-review-windows-trace.cjs
+          $trace = $trace.Replace([char]92, [char]47)
+          $env:REVIEW_PROCESS_TRACE = Join-Path $env:RUNNER_TEMP review-processes.jsonl
           $env:NODE_OPTIONS = "$env:NODE_OPTIONS --require=`"$trace`""
           vp test run src/mcp/OrchestratorMcpToolkit.integration.test.ts -t "runs an assignment-isolated Claude review" --reporter=verbose
