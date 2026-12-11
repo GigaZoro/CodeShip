@@ -6,6 +6,7 @@ import {
   type ManualStepReviewInput,
   type ManualStepsListError,
 } from "@t3tools/contracts/manualSteps";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -17,9 +18,11 @@ import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as ManualStepReviewRepository from "../persistence/ManualStepReviews.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import { TextGenerationAttribution } from "../textGeneration/TextGenerationUsage.ts";
 import * as ThreadPageManualSteps from "./ThreadPageManualSteps.ts";
 
 const MAX_CONCURRENT_GENERATIONS = 2;
@@ -211,10 +214,18 @@ const make = Effect.gen(function* () {
     request: ManualStepReviewInput,
     force: boolean,
   ) {
-    let review = yield* awaitRun(request, force);
+    const inherited = yield* TextGenerationAttribution;
+    // The step's thread ID belongs to ThreadPage. A standalone review has no CodeShip thread.
+    const attribution = inherited.demandId?.trim()
+      ? inherited
+      : { threadId: null, demandId: originalDemandId("manual-step-review", yield* randomUuidV4) };
+    const run = awaitRun(request, force).pipe(
+      Effect.provideService(TextGenerationAttribution, attribution),
+    );
+    let review = yield* run;
     // A run that started for an older step version reviewed that version's text; once it is
     // done, this request starts or joins one that covers its own.
-    while (review.updatedAt < request.updatedAt) review = yield* awaitRun(request, force);
+    while (review.updatedAt < request.updatedAt) review = yield* run;
     return review;
   });
 

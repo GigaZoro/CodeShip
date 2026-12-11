@@ -1,9 +1,13 @@
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import {
   type TextGenerationError,
   TextGenerationError as TextGenerationFailure,
 } from "@t3tools/contracts/git";
 import type { ManualStep, ManualStepReview } from "@t3tools/contracts/manualSteps";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { OnDispatch } from "@t3tools/provider-core/server/textGenerationOperations";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -11,12 +15,23 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import { PersistenceDecodeError } from "../persistence/Errors.ts";
 import * as ManualStepReviewRepository from "../persistence/ManualStepReviews.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import {
+  TextGenerationAttribution,
+  TextGenerationUsageSink,
+} from "../textGeneration/TextGenerationUsage.ts";
+import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import * as ManualStepReviews from "./ManualStepReviews.ts";
 import * as ThreadPageManualSteps from "./ThreadPageManualSteps.ts";
 
@@ -82,7 +97,9 @@ const memoryRepository = (harness: Harness) =>
     }),
   );
 
-const layerFor = (harness: Harness) =>
+const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "test-model" };
+
+const layerFor = (harness: Harness, generation?: Layer.Layer<TextGeneration.TextGeneration>) =>
   ManualStepReviews.layer.pipe(
     Layer.provide(memoryRepository(harness)),
     Layer.provide(
@@ -104,37 +121,38 @@ const layerFor = (harness: Harness) =>
       } as unknown as ThreadPageManualSteps.ThreadPageManualSteps["Service"]),
     ),
     Layer.provide(
-      Layer.succeed(TextGeneration.TextGeneration, {
-        generateManualStepReview: (input: TextGeneration.ManualStepReviewGenerationInput) =>
-          Effect.gen(function* () {
-            yield* Ref.update(harness.generations, (count) => count + 1);
-            yield* Ref.update(harness.languages, (languages) => [...languages, input.language]);
-            const started = yield* Ref.get(harness.started);
-            if (started !== null) yield* Deferred.succeed(started, undefined);
-            const gate = yield* Ref.get(harness.gate);
-            if (gate !== null) yield* Deferred.await(gate);
-            const failure = yield* Ref.get(harness.failWith);
-            if (failure !== null) return yield* failure;
-            return {
-              summary: "Waiting for a sign-in.",
-              needsPerson: true,
-              solutions: [
-                {
-                  title: "Sign in",
-                  detail: "Run the command.",
-                  command: yield* Ref.get(harness.command),
-                  agentCanDo: false,
+      generation ??
+        Layer.succeed(TextGeneration.TextGeneration, {
+          generateManualStepReview: (input: TextGeneration.ManualStepReviewGenerationInput) =>
+            Effect.gen(function* () {
+              yield* Ref.update(harness.generations, (count) => count + 1);
+              yield* Ref.update(harness.languages, (languages) => [...languages, input.language]);
+              const started = yield* Ref.get(harness.started);
+              if (started !== null) yield* Deferred.succeed(started, undefined);
+              const gate = yield* Ref.get(harness.gate);
+              if (gate !== null) yield* Deferred.await(gate);
+              const failure = yield* Ref.get(harness.failWith);
+              if (failure !== null) return yield* failure;
+              return {
+                summary: "Waiting for a sign-in.",
+                needsPerson: true,
+                solutions: [
+                  {
+                    title: "Sign in",
+                    detail: "Run the command.",
+                    command: yield* Ref.get(harness.command),
+                    agentCanDo: false,
+                  },
+                ],
+                translation: {
+                  title: `${input.language}: ${input.step.title}`,
+                  step: `${input.language}: ${input.step.step}`,
                 },
-              ],
-              translation: {
-                title: `${input.language}: ${input.step.title}`,
-                step: `${input.language}: ${input.step.step}`,
-              },
-            };
-          }),
-      } as unknown as TextGeneration.TextGeneration["Service"]),
+              };
+            }),
+        } as unknown as TextGeneration.TextGeneration["Service"]),
     ),
-    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(ServerSettings.layerTest({ textGenerationModelSelection: modelSelection })),
     Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-manual-step-reviews-" })),
     Layer.provide(NodeServices.layer),
   );
@@ -148,6 +166,129 @@ const withReviews = <A, E>(
   }).pipe(Effect.provide(layerFor(harness).pipe(Layer.orDie)));
 
 describe("ManualStepReviews", () => {
+  it.effect(
+    "records request-local usage for a review and review-again, with no row on a cache hit",
+    () =>
+      Effect.gen(function* () {
+        const firstCallStarted = yield* Deferred.make<void>();
+        const finishFirstCall = yield* Deferred.make<void>();
+        const provider: ProviderInstance["textGeneration"]["generateManualStepReview"] = (input) =>
+          Effect.gen(function* () {
+            (yield* OnDispatch)();
+            if (input.language === "en") {
+              yield* Deferred.succeed(firstCallStarted, undefined);
+              yield* Deferred.await(finishFirstCall);
+              (yield* TextGenerationUsageSink)([
+                {
+                  model: input.modelSelection.model,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  cacheReadTokens: null,
+                  cacheWriteTokens: null,
+                },
+              ]);
+            }
+            return {
+              summary: "Review",
+              needsPerson: false,
+              solutions: [],
+              translation: { title: input.step.title, step: input.step.step },
+            };
+          });
+        const instance = {
+          instanceId: modelSelection.instanceId,
+          driverKind: ProviderDriverKind.make("codex"),
+          enabled: true,
+          textGeneration: { generateManualStepReview: provider },
+          snapshot: {
+            getSnapshot: Effect.succeed({
+              installed: true,
+              status: "ready",
+              auth: { status: "authenticated" },
+            }),
+          },
+        } as ProviderInstance;
+        const generation = yield* TextGeneration.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                listInstances: Effect.succeed([instance]),
+                getInstance: (id) =>
+                  Effect.succeed(id === instance.instanceId ? instance : undefined),
+              }),
+              Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+                resolveLink: () => Effect.die("unused"),
+              }),
+              Layer.mock(TextGenerators.TextGenerators)({ runner: () => Effect.undefined }),
+              ProviderInstallationGate.layer,
+              ServerSettings.layerTest({ textGenerationModelSelection: modelSelection }),
+              TextGenerationUsageRepository.layer,
+            ),
+          ),
+        );
+        const harness = yield* makeHarness;
+        const sql = yield* SqlClient.SqlClient;
+        const rows = sql<{
+          demand_id: string | null;
+          thread_id: string | null;
+          input_tokens: number | null;
+          output_tokens: number | null;
+        }>`
+        SELECT demand_id, thread_id, input_tokens, output_tokens
+        FROM text_generation_usage WHERE operation = 'generateManualStepReview' ORDER BY usage_id
+      `;
+        const demandId = `demand:${"a".repeat(64)}`;
+        const threadId = ThreadId.make("codeship-thread");
+        yield* Effect.gen(function* () {
+          const reviews = yield* ManualStepReviews.ManualStepReviews;
+          const input = { threadId: "minions", updatedAt: STEP_UPDATED_AT, language: "en" };
+          const first = yield* reviews
+            .review(input)
+            .pipe(
+              Effect.provideService(TextGenerationAttribution, { demandId, threadId }),
+              Effect.forkScoped,
+            );
+          yield* Deferred.await(firstCallStarted);
+          const standalone = { ...input, language: "uk" };
+          yield* reviews.review(standalone);
+          yield* Deferred.succeed(finishFirstCall, undefined);
+          const review = yield* Fiber.join(first);
+          expect(yield* reviews.review(input)).toEqual(review);
+
+          const priorRows = yield* rows;
+          yield* reviews.reviewAgain(standalone);
+          const refreshedRows = yield* rows;
+
+          const [standaloneRow, inheritedRow] = priorRows;
+          expect(priorRows).toHaveLength(2);
+          expect(standaloneRow).toEqual({
+            demand_id: expect.stringMatching(/^demand:[a-f0-9]{64}$/),
+            thread_id: null,
+            input_tokens: null,
+            output_tokens: null,
+          });
+          expect(inheritedRow).toEqual({
+            demand_id: demandId,
+            thread_id: threadId,
+            input_tokens: 0,
+            output_tokens: 0,
+          });
+          expect(refreshedRows).toEqual([
+            ...priorRows,
+            {
+              ...standaloneRow,
+              demand_id: expect.stringMatching(/^demand:[a-f0-9]{64}$/),
+            },
+          ]);
+          expect(new Set(refreshedRows.map((row) => row.demand_id)).size).toBe(3);
+        }).pipe(
+          Effect.provide(
+            layerFor(harness, Layer.succeed(TextGeneration.TextGeneration, generation)),
+          ),
+        );
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
   it.effect("returns the stored review without generating again", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness;
