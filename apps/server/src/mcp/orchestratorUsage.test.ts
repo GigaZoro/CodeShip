@@ -632,6 +632,35 @@ describe("staleUsageObservations", () => {
   });
 });
 
+it("publishes only confirmed API capacity for a separate credit account", () => {
+  const providerRow = provider("claudeAgent", { billingKind: "payPerUse" });
+  const credit = {
+    linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+    grantUsd: 50,
+    cycleStart: "2026-09-01T00:00:00.000Z",
+    cycleEnd: "2026-10-01T00:00:00.000Z",
+    estimatedRemainingUsd: 30,
+    balanceState: "available" as const,
+    checkedAt: "2026-09-03T11:55:00.000Z",
+    meteringStartedAt: "2026-09-01T00:00:00.000Z",
+    spendUsd: 15,
+    unpricedUsage: false,
+    spendSource: "metered" as const,
+  };
+  const confirmed = { ...credit, billingConfirmedUntil: credit.cycleEnd };
+  expect(publish(providerRow, { credit: confirmed }).usage?.usageAllowed).toBe(true);
+  for (const blocked of [
+    credit,
+    { ...confirmed, chargeStopped: true as const },
+    { ...confirmed, grantStopped: true as const },
+    { ...confirmed, unpricedUsage: true },
+    { ...confirmed, enabled: false },
+    { ...confirmed, billingConfirmedUntil: credit.cycleStart },
+  ]) {
+    expect(publish(providerRow, { credit: blocked }).usage?.usageAllowed).toBe(false);
+  }
+});
+
 it("publishes metered API spend without inventing subscription limits", () => {
   const api = provider("claudeAgent", {
     billingKind: "payPerUse",

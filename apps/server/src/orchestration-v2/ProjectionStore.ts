@@ -7025,7 +7025,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             -- row per scope and reset: its latest refusal is the last a later run lifts.
             SELECT limited.*, ROW_NUMBER() OVER (
               PARTITION BY provider_instance_id, model_scope,
-                CASE WHEN code = ${AUTH_REFRESH_FAILED_FAILURE_CODE} THEN 1 ELSE 0 END,
+                CASE WHEN code = ${AUTH_REFRESH_FAILED_FAILURE_CODE} THEN 1
+                     WHEN code IN ('api_credit_exhausted','api_credit_rate_limited') THEN 2 ELSE 0 END,
                 reset_at IS NULL,
                 CASE WHEN model_scope IS NULL THEN NULL ELSE reset_at END
               ORDER BY julianday(reset_at) DESC, julianday(refused_at) DESC
@@ -7035,6 +7036,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_usage_limit_lifts lift
                 WHERE lift.provider_instance_id = limited.provider_instance_id
+                  AND COALESCE(limited.code, '') NOT IN ('api_credit_exhausted','api_credit_rate_limited')
                   AND julianday(lift.lifted_at) >= julianday(limited.refused_at)
               )
               AND (model_scope IS NOT NULL OR (NOT EXISTS (

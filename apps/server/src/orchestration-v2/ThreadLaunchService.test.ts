@@ -31,7 +31,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
-import { ownedQuotaRoute } from "./autoCoordinatorAccount.ts";
+import { matchingAutoRoute } from "./autoRouteProof.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -1324,7 +1324,7 @@ it.effect(
       assert.equal((yield* threads.getThreadShell(threadId))?.autoRouteOwnerRunId, owner);
       assert.isUndefined(resumed.runs[1]?.autoRoute);
       assert.deepEqual(
-        ownedQuotaRoute(resumed.thread.autoRouteOwnerRunId, resumed.runs[1]!, resumed.runs),
+        matchingAutoRoute(resumed.thread.autoRouteOwnerRunId, resumed.runs[1]!, resumed.runs),
         receipt,
       );
       yield* threads.dispatch({
@@ -1336,7 +1336,7 @@ it.effect(
       assert.isUndefined((yield* threads.getThreadShell(threadId))?.autoRouteOwnerRunId);
       const pinned = yield* threads.getThreadProjection(threadId);
       assert.isNull(
-        ownedQuotaRoute(pinned.thread.autoRouteOwnerRunId, pinned.runs[1]!, pinned.runs),
+        matchingAutoRoute(pinned.thread.autoRouteOwnerRunId, pinned.runs[1]!, pinned.runs),
       );
       assert.deepEqual(pinned.runs[0]?.autoRoute, receipt);
     }).pipe(Effect.provide(harness.layer));
@@ -2584,10 +2584,12 @@ it.live(
               title: "Remote parent",
             },
           });
-          yield* tracker.stream(launched.threadId).pipe(
+          const setup = yield* tracker.stream(launched.threadId).pipe(
             Stream.filter((snapshot) => snapshot?.phase === "done" || snapshot?.phase === "failed"),
             Stream.runHead,
           );
+          const finalSetup = Option.getOrThrow(setup);
+          assert.equal(finalSetup?.phase, "done", finalSetup?.error ?? "Setup did not complete");
           assert.equal(yield* headAt(cwd), parent);
           assert.equal(yield* headAt(worktreePath), reviewed);
           assert.isTrue(yield* fs.exists(path.join(worktreePath, ".repos", "reference.ts")));

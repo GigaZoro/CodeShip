@@ -199,6 +199,7 @@ import {
   typedByPersonInClient,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
+import { matchingAutoRoute } from "./autoRouteProof.ts";
 import {
   ContextHandoffServiceV2,
   readForkHistoryItems,
@@ -1263,8 +1264,8 @@ function askedForLinkedMachine(
 // A workspace change detaches the session, which can settle the calling run at once. Queuing its
 // follow-up in a later command would let a delegated task report its result before that exists.
 function metadataUpdateContinuation(
-  command: Extract<OrchestrationV2Command, { readonly type: "thread.metadata.update" }>,
-): Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }> | undefined {
+  command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.metadata.update" }>,
+): Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }> | undefined {
   return command.continuation === undefined
     ? undefined
     : {
@@ -1273,6 +1274,17 @@ function metadataUpdateContinuation(
         threadId: command.threadId,
         messageId: command.continuation.messageId,
         text: command.continuation.text,
+        ...(command.continuationAutoRoute === undefined
+          ? {}
+          : {
+              modelSelection: command.continuationAutoRoute.selection,
+              autoRoute: command.continuationAutoRoute,
+              ...(command.continuationPreviousRunId === undefined
+                ? {}
+                : {
+                    autoRoutePreviousRunId: command.continuationPreviousRunId,
+                  }),
+            }),
         attachments: [],
         dispatchMode: { type: "queue_after_active" },
         ...(command.continuation.demandSourceRunId === undefined
@@ -3847,8 +3859,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const modelSelection = queuedRunModelSelection(projection, run);
           if (
             run.autoRoute !== undefined &&
-            ((followsCurrentConversation(message) && !threadIsAuto(projection.thread)) ||
-              !modelSelectionsEqual(run.autoRoute.selection, modelSelection))
+            followsCurrentConversation(message) &&
+            !threadIsAuto(projection.thread)
           ) {
             const { autoRoute: _superseded, ...withoutAutoRoute } = run;
             return {
@@ -4118,6 +4130,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             turnItemRunIds: newerRunIds,
           })).turnItems.length > 0;
         const ordinal = startedAhead ? nextRunOrdinal(projection) : queuedRun.ordinal;
+        const queuedKeepAuto =
+          queuedRun.autoRoute !== undefined ||
+          queuedRun.queueNeedsAutoRoute === true ||
+          queuedRun.modelSelection.quotaAwareAuto === true ||
+          (threadIsAuto(projection.thread) &&
+            (followsCurrentConversation(queuedMessage) ||
+              modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection)));
+        // A queued edit or a change of owner can invalidate an earlier decision. Keep
+        // the message intact. No registry lookup or provider call belongs in this lock.
+        if (
+          queuedKeepAuto &&
+          matchingAutoRoute(
+            projection.thread.autoRouteOwnerRunId,
+            { ...queuedRun, ordinal },
+            projection.runs,
+          ) === null
+        ) {
+          yield* Effect.logWarning("orchestration-v2.queued-auto-needs-route", {
+            threadId,
+            runId: queuedRun.id,
+          });
+          yield* writeSystemEvents([
+            {
+              type: "run.updated",
+              threadId,
+              runId: queuedRun.id,
+              providerInstanceId: queuedRun.providerInstanceId,
+              occurredAt: yield* DateTime.now,
+              payload: { ...withQueueHold(queuedRun, true), queueNeedsAutoRoute: true },
+            },
+          ]);
+          options?.onAdmitted?.();
+          return;
+        }
         const commandId = CommandId.make(`command:system:start-queued:${queuedRun.id}`);
         const rootNodeId = queuedRun.rootNodeId;
         const attemptId = queuedRun.activeAttemptId;
@@ -4628,6 +4674,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const {
           queueWaitingForQuota: _quota,
           queueHeldByUpdateDrain: _byDrain,
+          queueNeedsAutoRoute: _needsRoute,
           ...queuedRunBase
         } = queuedRun.queueHeldByRepoCap === true ? withQueueHold(queuedRun, false) : queuedRun;
         const startingRun: OrchestrationV2Run = {
@@ -4814,14 +4861,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const detachReason = freshContext
           ? FRESH_CONTEXT_DETACH_REASON
           : "Provider or model selection changed.";
-        const queuedKeepAuto =
-          (queuedRun === nextRun &&
-            nextRun !== originalRun &&
-            threadIsAuto(projection.thread) &&
-            (originalRun.autoRoute !== undefined || followsCurrent)) ||
-          queuedRun.autoRoute !== undefined ||
-          (threadIsAuto(projection.thread) &&
-            modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection));
         const nextQueuedThreadSelection = threadSelectionWithAuto(
           queuedRun.modelSelection,
           queuedKeepAuto,
@@ -11486,6 +11525,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       modelSelection = queueTailModelSelection(projection);
     }
+    // Admission and the thread lock are separate. A competing dispatch can invalidate a
+    // decision between them. Do not create a runnable placeholder or commit its receipt.
+    if (
+      dispatchKeepsAuto(projection.thread, command, autoRoute) &&
+      matchingAutoRoute(
+        projection.thread.autoRouteOwnerRunId,
+        {
+          ordinal: (previousRun?.ordinal ?? 0) + 1,
+          modelSelection,
+          autoRoute,
+        },
+        projection.runs,
+      ) === null
+    ) {
+      return yield* new OrchestratorAutoRouteUnavailableError({
+        commandId: command.commandId,
+        detail:
+          "Auto needs a verified route for this account and model. Retry to select a funded account.",
+      });
+    }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     for (const held of heldRunsToRelease) {
       yield* emit(
@@ -16982,13 +17041,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       editedSelection === undefined
         ? queuedRun
         : (() => {
-            const clearsAutoRoute =
-              queuedRun.autoRoute !== undefined &&
-              (command.modelSelection?.quotaAwareAuto !== true ||
-                !modelSelectionsEqual(queuedRun.autoRoute.selection, editedSelection));
-            const { autoRoute: _superseded, ...baseRun } = queuedRun;
+            const { autoRoute, queueNeedsAutoRoute: _needsRoute, ...baseRun } = queuedRun;
+            const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
+            const decision = wantsAuto
+              ? matchingAutoRoute(
+                  projection.thread.autoRouteOwnerRunId,
+                  {
+                    ordinal: queuedRun.ordinal,
+                    modelSelection: editedSelection,
+                    autoRoute:
+                      autoRoute && modelSelectionsEqual(autoRoute.selection, editedSelection)
+                        ? autoRoute
+                        : undefined,
+                  },
+                  projection.runs,
+                )
+              : null;
             return {
-              ...(clearsAutoRoute ? baseRun : queuedRun),
+              ...baseRun,
+              ...(decision
+                ? { autoRoute: decision }
+                : wantsAuto
+                  ? { queueNeedsAutoRoute: true as const }
+                  : {}),
               modelSelection: editedSelection,
               providerInstanceId: editedSelection.instanceId,
             };

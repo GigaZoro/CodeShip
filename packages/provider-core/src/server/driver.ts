@@ -101,6 +101,8 @@ export interface ProviderInstance {
   readonly sharesAddedAccounts?: boolean;
   /** Optional config secret fields currently reading or unreadable from their secret provider. */
   readonly optionalSecretIssues?: Readonly<Record<string, ProviderOptionalSecretIssue>> | undefined;
+  /** Checks the key held by the driver without exposing it to status consumers. */
+  readonly apiCreditBillingConfirmed?: Effect.Effect<boolean>;
   /** Workspace-funded Auto turns also verify the payer on their active native session. */
   readonly fundingForWorkspace?: (input: {
     readonly cwd: string;

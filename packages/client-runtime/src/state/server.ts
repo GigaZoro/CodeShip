@@ -1923,6 +1923,21 @@ export function createServerEnvironmentAtoms<R, E>(
     staleTimeMs: 30_000,
     refreshIntervalMs: 60_000,
   });
+  const apiCreditUsage = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:server:api-credit-usage",
+    tag: WS_METHODS.serverGetApiCreditUsage,
+    staleTimeMs: 60_000,
+    refreshTrigger: ({ environmentId }) => providersValueAtom(environmentId),
+  });
+  // A failed probe may have recorded a charge or left an unpriced request.
+  const refreshCredit = (
+    { environmentId }: { readonly environmentId: EnvironmentId },
+    registry: AtomRegistry.AtomRegistry,
+  ) =>
+    Effect.sync(() => {
+      registry.refresh(usageHolds({ environmentId, input: {} }));
+      registry.refresh(apiCreditUsage({ environmentId, input: {} }));
+    });
   // Usage readings stream in on their own; the polling only covers holds that end by the clock.
   const threadLimitStand = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:provider:thread-limit-stand",
@@ -2435,12 +2450,7 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.scheduledTasksSubscribeLinked,
     }),
     // A cold transcript scan is measured in seconds, so keep the result around
-    apiCreditUsage: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:server:api-credit-usage",
-      tag: WS_METHODS.serverGetApiCreditUsage,
-      staleTimeMs: 60_000,
-      refreshTrigger: ({ environmentId }) => providersValueAtom(environmentId),
-    }),
+    apiCreditUsage,
     // long enough that switching windows or re-rendering does not rescan. With
     // nothing to show yet, the server's last scan answers first, then a plain
     // read, then a read that waits for slow sources.
@@ -2555,6 +2565,29 @@ export function createServerEnvironmentAtoms<R, E>(
     usageHolds,
     threadLimitStand,
     creditGrants,
+    checkApiCredit: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:check-api-credit",
+      tag: WS_METHODS.providerCheckApiCredit,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.instanceId]),
+      },
+      onSettled: refreshCredit,
+    }),
+    prepareApiCreditBilling: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:prepare-api-credit-billing",
+      tag: WS_METHODS.providerPrepareApiCreditBilling,
+    }),
+    confirmApiCreditBilling: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:confirm-api-credit-billing",
+      tag: WS_METHODS.providerConfirmApiCreditBilling,
+      onSettled: refreshCredit,
+    }),
+    liftApiCreditChargeStop: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:lift-api-credit-charge-stop",
+      tag: WS_METHODS.providerLiftApiCreditChargeStop,
+      onSettled: refreshCredit,
+    }),
     retryUsageLimit: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:retry-usage-limit",
       tag: WS_METHODS.providerRetryUsageLimit,

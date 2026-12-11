@@ -219,6 +219,7 @@ import CodeShipMigration0078 from "./CodeShipMigrations/078_WorktreeOwnership.ts
 import CodeShipMigration0079 from "./CodeShipMigrations/079_AutoQuotaExclusions.ts";
 import CodeShipMigration0080 from "./CodeShipMigrations/080_ScheduledTaskIntervalBackoff.ts";
 import CodeShipMigration0081 from "./CodeShipMigrations/081_ThreadPullRequestLinksIndex.ts";
+import CodeShipMigration0082 from "./CodeShipMigrations/082_ApiCreditCheckUsage.ts";
 import CodeShipMigration0083 from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
 import CodeShipMigration0084 from "./CodeShipMigrations/084_FailureLedger.ts";
 import CodeShipMigration0085 from "./CodeShipMigrations/085_FailureLedgerBackfill.ts";
@@ -236,6 +237,7 @@ import CodeShipMigration0096 from "./CodeShipMigrations/096_FailureLedgerState.t
 import CodeShipMigration0097 from "./CodeShipMigrations/097_SubagentFailureReceipts.ts";
 import CodeShipMigration0098 from "./CodeShipMigrations/098_PendingRemoteLaunches.ts";
 import CodeShipMigration0099 from "./CodeShipMigrations/099_CommandQueuedAt.ts";
+import CodeShipMigration0100 from "./CodeShipMigrations/100_ApiCreditBillingProtection.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -442,6 +444,7 @@ const codeShipMigrationEntries = [
   [79, "AutoQuotaExclusions", CodeShipMigration0079],
   [80, "ScheduledTaskIntervalBackoff", CodeShipMigration0080],
   [81, "ThreadPullRequestLinksIndex", CodeShipMigration0081],
+  [82, "ApiCreditCheckUsage", CodeShipMigration0082],
   [83, "FailureQueueHoldOwnership", CodeShipMigration0083],
   [84, "FailureLedger", CodeShipMigration0084],
   [85, "FailureLedgerBackfill", CodeShipMigration0085],
@@ -459,6 +462,7 @@ const codeShipMigrationEntries = [
   [97, "SubagentFailureReceipts", CodeShipMigration0097],
   [98, "PendingRemoteLaunches", CodeShipMigration0098],
   [99, "CommandQueuedAt", CodeShipMigration0099],
+  [100, "ApiCreditBillingProtection", CodeShipMigration0100],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

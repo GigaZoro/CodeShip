@@ -12,6 +12,7 @@ import {
 import * as Schema from "effect/Schema";
 import {
   expiringPlanReset,
+  apiCreditExpiresAt,
   refusalScopeCoversModel,
   remainingUsagePercent,
   shouldUseClaudeApiCredits,
@@ -259,7 +260,8 @@ export function autoQuotaCapacities(
             credit.estimatedRemainingUsd !== null && credit.grantUsd > 0
               ? Math.max(0, Math.min(100, (credit.estimatedRemainingUsd / credit.grantUsd) * 100))
               : null;
-          const cycleEndMs = Date.parse(credit.cycleEnd);
+          const expiresAt = apiCreditExpiresAt(credit);
+          const cycleEndMs = Date.parse(expiresAt);
           const cycleStartMs = Date.parse(credit.cycleStart);
           const windowDurationMins =
             Number.isFinite(cycleEndMs) &&
@@ -270,9 +272,7 @@ export function autoQuotaCapacities(
           const definitionKey =
             key === null
               ? null
-              : usageAccountKey(
-                  JSON.stringify([provider.driver, key, "api_credit", credit.cycleEnd]),
-                )!;
+              : usageAccountKey(JSON.stringify([provider.driver, key, "api_credit", expiresAt]))!;
           windows = [
             {
               id: "api_credit",
@@ -281,7 +281,7 @@ export function autoQuotaCapacities(
               timeToResetMs: Number.isFinite(cycleEndMs)
                 ? Math.max(0, cycleEndMs - input.nowMs)
                 : null,
-              resetsAt: credit.cycleEnd,
+              resetsAt: expiresAt,
               observedAt: credit.checkedAt,
               ...(windowDurationMins === undefined ? {} : { windowDurationMins }),
               scope: "account",

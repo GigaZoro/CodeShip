@@ -143,6 +143,7 @@ describe("pay-per-use account priority", () => {
         unpricedUsage: false,
         cycleStart: "2026-11-01T00:00:00.000Z",
         cycleEnd,
+        billingConfirmedUntil: cycleEnd,
         estimatedRemainingUsd: 46.5,
         checkedAt: "2026-11-03T11:59:00.000Z",
         spendUsd: 3.5,
@@ -174,10 +175,10 @@ describe("pay-per-use account priority", () => {
       [],
     ],
     [
-      "excludes pay-per-use even ahead of extra plan credits",
+      "excludes both pay-per-use accounts and paid Claude extra usage",
       provider(second, { usageLimits: { ...full, credits: { unlimited: false, balance: "50" } } }),
       "available",
-      [second],
+      [],
     ],
     [
       "spent API credits stay unavailable with no reset clock",
@@ -613,13 +614,13 @@ describe("pay-per-use account priority", () => {
     });
     assert.deepEqual(
       accountsWithRoom(input([api("available"), plan, early])).map((account) => account.instanceId),
-      [second],
+      [],
     );
     assert.deepEqual(
       accountsWithRoom(input([api("exhausted"), plan, provider(third)])).map(
         (account) => account.instanceId,
       ),
-      [third, second],
+      [third],
     );
   });
 });
@@ -982,7 +983,7 @@ describe("limits from usage meters without a prior runtime refusal (AB#10467)", 
       expectedLimitedModels: [] as ReadonlyArray<string>,
     },
     {
-      name: "claude extra usage with usageAllowed=false and missing meters stays runnable",
+      name: "claude extra usage with usageAllowed=false and missing meters has no plan allowance",
       account: provider(primary, {
         usageLimits: {
           checkedAt,
@@ -991,7 +992,9 @@ describe("limits from usage meters without a prior runtime refusal (AB#10467)", 
           windows: [],
         },
       }),
-      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedAccounts: [[primary, null]] as ReadonlyArray<
+        readonly [ProviderInstanceId, string | null]
+      >,
       expectedLimitedModels: [] as ReadonlyArray<string>,
     },
     {
@@ -1289,6 +1292,7 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
     grantUsd: 200,
     cycleStart: "2026-11-26T00:00:00.000Z",
     cycleEnd: "2026-12-26T00:00:00.000Z",
+    billingConfirmedUntil: "2026-12-26T00:00:00.000Z",
     balanceState: "exhausted",
     checkedAt: "2026-12-09T12:55:00.000Z",
     exhaustedAt: "2026-12-09T12:55:00.000Z",
@@ -1345,6 +1349,78 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
         ),
       ),
     );
+
+  it.effect("requires positive local billing evidence before offering a credit check", () =>
+    Effect.gen(function* () {
+      const { billingConfirmedUntil: _old, ...legacy } = exhaustedCredit(primary);
+      const holds = yield* holdsFor([
+        provider(primary, {
+          usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+          payPerUse: legacy,
+        }),
+      ]);
+      assert.isFalse(holds.some((hold) => hold.apiCredit === true));
+      const confirmed = yield* holdsFor([
+        provider(primary, {
+          usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+          payPerUse: { ...legacy, billingConfirmedUntil: legacy.cycleEnd },
+        }),
+      ]);
+      assert.isTrue(confirmed.some((hold) => hold.apiCredit === true));
+    }),
+  );
+
+  it.effect(
+    "surfaces a disabled charge stop as a billing warning without offering a credit check",
+    () =>
+      Effect.gen(function* () {
+        const holds = yield* holdsFor([
+          provider(primary, {
+            enabled: false,
+            payPerUse: exhaustedCredit(primary, {
+              enabled: false,
+              chargeStopped: true,
+              unattested: true,
+            }),
+          }),
+          provider(second, {
+            payPerUse: exhaustedCredit(second, { enabled: false, unattested: true }),
+          }),
+        ]);
+        assert.deepEqual(holds, [{ instanceId: primary, chargeStopped: true }]);
+      }),
+  );
+
+  it.effect(
+    "clears an API refusal only after a newer credit success, never a later plan reading",
+    () =>
+      Effect.gen(function* () {
+        const refusal = {
+          refusedAt: "2026-12-09T15:00:00.000Z",
+          resetAt: "2026-12-10T10:00:00.000Z",
+          apiCredit: true as const,
+        };
+        const holds = yield* holdsFor(
+          [primary, second].map((id) =>
+            provider(id, {
+              usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+              payPerUse: exhaustedCredit(id, {
+                balanceState: "available",
+                checkedAt: id === primary ? creditAt : refusal.refusedAt,
+              }),
+            }),
+          ),
+          new Map([
+            [primary, [refusal]],
+            [second, [refusal]],
+          ]),
+        );
+        assert.deepEqual(
+          holds.map(({ instanceId }) => instanceId),
+          [second],
+        );
+      }),
+  );
 
   it.effect("omits disabled, unavailable, and signed-out accounts even when refusals exist", () =>
     Effect.gen(function* () {
@@ -1481,10 +1557,10 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
           assert.isUndefined(secondRetry.apiCreditChecked);
           assert.deepEqual(yield* Ref.get(checks), []);
           assert.deepEqual(yield* Ref.get(lifts), [primary, second]);
-          // Retrying a plan-exhausted consolidated account with enabled exhausted API credits runs the credit check.
+          // A routine retry, including one requested by MCP, only releases the plan hold.
           const thirdRetry = yield* routing.retryAccount(third);
-          assert.strictEqual(thirdRetry.apiCreditChecked, true);
-          assert.deepEqual(yield* Ref.get(checks), [third]);
+          assert.isUndefined(thirdRetry.apiCreditChecked);
+          assert.deepEqual(yield* Ref.get(checks), []);
           assert.deepEqual(yield* Ref.get(lifts), [primary, second, third]);
         }).pipe(Effect.provide(layer));
       }),
@@ -1572,7 +1648,8 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
             expectedHolds: [],
           },
           {
-            label: "consolidated with exhausted plan and extra usage balance has no hold",
+            label:
+              "paid extra usage on an exhausted plan does not remove a refused API credit hold",
             providers: [
               provider(primary, {
                 usageLimits: {
@@ -1582,11 +1659,10 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
                 payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
               }),
             ],
-            expectedHolds: [],
+            expectedHolds: [{ instanceId: primary, apiCredit: true }],
           },
           {
-            label:
-              "checkable apiCredit hold with stale model-scoped refusal still runs Check API credit on first retry",
+            label: "a stale model refusal never turns a plan retry into an API credit check",
             providers: [
               provider(primary, {
                 usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
@@ -1595,7 +1671,7 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
             ],
             refusals: new Map([[primary, [modelRefusal]]]),
             expectedHolds: [{ instanceId: primary, apiCredit: true }],
-            retryChecks: [primary],
+            retryChecks: [],
           },
           {
             label: "legacy pay-per-use blocked by earlier-expiring peer plan has no hold",
@@ -2267,6 +2343,7 @@ describe("releasing a held account", () => {
               grantUsd: 200,
               cycleStart: "2026-11-26T00:00:00.000Z",
               cycleEnd: "2026-12-26T00:00:00.000Z",
+              billingConfirmedUntil: "2026-12-26T00:00:00.000Z",
               balanceState: "exhausted",
               checkedAt: "2026-12-09T11:00:00.000Z",
               spendUsd: null,
@@ -4777,6 +4854,20 @@ describe("prepaid Codex credits", () => {
     );
   });
 
+  it("never treats a beyond-plan balance as prepaid even with an account grant", () => {
+    const account = codexAccount(paid);
+    const row = {
+      ...account,
+      usageLimits: {
+        ...account.usageLimits!,
+        credits: { billing: "beyond-plan" as const, balance: "45.00", unlimited: false },
+      },
+    };
+    const input = context([row], [paid]);
+    assert.isNull(AccountRouting.creditUse(row, input));
+    assert.isEmpty(accountsWithRoom({ ...input, driver: codexDriver, model }));
+  });
+
   it("leaves Claude's extra usage out", () => {
     const extraUsage = provider(primary, {
       usageLimits: {
@@ -5409,6 +5500,7 @@ describe("MCP sign-ins in the layer", () => {
                           unpricedUsage: false,
                           cycleStart: "2026-09-01T00:00:00.000Z",
                           cycleEnd: "2026-12-01T00:00:00.000Z",
+                          billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
                           estimatedRemainingUsd: 48,
                           balanceState: "available",
                           checkedAt: "2026-11-03T11:59:00.000Z",
@@ -6502,8 +6594,14 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       startedAutoRoute({
         ...base,
         providers: [
-          provider(primary, { usageLimits: healthyReading }),
-          provider(second, { usageLimits: healthyReading }),
+          provider(primary, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: healthyReading,
+          }),
+          provider(second, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: healthyReading,
+          }),
         ],
       }),
       { kind: "stay", selection: { instanceId: primary, model: "claude-opus-5-5" } },
@@ -6513,8 +6611,14 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       startedAutoRoute({
         ...base,
         providers: [
-          provider(primary, { usageLimits: limitedReading }),
-          provider(second, { usageLimits: healthyReading }),
+          provider(primary, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: limitedReading,
+          }),
+          provider(second, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: healthyReading,
+          }),
         ],
       }),
       { kind: "same_provider", selection: { instanceId: second, model: "claude-opus-5-5" } },
@@ -6524,18 +6628,147 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       startedAutoRoute({
         ...base,
         providers: [
-          provider(primary, { usageLimits: limitedReading }),
-          provider(second, { usageLimits: limitedReading }),
+          provider(primary, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: limitedReading,
+          }),
+          provider(second, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: limitedReading,
+          }),
         ],
       }),
       { kind: "reroute" },
     );
   });
 
+  it.each([
+    { authType: "gemini-api-key", allowed: false },
+    { authType: "agent-platform", allowed: false },
+    { authType: "oauth-personal", allowed: true },
+  ] as const)(
+    "rechecks $authType when an Auto fallback carries stale included funding",
+    ({ authType, allowed }) => {
+      const driver = ProviderDriverKind.make("antigravity");
+      const model = "gemini-3.1-pro";
+      const current = ProviderInstanceId.make("ag_current");
+      const target = ProviderInstanceId.make("ag_candidate");
+      const models = [
+        {
+          slug: model,
+          name: "Gemini",
+          isCustom: false,
+          capabilities: null,
+          funding: "included" as const,
+        },
+      ];
+      const candidate = provider(target, {
+        driver,
+        models,
+        auth: {
+          status: "authenticated",
+          type: authType,
+          funding: allowed ? "included" : "metered",
+        },
+        usageLimits: healthyReading,
+      });
+      const context = {
+        settings: {
+          ...settings([current, target]),
+          providerInstances: {
+            [current]: { driver, enabled: true },
+            [target]: { driver, enabled: true },
+          },
+        },
+        providers: [
+          provider(current, {
+            driver,
+            models,
+            auth: { status: "authenticated", type: "oauth-personal", funding: "included" },
+            usageLimits: limitedReading,
+          }),
+          candidate,
+        ],
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        driver,
+        model,
+        background: true,
+        selection: { instanceId: current, model, quotaAwareAuto: true },
+      };
+      const retry = autoLimitFailoverTarget(context);
+      assert.equal(retry?.instanceId, allowed ? target : undefined);
+      assert.equal(
+        automaticAccountEligibility(candidate, context).kind,
+        allowed ? "eligible" : "metered",
+      );
+      for (const scheduled of [true, false]) {
+        const accounts = accountsWithRoom({
+          ...context,
+          preferEarliestReset: scheduled,
+          funding: "verified",
+        });
+        assert.equal(
+          accounts.some((entry) => entry.instanceId === target),
+          allowed,
+        );
+      }
+    },
+  );
+
+  it("does not count Claude extra usage as spare plan capacity", () => {
+    const extra = provider(primary, {
+      auth: { status: "authenticated", funding: "included" },
+      usageLimits: {
+        ...limitedReading,
+        credits: { balance: "3", currency: "USD", unlimited: false },
+      },
+    });
+    const context = {
+      settings: settings([primary]),
+      providers: [extra],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      projectId,
+      nowMs,
+      driver: claude,
+      model: opus.model,
+    };
+    assert.deepEqual(accountsWithRoom(context), []);
+    assert.equal(automaticAccountEligibility(extra, context).kind, "usage_limited");
+    assert.deepEqual(accountsWithRoom({ ...context, funding: "verified" }), []);
+  });
+
+  it("does not keep an Auto owner after losing workspace proof or choose a metered replacement", () => {
+    const context = {
+      settings: settings([primary, second]),
+      providers: [
+        provider(primary, {
+          usageLimits: healthyReading,
+          auth: { status: "authenticated", fundingScope: "workspace", funding: "included" },
+        }),
+        provider(second, {
+          usageLimits: healthyReading,
+          auth: { status: "authenticated", funding: "metered" },
+        }),
+      ],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      selection: { instanceId: primary, model: opus.model, quotaAwareAuto: true },
+    };
+    assert.deepEqual(startedAutoRoute(context), { kind: "reroute" });
+    assert.equal(autoLimitFailoverTarget(context), undefined);
+  });
+
   it("skips pay-per-use accounts and respects runtimeMode during cross-provider Auto limit failover", () => {
     const codexId = ProviderInstanceId.make("codex_plan");
     const apiId = ProviderInstanceId.make("claude_api");
     const codexAccount = provider(codexId, {
+      auth: { status: "authenticated", funding: "included" },
       driver: ProviderDriverKind.make("codex"),
       models: [
         {
@@ -6579,17 +6812,14 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
     };
 
     // Full-access thread does not fail over onto a provider that only supports approval-required.
-    assert.isUndefined(autoLimitFailoverTarget({ ...ctx, runtimeMode: "full-access" }, undefined));
+    assert.isUndefined(autoLimitFailoverTarget({ ...ctx, runtimeMode: "full-access" }));
     // Compatible runtimeMode moves onto Codex plan allowance and never onto the pay-per-use Claude account.
-    assert.deepEqual(
-      autoLimitFailoverTarget({ ...ctx, runtimeMode: "approval-required" }, undefined),
-      {
-        instanceId: codexId,
-        model: "gpt-6.2-astra",
-        options: [{ id: "reasoningEffort", value: "xhigh" }],
-        quotaAwareAuto: true,
-      },
-    );
+    assert.deepEqual(autoLimitFailoverTarget({ ...ctx, runtimeMode: "approval-required" }), {
+      instanceId: codexId,
+      model: "gpt-6.2-astra",
+      options: [{ id: "reasoningEffort", value: "xhigh" }],
+      quotaAwareAuto: true,
+    });
   });
 
   describe("a limited Auto chat whose task asked for a tier", () => {

@@ -15,6 +15,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   type LimitAccount,
   accountFailoverStatus,
+  hasUsableApiCredit,
   displayLimitWindows,
   cursorUsageWindowDetails,
   describeAccountFailover,
@@ -36,6 +37,7 @@ import {
   exhaustedUsageWindow,
   hasLiveUsageWindows,
   planCapacityExpiresBeforeApiCredit,
+  shouldUseClaudeApiCredits,
   softDrainingUsageWindow,
   paceOf,
   paceRemainingPercent,
@@ -103,6 +105,85 @@ describe("new thread model fallback", () => {
     providers: [limited, available],
     now,
   };
+  it.each(["gemini-api-key", "agent-platform"] as const)(
+    "never chooses a %s fallback, even if the previous login had included capacity",
+    (type) => {
+      const gemini = { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" };
+      const account = provider({
+        instanceId: gemini.instanceId,
+        driver: ProviderDriverKind.make("antigravity"),
+        models: listing(gemini.model),
+        auth: { status: "authenticated", type, funding: "included" },
+      });
+      const candidate = { ...defaults, fallbackSelection: gemini, providers: [limited, account] };
+      expect(resolveNewThreadModelSelection(candidate).selection).toEqual(selection);
+      const changedLogin = {
+        ...defaults,
+        defaultSelection: gemini,
+        fallbackSelection: selection,
+        providers: [account, { ...limited, usageLimits: undefined }],
+      };
+      expect(resolveNewThreadModelSelection(changedLogin)).toEqual({
+        selection,
+        fallback: { provider: account, resetsAt: null },
+      });
+      expect(
+        resolveNewThreadModelSelection({ ...changedLogin, explicitSelection: gemini }),
+      ).toEqual({
+        selection: gemini,
+        fallback: null,
+      });
+      const peer = { ...account, instanceId: ProviderInstanceId.make("gemini_peer") };
+      expect(
+        resolveNewThreadModelSelection({
+          ...candidate,
+          providers: [limited, { ...account, enabled: false }, peer],
+        }).selection,
+      ).toEqual(selection);
+      const included = { ...peer, auth: { ...peer.auth, type: "oauth-personal" } };
+      expect(
+        resolveNewThreadModelSelection({ ...candidate, providers: [limited, account, included] })
+          .selection,
+      ).toEqual({ ...gemini, instanceId: included.instanceId });
+    },
+  );
+  it("does not move a new thread to a Claude fallback with paid extra usage only", () => {
+    const paid = {
+      ...available,
+      usageLimits: {
+        ...limited.usageLimits!,
+        credits: { unlimited: false, balance: "50", currency: "USD" },
+      },
+    };
+    expect(
+      resolveNewThreadModelSelection({ ...defaults, providers: [limited, paid] }).selection,
+    ).toEqual(selection);
+  });
+  it("moves off a Claude default with paid extra usage and no reset window, preserving an explicit pin", () => {
+    const paid = {
+      ...available,
+      usageLimits: {
+        checkedAt: available.checkedAt,
+        usageAllowed: false,
+        windows: [],
+        credits: { unlimited: true },
+      },
+    };
+    const input = {
+      defaultSelection: fallback,
+      fallbackSelection: selection,
+      providers: [paid, { ...limited, usageLimits: undefined }],
+      now,
+    };
+    expect(resolveNewThreadModelSelection(input)).toEqual({
+      selection,
+      fallback: { provider: paid, resetsAt: null },
+    });
+    expect(resolveNewThreadModelSelection({ ...input, explicitSelection: fallback })).toEqual({
+      selection: fallback,
+      fallback: null,
+    });
+  });
   it.each(["available", "exhausted"] as const)(
     "never uses pay-per-use as failover for a limited plan default when API credit is %s, while keeping an explicit pay-per-use default until exhausted",
     (balanceState) => {
@@ -126,6 +207,7 @@ describe("new thread model fallback", () => {
           unpricedUsage: false,
           cycleStart: "2026-09-01T00:00:00.000Z",
           cycleEnd: "2026-12-01T00:00:00.000Z",
+          billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
           estimatedRemainingUsd: 48,
           balanceState,
           checkedAt: "2026-09-03T11:00:00.000Z",
@@ -3497,6 +3579,7 @@ describe("accountFailoverStatus", () => {
         unpricedUsage: false,
         cycleStart: "2026-09-01T00:00:00.000Z",
         cycleEnd,
+        billingConfirmedUntil: cycleEnd,
         estimatedRemainingUsd: 48,
         balanceState: "available",
         checkedAt: "2026-09-03T11:00:00.000Z",
@@ -3568,6 +3651,58 @@ describe("accountFailoverStatus", () => {
       kind: "ready",
       active: "healthy",
     });
+  });
+
+  it.each([true, false])(
+    "never displays Claude extra usage as a ready plan (reset known %s)",
+    (known) => {
+      const primary = resettingPlan("primary", window.resetsAt);
+      const backup = resettingPlan("backup", window.resetsAt);
+      const exhausted = {
+        ...primary,
+        usageLimits: {
+          checkedAt: primary.checkedAt,
+          usageAllowed: false,
+          windows: known ? [{ ...window, usedPercent: 100 }] : [],
+          credits: { unlimited: true },
+        },
+      };
+      expect(ids(status([exhausted, backup]))).toEqual({
+        kind: "switched",
+        active: "backup",
+        limited: ["primary"],
+        until: known ? window.resetsAt : null,
+      });
+    },
+  );
+
+  it("requires positive local billing evidence even if a legacy snapshot says available", () => {
+    const api = apiAccount("api", "2026-09-30T00:00:00.000Z");
+    const { billingConfirmedUntil: _old, ...unconfirmed } = api.payPerUse!;
+    const plan = resettingPlan("plan", "2026-10-01T00:00:00.000Z");
+    const provider = { ...plan, payPerUse: unconfirmed };
+    expect(hasUsableApiCredit(provider, now)).toBe(false);
+    expect(shouldUseClaudeApiCredits(provider, now, null, true)).toBe(false);
+    expect(
+      hasUsableApiCredit(
+        { ...plan, payPerUse: { ...unconfirmed, billingConfirmedUntil: unconfirmed.cycleEnd } },
+        now,
+      ),
+    ).toBe(true);
+  });
+
+  it("uses the earlier verified expiration to choose between credit and plan capacity", () => {
+    const plan = resettingPlan("plan", "2026-09-15T00:00:00.000Z");
+    const grant = apiAccount("api", "2026-09-30T00:00:00.000Z").payPerUse!;
+    expect(shouldUseClaudeApiCredits({ ...plan, payPerUse: grant }, now)).toBe(false);
+    const credit = { ...grant, billingConfirmedUntil: "2026-09-10T00:00:00.000Z" };
+    expect(shouldUseClaudeApiCredits({ ...plan, payPerUse: credit }, now)).toBe(true);
+    expect(
+      shouldUseClaudeApiCredits(
+        { ...plan, payPerUse: credit },
+        Date.parse(credit.billingConfirmedUntil),
+      ),
+    ).toBe(false);
   });
 
   it("never reports a pay-per-use account as a switching target", () => {

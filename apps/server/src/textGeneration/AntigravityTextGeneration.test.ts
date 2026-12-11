@@ -293,6 +293,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
     });
 
   const textGeneration = yield* makeAntigravityTextGeneration({
+    browserAuth: true,
     profileDirectory,
     makeRuntime,
     withProcess,

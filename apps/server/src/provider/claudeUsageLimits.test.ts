@@ -182,7 +182,7 @@ describe("claudeUsageResponseToLimits", () => {
       {
         checkedAt,
         windows: [monthlyWindow],
-        credits: { balance: "453.69", currency: "USD", unlimited: false },
+        credits: { billing: "beyond-plan", balance: "453.69", currency: "USD", unlimited: false },
       },
     );
     const response = {
@@ -241,6 +241,7 @@ describe("claudeUsageResponseToLimits", () => {
       claudeUsageResponseToLimits({ checkedAt, response: utilizationOnly }).limits.windows,
     ).toEqual([monthlyWindow]);
     expect(claudeUsageResponseToLimits({ checkedAt, response }).limits.credits).toEqual({
+      billing: "beyond-plan",
       balance: "453.69",
       currency: "USD",
       unlimited: false,
@@ -257,13 +258,14 @@ describe("claudeUsageResponseToLimits", () => {
       claudeUsageResponseToLimits({ checkedAt, response: withExtra(extra_usage) as never }).limits
         .credits;
     expect(credits({ ...rateLimits.extra_usage, monthly_limit: null })).toEqual({
+      billing: "beyond-plan",
       currency: "USD",
       unlimited: true,
     });
     expect(credits({ ...rateLimits.extra_usage, is_enabled: false })).toBeUndefined();
     expect(
       credits({ ...rateLimits.extra_usage, currency: "jpy", decimal_places: undefined }),
-    ).toEqual({ balance: "45369", currency: "JPY", unlimited: false });
+    ).toEqual({ billing: "beyond-plan", balance: "45369", currency: "JPY", unlimited: false });
   });
 
   it("flags a $0 cap instead of reporting a monthly window", () => {
@@ -279,7 +281,7 @@ describe("claudeUsageResponseToLimits", () => {
       checkedAt,
       windows: [],
       zeroSpendCap: true,
-      credits: { balance: "0.00", currency: "USD", unlimited: false },
+      credits: { billing: "beyond-plan", balance: "0.00", currency: "USD", unlimited: false },
     });
   });
 
@@ -308,6 +310,37 @@ describe("claudeUsageResponseToLimits", () => {
 });
 
 describe("claudeRateLimitEventToUpdate", () => {
+  it.each([
+    { status: "rejected", overageStatus: "allowed" },
+    { status: "allowed", isUsingOverage: true, utilization: 0.2 },
+    { status: "allowed_warning", overageInUse: true },
+  ] as const)(
+    "reports the included window spent when extra usage is offered after refusal or in use (%j)",
+    (event) => {
+      const update = claudeRateLimitEventToUpdate(
+        { ...event, rateLimitType: "five_hour", resetsAt: 1790298600 },
+        noNames,
+      );
+      expect(update?.windows).toMatchObject([
+        {
+          id: "five_hour",
+          usedPercent: 100,
+          resetsAt: "2026-09-25T01:10:00.000Z",
+        },
+      ]);
+    },
+  );
+
+  it("keeps included capacity while extra usage is merely configured", () => {
+    const event = {
+      status: "allowed",
+      overageStatus: "allowed",
+      utilization: 0.2,
+      rateLimitType: "five_hour",
+    } as const;
+    expect(claudeRateLimitEventToUpdate(event, noNames)?.windows[0]?.usedPercent).toBe(20);
+  });
+
   it.each([undefined, {}, { five_hour: { utilization: "unknown" } }])(
     "recovers an unavailable OAuth account from a valid top-level window: %j",
     (unifiedWindows) => {

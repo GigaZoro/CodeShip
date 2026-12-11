@@ -152,6 +152,80 @@ it("requires operate permission for tool updates even alongside a read-only chec
   expect(requiredScopeForDeviceList({ updateTool: "hub" })).toBe(AuthOrchestrationOperateScope);
 });
 
+it.effect.each([
+  { scopes: [AuthProvidersManageScope], missing: AuthSettingsWriteScope },
+  { scopes: [AuthSettingsWriteScope], missing: AuthProvidersManageScope },
+])(
+  "requires $missing as well for local billing confirmation and charge release",
+  ({ scopes, missing }) =>
+    Effect.gen(function* () {
+      const tested = [
+        WS_METHODS.providerPrepareApiCreditBilling,
+        WS_METHODS.providerConfirmApiCreditBilling,
+        WS_METHODS.providerLiftApiCreditChargeStop,
+      ] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+            !(tested as ReadonlyArray<string>).includes(tag),
+        ),
+      );
+      const handled: string[] = [];
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(WS_METHODS.providerPrepareApiCreditBilling, () =>
+              Effect.sync(() => {
+                handled.push("prepare");
+                return "inaccessible";
+              }),
+            ),
+            group.toLayerHandler(WS_METHODS.providerConfirmApiCreditBilling, () =>
+              Effect.sync(() => {
+                handled.push("confirm");
+              }),
+            ),
+            group.toLayerHandler(WS_METHODS.providerLiftApiCreditChargeStop, () =>
+              Effect.sync(() => {
+                handled.push("lift");
+              }),
+            ),
+            RpcAuthorization.layer(scopes),
+          ),
+        ),
+      );
+      const input = {
+        instanceId: ProviderInstanceId.make("claude_fixture"),
+        reviewId: "review",
+        confirmedNoAutoReload: true as const,
+        confirmedUntil: "2026-12-31T00:00:00.000Z",
+      };
+      expect(requiredScopeForRpcMethod(WS_METHODS.providerCheckApiCredit)).toBe(
+        AuthProvidersManageScope,
+      );
+      expect(
+        yield* client[WS_METHODS.providerPrepareApiCreditBilling]({
+          instanceId: input.instanceId,
+          grantUsd: 200,
+          cycleEnd: input.confirmedUntil,
+        }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError", requiredPermission: missing });
+      expect(
+        yield* client[WS_METHODS.providerConfirmApiCreditBilling](input).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: missing,
+      });
+      expect(
+        yield* client[WS_METHODS.providerLiftApiCreditChargeStop]({
+          ...input,
+          chargeStoppedAt: "2026-12-01T00:00:00.000Z",
+        }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError", requiredPermission: missing });
+      expect(handled).toEqual([]);
+    }),
+);
+
 describe("RPC scope middleware", () => {
   const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;
   const group = WsRpcGroup.omit(

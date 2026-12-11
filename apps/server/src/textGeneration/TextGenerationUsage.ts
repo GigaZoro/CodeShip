@@ -26,9 +26,9 @@ export const TextGenerationUsageSink = Context.Reference<
   (usage: ReadonlyArray<TextGenerationCallUsage>) => void
 >("t3/textGeneration/TextGenerationUsage/Sink", { defaultValue: () => () => {} });
 
-/** Whether the selected account has a recorded plan refusal covering this call's model. */
-export const TextGenerationPlanRefused = Context.Reference<boolean>(
-  "t3/textGeneration/PlanRefused",
+/** A call admitted on API credit must stop if the grant disappears before launch. */
+export const TextGenerationRequiresApiCredit = Context.Reference<boolean>(
+  "t3/textGeneration/RequiresApiCredit",
   { defaultValue: () => false },
 );
 

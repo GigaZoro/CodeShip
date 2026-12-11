@@ -470,6 +470,8 @@ import {
   ProviderConsumeResetCreditInput,
   ProviderConsumeResetCreditResult,
   ProviderCreditGrantsResult,
+  ProviderApiCreditBillingConfirmation,
+  ProviderApiCreditBillingReview,
   ProviderRetryUsageLimitResult,
   ProviderThreadLimitStandResult,
   ProviderUsageHoldsResult,
@@ -701,6 +703,34 @@ const WsProviderRetryUsageLimitRpc = Rpc.make(WS_METHODS.providerRetryUsageLimit
   }),
   success: ProviderRetryUsageLimitResult,
   error: Schema.Union([ProviderSetupError, EnvironmentAuthorizationError]),
+});
+
+const WsProviderCheckApiCreditRpc = Rpc.make(WS_METHODS.providerCheckApiCredit, {
+  payload: ProviderSetupInput,
+  success: ProviderRetryUsageLimitResult,
+  error: ProviderSetupRpcError,
+});
+
+const WsProviderPrepareApiCreditBillingRpc = Rpc.make(WS_METHODS.providerPrepareApiCreditBilling, {
+  payload: ProviderApiCreditBillingReview,
+  success: Schema.String,
+  error: ProviderSetupRpcError,
+});
+
+const WsProviderConfirmApiCreditBillingRpc = Rpc.make(WS_METHODS.providerConfirmApiCreditBilling, {
+  payload: ProviderApiCreditBillingConfirmation,
+  success: Schema.Void,
+  error: ProviderSetupRpcError,
+});
+
+const WsProviderLiftApiCreditChargeStopRpc = Rpc.make(WS_METHODS.providerLiftApiCreditChargeStop, {
+  payload: Schema.Struct({
+    ...ProviderApiCreditBillingConfirmation.fields,
+    /** An open dialog must never acknowledge a later charge. */
+    chargeStoppedAt: IsoDateTime,
+  }),
+  success: Schema.Void,
+  error: ProviderSetupRpcError,
 });
 
 const WsProviderUsageHoldsRpc = Rpc.make(WS_METHODS.providerUsageHolds, {
@@ -2758,6 +2788,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderRetryUsageLimitRpc,
+  WsProviderCheckApiCreditRpc,
+  WsProviderPrepareApiCreditBillingRpc,
+  WsProviderConfirmApiCreditBillingRpc,
+  WsProviderLiftApiCreditChargeStopRpc,
   WsProviderUsageHoldsRpc,
   WsProviderThreadLimitStandRpc,
   WsProviderCreditGrantsRpc,

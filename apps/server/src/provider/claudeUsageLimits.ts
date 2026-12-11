@@ -253,6 +253,11 @@ function readOverage(info: SDKRateLimitInfo): ProviderUsageLimitsUpdate["overage
   return Object.keys(overage).length ? overage : undefined;
 }
 
+/** An offer to charge for more usage cannot release a plan refusal. */
+export function claudeIncludedUsageExhausted(info: SDKRateLimitInfo): boolean {
+  return info.status === "rejected" || info.isUsingOverage === true || info.overageInUse === true;
+}
+
 /** Stream utilization is 0-1. Drop unnamed overage buckets until probed to avoid unreconcilable rows. */
 export function claudeRateLimitEventToUpdate(
   info: SDKRateLimitInfo,
@@ -289,7 +294,7 @@ export function claudeRateLimitEventToUpdate(
   if (info.rateLimitType) {
     add(
       info.rateLimitType,
-      info.utilization,
+      claudeIncludedUsageExhausted(info) ? 1 : info.utilization,
       info.resetsAt ?? (info.rateLimitType === "overage" ? info.overageResetsAt : undefined),
     );
   }
@@ -371,7 +376,7 @@ export function claudeUsageResponseToLimits(input: {
     limits: {
       ...makeUsageLimits({ checkedAt, windows: windows.values() }),
       ...(extra?.is_enabled && extra.monthly_limit === 0 ? { zeroSpendCap: true } : {}),
-      ...(credits ? { credits } : {}),
+      ...(credits ? { credits: { ...credits, billing: "beyond-plan" as const } } : {}),
     },
     names: { overageIncluded },
   };

@@ -18,6 +18,8 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Option from "effect/Option";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
+import { ApiCreditBalance } from "../ApiCreditBalance.ts";
 
 import { makeClaudeTextGeneration } from "../../textGeneration/ClaudeTextGeneration.ts";
 import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
@@ -166,6 +168,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const serverSettings = yield* ServerSettingsService;
+    const credit = yield* Effect.serviceOption(ApiCreditBalance);
 
     const host = yield* ProviderHost.ProviderHost;
     // The server cwd is $HOME in packaged desktop builds, and `claude`
@@ -775,6 +778,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       displayName,
       accentColor,
       enabled,
+      apiCreditBillingConfirmed: Option.isSome(credit)
+        ? credit.value.billingConfirmed(instanceId, settingsSecretLiteral(config.apiKey))
+        : Effect.succeed(false),
       auth: auth.controller,
       plugins,
       configFolder,

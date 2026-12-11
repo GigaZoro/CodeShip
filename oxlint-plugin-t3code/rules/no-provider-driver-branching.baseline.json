@@ -15,7 +15,6 @@
   "apps/server/src/mcp/OrchestratorMcpService.ts": 2,
   "apps/server/src/mcp/orchestratorUsage.ts": 3,
   "apps/server/src/mcp/ReviewAssignmentRegistry.ts": 1,
-  "apps/server/src/orchestration-v2/AccountRouting.ts": 2,
   "apps/server/src/orchestration-v2/chooseQuotaDestination.ts": 4,
   "apps/server/src/orchestration-v2/IdleCompaction.ts": 1,
   "apps/server/src/orchestration-v2/IdleCompactionService.ts": 2,
@@ -81,5 +80,5 @@
   "packages/shared/src/commandOutput.ts": 1,
   "packages/shared/src/serverSettings.ts": 1,
   "packages/shared/src/usageFormat.ts": 1,
-  "packages/shared/src/usageLimits.ts": 21
+  "packages/shared/src/usageLimits.ts": 19
 }

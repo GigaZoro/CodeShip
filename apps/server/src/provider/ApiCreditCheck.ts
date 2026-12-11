@@ -27,7 +27,7 @@ const ClaudeUsage = Schema.Struct({
 const decodeApiError = Schema.decodeUnknownEffect(ApiError);
 const decodeClaudeUsage = Schema.decodeUnknownEffect(ClaudeUsage);
 
-/** Only an explicit user credit check invokes this billable request. */
+/** Only provider.checkApiCredit can invoke this billable request, after checking the key, billing confirmation and all stops. */
 export const checkApiCredit = Effect.fn("ApiCreditCheck.check")(function* (input: {
   readonly apiKey: string;
 }) {
@@ -44,6 +44,14 @@ export const checkApiCredit = Effect.fn("ApiCreditCheck.check")(function* (input
     }),
   );
   const response = yield* http.execute(request);
+  // An empty or malformed payment error is still a payment refusal. Never surface
+  // the response body or mistake this for an ordinary transport failure.
+  if (response.status === 402)
+    return yield* new ApiCreditCheckError({
+      status: response.status,
+      code: "payment_required",
+      detail: "Anthropic requires payment.",
+    });
   const body = yield* response.json;
   if (response.status < 200 || response.status >= 300) {
     const parsed = yield* decodeApiError(body);

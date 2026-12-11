@@ -29,14 +29,8 @@ type ProviderInstances = ServerSettings["providerInstances"];
  * its requests go to.
  */
 const SHARED_CONFIG_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> = {
-  claudeAgent: [
-    "apiCreditsEnabled",
-    "apiCreditGrantUsd",
-    "apiCreditCycleEnd",
-    "customModels",
-    "autoCompactWindow",
-    "idleCompaction",
-  ],
+  // Grant limits and billing confirmations belong only to the machine that verified them.
+  claudeAgent: ["customModels", "autoCompactWindow", "idleCompaction"],
   codex: ["customModels"],
   antigravity: ["customModels"],
   cursor: ["customModels"],

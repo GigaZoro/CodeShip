@@ -33,6 +33,8 @@ export function describeUsageHold(
   hold: ProviderUsageHold,
   formatTime: (isoDate: string) => string,
 ): string {
+  if (hold.chargeStopped)
+    return t("Anthropic reported a charge. Review billing in Usage → API credits.");
   if (hold.apiCredit)
     return t("API credit spent; waits for the next billing cycle or a successful credit check");
   if (hold.appCap) return t("ChatGPT's app limit stopped it");

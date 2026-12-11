@@ -196,6 +196,19 @@ const modelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
   model: "gpt-5.4",
 } satisfies ModelSelection;
+const autoDecision = {
+  version: 1,
+  driver: ProviderDriverKind.make("codex"),
+  selection: modelSelection,
+  entitlement: null,
+  decidedAt: "2026-12-10T00:22:18.000Z",
+  workClass: "interactive",
+  reason: "only_available",
+  alternative: null,
+  resetsAt: null,
+  observedAt: null,
+  inventory: "measured",
+} as const;
 const alternateInstanceId = ProviderInstanceId.make("codex_alternate");
 
 const layerVcsDriverRegistryTest = VcsDriverRegistry.layer.pipe(
@@ -2913,8 +2926,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         messageId: MessageId.make("runtime-delivery-intent-first"),
         text: "Start work.",
         attachments: [],
-        // Only the account choice changes; the thread still keeps it.
-        modelSelection: { ...modelSelection, quotaAwareAuto: true },
+        modelSelection,
+        autoRoute: autoDecision,
+        requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
         dispatchMode: { type: "start_immediately" },
       });
       const initial = yield* orchestrator.getThreadProjection(threadId);
@@ -12796,6 +12810,53 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("rejects unresolved Auto synchronously and leaves no runnable receipt", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-unresolved-auto");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("unresolved-auto-create"),
+        threadId,
+        projectId: ProjectId.make("unresolved-auto-project"),
+        createdBy: "user",
+        creationSource: "web",
+        title: "Funding unavailable",
+        modelSelection: { ...modelSelection, quotaAwareAuto: true },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      const command = {
+        type: "message.dispatch",
+        commandId: CommandId.make("unresolved-auto-dispatch"),
+        threadId,
+        messageId: MessageId.make("unresolved-auto-message"),
+        text: "Do not bill the placeholder",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      } as const;
+      for (const request of [
+        command,
+        {
+          ...command,
+          commandId: CommandId.make("unresolved-auto-requested"),
+          modelSelection,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+        },
+      ]) {
+        const error = yield* orchestrator.dispatch(request).pipe(Effect.flip);
+        assert.equal(error._tag, "OrchestratorAutoRouteUnavailableError");
+        const replay = yield* orchestrator.dispatch(request).pipe(Effect.flip);
+        assert.equal(replay._tag, "OrchestratorCommandPreviouslyRejectedError");
+        assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).runs);
+      }
+    }),
+  );
+
   it.effect(
     "starts a queued message that names no model on a started Auto thread without leaking quotaAwareAuto onto the run",
     () =>
@@ -12826,6 +12887,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           attachments: [],
           modelSelection,
           requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          autoRoute: autoDecision,
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "web",
@@ -12876,7 +12938,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect(
-    "starts an idle server wake without modelSelection on a started Auto thread without leaking quotaAwareAuto, while keeping unstarted Auto unresolved",
+    "allows a verified idle Auto wake and refuses unstarted, switched or unowned selections before creating a run",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -12905,6 +12967,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           attachments: [],
           modelSelection,
           requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          autoRoute: autoDecision,
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "web",
@@ -12951,8 +13014,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           quotaAwareAuto: true,
         });
 
-        // Negative control: an unstarted Auto thread without a resolved run must keep quotaAwareAuto: true
-        // so ProviderTurnStartService still fails closed with auto_route_unresolved.
+        // An unstarted thread has no decision to inherit.
         const unstartedThreadId = ThreadId.make("runtime-layer-unstarted-auto-fails-closed");
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -12968,22 +13030,24 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           branch: null,
           worktreePath: process.cwd(),
         });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`${unstartedThreadId}:first`),
-          threadId: unstartedThreadId,
-          messageId: MessageId.make(`${unstartedThreadId}:first`),
-          text: "unrouted",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
+        const refusedUnstarted = yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${unstartedThreadId}:first`),
+            threadId: unstartedThreadId,
+            messageId: MessageId.make(`${unstartedThreadId}:first`),
+            text: "unrouted",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.flip);
+        assert.equal(refusedUnstarted._tag, "OrchestratorAutoRouteUnavailableError");
         const unstartedProjection = yield* orchestrator.getThreadProjection(unstartedThreadId);
-        assert.isTrue(unstartedProjection.runs[0]?.modelSelection.quotaAwareAuto);
+        assert.isEmpty(unstartedProjection.runs);
 
-        // Started thread whose user switched models and toggled Auto on (no run on the new model yet)
-        // still resolves the selection cleanly instead of failing with auto-route-unresolved.
+        // A previous run on another model cannot fund a newly selected model.
         const switchedSelection = { ...modelSelection, model: "gpt-5.5" } satisfies ModelSelection;
         const switchedThreadId = ThreadId.make("runtime-layer-idle-wake-started-auto-model-switch");
         yield* orchestrator.dispatch({
@@ -13031,36 +13095,36 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId: switchedThreadId,
           modelSelection: { ...switchedSelection, quotaAwareAuto: true },
         });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`${switchedThreadId}:wake`),
-          threadId: switchedThreadId,
-          messageId: MessageId.make(`${switchedThreadId}:wake`),
-          text: "Pull request updated",
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "agent",
-          creationSource: "server",
-          notification: {
-            source: { kind: "monitor" },
-            outcome: "updated",
-            summary: "Pull request updated",
-          },
-        });
+        const refusedSwitched = yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${switchedThreadId}:wake`),
+            threadId: switchedThreadId,
+            messageId: MessageId.make(`${switchedThreadId}:wake`),
+            text: "Pull request updated",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "Pull request updated",
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(refusedSwitched._tag, "OrchestratorAutoRouteUnavailableError");
         const switchedProjection = yield* orchestrator.getThreadProjection(switchedThreadId);
         const switchedWake = switchedProjection.runs.find(
           (run) => run.userMessageId === MessageId.make(`${switchedThreadId}:wake`),
         )!;
-        assert.equal(switchedWake.status, "starting");
-        assert.deepEqual(switchedWake.modelSelection, switchedSelection);
-        assert.isUndefined(switchedWake.modelSelection.quotaAwareAuto);
+        assert.isUndefined(switchedWake);
         assert.deepEqual(switchedProjection.thread.modelSelection, {
           ...switchedSelection,
           quotaAwareAuto: true,
         });
 
-        // Negative control: an unstarted Auto thread with only a never-started cancelled or
-        // rolled_back concrete run must still keep quotaAwareAuto: true so turn start fails closed.
+        // Cancelled and rolled-back runs do not establish funding.
         for (const unstartedStatus of ["cancelled", "rolled_back"] as const) {
           const gatedThreadId = ThreadId.make(
             `runtime-layer-unstarted-auto-${unstartedStatus}-fails-closed`,
@@ -13109,22 +13173,25 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               },
             ],
           });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make(`${gatedThreadId}:next`),
-            threadId: gatedThreadId,
-            messageId: MessageId.make(`${gatedThreadId}:next`),
-            text: "unrouted after cancelled run",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
+          const refusedGated = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${gatedThreadId}:next`),
+              threadId: gatedThreadId,
+              messageId: MessageId.make(`${gatedThreadId}:next`),
+              text: "unrouted after cancelled run",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            })
+            .pipe(Effect.flip);
+          assert.equal(refusedGated._tag, "OrchestratorAutoRouteUnavailableError");
           const gatedProjection = yield* orchestrator.getThreadProjection(gatedThreadId);
           const nextRun = gatedProjection.runs.find(
             (run) => run.userMessageId === MessageId.make(`${gatedThreadId}:next`),
           );
-          assert.isTrue(nextRun?.modelSelection.quotaAwareAuto);
+          assert.isUndefined(nextRun);
         }
       }),
   );
@@ -13151,7 +13218,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           inventory: "measured" as const,
         };
 
-        for (const mode of ["edit-with-auto", "edit-manual-pin-same-model"] as const) {
+        for (const mode of [
+          "edit-with-auto",
+          "edit-unverified-auto",
+          "edit-manual-pin-same-model",
+        ] as const) {
           const threadId = ThreadId.make(`runtime-layer-queued-edit-${mode}`);
           yield* orchestrator.dispatch({
             type: "thread.create",
@@ -13176,6 +13247,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             attachments: [],
             modelSelection,
             requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+            autoRoute: autoDecision,
             dispatchMode: { type: "start_immediately" },
             createdBy: "user",
             creationSource: "web",
@@ -13208,7 +13280,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             modelSelection:
               mode === "edit-with-auto"
                 ? { ...modelSelection, quotaAwareAuto: true }
-                : reroutedSelection,
+                : mode === "edit-unverified-auto"
+                  ? { ...reroutedSelection, quotaAwareAuto: true }
+                  : reroutedSelection,
           });
           const edited = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
             (run) => run.id === queued.id,
@@ -13236,6 +13310,35 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           yield* orchestrator.resumeQueuedRuns;
           const after = yield* orchestrator.getThreadProjection(threadId);
           const started = after.runs.find((run) => run.id === queued.id)!;
+          if (mode === "edit-unverified-auto") {
+            assert.equal(started.status, "queued");
+            assert.isTrue(started.queueHeld);
+            assert.isTrue(started.queueNeedsAutoRoute);
+            assert.deepEqual(after.thread.modelSelection, {
+              ...modelSelection,
+              quotaAwareAuto: true,
+            });
+            yield* orchestrator.dispatch({
+              type: "queued-run.edit",
+              commandId: CommandId.make(`${threadId}:repin`),
+              threadId,
+              runId: queued.id,
+              text: "edited queued follow-up",
+              modelSelection: reroutedSelection,
+            });
+            yield* orchestrator.dispatch({
+              type: "queue.resume",
+              commandId: CommandId.make(`${threadId}:resume`),
+              threadId,
+            });
+            const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.id === queued.id,
+            )!;
+            assert.equal(resumed.status, "starting");
+            assert.isUndefined(resumed.queueNeedsAutoRoute);
+            assert.deepEqual(resumed.modelSelection, reroutedSelection);
+            continue;
+          }
           assert.equal(started.status, "starting");
           assert.isUndefined(started.modelSelection.quotaAwareAuto);
           if (mode === "edit-with-auto") {

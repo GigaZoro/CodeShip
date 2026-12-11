@@ -50,6 +50,10 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.providerMcpSetEnabled]: AuthProvidersManageScope,
   // Releasing a held account sends the next turns of every thread on it back to that account.
   [WS_METHODS.providerRetryUsageLimit]: AuthProvidersManageScope,
+  [WS_METHODS.providerCheckApiCredit]: AuthProvidersManageScope,
+  [WS_METHODS.providerPrepareApiCreditBilling]: AuthProvidersManageScope,
+  [WS_METHODS.providerConfirmApiCreditBilling]: AuthProvidersManageScope,
+  [WS_METHODS.providerLiftApiCreditChargeStop]: AuthProvidersManageScope,
   [WS_METHODS.serverCheckSecretSource]: AuthSettingsWriteScope,
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
@@ -157,6 +161,12 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (
+    method === WS_METHODS.providerPrepareApiCreditBilling ||
+    method === WS_METHODS.providerConfirmApiCreditBilling ||
+    method === WS_METHODS.providerLiftApiCreditChargeStop
+  )
+    return [AuthProvidersManageScope, AuthSettingsWriteScope];
   if (
     method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
     typeof input === "object" &&

@@ -83,6 +83,8 @@ export type ServerProviderResetCredit = typeof ServerProviderResetCredit.Type;
 
 /** Paid usage beyond the plan: Codex credits, or Claude's extra usage. */
 export const ServerProviderUsageCredits = Schema.Struct({
+  /** A provider's overage budget is for display only. It cannot fund an automatic turn. */
+  billing: Schema.optional(Schema.Literal("beyond-plan")),
   /** What is left, in `currency` when it is money; absent when the provider gives no balance. */
   balance: Schema.optional(TrimmedNonEmptyString),
   currency: Schema.optional(TrimmedNonEmptyString),
@@ -359,6 +361,24 @@ export const ProviderCreditGrant = Schema.Struct({
 });
 export type ProviderCreditGrant = typeof ProviderCreditGrant.Type;
 
+/** The account, grant and stop displayed when the billing dialog opened. */
+export const ProviderApiCreditBillingReview = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  grantUsd: NonNegativeNumber,
+  cycleEnd: IsoDateTime,
+  chargeStoppedAt: Schema.optionalKey(IsoDateTime),
+});
+export type ProviderApiCreditBillingReview = typeof ProviderApiCreditBillingReview.Type;
+
+/** Valid only on this machine and bound by the server to the current key and cycle. */
+export const ProviderApiCreditBillingConfirmation = Schema.Struct({
+  reviewId: TrimmedNonEmptyString,
+  instanceId: ProviderInstanceId,
+  confirmedNoAutoReload: Schema.Literal(true),
+  confirmedUntil: IsoDateTime,
+});
+export type ProviderApiCreditBillingConfirmation = typeof ProviderApiCreditBillingConfirmation.Type;
+
 /** Whether new work can start on an account once Try again has lifted its holds. */
 export const ProviderRetryUsageLimitResult = Schema.Struct({
   /** When new work can start on it again; absent when it can start now, and from older servers. */
@@ -374,6 +394,8 @@ export type ProviderRetryUsageLimitResult = typeof ProviderRetryUsageLimitResult
 
 /** An account CodeShip skips after a usage refusal until the hold ends or Try again lifts it. */
 export const ProviderUsageHold = Schema.Struct({
+  /** A billing warning only. Ordinary retries and probes cannot clear it. */
+  chargeStopped: Schema.optionalKey(Schema.Literal(true)),
   instanceId: ProviderInstanceId,
   apiCredit: Schema.optional(Schema.Literal(true)),
   /** When the hold ends by itself; absent when only the next turn shows whether the cap is gone. */

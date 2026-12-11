@@ -43,6 +43,7 @@ const baseCredit = {
   grantUsd: 200,
   cycleStart: "2026-11-26T00:00:00.000Z",
   cycleEnd: "2099-12-26T00:00:00.000Z",
+  billingConfirmedUntil: "2099-12-26T00:00:00.000Z",
   checkedAt: "2026-12-09T11:00:00.000Z",
   meteringStartedAt: "2026-11-26T00:00:00.000Z",
   balanceState: "available" as const,

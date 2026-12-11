@@ -198,6 +198,7 @@ export function selectOperatorBlockers<Thread>(input: {
         (blocker): blocker is UsageHoldBlocker =>
           blocker.kind === "usage-hold" &&
           blocker.hold.hold.apiCredit !== true &&
+          blocker.hold.hold.chargeStopped !== true &&
           input.canRetryHold(blocker.hold),
       ),
     },

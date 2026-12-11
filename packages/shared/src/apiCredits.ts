@@ -1,18 +1,30 @@
 import type { ApiCreditUsageRow } from "@t3tools/contracts/apiCreditUsage";
 import type { ServerProviderApiCredit } from "@t3tools/contracts/provider";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ProviderApiCreditBillingConfirmation,
+  ProviderApiCreditBillingReview,
+} from "@t3tools/contracts/providerUsageLimits";
+import * as DateTime from "effect/DateTime";
 import { t } from "./i18n.ts";
 import { formatUsd } from "./usageFormat.ts";
-import { formatDuration } from "./usageLimits.ts";
+import {
+  apiCreditExpiresAt,
+  formatDuration,
+  hasCurrentApiCreditConfirmation,
+} from "./usageLimits.ts";
 
 /**
- * `spent` and `expired` mirror `accountUsageTier`: routing stops on Anthropic's refusal, CodeShip's
+ * `spent` and `expired` mirror `hasUsableApiCredit`. Routing stops on Anthropic's refusal, CodeShip's
  * grant stop or the cycle end. `unknown` is a balance not yet metered; `error` is a non-fatal
  * configuration or secret-read problem on attached API credits while the plan itself keeps running.
  */
 export type ApiCreditAccountState =
   | "available"
   | "unknown"
+  | "charge_stopped"
+  | "unattested"
+  | "unpriced"
   | "spent"
   | "expired"
   | "disabled"
@@ -29,8 +41,91 @@ export interface ApiCreditAccountView {
   /** 0–100 and at least 1 while any credit is left; null when the remaining credit is unknown. */
   readonly remainingPercent: number | null;
   readonly expiresAt: string;
+  readonly chargeStoppedAt?: string;
+  readonly billingConfirmedUntil?: string;
   /** Why the numbers are incomplete or the account stopped, when there is a reason. */
   readonly note: string | null;
+}
+
+export type ApiCreditBillingAction =
+  | { readonly kind: "confirm"; readonly input: ProviderApiCreditBillingConfirmation }
+  | {
+      readonly kind: "lift";
+      readonly input: ProviderApiCreditBillingConfirmation & { readonly chargeStoppedAt: string };
+    };
+
+export type PrepareApiCreditBilling = (
+  input: ProviderApiCreditBillingReview,
+) => Promise<{ reviewId: string } | { error: string }>;
+export const apiCreditBillingReview = (
+  account: ApiCreditAccountView,
+): ProviderApiCreditBillingReview => ({
+  instanceId: account.instanceId,
+  grantUsd: account.grantUsd,
+  cycleEnd: account.expiresAt,
+  ...(account.state === "charge_stopped" && account.chargeStoppedAt
+    ? { chargeStoppedAt: account.chargeStoppedAt }
+    : {}),
+});
+export type SaveApiCreditBilling = (action: ApiCreditBillingAction) => Promise<string | null>;
+
+/** UTC only. Reject dates JavaScript normalizes, including an extra day in a short month. */
+export function apiCreditBillingAction(
+  account: ApiCreditAccountView,
+  form: {
+    readonly reviewId: string | null;
+    readonly confirmed: boolean;
+    readonly expiresUtc: string;
+    readonly accountName: string;
+  },
+  now: number,
+): ApiCreditBillingAction | null {
+  if (!form.reviewId || !form.confirmed || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(form.expiresUtc))
+    return null;
+  const confirmedUntil = form.expiresUtc.replace(" ", "T") + ":00.000Z";
+  const end = Date.parse(confirmedUntil);
+  if (
+    !(end > now) ||
+    DateTime.formatIso(DateTime.makeUnsafe(end)) !== confirmedUntil ||
+    !(Date.parse(account.expiresAt) > now)
+  )
+    return null;
+  const input = {
+    instanceId: account.instanceId,
+    reviewId: form.reviewId,
+    confirmedUntil,
+    confirmedNoAutoReload: true as const,
+  };
+  if (account.state === "unattested") return { kind: "confirm", input };
+  if (
+    account.state !== "charge_stopped" ||
+    !account.chargeStoppedAt ||
+    form.accountName !== account.instanceId
+  )
+    return null;
+  return { kind: "lift", input: { ...input, chargeStoppedAt: account.chargeStoppedAt } };
+}
+
+export function apiCreditBillingCopy(account: ApiCreditAccountView) {
+  const lifting = account.state === "charge_stopped";
+  return {
+    lifting,
+    title: lifting ? t("Lift charge stop") : t("Confirm billing"),
+    review: t("Review billing for {account}", { account: account.displayName }),
+    instructions: lifting
+      ? t(
+          "Resolve the reported charge in Anthropic Console first. Lifting this stop leaves other limits and the account switch unchanged.",
+        )
+      : t(
+          "Check this key and its organization in Anthropic Console. This confirmation applies only on this machine and ends with the current cycle or the earlier expiration you enter.",
+        ),
+    expiry: t("Earlier of key and promotional credit expiration (UTC)"),
+    pattern: t("Use YYYY-MM-DD HH:mm in UTC."),
+    statement: t(
+      "I verified this key and organization have promotional funds, zero purchased balance, automatic reload off and no paid fallback.",
+    ),
+    typeAccount: t("Type {id} to lift this charge stop.", { id: account.instanceId }),
+  };
 }
 
 export interface ApiCreditSummary {
@@ -56,6 +151,45 @@ const usable = (account: ApiCreditAccountView) =>
 
 const expiryMillis = (iso: string) => Date.parse(iso) || Infinity;
 
+function accountState(credit: ServerProviderApiCredit, now: number): ApiCreditAccountState {
+  if (credit.chargeStopped || credit.stopKind === "charge_reported") return "charge_stopped";
+  if (
+    credit.stopKind === "missing_usage" ||
+    credit.stopKind === "pricing_unavailable" ||
+    credit.stopKind === "meter_fault"
+  )
+    return "unpriced";
+  if (credit.configurationError === undefined) {
+    if (credit.unpricedUsage) return "unpriced";
+    if (expiryMillis(credit.cycleEnd) <= now) return "expired";
+    if (!hasCurrentApiCreditConfirmation(credit, now)) return "unattested";
+  }
+  if (credit.enabled === false) return "disabled";
+  if (credit.configurationError !== undefined) return "error";
+  if (credit.grantStopped || credit.balanceState === "exhausted") return "spent";
+  return credit.estimatedRemainingUsd === null ? "unknown" : "available";
+}
+
+function billingWarning(
+  credit: ServerProviderApiCredit,
+  state: ApiCreditAccountState,
+): string | null {
+  if (state === "charge_stopped")
+    return t(
+      "Anthropic reported a charge. Review this account in Console before lifting the stop.",
+    );
+  if (state === "unattested")
+    return t(
+      "Verify the promotional balance, key expiration and payment settings in Anthropic Console.",
+    );
+  if (state === "unpriced") {
+    return credit.stopKind === "missing_usage"
+      ? t("Usage is missing for a previous request. The account stays blocked for this cycle.")
+      : t("Spending is unknown. CodeShip will check again when usage and prices are available.");
+  }
+  return null;
+}
+
 export function summarizeApiCredits(
   rows: ReadonlyArray<ApiCreditUsageRow>,
   now: number,
@@ -63,22 +197,12 @@ export function summarizeApiCredits(
   const accounts = rows
     .flatMap((row) =>
       row.apiAccounts.map(({ instanceId, displayName, credit }): ApiCreditAccountView => {
-        const state: ApiCreditAccountState =
-          credit.enabled === false
-            ? "disabled"
-            : credit.configurationError !== undefined
-              ? "error"
-              : expiryMillis(credit.cycleEnd) <= now
-                ? "expired"
-                : credit.balanceState === "exhausted"
-                  ? "spent"
-                  : credit.estimatedRemainingUsd === null
-                    ? "unknown"
-                    : "available";
+        const state = accountState(credit, now);
+        const warning = billingWarning(credit, state);
         const remainingUsd =
           state === "spent" || state === "expired"
             ? 0
-            : state === "error" || credit.estimatedRemainingUsd === null
+            : state === "error" || warning !== null || credit.estimatedRemainingUsd === null
               ? null
               : Math.max(0, credit.estimatedRemainingUsd);
         return {
@@ -95,16 +219,23 @@ export function summarizeApiCredits(
               : remainingUsd <= 0
                 ? 0
                 : Math.max(1, Math.round(Math.min(100, (remainingUsd / credit.grantUsd) * 100))),
-          expiresAt: credit.cycleEnd,
+          expiresAt: apiCreditExpiresAt(credit),
+          ...(state === "charge_stopped" && credit.exhaustedAt
+            ? { chargeStoppedAt: credit.exhaustedAt }
+            : {}),
+          ...(credit.billingConfirmedUntil
+            ? { billingConfirmedUntil: credit.billingConfirmedUntil }
+            : {}),
           note:
-            state === "disabled"
+            warning ??
+            (state === "disabled"
               ? ((credit.configurationError === undefined ? credit.reason : undefined) ??
                 t("Included API credits are turned off for this account."))
               : (credit.configurationError ??
                 credit.reason ??
                 (state !== "unknown"
                   ? null
-                  : t("Some usage could not be priced; remaining credit is unknown."))),
+                  : t("Some usage could not be priced; remaining credit is unknown.")))),
         };
       }),
     )
@@ -137,7 +268,7 @@ export function summarizeApiCredits(
 
 export function formatApiCreditTotal(summary: ApiCreditSummary): string {
   if (summary.usableGrantUsd === 0) {
-    return summary.accounts.some(({ state }) => state === "error" || state === "disabled")
+    return summary.accounts.some(({ state }) => state !== "spent" && state !== "expired")
       ? t("No API credits available to use")
       : t("No API credit left this cycle");
   }
@@ -150,9 +281,21 @@ export function formatApiCreditTotal(summary: ApiCreditSummary): string {
     : t("{remaining} left of {grant}", values);
 }
 
+function unpricedAmount(spendUsd: number | null, grant: string): string {
+  return spendUsd !== null && spendUsd > 0
+    ? t("At least {spend} spent of {grant}", { spend: formatUsd(spendUsd), grant })
+    : t("Unknown cost");
+}
+
 export function formatApiCreditAmount(account: ApiCreditAccountView): string {
   const grant = formatUsd(account.grantUsd);
   switch (account.state) {
+    case "charge_stopped":
+      return t("Charge reported");
+    case "unattested":
+      return t("Confirm billing");
+    case "unpriced":
+      return unpricedAmount(account.spendUsd, grant);
     case "disabled":
       return account.grantUsd > 0 ? t("Paused · {grant} grant", { grant }) : t("Paused");
     case "error":
@@ -216,26 +359,35 @@ export function summarizeProviderApiCredit(
   credit: ServerProviderApiCredit,
   now: number,
 ): ProviderApiCreditSummary {
-  const expired = expiryMillis(credit.cycleEnd) <= now;
-  const state: ApiCreditAccountState =
-    credit.enabled === false
-      ? "disabled"
-      : credit.configurationError !== undefined
-        ? "error"
-        : expired
-          ? "expired"
-          : credit.balanceState === "exhausted"
-            ? "spent"
-            : credit.estimatedRemainingUsd === null && credit.unpricedUsage
-              ? "unknown"
-              : "available";
+  const expiresAt = apiCreditExpiresAt(credit);
+  const expired = expiryMillis(expiresAt) <= now;
+  const raw = accountState(credit, now);
+  const state = raw === "unknown" ? "available" : raw;
   const grant = formatUsd(credit.grantUsd);
-  const hasValidExpiry = Number.isFinite(Date.parse(credit.cycleEnd));
+  const hasValidExpiry = Number.isFinite(Date.parse(expiresAt));
   const expiryLabel =
     !hasValidExpiry || (state === "error" && expired)
       ? null
-      : formatApiCreditExpiry(credit.cycleEnd, now);
+      : formatApiCreditExpiry(expiresAt, now);
   switch (state) {
+    case "charge_stopped":
+    case "unattested":
+    case "unpriced": {
+      const headline =
+        state === "charge_stopped"
+          ? t("Charge reported")
+          : state === "unattested"
+            ? t("Confirm billing")
+            : unpricedAmount(credit.spendUsd, grant);
+      return {
+        state,
+        headline,
+        expiryLabel,
+        tone: state === "charge_stopped" ? "error" : "warning",
+        listLabel: t("API credits · {detail}", { detail: headline }),
+        detail: billingWarning(credit, state),
+      };
+    }
     case "disabled":
       return {
         state,
@@ -277,21 +429,6 @@ export function summarizeProviderApiCredit(
         expiryLabel,
         detail: credit.reason ?? null,
       };
-    case "unknown":
-      return {
-        state,
-        tone: "neutral",
-        listLabel: t("API credits · {grant} grant", { grant }),
-        headline:
-          credit.spendUsd === null || credit.spendUsd === 0
-            ? t("{grant} grant · spend unknown", { grant })
-            : t("At least {spend} spent of {grant}", {
-                spend: formatUsd(credit.spendUsd),
-                grant,
-              }),
-        expiryLabel,
-        detail: credit.reason ?? t("Some usage could not be priced; remaining credit is unknown."),
-      };
     case "available": {
       if (credit.estimatedRemainingUsd === null) {
         return {
@@ -321,7 +458,7 @@ export function apiCreditClaimSteps(summary: ApiCreditSummary): ReadonlyArray<st
     t("Open claude.ai → Settings → Billing → API credits and claim the grant for this plan."),
     t("Link an Anthropic Console organization and turn off automatic reload in Console billing."),
     t(
-      "Create an API key in that organization. In Settings → Providers & models, open the Claude account, save the API credits key, and enter the monthly grant and cycle end shown in Billing. Included API credits are enabled by default.",
+      "Save the key, grant and cycle end under Settings → Providers & models. In Usage, confirm billing for this account on this machine before using credits.",
     ),
     ...(summary.unlinkedPlans.length > 0
       ? [

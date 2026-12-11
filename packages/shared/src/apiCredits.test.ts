@@ -3,6 +3,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "vite-plus/test";
 
 import {
+  apiCreditBillingAction,
   formatApiCreditAmount,
   formatApiCreditTotal,
   summarizeApiCredits,
@@ -32,6 +33,7 @@ const plan = (
       grantUsd: 200,
       cycleStart: "2026-11-01T00:00:00.000Z",
       cycleEnd: account.cycleEnd,
+      billingConfirmedUntil: account.cycleEnd,
       checkedAt: "2026-11-19T00:00:00.000Z",
       meteringStartedAt: "2026-11-01T00:00:00.000Z",
       balanceState: account.exhausted ? "exhausted" : "available",
@@ -46,6 +48,96 @@ const plan = (
       unpricedUsage: account.remaining === null,
     },
   })),
+});
+
+it("excludes an unconfirmed key and a charge stop even when the raw amount is available", () => {
+  const row = plan("sample", [{ id: "api", cycleEnd: "2026-12-15T00:00:00Z", remaining: 125 }]);
+  const account = row.apiAccounts[0]!;
+  for (const [state, guard] of [
+    ["unattested", { unattested: true, enabled: false }],
+    ["charge_stopped", { chargeStopped: true, unattested: true, enabled: false }],
+    ["unpriced", { unpricedUsage: true }],
+  ] as const) {
+    const credit = { ...account.credit, ...guard };
+    const summary = summarizeApiCredits([{ ...row, apiAccounts: [{ ...account, credit }] }], NOW);
+    expect(summary.accounts[0]?.state).toBe(state);
+    expect(summarizeProviderApiCredit(credit, NOW).state).toBe(state);
+    expect(summary.next).toBeNull();
+    expect(summary.usableGrantUsd).toBe(0);
+  }
+});
+
+it("requires positive local billing evidence in both credit summaries", () => {
+  const row = plan("stale", [{ id: "api", cycleEnd: "2026-12-26T00:00:00Z", remaining: 120 }]);
+  const account = row.apiAccounts[0]!;
+  const { billingConfirmedUntil: _old, ...legacy } = account.credit;
+  const display = summarizeApiCredits(
+    [{ ...row, apiAccounts: [{ ...account, credit: legacy }] }],
+    NOW,
+  );
+  expect(display.next).toBeNull();
+  expect(display.usableGrantUsd).toBe(0);
+  expect(display.accounts[0]?.state).toBe("unattested");
+  expect(summarizeProviderApiCredit(legacy, NOW).state).toBe("unattested");
+});
+
+it("orders active credits by the earlier confirmed key or grant expiration", () => {
+  const grant = plan("grant", [{ id: "api", cycleEnd: "2026-12-26T00:00:00Z", remaining: 125 }]);
+  const account = grant.apiAccounts[0]!;
+  const billingConfirmedUntil = "2026-12-15T15:30:00Z";
+  const summary = summarizeApiCredits(
+    [
+      plan("other", [{ id: "later", cycleEnd: "2026-12-23T00:00:00Z", remaining: 50 }]),
+      {
+        ...grant,
+        apiAccounts: [{ ...account, credit: { ...account.credit, billingConfirmedUntil } }],
+      },
+    ],
+    NOW,
+  );
+  expect(summary.next).toMatchObject({ instanceId: "api", expiresAt: billingConfirmedUntil });
+});
+
+it("rejects invalid billing confirmations and only lifts the exact displayed charge", () => {
+  const row = plan("source", [
+    { id: "claude_one", cycleEnd: "2026-12-15T00:00:00Z", remaining: 125 },
+  ]);
+  const source = summarizeApiCredits([row], NOW).accounts[0]!;
+  const chargeStoppedAt = "2026-11-29T08:00:00.000Z";
+  const stopped = { ...source, state: "charge_stopped" as const, chargeStoppedAt };
+  const form = {
+    reviewId: "test-review",
+    confirmed: true,
+    expiresUtc: "2026-12-10 15:30",
+    accountName: "claude_one",
+  };
+  expect(apiCreditBillingAction(source, form, NOW)).toBeNull();
+  expect(apiCreditBillingAction(stopped, { ...form, reviewId: null }, NOW)).toBeNull();
+  expect(apiCreditBillingAction(stopped, { ...form, confirmed: false }, NOW)).toBeNull();
+  expect(apiCreditBillingAction(stopped, { ...form, accountName: "claude_two" }, NOW)).toBeNull();
+  expect(apiCreditBillingAction({ ...source, state: "charge_stopped" }, form, NOW)).toBeNull();
+  for (const expiresUtc of [
+    "",
+    "2026-12-10",
+    "2026-11-31 12:15",
+    "2026-11-29 00:00",
+    "2026-12-15 24:00",
+  ]) {
+    expect(apiCreditBillingAction(stopped, { ...form, expiresUtc }, NOW)).toBeNull();
+  }
+  const input = {
+    instanceId: source.instanceId,
+    reviewId: form.reviewId,
+    confirmedNoAutoReload: true,
+    confirmedUntil: "2026-12-10T15:30:00.000Z",
+  };
+  expect(apiCreditBillingAction(stopped, form, NOW)).toEqual({
+    kind: "lift",
+    input: { ...input, chargeStoppedAt },
+  });
+  expect(
+    apiCreditBillingAction({ ...source, state: "unattested" }, { ...form, accountName: "" }, NOW),
+  ).toEqual({ kind: "confirm", input });
 });
 
 it("orders accounts the way routing spends them and totals only usable credit", () => {
@@ -73,26 +165,26 @@ it("orders accounts the way routing spends them and totals only usable credit", 
   );
   expect(summary.accounts.map((account) => [account.instanceId, account.state])).toEqual([
     ["soon_api", "available"],
-    ["unpriced_api", "unknown"],
     ["late_api", "available"],
     ["old_api", "expired"],
     ["spent_api", "spent"],
+    ["unpriced_api", "unpriced"],
   ]);
-  expect(summary.accounts.map((account) => account.remainingPercent)).toEqual([0, null, 75, 0, 0]);
+  expect(summary.accounts.map((account) => account.remainingPercent)).toEqual([0, 75, 0, 0, null]);
   expect(summary.next?.instanceId).toBe("soon_api");
-  expect(formatApiCreditTotal(summary)).toBe("At least $150.00 left of $600.00");
-  expect(formatApiCreditAmount(summary.accounts[1]!)).toBe("At least $120.00 spent of $200.00");
+  expect(formatApiCreditTotal(summary)).toBe("$150.00 left of $400.00");
+  expect(formatApiCreditAmount(summary.accounts[4]!)).toBe("At least $120.00 spent of $200.00");
   expect(summary.unlinkedPlans.map((row) => row.planInstanceId)).toEqual(["school"]);
 });
 
-it("does not claim a lower bound when no usable account could be priced", () => {
+it("does not count legacy unpriced usage as a usable grant", () => {
   const summary = summarizeApiCredits(
     [plan("a", [{ id: "a_api", cycleEnd: "2026-12-26T00:00:00.000Z", remaining: null }])],
     NOW,
   );
-  expect(formatApiCreditTotal(summary)).toBe("$200.00 in grants, remaining unknown");
+  expect(formatApiCreditTotal(summary)).toBe("No API credits available to use");
   expect(summary.accounts[0]!.note).toBe(
-    "Some usage could not be priced; remaining credit is unknown.",
+    "Spending is unknown. CodeShip will check again when usage and prices are available.",
   );
 });
 
@@ -148,6 +240,7 @@ it("summarizes provider API credits clearly across active, paused, locked-secret
     grantUsd: 200,
     cycleStart: "2026-11-26T00:00:00.000Z",
     cycleEnd: "2026-12-26T00:00:00.000Z",
+    billingConfirmedUntil: "2026-12-26T00:00:00.000Z",
     checkedAt: "2026-11-30T00:00:00.000Z",
     meteringStartedAt: "2026-11-26T00:00:00.000Z",
     balanceState: "available" as const,
@@ -186,11 +279,11 @@ it("summarizes provider API credits clearly across active, paused, locked-secret
       NOW,
     ),
   ).toMatchObject({
-    state: "unknown",
-    tone: "neutral",
-    listLabel: "API credits · $200.00 grant",
-    headline: "$200.00 grant · spend unknown",
-    detail: "Some usage could not be priced; remaining credit is unknown.",
+    state: "unpriced",
+    tone: "warning",
+    listLabel: "API credits · Unknown cost",
+    headline: "Unknown cost",
+    detail: "Spending is unknown. CodeShip will check again when usage and prices are available.",
   });
 
   expect(
@@ -199,7 +292,8 @@ it("summarizes provider API credits clearly across active, paused, locked-secret
       NOW,
     ),
   ).toMatchObject({
-    state: "unknown",
+    state: "unpriced",
+    tone: "warning",
     headline: "At least $45.00 spent of $200.00",
   });
 

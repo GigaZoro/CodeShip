@@ -14,9 +14,12 @@ See [01 · architecture](../internals/01_architecture.md) for the shared archite
 
 `delegate_task`, `create_threads`, and `t3_thread_launch` refuse a new thread
 whose first turn would start on such an account, Auto routing included, before
-anything is created. A retry of an accepted launch still replays. Only a
-provider's usage-limit failure marks an account; a usage window at 100% does
-not, because extra usage can still run there.
+anything is created. A retry of an accepted launch still replays. CodeShip checks
+both provider refusals and exhausted windows for the selected model. Claude
+extra usage never counts as included capacity. A confirmed promotional grant
+can cover the next request only while its billing checks and limits permit it.
+When the provider gives no reset time, the account can still be limited even
+if `limitedUntil` is absent.
 
 ## `delegate_task`
 

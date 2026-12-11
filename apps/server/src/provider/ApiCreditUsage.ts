@@ -65,18 +65,35 @@ const make = Effect.gen(function* () {
     const metered = yield* balances.meter;
     const result = new Map<ProviderInstanceId, ServerProviderApiCredit>();
     for (const provider of providers) {
-      if (provider.driver !== "claudeAgent" || !provider.payPerUse) continue;
+      if (provider.driver !== "claudeAgent") continue;
+      const credit = metered.get(provider.instanceId);
+      // A charge may arrive between the registry snapshot and the meter read.
+      // Always show its durable lock, even if the key was removed in the meantime.
+      if (credit?.chargeStopped) {
+        result.set(provider.instanceId, { ...credit, enabled: false });
+        continue;
+      }
+      if (!provider.payPerUse) continue;
       if (provider.payPerUse.configurationError !== undefined) {
         result.set(provider.instanceId, provider.payPerUse);
         continue;
       }
-      const credit = metered.get(provider.instanceId);
       if (credit !== undefined) {
+        // Metering has no access to the live credential. Keep the registry's stricter
+        // decision after a key change, even if the previous key has time remaining.
+        const { billingConfirmedUntil, ...measured } = credit;
+        const registered = provider.payPerUse;
+        const sameReview =
+          !registered.unattested &&
+          billingConfirmedUntil !== undefined &&
+          registered.billingConfirmedUntil === billingConfirmedUntil &&
+          registered.linkedPlanInstanceId === credit.linkedPlanInstanceId &&
+          registered.grantUsd === credit.grantUsd &&
+          registered.cycleEnd === credit.cycleEnd;
         result.set(provider.instanceId, {
-          ...credit,
-          ...(provider.payPerUse.enabled === undefined
-            ? {}
-            : { enabled: provider.payPerUse.enabled }),
+          ...measured,
+          ...(sameReview ? { billingConfirmedUntil } : { unattested: true as const }),
+          ...(registered.enabled === undefined ? {} : { enabled: registered.enabled }),
         });
       }
     }

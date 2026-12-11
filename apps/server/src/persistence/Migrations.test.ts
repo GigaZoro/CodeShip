@@ -283,6 +283,7 @@ describe("runMigrations", () => {
           [79, "AutoQuotaExclusions"],
           [80, "ScheduledTaskIntervalBackoff"],
           [81, "ThreadPullRequestLinksIndex"],
+          [82, "ApiCreditCheckUsage"],
           [83, "FailureQueueHoldOwnership"],
           [84, "FailureLedger"],
           [85, "FailureLedgerBackfill"],
@@ -300,6 +301,7 @@ describe("runMigrations", () => {
           [97, "SubagentFailureReceipts"],
           [98, "PendingRemoteLaunches"],
           [99, "CommandQueuedAt"],
+          [100, "ApiCreditBillingProtection"],
         ]);
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },

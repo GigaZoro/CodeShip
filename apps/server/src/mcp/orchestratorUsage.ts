@@ -231,7 +231,8 @@ export function providerUsageFields(
         usageAllowed:
           !limited &&
           provider.auth.status === "authenticated" &&
-          balance?.balanceState === "available",
+          balance !== undefined &&
+          hasUsableApiCredit({ ...provider, payPerUse: balance }, nowMs),
         ...(balance ? { payPerUse: balance } : {}),
       },
     };

@@ -4018,11 +4018,13 @@ it.effect(
         assert.isUndefined(loaded.providerInstances[legacyDefaultId]);
         assert.deepEqual(loaded.providerInstances[planId]?.config, {
           autoCompactWindow: "250000",
+          apiCreditsEnabled: false,
           apiKey: "sk-ant-work-secret",
           apiCreditGrantUsd: 200,
           apiCreditCycleEnd: "2026-12-11T00:00:00Z",
         });
         assert.deepEqual(loaded.providerInstances[defaultClaudeId]?.config, {
+          apiCreditsEnabled: false,
           apiKey: "sk-ant-default-secret",
           apiCreditGrantUsd: 200,
           apiCreditCycleEnd: "2026-12-26T00:00:00Z",

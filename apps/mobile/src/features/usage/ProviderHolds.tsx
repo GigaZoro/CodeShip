@@ -60,11 +60,13 @@ function EnvironmentHolds({
               <Text className="text-xs text-foreground-muted">{apiCreditCheckDescription()}</Text>
             ) : null}
             <View className="flex-row flex-wrap gap-2">
-              <RetryAccountButton
-                environmentId={environmentId}
-                instanceId={hold.instanceId}
-                apiCredit={hold.apiCredit === true}
-              />
+              {!hold.chargeStopped ? (
+                <RetryAccountButton
+                  environmentId={environmentId}
+                  instanceId={hold.instanceId}
+                  apiCredit={hold.apiCredit === true}
+                />
+              ) : null}
               {hold.appCap ? (
                 <Button
                   label={t("Switch sign-in")}

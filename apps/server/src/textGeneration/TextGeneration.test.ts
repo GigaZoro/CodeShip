@@ -27,7 +27,7 @@ import { PersistenceSqlError } from "../persistence/Errors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
 import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
-import { layerNoSpend } from "../provider/ApiCreditBalance.testkit.ts";
+import { confirmTestBilling, layerNoSpend } from "../provider/ApiCreditBalance.testkit.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -37,7 +37,7 @@ import * as TextGeneration from "./TextGeneration.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import {
   TextGenerationAttribution,
-  TextGenerationPlanRefused,
+  TextGenerationRequiresApiCredit,
   TextGenerationUsageSink,
 } from "./TextGenerationUsage.ts";
 
@@ -392,30 +392,50 @@ const storedLimits = Effect.gen(function* () {
 const makeLimitHarness = Effect.fn(function* (options: {
   readonly backup: boolean;
   readonly auto?: boolean;
-  readonly credit?: boolean;
+  readonly credit?: "confirmed" | "unconfirmed";
+  readonly extraUsageOnly?: boolean;
+  readonly googleAuth?: "gemini-api-key" | "agent-platform";
   readonly model?: string;
 }) {
   const calls: Array<ProviderInstanceId> = [];
-  const planRefusals: boolean[] = [];
+  const creditRequirements: boolean[] = [];
   const refusals = new Map<ProviderInstanceId, TextGenerationError>();
   const runner = (instanceId: ProviderInstanceId) =>
     ({
       generateBranchName: (input) =>
         Effect.gen(function* () {
-          planRefusals.push(yield* TextGenerationPlanRefused);
+          creditRequirements.push(yield* TextGenerationRequiresApiCredit);
           calls.push(instanceId);
           const refusal = refusals.get(instanceId);
           if (refusal) return yield* refusal;
           return { branch: `from-${input.modelSelection.instanceId}` };
         }),
     }) as ProviderInstance["textGeneration"];
+  const driver = ProviderDriverKind.make(options.googleAuth ? "antigravity" : "claudeAgent");
   const instances = [
-    instanceOf(FAKE, ProviderDriverKind.make("claudeAgent"), runner(FAKE)),
+    instanceOf(FAKE, driver, runner(FAKE)),
     ...(options.backup
       ? [instanceOf(BACKUP, ProviderDriverKind.make("codex"), runner(BACKUP))]
       : []),
   ];
   const snapshots = yield* Effect.forEach(instances, (instance) => instance.snapshot.getSnapshot);
+  if (options.extraUsageOnly) {
+    snapshots[0] = {
+      ...snapshots[0]!,
+      usageLimits: {
+        checkedAt: DateTime.formatIso(yield* DateTime.now),
+        usageAllowed: false,
+        windows: [],
+        credits: { unlimited: true },
+      },
+    };
+  }
+  if (options.googleAuth) {
+    snapshots[0] = {
+      ...snapshots[0]!,
+      auth: { status: "authenticated", type: options.googleAuth, funding: "included" },
+    };
+  }
   const creditBalance = options.credit
     ? yield* ApiCreditBalance.make.pipe(
         Effect.provide(Layer.merge(layerNoSpend(), SqlitePersistence.layerMemory)),
@@ -427,8 +447,16 @@ const makeLimitHarness = Effect.fn(function* (options: {
       grantUsd: 200,
       cycleEnd: "2099-01-01T00:00:00.000Z",
     });
+    if (options.credit === "confirmed")
+      yield* confirmTestBilling(
+        creditBalance,
+        FAKE,
+        "generation-fixture",
+        "2099-01-01T00:00:00.000Z",
+      );
     const payPerUse = yield* creditBalance.snapshot(FAKE);
     expect(payPerUse?.balanceState).toBe("available");
+    expect(payPerUse?.unattested === true).toBe(options.credit === "unconfirmed");
     snapshots[0] = { ...snapshots[0]!, ...(payPerUse ? { payPerUse } : {}) };
   }
   const service = yield* TextGeneration.make.pipe(
@@ -448,7 +476,10 @@ const makeLimitHarness = Effect.fn(function* (options: {
         }),
         ServerSettings.layerTest({
           providerInstances: {
-            [FAKE]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
+            [FAKE]: {
+              driver,
+              config: options.googleAuth ? { authMethod: options.googleAuth } : {},
+            },
             ...(options.backup
               ? { [BACKUP]: { driver: ProviderDriverKind.make("codex"), config: {} } }
               : {}),
@@ -476,7 +507,7 @@ const makeLimitHarness = Effect.fn(function* (options: {
   });
   return {
     calls,
-    planRefusals,
+    creditRequirements,
     branch,
     refuse: (instanceId = FAKE, error = WEEKLY_LIMIT) => {
       refusals.set(instanceId, error);
@@ -485,11 +516,46 @@ const makeLimitHarness = Effect.fn(function* (options: {
 });
 
 describe("TextGeneration usage limits", () => {
+  it.effect.each([
+    { backup: false, expected: [] },
+    { backup: true, credit: "unconfirmed", expected: [BACKUP] },
+    { backup: true, credit: "confirmed", expected: [FAKE] },
+  ] as const)(
+    "avoids Claude extra usage without a reset window ($credit, backup $backup)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const harness = yield* makeLimitHarness({ ...scenario, extraUsageOnly: true });
+        const result = yield* Effect.result(harness.branch);
+        expect(harness.calls).toEqual(scenario.expected);
+        expect(harness.creditRequirements).toEqual(scenario.expected.map((id) => id === FAKE));
+        expect(result._tag).toBe(scenario.expected.length ? "Success" : "Failure");
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+        ),
+      ),
+  );
+  it.effect("does not send automatic branch names through a metered Google login", () =>
+    Effect.gen(function* () {
+      for (const googleAuth of ["gemini-api-key", "agent-platform"] as const) {
+        const harness = yield* makeLimitHarness({
+          backup: false,
+          googleAuth,
+          model: "gemini-4-neon",
+        });
+        const error = yield* Effect.flip(harness.branch);
+        expect(error.detail).toContain("Automatic Gemini calls");
+        expect(harness.calls).toEqual([]);
+      }
+    }).pipe(
+      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+  );
   it.effect(
     "a fresh weekly refusal moves branch naming off the account even with an available grant",
     () =>
       Effect.gen(function* () {
-        const harness = yield* makeLimitHarness({ backup: true, credit: true });
+        const harness = yield* makeLimitHarness({ backup: true, credit: "confirmed" });
         harness.refuse();
         expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
         expect(harness.calls).toEqual([FAKE, BACKUP]);
@@ -500,19 +566,19 @@ describe("TextGeneration usage limits", () => {
       ),
   );
 
-  it.effect(
-    "passes a stored plan refusal to the runner when an authorized grant still has room",
-    () =>
+  it.effect.each(["confirmed", "unconfirmed"] as const)(
+    "passes a stored plan refusal only to a locally approved credit account (%s)",
+    (credit) =>
       Effect.gen(function* () {
         const store = yield* ProjectionStore.ProjectionStoreV2;
         yield* store.recordUsageLimitRefusal({
           providerInstanceId: FAKE,
           refusedAt: yield* DateTime.now,
         });
-        const harness = yield* makeLimitHarness({ backup: true, credit: true });
+        const harness = yield* makeLimitHarness({ backup: true, credit });
         yield* harness.branch;
-        expect(harness.calls).toEqual([FAKE]);
-        expect(harness.planRefusals).toEqual([true]);
+        expect(harness.calls).toEqual([credit === "confirmed" ? FAKE : BACKUP]);
+        expect(harness.creditRequirements).toEqual([credit === "confirmed"]);
       }).pipe(
         Effect.provide(
           ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),

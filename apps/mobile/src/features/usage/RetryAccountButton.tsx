@@ -46,16 +46,19 @@ export function RetryAccountButton({
   const retryUsageLimit = useAtomCommand(serverEnvironment.retryUsageLimit, {
     reportFailure: false,
   });
+  const checkApiCredit = useAtomCommand(serverEnvironment.checkApiCredit, { reportFailure: false });
   const permitted = useAtomValue(serverEnvironment.retryUsageLimit.permissionAtom(environmentId));
   const [pending, setPending] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   async function retry() {
     setPending(true);
     setOutcome(null);
-    const result = await retryUsageLimit({
-      environmentId,
-      input: threadId === undefined ? { instanceId } : { instanceId, threadId },
-    });
+    const result = apiCredit
+      ? await checkApiCredit({ environmentId, input: { instanceId } })
+      : await retryUsageLimit({
+          environmentId,
+          input: threadId === undefined ? { instanceId } : { instanceId, threadId },
+        });
     setPending(false);
     if (result._tag === "Success") {
       const { limited, title, description } = describeRetryOutcome(

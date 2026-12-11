@@ -3185,6 +3185,10 @@ const catalog: MessageCatalog = {
   "Answered questions": "Відповіді на запитання",
   "Answering pending questions": "Надсилання відповідей на запитання",
   Anthropic: "Anthropic",
+  "Anthropic reported a charge. Review billing in Usage → API credits.":
+    "Anthropic повідомила про списання. Перевірте умови оплати в розділі «Використання → Кредити API».",
+  "Anthropic reported a charge. Review this account in Console before lifting the stop.":
+    "Anthropic повідомила про списання. Перевірте цей обліковий запис у Console, перш ніж зняти блокування.",
   "Antigravity download": "Завантаження Antigravity",
   "Antigravity setup": "Налаштування Antigravity",
   Any: "Будь-яка",
@@ -4105,6 +4109,7 @@ const catalog: MessageCatalog = {
   Chapter: "Розділ",
   "Chapter {number}": "Розділ {number}",
   "Chapter {page} of {count}": "Розділ {page} з {count}",
+  "Charge reported": "Повідомлено про списання",
   Chart: "Діаграма",
   Chat: "Чат",
   "Chat & diffs": "Чат і зміни",
@@ -4202,6 +4207,8 @@ const catalog: MessageCatalog = {
     "Перевірте модель для посібників із рев’ю в розділі «Налаштування» → «Керування версіями й задачами».",
   "Check this address": "Перевірте цю адресу",
   "Check this device's internet connection.": "Перевірте підключення цього пристрою до інтернету.",
+  "Check this key and its organization in Anthropic Console. This confirmation applies only on this machine and ends with the current cycle or the earlier expiration you enter.":
+    "Перевірте цей ключ і його організацію в Anthropic Console. Підтвердження діє лише на цій машині до кінця поточного циклу або до вказаної ранішої дати.",
   "Check timeout (seconds)": "Тайм-аут перевірки (секунди)",
   "Check versions": "Перевірити версії",
   "Check Visual Studio debugging": "Перевірити налагодження у Visual Studio",
@@ -5086,6 +5093,7 @@ const catalog: MessageCatalog = {
   "Confirm approve?": "Підтвердити схвалення?",
   "Confirm auto-merge?": "Підтвердити автозлиття?",
   "Confirm before ending terminal sessions": "Запитувати перед завершенням сеансів термінала",
+  "Confirm billing": "Підтвердити умови оплати",
   "Confirm close?": "Підтвердити закриття?",
   "Confirm deregistration of {environment}": "Підтвердьте скасування реєстрації {environment}",
   "Confirm merge?": "Підтвердити злиття?",
@@ -5537,6 +5545,8 @@ const catalog: MessageCatalog = {
   "Could not configure environment relay access.":
     "Не вдалося налаштувати доступ середовища до ретранслятора.",
   "Could not confirm API credit": "Не вдалося підтвердити наявність кредитів API",
+  "Could not confirm billing. Refresh credits and try again.":
+    "Не вдалося підтвердити умови оплати. Оновіть дані про кредити й повторіть спробу.",
   "Could not confirm fork": "Не вдалося підтвердити розгалуження",
   "Could not confirm relay client installation.":
     "Не вдалося підтвердити встановлення клієнта ретранслятора.",
@@ -6437,8 +6447,6 @@ const catalog: MessageCatalog = {
   "Create a task to start a new coding session.":
     "Створіть завдання, щоб почати новий сеанс кодування.",
   "Create a token": "Створити токен",
-  "Create an API key in that organization. In Settings → Providers & models, open the Claude account, save the API credits key, and enter the monthly grant and cycle end shown in Billing. Included API credits are enabled by default.":
-    "Створіть ключ API у цій організації. У Налаштування → Провайдери й моделі відкрийте обліковий запис Claude, збережіть ключ кредитів API та вкажіть щомісячний грант і кінець циклу з розділу Billing. Включені кредити API увімкнено за замовчуванням.",
   "Create and checkout a ref before pushing or opening a {kind}.":
     "Створіть посилання та перейдіть на нього, перш ніж надсилати або відкривати {kind}.",
   "Create command": "Команда створення",
@@ -7366,6 +7374,8 @@ const catalog: MessageCatalog = {
     "Кожне спрацювання цього завдання на будь-якому з його комп’ютерів, зокрема невдалі та пропущені запуски.",
   "Earbuds, headsets, and cars, including Android Auto, not listed here":
     "Навушники, гарнітури й автомобілі, зокрема Android Auto, яких тут немає в списку",
+  "Earlier of key and promotional credit expiration (UTC)":
+    "Раніша дата завершення дії ключа або промокредитів (UTC)",
   "Earlier output not shown": "Попередній вивід не показано",
   "Earlier steps are not shown.": "Попередні кроки не показано.",
   "Earlier work": "Попередня робота",
@@ -8897,6 +8907,8 @@ const catalog: MessageCatalog = {
   "Hyprland did not register the capture action. Check that xdg-desktop-portal-hyprland is running, then restart T3.CodeShip.":
     "Hyprland не зареєстрував дію захоплення. Переконайтеся, що xdg-desktop-portal-hyprland працює, потім перезапустіть T3.CodeShip.",
   "Hyprland reported config errors.": "Hyprland повідомив про помилки конфігурації.",
+  "I verified this key and organization have promotional funds, zero purchased balance, automatic reload off and no paid fallback.":
+    "Підтверджую, що для цього ключа й організації є промокредити, баланс придбаних кредитів нульовий, автопоповнення та перехід на платне використання вимкнено.",
   "I've added the shortcut": "Комбінацію клавіш додано",
   "I’ve quit it": "Закрито",
   "I/O reads": "Читання вводу-виводу",
@@ -9662,6 +9674,7 @@ const catalog: MessageCatalog = {
   "License notices are unavailable in this build.":
     "Ліцензійні повідомлення недоступні в цій збірці.",
   Lifetime: "Тривалість життя",
+  "Lift charge stop": "Зняти блокування після списання",
   Light: "Світла",
   "Light and dark theme variants": "Світлий і темний варіанти теми",
   "light mode": "світлий режим",
@@ -13945,6 +13958,8 @@ const catalog: MessageCatalog = {
   "Resolve conflicts to merge": "Розв’яжіть конфлікти, щоб злити",
   "Resolve the branch conflicts before merging.": "Розв’яжіть конфлікти гілок перед злиттям.",
   "Resolve the conflicts in this thread": "Розв’язати конфлікти в цьому чаті",
+  "Resolve the reported charge in Anthropic Console first. Lifting this stop leaves other limits and the account switch unchanged.":
+    "Спочатку з’ясуйте причину списання в Anthropic Console. Інші ліміти та стан перемикача облікового запису залишаться без змін.",
   Resolved: "Розв’язано",
   "Resolved (native)": "Розв’язано (нативно)",
   "Resolved (portable)": "Розв’язано (переносно)",
@@ -14188,6 +14203,8 @@ const catalog: MessageCatalog = {
   "Review and confirm your commit. Leave the message blank to auto-generate one.":
     "Перегляньте та підтвердьте коміт. Залиште повідомлення порожнім, щоб створити його автоматично.",
   "Review and fix issues": "Перевірити й виправити вади",
+  "Review billing": "Перевірити умови оплати",
+  "Review billing for {account}": "Перевірити умови оплати для {account}",
   "Review changes": "Переглянути зміни",
   "Review comment": "Коментар до рев’ю",
   "Review dismissed": "Рев’ю відхилено",
@@ -14507,6 +14524,8 @@ const catalog: MessageCatalog = {
   "Save securely": "Зберегти безпечно",
   "Save shortcut": "Зберегти комбінацію клавіш",
   "Save task": "Зберегти завдання",
+  "Save the key, grant and cycle end under Settings → Providers & models. In Usage, confirm billing for this account on this machine before using credits.":
+    "Збережіть ключ, суму гранту й дату завершення циклу в розділі «Налаштування → Провайдери й моделі». Перш ніж використовувати кредити на цій машині, підтвердьте умови оплати для цього облікового запису в розділі «Використання».",
   "Save the task to get its webhook URL.": "Збережіть завдання, щоб отримати його URL вебхука.",
   "save the ThreadPage token": "зберегти токен ThreadPage",
   "Save to workspace": "Зберегти в робочий простір",
@@ -15797,6 +15816,8 @@ const catalog: MessageCatalog = {
   "Spend is estimated from this environment’s recorded usage. Check Anthropic Console for the authoritative balance. CodeShip stops each account at its grant less a 10% safety margin; keep automatic reload off.":
     "Витрати оцінено за використанням, записаним у цьому середовищі. Точний залишок перевіряйте в Anthropic Console. CodeShip зупиняє кожен обліковий запис на гранті за вирахуванням 10% запасу; залишайте автоматичне поповнення вимкненим.",
   "Spend prepaid credits": "Витрачати передплачені кредити",
+  "Spending is unknown. CodeShip will check again when usage and prices are available.":
+    "Витрати невідомі. CodeShip повторить перевірку, коли з’являться дані про використання й ціни.",
   "Spent · {grant} grant": "Витрачено · грант {grant}",
   "Spinners, pulses, and shimmer": "Спінери, пульсації та мерехтіння",
   Split: "Розділений",
@@ -19443,6 +19464,7 @@ const catalog: MessageCatalog = {
     "Двосторонній зв’язок між {source} і {target}, {access}. Від {source} до {target}: {forward}. Від {target} до {source}: {back}",
   Type: "Тип",
   "Type {command} instead.": "Натомість введіть {command}.",
+  "Type {id} to lift this charge stop.": "Введіть {id}, щоб зняти блокування після списання.",
   "Type a port number to forward it": "Введіть номер порту для переспрямування",
   "Type a URL above, or run a dev script. Local servers this thread starts will show up here automatically.":
     "Введіть URL вище або запустіть dev-скрипт. Локальні сервери, які запускає цей чат, з’являться тут автоматично.",
@@ -19616,6 +19638,7 @@ const catalog: MessageCatalog = {
   "Unknown author": "Невідомий автор",
   "Unknown condition: {name}": "Невідома умова: {name}",
   "Unknown conditions: {names}": "Невідомі умови: {names}",
+  "Unknown cost": "Невідома вартість",
   "Unknown device": "Невідомий пристрій",
   "Unknown error opening file.": "Невідома помилка під час відкриття файлу.",
   "Unknown IndexedDB cursor error": "Невідома помилка курсора IndexedDB",
@@ -20061,6 +20084,8 @@ const catalog: MessageCatalog = {
   "Usage chart style": "Стиль діаграми використання",
   "Usage counters": "Лічильники використання",
   "Usage figures may be incomplete": "Дані про використання можуть бути неповними",
+  "Usage is missing for a previous request. The account stays blocked for this cycle.":
+    "Немає даних про використання за попереднім запитом. Обліковий запис залишиться заблокованим до кінця циклу.",
   "Usage limit": "Ліміт використання",
   "Usage limit reached": "Досягнуто ліміту використання",
   "Usage limit reached after {progress} retries": {
@@ -20245,6 +20270,7 @@ const catalog: MessageCatalog = {
     "Використовуйте файл налаштувань комбінацій клавіш вашого робочого стола. В Omarchy використовуйте власний файл прив’язок, а не типовий.",
   "Use your own API key": "Використати власний ключ API",
   "Use your shortcut from another app": "Використовуйте скорочення з іншого застосунку",
+  "Use YYYY-MM-DD HH:mm in UTC.": "Використовуйте формат РРРР-ММ-ДД ГГ:хх за UTC.",
   "Used {count} tools": {
     one: "Використано {count} інструмент",
     few: "Використано {count} інструменти",
@@ -20344,6 +20370,8 @@ const catalog: MessageCatalog = {
   "Verify Google account": "Підтвердити обліковий запис Google",
   "Verify the backend is reachable from this browser, supports CORS for hosted clients, and is served over HTTPS when opening this page from HTTPS.":
     "Переконайтеся, що бекенд доступний із цього браузера, підтримує CORS для розміщених клієнтів і працює через HTTPS, коли ви відкриваєте цю сторінку через HTTPS.",
+  "Verify the promotional balance, key expiration and payment settings in Anthropic Console.":
+    "Перевірте залишок промокредитів, термін дії ключа та налаштування оплати в Anthropic Console.",
   "Verifying {name}…": "Перевірка {name}…",
   "Verifying download": "Перевірка завантаження",
   "Verifying download…": "Перевірка завантаження…",

@@ -306,6 +306,7 @@ import {
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
+  claudeIncludedUsageExhausted,
   claudeRateLimitEventToUpdate,
   claudeRateLimitWindowId,
   type ClaudeScopedLimitNames,
@@ -6422,9 +6423,6 @@ const isClaudeBlockedAssistantRateLimit = Schema.is(
         status: Schema.Literal("rejected"),
         rateLimitType: Schema.optionalKey(Schema.Unknown),
         resetsAt: Schema.optionalKey(Schema.Unknown),
-        overageStatus: Schema.optionalKey(Schema.String),
-        isUsingOverage: Schema.optionalKey(Schema.Boolean),
-        overageInUse: Schema.optionalKey(Schema.Boolean),
       }),
     }),
   }),
@@ -7582,7 +7580,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     !useApiCredits
       ? Effect.void
       : Option.isSome(apiCreditBalance)
-        ? apiCreditBalance.value.assertAvailable(adapterOptions.instanceId)
+        ? apiCreditBalance.value.assertAvailable(adapterOptions.instanceId).pipe(
+            Effect.andThen(
+              apiCreditBalance.value.billingConfirmed(
+                adapterOptions.instanceId,
+                settingsSecretLiteral(adapterOptions.settings.apiKey),
+              ),
+            ),
+            Effect.filterOrFail(
+              (confirmed) => confirmed,
+              () =>
+                new ApiCreditBalance.ApiCreditExhausted({
+                  instanceId: adapterOptions.instanceId,
+                  reason: ApiCreditBalance.BILLING_CONFIRMATION_REQUIRED,
+                }),
+            ),
+            Effect.asVoid,
+          )
         : Effect.fail(
             new ProviderAdapter.ProviderAdapterProtocolError({
               driver: CLAUDE_PROVIDER,
@@ -13863,13 +13877,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 Effect.map(Ref.get(activeTurn), (active) => active === context),
               ).pipe(Effect.forkIn(sessionScope, { startImmediately: true }));
             }
-            const overageAllowed =
-              context.input.workspaceFundingAccount === undefined &&
-              (rateLimitInfo.overageStatus === "allowed" ||
-                rateLimitInfo.overageStatus === "allowed_warning" ||
-                rateLimitInfo.isUsingOverage === true ||
-                rateLimitInfo.overageInUse === true);
-            const blocked = rateLimitInfo.status === "rejected" && !overageAllowed;
+            const blocked = claudeIncludedUsageExhausted(rateLimitInfo);
             const limitType = rateLimitInfo.rateLimitType ?? UNATTRIBUTED_RATE_LIMIT_TYPE;
             if (blocked) {
               context.rejectedRateLimitTypes.add(limitType);
@@ -13879,8 +13887,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
             } else if (
               rateLimitInfo.status === "allowed" ||
-              rateLimitInfo.status === "allowed_warning" ||
-              overageAllowed
+              rateLimitInfo.status === "allowed_warning"
             ) {
               context.rejectedRateLimitTypes.delete(limitType);
               context.rateLimitResetTimes.delete(limitType);
@@ -14279,21 +14286,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 message.error === "rate_limit" ? { type: null, resetAt: null } : null;
               if (message.error === "rate_limit" && isClaudeBlockedAssistantRateLimit(message)) {
                 const info = message.api_error_params.rate_limit_info;
-                const overageAllowed =
-                  context.input.workspaceFundingAccount === undefined &&
-                  (info.overageStatus === "allowed" ||
-                    info.overageStatus === "allowed_warning" ||
-                    info.isUsingOverage === true ||
-                    info.overageInUse === true);
-                if (!overageAllowed) {
-                  context.latestAssistantRateLimit = {
-                    type:
-                      typeof info.rateLimitType === "string"
-                        ? info.rateLimitType
-                        : UNATTRIBUTED_RATE_LIMIT_TYPE,
-                    resetAt: claudeUsageLimitResetAt(info.resetsAt),
-                  };
-                }
+                context.latestAssistantRateLimit = {
+                  type:
+                    typeof info.rateLimitType === "string"
+                      ? info.rateLimitType
+                      : UNATTRIBUTED_RATE_LIMIT_TYPE,
+                  resetAt: claudeUsageLimitResetAt(info.resetsAt),
+                };
               }
               if (isClaudeLoginRejection(message)) {
                 context.authenticationFailureMessage = signedOutMessage(context);
@@ -15361,8 +15360,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ? yield* Ref.get(adapterOptions.scopedLimitNames)
                 : { overageIncluded: undefined },
             );
+            // Post-turn metering can stop the next call. A successful answer must not be retried.
             const creditBalance =
-              liveQuery.usingApiCredits && Option.isSome(apiCreditBalance)
+              (message.subtype !== "success" || message.is_error) &&
+              liveQuery.usingApiCredits &&
+              Option.isSome(apiCreditBalance)
                 ? yield* apiCreditBalance.value.snapshot(adapterOptions.instanceId)
                 : undefined;
             const creditFailure =

@@ -10,7 +10,7 @@ import type {
 } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { resolveSelectableModel } from "@t3tools/shared/model";
-import { accountUsageTier, usageScopeCoversModel } from "@t3tools/shared/usageLimits";
+import { hasIncludedUsage, usageScopeCoversModel } from "@t3tools/shared/usageLimits";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -105,10 +105,7 @@ function hasRoomBeforeReset(
       !isProviderAvailable(candidate)
     )
       return false;
-    const hasRoom = (model?: string) => {
-      const tier = accountUsageTier(candidate, nowMs, model);
-      return tier === 0;
-    };
+    const hasRoom = (model?: string) => hasIncludedUsage(candidate, nowMs, model);
     return (
       models.some((model) => {
         const resolved = resolveSelectableModel(candidate.driver, model.slug, candidate.models);

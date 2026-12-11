@@ -65,7 +65,11 @@ const listed = (input: {
 
 const hold = (
   instanceId: string,
-  options: { readonly apiCredit?: boolean; readonly environmentId?: EnvironmentId } = {},
+  options: {
+    readonly apiCredit?: boolean;
+    readonly chargeStopped?: boolean;
+    readonly environmentId?: EnvironmentId;
+  } = {},
 ): OperatorUsageHold => ({
   environmentId: options.environmentId ?? environmentId,
   machine: "Mac",
@@ -74,6 +78,7 @@ const hold = (
   hold: {
     instanceId: instanceId as ProviderInstanceId,
     ...(options.apiCredit === true ? { apiCredit: true } : {}),
+    ...(options.chargeStopped ? { chargeStopped: true } : {}),
   },
 });
 
@@ -254,6 +259,12 @@ describe("selectOperatorBlockers", () => {
     });
     expect(batchKinds(selection)).toEqual(["provider-sign-in", "usage-hold"]);
     expect(batchKinds(select({ usageHolds: [hold("codex")] }))).toEqual([]);
+  });
+
+  it("keeps charge stops visible and excludes them from retry batches", () => {
+    const selection = select({ usageHolds: [hold("a", { chargeStopped: true }), hold("b")] });
+    expect(selection.blockers).toHaveLength(2);
+    expect(batchKinds(selection)).toEqual([]);
   });
 
   it("keeps API-credit checks out of every batch, since a check can issue a billable request", () => {

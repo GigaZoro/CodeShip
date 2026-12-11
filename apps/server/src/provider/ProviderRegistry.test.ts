@@ -16,7 +16,7 @@ import {
   ServerSettingsError,
 } from "@t3tools/contracts/settings";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
-import { layerNoSpend } from "./ApiCreditBalance.testkit.ts";
+import { confirmTestBilling, layerNoSpend, legacyCheckSpend } from "./ApiCreditBalance.testkit.ts";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -1587,7 +1587,7 @@ it.layer(
             (yield* registry.getProviders).find((p) => p.instanceId === apiId)?.payPerUse,
             undefined,
           );
-          // Consolidated Claude subscription account: attaches API credits enabled by default,
+          // The plan remains ready while local billing confirmation is missing,
           // and keeps the subscription available even when API credit settings are incomplete.
           yield* settings.updateSettings({
             providerInstances: {
@@ -1618,7 +1618,30 @@ it.layer(
           assert.equal(validPlan?.status, "ready");
           // Migrates the previously exhausted balance row from `apiId` onto `planId`.
           assert.equal(validPlan?.payPerUse?.balanceState, "exhausted");
-          assert.equal(validPlan?.payPerUse?.enabled, true);
+          assert.isFalse(validPlan?.payPerUse?.enabled);
+          assert.isTrue(validPlan?.payPerUse?.unattested);
+          yield* confirmTestBilling(balance, planId, "plan-only-key", "2099-01-01T00:00:00Z");
+          const readCredit = () =>
+            registry.getProviders.pipe(
+              Effect.map((rows) => rows.find((p) => p.instanceId === planId)?.payPerUse),
+            );
+          assert.isTrue((yield* readCredit())?.enabled);
+          yield* settings.updateSettings({
+            providerInstances: {
+              [planId]: {
+                driver,
+                enabled: true,
+                config: {
+                  ...defaultClaudeSettings,
+                  apiKey: "replacement-key",
+                  apiCreditGrantUsd: 200,
+                  apiCreditCycleEnd: "2026-12-11T00:00:00Z",
+                },
+              },
+            },
+          });
+          assert.isTrue((yield* readCredit())?.unattested);
+          assert.isFalse((yield* readCredit())?.enabled);
           assert.equal(validPlan?.payPerUse?.linkedPlanInstanceId, planId);
           const partialPlan = consolidated.find((p) => p.instanceId === secondPlanId);
           assert.equal(partialPlan?.status, "ready");
@@ -1733,7 +1756,7 @@ it.layer(
             grantUsd: 200,
             cycleEnd: "2026-12-26T00:00:00Z",
           });
-          yield* balance.recordCheckSpend(livePlanId, 12.5);
+          yield* legacyCheckSpend(livePlanId, 12.5);
           yield* Effect.gen(function* () {
             const registry = yield* ProviderRegistry.ProviderRegistry;
             const providers = yield* registry.getProviders;
@@ -3646,9 +3669,14 @@ it.layer(
               bindUsageLimits: Effect.succeed(() => Effect.void),
               refreshAfterRedemption: Effect.die("unused"),
             },
-            fundingForWorkspace: () => Effect.succeed("included"),
+            fundingForWorkspace: ({ cwd }) =>
+              cwd === "/fault"
+                ? Effect.die(new Error("sensitive-provider-error"))
+                : Effect.succeed("included"),
             autoCatalogForCwd: (cwd) =>
               Effect.gen(function* () {
+                if (cwd === "/timeout")
+                  return yield* Effect.die(new Cause.TimeoutError("sensitive-provider-error"));
                 yield* Ref.update(catalogReads, (count) => count + 1);
                 yield* Deferred.succeed(catalogStarted, undefined);
                 yield* Deferred.await(releaseCatalog);
@@ -3741,6 +3769,23 @@ it.layer(
             assert.isNull(yield* lookup("/different-login", true));
             assert.equal((yield* registry.getProviders)[0]?.models[0]?.slug, "workspace-model");
             const input = { provider: current, cwd: "/workspace", model: "workspace-model" };
+            const logs: unknown[] = [];
+            const logger = Logger.make<unknown, void>(({ message }) => {
+              logs.push(message);
+            });
+            yield* Effect.gen(function* () {
+              assert.isNull(yield* lookup("/timeout", false));
+              assert.equal(
+                yield* registry.fundingForWorkspace!({ ...input, cwd: "/fault" }),
+                "unknown",
+              );
+            }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+            const output = JSON.stringify(logs);
+            assert.include(output, "auto_catalog");
+            assert.include(output, "timeout");
+            assert.include(output, "workspace_funding");
+            assert.include(output, "defect");
+            assert.notInclude(output, "sensitive-provider-error");
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
             assert.strictEqual(yield* registry.fundingForWorkspace!(input), "included");
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "included");

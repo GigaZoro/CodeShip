@@ -1,11 +1,9 @@
 import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
-import type { RunId, ThreadId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Effect from "effect/Effect";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
   orderProviderInstancesForFailover,
   resolveQuotaAwareAutoProfile,
@@ -51,19 +49,6 @@ export function quotaCoordinatorPeers(input: QuotaPeerContext) {
             },
           ];
     });
-}
-
-export function ownedQuotaRoute(
-  ownerId: RunId | undefined,
-  current: Pick<OrchestrationV2Run, "ordinal" | "modelSelection">,
-  runs: readonly Pick<OrchestrationV2Run, "id" | "ordinal" | "autoRoute">[],
-) {
-  const owner = ownerId && runs.find((candidate) => candidate.id === ownerId);
-  return owner?.autoRoute &&
-    owner.ordinal <= current.ordinal &&
-    modelSelectionsEqual(owner.autoRoute.selection, current.modelSelection)
-    ? owner.autoRoute
-    : null;
 }
 
 export const readQuotaCoordinatorBrief = Effect.fn("AutoCoordinator.readBrief")(function* (input: {

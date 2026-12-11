@@ -2155,6 +2155,7 @@ it.effect.each([
                 unpricedUsage: false,
                 cycleStart: "2026-09-01T00:00:00.000Z",
                 cycleEnd: "2026-12-01T00:00:00.000Z",
+                billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
                 estimatedRemainingUsd: 48,
                 balanceState,
                 checkedAt: "2026-11-10T12:00:00.000Z",

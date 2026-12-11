@@ -46,8 +46,9 @@ function useRetryUsageHold() {
   const retryUsageLimit = useAtomCommand(serverEnvironment.retryUsageLimit, {
     reportFailure: false,
   });
+  const checkApiCredit = useAtomCommand(serverEnvironment.checkApiCredit, { reportFailure: false });
   return async ({ hold }: UsageHoldBlocker) => {
-    const result = await retryUsageLimit({
+    const result = await (hold.hold.apiCredit ? checkApiCredit : retryUsageLimit)({
       environmentId: hold.environmentId,
       input: { instanceId: hold.instanceId },
     });
@@ -130,7 +131,7 @@ function BlockerRow(props: {
           formatUpcomingTimestamp(isoDate, timestampFormat),
         );
       }
-      action = (
+      action = hold.chargeStopped ? null : (
         <HoldRetryButton blocker={blocker} {...(note === null ? {} : { describedBy: noteId })} />
       );
       break;

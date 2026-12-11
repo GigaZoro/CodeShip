@@ -59,6 +59,7 @@ message passes only when every word in it is listed here.
 | tray / notification area (Windows)        | трей / область сповіщень                      |
 | skill                                     | навичка                                       |
 | usage / usage limits                      | використання / ліміти використання            |
+| promotional credits / charge stop         | промокредити / блокування після списання      |
 | token                                     | токен                                         |
 | composer (message input)                  | поле повідомлення                             |
 | prompt                                    | запит                                         |

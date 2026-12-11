@@ -42,6 +42,8 @@ import * as NodePath from "node:path";
 
 import * as NodeStream from "node:stream";
 
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { confirmTestBilling, layerWithSpend } from "../../provider/ApiCreditBalance.testkit.ts";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
 import type { ClaudeHost } from "../../provider/claudeFunding.ts";
 import { claudeOAuthTokenProfileId } from "../../provider/claudeOAuthToken.ts";
@@ -3086,8 +3088,10 @@ describe("ClaudeAdapterV2 saved thinking", () => {
     assertAvailable: () => Effect.void,
     recordFailure: () => Effect.die("unused"),
     recordSuccess: () => Effect.die("unused"),
-    liftChargeStop: () => Effect.die("unused"),
-    recordCheckSpend: () => Effect.die("unused"),
+    beginCheck: () => Effect.die("unused"),
+    billingConfirmed: () => Effect.succeed(true),
+    prepareBilling: () => Effect.die("unused"),
+    confirmBilling: () => Effect.die("unused"),
     meter: Effect.die("unused"),
     launches: NO_LAUNCH_JOURNAL,
     changes: Stream.empty,
@@ -5999,6 +6003,59 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     }),
   );
 
+  it.effect("keeps the turn that reached the grant cap completed and blocks its successor", () =>
+    Effect.gen(function* () {
+      const instanceId = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
+      let spend = 0;
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(layerWithSpend(Effect.sync(() => spend))),
+      );
+      yield* balance.configure(instanceId, {
+        linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+        grantUsd: 10,
+        cycleEnd: "2026-12-01T00:00:00.000Z",
+      });
+      yield* confirmTestBilling(balance, instanceId, "synthetic-key", "2099-01-01T00:00:00Z");
+      const harness = yield* makeWakeHarnessWithOptions({
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, billingKind: "payPerUse", apiKey: "synthetic-key" },
+      }).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+      const input = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("last-funded"),
+        text: "Finish the work",
+        attachments: [],
+        nativeThreadHasTurns: false,
+      });
+      yield* harness.runtime.startTurn(input);
+      yield* harness.offerAndWait(makeAssistantTextFrame({ uuid: "funded", text: "Done" }));
+      spend = 9;
+      yield* harness.offerAndWait(makeResultFrame({ uuid: "funded-result", result: "Done" }));
+      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+      assert.isTrue((yield* balance.snapshot(instanceId))?.grantStopped);
+      const sent = harness.offeredMessages.length;
+      yield* harness.runtime
+        .startTurn({
+          ...input,
+          attemptId: RunAttemptId.make("over-the-cap"),
+        })
+        .pipe(Effect.flip);
+      assert.equal(harness.offeredMessages.length, sent);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect(
     "records live API credit failure before terminalizing and blocks the next prompt",
     () => {
@@ -6029,15 +6086,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         recordFailure: (_instanceId, driver, error) =>
           Effect.sync(() => {
-            reason = ApiCreditBalance.apiCreditExhaustion(driver, error) ?? reason;
+            reason = ApiCreditBalance.apiCreditFailure(driver, error)?.reason ?? reason;
           }),
         recordSuccess: () =>
           Effect.sync(() => {
             successes++;
             reason = null;
           }),
-        liftChargeStop: () => Effect.void,
-        recordCheckSpend: () => Effect.void,
+        beginCheck: () => Effect.die("unused"),
+        billingConfirmed: () => Effect.succeed(true),
+        prepareBilling: () => Effect.die("unused"),
+        confirmBilling: () => Effect.die("unused"),
         meter: Effect.succeed(new Map()),
         launches: NO_LAUNCH_JOURNAL,
         changes: Stream.empty,
@@ -6134,8 +6193,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assertAvailable: () => Effect.void,
         recordFailure: () => Effect.void,
         recordSuccess: () => Effect.void,
-        liftChargeStop: () => Effect.void,
-        recordCheckSpend: () => Effect.void,
+        beginCheck: () => Effect.die("unused"),
+        billingConfirmed: () => Effect.succeed(true),
+        prepareBilling: () => Effect.die("unused"),
+        confirmBilling: () => Effect.die("unused"),
         meter: Effect.succeed(new Map()),
         changes: Stream.empty,
         launches: {
@@ -6244,6 +6305,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             grantUsd: 200,
             cycleStart: "2026-11-30T00:00:00.000Z",
             cycleEnd: "2026-12-31T00:00:00.000Z",
+            billingConfirmedUntil: "2026-12-31T00:00:00.000Z",
             balanceState: "available" as const,
             checkedAt: "2026-12-08T00:00:00.000Z",
             spendUsd: 0,
@@ -16704,6 +16766,34 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
   it.effect.each([
     {
+      name: "rejected stream window with extra usage enabled",
+      parentErrors: ["ok"],
+      rejectedFirst: ["five_hour"],
+      extra: { overageStatus: "allowed", overageEnabled: true },
+      expectedLimit: true,
+    },
+    {
+      name: "rejected stream window with an extra usage warning",
+      parentErrors: ["ok"],
+      rejectedFirst: ["five_hour"],
+      extra: { overageStatus: "allowed_warning" },
+      expectedLimit: true,
+    },
+    {
+      name: "rejected assistant window with extra usage active",
+      parentErrors: ["rate_limit"],
+      rateLimitType: "seven_day_sonnet",
+      extra: { isUsingOverage: true },
+      modelScope: "sonnet",
+      expectedLimit: true,
+    },
+    {
+      name: "rejected assistant window with legacy extra usage active",
+      parentErrors: ["rate_limit"],
+      extra: { overageInUse: true },
+      expectedLimit: true,
+    },
+    {
       name: "model scoped parent limit",
       parentErrors: ["rate_limit"],
       expectedLimit: true,
@@ -16784,7 +16874,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             harness.sdkMessages,
             claudeSdkFrame({
               type: "rate_limit_event",
-              rate_limit_info: { status: "rejected", rateLimitType, resetsAt: 1790298600 },
+              rate_limit_info: {
+                status: "rejected",
+                rateLimitType,
+                resetsAt: 1790298600,
+                ...("extra" in row ? row.extra : {}),
+              },
               uuid: `00000000-0000-4000-8000-00000000061${index}`,
               session_id: WAKE_NATIVE_SESSION,
             }),
@@ -16804,6 +16899,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                         status: "rejected",
                         rateLimitType: "rateLimitType" in row ? row.rateLimitType : "five_hour",
                         resetsAt: 1790298600,
+                        ...("extra" in row ? row.extra : {}),
                       },
                     },
                   }

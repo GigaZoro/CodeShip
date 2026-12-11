@@ -2,6 +2,103 @@ import { ProviderInstanceId, type ApiCreditUsageRow } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { render } from "../../../test/render";
 import { ApiCreditRows } from "./ApiCredits";
+import { BillingReview } from "./ApiCreditBilling";
+import { page } from "vite-plus/test/browser";
+import "~/index.css";
+
+const fixture = {
+  instanceId: ProviderInstanceId.make("claude_test"),
+  displayName: "Research",
+  planName: "Research",
+  state: "charge_stopped",
+  chargeStoppedAt: "2026-12-01T12:00:00.000Z",
+  grantUsd: 200,
+  spendUsd: 5,
+  remainingUsd: null,
+  remainingPercent: null,
+  note: null,
+  expiresAt: "2026-12-26T00:00:00.000Z",
+} as const;
+const now = Date.parse("2026-12-11T10:00:00.000Z");
+const expected = {
+  reviewId: "test-review",
+  instanceId: fixture.instanceId,
+  confirmedNoAutoReload: true,
+  confirmedUntil: "2026-12-15T15:30:00.000Z",
+};
+
+it("requires a new expiry, billing confirmation and exact account for a charge stop", async () => {
+  const prepare = vi.fn().mockResolvedValue({ reviewId: expected.reviewId });
+  const save = vi.fn().mockResolvedValueOnce("Review billing again").mockResolvedValue(null);
+  await using screen = await render(
+    <BillingReview account={fixture} now={now} onPrepare={prepare} onSave={save} />,
+  );
+  await screen.getByRole("button", { name: "Review billing for Research" }).click();
+  const dialog = page.getByRole("dialog");
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({
+    instanceId: fixture.instanceId,
+    grantUsd: fixture.grantUsd,
+    cycleEnd: fixture.expiresAt,
+    chargeStoppedAt: fixture.chargeStoppedAt,
+  });
+  const lift = dialog.getByRole("button", { name: "Lift charge stop" });
+  await expect.element(lift).toBeDisabled();
+  await dialog.getByRole("textbox", { name: /Earlier of key/ }).fill("2026-12-15 15:30");
+  await dialog.getByRole("checkbox").click();
+  const identity = dialog.getByRole("textbox", { name: /Type claude_test/ });
+  await identity.fill("wrong");
+  await expect.element(lift).toBeDisabled();
+  expect(save).not.toHaveBeenCalled();
+  await identity.fill("claude_test");
+  await lift.click();
+  await expect.element(dialog.getByRole("alert")).toHaveTextContent("Review billing again");
+  expect(save).toHaveBeenCalledExactlyOnceWith({
+    kind: "lift",
+    input: { ...expected, chargeStoppedAt: fixture.chargeStoppedAt },
+  });
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await screen.getByRole("button", { name: "Review billing for Research" }).click();
+  await expect.element(lift).toBeDisabled();
+  await expect.element(identity).toHaveValue("");
+  expect(prepare).toHaveBeenCalledTimes(2);
+  expect(save).toHaveBeenCalledOnce();
+});
+
+it("saves an ordinary confirmation without lifting a stop or probing the provider", async () => {
+  const save = vi.fn().mockResolvedValue(null);
+  await using screen = await render(
+    <BillingReview
+      account={{ ...fixture, state: "unattested" }}
+      now={now}
+      onPrepare={async () => ({ reviewId: expected.reviewId })}
+      onSave={save}
+    />,
+  );
+  await screen.getByRole("button", { name: "Review billing for Research" }).click();
+  const dialog = page.getByRole("dialog");
+  const submit = dialog.getByRole("button", { name: "Confirm billing" });
+  await dialog.getByRole("textbox", { name: /Earlier of key/ }).fill("2026-12-15 15:30");
+  await expect.element(submit).toBeDisabled();
+  await dialog.getByRole("checkbox").click();
+  await submit.click();
+  expect(save).toHaveBeenCalledExactlyOnceWith({ kind: "confirm", input: expected });
+});
+
+it("keeps billing disabled when the displayed grant has changed", async () => {
+  const save = vi.fn();
+  const prepare = vi.fn().mockResolvedValue({ error: "Grant changed. Review again." });
+  await using screen = await render(
+    <BillingReview account={fixture} now={now} onPrepare={prepare} onSave={save} />,
+  );
+  expect(prepare).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: "Review billing for Research" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByRole("alert")).toHaveTextContent("Grant changed. Review again.");
+  await expect.element(dialog.getByRole("checkbox")).toBeDisabled();
+  await expect.element(dialog.getByRole("button", { name: "Lift charge stop" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(save).not.toHaveBeenCalled();
+});
 
 it("distinguishes unlinked plans from spent credits and exposes loading, retry, and empty states", async () => {
   const onRefresh = vi.fn();
@@ -32,6 +129,7 @@ it("distinguishes unlinked plans from spent credits and exposes loading, retry, 
             grantUsd: 50,
             cycleStart: "2026-11-01T00:00:00.000Z",
             cycleEnd: "2026-12-01T00:00:00.000Z",
+            billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
             checkedAt: "2026-11-19T00:00:00.000Z",
             meteringStartedAt: "2026-11-01T00:00:00.000Z",
             balanceState: "exhausted",
@@ -79,6 +177,7 @@ it("renders consolidated accounts without duplicating the plan name and shows pa
             grantUsd: 200,
             cycleStart: "2026-11-11T00:00:00.000Z",
             cycleEnd: "2026-12-11T00:00:00.000Z",
+            billingConfirmedUntil: "2026-12-11T00:00:00.000Z",
             checkedAt: "2026-12-08T00:00:00.000Z",
             meteringStartedAt: "2026-11-11T00:00:00.000Z",
             balanceState: "available",

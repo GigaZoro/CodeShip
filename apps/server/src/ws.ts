@@ -313,6 +313,7 @@ import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { commandFeatureUsage, featureUsage } from "./telemetry/FeatureUsage.ts";
 import type { TelemetryOwner } from "./telemetry/Identify.ts";
 import * as ApiCreditUsage from "./provider/ApiCreditUsage.ts";
+import * as ApiCreditRecovery from "./provider/ApiCreditRecovery.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as TriageService from "./triage/TriageService.ts";
@@ -1621,6 +1622,10 @@ export const layerWsRpc = (
       const apiCreditUsage = yield* ApiCreditUsage.ApiCreditUsage;
       const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
       const accountRouting = yield* AccountRouting.AccountRouting;
+      const apiCreditRecovery = yield* ApiCreditRecovery.ApiCreditRecovery;
+      const creditFailure =
+        (operation: string) => (error: ApiCreditRecovery.ApiCreditRecoveryError) =>
+          new ProviderSetupError({ instanceId: error.instanceId, operation, detail: error.detail });
       const resetCreditRedemption = yield* ResetCreditRedemption.ResetCreditRedemption;
       const manualSteps = yield* ThreadPageManualSteps.ThreadPageManualSteps;
       const detectedManualSteps = yield* DetectedManualSteps.DetectedManualSteps;
@@ -2952,14 +2957,30 @@ export const layerWsRpc = (
                 new ProviderSetupError({
                   instanceId: error.instanceId,
                   operation: "retry-usage-limit",
-                  detail:
-                    error._tag === "ApiCreditRecoveryError"
-                      ? error.detail
-                      : "Provider instance not found.",
+                  detail: "Provider instance not found.",
                   cause: error,
                 }),
             ),
           ),
+        [WS_METHODS.providerCheckApiCredit]: (input) =>
+          apiCreditRecovery
+            .check(input.instanceId)
+            .pipe(
+              Effect.as({ apiCreditChecked: true as const }),
+              Effect.mapError(creditFailure("check-api-credit")),
+            ),
+        [WS_METHODS.providerPrepareApiCreditBilling]: (input) =>
+          apiCreditRecovery
+            .prepareBilling(input)
+            .pipe(Effect.mapError(creditFailure("prepare-api-credit-billing"))),
+        [WS_METHODS.providerConfirmApiCreditBilling]: (input) =>
+          apiCreditRecovery
+            .confirmBilling(input)
+            .pipe(Effect.mapError(creditFailure("confirm-api-credit-billing"))),
+        [WS_METHODS.providerLiftApiCreditChargeStop]: (input) =>
+          apiCreditRecovery
+            .confirmBilling(input, input.chargeStoppedAt)
+            .pipe(Effect.mapError(creditFailure("lift-api-credit-charge-stop"))),
         [WS_METHODS.providerUsageHolds]: () =>
           accountRouting.holds.pipe(Effect.map((holds) => ({ holds }))),
         [WS_METHODS.providerThreadLimitStand]: (input) =>

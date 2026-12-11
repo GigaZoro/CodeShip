@@ -13281,6 +13281,30 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         DateTime.add(limitItem.updatedAt, { seconds: 1 }),
       );
       assert.deepEqual([...(yield* store.getUsageLimitedProviderInstances(now, coversScope))], []);
+      for (const code of ["api_credit_exhausted", "api_credit_rate_limited"]) {
+        yield* store.apply({
+          id: EventId.make(`event:limit-shell:${code}`),
+          type: "turn-item.updated",
+          threadId,
+          runId: original.id,
+          nodeId: original.rootNodeId!,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: { ...limitItem, failure: { ...limitItem.failure, code } },
+        });
+        assert.deepEqual(
+          (yield* store.getUsageLimitedProviderInstances(now, coversScope)).get(providerInstanceId),
+          [
+            {
+              resetAt: limitItem.failure.resetAt,
+              refusedAt: DateTime.formatIso(limitItem.updatedAt),
+              apiCredit: true,
+            },
+          ],
+          "A plan retry never releases an API-credit refusal",
+        );
+      }
       yield* liftSql`DELETE FROM orchestration_v2_usage_limit_lifts`;
       yield* store.apply({
         id: EventId.make("event:limit-shell:app-cap"),

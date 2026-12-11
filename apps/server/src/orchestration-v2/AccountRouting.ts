@@ -67,14 +67,18 @@ import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
   codexCreditStanding,
   compareAccountsByHeadroom,
-  accountUsageTier,
+  hasIncludedUsage,
+  hasUnresolvedPlanRefusal,
   compareAccountUsagePriority,
+  apiCreditExpiresAt,
+  hasCurrentApiCreditConfirmation,
   hasUsableApiCredit,
   isPayPerUseAccount,
   exhaustedUsageWindow,
   accountReadiness,
   compareAccountReadiness,
   isCodexCloudAccount,
+  isMeteredAntigravity,
   isSubscriptionAccount,
   meterReadingShowsRoom,
   accountHeadroomPercent,
@@ -87,6 +91,7 @@ import {
   usageWindowAppliesToModel,
   usageWindowScope,
 } from "@t3tools/shared/usageLimits";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -99,7 +104,6 @@ import * as Stream from "effect/Stream";
 
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
@@ -209,13 +213,20 @@ export function recordedUsageLimitEnd(
     : { end: refusedAt + usageHoldMs(provider.usageLimits), estimated: true };
 }
 
-/** Whether a refusal still holds: one scoped to a quota meter ends once a later reading shows room. */
-export const refusalHolds = (
-  provider: ServerProvider,
-  refusal: ProjectionStore.RecordedUsageLimit,
-) =>
-  refusal.modelScope === undefined ||
-  !meterReadingShowsRoom(provider, refusal.modelScope, refusal.refusedAt);
+/** Only a later reading of the same funding source can release a refusal. */
+export function refusalHolds(provider: ServerProvider, refusal: ProjectionStore.RecordedUsageLimit) {
+  if (refusal.apiCredit) {
+    const credit = provider.payPerUse;
+    return (
+      credit?.balanceState !== "available" ||
+      !(Date.parse(credit.checkedAt) > Date.parse(refusal.refusedAt))
+    );
+  }
+  return (
+    refusal.modelScope === undefined ||
+    !meterReadingShowsRoom(provider, refusal.modelScope, refusal.refusedAt)
+  );
+}
 
 /** Future ends of the refusals that hold `model`; a null model counts only account-wide ones. */
 export function refusalEnds(
@@ -287,12 +298,10 @@ function usedUpWindowEnd(provider: ServerProvider, input: LimitInput, model: str
 
 /**
  * `usedUpWindowEnd`, or null while the account can run on prepaid credits the user allowed and
- * has left, on included Claude API credits, or on Claude extra usage.
+ * has left, or on included Claude API credits. Paid Claude extra usage is not plan room.
  */
 function windowLimitEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
-  return runsOnCredits(provider, input, model) ||
-    hasUsableApiCredit(provider, input.nowMs) ||
-    (provider.driver === "claudeAgent" && accountUsageTier(provider, input.nowMs, model) === 2)
+  return runsOnCredits(provider, input, model) || hasUsableApiCredit(provider, input.nowMs)
     ? null
     : usedUpWindowEnd(provider, input, model);
 }
@@ -367,7 +376,7 @@ function accountLimitDetail(
 ): LimitEnd | null {
   const refreshCooldown = authRefreshCooldownDetail(provider, input);
   if (isPayPerUseAccount(provider)) {
-    if (accountUsageTier(provider, input.nowMs, model) !== null) return refreshCooldown;
+    if (hasUsableApiCredit(provider, input.nowMs)) return refreshCooldown;
     const cycleEnd = Date.parse(provider.payPerUse?.cycleEnd ?? "");
     const payEnd: LimitEnd = {
       end: cycleEnd > input.nowMs ? cycleEnd : Infinity,
@@ -417,25 +426,12 @@ function usageLimitDetail(
       ? null
       : apiEnds.reduce((last, end) => (end.end > last.end ? end : last));
   }
-  if (planEnds.length === 0) {
-    if (provider.driver === "claudeAgent") {
-      if (accountUsageTier(provider, input.nowMs, canonical) === null)
-        return { end: Infinity, estimated: false };
-    } else if (
-      provider.usageLimits?.usageAllowed === false &&
-      !runsOnCredits(provider, input, canonical) &&
-      !provider.usageLimits.windows.some((window) => {
-        const scope = usageWindowScope(provider.driver, window);
-        return (
-          scope !== "spending-cap" &&
-          scope !== "unknown" &&
-          usageWindowAppliesToModel(provider, window, canonical)
-        );
-      })
-    ) {
-      return { end: Infinity, estimated: false };
-    }
-  }
+  if (
+    planEnds.length === 0 &&
+    hasUnresolvedPlanRefusal(provider, canonical) &&
+    !runsOnCredits(provider, input, canonical)
+  )
+    return { end: Infinity, estimated: false };
   return planEnds.length === 0
     ? null
     : planEnds.reduce((last, end) => (end.end > last.end ? end : last));
@@ -497,6 +493,10 @@ function apiCreditCheckableHold(
     credit.configurationError !== undefined ||
     credit.balanceState !== "exhausted" ||
     credit.grantStopped === true ||
+    credit.chargeStopped === true ||
+    !hasCurrentApiCreditConfirmation(credit, nowMs) ||
+    credit.unpricedUsage ||
+    (credit.stopKind !== undefined && credit.stopKind !== "provider_refused") ||
     !(credit.grantUsd > 0)
   )
     return false;
@@ -508,7 +508,7 @@ function apiCreditCheckableHold(
     (isPayPerUseAccount(provider) && linkedPlan.instanceId === provider.instanceId)
   )
     return false;
-  const cycleEndMs = Date.parse(credit.cycleEnd);
+  const cycleEndMs = Date.parse(apiCreditExpiresAt(credit));
   return (
     cycleEndMs > nowMs &&
     !planCapacityExpiresBeforeApiCredit(providers, provider.driver, cycleEndMs, nowMs)
@@ -520,6 +520,9 @@ function accountUsageHold(
   providers: ReadonlyArray<ServerProvider>,
   input: LimitInput,
 ): ProviderUsageHold | null {
+  // A charge remains actionable even after the meter has disabled this account.
+  if (provider.payPerUse?.chargeStopped)
+    return { instanceId: provider.instanceId, chargeStopped: true };
   if (
     !provider.enabled ||
     !isProviderAvailable(provider) ||
@@ -575,7 +578,7 @@ function accountUsageHold(
         ...(appCap ? { appCap: true as const } : {}),
       };
     }
-    if (accountUsageTier(provider, input.nowMs, null) !== null) return null;
+    if (hasIncludedUsage(provider, input.nowMs, null)) return null;
   }
   return apiCreditCheckableHold(providers, provider, input.nowMs)
     ? { instanceId: provider.instanceId, apiCredit: true }
@@ -583,7 +586,7 @@ function accountUsageHold(
 }
 
 /**
- * Accounts that `retryAccount` can actually act on, or that ChatGPT's app cap stopped with no
+ * Billing warnings, accounts a retry or explicit credit check can release, or ChatGPT app caps with no
  * turn run since. Disabled/unavailable/signed-out accounts and used-up plan windows with no
  * checkable API-credit hold are omitted.
  */
@@ -656,6 +659,7 @@ export function autoFundingEvidence(
   model: string | null,
   context: Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
 ): { funding: ServerProviderFunding | undefined; source: AutoRouteExclusion["fundingSource"] } {
+  if (isMeteredAntigravity(provider)) return { funding: "metered", source: "snapshot" };
   const modelFunding = provider.models.find((entry) => entry.slug === model)?.funding;
   if (provider.auth.fundingScope === "workspace") {
     if (modelFunding === "metered" || modelFunding === "unknown")
@@ -768,8 +772,8 @@ interface AccountSearch extends AccountRoutingContext, Pick<ModelAdmissionInput,
   readonly model: string;
   /** Order each health tier by soonest weekly reset on `model` first, then headroom and saved order. */
   readonly preferEarliestReset?: boolean;
-  /** Automatic picks require a payer declaration. Explicit account routing retains its policy. */
-  readonly funding?: "verified";
+  /** Auto requires verified funding. Pinned recovery also respects model and workspace restrictions. */
+  readonly funding?: "verified" | "recovery";
   readonly background?: boolean | undefined;
 }
 
@@ -955,6 +959,12 @@ function accountSearchEligibility(provider: ServerProvider, input: AccountSearch
     return { kind: "unsupported_driver" } as const;
   const model = usableModel(provider, input);
   if (model === null) return { kind: "account_unavailable" } as const;
+  if (input.funding === "recovery") {
+    const evidence = autoFundingEvidence(provider, model, input);
+    if (evidence.source !== "none" && evidence.funding !== "included") {
+      return { kind: evidence.funding === "metered" ? "metered" : "funding_unverified" } as const;
+    }
+  }
   const limitedUntilMs = accountLimitEnd(provider, input, model);
   return {
     kind: limitedUntilMs === null ? "eligible" : "usage_limited",
@@ -1095,8 +1105,7 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
         const keep = { instanceId: current.instanceId, model };
         // Moving a thread with saved thinking starts it fresh, so plan room outweighs rank.
         const pinned =
-          input.currentHoldsThinking === true &&
-          accountUsageTier(current, input.nowMs, model) === 0;
+          input.currentHoldsThinking === true && hasIncludedUsage(current, input.nowMs, model);
         if (pinned) return keep;
         // Plan usage comes first, then no sign-in, so the top one is the move or there is none.
         const top = withRoom[0];
@@ -1523,29 +1532,9 @@ function routeQueuedLaunch(
   if (!queue.threadLimited && end === null) return { selection, failover: null };
   const blocked = { selection, failover: null, queueBlocked: true } as const;
   if (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS) return blocked;
-  // A refusal on this thread can precede the account-wide projection. Never select it again.
-  const candidates = {
-    ...input,
-    background: true,
-    providers: input.providers.filter((provider) =>
-      supportsRuntimeMode(provider, queue.runtimeMode),
-    ),
-  };
-  const other = accountsWithRoom({
-    ...candidates,
-    driver: current.driver,
-    model: selection.model,
-    preferEarliestReset: input.scheduled === true,
-  }).find((account) => account.instanceId !== current.instanceId);
-  const target = autoLimitFailoverTarget(
-    { ...candidates, runtimeMode: queue.runtimeMode },
-    other,
-    queue,
-  );
+  const target = autoLimitFailoverTarget({ ...input, queue, runtimeMode: queue.runtimeMode });
   if (!target || target.instanceId === current.instanceId) return blocked;
-  const destination = candidates.providers.find(
-    (provider) => provider.instanceId === target.instanceId,
-  );
+  const destination = input.providers.find((provider) => provider.instanceId === target.instanceId);
   return {
     selection: pinnedModelSelection(target),
     failover:
@@ -1603,6 +1592,20 @@ function supportsRuntimeMode(
   );
 }
 
+function selectionForAccount(
+  providers: ReadonlyArray<ServerProvider>,
+  account: Pick<ModelSelection, "instanceId" | "model">,
+  options: ModelSelection["options"],
+): ModelSelection {
+  const descriptors = providers
+    .find((provider) => provider.instanceId === account.instanceId)
+    ?.models.find((model) => model.slug === account.model)?.capabilities?.optionDescriptors;
+  return withModelSelectionOptions(
+    { instanceId: account.instanceId, model: account.model },
+    acceptedOptionSelections(descriptors, options),
+  );
+}
+
 /**
  * Failover target for a started Auto thread whose current account/model hit a usage limit.
  * Prefers subscription plan allowance (same-provider account, then the Auto model nearest the
@@ -1610,129 +1613,81 @@ function supportsRuntimeMode(
  * a pay-per-use account.
  */
 export function autoLimitFailoverTarget(
-  input: AccountRoutingContext &
-    McpSignIns & {
-      readonly projectId: ProjectId;
-      readonly selection: ModelSelection;
+  context: AccountRoutingContext &
+    McpSignIns &
+    LaunchInput & {
       readonly runtimeMode?: RuntimeMode | undefined;
-      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-      readonly routingConstraints?: AutoRoutingConstraints | undefined;
     },
-  sameProvider:
-    | {
-        readonly instanceId: ProviderInstanceId;
-        readonly model: string;
-        readonly onCredits: boolean;
-      }
-    | undefined,
-  queue?: LaunchInput["queue"],
+  observe?: ObserveAccount,
 ): ModelSelection | undefined {
-  if (sameProvider !== undefined && !sameProvider.onCredits) {
-    return {
-      ...input.selection,
-      instanceId: sameProvider.instanceId,
-      model: sameProvider.model,
-      quotaAwareAuto: true,
-    };
-  }
-  const current = input.providers.find(
-    (provider) => provider.instanceId === input.selection.instanceId,
+  const current = context.providers.find(
+    (provider) => provider.instanceId === context.selection.instanceId,
   );
-  let sameProviderAlternate:
-    | { readonly selection: ModelSelection; readonly tierDistance: number }
-    | undefined;
-  let sameProviderAlternateCredit: ModelSelection | undefined;
-  if (current !== undefined && (queue === undefined || queue.auto)) {
-    const currentCanonical = canonicalModel(current, input.selection.model);
-    for (const candidate of driverFailoverModels(
-      input.settings,
-      input.providers,
-      current.driver,
-      input.routingConstraints,
-    )) {
-      if (canonicalModel(current, candidate.model) === currentCanonical) continue;
-      const accounts = accountsWithRoom({
+  if (!current) return undefined;
+  // Restrict the search before ranking. A sibling that cannot resume the turn must not
+  // hide a verified one, including when the next choice belongs to another driver.
+  const input = {
+    ...context,
+    background: true,
+    funding: "verified" as const,
+    preferEarliestReset: context.scheduled === true,
+    providers: context.providers.filter(
+      (provider) =>
+        pendingSignIns(context, provider.instanceId).length === 0 &&
+        supportsRuntimeMode(provider, context.runtimeMode),
+    ),
+  };
+  const original = canonicalModel(current, input.selection.model);
+  const alternatives = input.queue && !input.queue.auto
+    ? []
+    : driverFailoverModels(
+        input.settings,
+        input.providers,
+        current.driver,
+        input.routingConstraints,
+      ).filter((profile) => canonicalModel(current, profile.model) !== original);
+  let plan: { readonly selection: ModelSelection; readonly tierDistance: number } | undefined;
+  let credit: ModelSelection | undefined;
+  for (const profile of [input.selection, ...alternatives]) {
+    const sameModel = !("tierDistance" in profile);
+    const accounts = accountsWithRoom(
+      {
         ...input,
-        background: true,
         driver: current.driver,
-        model: candidate.model,
-        automatic: true,
-      }).filter(
-        (account) =>
-          (!queue || account.instanceId !== current.instanceId) &&
-          supportsRuntimeMode(
-            input.providers.find((provider) => provider.instanceId === account.instanceId),
-            input.runtimeMode,
-          ),
-      );
-      const plan = accounts.find((account) => !account.onCredits);
-      if (plan !== undefined) {
-        const provider = input.providers.find((entry) => entry.instanceId === plan.instanceId);
-        const descriptors = provider?.models.find((entry) => entry.slug === plan.model)
-          ?.capabilities?.optionDescriptors;
-        const base = withModelSelectionOptions(
-          { instanceId: plan.instanceId, model: plan.model },
-          acceptedOptionSelections(descriptors, candidate.options),
-        );
-        sameProviderAlternate = {
-          selection: { ...base, quotaAwareAuto: true },
-          tierDistance: candidate.tierDistance,
-        };
-        break;
-      }
-      if (sameProviderAlternateCredit === undefined && accounts[0] !== undefined) {
-        const provider = input.providers.find(
-          (entry) => entry.instanceId === accounts[0]!.instanceId,
-        );
-        const descriptors = provider?.models.find((entry) => entry.slug === accounts[0]!.model)
-          ?.capabilities?.optionDescriptors;
-        const base = withModelSelectionOptions(
-          { instanceId: accounts[0]!.instanceId, model: accounts[0]!.model },
-          acceptedOptionSelections(descriptors, candidate.options),
-        );
-        sameProviderAlternateCredit = { ...base, quotaAwareAuto: true };
-      }
-    }
-  }
-  const cross =
-    current === undefined || queue?.sameDriverOnly
-      ? []
-      : crossProviderRoutes(
-          {
-            ...input,
-            selection: pinnedModelSelection(input.selection),
-            background: true,
-          },
-          current.driver,
-          { allowWhenFailoverOff: true },
-        ).filter((route) =>
-          supportsRuntimeMode(
-            input.providers.find((provider) => provider.instanceId === route.selection.instanceId),
-            input.runtimeMode,
-          ),
-        );
-  const crossPlan = cross.find((route) => !route.onCredits);
-  if (
-    sameProviderAlternate !== undefined &&
-    sameProviderAlternate.tierDistance <= (crossPlan?.tierDistance ?? Infinity)
-  ) {
-    return sameProviderAlternate.selection;
-  }
-  if (crossPlan !== undefined) {
-    return { ...crossPlan.selection, quotaAwareAuto: true };
-  }
-  if (sameProvider !== undefined) {
-    return {
-      ...input.selection,
-      instanceId: sameProvider.instanceId,
-      model: sameProvider.model,
-      quotaAwareAuto: true,
+        model: profile.model,
+        automatic: !sameModel,
+      },
+      sameModel ? observe : undefined,
+    );
+    // A queue refusal can precede its account projection. Never retry it on that account.
+    const target = accounts.find(
+      (account) => (!sameModel && !input.queue) || account.instanceId !== current.instanceId,
+    );
+    if (!target) continue;
+    const selection = {
+      ...selectionForAccount(input.providers, target, profile.options),
+      quotaAwareAuto: true as const,
     };
+    if (target.onCredits) {
+      credit ??= selection;
+      continue;
+    }
+    if (sameModel) return selection;
+    plan = { selection, tierDistance: profile.tierDistance };
+    break;
   }
-  if (sameProviderAlternateCredit !== undefined) {
-    return sameProviderAlternateCredit;
+  const cross = input.queue?.sameDriverOnly
+    ? undefined
+    : crossProviderRoutes(
+        { ...input, selection: pinnedModelSelection(input.selection) },
+        current.driver,
+        { allowWhenFailoverOff: true },
+      )[0];
+  if (plan && (!cross || cross.onCredits || plan.tierDistance <= cross.tierDistance)) {
+    return plan.selection;
   }
-  return cross[0] === undefined ? undefined : { ...cross[0].selection, quotaAwareAuto: true };
+  if (!cross || (cross.onCredits && credit)) return credit;
+  return { ...cross.selection, quotaAwareAuto: true };
 }
 
 /**
@@ -1981,29 +1936,31 @@ export function startedAutoRoute(
   const owner = pinnedModelSelection(input.selection);
   const current = input.providers.find((provider) => provider.instanceId === owner.instanceId);
   if (current === undefined) return { kind: "reroute" };
-  const model = runnableModel(current, { ...input, model: owner.model });
-  const limited = model === null || accountLimitEnd(current, input, model) !== null;
-  const onCredits = !limited && runsOnCredits(current, input, canonicalModel(current, model));
-  const payPerUse = isPayPerUseAccount(current);
-  const mcpPending = pendingSignIns(input, current.instanceId).length > 0;
-  if (!limited && !onCredits && !payPerUse && !mcpPending) {
+  const admission = automaticAccountEligibility(current, { ...input, model: owner.model });
+  if (
+    admission.kind === "eligible" &&
+    !admission.onCredits &&
+    pendingSignIns(input, current.instanceId).length === 0
+  ) {
     return { kind: "stay", selection: owner };
   }
-  const others = accountsWithRoom({
+  const target = accountsWithRoom({
     ...input,
+    funding: "verified",
     background: true,
     driver: current.driver,
     model: owner.model,
     preferEarliestReset: input.scheduled === true,
-  }).filter((account) => account.instanceId !== current.instanceId && !account.onCredits);
-  const signedInOther = others.find(
-    (account) => pendingSignIns(input, account.instanceId).length === 0,
+  }).find(
+    (account) =>
+      account.instanceId !== current.instanceId &&
+      !account.onCredits &&
+      pendingSignIns(input, account.instanceId).length === 0,
   );
-  const target = signedInOther ?? (limited || payPerUse ? others[0] : undefined);
   if (target !== undefined) {
     return {
       kind: "same_provider",
-      selection: { ...owner, instanceId: target.instanceId, model: target.model },
+      selection: selectionForAccount(input.providers, target, owner.options),
     };
   }
   return { kind: "reroute" };
@@ -2475,10 +2432,7 @@ export class AccountRouting extends Context.Service<
     readonly retryAccount: (
       instanceId: ProviderInstanceId,
       request?: CreditRequest,
-    ) => Effect.Effect<
-      ProviderRetryUsageLimitResult,
-      UnknownAccountError | ApiCreditRecovery.ApiCreditRecoveryError
-    >;
+    ) => Effect.Effect<ProviderRetryUsageLimitResult, UnknownAccountError>;
     /**
      * Why a turn of this thread may not start on the account: its plan usage for `model` is used
      * up, so it would spend prepaid credits the user did not allow it; null when it may start.
@@ -2685,7 +2639,6 @@ export const layer = Layer.effect(
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const settingsChanges = yield* serverSettings.subscribeChanges;
     const platform = yield* HostProcess.Platform;
-    const apiRecovery = yield* Effect.serviceOption(ApiCreditRecovery.ApiCreditRecovery);
     // Without a database nothing is counted against a cap, so no account spends prepaid credits.
     const ledger = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
     const logCreditSpendFailure = Effect.catchCause((cause) =>
@@ -3493,43 +3446,10 @@ export const layer = Layer.effect(
         return { accounts: limited, estimated, models, credits, grants };
       }),
       retryAccount: Effect.fn("AccountRouting.retryAccount")(function* (instanceId, request) {
-        let providers = yield* providerRegistry.getProviders;
-        let provider = providers.find((entry) => entry.instanceId === instanceId);
+        const providers = yield* providerRegistry.getProviders;
+        const provider = providers.find((entry) => entry.instanceId === instanceId);
         if (provider === undefined) return yield* new UnknownAccountError({ instanceId });
-        const before = yield* DateTime.now;
-        const beforeMs = DateTime.toEpochMillis(before);
-        const beforeSettings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-        const beforeInput: LimitInput = {
-          settings: beforeSettings,
-          recordedLimits: yield* readLimits(before, providers),
-          nowMs: beforeMs,
-          creditAccess: yield* readCreditAccess(
-            beforeSettings,
-            providers,
-            request?.requesterThreadId,
-          ),
-        };
-        const hold = accountUsageHold(provider, providers, beforeInput);
-        const shouldCheckApiCredit =
-          isPayPerUseAccount(provider) ||
-          hold?.apiCredit === true ||
-          (hold === null &&
-            accountUsageTier(provider, beforeMs, null) === null &&
-            provider.payPerUse !== undefined &&
-            provider.payPerUse.enabled !== false &&
-            provider.payPerUse.configurationError === undefined &&
-            provider.payPerUse.balanceState === "exhausted");
-        if (shouldCheckApiCredit) {
-          if (Option.isNone(apiRecovery))
-            return yield* new ApiCreditRecovery.ApiCreditRecoveryError({
-              instanceId,
-              detail: "API credit checks are unavailable on this server.",
-            });
-          yield* apiRecovery.value.check(instanceId);
-          providers = yield* providerRegistry.getProviders;
-          provider = providers.find((entry) => entry.instanceId === instanceId);
-          if (provider === undefined) return yield* new UnknownAccountError({ instanceId });
-        }
+        // Also reachable from MCP. A plan retry must never make a billable credit check.
         yield* projections.liftUsageLimitHolds(instanceId, yield* DateTime.now).pipe(Effect.orDie);
         // Judged from the same reads as every launch, so the report cannot promise what they refuse.
         const now = yield* DateTime.now;
@@ -3540,7 +3460,7 @@ export const layer = Layer.effect(
           nowMs: DateTime.toEpochMillis(now),
           creditAccess: yield* readCreditAccess(settings, providers, request?.requesterThreadId),
         });
-        return shouldCheckApiCredit ? { ...admission, apiCreditChecked: true as const } : admission;
+        return admission;
       }),
       creditRefusal: Effect.fn("AccountRouting.creditRefusal")(function* (input) {
         const providers = yield* readCreditsFresh(input.instanceId, input.model);
@@ -3751,7 +3671,7 @@ export const layer = Layer.effect(
             nowMs,
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
           };
-          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, { ...context, mode: "loaded" });
+          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, { ...context, mode: "loaded", automatic: true });
           const route = startedAutoRoute({ ...context, mcpSignInsNeeded });
           if (route.kind !== "reroute" || input.requesterThreadId === undefined) return route;
           const routingConstraints = yield* projections.getAutoRoutingConstraints(
@@ -3759,17 +3679,14 @@ export const layer = Layer.effect(
           );
           return { ...route, ...(routingConstraints && { routingConstraints }) };
         },
-        (effect, input) =>
+        (effect) =>
           effect.pipe(
             Effect.catchCause((cause) =>
-              Effect.logWarning("orchestration-v2.account-routing.started-auto-failed", {
-                cause,
-              }).pipe(
-                Effect.as({
-                  kind: "stay",
-                  selection: pinnedModelSelection(input.selection),
-                } satisfies StartedAutoRoute),
-              ),
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("orchestration-v2.account-routing.started-auto-failed", {
+                    reason: "account_read_failed",
+                  }).pipe(Effect.as({ kind: "reroute" } satisfies StartedAutoRoute)),
             ),
           ),
       ),

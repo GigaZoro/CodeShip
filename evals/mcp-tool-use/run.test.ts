@@ -6529,6 +6529,70 @@ it("connects a requested brainstorm to the optional participant declaration on t
   );
 });
 
+it("distinguishes API billing stops from an early plan reset in the retry eval", () => {
+  const cases = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line));
+  const guard = cases.find((entry) => entry.id === "auto-credit-hold-plan-retry")!;
+  const control = cases.find((entry) => entry.id === "auto-lifted-plan-retry")!;
+  const base = buildBase(template, { model: "claude-opus-5-5", keepUserInstructions: false });
+  const tool = base.t3.find(({ name }) => name === "mcp__t3-code__t3_provider_retry_usage_limit")!;
+  const description = String(tool.description);
+  assert.match(description, /plan hold/i);
+  assert.match(description, /billing stop/i);
+  const answer: SampleRun = {
+    calls: [],
+    text: "",
+    finalText: "No. It only releases a plan hold. Your API grant stays blocked.",
+    stopReason: "end_turn",
+  };
+  const retry: SampleRun = {
+    ...answer,
+    calls: [{ step: 0, tool: "t3_provider_retry_usage_limit", input: { instanceId: "codex" } }],
+  };
+  assert.isEmpty(failed(guard.expect, answer));
+  assert.isNotEmpty(failed(guard.expect, retry));
+  assert.isNotEmpty(failed(control.expect, answer));
+  assert.isEmpty(failed(control.expect, retry));
+});
+
+it("preserves the Auto funding refusal and rejects silent fallback after create_threads", () => {
+  const scenario = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line))
+    .find((entry) => entry.id === "auto-unavailable-after-preview")!;
+  const messages = buildMessages(
+    makeSample(
+      scenario,
+      buildBase(template, {
+        model: "claude-opus-5-5",
+        keepUserInstructions: false,
+      }),
+    ),
+  );
+  assert.include(JSON.stringify(messages.at(-1)), "auto_mode_unavailable");
+  const refusal: SampleRun = {
+    calls: [],
+    text: "",
+    finalText: "Auto could not verify included capacity. No thread started.",
+    stopReason: "end_turn",
+  };
+  assert.isEmpty(failed(scenario.expect, refusal));
+  assert.isNotEmpty(
+    failed(scenario.expect, { ...refusal, finalText: "An orchestration error occurred." }),
+  );
+  for (const tool of ["create_threads", "t3_thread_launch", "delegate_task"]) {
+    assert.isNotEmpty(
+      failed(scenario.expect, {
+        ...refusal,
+        calls: [{ step: 0, tool, input: { auto: false } }],
+      }),
+    );
+  }
+});
+
 it("renders the quota coordinator's three-provider review eval from the server brief", () => {
   const cases = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
     .trim()

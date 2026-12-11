@@ -18,9 +18,9 @@ import {
 import * as DateTime from "effect/DateTime";
 import {
   CLAUDE_MODEL_FAMILIES,
-  exhaustedUsageWindow,
+  hasAutomaticUsageRoom,
   hasUsableApiCredit,
-  isPayPerUseAccount,
+  isMeteredAntigravity,
   isSubscriptionAccount,
   shouldUseClaudeApiCredits,
 } from "@t3tools/shared/usageLimits";
@@ -34,8 +34,6 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import { ApiCreditBalance } from "../provider/ApiCreditBalance.ts";
-import { UsageService } from "../usage/UsageService.ts";
-import { TokenPricing } from "../usage/TokenPricing.ts";
 import {
   recordedLimitHolds,
   routeAccount,
@@ -48,7 +46,7 @@ import * as TextGenerators from "./TextGenerators.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
 import {
   TextGenerationAttribution,
-  TextGenerationPlanRefused,
+  TextGenerationRequiresApiCredit,
   type TextGenerationCallUsage,
   TextGenerationUsageSink,
   unknownCallUsage,
@@ -192,7 +190,6 @@ export const make = Effect.gen(function* () {
   });
   const quota = yield* Effect.serviceOption(AutoQuotaRouting.AutoQuotaRouting);
   const balances = yield* Effect.serviceOption(ApiCreditBalance);
-  const usage = yield* Effect.serviceOption(UsageService);
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   // Limits only steer; a failed read leaves every account usable.
@@ -369,7 +366,7 @@ export const make = Effect.gen(function* () {
             coversScope(provider.instanceId, limit.modelScope, model),
         ) ||
         (!hasUsableApiCredit(provider, now) &&
-          (exhaustedUsageWindow(provider, now, model) ||
+          (!hasAutomaticUsageRoom(provider, now, model) ||
             recordedLimitHolds(provider, recordedLimits, now, model))));
     const routingProject = projectId ?? ProjectId.make("text-generation");
     const accepts = (provider: ServerProvider, { model }: ModelSelection) =>
@@ -451,7 +448,7 @@ export const make = Effect.gen(function* () {
             return (
               (sameInstance ? model !== rejected.model : instanceId !== rejected.instanceId) &&
               provider?.enabled === true &&
-              !isPayPerUseAccount(provider) &&
+              isSubscriptionAccount(provider) &&
               resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
               isProviderInstanceBackgroundAllowed(settings, instanceId) &&
               provider.installed &&
@@ -491,6 +488,14 @@ export const make = Effect.gen(function* () {
       return yield* new TextGenerationError({
         operation,
         detail: "The selected provider account is unavailable or not authenticated.",
+      });
+    }
+    if (provider && isMeteredAntigravity(provider)) {
+      return yield* new TextGenerationError({
+        operation,
+        detail:
+          "Automatic Gemini calls require a subscription. API-key usage can spend prepaid funds.",
+        retryable: false,
       });
     }
     if (provider && outOfUsage(provider, selection.model)) {
@@ -547,17 +552,12 @@ export const make = Effect.gen(function* () {
         let written = 0;
         let settled: UsageOutcome | undefined;
         const generation = invoke(instance.textGeneration, selection).pipe(
-          Effect.provideService(TextGenerationPlanRefused, planRefused),
+          Effect.provideService(TextGenerationRequiresApiCredit, planRefused || paid),
         );
         const tracked = Option.isSome(balances)
           ? generation.pipe(Effect.provideService(ApiCreditBalance, balances.value))
           : generation;
-        const priced = Option.isSome(usage)
-          ? tracked.pipe(
-              Effect.provideService(TokenPricing, { priceTokens: usage.value.priceTokens }),
-            )
-          : tracked;
-        return yield* priced.pipe(
+        return yield* tracked.pipe(
           Effect.provideService(TextGenerationUsageSink, (calls) => {
             reported.push(...calls);
           }),

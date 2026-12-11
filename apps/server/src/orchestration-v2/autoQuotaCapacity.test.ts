@@ -569,43 +569,50 @@ describe("autoQuotaCapacities", () => {
     });
   });
 
-  it("synthesizes a measured monthly API credit window when a consolidated Claude plan is exhausted", () => {
-    const cycleEnd = at(72 * 60);
-    const consolidated: ServerProvider = {
-      ...provider("claudeAgent", "claude-work", [pool("weekly", 100, 120 * 60)]),
-      usageLimits: {
-        checkedAt: at(-1),
-        usageAllowed: false,
-        windows: [pool("weekly", 100, 120 * 60)],
-      },
-      payPerUse: {
-        linkedPlanInstanceId: ProviderInstanceId.make("claude-work"),
-        grantUsd: 200,
-        meteringStartedAt: at(-24 * 60),
-        unpricedUsage: false,
-        cycleStart: at(-24 * 60),
-        cycleEnd,
-        estimatedRemainingUsd: 160,
-        balanceState: "available",
-        checkedAt: at(-1),
-        spendSource: "metered",
-        spendUsd: 20,
-        enabled: true,
-      },
-    };
-    const [account] = autoQuotaCapacities(context([consolidated]));
-    expect(account?.routes[0]).toMatchObject({
-      recovery: { kind: "ready" },
-      onCredits: false,
-      inventory: "measured",
-      windows: [
-        {
-          id: "api_credit",
-          evidence: "measured",
-          remainingPercent: 80,
-          resetsAt: cycleEnd,
+  it.each([72, 24])(
+    "bounds the measured API window by the earlier grant or key expiry (%i hours)",
+    (hours) => {
+      const billingConfirmedUntil = at(hours * 60);
+      const cycleEnd = at(72 * 60);
+      const consolidated: ServerProvider = {
+        ...provider("claudeAgent", "claude-work", [pool("weekly", 100, 120 * 60)]),
+        usageLimits: {
+          checkedAt: at(-1),
+          usageAllowed: false,
+          windows: [pool("weekly", 100, 120 * 60)],
         },
-      ],
-    });
-  });
+        payPerUse: {
+          linkedPlanInstanceId: ProviderInstanceId.make("claude-work"),
+          grantUsd: 200,
+          meteringStartedAt: at(-24 * 60),
+          unpricedUsage: false,
+          cycleStart: at(-24 * 60),
+          cycleEnd,
+          billingConfirmedUntil,
+          estimatedRemainingUsd: 160,
+          balanceState: "available",
+          checkedAt: at(-1),
+          spendSource: "metered",
+          spendUsd: 20,
+          enabled: true,
+        },
+      };
+      const [account] = autoQuotaCapacities(context([consolidated]));
+      expect(account?.routes[0]).toMatchObject({
+        recovery: { kind: "ready" },
+        onCredits: false,
+        inventory: "measured",
+        windows: [
+          {
+            id: "api_credit",
+            evidence: "measured",
+            remainingPercent: 80,
+            resetsAt: billingConfirmedUntil,
+            timeToResetMs: minutes(hours * 60),
+            windowDurationMins: (24 + hours) * 60,
+          },
+        ],
+      });
+    },
+  );
 });

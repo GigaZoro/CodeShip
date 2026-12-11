@@ -394,6 +394,33 @@ const layerTest = ProviderHostLive.layer.pipe(
 );
 
 it.layer(layerTest)("AntigravityDriver", (it) => {
+  it.effect.each(["gemini-api-key", "agent-platform"] as const)(
+    "refuses background writing at the live %s driver even if the catalog still reports OAuth",
+    (authMethod) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ config: { authMethod, apiKey: "fixture-only" } });
+        const result = yield* Effect.result(
+          h.instance.textGeneration.generateThreadTitle({
+            cwd: h.profileDirectory,
+            message: "Name this thread",
+            modelSelection: { instanceId: h.instance.instanceId, model: "gemini-test-low" },
+          }),
+        );
+        expect(h.acquisitions, "Metered writing must stop before acquiring a runtime").toEqual([]);
+        expect(h.launches).toHaveLength(0);
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: { retryable: false, detail: expect.stringContaining("subscription") },
+        });
+        if (!windowsHost) {
+          yield* h.refresh();
+          const snapshot = yield* h.instance.snapshot.getSnapshot;
+          expect(snapshot.auth.type).toBe(authMethod);
+          expect(snapshot.supportsTextGeneration).toBe(false);
+          yield* h.assertClosed;
+        }
+      }),
+  );
   it.effect.each(["managed", "path", "override"] as const)(
     "only updates an existing managed runtime when the executable source is %s",
     (source) =>

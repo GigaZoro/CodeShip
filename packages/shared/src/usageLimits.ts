@@ -7,7 +7,7 @@ import {
   type ProviderOptionDescriptor,
 } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { isProviderAvailable } from "@t3tools/contracts/provider";
+import { isProviderAvailable, type ServerProviderApiCredit } from "@t3tools/contracts/provider";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { usageLoginIdentity } from "@t3tools/contracts/providerUsageLimits";
 import type {
@@ -667,7 +667,12 @@ export function codexCreditStanding(
   now: number,
 ): "usable" | "used_up" | null {
   const limits = provider.usageLimits;
-  if (provider.driver !== "codex" || limits?.credits === undefined) return null;
+  if (
+    provider.driver !== "codex" ||
+    limits?.credits === undefined ||
+    limits.credits.billing === "beyond-plan"
+  )
+    return null;
   const creditLimit = limits.windows.find((window) => window.id === CODEX_CREDIT_LIMIT_WINDOW_ID);
   if (
     creditLimit !== undefined &&
@@ -678,6 +683,24 @@ export function codexCreditStanding(
   if (limits.credits.unlimited || limits.credits.balance === undefined) return "usable";
   const balance = Number(limits.credits.balance);
   return Number.isFinite(balance) && balance <= 0 ? "used_up" : "usable";
+}
+
+/**
+ * Check usage after funding and account eligibility. Claude can deny included usage
+ * without reporting a reset window. Paid extra usage cannot satisfy that refusal.
+ */
+export function hasAutomaticUsageRoom(
+  provider: ServerProvider,
+  now: number,
+  model: string,
+): boolean {
+  if (isMeteredAntigravity(provider)) return false;
+  if (isPayPerUseAccount(provider)) return hasUsableApiCredit(provider, now);
+  if (hasUsableApiCredit(provider, now)) return true;
+  return (
+    !hasUnresolvedPlanRefusal(provider, model) &&
+    exhaustedUsageWindow(provider, now, model) === undefined
+  );
 }
 
 export function resolveNewThreadModelSelection(input: {
@@ -695,46 +718,41 @@ export function resolveNewThreadModelSelection(input: {
   if (input.explicitSelection || !selection || selection.quotaAwareAuto || !input.fallbackSelection)
     return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
-  const window =
-    provider && hasUsableApiCredit(provider, input.now)
-      ? undefined
-      : exhaustedUsageWindow(provider, input.now, selection.model);
   const disallowedForBackground =
     input.background === true &&
     input.settings !== undefined &&
     !isProviderInstanceBackgroundAllowed(input.settings, selection.instanceId);
-  const apiSpent =
-    provider !== undefined &&
-    isPayPerUseAccount(provider) &&
-    accountUsageTier(provider, input.now, selection.model) === null;
   const usable = (entry: ServerProvider | undefined, model: string): entry is ServerProvider =>
     entry !== undefined &&
+    isSubscriptionAccount(entry) &&
     (input.settings
       ? canAccountRun(entry, input.settings, input.projectId ?? null, {
           background: input.background,
         })
       : isAccountReady(entry)) &&
-    (entry.driver === "claudeAgent"
-      ? accountUsageTier(entry, input.now, model) !== null
-      : !exhaustedUsageWindow(entry, input.now, model));
-  // As account switching does, an account takes the thread only when it lists the model and is not pay-per-use.
+    hasAutomaticUsageRoom(entry, input.now, model);
+  // A fallback can only take the thread on an included account that lists the model.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
     input.providers.some((entry) => {
-      if (isPayPerUseAccount(entry)) return false;
       const listed =
         entry.driver === driver ? resolveSelectableModel(driver, model, entry.models) : null;
       return listed !== null && usable(entry, listed);
     });
   if (
     !provider ||
-    (!window && !apiSpent && !disallowedForBackground) ||
+    (!disallowedForBackground && hasAutomaticUsageRoom(provider, input.now, selection.model)) ||
     (!disallowedForBackground &&
       // A named API account moves to plan capacity even with account switching off.
       (input.settings?.failoverLimitedThreads === true || isPayPerUseAccount(provider)) &&
       anyAccountUsable(provider.driver, selection.model))
   )
     return unchanged;
-  const fallbackReason = { provider, resetsAt: window?.resetsAt ?? null };
+  const fallbackReason = {
+    provider,
+    resetsAt: hasUsableApiCredit(provider, input.now)
+      ? null
+      : (exhaustedUsageWindow(provider, input.now, selection.model)?.resetsAt ?? null),
+  };
   if (input.fallbackSelection.quotaAwareAuto) {
     return { selection: input.fallbackSelection, fallback: fallbackReason };
   }
@@ -774,8 +792,7 @@ export function resolveNewThreadModelSelection(input: {
     (entry) =>
       entry.driver === fallbackDriver &&
       entry.instanceId !== fallbackSelection.instanceId &&
-      entry.instanceId !== provider.instanceId &&
-      !isPayPerUseAccount(entry),
+      entry.instanceId !== provider.instanceId,
   );
   const orderedPeers = input.settings
     ? orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, peers)
@@ -2480,23 +2497,51 @@ export const isCodexCloudAccount = (provider: Pick<ServerProvider, "driver" | "a
   provider.driver === "codex" &&
   (provider.auth.type === "amazonBedrock" || provider.auth.type === "gcp");
 
+/** Neither Google API authentication mode offers a promo-only boundary. A model catalog
+ * cached under OAuth is not evidence that calls made with the current credentials are free. */
+export const isMeteredAntigravity = (provider: Pick<ServerProvider, "auth">): boolean =>
+  provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform";
+
 export const isPayPerUseAccount = (provider: ServerProvider): boolean =>
   provider.billingKind === "payPerUse";
+
+/** The billing confirmation may end before the configured monthly cycle. */
+export const apiCreditExpiresAt = (credit: ServerProviderApiCredit): string =>
+  credit.billingConfirmedUntil !== undefined &&
+  Date.parse(credit.billingConfirmedUntil) < Date.parse(credit.cycleEnd)
+    ? credit.billingConfirmedUntil
+    : credit.cycleEnd;
+
+/** Older snapshots can report an available balance without ever having checked billing. */
+export const hasCurrentApiCreditConfirmation = (
+  credit: ServerProviderApiCredit,
+  now: number,
+): boolean =>
+  credit.unattested !== true &&
+  credit.billingConfirmedUntil !== undefined &&
+  Date.parse(credit.billingConfirmedUntil) > now;
 
 export const hasUsableApiCredit = (provider: ServerProvider, now: number): boolean =>
   provider.payPerUse !== undefined &&
   provider.payPerUse.enabled !== false &&
   provider.payPerUse.configurationError === undefined &&
+  provider.payPerUse.grantStopped !== true &&
+  provider.payPerUse.chargeStopped !== true &&
+  hasCurrentApiCreditConfirmation(provider.payPerUse, now) &&
+  provider.payPerUse.grantUsd > 0 &&
+  !provider.payPerUse.unpricedUsage &&
+  provider.payPerUse.stopKind === undefined &&
   provider.payPerUse.balanceState === "available" &&
   Date.parse(provider.payPerUse.cycleEnd) > now;
 
 export const isSubscriptionAccount = (provider: ServerProvider): boolean =>
   !isPayPerUseAccount(provider) &&
+  !isMeteredAntigravity(provider) &&
   provider.auth.funding !== "metered" &&
   !isCodexCloudAccount(provider) &&
   (provider.auth.type === undefined || !METERED_AUTH_TYPES.has(provider.auth.type));
 
-const hasUsablePlanCapacity = (
+export const hasUsablePlanCapacity = (
   provider: ServerProvider,
   now: number,
   model?: string | null,
@@ -2532,24 +2577,37 @@ export function shouldUseClaudeApiCredits(
   if (isPayPerUseAccount(provider)) return true;
   if (!hasUsableApiCredit(provider, now)) return false;
   if (planRefused || !hasUsablePlanCapacity(provider, now, model)) return true;
-  const creditEnd = Date.parse(provider.payPerUse!.cycleEnd);
+  const creditEnd = Date.parse(apiCreditExpiresAt(provider.payPerUse!));
   return creditEnd < planCapacityExpiresAt(provider, now, model);
 }
 
-/** Expiring plan windows and API grants precede extra usage; null means no usable allowance. */
-export function accountUsageTier(
+/** Plan capacity or confirmed API credit. Extra usage is a separate spending decision. */
+export function hasIncludedUsage(
   provider: ServerProvider,
   now: number,
   model?: string | null,
-): 0 | 2 | null {
-  if (isPayPerUseAccount(provider)) {
-    return hasUsableApiCredit(provider, now) ? 0 : null;
-  }
-  if (!isSubscriptionAccount(provider)) return null;
-  if (hasUsablePlanCapacity(provider, now, model) || hasUsableApiCredit(provider, now)) return 0;
-  if (provider.driver !== "claudeAgent") return null;
-  const credits = provider.usageLimits?.credits;
-  return credits?.unlimited === true || Number(credits?.balance) > 0 ? 2 : null;
+): boolean {
+  return (
+    hasUsablePlanCapacity(provider, now, model) ||
+    ((isPayPerUseAccount(provider) || isSubscriptionAccount(provider)) &&
+      hasUsableApiCredit(provider, now))
+  );
+}
+
+/** With no applicable reset, a provider's explicit refusal remains in force.
+ * An overage budget never changes that answer, even on older snapshots. */
+export function hasUnresolvedPlanRefusal(provider: ServerProvider, model: string | null): boolean {
+  const limits = provider.usageLimits;
+  if (limits?.usageAllowed !== false) return false;
+  if (limits.credits?.billing === "beyond-plan" || provider.driver === "claudeAgent") return true;
+  return !limits.windows.some((window) => {
+    const scope = usageWindowScope(provider.driver, window);
+    return (
+      scope !== "spending-cap" &&
+      scope !== "unknown" &&
+      usageWindowAppliesToModel(provider, window, model)
+    );
+  });
 }
 
 /** Unknown plan reset times stay ahead of API credit rather than guessing its expiry priority. */
@@ -2558,13 +2616,12 @@ function accountCapacityExpiresAt(
   now: number,
   model?: string | null,
 ): number {
-  if (isPayPerUseAccount(provider))
-    return Date.parse(provider.payPerUse?.cycleEnd ?? "") || Infinity;
-  const planAvailable = hasUsablePlanCapacity(provider, now, model);
   const creditAvailable = hasUsableApiCredit(provider, now);
   const creditEnd = creditAvailable
-    ? Date.parse(provider.payPerUse!.cycleEnd) || Infinity
+    ? Date.parse(apiCreditExpiresAt(provider.payPerUse!))
     : Infinity;
+  if (isPayPerUseAccount(provider)) return creditEnd;
+  const planAvailable = hasUsablePlanCapacity(provider, now, model);
   if (!planAvailable && creditAvailable) return creditEnd;
   const planEnd = planCapacityExpiresAt(provider, now, model);
   return creditAvailable ? Math.min(planEnd, creditEnd) : planEnd;
@@ -2591,7 +2648,7 @@ export function planCapacityExpiresBeforeApiCredit(
         isProviderAvailable(entry) &&
         !isPayPerUseAccount(entry) &&
         hasUsablePlanCapacity(entry, now) &&
-        accountCapacityExpiresAt(entry, now) <= cycleEndMs,
+        planCapacityExpiresAt(entry, now) <= cycleEndMs,
     )
   );
 }
@@ -2602,8 +2659,9 @@ export function compareAccountUsagePriority(
   now: number,
   model?: string | null,
 ): number {
-  const tier = (accountUsageTier(a, now, model) ?? 3) - (accountUsageTier(b, now, model) ?? 3);
-  if (tier !== 0) return tier;
+  const included =
+    Number(hasIncludedUsage(b, now, model)) - Number(hasIncludedUsage(a, now, model));
+  if (included !== 0) return included;
   const aEnd = accountCapacityExpiresAt(a, now, model);
   const bEnd = accountCapacityExpiresAt(b, now, model);
   return (
@@ -2631,12 +2689,8 @@ export type AccountFailoverStatus =
 /** When a limited account has room again: its last exhausted window's end, as routing counts it. */
 function limitedUntil(provider: ServerProvider, now: number): string | null | undefined {
   if (isPayPerUseAccount(provider))
-    return accountUsageTier(provider, now) !== null
-      ? undefined
-      : (provider.payPerUse?.cycleEnd ?? null);
+    return hasUsableApiCredit(provider, now) ? undefined : (provider.payPerUse?.cycleEnd ?? null);
   if (hasUsableApiCredit(provider, now)) return undefined;
-  if (provider.driver === "claudeAgent" && accountUsageTier(provider, now, null) === 2)
-    return undefined;
   const limits = provider.usageLimits;
   let latest: number | undefined;
   let earliestPoolEnd: number | undefined;
@@ -2662,7 +2716,8 @@ function limitedUntil(provider: ServerProvider, now: number): string | null | un
   }
   const until =
     latest ?? (hasLivePoolWindow && allPoolWindowsExhausted ? earliestPoolEnd : undefined);
-  return until === undefined ? undefined : DateTime.formatIso(DateTime.makeUnsafe(until));
+  if (until !== undefined) return DateTime.formatIso(DateTime.makeUnsafe(until));
+  return hasUnresolvedPlanRefusal(provider, null) ? null : undefined;
 }
 
 function earliest(times: ReadonlyArray<string | null>): string | null {

@@ -629,10 +629,11 @@ export const AntigravityDriver: ProviderDriver<
       return sawModels;
     }, Effect.scoped);
 
+    const browserAuth = antigravityAuthUsesBrowser(auth.authMethod);
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
-      stage: antigravityAuthUsesBrowser(auth.authMethod) ? profiles.stage : false,
+      stage: browserAuth ? profiles.stage : false,
       // A new sign-in may be another account; drop any in-flight quota read first.
       onAuthenticated: (started, runtime) =>
         Effect.suspend(() => provider.onSignedIn).pipe(
@@ -745,7 +746,7 @@ export const AntigravityDriver: ProviderDriver<
           Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
         ),
       supportsTextGeneration: Effect.suspend(() =>
-        isAntigravityTextGenerationAvailable(profiles.active),
+        browserAuth ? isAntigravityTextGenerationAvailable(profiles.active) : Effect.succeed(false),
       ).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -796,6 +797,7 @@ export const AntigravityDriver: ProviderDriver<
         }),
     });
     const textGeneration = yield* makeAntigravityTextGeneration({
+      browserAuth,
       get profileDirectory() {
         return profiles.active;
       },

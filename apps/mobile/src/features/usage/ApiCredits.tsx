@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { ApiCreditBilling } from "./ApiCreditBilling";
 import { AuthOrchestrationReadScope, type EnvironmentId } from "@t3tools/contracts";
 import {
   apiCreditClaimSteps,
@@ -90,7 +91,12 @@ export function ApiCredits({
           </Text>
         ) : null}
         {summary?.accounts.map((account) => (
-          <ApiCreditAccountRow key={account.instanceId} account={account} now={now} />
+          <ApiCreditAccountRow
+            key={account.instanceId}
+            environmentId={environmentId}
+            account={account}
+            now={now}
+          />
         ))}
         {summary && summary.unlinkedPlans.length > 0 ? (
           <View className="gap-1">
@@ -137,7 +143,9 @@ export function ApiCredits({
 function ApiCreditAccountRow({
   account,
   now,
+  environmentId,
 }: {
+  readonly environmentId: EnvironmentId;
   readonly account: ApiCreditAccountView;
   readonly now: number;
 }) {
@@ -152,9 +160,13 @@ function ApiCreditAccountRow({
         </Text>
         <Text
           className={
-            account.state === "spent" || account.state === "expired"
+            account.state === "spent" ||
+            account.state === "expired" ||
+            account.state === "charge_stopped"
               ? "text-sm font-t3-medium tabular-nums text-danger-foreground"
-              : account.state === "error"
+              : account.state === "error" ||
+                  account.state === "unattested" ||
+                  account.state === "unpriced"
                 ? "text-sm font-t3-medium tabular-nums text-warning-foreground"
                 : account.state === "disabled"
                   ? "text-sm font-t3-medium tabular-nums text-foreground-muted"
@@ -207,6 +219,9 @@ function ApiCreditAccountRow({
         <Text textRole="footnote" className="text-foreground-muted">
           {account.note}
         </Text>
+      ) : null}
+      {account.state === "charge_stopped" || account.state === "unattested" ? (
+        <ApiCreditBilling account={account} now={now} environmentId={environmentId} />
       ) : null}
     </View>
   );
