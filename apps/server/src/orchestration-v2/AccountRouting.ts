@@ -1948,7 +1948,10 @@ function waitForRoom(
  * switching on any account of its provider, each with when its limits end and when its plan has
  * room again.
  */
-function selectionAccounts(input: AccountRoutingContext & LaunchInput, selection: ModelSelection) {
+function selectionAccounts(
+  input: AccountRoutingContext & LaunchInput & { readonly runtimeMode?: RuntimeMode | undefined },
+  selection: ModelSelection,
+) {
   const own = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
   const switching =
@@ -1958,7 +1961,9 @@ function selectionAccounts(input: AccountRoutingContext & LaunchInput, selection
     const model =
       provider.instanceId === own.instanceId
         ? runnableModel(provider, { ...input, model: selection.model })
-        : switching && provider.driver === own.driver
+        : switching &&
+            provider.driver === own.driver &&
+            supportsRuntimeMode(provider, input.runtimeMode)
           ? usableModel(provider, { ...input, background: true, model: selection.model })
           : null;
     return model === null
@@ -2011,7 +2016,9 @@ function launchWait(input: AccountRoutingContext & LaunchInput): UsageWait | nul
 }
 
 /** The limited thread's own provider, with the first reset the thread can actually use. */
-function startedThreadWait(input: AccountRoutingContext & LaunchInput) {
+function startedThreadWait(
+  input: AccountRoutingContext & LaunchInput & { readonly runtimeMode?: RuntimeMode | undefined },
+) {
   const own = selectionAccounts(input, input.selection);
   return own === null ? null : waitForRoom(own.driver, own.accounts);
 }
@@ -2095,10 +2102,13 @@ export interface UsageBlock {
   readonly until: string | null;
   /** Every out-of-usage account that keeps the run from starting. */
   readonly accounts: ReadonlyArray<ProviderInstanceId>;
-  /** A continuing thread's own account is blocked until this time. */
-  readonly continuationUntil?: string;
   /** Saved fallbacks that resolved to no eligible account for this check, with why. */
   readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback>;
+}
+
+interface ScheduledContinuation {
+  readonly runtimeMode?: RuntimeMode;
+  readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
 }
 
 interface ScheduledUsageRequest {
@@ -2107,20 +2117,54 @@ interface ScheduledUsageRequest {
   readonly delegates: ReadonlyArray<ProviderDriverKind>;
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
   readonly requesterThreadId?: ThreadId;
-  readonly continuation?: { readonly currentInstanceId: ProviderInstanceId | null };
+  readonly continuation?: ScheduledContinuation & {
+    readonly currentInstanceId: ProviderInstanceId | null;
+  };
   readonly cachedOnly?: boolean;
 }
 
-function continuationWait(
-  input: AccountRoutingContext & { readonly selection: ModelSelection },
-): UsageWait | null {
+function scheduledContinuationTarget(
+  input: AccountRoutingContext & McpSignIns & LaunchInput & ScheduledContinuation,
+): ModelSelection | undefined {
+  if (!input.settings.failoverLimitedThreads) return undefined;
   const { instanceId, model } = input.selection;
-  const provider = input.providers.find((entry) => entry.instanceId === instanceId);
-  if (provider === undefined) return null;
-  const limit = knownLimitEnd(accountLimitDetail(provider, input, model));
-  return limit === null
-    ? null
-    : { driver: provider.driver, end: limit.end, accounts: [instanceId] };
+  const source = input.providers.find((entry) => entry.instanceId === instanceId);
+  if (source === undefined || accountLimitEnd(source, input, model) === null) return undefined;
+  const sibling = accountsWithRoom({
+    ...input,
+    background: true,
+    driver: source.driver,
+    model,
+    preferEarliestReset: true,
+  }).find(
+    (account) =>
+      account.instanceId !== instanceId &&
+      supportsRuntimeMode(
+        input.providers.find((entry) => entry.instanceId === account.instanceId),
+        input.runtimeMode,
+      ),
+  );
+  return scheduledFallbackFailoverTarget(
+    { ...input, fallbackModelSelections: input.fallbackModelSelections ?? [] },
+    sibling,
+  );
+}
+
+function continuationWait(input: AccountRoutingContext & LaunchInput & ScheduledContinuation) {
+  const wait = startedThreadWait(input);
+  if (wait === null) return null;
+  let end = wait.end;
+  const fallbacks = input.fallbackModelSelections;
+  if (input.settings.failoverLimitedThreads && fallbacks?.length) {
+    if (scheduledContinuationTarget({ ...input, mcpSignInsNeeded: new Map() }) !== undefined)
+      return null;
+    const reset = nextScheduledFallbackFailoverRoomAt({
+      ...input,
+      fallbackModelSelections: fallbacks,
+    });
+    if (reset !== null) end = Math.min(end, reset);
+  }
+  return Number.isFinite(end) ? { ...wait, end } : null;
 }
 
 /**
@@ -2136,17 +2180,12 @@ export function usageBlock(
       readonly scheduled?: boolean | undefined;
     },
 ): UsageBlock | null {
-  const continuation =
-    input.continuation === undefined || input.selection === null || input.selection.quotaAwareAuto
-      ? null
-      : continuationWait({ ...input, selection: input.selection });
-  const continuationUntil = continuation === null ? null : limitEndIso(continuation.end);
   const waits = [
     input.selection === null || input.selection.quotaAwareAuto
       ? null
       : input.continuation === undefined
         ? launchWait({ ...input, selection: input.selection })
-        : continuation,
+        : continuationWait({ ...input, ...input.continuation, selection: input.selection }),
     ...scheduledWorkflowParticipants(input.delegates).map(({ targets }) =>
       delegateWait(input, targets[0].driverKind),
     ),
@@ -2158,7 +2197,6 @@ export function usageBlock(
     driver: last.driver,
     until: limitEndIso(last.end),
     accounts: [...new Set(waits.flatMap((wait) => wait.accounts))],
-    ...(continuationUntil === null ? {} : { continuationUntil }),
     ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
   };
 }
@@ -2239,6 +2277,7 @@ export class AccountRouting extends Context.Service<
         readonly scheduled?: boolean;
         readonly background?: boolean | undefined;
         readonly observe?: ObserveAccount;
+        readonly scheduledContinuation?: ScheduledContinuation;
       } & CreditRequest,
     ) => Effect.Effect<ModelSelection>;
     /** Accounts and observations available for a fresh quota-aware selection at its destination. */
@@ -3586,11 +3625,15 @@ export const layer = Layer.effect(
           const named = providers.find(
             (provider) => provider.instanceId === input.selection.instanceId,
           );
-          if (named === undefined || !isPayPerUseAccount(named)) return input.selection;
+          if (
+            named === undefined ||
+            (!isPayPerUseAccount(named) && input.scheduledContinuation === undefined)
+          )
+            return input.selection;
           const now = yield* DateTime.now;
           const settings = yield* serverSettings.getSettings;
           // A message dispatch must not wait on or start a provider, so only what is loaded counts.
-          return routeAccount({
+          const context = {
             ...input,
             settings,
             providers,
@@ -3603,7 +3646,15 @@ export const layer = Layer.effect(
             }),
             nowMs: DateTime.toEpochMillis(now),
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
-          });
+          };
+          const selection = routeAccount(context);
+          return input.scheduledContinuation === undefined
+            ? selection
+            : (scheduledContinuationTarget({
+                ...context,
+                ...input.scheduledContinuation,
+                selection,
+              }) ?? selection);
         },
         // Routing only improves where a turn starts; the selected account still runs without it.
         (effect, input) =>

@@ -14,7 +14,10 @@ import {
   managedRuntimeModeDenial,
 } from "@t3tools/contracts/managedPolicy";
 import { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
-import { isOrchestrationV2TerminalRunStatus } from "@t3tools/contracts/orchestrationV2";
+import {
+  isOrchestrationV2TerminalRunStatus,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
@@ -2752,6 +2755,47 @@ export const layer = Layer.effect(
             scheduled: true,
           });
 
+    const isAutoThread = (thread: OrchestrationV2ThreadShell) =>
+      thread.modelSelection?.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
+    const continuationRouting = (thread: OrchestrationV2ThreadShell, task: ScheduledTask) =>
+      thread.modelSelection !== undefined &&
+      !isAutoThread(thread) &&
+      (thread.activeProviderThreadId !== null ||
+        thread.latestRunId !== null ||
+        thread.delegatedFrom !== undefined)
+        ? {
+            currentInstanceId:
+              thread.activeProviderThreadId === null ? null : thread.providerInstanceId,
+            runtimeMode: thread.runtimeMode,
+            ...(task.fallbackModelSelections === undefined
+              ? {}
+              : { fallbackModelSelections: task.fallbackModelSelections }),
+          }
+        : undefined;
+
+    const readBoundThread = (threadId: ThreadId) =>
+      threadManagement.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null));
+
+    const boundFailover = Effect.fn("ScheduledTaskService.boundFailover")(function* (
+      task: ScheduledTask,
+      threadId: ThreadId,
+    ) {
+      if (Option.isNone(accountRouting)) return undefined;
+      const thread = yield* readBoundThread(threadId);
+      if (thread === null) return undefined;
+      const continuation = continuationRouting(thread, task);
+      if (continuation === undefined) return undefined;
+      const selection = yield* accountRouting.value.route({
+        selection: thread.modelSelection,
+        projectId: thread.projectId,
+        requesterThreadId: thread.id,
+        currentInstanceId: continuation.currentInstanceId,
+        scheduled: true,
+        scheduledContinuation: continuation,
+      });
+      return selection === thread.modelSelection ? undefined : selection;
+    });
+
     // Settings decide the launch model, and a limited account can hand the launch to another.
     const launchSelectionFor = Effect.fn("ScheduledTaskService.launchSelectionFor")(function* (
       task: ScheduledTask,
@@ -3345,39 +3389,41 @@ export const layer = Layer.effect(
           text: string,
           retries: number,
         ): ReturnType<typeof threadManagement.sendToThread> =>
-          threadManagement
-            .sendToThread({
-              projectId,
-              commandId,
-              threadId,
-              messageId,
-              scheduledTaskId: active.id,
-              ...demand,
-              ...(active.routingConstraints == null
-                ? {}
-                : { routingConstraints: active.routingConstraints }),
-              text,
-              attachments: [],
-              mode: "queue",
-              ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
-              createdBy: active.createdBy,
-              creationSource: active.creationSource,
-            })
-            .pipe(
-              Effect.catchTags({
-                ThreadManagementThreadNotFoundError: (error) =>
-                  retries === 0
-                    ? Effect.fail(error)
-                    : threadManagement.getThreadShell(threadId).pipe(
-                        Effect.orElseSucceed(() => null),
-                        Effect.flatMap((shell) =>
-                          shell === null || shell.projectId === projectId
-                            ? Effect.fail(error)
-                            : sendBound(threadId, shell.projectId, text, retries - 1),
-                        ),
-                      ),
+          (trigger === "scheduled" ? boundFailover(active, threadId) : Effect.undefined).pipe(
+            Effect.flatMap((modelSelection) =>
+              threadManagement.sendToThread({
+                projectId,
+                commandId,
+                threadId,
+                messageId,
+                scheduledTaskId: active.id,
+                ...(modelSelection === undefined ? {} : { modelSelection }),
+                ...demand,
+                ...(active.routingConstraints == null
+                  ? {}
+                  : { routingConstraints: active.routingConstraints }),
+                text,
+                attachments: [],
+                mode: "queue",
+                ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
+                createdBy: active.createdBy,
+                creationSource: active.creationSource,
               }),
-            );
+            ),
+            Effect.catchTags({
+              ThreadManagementThreadNotFoundError: (error) =>
+                retries === 0
+                  ? Effect.fail(error)
+                  : threadManagement.getThreadShell(threadId).pipe(
+                      Effect.orElseSucceed(() => null),
+                      Effect.flatMap((shell) =>
+                        shell === null || shell.projectId === projectId
+                          ? Effect.fail(error)
+                          : sendBound(threadId, shell.projectId, text, retries - 1),
+                      ),
+                    ),
+            }),
+          );
 
         const target = automaticTarget ?? (yield* selectTarget);
         // Capture defects and interrupts too so dispatch failures still reach markCompleted.
@@ -3446,8 +3492,6 @@ export const layer = Layer.effect(
                 }),
               )
             : yield* Effect.exit(
-                // The stored selection only seeds fresh threads. A bound run
-                // follows the thread's current provider, so it passes none.
                 sendBound(target.threadId, active.projectId, prompt.success, 2).pipe(
                   Effect.as(target.threadId),
                 ),
@@ -4062,18 +4106,12 @@ export const layer = Layer.effect(
       if (Option.isNone(accountRouting)) return null;
       const delegates = task.delegateProviders ?? [];
       const boundThread =
-        task.threadId !== null
-          ? yield* threadManagement
-              .getThreadShell(ThreadId.make(task.threadId))
-              .pipe(Effect.orElseSucceed(() => null))
-          : null;
+        task.threadId !== null ? yield* readBoundThread(ThreadId.make(task.threadId)) : null;
       const boundAutoThread =
-        boundThread?.modelSelection &&
-        (boundThread.modelSelection.quotaAwareAuto === true ||
-          boundThread.autoRouteOwnerRunId !== undefined)
-          ? boundThread
-          : null;
+        boundThread !== null && isAutoThread(boundThread) ? boundThread : null;
       const boundSelection = boundAutoThread === null ? boundThread?.modelSelection : undefined;
+      const continuation =
+        boundThread === null ? undefined : continuationRouting(boundThread, task);
       const selection =
         task.threadId === null
           ? launchModelSelection(yield* readSettings, task)
@@ -4087,20 +4125,7 @@ export const layer = Layer.effect(
           ? { fallbackModelSelections: task.fallbackModelSelections }
           : {}),
         ...(boundThread === null ? {} : { requesterThreadId: boundThread.id }),
-        ...(boundSelection !== undefined &&
-        boundThread !== null &&
-        (boundThread.activeProviderThreadId !== null ||
-          boundThread.latestRunId !== null ||
-          boundThread.delegatedFrom !== undefined)
-          ? {
-              continuation: {
-                currentInstanceId:
-                  boundThread.activeProviderThreadId === null
-                    ? null
-                    : boundThread.providerInstanceId,
-              },
-            }
-          : {}),
+        ...(continuation === undefined ? {} : { continuation }),
         cachedOnly: options.cachedOnly,
       });
       if (!quotaRouting) return block;
@@ -4160,7 +4185,6 @@ export const layer = Layer.effect(
         const unresolvedFallbacks =
           block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
         return {
-          ...block,
           driver: recovery.driver,
           until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
           accounts: recovery.accounts ?? [recovery.selection.instanceId],
@@ -4172,7 +4196,6 @@ export const layer = Layer.effect(
         const unresolvedFallbacks =
           block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
         return {
-          ...block,
           driver: recovery.driver,
           until: null,
           accounts: recovery.accounts,
@@ -4197,15 +4220,7 @@ export const layer = Layer.effect(
         const block = yield* usageBlockFor(current, { cachedOnly: false });
         if (block === null) return false;
         const now = yield* localNow;
-        const continuationUntil = block.continuationUntil;
-        const following =
-          current.schedule.type === "interval" &&
-          continuationUntil !== undefined &&
-          Date.parse(continuationUntil) > DateTime.toEpochMillis(now) + current.schedule.everyMs
-            ? hasAlignedSlots(current)
-              ? nextRunAt(current, DateTime.makeUnsafe(Date.parse(continuationUntil) - 1))
-              : continuationUntil
-            : nextRunAt(current, now);
+        const following = nextRunAt(current, now);
         // A daily task would lose its whole day to a limit that lifts within it, so a fixed-time
         // task that catches up runs once the room returns, unless its next time comes first.
         const waitsForRoom =
@@ -4251,11 +4266,12 @@ export const layer = Layer.effect(
         });
         if (skipped) {
           yield* Effect.logInfo(
-            "Skipping a schedule task run: every account it can use is out of usage",
+            "Skipping a timed task occurrence because provider usage is limited",
             {
               taskId: task.id,
               scheduledFor: fire.scheduledFor ?? task.nextRunAt,
               driver: block.driver,
+              accounts: block.accounts,
               until: block.until,
               ...(block.unresolvedFallbacks?.length
                 ? { unresolvedFallbacks: block.unresolvedFallbacks }

@@ -3230,9 +3230,13 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect(
-  "scheduled Auto skips usage-limited accounts and starts on a verified Codex subscription (AB#10745, AB#12046)",
-  () =>
+it.effect.each([
+  { name: "keeps scheduled Auto routing quota-aware", scenario: "auto" },
+  { name: "dispatches the scheduled continuation on the sibling with room", scenario: "sibling" },
+  { name: "keeps the hourly cadence while the continuation is limited", scenario: "cadence" },
+] as const)(
+  "scheduled provider usage admission preserves routing and cadence (AB#10745): $name",
+  ({ scenario }) =>
     Effect.gen(function* () {
       const start = "2026-11-10T12:00:00.000Z";
       yield* TestClock.setTime(Date.parse(start));
@@ -3372,7 +3376,7 @@ it.effect(
         makeClaude(claudeB),
       ]);
       const boundThreadId = ThreadId.make("thread:bound-auto-ab10745");
-      const boundSends = yield* Ref.make<number>(0);
+      const boundSends = yield* Ref.make<ReadonlyArray<ProviderInstanceId>>([]);
       const boundSelection = yield* Ref.make<ModelSelection>(autoSelection);
       const pickedRoutes = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
 
@@ -3481,8 +3485,14 @@ it.effect(
             subagents: [],
             providerThreads: [],
           } as never),
-        sendToThread: () =>
-          Ref.update(boundSends, (n) => n + 1).pipe(
+        sendToThread: (input) =>
+          Ref.get(boundSelection).pipe(
+            Effect.flatMap((selection) =>
+              Ref.update(boundSends, (sent) => [
+                ...sent,
+                (input.modelSelection ?? selection).instanceId,
+              ]),
+            ),
             Effect.as({ commandId: "cmd", threadId: boundThreadId } as never),
           ),
       });
@@ -3547,6 +3557,84 @@ it.effect(
         const service = yield* ScheduledTaskService.ScheduledTaskService;
         const store = yield* ProjectionStore.ProjectionStoreV2;
 
+        const waitRuns = (taskId: ScheduledTask["id"], count: number) =>
+          service.subscribeList().pipe(
+            Stream.filterEffect(() =>
+              service.listRuns({ id: taskId }).pipe(Effect.map((r) => r.runs.length >= count)),
+            ),
+            Stream.runHead,
+            Effect.forkChild,
+          );
+
+        if (scenario !== "auto") {
+          const pinned = { instanceId: agB, model: "gemini-4-neon" };
+          yield* Ref.set(boundSelection, pinned);
+          yield* Ref.set(providersRef, [makeAntigravity(agB), makeAntigravity(agA)]);
+          const refusedAt = yield* DateTime.now;
+          const resetAt = DateTime.formatIso(DateTime.add(refusedAt, { hours: 6, minutes: 30 }));
+          const refuse = (providerInstanceId: ProviderInstanceId) =>
+            store.recordUsageLimitRefusal({
+              providerInstanceId,
+              refusedAt,
+              resetAt,
+              code: "RESOURCE_EXHAUSTED",
+              modelScope: "gemini-default",
+            });
+          yield* refuse(agB);
+          if (scenario === "cadence") yield* refuse(agA);
+          const { task } = yield* service.upsert(
+            yield* historyTask("Pinned continuation following the default", {
+              schedule: { type: "interval", everyMs: 60 * 60_000 },
+              followsDefaultModel: true,
+              threadId: boundThreadId,
+              placement: "pinned",
+              threadMode: "continue",
+              modelSelection: pinned,
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          expect(task.modelSelection).toEqual(autoSelection);
+          const first = yield* waitRuns(task.id, 1);
+          yield* TestClock.adjust("1 hour");
+          yield* Fiber.join(first);
+          if (scenario === "sibling") {
+            expect(yield* Ref.get(boundSends)).toEqual([agA]);
+            expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
+              { outcome: "succeeded", scheduledFor: task.nextRunAt },
+            ]);
+            return;
+          }
+
+          const slot = (hours: number) => DateTime.formatIso(DateTime.add(refusedAt, { hours }));
+          const next = Effect.map(
+            service.list(),
+            ({ tasks }) => tasks.find((row) => row.id === task.id)?.nextRunAt,
+          );
+          expect(yield* next).toBe(slot(2));
+          const skipped = yield* waitRuns(task.id, 6);
+          yield* TestClock.adjust("5 hours");
+          yield* Fiber.join(skipped);
+          expect(yield* Ref.get(boundSends)).toEqual([]);
+          expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject(
+            [6, 5, 4, 3, 2, 1].map((hours) => ({
+              outcome: "skipped",
+              skipReason: "usage_limited",
+              scheduledFor: slot(hours),
+              usageLimit: { until: resetAt },
+            })),
+          );
+          expect(yield* next).toBe(slot(7));
+          const resumed = yield* waitRuns(task.id, 7);
+          yield* TestClock.adjust("1 hour");
+          yield* Fiber.join(resumed);
+          expect(yield* Ref.get(boundSends)).toEqual([agB]);
+          expect((yield* service.listRuns({ id: task.id })).runs[0]).toMatchObject({
+            outcome: "succeeded",
+            scheduledFor: slot(7),
+          });
+          return;
+        }
+
         // 1. Claude account cooldown across two consecutive scheduled Auto occurrences:
         // claudeA rejects with a zero-token usage_limit (stale resetAt <= refusedAt -> bounded hold).
         const refusedAt = yield* DateTime.now;
@@ -3568,15 +3656,6 @@ it.effect(
           }),
           ScheduledTaskService.CHANGED_IN_APP,
         );
-
-        const waitRuns = (taskId: ScheduledTask["id"], count: number) =>
-          service.subscribeList().pipe(
-            Stream.filterEffect(() =>
-              service.listRuns({ id: taskId }).pipe(Effect.map((r) => r.runs.length >= count)),
-            ),
-            Stream.runHead,
-            Effect.forkChild,
-          );
 
         // Two consecutive scheduled occurrences (10 min apart) both pick claudeB, never claudeA.
         const twoClaudeStarts = yield* waitRuns(claudeTask.id, 2);
@@ -3640,7 +3719,7 @@ it.effect(
         const twoBoundSkips = yield* waitRuns(boundTask.id, 2);
         yield* TestClock.adjust("21 minutes");
         yield* Fiber.join(twoBoundSkips);
-        expect(yield* Ref.get(boundSends)).toBe(0);
+        expect(yield* Ref.get(boundSends)).toEqual([]);
         expect((yield* service.listRuns({ id: boundTask.id })).runs).toMatchObject([
           { outcome: "skipped", skipReason: "usage_limited" },
           { outcome: "skipped", skipReason: "usage_limited" },
@@ -3787,57 +3866,6 @@ it.effect(
           WHERE request_key = ${quotaEvidenceKey("request", requestId)}`;
         expect(shadow?.funding_evidence).toBe("unknown");
         expect(JSON.parse(shadow!.exclusions_json)).toEqual(exclusionsAfterLoss);
-
-        yield* service.setEnabled(
-          { id: codexTask.id, enabled: false },
-          ScheduledTaskService.CHANGED_IN_APP,
-        );
-        const pinned = { instanceId: agB, model: "gemini-4-neon" };
-        yield* Ref.set(boundSelection, pinned);
-        yield* Ref.set(providersRef, [
-          makeAntigravity(agB),
-          makeAntigravity(agA),
-          makeClaude(claudeB),
-        ]);
-        const refusedAtPinned = yield* DateTime.now;
-        const resetAt = DateTime.formatIso(DateTime.add(refusedAtPinned, { hours: 6 }));
-        yield* store.recordUsageLimitRefusal({
-          providerInstanceId: agB,
-          refusedAt: refusedAtPinned,
-          resetAt,
-          code: "RESOURCE_EXHAUSTED",
-          modelScope: "gemini-default",
-        });
-        const { task: pinnedTask } = yield* service.upsert(
-          yield* historyTask("Pinned continuation following the default", {
-            schedule: { type: "interval", everyMs: 2 * 60 * 60_000 },
-            followsDefaultModel: true,
-            threadId: boundThreadId,
-            placement: "pinned",
-            threadMode: "continue",
-            modelSelection: pinned,
-          }),
-          ScheduledTaskService.CHANGED_IN_APP,
-        );
-        expect(pinnedTask.modelSelection).toEqual(autoSelection);
-        const pinnedHold = yield* waitRuns(pinnedTask.id, 1);
-        yield* TestClock.adjust("4 hours");
-        yield* Fiber.join(pinnedHold);
-        expect(yield* Ref.get(boundSends)).toBe(0);
-        expect((yield* service.listRuns({ id: pinnedTask.id })).runs).toMatchObject([
-          { outcome: "skipped", skipReason: "usage_limited", usageLimit: { until: resetAt } },
-        ]);
-        expect(
-          (yield* service.list()).tasks.find((task) => task.id === pinnedTask.id)?.nextRunAt,
-        ).toBe(resetAt);
-        const resumed = yield* waitRuns(pinnedTask.id, 2);
-        yield* TestClock.adjust("2 hours");
-        yield* Fiber.join(resumed);
-        expect(yield* Ref.get(boundSends)).toBe(1);
-        expect((yield* service.listRuns({ id: pinnedTask.id })).runs[0]).toMatchObject({
-          outcome: "succeeded",
-          scheduledFor: resetAt,
-        });
       }).pipe(Effect.provide(fullLayer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

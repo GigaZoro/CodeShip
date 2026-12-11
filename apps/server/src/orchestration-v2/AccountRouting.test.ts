@@ -2989,6 +2989,30 @@ describe("a thread whose provider has no account with room", () => {
     [codexSpare, spareReset],
   ] as const;
 
+  it("reports the earliest known reset of an eligible continuation account", () => {
+    const request = {
+      ...input(codexOut),
+      delegates: [],
+      scheduled: true,
+      continuation: { currentInstanceId: codexMain },
+    };
+    assert.equal(usageBlock(request)?.until, spareReset);
+
+    const unknownReset = {
+      ...request,
+      providers: request.providers.map((account) => ({
+        ...account,
+        usageLimits: {
+          checkedAt: "2026-11-03T11:59:00Z",
+          usageAllowed: false,
+          windows: [],
+        },
+      })),
+      recordedLimits: new Map(),
+    };
+    assert.isNull(usageBlock(unknownReset));
+  });
+
   describe("threadLimitStand", () => {
     const stand = (
       limited: ReadonlyArray<readonly [ProviderInstanceId, string]>,

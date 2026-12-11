@@ -1,3 +1,3 @@
-## 2026-12-11 — Scheduled chats wait for usage resets
+## 2026-12-11 — Timed tasks respect chat account limits
 
-- When a chat's account runs out of usage and has a known reset time, scheduled tasks that continue the chat skip the provider start and show the reset in run history. This applies even when the task follows the scheduled model default and the chat uses a pinned account.
+- When a timed task continues a chat whose account is out of usage, it can use an eligible fallback account with room. If all eligible accounts are limited and a reset is known, the task skips that occurrence and shows the reset in run history. Interval schedules keep their usual cadence.
