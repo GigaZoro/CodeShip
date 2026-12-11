@@ -73,6 +73,9 @@ describe("landsInPlace", () => {
       "/tmp/bash -lc 'node .github/scripts/landing-turn.cjs land'",
       // Flags that parse without running, and quotes the starting process may strip.
       "bash -n -c 'node .github/scripts/landing-turn.cjs land'",
+      "pwsh -NoProfile\n-Command\n'node .github/scripts/landing-turn.cjs land'",
+      "powershell -Command\r\n'node .github/scripts/landing-turn.cjs land'",
+      "bash -c\n'node .github/scripts/landing-turn.cjs land'",
       "bash -l -x -c 'node .github/scripts/landing-turn.cjs land'",
       `powershell -NoProfile -Command 'node .github/scripts/landing-turn.cjs land "not-a-flag; exit 0"'`,
       "/bin/bash -lc \"node .github/scripts/landing-turn.cjs land --finalize 'vp run check'\"",

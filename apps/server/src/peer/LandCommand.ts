@@ -14,9 +14,10 @@ const SINGLE_QUOTED = /^'([ -&(-~]*)'$/;
 const DOUBLE_QUOTED = /^"([ !#%-[\]-_a-~]*)"$/;
 const REDIRECTION = /^(?:2>&1|[12]?>>?)$/;
 // A shell started on one quoted script, as Codex and `bash -c` run commands, with only flags that
-// still run it and keep its exit status (`bash -n` only parses it).
+// still run it and keep its exit status (`bash -n` only parses it). A line break between its
+// arguments ends a PowerShell statement, leaving the script a string it prints.
 const SHELL_SCRIPT =
-  /^(?:(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh)\s+-l?c|(?:pwsh|powershell)(?:\.exe)?(?:\s+-(?:NoProfile|NoLogo|NonInteractive))*\s+-Command)\s+('[^']*'|"[^"]*")$/i;
+  /^(?:(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh)[ \t]+-l?c|(?:pwsh|powershell)(?:\.exe)?(?:[ \t]+-(?:NoProfile|NoLogo|NonInteractive))*[ \t]+-Command)[ \t]+('[^']*'|"[^"]*")$/i;
 const WORD = /'[^']*'|"[^"]*"|[^\s'"]+/y;
 
 type Word = { readonly text: string; readonly redirection: boolean };
