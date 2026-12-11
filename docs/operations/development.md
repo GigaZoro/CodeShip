@@ -171,6 +171,22 @@ After landing, the ship skill and the upstream sync run
 run and exits 3 with its failures when it does not pass. Without a token GitHub shows no runs of a private fork, so
 there it exits 3 as `unreadable`.
 
+### Windows shadow sample
+
+With a current `origin/main` and GitHub CLI access to Actions logs, run
+`node .github/scripts/windows-shadow.cjs collect <file>` with a new JSON path outside the checkout.
+It reads the last 100 landing workflow dispatches oldest first, keeping the first conclusive
+attempt per distinct tree that reached public main. Failed candidates that never landed are
+absent, so this sample cannot estimate rejection rates. Expired logs require a fresh window.
+No branch is published and no job starts.
+
+Keep that file private. On Zoro-PC run `node .github/scripts/windows-shadow.cjs replay <file>`
+with that same sample. It uses a temporary public clone and saves after each check. Repeat
+with the same file to resume. Hosted time includes queueing through the last Windows shard.
+PC time includes installation and the unsharded check. Both exclude desktop packaging.
+Only consider planning a move to an organization after all 20 verdicts agree and the hosted
+median is at most 20 minutes. An incomplete sample leaves the decision at no-go.
+
 ### Unused code
 
 `vp run knip:check` checks unused files and dependencies across the repo, then
