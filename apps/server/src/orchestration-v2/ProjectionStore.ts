@@ -91,7 +91,10 @@ import {
 } from "@t3tools/contracts/threadPullRequest";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { provenTaskResultReadsSql } from "./taskResultReadEvidence.ts";
-import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
+import {
+  applyThreadPullRequestLinkUpdate,
+  threadPullRequestKeyOf,
+} from "../sourceControl/threadPullRequests.ts";
 import {
   ACP_CATALOG_UNAVAILABLE_FAILURE_DETAIL,
   MODEL_NOT_SUPPORTED_FAILURE_CODE,
@@ -1129,7 +1132,8 @@ export interface ProjectionStoreV2Shape {
   >;
   /**
    * Whether this live implementation chat has a change under way that a reviewer may send it back
-   * to: an open pull request not merged yet, whatever its checks, or a review since its last landing.
+   * to: an open, non-draft pull request not merged yet, whatever its checks, or a review since its
+   * last landing.
    */
   readonly hasChangeInFlight: (
     threadId: ThreadId,
@@ -1876,9 +1880,6 @@ const decodeLandingLink = Schema.decodeUnknownEffect(Schema.fromJsonString(Threa
 // an ISO date with at most millisecond precision, as the app writes them, equal to it in SQL.
 const julianDay = (iso: string) => (Date.parse(iso) + 210_866_760_000_000) / 86_400_000;
 
-const pullRequestKey = (link: Pick<ThreadPullRequestLink, "host" | "repository" | "number">) =>
-  `${link.host}\u0000${link.repository}\u0000${link.number}`;
-
 interface LandingCopy {
   readonly link: ThreadPullRequestLink;
   readonly snapshot: ThreadPullRequestSnapshot;
@@ -1935,22 +1936,19 @@ const decodeLandingCopy = Effect.fnUntraced(function* (json: string) {
 
 interface LandingRow {
   readonly thread_id: string;
-  /** How many delegating links up from the reviewed chat the landing chat is. */
-  readonly depth: number;
   readonly command: string;
   readonly at: number | null;
-  /** Where a command run started; null for a shell item, which records none. */
-  readonly cwd: string | null;
+  /** Where the command task started. */
+  readonly cwd: string;
   /** The reviewed chat's checkout, or its project's root when it has none of its own. */
   readonly reviewed_checkout: string | null;
 }
 
 // The landing script lands the HEAD of the checkout it runs in, so a run counts only when it
-// started in the reviewed chat's checkout and moved nowhere else first. A shell item records no
-// directory but starts in its own chat's checkout.
+// started in the reviewed chat's checkout and moved nowhere else first. A provider's shell records
+// neither where nor when a command started, so only the chat's command tasks prove a landing.
 const landsReviewedChange = (landing: LandingRow): boolean => {
   if (!landsInPlace(landing.command)) return false;
-  if (landing.cwd === null) return landing.depth === 0;
   return (
     landing.reviewed_checkout !== null &&
     normalizeProjectPathForComparison(landing.cwd) ===
@@ -11781,9 +11779,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             CASE WHEN link.type IN ('object', 'array') THEN link.value ELSE json_quote(link.value) END AS link
           FROM live, json_each(live.pull_requests) AS link
         ),
-        linked_pull_requests AS MATERIALIZED (
-          SELECT DISTINCT json_extract(link, '$.host') AS host,
-            json_extract(link, '$.repository') AS repository, json_extract(link, '$.number') AS number
+        -- Matched by number alone: one pull request's links spell its host and repository in
+        -- several ways, and landingStates groups the copies by their canonical identity.
+        linked_numbers AS MATERIALIZED (
+          SELECT DISTINCT json_extract(link, '$.number') AS number
           FROM own_links
           WHERE json_type(link) = 'object'
         ),
@@ -11808,10 +11807,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             END,
             '$.pullRequests'
           ) AS link
-          JOIN linked_pull_requests AS linked
-            ON linked.repository = (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.repository') END)
-            AND linked.host = (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.host') END)
-            AND linked.number = (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.number') END)
+          JOIN linked_numbers AS linked
+            ON linked.number = (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.number') END)
           WHERE CASE WHEN json_valid(thread.payload_json) THEN json_type(thread.payload_json, '$.pullRequests[0]') END IS NOT NULL
             AND thread.thread_id NOT IN (SELECT thread_id FROM live)
         ),
@@ -11934,11 +11931,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         }
         if ("unsynced" in copy) {
           if (own && copy.unsynced.source !== "stack-dismissed") {
-            ownLinks.push({ threadId: row.thread_id, key: pullRequestKey(copy.unsynced) });
+            ownLinks.push({ threadId: row.thread_id, key: threadPullRequestKeyOf(copy.unsynced) });
           }
           continue;
         }
-        const key = pullRequestKey(copy.link);
+        const key = threadPullRequestKeyOf(copy.link);
         const group = copiesByPullRequest.get(key) ?? [];
         copiesByPullRequest.set(key, group);
         const placed = {
@@ -12039,31 +12036,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 FROM command_task
                 WHERE command LIKE '%landing-turn%' AND cwd IS NOT NULL
                   AND at > (SELECT MIN(cutoff) FROM unit WHERE member_id = command_task.thread_id)
-                UNION ALL
-                SELECT thread_id, 'shell', json_extract(payload_json, '$.input'), julianday(updated_at), NULL
-                FROM orchestration_v2_projection_turn_items
-                WHERE thread_id IN (SELECT member_id FROM unit WHERE depth = 0)
-                  AND type = 'command_execution'
-                  -- Across every chat an unreadable item proves no landing; asked about one, it fails.
-                  AND (CASE WHEN ${only === null ? sql`json_valid(payload_json)` : sql`1`}
-                    THEN json_extract(payload_json, '$.exitCode') = 0
-                      AND json_extract(payload_json, '$.input') LIKE '%landing-turn%'
-                  END)
-                  AND julianday(updated_at) > (
-                    SELECT MIN(cutoff) FROM unit
-                    WHERE member_id = orchestration_v2_projection_turn_items.thread_id
-                  )
               ),
               placed AS (
-                SELECT unit.thread_id, unit.depth, landing.command, landing.at, landing.cwd,
-                  COALESCE(json_extract(reviewed.payload_json, '$.worktreePath'), project.workspace_root) AS reviewed_checkout
+                SELECT unit.thread_id, landing.command, landing.at, landing.cwd,
+                  -- A checkout that is no path proves no landing in it.
+                  CASE
+                    WHEN NOT json_valid(reviewed.payload_json) THEN NULL
+                    WHEN json_type(reviewed.payload_json, '$.worktreePath') = 'text'
+                      THEN json_extract(reviewed.payload_json, '$.worktreePath')
+                    WHEN COALESCE(json_type(reviewed.payload_json, '$.worktreePath'), 'null') = 'null'
+                      THEN project.workspace_root
+                  END AS reviewed_checkout
                 FROM unit
                 JOIN landing ON landing.thread_id = unit.member_id
                 JOIN orchestration_v2_projection_threads AS reviewed ON reviewed.thread_id = unit.thread_id
                 LEFT JOIN projection_projects AS project
                   ON project.project_id = json_extract(reviewed.payload_json, '$.projectId')
               )
-              SELECT thread_id, depth, command, at, cwd, reviewed_checkout FROM placed
+              SELECT thread_id, command, at, cwd, reviewed_checkout FROM placed
             `;
       for (const landing of landings) {
         if (landing.at !== null && landsReviewedChange(landing))

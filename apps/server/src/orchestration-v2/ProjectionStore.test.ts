@@ -2322,7 +2322,8 @@ it.effect(
       UPDATE orchestration_v2_projection_subagents SET payload_json = '{not json'
       WHERE thread_id = ${brokenTaskParent.id} AND subagent_id LIKE '%:land'
     `;
-      yield* landFromShell(yield* reviewed("landed:shell", 30), 10);
+      // A provider's shell records neither where nor when its command started: no landing.
+      yield* landFromShell(yield* reviewed("ready:own-shell-landing", 30), 10);
       // Squash-merged on the host after its review: landed, though its chat is not settled yet.
       yield* linkPullRequest(yield* reviewed("landed:squash-merged", 30), 40, {
         state: "merged",
@@ -2434,8 +2435,7 @@ it.effect(
         undefined,
         otherCase.worktreePath?.toUpperCase(),
       );
-      // A shell item records no directory: the parent's provider may have started it in another
-      // repository, so it proves nothing for the change below.
+      // Nor does the parent's.
       const shellLander = yield* create("not-ready:shell-parent");
       yield* reviewed("ready:parent-shell", 30, undefined, shellLander.id);
       yield* landFromShell(shellLander, 10);
@@ -2762,6 +2762,41 @@ it.effect(
         undefined,
         919,
       );
+      // One server's pull request is one change however a link spells its host; another port is
+      // another server.
+      const portlessMerge = yield* reviewed("landed:merge-recorded-without-port", 30);
+      yield* linkPullRequest(portlessMerge, 60, { state: "open" }, undefined, 931);
+      const otherPort = yield* reviewed("ready:pr-on-other-port", 30);
+      yield* linkPullRequest(otherPort, 60, { state: "open" }, undefined, 932);
+      const forgeMerges = [
+        [yield* create("landed:merge-recorded-931"), 931, "forge.example", 3000],
+        [yield* create("landed:merge-recorded-932"), 932, "forge.example:3000", 3000],
+      ] as const;
+      for (const [merger, number] of forgeMerges) {
+        yield* linkPullRequest(
+          merger,
+          60,
+          { state: "merged", mergedAt: iso(10) },
+          undefined,
+          number,
+        );
+      }
+      const forgeLinks = [
+        [portlessMerge.id, "forge.example:3000", 3000, 931],
+        [otherPort.id, "forge.example:3001", 3001, 932],
+        ...forgeMerges.map(
+          ([merger, number, host, port]) => [merger.id, host, port, number] as const,
+        ),
+      ] as const;
+      for (const [threadId, host, port, number] of forgeLinks) {
+        yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json,
+          '$.pullRequests[0].host', ${host},
+          '$.pullRequests[0].url', ${`https://forge.example:${port}/owner/repository/pulls/${number}`})
+        WHERE thread_id = ${threadId}
+      `;
+      }
       // Its own landing counts only from its own checkout, without moving elsewhere first.
       yield* landWithCommand(
         yield* reviewed("ready:own-landing-moved", 30),
@@ -2775,11 +2810,6 @@ it.effect(
         0,
         undefined,
         "/projects/landing-readiness",
-      );
-      yield* landFromShell(
-        yield* reviewed("ready:own-shell-moved", 30),
-        10,
-        "cd /checkouts/other && node .github/scripts/landing-turn.cjs land",
       );
       // A chat without a checkout of its own works in the project's root.
       const rootWorker = yield* create("landed:no-worktree-in-root", undefined, undefined, false);
@@ -2814,9 +2844,9 @@ it.effect(
       const shapelessVeto = yield* create("not-ready:shapeless-veto");
       yield* addReview(shapelessVeto, 31, "completed");
       yield* addReview(shapelessVeto, 30, "completed", 30, "changes_required");
-      // An unreadable landing record proves no landing.
-      const unreadableLanding = yield* reviewed("ready:unreadable-landing-item", 30);
-      yield* landFromShell(unreadableLanding, 10);
+      // A chat whose checkout is no path is passed over, though it ran a landing.
+      const numericCheckout = yield* reviewed("unreadable:numeric-checkout", 30);
+      yield* landWithCommand(numericCheckout, 10, 0);
       yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json, '$.pullRequests', json('["broken", 7]'))
@@ -2930,8 +2960,9 @@ it.effect(
       WHERE thread_id = ${shapelessVeto.id} AND subagent_id LIKE '%:review:30'
     `;
       yield* sql`
-      UPDATE orchestration_v2_projection_turn_items SET payload_json = '{not json'
-      WHERE thread_id = ${unreadableLanding.id}
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.worktreePath', 42)
+      WHERE thread_id = ${numericCheckout.id}
     `;
       yield* sql`
       UPDATE orchestration_v2_projection_threads SET payload_json = '{not json'
@@ -2955,6 +2986,10 @@ it.effect(
       // Asked about the unreadable chat itself, the read fails.
       assert.equal(
         (yield* Effect.flip(store.hasChangeInFlight(unreadable.id)))._tag,
+        "ProjectionStoreSetupError",
+      );
+      assert.equal(
+        (yield* Effect.flip(store.hasChangeInFlight(numericCheckout.id)))._tag,
         "ProjectionStoreSetupError",
       );
       assert.equal(
@@ -2986,18 +3021,21 @@ it.effect(
       assert.isTrue(yield* store.hasChangeInFlight(reviewedDuringPrunedLanding.id));
       assert.isTrue(yield* store.hasChangeInFlight(numericCwdChild.id));
       assert.isTrue(yield* store.hasChangeInFlight(brokenTaskChild.id));
+      assert.isFalse(yield* store.hasChangeInFlight(portlessMerge.id));
+      assert.isTrue(yield* store.hasChangeInFlight(otherPort.id));
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),
         ThreadId.make("ready:pr-failing-copy-deleted"),
         ThreadId.make("ready:pr"),
+        ThreadId.make("ready:pr-on-other-port"),
         ThreadId.make("ready:cross-repo-child"),
         ThreadId.make("ready:malformed-cwd-parent-child"),
         ThreadId.make("ready:malformed-json-parent-child"),
         ThreadId.make("ready:no-worktree-child"),
         ThreadId.make("ready:own-landing-in-root"),
         ThreadId.make("ready:own-landing-moved"),
-        ThreadId.make("ready:own-shell-moved"),
+        ThreadId.make("ready:own-shell-landing"),
         ThreadId.make("ready:parent-in-other-case-checkout"),
         ThreadId.make("ready:parent-landed-in-root"),
         ThreadId.make("ready:parent-landed-own-checkout"),
@@ -3008,7 +3046,6 @@ it.effect(
         ThreadId.make("ready:retry-chain-through-cancelled"),
         ThreadId.make("ready:review-30m"),
         ThreadId.make("ready:sibling-repo-child"),
-        ThreadId.make("ready:unreadable-landing-item"),
         ThreadId.make("ready:unreadable-parent-child"),
         ThreadId.make("ready:mention-only"),
         ThreadId.make("ready:land-failed"),
