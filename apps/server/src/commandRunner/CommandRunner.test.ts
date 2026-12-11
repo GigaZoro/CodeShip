@@ -2094,6 +2094,45 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  it.effect("runs landing-script tests from a review assignment but refuses a landing", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("command-review-tests");
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const scripts = NodePath.join(chat.workspace, ".github", "scripts");
+      NodeFS.mkdirSync(scripts, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(scripts, "landing-turn.land.test.cjs"), "");
+      const command = "node --test .github/scripts/landing-turn.land.test.cjs";
+      const caller = callerOf(chat.threadId);
+      yield* withServer((runner) =>
+        Effect.gen(function* () {
+          const refused = yield* runner
+            .run(caller, keyed({ command: "node .github/scripts/landing-turn.cjs land" }))
+            .pipe(Effect.flip);
+          assert.equal(refused.code, "passive_intent_cannot_land");
+          const { taskId } = yield* runner.run(caller, keyed({ command }));
+          yield* nextWake(chat.threadId);
+          const [receipt] = yield* runner.receipts(chat.threadId, 20);
+          assert.include(receipt, { taskId, command, status: "exited", exitCode: 0 });
+        }),
+      ).pipe(
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ...threads,
+          getThreadRecords: (id, include) =>
+            threads.getThreadRecords(id, include).pipe(
+              Effect.map((record) =>
+                id === chat.threadId
+                  ? {
+                      ...record,
+                      thread: { ...record.thread, reviewAssignment: { handle: "assignment-1" } },
+                    }
+                  : record,
+              ),
+            ),
+        }),
+      );
+    }),
+  );
+
   it.effect("admits a chat at its project's root into the repository it lands before landing", () =>
     Effect.gen(function* () {
       const chat = yield* seedLiveParent({

@@ -368,7 +368,16 @@ describe("MachinePlacement.readLocalCapacity", () => {
             threadTitle: "Impl 1",
             threadClosed: null,
             label: "unit",
-            command: "vp test run foo.test.ts",
+            command: "vp test run scripts/check-changed.test.ts",
+            cwd: `/workspace/${PARENT_PROJECT_ID}`,
+          },
+          {
+            parentThreadId: reviewThread,
+            taskId: NodeId.make("cmd:6"),
+            threadTitle: "Review",
+            threadClosed: null,
+            label: "read",
+            command: "cat .github/scripts/landing-turn.cjs",
             cwd: `/workspace/${PARENT_PROJECT_ID}`,
           },
           {

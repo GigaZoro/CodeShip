@@ -11,6 +11,30 @@ describe("settleRefusals", () => {
   it.each([
     ["landed work with a passing check", { unmergedWork: landed, receipts: [passed] }, 0],
     [
+      "landed work with a passing focused test of the changed-files gate",
+      {
+        unmergedWork: landed,
+        receipts: [{ ...passed, command: "vp test run scripts/check-changed.test.ts" }],
+      },
+      0,
+    ],
+    [
+      "landed work with a passing upstream sync",
+      {
+        unmergedWork: landed,
+        receipts: [{ ...passed, command: "node scripts/upstream-sync.ts" }],
+      },
+      0,
+    ],
+    [
+      "a receipt that only reads the landing script",
+      {
+        unmergedWork: landed,
+        receipts: [{ ...passed, command: "cat .github/scripts/landing-turn.cjs" }],
+      },
+      1,
+    ],
+    [
       "unmerged commits",
       { unmergedWork: { ...landed, unmergedCommitCount: 3 }, receipts: [passed] },
       1,
