@@ -14,6 +14,7 @@ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/sna
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { recoverAutoProbe } from "./autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -1310,7 +1311,7 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
       ? ("included" as const)
       : ("unknown" as const);
   },
-  Effect.catchCause(() => Effect.succeed("unknown" as const)),
+  Effect.catchCause(recoverAutoProbe("claude_workspace","unknown")),
 );
 
 export { probeClaudeCapabilities };

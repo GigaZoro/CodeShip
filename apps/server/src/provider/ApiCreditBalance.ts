@@ -4,6 +4,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { refusalScopeCoversModel, shouldUseClaudeApiCredits } from "@t3tools/shared/usageLimits";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -14,9 +15,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as NodeCrypto from "node:crypto";
 import * as ServerSettings from "../serverSettings.ts";
 import type { AccountSpend, UsageService } from "../usage/UsageService.ts";
 import { makeClaudeLaunchJournal } from "./claudeLaunchJournal.ts";
+import { makeApiCreditCheckUsage, type AuxiliarySource, type FinishCheck } from "./apiCreditCheckUsage.ts";
 
 export class ApiCreditExhausted extends Schema.TaggedError<ApiCreditExhausted>()(
   "ApiCreditExhausted",
@@ -56,7 +59,14 @@ const API_CREDIT_GRANT_SAFETY_MARGIN = 0.1;
 export const API_CREDIT_GRANT_USED_REASON = `Grant used: stopped by CodeShip. Estimated spend this cycle reached the grant less a ${API_CREDIT_GRANT_SAFETY_MARGIN * 100}% safety margin, or could not be fully priced. It resumes next cycle.`;
 
 export const API_CREDIT_CHARGE_REASON =
-  "Anthropic reported a payment or charge for this account's API credits, so CodeShip turned off Use included API credits. Turn off automatic reload in Anthropic Console billing, turn Use included API credits back on, then use Check API credit.";
+  "Anthropic reported a payment or charge. CodeShip blocked these API credits. Review billing and automatic reload in Anthropic Console. A credit check cannot lift this stop.";
+
+export const BILLING_CONFIRMATION_REQUIRED =
+  "Confirm this account's promotional balance, zero purchased funds and disabled automatic reload in Usage before using API credits.";
+
+// Never store the credential, or return its digest in the provider snapshot.
+const billingBinding = (instanceId: ProviderInstanceId, apiKey: string) =>
+  NodeCrypto.createHash("sha256").update(instanceId).update("\0").update(apiKey.trim()).digest("hex");
 
 function grantCapUsd(grantUsd: number): number {
   return grantUsd * (1 - API_CREDIT_GRANT_SAFETY_MARGIN);
@@ -97,8 +107,8 @@ export function apiCreditExhaustion(driver: string, error: unknown): string | nu
     : null;
 }
 
-const CHARGE_WORDS = /\b(?:payments?|charges?|charged|charging|auto[- ]?reload\w*|invoices?)\b/i;
-const API_ERROR_TEXT = /\bAPI (?:Error|credit check failed)\b/;
+const CHARGE_WORDS = /\b(?:payments?(?:_required)?|charges?|charged|charging|auto[-_ ]?reload\w*|invoices?|cards?|declined)\b/i;
+const API_ERROR_TEXT = /\bAPI (?:Error|credit check failed)\b/i;
 
 /**
  * A billing failure other than the empty balance means Anthropic is charging, or trying to charge,
@@ -106,10 +116,10 @@ const API_ERROR_TEXT = /\bAPI (?:Error|credit check failed)\b/;
  * and work on a payments feature must not disable the account.
  */
 export function apiCreditChargeReported(error: unknown): boolean {
-  if (someErrorText(error, (text) => CREDIT_TOO_LOW.test(text))) return false;
   return (
+    someErrorText(error, (text) => /^payment_required$/i.test(text)) ||
     someErrorText(error, (text) => API_ERROR_TEXT.test(text) && CHARGE_WORDS.test(text)) ||
-    (someErrorText(error, (text) => text === "billing_error") &&
+    (someErrorText(error, (text) => /^billing_error$/i.test(text)) &&
       someErrorText(error, (text) => CHARGE_WORDS.test(text)))
   );
 }
@@ -130,6 +140,9 @@ interface BalanceRow {
   unpriced_checks: number;
   grant_stopped_at: string | null;
   charge_stopped_at: string | null;
+  billing_confirmed_at: string | null;
+  billing_confirmed_until: string | null;
+  billing_binding: string | null;
 }
 
 /**
@@ -138,7 +151,7 @@ interface BalanceRow {
  */
 export class ApiCreditSpend extends Context.Service<
   ApiCreditSpend,
-  Pick<UsageService["Service"], "readAccountSpend">
+  Pick<UsageService["Service"], "readAccountSpend" | "priceTokens">
 >()("t3/provider/ApiCreditBalance/ApiCreditSpend") {}
 
 export class ApiCreditBalance extends Context.Service<
@@ -151,6 +164,10 @@ export class ApiCreditBalance extends Context.Service<
     readonly snapshot: (
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<ServerProviderApiCredit | undefined>;
+    readonly billingConfirmed: (instanceId: ProviderInstanceId, apiKey: string) => Effect.Effect<boolean>;
+    readonly confirmBilling: (
+      instanceId: ProviderInstanceId, apiKey: string, confirmedUntil: string, liftChargeStop: boolean,
+    ) => Effect.Effect<void, ApiCreditExhausted>;
     readonly assertAvailable: (
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<void, ApiCreditExhausted>;
@@ -160,12 +177,12 @@ export class ApiCreditBalance extends Context.Service<
       error: unknown,
     ) => Effect.Effect<void>;
     readonly recordSuccess: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
-    /** Lifts a charge stop; only a credit check the user enabled the account for may call it. */
-    readonly liftChargeStop: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
-    readonly recordCheckSpend: (
+    /** Reserve a receipt immediately before a model dispatch or explicit credit check. */
+    readonly beginCheck: (
       instanceId: ProviderInstanceId,
-      costUsd: number | null,
-    ) => Effect.Effect<void>;
+      source: AuxiliarySource,
+      apiKey: string,
+    ) => Effect.Effect<FinishCheck, ApiCreditExhausted>;
     /** Meters every configured account's spend this cycle and applies or lifts its grant stop. */
     readonly meter: Effect.Effect<ReadonlyMap<ProviderInstanceId, ServerProviderApiCredit>>;
     /** Every Claude launch, plan accounts included, so spend goes to the account that made it. */
@@ -177,6 +194,7 @@ export class ApiCreditBalance extends Context.Service<
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const usage = yield* ApiCreditSpend;
+  const checks = yield* makeApiCreditCheckUsage;
   const settings = yield* ServerSettings.ServerSettingsService;
   const launches = yield* makeClaudeLaunchJournal.pipe(Effect.orDie);
   const changes = yield* Effect.acquireRelease(PubSub.unbounded<void>(), PubSub.shutdown);
@@ -184,7 +202,10 @@ export const make = Effect.gen(function* () {
     instanceId: ProviderInstanceId,
   ): Effect.fn.Return<ServerProviderApiCredit | undefined> {
     const rows =
-      yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE instance_id = ${instanceId}`.pipe(
+      yield* sql<BalanceRow & { with_tokens: number }>`
+        SELECT b.*, (SELECT COUNT(*) FROM api_credit_check_usage c
+          WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NOT NULL) AS with_tokens
+        FROM api_credit_balances b WHERE b.instance_id = ${instanceId}`.pipe(
         Effect.orDie,
       );
     const row = rows[0];
@@ -194,13 +215,19 @@ export const make = Effect.gen(function* () {
     if (Date.parse(cycle.cycleStart) >= Date.parse(row.cycle_end)) {
       yield* sql`UPDATE api_credit_balances SET cycle_start = ${cycle.cycleStart}, cycle_end = ${cycle.cycleEnd},
         balance_state = 'available', checked_at = ${now}, exhausted_at = NULL, reason = NULL,
-        check_spend_usd = 0, unpriced_checks = 0, grant_stopped_at = NULL
+        check_spend_usd = 0, unpriced_checks = 0, grant_stopped_at = NULL,
+        probe_count_in_cycle = 0, probe_spend_usd = 0,
+        billing_confirmed_at = NULL, billing_confirmed_until = NULL, billing_binding = NULL
         WHERE instance_id = ${instanceId} AND cycle_end = ${row.cycle_end}`.pipe(Effect.orDie);
+      yield* sql`DELETE FROM api_credit_check_usage WHERE instance_id = ${instanceId}
+        AND cycle_end <= ${cycle.cycleStart}`.pipe(Effect.orDie);
       yield* PubSub.publish(changes, undefined);
       return yield* snapshot(instanceId);
     }
     const grantStopOnly = row.grant_stopped_at !== null && row.balance_state === "available";
     const charged = row.charge_stopped_at !== null;
+    const confirmed = !charged && row.billing_binding !== null && row.billing_confirmed_at !== null &&
+      row.billing_confirmed_at <= now && row.billing_confirmed_until !== null && row.billing_confirmed_until > now;
     const [exhaustedAt, reason] = charged
       ? [row.charge_stopped_at, API_CREDIT_CHARGE_REASON]
       : grantStopOnly
@@ -211,7 +238,7 @@ export const make = Effect.gen(function* () {
       grantUsd: row.grant_usd,
       cycleStart: row.cycle_start,
       cycleEnd: row.cycle_end,
-      balanceState: row.grant_stopped_at === null && !charged ? row.balance_state : "exhausted",
+      balanceState: row.grant_stopped_at === null && !charged && row.unpriced_checks === 0 ? row.balance_state : "exhausted",
       checkedAt: row.checked_at,
       ...(exhaustedAt ? { exhaustedAt } : {}),
       ...(reason ? { reason } : {}),
@@ -221,6 +248,12 @@ export const make = Effect.gen(function* () {
       unpricedUsage: row.unpriced_checks > 0,
       meteringStartedAt: row.metering_started_at,
       ...(row.grant_stopped_at === null ? {} : { grantStopped: true as const }),
+      ...(charged ? { chargeStopped: true as const } : {}),
+      ...(confirmed ? { billingConfirmedUntil: row.billing_confirmed_until! } : { unattested: true as const }),
+      ...(charged ? { stopKind: "charge_reported" as const }
+        : row.unpriced_checks > 0
+          ? { stopKind: row.with_tokens < row.unpriced_checks ? "missing_usage" as const : "pricing_unavailable" as const }
+          : row.balance_state === "exhausted" ? { stopKind: "provider_refused" as const } : {}),
     };
   });
   const configure = Effect.fn("ApiCreditBalance.configure")(function* (
@@ -233,23 +266,40 @@ export const make = Effect.gen(function* () {
         Effect.orDie,
       );
     let row = rows[0];
-    if (row === undefined && config.linkedPlanInstanceId === instanceId) {
-      const legacyRows =
-        yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE linked_plan_instance_id = ${instanceId} AND instance_id != ${instanceId} ORDER BY checked_at DESC`.pipe(
-          Effect.orDie,
-        );
-      const legacy = legacyRows[0];
-      if (legacy !== undefined) {
-        yield* sql`UPDATE api_credit_balances SET instance_id = ${instanceId}
-          WHERE instance_id = ${legacy.instance_id}`.pipe(Effect.orDie);
-        yield* sql`DELETE FROM api_credit_balances
-          WHERE linked_plan_instance_id = ${instanceId} AND instance_id != ${instanceId}`.pipe(
-          Effect.orDie,
-        );
-        rows =
-          yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE instance_id = ${instanceId}`.pipe(
-            Effect.orDie,
-          );
+    if (config.linkedPlanInstanceId === instanceId) {
+      const [legacy] = yield* sql<{instance_id:string}>`
+        SELECT instance_id FROM api_credit_balances
+        WHERE linked_plan_instance_id = ${instanceId} AND instance_id <> ${instanceId} LIMIT 1`.pipe(Effect.orDie);
+      if (legacy) {
+        // Merging identities must preserve the oldest charge lock, the latest grant stop
+        // and every unresolved attempt. Do this in one transaction, including the receipts.
+        yield* sql.withTransaction(Effect.gen(function* () {
+          const related = yield* sql<BalanceRow>`SELECT * FROM api_credit_balances
+            WHERE linked_plan_instance_id = ${instanceId} OR instance_id = ${instanceId}
+            ORDER BY (instance_id = ${instanceId}) DESC, checked_at DESC, instance_id`;
+          const target = related[0];
+          if (!target) return;
+          const refusal = related.find((entry) => entry.balance_state === "exhausted");
+          const [totals] = yield* sql<Pick<BalanceRow, "grant_stopped_at" | "charge_stopped_at" | "check_spend_usd" | "unpriced_checks" | "metering_started_at">>`
+            SELECT MAX(grant_stopped_at) AS grant_stopped_at, MIN(charge_stopped_at) AS charge_stopped_at,
+              SUM(check_spend_usd) AS check_spend_usd, SUM(unpriced_checks) AS unpriced_checks,
+              MIN(metering_started_at) AS metering_started_at
+            FROM api_credit_balances WHERE linked_plan_instance_id = ${instanceId} OR instance_id = ${instanceId}`;
+          if (!totals) return yield* Effect.die("Missing companion billing totals");
+          yield* sql`UPDATE api_credit_check_usage SET instance_id = ${instanceId}
+            WHERE instance_id IN (SELECT instance_id FROM api_credit_balances WHERE linked_plan_instance_id = ${instanceId})`;
+          yield* sql`DELETE FROM api_credit_balances
+            WHERE linked_plan_instance_id = ${instanceId} AND instance_id <> ${target.instance_id}`;
+          yield* sql`UPDATE api_credit_balances SET instance_id = ${instanceId},
+            billing_confirmed_at = NULL, billing_confirmed_until = NULL, billing_binding = NULL,
+            charge_stopped_at = ${totals.charge_stopped_at}, grant_stopped_at = ${totals.grant_stopped_at},
+            unpriced_checks = ${totals.unpriced_checks}, check_spend_usd = ${totals.check_spend_usd},
+            metering_started_at = ${totals.metering_started_at},
+            balance_state = ${refusal?.balance_state ?? target.balance_state},
+            reason = ${refusal?.reason ?? null}, exhausted_at = ${refusal?.exhausted_at ?? null}
+            WHERE instance_id = ${target.instance_id}`;
+        })).pipe(Effect.orDie);
+        rows = yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE instance_id = ${instanceId}`.pipe(Effect.orDie);
         row = rows[0];
       }
     }
@@ -275,9 +325,12 @@ export const make = Effect.gen(function* () {
         balance_state = ${advanced ? "available" : row.balance_state},
         exhausted_at = ${advanced ? null : row.exhausted_at}, reason = ${advanced ? null : row.reason},
         grant_stopped_at = CASE WHEN ${advanced ? 1 : 0} = 1 THEN NULL ELSE grant_stopped_at END,
-        check_spend_usd = ${advanced ? 0 : row.check_spend_usd},
-        unpriced_checks = ${advanced ? 0 : row.unpriced_checks + (uncertain ? 1 : 0)}
-        WHERE instance_id = ${instanceId}`.pipe(Effect.orDie);
+        billing_confirmed_at = NULL, billing_confirmed_until = NULL, billing_binding = NULL,
+        probe_count_in_cycle = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE probe_count_in_cycle END,
+        probe_spend_usd = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE probe_spend_usd END,
+        check_spend_usd = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE check_spend_usd END,
+        unpriced_checks = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE unpriced_checks + ${uncertain ? 1 : 0} END
+        WHERE instance_id = ${instanceId} AND cycle_end = ${row.cycle_end}`.pipe(Effect.orDie);
     }
   });
   const record = Effect.fn("ApiCreditBalance.record")(function* (
@@ -294,7 +347,43 @@ export const make = Effect.gen(function* () {
     yield* PubSub.publish(changes, undefined);
   });
   const meterLock = yield* Semaphore.make(1);
-  const meter = Effect.fn("ApiCreditBalance.meter")(function* () {
+  const billingConfirmed = Effect.fn("ApiCreditBalance.billingConfirmed")(function* (instanceId:ProviderInstanceId, apiKey:string) {
+    if (!apiKey.trim()) return false;
+    const now = DateTime.formatIso(yield* DateTime.now);
+    const rows = yield* sql`SELECT 1 FROM api_credit_balances
+      WHERE instance_id = ${instanceId} AND charge_stopped_at IS NULL
+        AND billing_binding = ${billingBinding(instanceId, apiKey)} AND cycle_end > ${now}
+        AND billing_confirmed_at <= ${now} AND billing_confirmed_until > ${now}`.pipe(Effect.orDie);
+    return rows.length > 0;
+  });
+  const confirmBilling = Effect.fn("ApiCreditBalance.confirmBilling")(function* (
+    instanceId:ProviderInstanceId, apiKey:string, confirmedUntil:string, liftChargeStop:boolean,
+  ) {
+    const balance = yield* snapshot(instanceId);
+    const now = yield* DateTime.now;
+    const timestamp = DateTime.formatIso(now);
+    const end = Math.min(Date.parse(confirmedUntil), Date.parse(balance?.cycleEnd ?? ""));
+    if (!apiKey.trim() || !balance || !Number.isFinite(end) || end <= DateTime.toEpochMillis(now)) {
+      return yield* new ApiCreditExhausted({ instanceId, reason:"Confirm a valid key and a future promotional credit expiration." });
+    }
+    // Only a separate, explicitly authorized lift can acknowledge a charge. Neither
+    // operation resets grant use, unresolved spend, provider refusals or the settings switch.
+    const updated = yield* sql`UPDATE api_credit_balances
+      SET billing_binding = ${billingBinding(instanceId,apiKey)}, billing_confirmed_at = ${timestamp},
+        billing_confirmed_until = ${DateTime.formatIso(DateTime.makeUnsafe(end))},
+        charge_lifted_at = CASE WHEN charge_stopped_at IS NOT NULL THEN ${timestamp} ELSE charge_lifted_at END,
+        charge_stopped_at = NULL
+      WHERE instance_id = ${instanceId} AND cycle_end = ${balance.cycleEnd} AND grant_usd = ${balance.grantUsd}
+        AND (charge_stopped_at IS NOT NULL) = ${liftChargeStop ? 1 : 0}
+      RETURNING instance_id`.pipe(Effect.orDie);
+    if (!updated.length) return yield* new ApiCreditExhausted({
+      instanceId, reason: "The billing stop or grant changed. Review the current account before confirming.",
+    });
+    yield* Effect.logInfo("provider.api-credit-billing-confirmed", { instanceId, liftChargeStop });
+    yield* PubSub.publish(changes, undefined);
+  }, meterLock.withPermit);
+  const meterUnlocked = Effect.fn("ApiCreditBalance.meter")(function* () {
+    yield* checks.reprice(usage);
     const ids = yield* sql<{
       instance_id: string;
     }>`SELECT instance_id FROM api_credit_balances ORDER BY instance_id`.pipe(Effect.orDie);
@@ -324,12 +413,13 @@ export const make = Effect.gen(function* () {
     const result = new Map<ProviderInstanceId, ServerProviderApiCredit>();
     let changed = false;
     for (const [instanceId, balance] of balances) {
+      if (balance.stopKind === "charge_reported") yield* disable(instanceId);
       const spent = history.get(instanceId);
       const unpricedUsage =
         balance.unpricedUsage ||
         spent === undefined ||
         spent.unpricedUsage ||
-        spent.spendUsd === null;
+        spent.spendUsd === null || !Number.isFinite(spent.spendUsd) || spent.spendUsd < 0;
       const spendUsd =
         balance.spendUsd === null && spent?.spendUsd == null
           ? null
@@ -349,6 +439,7 @@ export const make = Effect.gen(function* () {
       }
       result.set(instanceId, {
         ...current,
+        ...(stop && !current.stopKind ? { stopKind: unpricedUsage ? "meter_fault" as const : "grant_reached" as const } : {}),
         spendUsd,
         unpricedUsage,
         estimatedRemainingUsd:
@@ -359,7 +450,8 @@ export const make = Effect.gen(function* () {
     }
     if (changed) yield* PubSub.publish(changes, undefined);
     return result as ReadonlyMap<ProviderInstanceId, ServerProviderApiCredit>;
-  }, meterLock.withPermit);
+  });
+  const meter = meterLock.withPermit(meterUnlocked());
   const disable = Effect.fn("ApiCreditBalance.disable")(function* (instanceId: ProviderInstanceId) {
     yield* settings
       .updateProviderInstance((current) => {
@@ -389,21 +481,24 @@ export const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.catchCause((cause) =>
-          // The balance below still stops routing; only the settings switch failed.
-          Effect.logError("Could not disable Claude API credits Anthropic reported charging", {
-            instanceId,
-            cause,
-          }),
+          // The lock is durable even if the local switch fails. Reconcile on the next meter.
+          Effect.logError("Could not disable Claude API credits after a charge report", {instanceId, reason: Cause.hasDies(cause) ? "defect" : "settings_write_failed"}),
         ),
       );
   });
+  // A crash after the durable write can leave the settings switch on.
+  const locked = yield* sql<{instance_id:string}>`SELECT instance_id FROM api_credit_balances
+    WHERE charge_stopped_at IS NOT NULL`.pipe(Effect.orDie);
+  for (const row of locked) yield* disable(ProviderInstanceId.make(row.instance_id));
   return ApiCreditBalance.of({
     configure,
     snapshot,
-    meter: meter(),
+    confirmBilling,
+    billingConfirmed,
+    meter,
     launches,
     assertAvailable: Effect.fn("ApiCreditBalance.assertAvailable")(function* (instanceId) {
-      yield* meter();
+      yield* meter;
       const balance = yield* snapshot(instanceId);
       if (balance === undefined || balance.balanceState === "exhausted")
         return yield* new ApiCreditExhausted({
@@ -413,40 +508,42 @@ export const make = Effect.gen(function* () {
     }),
     recordFailure: Effect.fn("ApiCreditBalance.recordFailure")(
       function* (instanceId, driver, error) {
-        const reason = apiCreditExhaustion(driver, error);
-        if (reason !== null) return yield* record(instanceId, "exhausted", reason);
-        // Only metered accounts have a balance, and only Claude accounts are metered.
-        if ((yield* snapshot(instanceId)) === undefined || !apiCreditChargeReported(error)) return;
+        if (driver !== "claudeAgent") return;
+        // A billing failure and a low balance may arrive together. The charge lock wins.
+        if (!apiCreditChargeReported(error)) {
+          const reason = apiCreditExhaustion(driver, error);
+          if (reason !== null) yield* record(instanceId, "exhausted", reason);
+          return;
+        }
+        if ((yield* snapshot(instanceId)) === undefined) return;
         yield* Effect.logError("Anthropic reported a charge for a Claude API account", {
           instanceId,
         });
-        yield* disable(instanceId);
         const now = DateTime.formatIso(yield* DateTime.now);
-        yield* sql`UPDATE api_credit_balances SET charge_stopped_at = ${now}
+        yield* sql`UPDATE api_credit_balances SET charge_stopped_at = ${now},
+          charge_stop_reason = ${API_CREDIT_CHARGE_REASON}, billing_binding = NULL,
+          billing_confirmed_at = NULL, billing_confirmed_until = NULL
           WHERE instance_id = ${instanceId} AND charge_stopped_at IS NULL`.pipe(Effect.orDie);
         yield* PubSub.publish(changes, undefined);
+        yield* disable(instanceId);
       },
     ),
     recordSuccess: Effect.fn("ApiCreditBalance.recordSuccess")(function* (instanceId) {
       yield* record(instanceId, "available", null);
       // Routing reads the stored stop, so a call that crossed the cap stops the account now.
-      yield* meter();
+      yield* meter;
     }),
-    liftChargeStop: Effect.fn("ApiCreditBalance.liftChargeStop")(function* (instanceId) {
-      yield* sql`UPDATE api_credit_balances SET charge_stopped_at = NULL
-        WHERE instance_id = ${instanceId}`.pipe(Effect.orDie);
-      yield* PubSub.publish(changes, undefined);
-    }),
-    recordCheckSpend: Effect.fn("ApiCreditBalance.recordCheckSpend")(
-      function* (instanceId, costUsd) {
-        if ((yield* snapshot(instanceId)) === undefined) return;
-        yield* sql`UPDATE api_credit_balances SET check_spend_usd = check_spend_usd + ${costUsd ?? 0},
-        unpriced_checks = unpriced_checks + ${costUsd === null ? 1 : 0} WHERE instance_id = ${instanceId}`.pipe(
-          Effect.orDie,
-        );
-        yield* PubSub.publish(changes, undefined);
-      },
-    ),
+    beginCheck: Effect.fn("ApiCreditBalance.beginCheck")(function* (instanceId, source, apiKey) {
+      const balance = (yield* meterUnlocked()).get(instanceId);
+      const finish = balance && !balance.grantStopped && !balance.chargeStopped && apiKey.trim()
+        ? yield* checks.reserve(instanceId, source, balance.cycleEnd, billingBinding(instanceId, apiKey))
+        : undefined;
+      if (!finish) return yield* new ApiCreditExhausted({
+        instanceId,
+        reason: balance?.reason ?? (balance?.unattested ? BILLING_CONFIRMATION_REQUIRED : "API usage is pending or credit is unavailable."),
+      });
+      return finish;
+    }, meterLock.withPermit),
     changes: Stream.fromPubSub(changes),
   });
 });
@@ -498,6 +595,7 @@ export const resolveClaudeUseApiCredits = Effect.fn("ApiCreditBalance.resolveUse
     if (!credit || credit.balanceState !== "available" || !(Date.parse(credit.cycleEnd) > nowMs)) {
       return false;
     }
+    if (!(yield* input.apiCreditBalance.value.billingConfirmed(input.instanceId, settingsSecretLiteral(input.settings.apiKey)))) return false;
     if (input.getProviderSnapshot === undefined) return false;
     const provider = yield* input.getProviderSnapshot;
     const refusals = input.readRefusals ? yield* input.readRefusals(now) : [];

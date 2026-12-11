@@ -5611,6 +5611,38 @@ effectIt.effect.each([
     }),
 );
 
+effectIt.effect.each(["decision", "owner", "thread"] as const)(
+  "refuses an Auto account switch with no matching proof from the %s before starting a turn",
+  (kind) => Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Use the recovery account", nativeTurn: true });
+    const projection = harness.projection();
+    const current = projection.runs.at(-1)!;
+    const previous = { ...current.modelSelection, instanceId: ProviderInstanceId.make("prior-owner") };
+    const decision = {
+      version: 1 as const, selection: previous, driver: ProviderDriverKind.make("codex"),
+      entitlement: null, workClass: "interactive" as const, decidedAt: "2026-11-01T00:00:00Z",
+      reason: "only_available" as const, alternative: null, observedAt: null, resetsAt: null,
+      inventory: "unknown" as const,
+    };
+    const owner = { ...current, id: RunId.make("auto-owner"), ordinal: current.ordinal - 1,
+      modelSelection: previous, autoRoute: decision, status:"completed" as const };
+    harness.setProjection({
+      ...projection,
+      thread: { ...projection.thread, ...(kind === "owner" ? {autoRouteOwnerRunId: owner.id} : {}),
+        ...(kind === "thread" ? {modelSelection:{...previous, quotaAwareAuto:true}} : {}) },
+      runs: [owner, { ...current,
+        ...(kind === "decision" ? {autoRoute: decision} : {}),
+      }],
+    });
+    yield* harness.start;
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(harness.projection().turnItems).toContainEqual(expect.objectContaining({
+      type: "error", failure: expect.objectContaining({code:"auto_quota_funding_unverified"}),
+    }));
+  }),
+);
+
 effectIt.effect.each(["owned", "restored", "pinned"] as const)(
   "prepares a subsequent %s turn from the durable thread owner",
   (kind) =>

@@ -739,7 +739,10 @@ function consolidateLegacyClaudeApiCreditInstances(settings: ServerSettings): {
       ) {
         planConfig.apiCreditCycleEnd = legacy.config.apiCreditCycleEnd;
       }
-      delete planConfig.apiCreditsEnabled;
+    }
+    // Consolidation never re-arms a companion disabled after a billing stop.
+    if (legacy.enabled === false || legacy.config.apiCreditsEnabled === false) {
+      planConfig.apiCreditsEnabled = false;
     }
 
     providerInstances[planId] = {

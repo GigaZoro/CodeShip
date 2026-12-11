@@ -48,6 +48,22 @@ const plan = (
   })),
 });
 
+it("excludes an unconfirmed key and a charge stop even when the raw amount is available", () => {
+  const row = plan("sample", [{ id: "api", cycleEnd: "2026-12-15T00:00:00Z", remaining: 125 }]);
+  const account = row.apiAccounts[0]!;
+  for (const [state, guard] of [
+    ["unattested", { unattested: true, enabled: false }],
+    ["charge_stopped", { chargeStopped: true, unattested: true, enabled: false }],
+  ] as const) {
+    const credit = { ...account.credit, ...guard };
+    const summary = summarizeApiCredits([{ ...row, apiAccounts: [{ ...account, credit }] }], NOW);
+    expect(summary.accounts[0]?.state).toBe(state);
+    expect(summarizeProviderApiCredit(credit, NOW).state).toBe(state);
+    expect(summary.next).toBeNull();
+    expect(summary.usableGrantUsd).toBe(0);
+  }
+});
+
 it("orders accounts the way routing spends them and totals only usable credit", () => {
   const summary = summarizeApiCredits(
     [

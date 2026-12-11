@@ -60,6 +60,7 @@ import {
 } from "@t3tools/contracts/settings";
 import { WindowsJobHost, windowsJobOf } from "@t3tools/shared/windowsJob";
 import { windowsJobSpawn } from "@t3tools/shared/windowsJobNode";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
 import type { SqlError } from "effect/sql/SqlError";
 import * as ProjectionStore from "../ProjectionStore.ts";
@@ -7491,7 +7492,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     !useApiCredits
       ? Effect.void
       : Option.isSome(apiCreditBalance)
-        ? apiCreditBalance.value.assertAvailable(adapterOptions.instanceId)
+        ? apiCreditBalance.value.assertAvailable(adapterOptions.instanceId).pipe(
+            Effect.andThen(apiCreditBalance.value.billingConfirmed(
+              adapterOptions.instanceId, settingsSecretLiteral(adapterOptions.settings.apiKey),
+            )),
+            Effect.filterOrFail((confirmed) => confirmed, () => new ApiCreditBalance.ApiCreditExhausted({
+              instanceId: adapterOptions.instanceId, reason: ApiCreditBalance.BILLING_CONFIRMATION_REQUIRED,
+            })),
+            Effect.asVoid,
+          )
         : Effect.fail(
             new ProviderAdapter.ProviderAdapterProtocolError({
               driver: CLAUDE_PROVIDER,
@@ -15243,7 +15252,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ? yield* Ref.get(adapterOptions.scopedLimitNames)
                 : { overageIncluded: undefined },
             );
+            // Post-turn metering can stop the next call. A successful answer must not be retried.
             const creditBalance =
+              (message.subtype !== "success" || message.is_error) &&
               liveQuery.usingApiCredits && Option.isSome(apiCreditBalance)
                 ? yield* apiCreditBalance.value.snapshot(adapterOptions.instanceId)
                 : undefined;

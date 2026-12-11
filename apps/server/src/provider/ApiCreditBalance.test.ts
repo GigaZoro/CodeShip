@@ -9,7 +9,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { UsageReadError } from "@t3tools/contracts/usage";
 import type { AccountSpend } from "../usage/UsageService.ts";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
-import { layerNoSpend } from "./ApiCreditBalance.testkit.ts";
+import { layerNoSpend, layerWithSpend, legacyCheckSpend } from "./ApiCreditBalance.testkit.ts";
 
 it.each([
   {
@@ -56,6 +56,11 @@ it.each([
     charged: false,
   },
   { error: { status: 429, message: "Rate limit exceeded" }, charged: false },
+  { error: "api error: 402 payment_required", charged: true },
+  { error: "API Error: credit balance is too low. Auto-reload was declined.", charged: true },
+  { error: { type: "billing_error", message: "Card declined." }, charged: true },
+  { error: { type: "payment_required" }, charged: true },
+  { error: "API Error: Credit balance is too low. Please purchase credits.", charged: false },
   {
     error: {
       type: "result",
@@ -94,6 +99,7 @@ const withMeteredSpend = <A, E>(
     Effect.provide(
       Layer.mergeAll(
         Layer.succeed(ApiCreditBalance.ApiCreditSpend, {
+          priceTokens: (items) => Effect.succeed(items.map(() => null)),
           readAccountSpend: (accounts) =>
             Ref.get(spend).pipe(
               Effect.flatMap((value) =>
@@ -165,7 +171,73 @@ it.effect("keeps the grant stop through successful calls until the cap or cycle 
   }),
 );
 
+it.effect("prices only complete receipts once across concurrent checks, restarts and cycle rollover", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+    const cold = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+    yield* cold.configure(grantInstance, grantConfig);
+    yield* cold.confirmBilling(grantInstance, "receipt-key", grantConfig.cycleEnd, false);
+    const attempts = yield* Effect.all([
+      cold.beginCheck(grantInstance, "text_generation", "receipt-key").pipe(Effect.exit),
+      cold.beginCheck(grantInstance, "credit_check", "receipt-key").pipe(Effect.exit),
+    ], {concurrency:"unbounded"});
+    assert.equal(attempts.filter(exit=>exit._tag === "Success").length, 1);
+    const winner = attempts.find(exit=>exit._tag === "Success");
+    if (!winner || winner._tag !== "Success") return yield* Effect.die("Missing reservation");
+    const receipt = [{
+      model:"example", totals:{ uncachedInputTokens:3, cachedInputTokens:1, cacheCreationTokens:0, outputTokens:1, reasoningTokens:0 },
+    }];
+    yield* winner.value(receipt);
+    yield* winner.value("not_sent");
+    assert.equal((yield* cold.meter).get(grantInstance)?.stopKind, "pricing_unavailable");
+    const warm = yield* ApiCreditBalance.make.pipe(Effect.provide(
+      layerWithSpend(Effect.succeed(0), undefined, () => Effect.succeed([0.125])),
+    ));
+    yield* Effect.all([warm.meter,warm.meter], {concurrency:"unbounded"});
+    yield* winner.value(receipt);
+    yield* warm.assertAvailable(grantInstance);
+    assert.equal((yield* warm.meter).get(grantInstance)?.spendUsd, 0.125);
+    const late = yield* warm.beginCheck(grantInstance, "text_generation", "receipt-key");
+    yield* TestClock.setTime(Date.parse(grantConfig.cycleEnd));
+    yield* warm.assertAvailable(grantInstance);
+    yield* late(receipt);
+    assert.equal((yield* warm.meter).get(grantInstance)?.spendUsd, 0);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 const unmetered = ProviderInstanceId.make("claude_unmetered");
+
+it.effect("binds local billing confirmation to this key, grant, and earlier expiration", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00Z"));
+    const meter = yield* ApiCreditBalance.make;
+    yield* meter.configure(grantInstance, grantConfig);
+    assert.isTrue((yield* meter.snapshot(grantInstance))?.unattested);
+    const authorized = (key: string) => meter.billingConfirmed(grantInstance, key);
+    assert.isFalse(yield* authorized("fixture-one"));
+    const expires = "2026-11-20T12:00:00.000Z";
+    const confirm = (until: string) => meter.confirmBilling(grantInstance, "fixture-one", until, false);
+    yield* confirm("2026-11-18T12:00:00.000Z").pipe(Effect.flip);
+    yield* confirm(expires);
+    assert.isTrue(yield* authorized("fixture-one"));
+    assert.isFalse(yield* authorized("fixture-two"));
+    yield* TestClock.setTime(Date.parse(expires));
+    assert.isFalse(yield* authorized("fixture-one"));
+    yield* confirm("2099-01-01T00:00:00.000Z");
+    assert.equal((yield* meter.snapshot(grantInstance))?.billingConfirmedUntil, grantConfig.cycleEnd);
+    yield* meter.configure(grantInstance, { ...grantConfig, grantUsd: 11 });
+    assert.isFalse(yield* authorized("fixture-one"));
+    yield* confirm(grantConfig.cycleEnd);
+    yield* meter.recordFailure(grantInstance, "claudeAgent", { type:"billing_error", message:"Payment declined" });
+    assert.isFalse(yield* authorized("fixture-one"));
+    yield* confirm(grantConfig.cycleEnd).pipe(Effect.flip);
+    assert.equal((yield* meter.snapshot(grantInstance))?.stopKind, "charge_reported");
+    yield* meter.confirmBilling(grantInstance, "fixture-one", grantConfig.cycleEnd, true);
+    assert.isTrue(yield* authorized("fixture-one"));
+    yield* TestClock.setTime(Date.parse(grantConfig.cycleEnd));
+    assert.isFalse(yield* authorized("fixture-one"));
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layerNoSpend(), SqlitePersistence.layerMemory))),
+);
 
 it.effect("disables an account Anthropic reports charging and keeps it stopped", () =>
   Effect.gen(function* () {
@@ -200,8 +272,10 @@ it.effect("disables an account Anthropic reports charging and keeps it stopped",
       (yield* balance.assertAvailable(grantInstance).pipe(Effect.flip)).reason,
       ApiCreditBalance.API_CREDIT_CHARGE_REASON,
     );
-    yield* balance.liftChargeStop(grantInstance);
-    assert.equal((yield* balance.snapshot(grantInstance))?.balanceState, "available");
+    yield* TestClock.setTime(Date.parse("2026-12-03T12:00:00.000Z"));
+    assert.equal((yield* balance.snapshot(grantInstance))?.stopKind, "charge_reported");
+    yield* balance.beginCheck(grantInstance, "credit_check", "receipt-key").pipe(Effect.flip);
+    assert.equal((yield* balance.snapshot(grantInstance))?.balanceState, "exhausted");
     yield* balance.recordFailure(unmetered, "claudeAgent", {
       type: "billing_error",
       message: "Auto-reload charged your card.",
@@ -270,8 +344,8 @@ it.effect(
           "claudeAgent",
           new Error("Credit balance is too low."),
         );
-        yield* balance.recordCheckSpend(instanceId, 0.25);
-        yield* balance.recordCheckSpend(instanceId, null);
+        yield* legacyCheckSpend(instanceId, 0.25);
+        yield* legacyCheckSpend(instanceId, null);
         return yield* balance.snapshot(instanceId);
       }).pipe(Effect.scoped);
       yield* TestClock.adjust("5 days");
@@ -286,7 +360,7 @@ it.effect(
           status: 429,
           type: "rate_limit_error",
         });
-        yield* balance.recordCheckSpend(instanceId, 1.5);
+        yield* legacyCheckSpend(instanceId, 1.5);
         assert.equal((yield* balance.snapshot(instanceId))?.balanceState, "exhausted");
         yield* balance.recordSuccess(instanceId);
         // Anthropic's refusal lifts; the unpriced check keeps CodeShip's own stop in its place.
@@ -308,6 +382,38 @@ it.effect(
     }).pipe(Effect.provide(Layer.mergeAll(layerNoSpend(), SqlitePersistence.layerMemory))),
 );
 
+it.effect("keeps every companion's spend and lock when a newer account looks available", () =>
+  Effect.gen(function* () {
+    const planId = ProviderInstanceId.make("claude_plan");
+    const first = ProviderInstanceId.make("claude_first_credits");
+    const last = ProviderInstanceId.make("claude_last_credits");
+    const config = { ...grantConfig, linkedPlanInstanceId: planId };
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00Z"));
+    const balance = yield* ApiCreditBalance.make;
+    yield* balance.configure(first, config);
+    yield* legacyCheckSpend(first, 1.25);
+    yield* legacyCheckSpend(first, null);
+    yield* balance.meter;
+    yield* balance.recordFailure(first, "claudeAgent", {
+      type:"billing_error", message:"Credit balance is too low. Auto-reload was declined.",
+    });
+    assert.equal((yield* balance.snapshot(first))?.stopKind, "charge_reported");
+    yield* TestClock.adjust("1 minute");
+    yield* balance.configure(last, config);
+    yield* legacyCheckSpend(last, 2.5);
+    yield* balance.configure(planId, config);
+    yield* balance.configure(planId, config);
+    const merged = yield* balance.snapshot(planId);
+    assert.equal(merged?.spendUsd, 3.75);
+    assert.isTrue(merged?.unpricedUsage);
+    assert.isTrue(merged?.grantStopped);
+    assert.equal(merged?.stopKind, "charge_reported");
+    assert.isUndefined(yield* balance.snapshot(first));
+    assert.isUndefined(yield* balance.snapshot(last));
+    yield* balance.beginCheck(planId, "credit_check", "receipt-key").pipe(Effect.flip);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layerNoSpend(), SqlitePersistence.layerMemory))),
+);
+
 it.effect("migrates a legacy pay-per-use balance row onto its linked plan instance", () =>
   Effect.gen(function* () {
     const legacyId = ProviderInstanceId.make("claude_credits_work");
@@ -319,7 +425,7 @@ it.effect("migrates a legacy pay-per-use balance row onto its linked plan instan
       grantUsd: 200,
       cycleEnd: "2026-12-01T00:00:00.000Z",
     });
-    yield* balance.recordCheckSpend(legacyId, 12.5);
+    yield* legacyCheckSpend(legacyId, 12.5);
     yield* balance.recordFailure(legacyId, "claudeAgent", "Credit balance is too low.");
     yield* balance.configure(planId, {
       linkedPlanInstanceId: planId,

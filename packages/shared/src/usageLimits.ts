@@ -580,18 +580,18 @@ export function resolveNewThreadModelSelection(input: {
     accountUsageTier(provider, input.now, selection.model) === null;
   const usable = (entry: ServerProvider | undefined, model: string): entry is ServerProvider =>
     entry !== undefined &&
+    isSubscriptionAccount(entry) &&
     (input.settings
       ? canAccountRun(entry, input.settings, input.projectId ?? null, {
           background: input.background,
         })
       : isAccountReady(entry)) &&
     (entry.driver === "claudeAgent"
-      ? accountUsageTier(entry, input.now, model) !== null
+      ? accountUsageTier(entry, input.now, model) === 0
       : !exhaustedUsageWindow(entry, input.now, model));
-  // As account switching does, an account takes the thread only when it lists the model and is not pay-per-use.
+  // A fallback can only take the thread on an included account that lists the model.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
     input.providers.some((entry) => {
-      if (isPayPerUseAccount(entry)) return false;
       const listed =
         entry.driver === driver ? resolveSelectableModel(driver, model, entry.models) : null;
       return listed !== null && usable(entry, listed);
@@ -645,8 +645,7 @@ export function resolveNewThreadModelSelection(input: {
     (entry) =>
       entry.driver === fallbackDriver &&
       entry.instanceId !== fallbackSelection.instanceId &&
-      entry.instanceId !== provider.instanceId &&
-      !isPayPerUseAccount(entry),
+      entry.instanceId !== provider.instanceId,
   );
   const orderedPeers = input.settings
     ? orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, peers)
@@ -2180,6 +2179,12 @@ export const isCodexCloudAccount = (provider: Pick<ServerProvider, "driver" | "a
   provider.driver === "codex" &&
   (provider.auth.type === "amazonBedrock" || provider.auth.type === "gcp");
 
+/** Neither Google API authentication mode offers a promo-only boundary. A model catalog
+ * cached under OAuth is not evidence that calls made with the current credentials are free. */
+export const isMeteredAntigravity = (provider: Pick<ServerProvider, "driver" | "auth">): boolean =>
+  provider.driver === "antigravity" &&
+  (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
+
 export const isPayPerUseAccount = (provider: ServerProvider): boolean =>
   provider.billingKind === "payPerUse";
 
@@ -2187,11 +2192,19 @@ export const hasUsableApiCredit = (provider: ServerProvider, now: number): boole
   provider.payPerUse !== undefined &&
   provider.payPerUse.enabled !== false &&
   provider.payPerUse.configurationError === undefined &&
+  provider.payPerUse.grantStopped !== true &&
+  provider.payPerUse.chargeStopped !== true &&
+  provider.payPerUse.unattested !== true &&
+  (provider.payPerUse.billingConfirmedUntil === undefined ||
+    Date.parse(provider.payPerUse.billingConfirmedUntil) > now) &&
+  !provider.payPerUse.unpricedUsage &&
+  provider.payPerUse.stopKind === undefined &&
   provider.payPerUse.balanceState === "available" &&
   Date.parse(provider.payPerUse.cycleEnd) > now;
 
 export const isSubscriptionAccount = (provider: ServerProvider): boolean =>
   !isPayPerUseAccount(provider) &&
+  !isMeteredAntigravity(provider) &&
   provider.auth.funding !== "metered" &&
   !isCodexCloudAccount(provider) &&
   (provider.auth.type === undefined || !METERED_AUTH_TYPES.has(provider.auth.type));

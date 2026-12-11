@@ -3,6 +3,7 @@ import { pipe } from "effect/Function";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { recoverAutoProbe } from "./autoProbe.ts";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -1228,7 +1229,7 @@ export const codexWorkspaceFunding = Effect.fn("CodexProvider.workspaceFunding")
       return "unknown" as const;
     return codexPlanFunding(limits.plan);
   },
-  Effect.catchCause(() => Effect.succeed("unknown" as const)),
+  Effect.catchCause(recoverAutoProbe("codex_workspace","unknown")),
 );
 
 function accountProbeStatus(

@@ -1094,7 +1094,8 @@ const make = Effect.gen(function* () {
                 assertProviderInstanceEnabled({
                   projectId: projection.thread.projectId,
                   commandId: command.commandId,
-                  instanceId: projection.thread.modelSelection.instanceId,
+                  instanceId: command.continuationAutoRoute?.selection.instanceId ?? projection.thread.modelSelection.instanceId,
+                  background: true,
                 }),
               ),
             );
@@ -1161,7 +1162,9 @@ const make = Effect.gen(function* () {
     if (message === undefined || command.importedNativeThread !== undefined) return command;
     if (command.modelSelection.quotaAwareAuto === true) {
       if (yield* hasReceipt(command.commandId)) return command;
-      if (!quotaRouting) return command;
+      if (!quotaRouting) return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+        commandId: command.commandId, detail: "Auto cannot verify funding without the quota router.",
+      });
       const selection = command.modelSelection;
       const binding = selection.quotaBinding;
       const scheduled = message.scheduledTaskId !== undefined;
@@ -1292,6 +1295,28 @@ const make = Effect.gen(function* () {
     const routing = accountRouting.value;
     if (command.type === "thread.create")
       return routeCreatedThread(routing, command, requestedAtMs);
+    if (command.type === "thread.metadata.update" && command.continuation !== undefined) {
+      return Effect.gen(function* () {
+        if (yield* hasReceipt(command.commandId)) return command;
+        const thread = yield* orchestrator.getThreadShell(command.threadId);
+        if (!thread || (!thread.modelSelection.quotaAwareAuto && thread.autoRouteOwnerRunId === undefined)) return command;
+        if (!quotaRouting) return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+          commandId: command.commandId, detail: "Auto cannot verify funding for the new workspace.",
+        });
+        const cwd = command.worktreePath === undefined ? thread.worktreePath : command.worktreePath;
+        const route = yield* quotaRouting.select({
+          requestId:command.commandId, requestedAtMs, projectId:thread.projectId,
+          requesterThreadId:thread.id, runtimeMode:thread.runtimeMode, background:true,
+          workClass: thread.delegatedFrom === undefined ? "interactive" : "delegated",
+          ...(cwd ? {cwd} : {}),
+          accepts: (provider) => !provider.supportedRuntimeModes?.length || provider.supportedRuntimeModes.includes(thread.runtimeMode),
+        }).pipe(Effect.mapError(cause=>new Orchestrator.OrchestratorAutoRouteUnavailableError({
+          commandId:command.commandId, detail:isQuotaRouteUnavailable(cause) ? cause.message : "Auto could not verify the new workspace.",
+        })));
+        return {...command, continuationAutoRoute:route,
+          ...(thread.latestRunId ? {continuationPreviousRunId:thread.latestRunId} : {})};
+      });
+    }
     if (
       (command.type !== "message.dispatch" && command.type !== "delegated_task.request") ||
       command.crossProviderFailoverFrom !== undefined
@@ -1393,19 +1418,11 @@ const make = Effect.gen(function* () {
               : thread.modelSelection,
           );
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
-          const movedByLimitRecovery =
-            command.type === "message.dispatch" &&
-            command.automaticContinuationOfRunId !== undefined &&
-            !modelSelectionsEqual(selection, owner);
-          if (movedByLimitRecovery) {
-            return {
-              ...command,
-              modelSelection: pinnedModelSelection(selection),
-              requestedModelSelection: autoRequest,
-            };
-          }
+          const recoveryTarget = command.type === "message.dispatch" &&
+            command.automaticContinuationOfRunId !== undefined && !modelSelectionsEqual(selection, owner)
+              ? pinnedModelSelection(selection) : undefined;
           const checked =
-            Object.hasOwn(routing, "routeStartedAuto") && routing.routeStartedAuto !== undefined
+            !recoveryTarget && Object.hasOwn(routing, "routeStartedAuto") && routing.routeStartedAuto !== undefined
               ? yield* routing.routeStartedAuto({
                   selection: owner,
                   projectId,
@@ -1413,8 +1430,8 @@ const make = Effect.gen(function* () {
                   background,
                   requesterThreadId: input.threadId,
                 })
-              : ({ kind: "stay", selection: owner } as const);
-          if (checked.kind !== "reroute") {
+              : ({ kind: "reroute" } as const);
+          if (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined) {
             return {
               ...command,
               modelSelection: pinnedModelSelection(checked.selection),
@@ -1433,9 +1450,15 @@ const make = Effect.gen(function* () {
                     !modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
                   ? input.selection.options
                   : undefined;
+            const proposed = recoveryTarget ?? (checked.kind === "reroute" ? undefined : checked.selection);
             const rerouted = yield* quotaRouting
               .select({
                 ...baseDestination,
+                ...(proposed ? {
+                  accepts: (provider, profile) =>
+                    baseDestination.accepts(provider, profile) &&
+                    profile.instanceId === proposed.instanceId && profile.model === proposed.model,
+                } : {}),
                 ...(rerouteOptions === undefined ? {} : { requiredOptions: rerouteOptions }),
               })
               .pipe(
@@ -1466,13 +1489,13 @@ const make = Effect.gen(function* () {
               };
             }
           }
-          return {
-            ...command,
-            modelSelection: owner,
-            requestedModelSelection: autoRequest,
-          };
+          return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+            commandId: command.commandId, detail: "Auto could not verify funding for this conversation. Retry to select a funded account.",
+          });
         }
-        if (!quotaRouting) return command;
+        if (!quotaRouting) return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+          commandId: command.commandId, detail: "Auto cannot verify funding without the quota router.",
+        });
         const autoRoute = yield* quotaRouting.select(destination).pipe(
           Effect.tapError((cause) =>
             isQuotaRouteUnavailable(cause)
@@ -1705,6 +1728,8 @@ const make = Effect.gen(function* () {
     }
     const run = dispatchRouted(sent, recorder, requestedAtMs);
     if (!quotaRouting) return yield* run;
+    if (sent.type === "thread.metadata.update" && sent.continuation !== undefined)
+      return yield* quotaRouting.withAdmission(run);
     if (
       sent.type !== "message.dispatch" &&
       sent.type !== "delegated_task.request" &&

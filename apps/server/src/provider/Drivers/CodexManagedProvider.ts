@@ -5,6 +5,7 @@ import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsage
 import type { CodexSettings } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { recoverAutoProbe } from "../autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -578,7 +579,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             ? funding
             : ("unknown" as const);
         }),
-        Effect.orElseSucceed(() => "unknown" as const),
+        Effect.catchCause(recoverAutoProbe("codex_managed","unknown")),
       ),
     orchestrationAdapter,
     textGeneration,

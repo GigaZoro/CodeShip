@@ -1105,6 +1105,8 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
+  /** This queued selection needs a matching Auto decision before it can start. */
+  queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
   /** Held by a restart, not a person: the thread's next completed run releases it. */
   queueHeldByRestart: Schema.optional(Schema.Boolean),
   /** Held by an update drain, not a person: released when drain clears or right after restart. */
@@ -5060,6 +5062,7 @@ type LaunchCommand =
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
+type MetadataUpdateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.metadata.update" }>;
 type QueuedRunEditCommand = Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>;
 type QueueResumeCommand = Extract<
   OrchestrationV2Command,
@@ -5074,10 +5077,16 @@ export type OrchestrationV2ServerCommand =
       OrchestrationV2Command,
       | LaunchCommand
       | ThreadCreateCommand
+      | MetadataUpdateCommand
       | QueuedRunEditCommand
       | QueueResumeCommand
       | RuntimeRequestRespondCommand
     >
+  | (MetadataUpdateCommand & {
+      /** Only server admission can supply funding evidence for a worktree handoff. */
+      readonly continuationAutoRoute?: AutoRouteDecision;
+      readonly continuationPreviousRunId?: RunId;
+    })
   | (QueuedRunEditCommand & {
       /** Server-only: who wrote the new words, which the message then records as its own. */
       readonly editedBy?: {

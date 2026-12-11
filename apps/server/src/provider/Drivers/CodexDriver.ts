@@ -7,6 +7,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Signature from "effect/crypto/Signature";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { recoverAutoProbe } from "../autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -601,7 +602,7 @@ export const CodexDriver: ProviderDriver<
         openClientIn(effectiveConfig.homePath, input.cwd).pipe(
           Effect.flatMap((client) => codexWorkspaceFunding(client, input, processEnv)),
           Effect.scoped,
-          Effect.catchCause(() => Effect.succeed("unknown" as const)),
+          Effect.catchCause(recoverAutoProbe("codex_client","unknown")),
         ),
       snapshotForCwd,
       consumeResetCredit,

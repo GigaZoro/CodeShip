@@ -72,6 +72,15 @@ export const ServerProviderApiCredit = Schema.Struct({
   unpricedUsage: Schema.Boolean,
   /** CodeShip stopped the account at its grant cap, whatever Anthropic would still accept. */
   grantStopped: Schema.optional(Schema.Literal(true)),
+  /** Persistent charge lock. Neither a credit check nor a cycle rollover can release it. */
+  chargeStopped: Schema.optionalKey(Schema.Literal(true)),
+  /** No valid local confirmation for this grant, credential and cycle. */
+  unattested: Schema.optionalKey(Schema.Literal(true)),
+  billingConfirmedUntil: Schema.optionalKey(IsoDateTime),
+  /** Why the metered account is stopped, independent of the plan login. */
+  stopKind: Schema.optionalKey(Schema.Literals([
+    "grant_reached", "provider_refused", "missing_usage", "pricing_unavailable", "meter_fault", "charge_reported",
+  ])),
   /** Whether included API credits are enabled on this account; omitted means enabled. */
   enabled: Schema.optional(Schema.Boolean),
   /** Non-fatal configuration error for attached API credits; the subscription plan still runs. */

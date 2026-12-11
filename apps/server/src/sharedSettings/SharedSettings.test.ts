@@ -1409,9 +1409,6 @@ it.effect(
           displayName: "Claude - Work",
           sharedWithMachines: true,
           config: {
-            apiCreditsEnabled: true,
-            apiCreditGrantUsd: 0,
-            apiCreditCycleEnd: "",
             customModels: ["claude-opus-5-5"],
             autoCompactWindow: "400000",
             idleCompaction: "off",
@@ -1421,9 +1418,6 @@ it.effect(
           driver: CLAUDE,
           sharedWithMachines: false,
           config: {
-            apiCreditsEnabled: true,
-            apiCreditGrantUsd: 0,
-            apiCreditCycleEnd: "",
             customModels: [],
             autoCompactWindow: "250000",
             idleCompaction: "default",

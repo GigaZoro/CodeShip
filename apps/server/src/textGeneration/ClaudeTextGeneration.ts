@@ -1,6 +1,5 @@
 import { TextGenerationError } from "@t3tools/contracts/git";
 import type { ClaudeSettings } from "@t3tools/contracts/settings";
-import { TokenPricing } from "../usage/TokenPricing.ts";
 import {
   claudeProjectConfigRoot,
   claudeSettingSources,
@@ -19,6 +18,7 @@ import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { deepMerge } from "@t3tools/shared/Struct";
 
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { ApiCreditBalance, resolveClaudeUseApiCredits } from "../provider/ApiCreditBalance.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import {
@@ -338,7 +338,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
   > {
     const reportUsage = yield* TextGenerationUsageSink;
     const balances = yield* Effect.serviceOption(ApiCreditBalance);
-    const pricing = yield* Effect.serviceOption(TokenPricing);
     const paid = yield* resolveClaudeUseApiCredits({
       instanceId: modelSelection.instanceId,
       settings: claudeSettings,
@@ -352,14 +351,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         operation,
         detail: "API balance tracking is unavailable.",
       });
-    if (paid && Option.isSome(balances))
-      yield* balances.value
-        .assertAvailable(modelSelection.instanceId)
-        .pipe(
-          Effect.mapError(
-            (cause) => new TextGenerationError({ operation, detail: cause.message, cause }),
-          ),
-        );
     const turnEnvironment =
       paid === (claudeSettings.billingKind === "payPerUse")
         ? claudeEnvironment
@@ -531,14 +522,19 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         forceKillAfter: "1 second",
       });
 
-      const child = yield* commandSpawner
-        .spawn(command)
-        .pipe(
+      // Reserve only after local policy, argument and input checks. Every retry has its own
+      // receipt. Interruption after a successful spawn leaves it unknown until a real cycle reset.
+      const finish = paid && Option.isSome(balances)
+          ? yield* balances.value.beginCheck(modelSelection.instanceId, "text_generation", settingsSecretLiteral(claudeSettings.apiKey)).pipe(
+              Effect.mapError((cause) => new TextGenerationError({ operation, detail: cause.message, cause })),
+            )
+          : undefined;
+      const child = yield* commandSpawner.spawn(command).pipe(
+          Effect.tapError(() => finish ? finish("not_sent") : Effect.void),
           Effect.mapError((cause) =>
             normalizeCliError("claude", operation, cause, "Failed to spawn Claude CLI process"),
           ),
         );
-
       started = true;
       const [stdout, stderr, exitCode] = yield* Effect.all(
         [
@@ -555,7 +551,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
 
       // stream-json prints one message per line and ends with the result message.
       const normalizedStdout = streamJson ? (stdout.trim().split("\n").at(-1) ?? "") : stdout;
-      if (paid && Option.isSome(balances)) {
+      if (finish && Option.isSome(balances)) {
         const output = Option.getOrUndefined(decodeJsonOption(normalizedStdout));
         const messages: ReadonlyArray<unknown> = Array.isArray(output) ? output : [output];
         const result = messages.findLast(
@@ -565,30 +561,21 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           result !== null && typeof result === "object" && "modelUsage" in result
             ? Option.getOrUndefined(decodeModelUsage(result.modelUsage))
             : undefined;
-        const costs =
-          modelUsage && Option.isSome(pricing)
-            ? yield* pricing.value
-                .priceTokens(
-                  Object.entries(modelUsage).map(([model, tokens]) => ({
-                    model,
-                    totals: {
-                      uncachedInputTokens: tokens.inputTokens,
-                      outputTokens: tokens.outputTokens,
-                      cachedInputTokens: tokens.cacheReadInputTokens,
-                      cacheCreationTokens: tokens.cacheCreationInputTokens,
-                      reasoningTokens: 0,
-                    },
-                  })),
-                )
-                .pipe(Effect.orElseSucceed(() => []))
-            : [];
-        const cost =
-          costs.length > 0 && costs.every((value) => value !== null)
-            ? costs.reduce<number>((sum, value) => sum + (value ?? 0), 0)
-            : null;
-        // Claude rejects an unknown flag before it calls the model, so that run costs nothing.
-        const rejectedFlag = result === undefined && /^error: unknown option '/m.test(stderr);
-        if (!rejectedFlag) yield* balances.value.recordCheckSpend(modelSelection.instanceId, cost);
+        // An unsupported CLI flag is rejected before any model call. All other missing
+        // token reports remain unknown, even when stdout or a reported dollar total exists.
+        const rejectedFlag = exitCode !== 0 && !stdout.trim() && result === undefined && optionalFlags.some((flag) =>
+          stderr.split(/\r?\n/).some((line) => line.trim() === `error: unknown option '${flag}'`),
+        );
+        yield* finish(rejectedFlag ? "not_sent" : Object.entries(modelUsage ?? {}).map(([model, tokens]) => ({
+          model,
+          totals: {
+            uncachedInputTokens: tokens.inputTokens,
+            outputTokens: tokens.outputTokens,
+            cachedInputTokens: tokens.cacheReadInputTokens,
+            cacheCreationTokens: tokens.cacheCreationInputTokens,
+            reasoningTokens: 0,
+          },
+        })));
         if (
           exitCode === 0 &&
           result !== null &&
@@ -653,11 +640,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
               }),
             ),
           ),
-      ),
-      Effect.onInterrupt(() =>
-        paid && Option.isSome(balances)
-          ? balances.value.recordCheckSpend(modelSelection.instanceId, null)
-          : Effect.void,
       ),
       Effect.scoped,
       Effect.timeoutOption(investigate?.timeoutMs ?? CLAUDE_TIMEOUT_MS),

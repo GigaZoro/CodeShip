@@ -16,7 +16,7 @@ import {
   ServerSettingsError,
 } from "@t3tools/contracts/settings";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
-import { layerNoSpend } from "./ApiCreditBalance.testkit.ts";
+import { layerNoSpend, legacyCheckSpend } from "./ApiCreditBalance.testkit.ts";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -35,6 +35,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
@@ -1702,7 +1703,7 @@ it.layer(
             grantUsd: 200,
             cycleEnd: "2026-12-26T00:00:00Z",
           });
-          yield* balance.recordCheckSpend(livePlanId, 12.5);
+          yield* legacyCheckSpend(livePlanId, 12.5);
           yield* Effect.gen(function* () {
             const registry = yield* ProviderRegistry.ProviderRegistry;
             const providers = yield* registry.getProviders;
@@ -3606,9 +3607,12 @@ it.layer(
               bindUsageLimits: Effect.succeed(() => Effect.void),
               refreshAfterRedemption: Effect.die("unused"),
             },
-            fundingForWorkspace: () => Effect.succeed("included"),
+            fundingForWorkspace: ({cwd}) => cwd === "/fault"
+              ? Effect.die(new Error("sensitive-provider-error"))
+              : Effect.succeed("included"),
             autoCatalogForCwd: (cwd) =>
               Effect.gen(function* () {
+                if (cwd === "/timeout") return yield* Effect.die(new Cause.TimeoutError("sensitive-provider-error"));
                 yield* Ref.update(catalogReads, (count) => count + 1);
                 yield* Deferred.succeed(catalogStarted, undefined);
                 yield* Deferred.await(releaseCatalog);
@@ -3701,6 +3705,18 @@ it.layer(
             assert.isNull(yield* lookup("/different-login", true));
             assert.equal((yield* registry.getProviders)[0]?.models[0]?.slug, "workspace-model");
             const input = { provider: current, cwd: "/workspace", model: "workspace-model" };
+            const logs: unknown[] = [];
+            const logger = Logger.make<unknown,void>(({message})=>{logs.push(message)});
+            yield* Effect.gen(function*(){
+              assert.isNull(yield* lookup("/timeout",false));
+              assert.equal(yield* registry.fundingForWorkspace!({...input,cwd:"/fault"}), "unknown");
+            }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting:false })));
+            const output = JSON.stringify(logs);
+            assert.include(output, "auto_catalog");
+            assert.include(output, "timeout");
+            assert.include(output, "workspace_funding");
+            assert.include(output, "defect");
+            assert.notInclude(output, "sensitive-provider-error");
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
             assert.strictEqual(yield* registry.fundingForWorkspace!(input), "included");
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "included");

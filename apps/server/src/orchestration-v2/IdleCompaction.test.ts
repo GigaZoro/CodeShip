@@ -22,6 +22,7 @@ import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSettings from "../serverSettings.ts";
+import {ThreadManagementService} from "./ThreadManagementService.ts";
 import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -306,6 +307,7 @@ describe("IdleCompactionService", () => {
               occurredAt: at(),
               payload: data.runs[0]!,
             }),
+          }), Layer.mock(ThreadManagementService)({
             dispatch: (command) =>
               Effect.sync(() => {
                 dispatched.push(command);
@@ -415,6 +417,7 @@ describe("IdleCompactionService", () => {
           streamDomainEvents: Stream.make(completed(laterRun), completed(earlierRun)).pipe(
             Stream.ensuring(Deferred.succeed(streamDone, undefined)),
           ),
+        }), Layer.mock(ThreadManagementService)({
           dispatch: (command) =>
             Effect.sync(() => {
               dispatched.push(command.commandId);

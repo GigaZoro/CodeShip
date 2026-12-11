@@ -30,7 +30,8 @@ import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { isProviderInstanceBackgroundAllowed } from "@t3tools/contracts/settings";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { AccountRouting, creditRefusalMessage } from "./AccountRouting.ts";
-import { ownedQuotaRoute, readQuotaCoordinatorBrief } from "./autoCoordinatorAccount.ts";
+import { readQuotaCoordinatorBrief } from "./autoCoordinatorAccount.ts";
+import { matchingAutoRoute } from "./autoRouteProof.ts";
 import {
   AutoQuotaFundingUnverified,
   verifyInitializedAutoRoute,
@@ -2876,16 +2877,29 @@ export const layer: Layer.Layer<
             );
 
       const startAttempt = Effect.fn("ProviderTurnStartService.startAttempt")(function* () {
-        const quotaOwnerRoute = ownedQuotaRoute(
+        const expectedRoute = matchingAutoRoute(
           projection.thread.autoRouteOwnerRunId,
           activeRun,
           projection.runs,
         );
-        const expectedRoute =
-          activeRun.autoRoute !== undefined &&
-          modelSelectionsEqual(activeRun.autoRoute.selection, activeRun.modelSelection)
-            ? activeRun.autoRoute
-            : quotaOwnerRoute;
+        const automatic = activeRun.autoRoute !== undefined || run.autoRoute !== undefined ||
+          projection.thread.autoRouteOwnerRunId !== undefined ||
+          projection.thread.modelSelection.quotaAwareAuto === true;
+        if (automatic && (expectedRoute === null || expectedRoute.selection.instanceId !== activeRun.providerInstanceId)) {
+          const refusal = new AutoQuotaFundingUnverified({
+            message: "Auto could not verify funding for this account and model. Retry to select a funded account.",
+          });
+          yield* Effect.logWarning("orchestration-v2.auto-route-proof-missing", {
+            runId, reason: refusal._tag,
+          });
+          yield* settleRunBeforeStart({
+            signal: "auto-quota-funding-unverified", status: "failed", now: yield* DateTime.now,
+            providerInstanceId: run.providerInstanceId, itemProviderThreadId: providerThread.id,
+            item: {type: "error", title: "Auto funding could not be verified",
+              failure: makeProviderFailure({class: "validation_error", code: "auto_quota_funding_unverified", message: refusal.message})},
+          });
+          return {_tag:"stop" as const};
+        }
         const expectedExecutionProfile =
           expectedRoute === null
             ? {}
@@ -3314,7 +3328,7 @@ export const layer: Layer.Layer<
           .join("\n\n");
         // Every top-level Auto turn carries the brief; adapters also restore it after native compaction.
         const autoBriefed =
-          quotaOwnerRoute !== null &&
+          expectedRoute !== null &&
           !goalCommand &&
           !userText.trimStart().startsWith("/") &&
           isListedThreadLineage(projection.thread.lineage) &&

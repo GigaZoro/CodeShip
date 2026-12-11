@@ -493,6 +493,18 @@ const lockingNewWorktrees = (
 
 it.effect.each([
   { name: "an added account", accounts: { [WORK]: { autoCompactWindow: "300000" } } },
+  ...[false, true].flatMap((allMachines) =>
+    Object.entries({
+      apiCreditsEnabled: true,
+      apiCreditGrantUsd: 500,
+      apiCreditCycleEnd: "2099-12-31T00:00:00Z",
+      noCardAutoReloadConfirmed: true,
+    }).map(([field, value]) => ({
+      name: `a protected billing field ${field} (allMachines=${allMachines})`,
+      accounts: { [WORK]: { [field]: value, autoCompactWindow: "300000" } },
+      allMachines, refused: `cannot set ${field}`,
+    })),
+  ),
   {
     name: "an added account on every machine",
     accounts: { [WORK]: { autoCompactWindow: "300000" } },

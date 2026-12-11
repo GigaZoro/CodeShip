@@ -317,6 +317,7 @@ function otherAccountSearch<Input extends AccountRoutingContext & McpSignIns>(
   return {
     ...input,
     background: true,
+    funding: "recovery" as const,
     driver: current.driver,
     projectId: thread.projectId,
     model: thread.modelSelection.model,
@@ -414,13 +415,13 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
       candidateReasons.set(id, reason);
     }
   };
+  const autoThread = isAutoThread(input.thread);
   const sameProvider =
-    search === null
+    search === null || autoThread
       ? undefined
       : accountsWithRoom(search, observe).find(
           (account) => account.instanceId !== search.exceptInstanceId,
         );
-  const autoThread = isAutoThread(input.thread);
   const scheduledFallbacks = scheduledFallbacksFor(input.thread);
   const target: ModelSelection | undefined =
     search === null
@@ -436,9 +437,9 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
                 : { runtimeMode: input.thread.runtimeMode }),
               ...(scheduledFallbacks === undefined
                 ? {}
-                : { fallbackModelSelections: scheduledFallbacks }),
+                : { fallbackModelSelections: scheduledFallbacks, scheduled: true }),
             },
-            sameProvider,
+            observe,
           )
         : scheduledFallbacks !== undefined
           ? scheduledFallbackFailoverTarget(

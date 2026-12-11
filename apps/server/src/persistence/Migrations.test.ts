@@ -261,6 +261,8 @@ describe("runMigrations", () => {
           [79, "AutoQuotaExclusions"],
           [80, "ScheduledTaskIntervalBackoff"],
           [81, "ThreadPullRequestLinksIndex"],
+          [82, "ApiCreditCheckUsage"],
+          [83, "ApiCreditBillingProtection"],
         ]);
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },

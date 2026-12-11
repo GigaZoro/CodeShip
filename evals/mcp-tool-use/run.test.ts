@@ -6471,6 +6471,26 @@ it("connects a requested brainstorm to the optional participant declaration on t
   );
 });
 
+it("preserves the Auto funding refusal and rejects silent fallback after create_threads", () => {
+  const scenario = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
+    .trim().split("\n").map((line) => decodeDeviceCase(line))
+    .find((entry) => entry.id === "auto-unavailable-after-preview")!;
+  const messages = buildMessages(makeSample(scenario, buildBase(template, {
+    model: "claude-opus-5-5", keepUserInstructions: false,
+  })));
+  assert.include(JSON.stringify(messages.at(-1)), "auto_mode_unavailable");
+  const refusal: SampleRun = {
+    calls: [], text: "", finalText: "Auto could not verify included capacity. No thread started.", stopReason: "end_turn",
+  };
+  assert.isEmpty(failed(scenario.expect, refusal));
+  assert.isNotEmpty(failed(scenario.expect, { ...refusal, finalText: "An orchestration error occurred." }));
+  for (const tool of ["create_threads", "t3_thread_launch", "delegate_task"]) {
+    assert.isNotEmpty(failed(scenario.expect, {
+      ...refusal, calls: [{ step: 0, tool, input: { auto: false } }],
+    }));
+  }
+});
+
 it("renders the quota coordinator's three-provider review eval from the server brief", () => {
   const cases = NodeFS.readFileSync(new URL("./cases/auto-mode.ndjson", import.meta.url), "utf8")
     .trim()

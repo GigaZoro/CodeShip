@@ -9678,6 +9678,12 @@ describe("OrchestratorMcpService provider resolution", () => {
         const parentWithoutCatalog = { ...inherited, model: "other-model" };
         const cases = [
           {
+            name: "untargeted delegation from an Auto parent keeps Auto",
+            parent: { ...inherited, quotaAwareAuto: true },
+            target: {},
+            expected: { ...inherited, quotaAwareAuto: true },
+          },
+          {
             name: "partial override",
             target: { options: override },
             expected: { ...inherited, options: [...override, inherited.options[1]] },
@@ -10620,7 +10626,7 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   // Auto would pick the child's provider, account and options again, so a child that names any of them runs as named.
-  it.effect("runs a child of an Auto parent as its target names, and on Auto only when asked", () =>
+  it.effect("inherits Auto unless the child names a target or explicitly disables Auto", () =>
     Effect.gen(function* () {
       const claudeInstanceId = ProviderInstanceId.make("claude_work");
       const commands: Array<{ readonly modelSelection?: unknown }> = [];
@@ -10732,8 +10738,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.deepEqual(
           commands.map((command) => command.modelSelection),
           [
-            // A parent with no Auto route of its own hands its child the account it shows.
-            { instanceId: claudeInstanceId, model: "claude-opus" },
+            { instanceId: claudeInstanceId, model: "claude-opus", quotaAwareAuto:true },
             {
               instanceId: claudeInstanceId,
               model: "claude-opus",
@@ -11770,6 +11775,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         const claudeInstanceId = ProviderInstanceId.make("claude_work");
         const created: Array<ModelSelection> = [];
         let routeReady = true;
+        let loseRouteOnDispatch = false;
+        let inheritAuto = false;
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -11792,14 +11799,17 @@ describe("OrchestratorMcpService provider resolution", () => {
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
-                  ? parentProjection([])
+                  ? parentProjection([], inheritAuto ? { instanceId: codexInstanceId, model: "gpt-5.4", quotaAwareAuto: true } : undefined)
                   : ({
                       ...childProjection,
                       thread: { ...childProjection.thread, modelSelection: created.at(-1) },
                     } as unknown as OrchestrationV2ThreadProjection),
               ),
-            dispatch: (command) =>
-              Effect.sync(() => {
+            dispatch: (command) => loseRouteOnDispatch
+              ? Effect.fail(new Orchestrator.OrchestratorAutoRouteUnavailableError({
+                commandId: command.commandId, detail: "No funded seat after preview."
+              }))
+              : Effect.sync(() => {
                 if (command.type === "thread.create") created.push(command.modelSelection);
                 return { sequence: 1, storedEvents: [] } as never;
               }),
@@ -11855,6 +11865,17 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           assert.strictEqual(created.at(-1)?.quotaAwareAuto, true);
           assert.deepEqual(created.at(-1)?.options, options);
+          inheritAuto = true;
+          yield* service.createThreads(scope, { threads:[{}], clientRequestId:"inherit-parent-auto" });
+          assert.strictEqual(created.at(-1)?.quotaAwareAuto, true);
+          inheritAuto = false;
+          loseRouteOnDispatch = true;
+          const refused = yield* service.createThreads(scope, {
+            threads:[{auto:true, prompt:"Start with verified funding"}], clientRequestId:"lost-after-preview",
+          }).pipe(Effect.flip);
+          assert.equal(refused.code, "auto_mode_unavailable");
+          assert.include(refused.message, "No funded seat after preview.");
+          loseRouteOnDispatch = false;
           routeReady = false;
           const count = created.length;
           const unroutable = yield* service

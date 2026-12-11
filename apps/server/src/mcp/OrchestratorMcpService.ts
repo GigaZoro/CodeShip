@@ -2743,16 +2743,18 @@ const make = Effect.gen(function* () {
           ...(heldOptions ? { options: heldOptions } : {}),
         },
       );
+    const inheritsAuto = namesNothing && inheritedSelection.quotaAwareAuto === true && input.auto !== false;
     const options =
       namedOptions === undefined &&
       coordinatorOptions &&
-      !(namesNothing && inheritedSelection.quotaAwareAuto === true && input.auto !== false)
+      !inheritsAuto
         ? withRoleEffort({ role: input.role, descriptors, options: merged })
         : merged;
     return {
       modelSelection: {
         instanceId,
         model,
+        ...(inheritsAuto ? {quotaAwareAuto:true} : {}),
         ...(options === undefined ? {} : { options }),
       },
       supportedRuntimeModes: provider.supportedRuntimeModes,
@@ -6287,10 +6289,12 @@ const make = Effect.gen(function* () {
                   })
                   .pipe(
                     Effect.mapError((error) =>
-                      failure(
-                        "orchestration_error",
-                        `Unable to create thread ${index + 1}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                      ),
+                      error._tag === "OrchestratorAutoRouteUnavailableError"
+                        ? failure("auto_mode_unavailable", `Thread ${index + 1}: ${error.detail}`)
+                        : failure(
+                            "orchestration_error",
+                            `Unable to create thread ${index + 1}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                          ),
                     ),
                   );
                 // A receipt can appear after target resolution; use the committed thread's selection.

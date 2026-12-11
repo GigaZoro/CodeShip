@@ -150,6 +150,7 @@ const layerDispatchChokepointTest =
     options: {
       /** The thread already ran, so Auto keeps it on the account it last ran on. */
       readonly started?: boolean;
+      readonly autoRouteOwnerRunId?: RunId;
       readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
       readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
       readonly accountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
@@ -177,6 +178,7 @@ const layerDispatchChokepointTest =
           ? RunId.make("last-auto-run")
           : null,
       latestRunModelSelection: options.latestRunModelSelection,
+      ...(options.autoRouteOwnerRunId ? {autoRouteOwnerRunId: options.autoRouteOwnerRunId} : {}),
       deletedAt: null,
       modelSelection,
     };
@@ -1053,11 +1055,12 @@ it.effect.each([
 });
 
 it.effect(
-  "a started Auto thread stays on the account it last ran on until limit recovery moves it",
+  "a started Auto thread keeps its verified owner and rechecks an account switch and worktree handoff",
   () => {
     const codexWork = ProviderInstanceId.make("codex_work");
     const codexSpare = ProviderInstanceId.make("codex_spare");
     const ranOn = { instanceId: codexSpare, model: "test", quotaAwareAuto: true };
+    const destinations: Array<string | undefined> = [];
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     const layerTest = layerDispatchChokepointTest(
       ServerSettings.layerTest({
@@ -1070,11 +1073,21 @@ it.effect(
         started: true,
         modelSelection: { ...ranOn, instanceId: codexWork },
         latestRunModelSelection: ranOn,
+        autoRouteOwnerRunId: RunId.make("run:thread-management:started"),
         quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
           withAdmission: (effect) => effect,
-          select: () => Effect.die("a started thread is not routed again"),
+          select: (input) => {
+            destinations.push(input.cwd);
+            return Effect.succeed({
+              version:1, selection:{instanceId:codexWork,model:"test"},
+              driver:ProviderDriverKind.make("codex"),entitlement:"codex-plan",
+              decidedAt:"2026-12-08T12:00:00Z", workClass:"interactive", reason:"only_available",
+              alternative:null,observedAt:null,resetsAt:null,inventory:"measured",
+            });
+          },
         }),
         accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          routeStartedAuto: () => Effect.succeed({ kind:"stay", selection:{instanceId:codexSpare,model:"test"} }),
           accountsWithRoom: () => Effect.succeed([]),
           scheduledRunBlock: () => Effect.succeed(null),
           releaseAllowedHolds: Effect.succeed(false),
@@ -1129,6 +1142,15 @@ it.effect(
               .requestedModelSelection?.quotaAwareAuto,
         ),
       ).toEqual([true, true]);
+      expect(dispatched[1]).toMatchObject({autoRoute:{selection:{instanceId:codexWork,model:"test"}}});
+      expect(destinations).toHaveLength(1);
+      yield* threads.dispatch({
+        type:"thread.metadata.update", commandId:CommandId.make("command:thread-management:reroute-handoff"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"), worktreePath:"/handoff-workspace",
+        continuation:{messageId:MessageId.make("message:thread-management:handoff"),text:"Continue."},
+      });
+      expect(destinations.at(-1)).toBe("/handoff-workspace");
+      expect(dispatched[2]).toMatchObject({continuationAutoRoute:{selection:{instanceId:codexWork}}});
     }).pipe(Effect.provide(layerTest));
   },
 );
@@ -2944,10 +2966,17 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
       providerInstances: { [instanceId]: { driver: "codex", enabled: true } },
     }),
     {
-      latestRunModelSelection: { instanceId, model: "previous-auto" },
-      accountRouting: Layer.mock(AccountRouting.AccountRouting)({}),
+      latestRunModelSelection: {instanceId,model:"previous-auto"},
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        routeStartedAuto: () => Effect.succeed({kind:"stay",selection:{instanceId,model:"test"}}),
+      }),
       quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
         withAdmission: (effect) => effect,
+        select: () => Effect.succeed({
+          version:1,selection:{instanceId,model:"test"},driver:ProviderDriverKind.make("codex"),
+          workClass:"interactive",reason:"only_available", entitlement:"codex-plan",
+          decidedAt:"2026-12-08T12:00:00Z",alternative:null,resetsAt:null,observedAt:null,inventory:"measured",
+        }),
       }),
     },
   )(dispatched);
@@ -2965,7 +2994,7 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
       createdBy: "user",
       creationSource: "web",
     });
-    expect(dispatched.at(-1)).toMatchObject({ modelSelection: { instanceId, model: "test" } });
+    expect(dispatched.at(-1)).toMatchObject({modelSelection:{instanceId, model:"test"}, autoRoute:{selection:{instanceId,model:"test"}}});
   }).pipe(Effect.provide(layer));
 });
 

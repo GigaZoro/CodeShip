@@ -1063,7 +1063,7 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
           ApiCreditBalance.ApiCreditSpend,
           Effect.gen(function* () {
             const usage = yield* UsageService.UsageService;
-            return { readAccountSpend: usage.readAccountSpend };
+            return { readAccountSpend: usage.readAccountSpend, priceTokens: usage.priceTokens };
           }),
         ),
       ),

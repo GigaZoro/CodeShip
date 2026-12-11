@@ -9,7 +9,6 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as UsageService from "../usage/UsageService.ts";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
 import { layerWithSpend } from "./ApiCreditBalance.testkit.ts";
 import * as ApiCreditRecovery from "./ApiCreditRecovery.ts";
@@ -44,7 +43,22 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
     const response = yield* Ref.make({ status: 429, code: "rate_limit_exceeded" });
     const spend = yield* Ref.make(0);
     const balances = yield* ApiCreditBalance.make.pipe(
-      Effect.provide(layerWithSpend(Ref.get(spend))),
+      Effect.provide(layerWithSpend(Ref.get(spend), undefined, (items) =>
+                  Effect.sync(() => {
+                    assert.deepStrictEqual(items, [
+                      {
+                        model: "claude-haiku-4-5-20251001",
+                        totals: {
+                          uncachedInputTokens: 2,
+                          cachedInputTokens: 0,
+                          cacheCreationTokens: 0,
+                          outputTokens: 1,
+                          reasoningTokens: 0,
+                        },
+                      },
+                    ]);
+                    return [0.00001];
+                  }))),
     );
 
     yield* Effect.gen(function* () {
@@ -76,6 +90,12 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
       yield* recovery.check(instanceId).pipe(Effect.flip);
       assert.equal(yield* Ref.get(requests), 0);
       yield* Ref.set(providers, [planWithReset("2026-12-10T00:00:00.000Z"), api]);
+      const unsafe = yield* recovery.check(instanceId).pipe(Effect.flip);
+      assert.include(unsafe.detail, "Confirm");
+      assert.equal(yield* Ref.get(requests), 0);
+      yield* recovery.confirmBilling({
+        instanceId, confirmedNoAutoReload: true, confirmedUntil: "2026-11-29T12:00:00.000Z",
+      });
       yield* recovery.check(instanceId).pipe(Effect.flip);
       assert.equal((yield* balances.snapshot(instanceId))?.balanceState, "exhausted");
       yield* Ref.set(response, { status: 400, code: "invalid_request_error" });
@@ -94,6 +114,15 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
       const stopped = yield* recovery.check(instanceId).pipe(Effect.flip);
       assert.equal(stopped.detail, ApiCreditBalance.API_CREDIT_GRANT_USED_REASON);
       assert.equal(yield* Ref.get(requests), 3);
+      // A stale enabled registry entry is not consent to retry a reported charge.
+      yield* Ref.set(spend, 0);
+      yield* balances.recordFailure(instanceId, "claudeAgent", {
+        type: "billing_error", message: "Auto-reload charged your card.",
+      });
+      const charged = yield* recovery.check(instanceId).pipe(Effect.flip);
+      assert.equal(charged.detail, ApiCreditBalance.API_CREDIT_CHARGE_REASON);
+      assert.equal(yield* Ref.get(requests), 3);
+      assert.equal((yield* balances.snapshot(instanceId))?.balanceState, "exhausted");
     }).pipe(
       Effect.provide(
         ApiCreditRecovery.layer.pipe(
@@ -102,25 +131,6 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
               Layer.succeed(ApiCreditBalance.ApiCreditBalance, balances),
               Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Ref.get(providers) }),
               Layer.mock(SecretResolver.SecretResolver)({}),
-              Layer.mock(UsageService.UsageService)({
-                clientSettingsKey: () => "test-settings",
-                priceTokens: (items) =>
-                  Effect.sync(() => {
-                    assert.deepStrictEqual(items, [
-                      {
-                        model: "claude-haiku-4-5-20251001",
-                        totals: {
-                          uncachedInputTokens: 2,
-                          cachedInputTokens: 0,
-                          cacheCreationTokens: 0,
-                          outputTokens: 1,
-                          reasoningTokens: 0,
-                        },
-                      },
-                    ]);
-                    return [0.00001];
-                  }),
-              }),
               ServerSettings.layerTest({
                 providerInstances: {
                   [instanceId]: {

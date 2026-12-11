@@ -102,6 +102,28 @@ describe("new thread model fallback", () => {
     providers: [limited, available],
     now,
   };
+  it.each(["gemini-api-key", "agent-platform"] as const)(
+    "never chooses a %s fallback, even if the previous login had included capacity",
+    (type) => {
+      const gemini = { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" };
+      const account = provider({
+        instanceId: gemini.instanceId, driver: ProviderDriverKind.make("antigravity"),
+        models: listing(gemini.model), auth: { status: "authenticated", type, funding: "included" },
+      });
+      const candidate = { ...defaults, fallbackSelection: gemini, providers: [limited, account] };
+      expect(resolveNewThreadModelSelection(candidate).selection).toEqual(selection);
+      const peer = { ...account, instanceId: ProviderInstanceId.make("gemini_peer") };
+      expect(resolveNewThreadModelSelection({ ...candidate, providers: [limited, { ...account, enabled: false }, peer] }).selection).toEqual(selection);
+      const included = { ...peer, auth: { ...peer.auth, type: "oauth-personal" } };
+      expect(resolveNewThreadModelSelection({ ...candidate, providers: [limited, account, included] }).selection).toEqual(
+        { ...gemini, instanceId: included.instanceId },
+      );
+    },
+  );
+  it("does not move a new thread to a Claude fallback with paid extra usage only", () => {
+    const paid = { ...available, usageLimits: { ...limited.usageLimits!, credits: { unlimited: false, balance: "50", currency: "USD" } } };
+    expect(resolveNewThreadModelSelection({ ...defaults, providers: [limited, paid] }).selection).toEqual(selection);
+  });
   it.each(["available", "exhausted"] as const)(
     "never uses pay-per-use as failover for a limited plan default when API credit is %s, while keeping an explicit pay-per-use default until exhausted",
     (balanceState) => {

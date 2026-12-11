@@ -19,6 +19,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import { recoverAutoProbe } from "./autoProbe.ts";
 import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -713,7 +714,7 @@ export const layer = Layer.effect(
             return {
               ...provider,
               ...(payPerUse
-                ? { payPerUse: { ...payPerUse, enabled: value.apiCreditsEnabled } }
+                ? { payPerUse: { ...payPerUse, enabled: value.apiCreditsEnabled && !payPerUse.unattested && !payPerUse.chargeStopped } }
                 : {}),
             };
           }
@@ -775,7 +776,9 @@ export const layer = Layer.effect(
                 cycleEnd: value.apiCreditCycleEnd,
               });
               const payPerUse = yield* apiCredit.value.snapshot(provider.instanceId);
-              return { ...provider, ...(payPerUse ? { payPerUse } : {}) };
+              return { ...provider, ...(payPerUse ? { payPerUse: {
+                ...payPerUse, enabled: provider.enabled && !payPerUse.unattested && !payPerUse.chargeStopped,
+              } } : {}) };
             }
           }
           const { payPerUse: _payPerUse, ...withoutCredit } = provider;
@@ -1951,9 +1954,7 @@ export const layer = Layer.effect(
           yield* Effect.gen(function* () {
             const scoped = yield* readCatalog.call(instance, cwd).pipe(
               Effect.timeout("8 seconds"),
-              Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
-              ),
+              Effect.catchCause(recoverAutoProbe("auto_catalog",null)),
             );
             const active = yield* instanceRegistry.getInstance(provider.instanceId);
             const at = DateTime.toEpochMillis(yield* DateTime.now);
@@ -2034,9 +2035,7 @@ export const layer = Layer.effect(
           const fresh = yield* source.refresh.pipe(
             Effect.flatMap((row) => correlateSnapshotWithSource(source, row)),
             Effect.timeout("8 seconds"),
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
-            ),
+            Effect.catchCause(recoverAutoProbe("active_account",null)),
           );
           if (fresh === null || instance !== (yield* instanceRegistry.getInstance(id))) return null;
           const observed = fresh;
@@ -2054,9 +2053,7 @@ export const layer = Layer.effect(
           if (!fingerprint) return false;
           const confirmed = yield* instance.confirmCredentialOwner(fingerprint).pipe(
             Effect.timeout("8 seconds"),
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false),
-            ),
+            Effect.catchCause(recoverAutoProbe("credential_owner",false)),
           );
           if (!confirmed || instance !== (yield* instanceRegistry.getInstance(provider.instanceId)))
             return false;
@@ -2075,7 +2072,7 @@ export const layer = Layer.effect(
         if (!instance?.enabled || !instance.fundingForWorkspace) return "unknown";
         const funding = yield* instance.fundingForWorkspace(input).pipe(
           Effect.timeout("8 seconds"),
-          Effect.catchCause(() => Effect.succeed("unknown" as const)),
+          Effect.catchCause(recoverAutoProbe("workspace_funding","unknown")),
         );
         const current = (yield* Ref.get(providersRef)).find(
           (row) => row.instanceId === input.provider.instanceId,

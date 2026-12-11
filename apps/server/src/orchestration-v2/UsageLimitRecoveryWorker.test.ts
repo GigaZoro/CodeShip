@@ -312,6 +312,7 @@ describe("limitFailoverCommand", () => {
 
   it("moves a started Auto thread to another provider when all accounts of its provider are limited, while keeping pinned threads on their provider", () => {
     const codexAccount = provider("codex", {
+      auth: {status:"authenticated", funding:"included"},
       driver: ProviderDriverKind.make("codex"),
       models: [
         {
@@ -368,9 +369,24 @@ describe("limitFailoverCommand", () => {
       options: [{ id: "reasoningEffort", value: "xhigh" }],
       quotaAwareAuto: true,
     });
-    // Same-provider plan account still comes before crossing providers.
+    // An unverified or metered sibling must never outrank an included destination.
+    for (const funding of [undefined, "metered"] as const) {
+      const unverified = provider("claude_first", {
+        auth: { status: "authenticated", ...(funding ? { funding } : {}) },
+      });
+      const moved = failover({
+        providers: [provider("claudeAgent"), unverified, codexAccount],
+        thread: { ...thread, modelSelection: { ...thread.modelSelection, quotaAwareAuto: true } },
+      });
+      assert.equal(moved?.modelSelection?.instanceId, codexAccount.instanceId);
+    }
+    // A verified same-provider plan still comes before crossing providers.
     const sameProviderPlan = failover({
-      providers: [provider("claudeAgent"), provider("claude_first"), codexAccount],
+      providers: [
+        provider("claudeAgent"),
+        provider("claude_first", { auth: { status: "authenticated", funding: "included" } }),
+        codexAccount,
+      ],
       thread: {
         ...thread,
         modelSelection: { ...thread.modelSelection, quotaAwareAuto: true },
@@ -381,6 +397,23 @@ describe("limitFailoverCommand", () => {
       ProviderInstanceId.make("claude_first"),
     );
     assert.isTrue(sameProviderPlan?.modelSelection?.quotaAwareAuto);
+  });
+
+  it("checks the next included sibling when the first cannot prove workspace funding", () => {
+    const candidates = [
+      provider("claudeAgent"),
+      provider("claude_first", { auth: { status:"authenticated", fundingScope:"workspace", funding:"included" } }),
+      provider("claude_second", { auth: { status:"authenticated", funding:"included" } }),
+    ];
+    const auto = failover({
+      providers:candidates,
+      thread:{...thread, modelSelection:{...thread.modelSelection, quotaAwareAuto:true}},
+    });
+    assert.equal(auto?.modelSelection?.instanceId, ProviderInstanceId.make("claude_second"));
+    assert.isTrue(auto?.modelSelection?.quotaAwareAuto);
+    const pinned = failover({ providers:candidates });
+    assert.equal(pinned?.modelSelection?.instanceId, ProviderInstanceId.make("claude_second"));
+    assert.isUndefined(pinned?.modelSelection?.quotaAwareAuto);
   });
 
   it("restarts a held turn on the first account that can still run", () => {

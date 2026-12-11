@@ -393,6 +393,7 @@ const makeLimitHarness = Effect.fn(function* (options: {
   readonly backup: boolean;
   readonly auto?: boolean;
   readonly credit?: boolean;
+  readonly googleAuth?: "gemini-api-key" | "agent-platform";
   readonly model?: string;
 }) {
   const calls: Array<ProviderInstanceId> = [];
@@ -409,13 +410,17 @@ const makeLimitHarness = Effect.fn(function* (options: {
           return { branch: `from-${input.modelSelection.instanceId}` };
         }),
     }) as ProviderInstance["textGeneration"];
+  const driver = ProviderDriverKind.make(options.googleAuth ? "antigravity" : "claudeAgent");
   const instances = [
-    instanceOf(FAKE, ProviderDriverKind.make("claudeAgent"), runner(FAKE)),
+    instanceOf(FAKE, driver, runner(FAKE)),
     ...(options.backup
       ? [instanceOf(BACKUP, ProviderDriverKind.make("codex"), runner(BACKUP))]
       : []),
   ];
   const snapshots = yield* Effect.forEach(instances, (instance) => instance.snapshot.getSnapshot);
+  if (options.googleAuth) {
+    snapshots[0] = { ...snapshots[0]!, auth: { status: "authenticated", type: options.googleAuth, funding: "included" } };
+  }
   const creditBalance = options.credit
     ? yield* ApiCreditBalance.make.pipe(
         Effect.provide(Layer.merge(layerNoSpend(), SqlitePersistence.layerMemory)),
@@ -448,7 +453,7 @@ const makeLimitHarness = Effect.fn(function* (options: {
         }),
         ServerSettings.layerTest({
           providerInstances: {
-            [FAKE]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
+            [FAKE]: { driver, config: options.googleAuth ? { authMethod: options.googleAuth } : {} },
             ...(options.backup
               ? { [BACKUP]: { driver: ProviderDriverKind.make("codex"), config: {} } }
               : {}),
@@ -485,6 +490,16 @@ const makeLimitHarness = Effect.fn(function* (options: {
 });
 
 describe("TextGeneration usage limits", () => {
+  it.effect("does not send automatic branch names through a metered Google login", () =>
+    Effect.gen(function* () {
+      for (const googleAuth of ["gemini-api-key", "agent-platform"] as const) {
+        const harness = yield* makeLimitHarness({ backup: false, googleAuth, model: "gemini-4-neon" });
+        const error = yield* Effect.flip(harness.branch);
+        expect(error.detail).toContain("Automatic Gemini calls");
+        expect(harness.calls).toEqual([]);
+      }
+    }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)))),
+  );
   it.effect(
     "a fresh weekly refusal moves branch naming off the account even with an available grant",
     () =>
