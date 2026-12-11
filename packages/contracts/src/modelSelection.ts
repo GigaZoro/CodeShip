@@ -127,7 +127,7 @@ export const AutoRoutingConstraints = Schema.Struct({
   excludeVendorFamily: Schema.optional(
     Schema.Union([TrimmedNonEmptyString, Schema.Array(TrimmedNonEmptyString)]).annotate({
       description:
-        "Scheduled Auto never uses these vendor families (e.g. 'anthropic', 'openai', 'google', 'xai'). Other Auto requests avoid them when another family has quota.",
+        "Vendor family or families to exclude when a dissimilar eligible Auto provider has quota (e.g. 'anthropic', 'openai', 'google', 'xai').",
     }),
   ),
 });
