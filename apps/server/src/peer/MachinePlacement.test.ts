@@ -1292,21 +1292,23 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     }),
   );
 
-  it.effect("counts a root chat's finished change under the repository it lands in", () =>
-    Effect.gen(function* () {
-      const { capacity } = yield* read({
-        threads: [
-          {
-            name: "root-lands-agent-config",
-            commands: [
-              { command: LAND, cwd: "/checkouts/agent-config" },
-              { command: "vp run check:changed", cwd: "/wt/other-check" },
-            ],
-          },
-        ],
-      });
-      assert.deepEqual(capacity.finishedChangesByRepo, { "dev.azure.com/acme/agent-config": 1 });
-    }),
+  it.effect.each([LAND, `bash -c "${LAND}"`])(
+    "counts a root chat's finished change under the repository it lands in with %s",
+    (command) =>
+      Effect.gen(function* () {
+        const { capacity } = yield* read({
+          threads: [
+            {
+              name: "root-lands-agent-config",
+              commands: [
+                { command, cwd: "/checkouts/agent-config" },
+                { command: "vp run check:changed", cwd: "/wt/other-check" },
+              ],
+            },
+          ],
+        });
+        assert.deepEqual(capacity.finishedChangesByRepo, { "dev.azure.com/acme/agent-config": 1 });
+      }),
   );
 
   it.effect("counts a root chat's ready pull request under the repository it lands in", () =>

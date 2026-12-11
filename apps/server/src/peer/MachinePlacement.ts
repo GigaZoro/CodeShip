@@ -59,7 +59,8 @@ import type * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import {
   isCheckOrTestCommand,
-  isLandingOrCheckCommand,
+  isLandCommand,
+  isLandingOrCheckRun,
   isNonImplementationThread,
 } from "./ThreadIntent.ts";
 
@@ -79,8 +80,6 @@ class LandingCheckoutProbeError extends Schema.TaggedError<LandingCheckoutProbeE
 ) {}
 // Bounds the walk up delegated-child links; real delegation chains are one or two deep.
 const LANDING_UNIT_MAX_DEPTH = 8;
-// `land`, `land-rebased` and `push` each push to main under the landing turn.
-const LAND_COMMAND_PATTERN = /landing-turn\.cjs\s+(?:land|land-rebased|push)(?=[\s;&|)]|$)/i;
 
 export interface MachinePlacementCandidate {
   readonly environmentId: EnvironmentId | "local";
@@ -234,15 +233,6 @@ export function isLiveImplementationThread(
   return (
     thread.archivedAt == null && thread.deletedAt == null && !isNonImplementationThread(thread)
   );
-}
-
-/**
- * Whether a command pushes to main under its landing turn. Narrower than
- * `isLandingOrCheckCommand`: a unit's children still run check:changed before they commit.
- */
-function isLandCommand(command: string): boolean {
-  // Quotes, escapes and line continuations split words without changing what runs.
-  return LAND_COMMAND_PATTERN.test(command.replace(/\\\r?\n/g, " ").replace(/['"\\]/g, ""));
 }
 
 /** A thread as slot counting reads it: its unit links and where it works. */
@@ -813,9 +803,11 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       activeLandingCommands = liveCommands.filter(
         ({ command }) =>
           !isLandCommand(command) &&
-          (isLandingOrCheckCommand(command) || isCheckOrTestCommand(command)),
+          (isLandingOrCheckRun(command) || isCheckOrTestCommand(command)),
       ).length;
-      const landingCommands = liveCommands.filter((task) => isLandingOrCheckCommand(task.command));
+      const landingCommands = liveCommands.filter(
+        (task) => isLandingOrCheckRun(task.command) || isLandCommand(task.command),
+      );
       for (const id of awaitingLanding) finishedThreadIds.add(id);
       for (const command of landingCommands) {
         if (isLandCommand(command.command)) finishedThreadIds.add(command.parentThreadId);

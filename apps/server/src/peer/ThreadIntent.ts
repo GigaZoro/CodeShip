@@ -4,10 +4,14 @@ import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
 // A package-runner prefix (`pnpm exec`, `npx`) still runs the same check; missing it let the
 // settle gate skip a passing `pnpm exec vp test` and judge an older failed run instead.
 const CHECK_OR_TEST_COMMAND_PATTERN =
-  /(?:^|[;&|()]\s*)(?:\w+=\S+\s+)*(?:timeout\s+\d+[smh]?\s+)?(?:(?:pnpm|npm|yarn|bun)\s+exec\s+|(?:npx|bunx|pnpm)\s+)?(?:vp\s+(?:run\s+(?:--filter(?:=|\s+)\S+\s+)?)?(?:build|test|typecheck|check[:-]?changed|check)|node\s+(?:--test|(?:\S*\/)?check-changed\.ts)|vitest|(?:pnpm|dotnet)\s+test)(?=[:\s;&|()]|$)/i;
+  /^(?:\w+=\S+\s+)*(?:timeout\s+\d+[smh]?\s+)?(?:(?:pnpm|npm|yarn|bun)\s+exec\s+|(?:npx|bunx|pnpm)\s+)?(?:vp\s+(?:run\s+(?:--filter(?:=|\s+)\S+\s+)?)?(?:(?:build|test|typecheck)(?::\S+)?|check(?::changed)?)|node\s+(?:--test|(?:\S*\/)?check-changed\.ts)|vitest|(?:pnpm|dotnet)\s+test)(?=\s|$)/i;
 
 export function isCheckOrTestCommand(command: string): boolean {
-  return CHECK_OR_TEST_COMMAND_PATTERN.test(command.trim().replace(/['"\\]/g, ""));
+  return someShellStep(command, (tokens) =>
+    CHECK_OR_TEST_COMMAND_PATTERN.test(
+      tokens.map((token) => unquoteWord(token).replace(/\s/g, "\0")).join(" "),
+    ),
+  );
 }
 
 // Keep quoted and escaped separators inside their word. A command in a printf argument or a
@@ -16,6 +20,87 @@ const SHELL_TOKEN =
   /#[^\r\n]*|(?:[<>]&?|&[<>])|[;&|()\r\n]|(?:\\(?:\r?\n|[\s\S])|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"'\\;&|()<>])+/g;
 const SHELL_QUOTING = /\\(\r?\n|[\s\S])|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"/g;
 const SHELL_SEPARATOR = /^[;&|()\r\n]$/;
+
+function unquoteWord(token: string): string {
+  return token.replace(SHELL_QUOTING, (_, escape?: string, single?: string, double?: string) =>
+    escape === "\n" || escape === "\r\n"
+      ? ""
+      : (escape ?? single ?? double?.replace(/\\\r?\n|\\([$`"\\])/g, "$1") ?? ""),
+  );
+}
+
+function someShellStep(
+  command: string,
+  matches: (tokens: ReadonlyArray<string>) => boolean,
+): boolean {
+  let tokens: Array<string> = [];
+  for (const [token] of command.matchAll(SHELL_TOKEN)) {
+    if (SHELL_SEPARATOR.test(token)) {
+      if (tokens.length > 0 && matches(tokens)) return true;
+      tokens = [];
+    } else if (!token.startsWith("#") && !/^(?:\\\r?\n)+$/.test(token)) {
+      tokens.push(token);
+    }
+  }
+  return tokens.length > 0 && matches(tokens);
+}
+
+const PROTECTED_NAME =
+  /(?<![\w.:-])(?:landing-turn\.cjs|check-changed\.ts|upstream-sync\.ts|check:changed)(?![\w.:-])/i;
+const LAND_COMMAND_PATTERN =
+  /(?<![\w.:-])landing-turn\.cjs\s+(?:land|land-rebased|push)(?=[\s;&|)`]|$)/i;
+const FILE_READERS = /^(?:cat|head|tail|rg|grep|sed|git|wc|ls|diff|get-content|printf)$/i;
+const TEST_FILE = /(?:^|[/\\])[^/\\]+\.test\.[a-z\d]+$/i;
+
+function isFileReadOrFocusedTest(tokens: ReadonlyArray<string>): boolean {
+  if (tokens.some((token) => /\$\(|`/.test(token))) return false;
+  const [program, ...args] = tokens.map(unquoteWord);
+  const executable = program?.toLowerCase();
+  if (executable === "git") {
+    return (
+      /^(?:diff|show|log|grep|status|ls-files)$/.test(args[0] ?? "") &&
+      !args.some((arg) => arg === "--ext-diff" || arg === "--textconv")
+    );
+  }
+  if (executable === "rg") return !args.some((arg) => /^--pre(?:=|$)/.test(arg));
+  if (executable === "sed") {
+    return args[0] === "-n" && /^\d+(?:,\d+)?p$/.test(args[1] ?? "");
+  }
+  if (FILE_READERS.test(executable ?? "")) return true;
+  const files =
+    executable === "node" && args[0] === "--test"
+      ? args.slice(1)
+      : executable === "vp" && args[0] === "test"
+        ? args.slice(args[1] === "run" ? 2 : 1)
+        : executable === "vitest"
+          ? args.slice(args[0] === "run" ? 1 : 0)
+          : [];
+  return files.length > 0 && files.every((file) => !file.startsWith("-") && TEST_FILE.test(file));
+}
+
+function matchesProtectedStep(command: string, pattern: RegExp): boolean {
+  return someShellStep(command, (tokens) => {
+    // Inside a wrapper's quoted script, separators and backslashes may become shell syntax.
+    const text = tokens
+      .join(" ")
+      .replace(/['"]/g, "")
+      .replace(/\\\r?\n/g, "");
+    return (
+      (pattern.test(text) || pattern.test(text.replaceAll("\\", ""))) &&
+      !isFileReadOrFocusedTest(tokens)
+    );
+  });
+}
+
+/** Admission recognizes protected names even when a wrapper controls how the command runs. */
+export function isLandingOrCheckCommand(command: string): boolean {
+  return matchesProtectedStep(command, PROTECTED_NAME);
+}
+
+/** Landing attribution needs a push subcommand in a step the admission guard would protect. */
+export function isLandCommand(command: string): boolean {
+  return matchesProtectedStep(command, LAND_COMMAND_PATTERN);
+}
 
 function isLandingOrCheckStep(words: ReadonlyArray<string>): boolean {
   let index = 0;
@@ -30,7 +115,7 @@ function isLandingOrCheckStep(words: ReadonlyArray<string>): boolean {
     index += 1;
   }
   const executable = words[index];
-  if (executable === "vp" || executable === "pnpm") {
+  if (/^(?:vp|pnpm|npm|yarn|bun)$/.test(executable ?? "")) {
     index += 1;
     if (words[index] === "run") {
       index += 1;
@@ -42,31 +127,29 @@ function isLandingOrCheckStep(words: ReadonlyArray<string>): boolean {
     return words[index] === "check:changed";
   }
   if (executable !== "node" && executable !== "node.exe") return false;
-  const script = words[index + 1]?.split(/[/\\]/).at(-1);
+  index += 1;
+  while (true) {
+    const option = words[index];
+    if (/^(?:-r|--require|--import)$/.test(option ?? "")) index += 2;
+    else if (
+      /^(?:--enable-source-maps|--max-old-space-size=\d+|--(?:require|import)=.+)$/.test(
+        option ?? "",
+      )
+    )
+      index += 1;
+    else break;
+  }
+  if (words[index] === "--") index += 1;
+  const script = words[index]?.split(/[/\\]/).at(-1);
   return (
     script === "check-changed.ts" ||
     script === "upstream-sync.ts" ||
-    (script === "landing-turn.cjs" && /^[a-z][\w-]*$/.test(words[index + 2] ?? ""))
+    (script === "landing-turn.cjs" && /^[a-z][\w-]*$/.test(words[index + 1] ?? ""))
   );
 }
 
-export function isLandingOrCheckCommand(command: string): boolean {
-  let words: Array<string> = [];
-  for (const [token] of command.matchAll(SHELL_TOKEN)) {
-    if (SHELL_SEPARATOR.test(token)) {
-      if (isLandingOrCheckStep(words)) return true;
-      words = [];
-    } else if (!token.startsWith("#") && !/^(?:\\\r?\n)+$/.test(token)) {
-      words.push(
-        token.replace(SHELL_QUOTING, (_, escape?: string, single?: string, double?: string) =>
-          escape === "\n" || escape === "\r\n"
-            ? ""
-            : (escape ?? single ?? double?.replace(/\\\r?\n|\\([$`"\\])/g, "$1") ?? ""),
-        ),
-      );
-    }
-  }
-  return isLandingOrCheckStep(words);
+export function isLandingOrCheckRun(command: string): boolean {
+  return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord)));
 }
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */
