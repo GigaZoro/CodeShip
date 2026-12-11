@@ -310,9 +310,10 @@ function startLandingRecord({ now, clock, carried }) {
     begin,
     add,
     measure,
-    noteCheckLoad(checkClass, { scoped, psiStart, psiEnd }) {
+    noteCheckLoad(checkClass, { arm, scoped, psiStart, psiEnd }) {
       if (!["turn", "speculative", "preWait"].includes(checkClass)) return;
       checkLoads[checkClass] = {
+        arm: arm === "on" || arm === "off" ? arm : "ineligible",
         scoped: scoped === true,
         psiStart: pressure(psiStart),
         psiEnd: pressure(psiEnd),

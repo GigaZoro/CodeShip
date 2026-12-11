@@ -234,6 +234,7 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
         },
       });
 
+      let promoted = false;
       const waiterPromise = land({
         cwd: waiter,
         remote: "origin",
@@ -244,13 +245,16 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
           releaseHolder.resolve();
           await holderPromise;
         },
-        check: async (turn, base, _budget, directory) => {
+        check: async (turn, base, _budget, directory, _signal, context) => {
           if (!turn && base === initialBase) {
             waiterPreDone.resolve();
             await holderInUnderTurn.promise;
             return true;
           }
           if (!turn) {
+            context.onPromotion?.(() => {
+              promoted = true;
+            });
             specStarted.resolve();
             await allowSpecFinish.promise;
             recordPass(directory, git(directory, "rev-parse", "HEAD^{tree}"), base);
@@ -286,6 +290,8 @@ test("AB#7666: in-flight speculative pre-check finishes under turn and reuses pa
 
       const waiterResult = await waiterPromise;
       assert.equal(waiterResult.status, "landed");
+      assert.equal(promoted, true);
+      assert.equal(typeof readLandings(waiter, git).at(-1).phases.underTurnCheck, "number");
       assert.equal(waiterResult.commit, waiterRebasedTip);
       assert.equal(waiterUnderTurnCalls, 0);
       assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");

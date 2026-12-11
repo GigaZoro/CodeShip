@@ -239,9 +239,11 @@ const isMs = (value: unknown): value is number =>
 function turnScope(loads: unknown): boolean | undefined {
   if (!loads || typeof loads !== "object" || !("turn" in loads)) return undefined;
   const { turn } = loads;
-  return turn && typeof turn === "object" && "scoped" in turn && typeof turn.scoped === "boolean"
-    ? turn.scoped
-    : undefined;
+  if (!turn || typeof turn !== "object" || !("scoped" in turn) || !("arm" in turn))
+    return undefined;
+  if (turn.arm === "on" && turn.scoped === true) return true;
+  if (turn.arm === "off" && turn.scoped === false) return false;
+  return undefined;
 }
 
 function parseRecord(line: string): LandingRecord | null {

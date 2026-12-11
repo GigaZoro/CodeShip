@@ -14,7 +14,6 @@ const {
   DEFAULT_WARM_CHECKOUTS: KEPT_CHECKOUTS,
   WARM_CHECKOUTS_ENV,
   checkNicePrefix,
-  checkWorkerEnv,
   CHECK_CPU_WEIGHTS,
   CPU_WEIGHTS_ENV,
   cpuWeightsActive,
@@ -3946,13 +3945,21 @@ async function runLanding(
                     recordSlotWait,
                     recordCheckLoad,
                     checkClass: "speculative",
+                    onPromotion: (promote) => {
+                      task.promote = promote;
+                    },
                     recordInstall,
                     recordTestCache,
                     recordCheckMode,
                   };
-                  return await checkOnce("speculative", task.specTree, candidate, () =>
-                    check(null, candidate, undefined, directory, specSignal, specCheckoutContext),
-                  );
+                  try {
+                    return await checkOnce("speculative", task.specTree, candidate, () =>
+                      check(null, candidate, undefined, directory, specSignal, specCheckoutContext),
+                    );
+                  } finally {
+                    task.promote = undefined;
+                    task.endTurnCheck?.();
+                  }
                 },
                 { signal: specSignal },
               );
@@ -4114,6 +4121,10 @@ async function runLanding(
                   activeSpec.checkingStarted &&
                   activeSpec.specTree === tipTree
                 ) {
+                  if (activeSpec.promote && !signal.aborted) {
+                    activeSpec.endTurnCheck = record.begin("underTurnCheck");
+                    activeSpec.promote();
+                  }
                   // Still checking locally or on Windows: publish this tip so the next waiter speculates meanwhile.
                   if (!signal.aborted) {
                     publishCandidate(tip);
@@ -4478,36 +4489,46 @@ function cpuPressure() {
 }
 
 // A command already has a scope. Moving its children out would lose its hard memory cap and restart-safe stop.
-function checkScope(kind) {
-  const run = (command, args) =>
-    spawnSync(command, args, { stdio: "ignore", timeout: 2000 }).status === 0;
+function checkScope(
+  kind,
+  {
+    read = (file) => fs.readFileSync(file, "utf8"),
+    run = (command, args) =>
+      spawnSync(command, args, { stdio: "ignore", timeout: 2000 }).status === 0,
+  } = {},
+) {
+  const set = (unit, weight) =>
+    run("/usr/bin/systemctl", ["--user", "--runtime", "set-property", unit, `CPUWeight=${weight}`]);
   try {
-    const group = fs.readFileSync("/proc/self/cgroup", "utf8").trim().split("0::").at(-1);
+    const group = read("/proc/self/cgroup").trim().split("0::").at(-1);
     const unit = path.basename(group);
     if (/^t3code-command-[a-zA-Z0-9-]+[.]scope$/.test(unit)) {
-      const current = fs
-        .readFileSync(path.join("/sys/fs/cgroup", group, "cpu.weight"), "utf8")
-        .trim();
-      const set = (weight) =>
-        run("/usr/bin/systemctl", [
-          "--user",
-          "--runtime",
-          "set-property",
-          unit,
-          `CPUWeight=${weight}`,
-        ]);
-      if (!/^\d+$/.test(current) || !set(CHECK_CPU_WEIGHTS[kind])) return null;
+      const current = read(path.join("/sys/fs/cgroup", group, "cpu.weight")).trim();
+      if (!/^[0-9]+$/.test(current) || !set(unit, CHECK_CPU_WEIGHTS[kind])) return null;
       return {
-        prefix: [],
+        promote: () => set(unit, CHECK_CPU_WEIGHTS.turn),
         restore: () => {
-          if (!set(current))
+          if (!set(unit, current))
             process.stderr.write("landing: could not restore the command CPU weight.\n");
         },
       };
     }
     if (group.includes("/app-t3code.slice/")) return null;
     const prefix = checkScopePrefix(kind, "linux", true);
-    return run(prefix[0], [...prefix.slice(1), "/usr/bin/true"]) ? { prefix } : null;
+    if (!run(prefix[0], [...prefix.slice(1), "/usr/bin/true"])) return null;
+    // Each install or check owns a new transient unit, including a retry after promotion.
+    let activeUnit;
+    let activeKind = kind;
+    return {
+      prefix: () => {
+        activeUnit = `t3-landing-${randomUUID()}.scope`;
+        return [...checkScopePrefix(activeKind, "linux", true), `--unit=${activeUnit}`];
+      },
+      promote: () => {
+        activeKind = "turn";
+        return !activeUnit || set(activeUnit, CHECK_CPU_WEIGHTS.turn);
+      },
+    };
   } catch (error) {
     warnLanding("configure CPU priority", error);
     return null;
@@ -4575,28 +4596,39 @@ async function runCheck(directory, turn, base, budgetSeconds, signal, options = 
   } = options;
   const server = platform === "linux" && policy.linuxServer && policy.settings;
   const nicePrefix = checkNicePrefix(policy.settings, platform);
-  const scope =
-    server && recordCheckLoad && cpuWeightsActive(sourceEnv[CPU_WEIGHTS_ENV], Date.now())
-      ? scopeFor(checkClass)
-      : null;
-  const psiStart = platform === "linux" ? cpuPressure() : null;
-  try {
-    return await executeCheck(directory, turn, base, budgetSeconds, signal, {
-      ...options,
-      commandPrefix: [...(scope?.prefix ?? []), ...nicePrefix],
-      env: server ? checkWorkerEnv(sourceEnv, server) : sourceEnv,
-    });
-  } finally {
-    scope?.restore?.();
+  const arm = !server
+    ? "ineligible"
+    : cpuWeightsActive(sourceEnv[CPU_WEIGHTS_ENV], Date.now())
+      ? "on"
+      : "off";
+  const scope = arm === "on" && recordCheckLoad ? scopeFor(checkClass) : null;
+  const pressure = () => (platform === "linux" ? cpuPressure() : null);
+  let kind = checkClass;
+  let scoped = scope !== null;
+  let psiStart = pressure();
+  const report = (psiEnd) => {
     try {
-      recordCheckLoad?.(checkClass, {
-        scoped: scope !== null,
-        psiStart,
-        psiEnd: platform === "linux" ? cpuPressure() : null,
-      });
+      recordCheckLoad?.(kind, { arm, scoped, psiStart, psiEnd });
     } catch (error) {
       warnLanding("record check load", error);
     }
+  };
+  try {
+    options.onPromotion?.(() => {
+      const atTurn = pressure();
+      report(atTurn);
+      kind = "turn";
+      psiStart = atTurn;
+      scoped = scope?.promote?.() === true;
+    });
+    return await executeCheck(directory, turn, base, budgetSeconds, signal, {
+      ...options,
+      commandPrefix: () => [...(scope?.prefix?.() ?? []), ...nicePrefix],
+      env: sourceEnv,
+    });
+  } finally {
+    scope?.restore?.();
+    report(pressure());
   }
 }
 
@@ -4651,7 +4683,7 @@ async function executeCheck(
       onSpawn,
       trackChild,
       isStopping,
-      commandPrefix,
+      commandPrefix: commandPrefix(),
     });
   const stoppedBy = (result) => result.stopped || signal?.aborted || isStopping?.();
   const reportFailure = (failedSteps, fallback) => {
@@ -6645,6 +6677,7 @@ module.exports = {
     acquireAsync,
     deleteLease,
     release,
+    checkScope,
     runCheck,
     INSTALL_STAMP,
     runFinalize,

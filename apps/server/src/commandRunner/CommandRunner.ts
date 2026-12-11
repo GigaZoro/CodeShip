@@ -83,9 +83,7 @@ import {
 import {
   checkNicePrefix,
   readMachineCheckPolicy,
-  cpuWeightsActive,
-  CPU_WEIGHTS_ENV,
-  checkWorkerEnv,
+  checkCommandResources,
 } from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
@@ -2514,16 +2512,13 @@ const make = Effect.gen(function* () {
         ? readMachineCheckPolicy(home, hostname)
         : undefined;
       const nice = checkNicePrefix(policy?.settings ?? null, platform);
-      const innerLoop =
-        platform === "linux" &&
-        policy?.linuxServer === true &&
-        cpuWeightsActive(commandEnv[CPU_WEIGHTS_ENV], yield* Clock.currentTimeMillis);
-      const { env, prefix } = posixLaunchEnvironment(
-        hostCommandEnv,
-        platform === "linux" && policy?.linuxServer && policy.settings
-          ? checkWorkerEnv(commandEnv, policy.settings)
-          : commandEnv,
+      const { innerLoop, env: checkEnv } = checkCommandResources(
+        policy,
+        platform,
+        commandEnv,
+        yield* Clock.currentTimeMillis,
       );
+      const { env, prefix } = posixLaunchEnvironment(hostCommandEnv, checkEnv);
       const wrapper = {
         command: "/bin/sh",
         args: [

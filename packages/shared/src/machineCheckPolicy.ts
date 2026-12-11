@@ -211,22 +211,46 @@ export function checkWorkerLimit(
   return Math.min(settings.max_workers, Math.max(1, Math.floor(cores / settings.slots)));
 }
 
-export function checkWorkerEnv<Env extends Readonly<Record<string, string | undefined>>>(
-  env: Env,
-  settings: CheckPolicy,
+export function checkCommandResources(
+  policy: MachinePolicy | undefined,
+  platform: string,
+  env: Readonly<Record<string, string>>,
+  nowMs: number,
+  cores = NodeOS.availableParallelism(),
 ) {
-  const requested = Number(env.GOMAXPROCS);
-  const ceiling = checkWorkerLimit(settings);
-  return {
-    ...env,
-    GOMAXPROCS: String(
+  if (
+    platform !== "linux" ||
+    !policy?.linuxServer ||
+    !policy.settings ||
+    !cpuWeightsActive(env[CPU_WEIGHTS_ENV], nowMs)
+  )
+    return { innerLoop: false, env };
+  const ceiling = checkWorkerLimit(policy.settings, cores);
+  const clamp = (value: string | undefined) => {
+    const requested = Number(value);
+    return String(
       Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, ceiling) : ceiling,
-    ),
+    );
+  };
+  return {
+    innerLoop: true,
+    env: {
+      ...env,
+      GOMAXPROCS: clamp(env.GOMAXPROCS),
+      ...(env.T3CODE_TEST_MAX_WORKERS === undefined
+        ? {}
+        : { T3CODE_TEST_MAX_WORKERS: clamp(env.T3CODE_TEST_MAX_WORKERS) }),
+    },
   };
 }
 
 /** CPU weight of each class of landing check; the default weight of a cgroup is 100. */
-export const CHECK_CPU_WEIGHTS = { turn: 1000, speculative: 300, preWait: 100 } as const;
+export const CHECK_CPU_WEIGHTS = {
+  turn: 1000,
+  speculative: 300,
+  preWait: 100,
+  innerLoop: 20,
+} as const;
 type CheckClass = keyof typeof CHECK_CPU_WEIGHTS;
 export const CPU_WEIGHTS_ENV = "T3_LANDING_CPU_WEIGHTS";
 const DAY_MS = 24 * 60 * 60 * 1000;

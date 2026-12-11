@@ -16,8 +16,8 @@ export interface AgentScopeShape {
      * Falls back to ordinary scope behavior on older systemd.
      */
     readonly shared?: boolean | undefined;
-    /** The scope's memory cap tier; agents are capped unless they opt out with `none`. */
     readonly innerLoop?: boolean | undefined;
+    /** The scope's memory cap tier; agents are capped unless they opt out with `none`. */
     readonly memoryCap?: AgentScopeMemoryCap | "none" | undefined;
   }) => Effect.Effect<AgentScopeCommand>;
   /** Why the thread's scope died for memory, or a shared one killed a process at its cap. */

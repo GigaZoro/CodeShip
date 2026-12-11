@@ -216,7 +216,13 @@ if (import.meta.main) {
         ? undefined
         : reportApprovals(options.approvals, options.days);
     if (options.json) {
-      console.log(JSON.stringify({ ...metrics, approvals }, null, 2));
+      console.log(
+        JSON.stringify(
+          { ...metrics, underTurnCheckRegressions: underTurnCheckRegressions(metrics), approvals },
+          null,
+          2,
+        ),
+      );
     } else {
       const sections = [
         renderLandingMetrics(metrics),

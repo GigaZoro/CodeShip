@@ -353,19 +353,30 @@ describe("time lost and wait phases", () => {
 });
 
 describe("CPU-weighted turn checks", () => {
-  const line = (day: number, underTurnCheck: number, scoped?: boolean) =>
+  const line = (
+    day: number,
+    underTurnCheck: number,
+    scoped?: boolean,
+    arm = scoped ? "on" : "off",
+  ) =>
     JSON.stringify({
       schema: 1,
       startedAt: `2026-12-${String(day).padStart(2, "0")}T10:00:00.000Z`,
       status: "landed",
       durationMs: underTurnCheck,
       phases: { underTurnCheck },
-      ...(scoped === undefined ? {} : { checkLoads: { turn: { scoped } } }),
+      ...(scoped === undefined ? {} : { checkLoads: { turn: { scoped, arm } } }),
     });
 
   it("splits the under-turn check by whether its scope was weighted", () => {
     const [day] = aggregateLandings([
-      [line(1, 100_000, true), line(1, 300_000), line(1, 200_000, false)].join("\n"),
+      [
+        line(1, 100_000, true),
+        line(1, 300_000),
+        line(1, 200_000, false),
+        line(1, 999_000, false, "on"),
+        line(1, 999_000, false, "ineligible"),
+      ].join("\n"),
     ]).days;
     expect(day?.underTurnCheckByScope).toEqual({
       scoped: { count: 1, p50Ms: 100_000, p90Ms: 100_000 },

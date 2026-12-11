@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   checkWorkerLimit,
+  checkCommandResources,
   checkScopePrefix,
   cpuWeightsActive,
   parseCpuPressure,
@@ -57,4 +58,31 @@ it("shares cores across slots without raising the configured ceiling", () => {
   expect(checkWorkerLimit({ slots: 4, max_workers: 9 }, 18)).toBe(4);
   expect(checkWorkerLimit({ slots: 9, max_workers: 9 }, 18)).toBe(2);
   expect(checkWorkerLimit({ slots: 4, max_workers: 1 }, 18)).toBe(1);
+});
+
+it("limits only eligible chat tests and respects tighter caller limits", () => {
+  const policy = {
+    linuxServer: true,
+    settings: {
+      slots: 4,
+      max_workers: 9,
+      nice: 0,
+      min_available_memory_gib: 8,
+      workloads: ["node"],
+    },
+  };
+  const env = { GOMAXPROCS: "9", T3CODE_TEST_MAX_WORKERS: "2" };
+  expect(checkCommandResources(policy, "linux", env, 0, 18)).toEqual({
+    innerLoop: true,
+    env: { ...env, GOMAXPROCS: "4" },
+  });
+  expect(checkCommandResources(policy, "linux", { GOMAXPROCS: "1" }, 0, 18).env).toMatchObject({
+    GOMAXPROCS: "1",
+  });
+  expect(checkCommandResources(policy, "linux", env, 2 * DAY, 18)).toEqual({
+    innerLoop: false,
+    env,
+  });
+  expect(checkCommandResources(undefined, "linux", env, 0, 18)).toEqual({ innerLoop: false, env });
+  expect(checkCommandResources(policy, "darwin", env, 0, 18)).toEqual({ innerLoop: false, env });
 });

@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const {
   CHECK_METRICS_FILE_ENV,
-  testing: { runCheck, withPrivateCheckout },
+  testing: { checkScope, runCheck, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { checkoutFixture } = require("./landing-turn.repo.testkit.cjs");
 
@@ -278,7 +278,7 @@ test("runCheck restores command priority after a failed turn and records unsuppo
     policy: { linuxServer: true, settings: { slots: 4, max_workers: 9, nice: 0 } },
     scopeFor: (kind) => {
       events.push(kind);
-      return { prefix: [], restore: () => events.push("restored") };
+      return { restore: () => events.push("restored") };
     },
     recordCheckLoad: (kind, load) => events.push([kind, load.scoped]),
   };
@@ -289,4 +289,80 @@ test("runCheck restores command priority after a failed turn and records unsuppo
     );
   }
   assert.deepEqual(events, ["turn", "restored", ["turn", true], ["turn", false]]);
+});
+
+test("an existing command scope is promoted while speculation is running and its initial weight is restored", async () => {
+  const calls = [];
+  const loads = [];
+  let promote;
+  const unit = "t3code-command-a90f32b6.scope";
+  const passed = await runCheck(os.tmpdir(), null, "base", 60, undefined, {
+    command: `"${process.execPath}" -e "process.exit(process.env.GOMAXPROCS === '9' ? 0 : 1)"`,
+    env: { ...process.env, T3_LANDING_CPU_WEIGHTS: "on", GOMAXPROCS: "9" },
+    policy: { linuxServer: true, settings: { slots: 4, max_workers: 9, nice: 0 } },
+    platform: "linux",
+    checkClass: "speculative",
+    scopeFor: (kind) =>
+      checkScope(kind, {
+        read: (file) =>
+          file === "/proc/self/cgroup" ? "0::/app.slice/app-t3code.slice/" + unit : "20",
+        run: (command, args) => {
+          calls.push([command, ...args]);
+          return true;
+        },
+      }),
+    onPromotion: (callback) => {
+      promote = callback;
+    },
+    onSpawn: () => promote(),
+    recordCheckLoad: (kind, load) => loads.push([kind, load.arm, load.scoped]),
+  });
+  assert.equal(passed, true);
+  assert.deepEqual(
+    calls,
+    [300, 1000, 20].map((weight) => [
+      "/usr/bin/systemctl",
+      "--user",
+      "--runtime",
+      "set-property",
+      unit,
+      "CPUWeight=" + weight,
+    ]),
+  );
+  assert.deepEqual(loads, [
+    ["speculative", "on", true],
+    ["turn", "on", true],
+  ]);
+});
+
+test("transient checks promote the active unit and keep turn priority for retries", () => {
+  const calls = [];
+  const scope = checkScope("speculative", {
+    read: () => "0::/user.slice/session-3.scope",
+    run: (command, args) => {
+      calls.push([command, ...args]);
+      return true;
+    },
+  });
+  const first = scope.prefix();
+  assert.ok(first.includes("CPUWeight=300"));
+  assert.equal(scope.promote(), true);
+  assert.deepEqual(calls.at(-1), [
+    "/usr/bin/systemctl",
+    "--user",
+    "--runtime",
+    "set-property",
+    first.at(-1).slice("--unit=".length),
+    "CPUWeight=1000",
+  ]);
+  const retry = scope.prefix();
+  assert.ok(retry.includes("CPUWeight=1000"));
+  assert.notEqual(first.at(-1), retry.at(-1));
+  assert.equal(
+    checkScope("turn", {
+      read: () => "0::/app.slice/app-t3code.slice/t3code-codex-abc.scope",
+      run: () => assert.fail(),
+    }),
+    null,
+  );
 });

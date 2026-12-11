@@ -191,6 +191,7 @@ describe("landing-metrics --approvals", () => {
         ],
         { encoding: "utf8" },
       );
+      expect(JSON.parse(output).underTurnCheckRegressions).toEqual([]);
       expect(JSON.parse(output).approvals).toMatchObject({
         requests: 1,
         byClient: { mobile: { answered: 1, awayFromDesk: 1 } },

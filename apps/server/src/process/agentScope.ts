@@ -10,6 +10,7 @@ import {
   type AgentScopeShape,
   type AgentSystemdScope,
 } from "@t3tools/shared/AgentScope";
+import { CHECK_CPU_WEIGHTS } from "@t3tools/shared/machineCheckPolicy";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
@@ -683,8 +684,11 @@ export const make = Effect.gen(function* () {
           ...SCOPE_OPTIONS,
           ...(innerLoop
             ? [
-                "--property=CPUWeight=20",
-                ...(capBytes === undefined ? [] : ["--property=MemoryHigh=8G"]),
+                `--property=CPUWeight=${CHECK_CPU_WEIGHTS.innerLoop}`,
+                // Only throttle this test command near its own hard limit. Leave the shared agents slice unthrottled.
+                ...(capBytes === undefined || capBytes <= GiB
+                  ? []
+                  : [`--property=MemoryHigh=${capBytes - GiB}`]),
               ]
             : []),
           ...(scope.supportsOomPolicy ? [`--property=OOMPolicy=${oomPolicy}`] : []),

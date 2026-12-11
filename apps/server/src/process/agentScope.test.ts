@@ -561,9 +561,9 @@ describe("AgentScope service", () => {
               survivesRestart: true,
             });
             expect(inner.args).toContain("--property=CPUWeight=20");
-            expect(inner.args.includes("--property=MemoryHigh=8G")).toBe(
-              memoryPolicy !== "host-managed",
-            );
+            expect(
+              inner.args.includes(`--property=MemoryHigh=${Math.floor(96 * GiB * 0.4) - GiB}`),
+            ).toBe(memoryPolicy !== "host-managed");
             expect(command.args).not.toContain("--property=CPUWeight=20");
             const terminal = yield* scope.wrap({
               command: "agent",
