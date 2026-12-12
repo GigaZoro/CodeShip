@@ -133,11 +133,15 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   trackRpcRequestSent: () => {},
 }));
 
-it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+function applyStylesheet() {
   const style = document.createElement("style");
   style.textContent = stylesheet;
   document.head.append(style);
-  using _style = { [Symbol.dispose]: () => style.remove() };
+  return { [Symbol.dispose]: () => style.remove() };
+}
+
+it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+  using _style = applyStylesheet();
   const first = threadWithHistory("issue-first", 1);
   const linked = threadWithHistory("issue-linked", 1);
   const issueRef = {
@@ -984,7 +988,8 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
   await expect.element(mainEditor).toHaveTextContent("main draft");
 });
 
-it("a subagent tab shows its read-only bar under no header of its own", async () => {
+it("a subagent tab offers Find in a compact header above its read-only bar", async () => {
+  using _style = applyStylesheet();
   const parent = threadWithHistory("subagent-parent", 1);
   const subagent = {
     ...threadWithHistory("subagent-child", 1),
@@ -992,7 +997,7 @@ it("a subagent tab shows its read-only bar under no header of its own", async ()
     olderSettled: true as const,
   };
   await page.viewport(1400, 900);
-  using _environment = installFakeEnvironment([parent, subagent]);
+  using _environment = installFakeEnvironment([parent, subagent], { threadFind: true });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
@@ -1008,8 +1013,10 @@ it("a subagent tab shows its read-only bar under no header of its own", async ()
     router: false,
   });
   const pane = screen.getByTestId("side-thread-pane");
-  // No header of its own: the tab names it, and only a side chat has actions to put in one.
-  await expect.element(pane.getByRole("heading", { name: subagent.title })).not.toBeInTheDocument();
+  await expect.element(pane.getByRole("heading", { name: subagent.title })).toBeVisible();
+  await pane.getByRole("button", { name: "Find in thread" }).click();
+  await expect.element(pane.getByPlaceholder("Find in thread")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
   await expect.element(pane.getByText("Runs on its own")).toBeVisible();
   await expect.element(pane.getByRole("button", { name: "Add to chat" })).not.toBeInTheDocument();
   await expect
@@ -1158,4 +1165,32 @@ it("opening Settings without a page event closes the composer model picker and p
   await act(() => router.navigate({ to: "/settings" }));
   await expect.element(page.getByRole("region", { name: "Settings content" })).toBeVisible();
   await expect.element(permissions).not.toBeInTheDocument();
+});
+
+it("publishes the width of titlebar controls on the chat header", async () => {
+  using _style = applyStylesheet();
+  const thread = threadWithHistory("header-controls", 1);
+  using _environment = installFakeEnvironment([thread]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await vi.waitFor(() => {
+    const header = screen.container.querySelector<HTMLElement>("[data-chat-header]")!;
+    const controls = [...document.querySelectorAll("[data-workspace-titlebar-controls]")]
+      .map((node) => node.getBoundingClientRect())
+      .find((box) => box.width > 0 && box.left < header.getBoundingClientRect().right);
+    expect(controls).toBeDefined();
+    expect(getComputedStyle(header).getPropertyValue("--titlebar-controls-width")).toBe(
+      `${Math.ceil(controls!.width)}px`,
+    );
+  });
 });

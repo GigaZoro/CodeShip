@@ -377,25 +377,6 @@ function getWindowTitleBarOptions(
   };
 }
 
-function syncWindowAppearance(
-  window: Electron.BrowserWindow,
-  hasTitleBarOverlay: boolean,
-  shouldUseDarkColors: boolean,
-  platform: NodeJS.Platform,
-): Effect.Effect<void> {
-  return Effect.sync(() => {
-    if (window.isDestroyed()) {
-      return;
-    }
-
-    window.setBackgroundColor(getInitialWindowBackgroundColor(shouldUseDarkColors));
-    const { titleBarOverlay } = getWindowTitleBarOptions(shouldUseDarkColors, platform);
-    if (hasTitleBarOverlay && typeof titleBarOverlay === "object") {
-      window.setTitleBarOverlay(titleBarOverlay);
-    }
-  });
-}
-
 type RevealSubscription = (listener: () => void) => void;
 
 function bindFirstRevealTrigger(
@@ -464,6 +445,27 @@ export const make = Effect.gen(function* () {
 
   const currentMainWindow = electronWindow.currentMainOrFirst.pipe(Effect.flatMap(withoutSplash));
 
+  const syncWindowTitleBar = (window: Electron.BrowserWindow, dark?: boolean) => {
+    if (window.isDestroyed()) return;
+    if (environment.platform === "darwin") {
+      if (dark === undefined) syncMacosWindowButtons(window);
+      return;
+    }
+    if (!electronWindow.hasTitleBarOverlay(window)) return;
+    const { titleBarOverlay } = getWindowTitleBarOptions(dark ?? false, environment.platform);
+    window.setTitleBarOverlay({
+      ...(dark !== undefined && typeof titleBarOverlay === "object" ? titleBarOverlay : {}),
+      height: Math.max(1, Math.round(TITLEBAR_HEIGHT * window.webContents.getZoomFactor())),
+    });
+  };
+
+  const syncWindowAppearance = (window: Electron.BrowserWindow, dark: boolean) =>
+    Effect.sync(() => {
+      if (window.isDestroyed()) return;
+      window.setBackgroundColor(getInitialWindowBackgroundColor(dark));
+      syncWindowTitleBar(window, dark);
+    });
+
   const zoomWindow = Effect.fn("desktop.window.zoomWindow")(function* (
     window: Electron.BrowserWindow,
     direction: MainWindowZoomDirection,
@@ -472,7 +474,7 @@ export const make = Effect.gen(function* () {
     webContents.setZoomLevel(
       direction === "reset" ? 0 : webContents.getZoomLevel() + (direction === "in" ? 0.5 : -0.5),
     );
-    if (environment.platform === "darwin") syncMacosWindowButtons(window);
+    syncWindowTitleBar(window);
     // App zoom propagates to guests; restore each preview's own zoom.
     yield* previewManager.reapplyZoom();
   });
@@ -932,14 +934,14 @@ export const make = Effect.gen(function* () {
         if (direction === "left" && history.canGoBack()) history.goBack();
         else if (direction === "right" && history.canGoForward()) history.goForward();
       });
-      window.on("enter-full-screen", () => {
-        window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, true);
-      });
-      window.on("leave-full-screen", () => {
-        syncMacosWindowButtons(window);
-        window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, false);
-      });
     }
+    window.on("enter-full-screen", () => {
+      window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, true);
+    });
+    window.on("leave-full-screen", () => {
+      syncWindowTitleBar(window);
+      window.webContents.send(WINDOW_FULLSCREEN_STATE_CHANNEL, false);
+    });
 
     let developmentLoadRetryIndex = 0;
     let developmentLoadRetryFiber: Fiber.Fiber<void, never> | undefined;
@@ -996,7 +998,7 @@ export const make = Effect.gen(function* () {
       }
       clearDevelopmentLoadRetry();
       developmentLoadRetryIndex = 0;
-      if (environment.platform === "darwin") syncMacosWindowButtons(window);
+      syncWindowTitleBar(window);
     });
     window.webContents.on(
       "did-fail-load",
@@ -1350,8 +1352,8 @@ export const make = Effect.gen(function* () {
     }),
     syncAppearance: Effect.gen(function* () {
       const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
-      yield* electronWindow.syncAllAppearance((window, { titleBarOverlay }) =>
-        syncWindowAppearance(window, titleBarOverlay, shouldUseDarkColors, environment.platform),
+      yield* electronWindow.syncAllAppearance((window) =>
+        syncWindowAppearance(window, shouldUseDarkColors),
       );
     }).pipe(Effect.withSpan("desktop.window.syncAppearance")),
   });

@@ -89,13 +89,13 @@ function readViewportWidth(): number {
 // Cache the synchronous fullscreen IPC read until subscription.
 let windowFullscreenSnapshot: boolean | null = null;
 
-function macosDesktopBridge() {
-  if (!isElectron || !isMacPlatform(navigator.platform)) return null;
+function fullscreenBridge() {
+  if (!isElectron) return null;
   return window.desktopBridge ?? null;
 }
 
 function subscribeToWindowFullscreen(onChange: () => void): () => void {
-  const bridge = macosDesktopBridge();
+  const bridge = fullscreenBridge();
   if (
     typeof bridge?.getWindowFullscreenState !== "function" ||
     typeof bridge.onWindowFullscreenStateChange !== "function"
@@ -116,7 +116,7 @@ function subscribeToWindowFullscreen(onChange: () => void): () => void {
 
 function readWindowFullscreen(): boolean {
   if (windowFullscreenSnapshot === null) {
-    const getWindowFullscreenState = macosDesktopBridge()?.getWindowFullscreenState;
+    const getWindowFullscreenState = fullscreenBridge()?.getWindowFullscreenState;
     windowFullscreenSnapshot =
       typeof getWindowFullscreenState === "function" ? getWindowFullscreenState() : false;
   }
@@ -467,9 +467,14 @@ export function AppSidebarLayout({
     readWindowFullscreen,
   );
   const windowControlsInsetStyle = (
-    isMacosDesktop && !isWindowFullscreen
-      ? { "--workspace-controls-left": MACOS_TRAFFIC_LIGHTS_LEFT_INSET }
-      : {}
+    isWindowFullscreen
+      ? {
+          "--workspace-native-controls-inset": "0px",
+          "--workspace-controls-right": "calc(env(safe-area-inset-right) + 0.75rem)",
+        }
+      : isMacosDesktop
+        ? { "--workspace-controls-left": MACOS_TRAFFIC_LIGHTS_LEFT_INSET }
+        : {}
   ) as CSSProperties;
   const sidebarProviderStyle = {
     "--sidebar-width": `${railOnly ? THREAD_SIDEBAR_NAV_RAIL_WIDTH : clampThreadSidebarWidth(sidebarWidth, sidebarMinimumWidth, sidebarMaximumWidth)}px`,
