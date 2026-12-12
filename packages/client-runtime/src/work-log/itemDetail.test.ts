@@ -2,7 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
 import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { isJsonToolText, turnItemOutputImages, turnItemOutputText } from "./itemDetail.ts";
+import {
+  toolCallLines,
+  isJsonToolText,
+  turnItemOutputImages,
+  turnItemOutputText,
+} from "./itemDetail.ts";
 
 describe("isJsonToolText", () => {
   it.each([
@@ -212,5 +217,51 @@ describe("file search output text", () => {
     expect(turnItemOutputText(searchItem([{ fileName: "a.ts" }, { fileName: "b.ts" }]))).toBe(
       "a.ts\nb.ts",
     );
+  });
+});
+
+describe("tool argument previews", () => {
+  it("does not amplify deeply nested JSON text with indentation", () => {
+    const encoded = "[".repeat(1_200) + "]".repeat(1_200);
+    expect(toolCallLines({ args: encoded }).argsText?.length).toBe(encoded.length);
+    expect(toolCallLines({ args: [{ type: "text", text: encoded }] }).argsText?.length).toBe(
+      encoded.length,
+    );
+  });
+
+  it("stops walking before serializing the remainder of a large argument", () => {
+    const huge = "x".repeat(5 * 1024 * 1024);
+    let readTail = false;
+    const args = {
+      nested: [
+        huge,
+        {
+          get tail() {
+            readTail = true;
+            return huge;
+          },
+        },
+      ],
+    };
+    const start = process.cpuUsage();
+    const lines = toolCallLines({ args });
+    const elapsed = process.cpuUsage(start);
+    expect(readTail).toBe(false);
+    expect(elapsed.user + elapsed.system).toBeLessThan(50_000);
+    expect(JSON.stringify(lines).length).toBeLessThan(32 * 1024);
+    expect(JSON.stringify(lines)).toContain("…");
+  });
+  it("bounds depth and breadth while retaining intentional empty values", () => {
+    const deep: unknown[] = [];
+    deep.push(deep);
+    const lines = toolCallLines({
+      args: { clear: "", reset: null, nested: deep, values: Array(10000).fill("v") },
+    });
+    expect(lines.args?.slice(0, 2)).toEqual([
+      ["clear", '""'],
+      ["reset", "null"],
+    ]);
+    expect(JSON.stringify(lines)).toContain("…");
+    expect(JSON.stringify(lines).length).toBeLessThan(32 * 1024);
   });
 });

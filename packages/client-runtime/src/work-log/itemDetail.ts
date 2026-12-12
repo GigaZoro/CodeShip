@@ -3,6 +3,7 @@ import type {
   OrchestrationV2FileSearchResult,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { commandItemOutput } from "@t3tools/shared/commandOutput";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import {
@@ -121,14 +122,62 @@ function formatJsonValue(value: unknown): string | null {
 
 function formatToolValue(
   value: unknown,
+  kind: "input" | "output",
   hasImagePreview = false,
   previewedImageBlocks = toolOutputImageBlocks(value),
 ): string | null {
   if (value === undefined || value === null) return null;
   if (hasImagePreview && isRecord(value) && value.type === "image") return null;
   const text = textFromBlocks(value, 0, previewedImageBlocks);
-  if (text !== null) return text.trim() ? prettyJsonText(text) : null;
-  return formatJsonValue(value);
+  if (text === null) return formatJsonValue(value);
+  if (!text.trim()) return null;
+  // Pretty-printing a deeply nested JSON string can multiply the preview size by its depth.
+  return kind === "input" ? text : prettyJsonText(text);
+}
+
+// Bound the input before JSON.stringify or syntax highlighting. A single argument
+// can contain an entire file, or a tree with millions of tiny leaves.
+const ARGUMENT_CHARS = 8_192;
+const ARGUMENT_NODES = 256;
+const ARGUMENT_DEPTH = 12;
+
+export function toolArgumentPreview(input: unknown): unknown {
+  let remaining = ARGUMENT_CHARS;
+  let nodes = ARGUMENT_NODES;
+  const preview = (value: unknown, depth: number): unknown => {
+    if (--nodes < 0 || depth > ARGUMENT_DEPTH || remaining <= 0) return "…";
+    if (typeof value === "string") {
+      const limit = remaining;
+      remaining -= value.length;
+      return remaining >= 0
+        ? value
+        : value.slice(0, splitsSurrogatePair(value, limit) ? limit - 1 : limit) + "…";
+    }
+    if (Array.isArray(value)) {
+      const items: unknown[] = [];
+      for (const item of value) {
+        if (nodes <= 0 || remaining <= 0) {
+          items.push("…");
+          break;
+        }
+        items.push(preview(item, depth + 1));
+      }
+      return items;
+    }
+    if (!isRecord(value)) return value;
+    const fields: Record<string, unknown> = Object.create(null);
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      if (nodes <= 0 || key.length > remaining || remaining <= 0) {
+        fields["…"] = "…";
+        break;
+      }
+      remaining -= key.length;
+      fields[key] = preview(value[key], depth + 1);
+    }
+    return fields;
+  };
+  return preview(input, 0);
 }
 
 export function toolCallLines(input: {
@@ -143,7 +192,7 @@ export function toolCallLines(input: {
     const command = input.command.trim();
     return { command: command || null, args: null, argsText: null };
   }
-  const args = input.args;
+  const args = toolArgumentPreview(input.args);
   if (isRecord(args) && !isSummarizedValue(args)) {
     const entries = Object.entries(args).flatMap(
       ([key, value]): Array<readonly [string, string]> => {
@@ -161,11 +210,18 @@ export function toolCallLines(input: {
     );
     return { command: null, args: entries.length > 0 ? entries : null, argsText: null };
   }
-  return { command: null, args: null, argsText: formatToolValue(args) };
+  return { command: null, args: null, argsText: formatToolValue(args, "input") };
 }
 
-function toolCallHasLines(lines: ReturnType<typeof toolCallLines>): boolean {
-  return lines.command !== null || lines.args !== null || lines.argsText !== null;
+function hasToolArguments(input: unknown): boolean {
+  // Collapsed rows only need to know whether the disclosure opens anything.
+  if (isRecord(input)) {
+    for (const key in input) {
+      if (Object.hasOwn(input, key) && input[key] !== undefined) return true;
+    }
+    return false;
+  }
+  return toolCallLines({ args: input }).argsText !== null;
 }
 
 const LIVE_TURN_ITEM_STATUSES: ReadonlySet<OrchestrationV2TurnItem["status"]> = new Set([
@@ -200,10 +256,15 @@ function dynamicToolOutputText(
 ): string | null {
   const output = item.output;
   if (!isRecord(output) || !(MCP_APP_OUTPUT_KEY in output) || !("result" in output)) {
-    return formatToolValue(output, item.viewedImagePath !== undefined);
+    return formatToolValue(output, "output", item.viewedImagePath !== undefined);
   }
   const result = output.result;
-  return formatToolValue(isRecord(result) ? mcpToolResultOutput(result) : result, false, []);
+  return formatToolValue(
+    isRecord(result) ? mcpToolResultOutput(result) : result,
+    "output",
+    false,
+    [],
+  );
 }
 
 export interface FileSearchResultGroup {
@@ -302,7 +363,7 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
     case "web_search":
       return (item.results?.length ?? 0) > 0 || (item.patterns?.length ?? 0) > 0;
     case "dynamic_tool":
-      return item.outputOmitted === true || toolCallHasLines(toolCallLines({ args: item.input }));
+      return item.outputOmitted === true || hasToolArguments(item.input);
     case "approval_request":
       return Boolean(item.prompt?.trim());
     case "user_input_request":

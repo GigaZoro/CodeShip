@@ -93,17 +93,16 @@ const monoClassName =
   "font-mono text-(length:--font-size-code,var(--text-2xs)) leading-relaxed whitespace-pre-wrap break-words select-text";
 
 function StructuredValue({
-  value,
+  value: text,
   highlightJson = false,
   language,
 }: {
-  readonly value: unknown;
+  readonly value: string | undefined;
   readonly highlightJson?: boolean;
   readonly language?: "typescript" | "html" | "json";
 }) {
-  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-  const isJson = highlightJson && isJsonToolText(text);
   if (!text) return null;
+  const isJson = highlightJson && isJsonToolText(text);
   return (
     <pre className={cn("max-h-80 overflow-auto text-muted-foreground", monoClassName)}>
       {language || isJson ? (
@@ -225,10 +224,7 @@ function HighlightedDiffPreviewLines(props: {
   return diffPreviewLines(props.rows, tokens);
 }
 
-/**
- * Lines are clipped, never wrapped, so the preview is exactly as tall as the row count the wire
- * reserved before the diff arrived.
- */
+// Reserve the wire estimate only until the diff arrives. A line can grow with accessibility settings.
 function FileChangeDiffPreview(props: {
   readonly item: Extract<OrchestrationV2ProjectedTurnItem["item"], { type: "file_change" }>;
   readonly pending: boolean;
@@ -244,7 +240,7 @@ function FileChangeDiffPreview(props: {
       <div
         data-diff-preview
         className={cn("overflow-hidden", monoClassName, "whitespace-normal")}
-        style={{ height: `${rowCount}lh` }}
+        style={rows.length === 0 ? { minHeight: `${rowCount}lh` } : undefined}
       >
         {rows.length > 0 ? (
           <RenderErrorBoundary fallback={diffPreviewLines(rows, null)}>
