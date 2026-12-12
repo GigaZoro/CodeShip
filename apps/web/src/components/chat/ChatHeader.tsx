@@ -350,68 +350,69 @@ export const ChatHeader = memo(function ChatHeader({
             </WorkspaceBreadcrumbSeparator>
           </>
         ) : null}
-        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1 gap-1.5">
-          <div className="grid has-[input]:[&_button]:invisible min-w-6 max-w-full grid-cols-[minmax(0,1fr)] items-center">
-            {renamingTitle !== null && (
-              <input
-                autoFocus
-                dir="auto"
-                aria-label={t("Thread title")}
-                className="col-start-1 row-start-1 min-h-6 w-0 min-w-full rounded-sm bg-transparent text-sm font-medium text-foreground outline-none ring-1 ring-inset ring-ring/50 focus:ring-ring"
-                defaultValue={renamingTitle}
-                onBlur={(event) => {
-                  if (renameCommittedRef.current) return;
-                  if (
-                    event.relatedTarget instanceof HTMLElement &&
-                    event.relatedTarget.closest("button")
-                  ) {
-                    setRenaming(null);
-                    return;
-                  }
-                  commitRename(event.currentTarget.value);
-                }}
-                onFocus={(event) => event.currentTarget.select()}
-                onKeyDown={handleRenameKeyDown}
-              />
-            )}
-            {isServerThread ? (
-              <SharedTooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label={t("Thread actions for {title}", { title: activeThreadTitle })}
-                    aria-haspopup="menu"
-                    onClick={openMenuFromTitle}
-                    onDoubleClick={canOperateThread ? handleTitleDoubleClick : undefined}
-                    className="group/thread-title col-start-1 row-start-1 inline-flex min-h-6 min-w-6 max-w-full cursor-pointer items-center gap-1 rounded-sm text-start focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  />
+        <WorkspaceBreadcrumbItem
+          current
+          className="relative min-w-10 flex-1 gap-1.5 has-[input]:[&>:not(input)]:invisible"
+        >
+          {renamingTitle !== null && (
+            <input
+              autoFocus
+              dir="auto"
+              aria-label={t("Thread title")}
+              className="absolute inset-0 min-h-6 w-full min-w-0 rounded-sm bg-transparent text-sm font-medium text-foreground outline-none ring-1 ring-inset ring-ring/50 focus:ring-ring"
+              defaultValue={renamingTitle}
+              onBlur={(event) => {
+                if (renameCommittedRef.current) return;
+                if (
+                  event.relatedTarget instanceof HTMLElement &&
+                  event.relatedTarget.closest("button")
+                ) {
+                  setRenaming(null);
+                  return;
                 }
-                label={activeThreadTitle}
-              >
-                <h2 className="min-w-0" dir={textDirection(activeThreadTitle)}>
-                  <WorkspaceBreadcrumbText>{activeThreadTitle}</WorkspaceBreadcrumbText>
-                </h2>
-                <ChevronDownIcon
-                  aria-hidden
-                  data-thread-title-chevron
-                  className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100"
+                commitRename(event.currentTarget.value);
+              }}
+              onFocus={(event) => event.currentTarget.select()}
+              onKeyDown={handleRenameKeyDown}
+            />
+          )}
+          {isServerThread ? (
+            <SharedTooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={t("Thread actions for {title}", { title: activeThreadTitle })}
+                  aria-haspopup="menu"
+                  onClick={openMenuFromTitle}
+                  onDoubleClick={canOperateThread ? handleTitleDoubleClick : undefined}
+                  className="group/thread-title inline-flex min-h-6 min-w-6 max-w-full cursor-pointer items-center gap-1 rounded-sm text-start focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 />
-              </SharedTooltipTrigger>
-            ) : (
-              <SharedTooltipTrigger
-                render={
-                  <h2
-                    aria-label={activeThreadTitle}
-                    className="min-w-0 flex-1"
-                    dir={textDirection(activeThreadTitle)}
-                  />
-                }
-                label={activeThreadTitle}
-              >
+              }
+              label={activeThreadTitle}
+            >
+              <h2 className="min-w-0" dir={textDirection(activeThreadTitle)}>
                 <WorkspaceBreadcrumbText>{activeThreadTitle}</WorkspaceBreadcrumbText>
-              </SharedTooltipTrigger>
-            )}
-          </div>
+              </h2>
+              <ChevronDownIcon
+                aria-hidden
+                data-thread-title-chevron
+                className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100"
+              />
+            </SharedTooltipTrigger>
+          ) : (
+            <SharedTooltipTrigger
+              render={
+                <h2
+                  aria-label={activeThreadTitle}
+                  className="min-w-0 flex-1"
+                  dir={textDirection(activeThreadTitle)}
+                />
+              }
+              label={activeThreadTitle}
+            >
+              <WorkspaceBreadcrumbText>{activeThreadTitle}</WorkspaceBreadcrumbText>
+            </SharedTooltipTrigger>
+          )}
           {activeThreadLinkOrigin ? (
             <Tooltip>
               <TooltipTrigger render={<Badge variant="info" size="sm" />}>

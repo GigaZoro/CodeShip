@@ -15,5 +15,6 @@ describe("t3code/prefer-logical-directional-classes", () => {
   );
   rule.invalid("checks template literals", "const a = `right-[3px] ${more}`;");
   rule.invalid("checks border placement", 'const a = "border-l";');
+  rule.invalid("checks individual corners", 'const a = "hover:rounded-tr-md";');
   rule.invalid("checks alignment", 'const a = "text-right";');
 });

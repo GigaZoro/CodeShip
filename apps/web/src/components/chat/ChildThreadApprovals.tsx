@@ -116,18 +116,19 @@ function ChildApproval({
 }
 
 export function ChildThreadApprovals({ approvals }: { approvals: readonly ChildThreadApproval[] }) {
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<{ key: string; index: number } | null>(null);
   const [pendingKey, setPendingKey] = useState<string | null>(null);
-  const found = approvals.findIndex((entry) => approvalKey(entry) === selected);
-  const index = Math.max(0, found);
+  const found = approvals.findIndex((entry) => approvalKey(entry) === selected?.key);
+  const index = found >= 0 ? found : Math.min(selected?.index ?? 0, approvals.length - 1);
   const entry = approvals[index];
   const key = entry ? approvalKey(entry) : null;
-  if (selected !== key) setSelected(key);
+  if (key && (selected?.key !== key || selected.index !== index)) setSelected({ key, index });
+  if (!key && selected) setSelected(null);
   if (!entry || !key) return null;
   const pending = pendingKey === key;
   const onPage = (next: number) => {
     const target = approvals[next];
-    if (!pending && target) setSelected(approvalKey(target));
+    if (!pending && target) setSelected({ key: approvalKey(target), index: next });
   };
   return (
     <ComposerBanner.Attachment>

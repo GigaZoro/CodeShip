@@ -288,7 +288,9 @@ it("keeps the selected task when its banner disappears during a new turn and nev
   await expect.element(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "Close" }).click();
   await expect.element(dialog).not.toBeInTheDocument();
-  await expect.element(screen.getByText("Background work", { exact: true })).toHaveFocus();
+  const fallback = screen.getByText("Background work", { exact: true });
+  await expect.element(fallback).toHaveFocus();
+  expect(getComputedStyle(fallback.element()).position).toBe("absolute");
   expect(onStop).not.toHaveBeenCalled();
 });
 
