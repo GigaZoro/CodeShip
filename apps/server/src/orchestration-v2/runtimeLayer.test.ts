@@ -93,7 +93,7 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { createUsageStopReplay } from "../persistence/CodeShipMigrations/037_UsageStopReplay.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -444,9 +444,16 @@ const makeRuntimeTestLayer = (database = SqlitePersistence.layerMemory) =>
 
 const layerTest = makeRuntimeTestLayer();
 const layerBeforeSteerTargetMigration = makeRuntimeTestLayer(
-  Layer.effectDiscard(runMigrations({ toCodeShipMigrationInclusive: 37 })).pipe(
-    Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
-  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      // Only the replay view needs its pre-38 behavior. Today's event sink needs the full schema.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP VIEW usage_stop_replay`;
+      yield* sql`DROP INDEX usage_stop_commanded_steer_idx`;
+      yield* createUsageStopReplay(sql, sql.literal("0"));
+      yield* sql`DELETE FROM codeship_migrations WHERE migration_id = 38 AND name = 'UsageStopSteerTargets'`;
+    }),
+  ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
 );
 
 /** Lets a held automatic start go, as the memory admission queue does once there is room. */
@@ -18107,7 +18114,9 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
             idleBefore: DateTime.add(now, { days: 1 }),
           });
           assert.equal(compacted.threadCount, 1);
-          yield* runMigrations({ toCodeShipMigrationInclusive: 38 });
+          assert.deepEqual(yield* runMigrations({ toCodeShipMigrationInclusive: 38 }), [
+            [38, "UsageStopSteerTargets"],
+          ]);
           const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN
             SELECT classification, COUNT(*) FROM usage_stop_replay GROUP BY classification`;
           assert.match(
