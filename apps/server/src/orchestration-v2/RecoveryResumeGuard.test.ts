@@ -849,6 +849,114 @@ describe("RecoveryResumeGuard pure policy", () => {
 });
 
 describe("Orchestrator recovery guards end-to-end", () => {
+  it.effect.each(["failed", "interrupted"] as const)(
+    "delivers a new MCP demand after a capped %s run without reopening recovery",
+    (status) =>
+      Effect.gen(function* () {
+        const harness = yield* makeMultiProviderHarness(`mcp-demand-${status}`, [
+          makeProvider({
+            instanceId: CLAUDE_A,
+            driver: CLAUDE_DRIVER,
+            model: "claude-opus-4-6",
+            remainingPercent: 80,
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const events = yield* EventSink.EventSinkV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = ThreadId.make("thread:stopped-demand");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:stopped-demand"),
+            projectId: ProjectId.make("project:stopped-demand"),
+            threadId,
+            title: "Stopped demand",
+            modelSelection: { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: harness.cwd,
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("task:a"),
+            messageId: MessageId.make("message:a"),
+            threadId,
+            demandId: `demand:${"a".repeat(64)}`,
+            text: "Task A",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const prior = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+          const now = yield* DateTime.now;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("stopped:task:a"),
+                type: "run.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...prior,
+                  status,
+                  recoveryOrigin: true,
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+            ],
+          });
+          const next = {
+            type: "message.dispatch" as const,
+            commandId: CommandId.make("task:b"),
+            messageId: MessageId.make("message:b"),
+            threadId,
+            senderThreadId: ThreadId.make("thread:coordinator"),
+            demandId: `demand:${"b".repeat(64)}`,
+            text: "New task B: write the release note.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" as const },
+            createdBy: "agent" as const,
+            creationSource: "mcp" as const,
+          };
+          const blocked = yield* orchestrator
+            .dispatch({
+              ...next,
+              commandId: CommandId.make("doctor:resume"),
+              messageId: MessageId.make("message:doctor"),
+              text: "Automatic resume by Chat Doctor. Continue the stopped run.",
+            })
+            .pipe(Effect.flip);
+          assert.equal(blocked._tag, "OrchestratorRecoveryLimitReachedError");
+          const retry = yield* orchestrator
+            .dispatch({
+              ...next,
+              commandId: CommandId.make("doctor:silent"),
+              messageId: MessageId.make("message:silent"),
+              agentRecovery: true,
+              text: "Retry the last operation.",
+            })
+            .pipe(Effect.flip);
+          assert.equal(retry._tag, "OrchestratorRecoveryLimitReachedError");
+          yield* orchestrator.dispatch(next);
+          yield* orchestrator.dispatch(next);
+          yield* worker.drain();
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.lengthOf(after.runs, 2);
+          assert.equal(after.runs[1]!.demandId, next.demandId);
+          assert.notStrictEqual(after.runs[1]!.recoveryOrigin, true);
+          assert.lengthOf(harness.turns, 1);
+          assert.equal(harness.turns[0]!.turn.runId, after.runs[1]!.id);
+          assert.include(harness.turns[0]!.turn.message.text, next.text);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
   it.effect(
     "enforces cap=1 per (threadId, demandId), backoff, scarcity deferral with user exemption, and compact fresh-session cross-provider handoffs",
     () =>

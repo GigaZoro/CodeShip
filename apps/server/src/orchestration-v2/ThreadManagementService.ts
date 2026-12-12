@@ -213,6 +213,7 @@ function existingThreadIdsForCommand(
 }
 
 export interface ThreadManagementSendInput {
+  readonly agentRecovery?: true;
   readonly demandId?: string | null;
   /** Serves this run's demand, resolved when the message is accepted (see the Orchestrator). */
   readonly demandSourceRunId?: RunId;
@@ -1920,6 +1921,7 @@ const make = Effect.gen(function* () {
           commandId: input.commandId,
           threadId: input.threadId,
           sendToProjectId: input.projectId,
+          ...(input.agentRecovery ? { agentRecovery: true } : {}),
           messageId: input.messageId,
           ...(input.scheduledTaskId === undefined
             ? {}

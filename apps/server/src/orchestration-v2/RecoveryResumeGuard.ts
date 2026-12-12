@@ -94,7 +94,19 @@ export function classifyRecoverySend(input: {
       explicitContinuation: true,
     };
   }
-  if (command.creationSource === "mcp") {
+  // A sender's demand belongs to its new work. Recovery tools can also have a
+  // demand of their own, so their explicit intent takes precedence over that ID.
+  if (
+    command.creationSource === "mcp" &&
+    (command.agentRecovery ||
+      command.text.startsWith("Automatic resume by Chat Doctor.") ||
+      command.text.startsWith("Automatic restart by Chat Doctor.") ||
+      /^(?:continue|resume)(?: where you left off)?[.!]?$/i.test(command.text.trim()) ||
+      (command.demandId == null &&
+        command.senderThreadId === undefined &&
+        command.linkedSender === undefined &&
+        /^continue\b/i.test(command.text.trimStart())))
+  ) {
     const latest = latestExecutedRun(projection.runs);
     if (latest !== null && (latest.status === "failed" || latest.status === "interrupted")) {
       return {

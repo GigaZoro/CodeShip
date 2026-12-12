@@ -6750,6 +6750,10 @@ const make = Effect.gen(function* () {
           text: input.message,
           attachments: [],
           mode,
+          // Chat Doctor cannot use native continuation for interrupted or block-page runs.
+          ...(/^chat-doctor-.+-(?:resume|silent)-[a-f0-9]{64}$/.test(key)
+            ? { agentRecovery: true as const }
+            : {}),
           ...(input.continuationOfRunId === undefined
             ? {}
             : { manualContinuationOfRunId: input.continuationOfRunId }),

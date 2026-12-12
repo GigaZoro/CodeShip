@@ -13243,6 +13243,13 @@ describe("OrchestratorMcpService thread lookup", () => {
         inputs.map((input) => input.demandId),
         [originalDemandId("thread-send", launched.id, own.messageId), forwardedDemand],
       );
+      for (const action of ["resume", "silent", "unshipped"]) {
+        yield* send(client, `chat-doctor-run-1-${action}-${"a".repeat(64)}`);
+      }
+      assert.deepEqual(
+        inputs.map((input) => input.agentRecovery === true),
+        [false, false, true, true, false],
+      );
     }),
   );
 });

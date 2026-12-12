@@ -5061,6 +5061,8 @@ type LaunchCommand =
       readonly sendToProjectId?: ProjectId;
       readonly demandId?: string | null;
       readonly demandSourceRunId?: RunId;
+      /** Server-only: a recovery send without a native continuation target. */
+      readonly agentRecovery?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;

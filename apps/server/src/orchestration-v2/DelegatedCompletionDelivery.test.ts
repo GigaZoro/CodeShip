@@ -5597,6 +5597,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             name: "followup-key-fresh",
             now,
           });
+          yield* TestClock.adjust("1 minute");
           const resumeMessageId = MessageId.make("message:followup-key:resume");
           yield* orchestrator.dispatch({
             type: "message.dispatch",
@@ -5743,6 +5744,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             { resumed: false, settled: "settled", notice: true },
           );
 
+          yield* TestClock.adjust("2 minutes");
           // Meanwhile, task B (the newest epoch for the key, still without a result) stays resumable.
           yield* orchestrator.dispatch({
             type: "message.dispatch",
@@ -5929,6 +5931,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             now: t2,
           });
 
+          yield* TestClock.adjust("3 minutes");
           // taskB (newest keyed delegation) must NOT be fenced by taskF on childA.
           yield* orchestrator.dispatch({
             type: "message.dispatch",
