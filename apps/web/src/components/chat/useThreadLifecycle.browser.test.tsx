@@ -52,7 +52,7 @@ function threadInput(threadId: string, branch: string) {
   const thread = { id: ref.threadId, environmentId, branch, worktreePath: null };
   return {
     routeThreadKey: scopedThreadKey(ref),
-    activeThread: thread as never,
+    activeThread: thread as EnvironmentThreadShell,
     activeThreadId: ref.threadId,
     activeThreadRef: ref,
     threadDetailRef: ref,
@@ -99,6 +99,8 @@ it.each([
 });
 
 function RestoreBranchHarness(props: {
+  readonly nowMinute?: string;
+  readonly slottedApprovalChildKeys?: ReadonlySet<string>;
   readonly thread: ThreadInput;
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
   readonly refreshGitStatus: () => void;
@@ -106,15 +108,22 @@ function RestoreBranchHarness(props: {
 }) {
   const lifecycle = useThreadLifecycle({
     ...props.thread,
+    slottedApprovalChildKeys: props.slottedApprovalChildKeys,
     environmentId,
     currentRouteThreadKeyRef: props.currentRouteThreadKeyRef,
     canOperateThread: true,
     clientSettingsHydrated: true,
-    activeThreadShell: null,
+    activeThreadShell: props.nowMinute
+      ? {
+          ...props.thread.activeThread,
+          settledOverride: "settled",
+          settledAt: "2026-12-01T00:00:00.000Z",
+        }
+      : null,
     limitRecoveryHoldsSnooze: false,
     activeLatestRun: null as never,
     activeProjectCwd: "/repo",
-    serverConfig: null,
+    serverConfig: props.nowMinute ? ({} as never) : null,
     runtimeMode: "full-access" as never,
     isWorking: false,
     runIsLive: false,
@@ -124,7 +133,7 @@ function RestoreBranchHarness(props: {
     activePendingApproval: null as never,
     activePendingUserInput: null as never,
     gitStatusQuery: { refresh: props.refreshGitStatus },
-    nowMinute: "",
+    nowMinute: props.nowMinute ?? "",
     composerRef: { current: { focusAtEnd: props.focusComposer } } as never,
     composerDraftTarget: { kind: "thread", ref: props.thread.activeThreadRef } as never,
     sendInFlightRef: { current: false },
@@ -138,9 +147,11 @@ function RestoreBranchHarness(props: {
   });
   return (
     <>
-      {lifecycle.childInputNow?.description}
-      {lifecycle.childInputNow?.actions}
+      {lifecycle.attentionNow?.description}
+      {lifecycle.attentionNow?.actions}
+      <span>{lifecycle.childInputNow?.waitingLabel}</span>
       {lifecycle.workNow?.actions}
+      {lifecycle.threadStatusLine}
       <button
         type="button"
         disabled={lifecycle.isRestoringThreadBranch}
@@ -151,6 +162,24 @@ function RestoreBranchHarness(props: {
     </>
   );
 }
+
+it("advances the settled label from the supplied minute on a quiet thread", async () => {
+  setup();
+  const thread = threadInput("settled", "main");
+  const view = (minute: string) => (
+    <RestoreBranchHarness
+      thread={thread}
+      currentRouteThreadKeyRef={{ current: thread.routeThreadKey }}
+      refreshGitStatus={() => undefined}
+      focusComposer={() => undefined}
+      nowMinute={minute}
+    />
+  );
+  await using screen = await render(view("2026-12-01T00:05"));
+  expect(screen.getByText("Settled 5m ago").query()).not.toBeNull();
+  await screen.rerender(view("2026-12-01T00:06"));
+  expect(screen.getByText("Settled 6m ago").query()).not.toBeNull();
+});
 
 it.each(["a", "b", "navigation"] as const)(
   "isolates restore completion and queued focus for %s",
@@ -269,3 +298,31 @@ it.each(["Success", "Failure"] as const)(
     completions[1]!({ _tag: "Success", value: undefined });
   },
 );
+
+it("retains the scroll summary when an approval already has a footer slot", async () => {
+  setup();
+  const thread = threadInput("parent", "main");
+  const child = threadInput("child", "main");
+  state.childThreadInputs = [
+    {
+      ...child.activeThread,
+      hasPendingApprovals: true,
+      lineage: {
+        parentThreadId: thread.activeThreadId,
+        rootThreadId: thread.activeThreadId,
+        relationshipToParent: "subagent",
+      },
+    },
+  ];
+  await using screen = await render(
+    <RestoreBranchHarness
+      thread={thread}
+      currentRouteThreadKeyRef={{ current: thread.routeThreadKey }}
+      refreshGitStatus={() => undefined}
+      focusComposer={() => undefined}
+      slottedApprovalChildKeys={new Set([child.routeThreadKey])}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Open approval" }).query()).toBeNull();
+  expect(screen.getByText("Subagent waiting").query()).not.toBeNull();
+});

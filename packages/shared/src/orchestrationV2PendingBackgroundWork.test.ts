@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ProviderThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProviderThreadId, ThreadId, RunId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import {
@@ -20,6 +20,107 @@ describe("backgroundWorkHoldsCompletion", () => {
 });
 
 describe("derivePendingBackgroundWork", () => {
+  const latestRun = { id: RunId.make("last"), ordinal: 1, status: "completed" } as const;
+
+  it("collapses only follow-ups to the same local or remote child even when task IDs collide", () => {
+    const childThreadId = ThreadId.make("child");
+    const remote = (env: string, taskId: string) => ({
+      taskId,
+      kind: "subagent" as const,
+      childThreadId,
+      remoteChild: {
+        environmentId: EnvironmentId.make(env),
+        threadId: childThreadId,
+        label: "Peer",
+      },
+    });
+    const tasks = derivePendingBackgroundWork({
+      latestRun,
+      turnItems: [],
+      providerThreads: [
+        {
+          id: ProviderThreadId.make("pt"),
+          pendingBackgroundTasks: [
+            remote("a", "same"),
+            remote("b", "same"),
+            remote("a", "follow-up"),
+            { kind: "subagent", taskId: "same", childThreadId },
+          ],
+        },
+      ],
+    });
+    expect(
+      tasks.map((task) => task.kind === "subagent" && task.remoteChild?.environmentId),
+    ).toEqual(["a", "b", undefined]);
+  });
+
+  it("enriches only the matching provider alias, leaving same-ID commands on other sources intact", () => {
+    const startedAt = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+    const command = (source: string) => ({
+      type: "command_execution" as const,
+      status: "running" as const,
+      threadId: ThreadId.make(source),
+      nativeItemRef: { nativeId: "native" },
+      id: "item",
+      title: "Build",
+      startedAt,
+    });
+    const tasks = derivePendingBackgroundWork({
+      latestRun,
+      turnItems: [command("a"), command("b")],
+      providerThreads: [
+        {
+          id: ProviderThreadId.make("pt"),
+          pendingBackgroundTasks: [
+            {
+              taskId: "provider",
+              description: "Roster",
+              kind: "command",
+              nativeItemId: "native",
+              sourceThreadId: ThreadId.make("b"),
+            },
+          ],
+        },
+      ],
+    });
+    expect(tasks).toMatchObject([
+      { taskId: "provider", description: "Roster", itemId: "item", sourceThreadId: "b", startedAt },
+      { taskId: "native", description: "Build", itemId: "item", sourceThreadId: "a", startedAt },
+    ]);
+  });
+
+  it.each(["subagent", "command_execution"] as const)(
+    "preserves %s timing and identity in the summary",
+    (type) => {
+      const startedAt = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+      const tasks = derivePendingBackgroundWork({
+        latestRun,
+        providerThreads: [],
+        turnItems: [
+          {
+            type,
+            id: "item",
+            status: "running",
+            title: "Work",
+            startedAt,
+            monitor: true,
+            runId: latestRun.id,
+          },
+        ],
+      });
+      expect(tasks).toEqual([
+        {
+          taskId: "item",
+          itemId: "item",
+          kind: type === "subagent" ? "subagent" : "monitor",
+          runId: latestRun.id,
+          description: "Work",
+          startedAt,
+        },
+      ]);
+    },
+  );
+
   it("takes each subagent item's instance from its joined owner", () => {
     const owner = ProviderInstanceId.make("claude-owner");
     const tasks = derivePendingBackgroundWork({
@@ -37,8 +138,8 @@ describe("derivePendingBackgroundWork", () => {
       ],
     });
     expect(tasks).toEqual([
-      { taskId: "owned-item", kind: "subagent", providerInstanceId: owner },
-      { taskId: "unknown-item", kind: "subagent" },
+      { taskId: "owned-item", itemId: "owned-item", kind: "subagent", providerInstanceId: owner },
+      { taskId: "unknown-item", itemId: "unknown-item", kind: "subagent" },
     ]);
   });
 
@@ -112,7 +213,9 @@ describe("derivePendingBackgroundWork", () => {
         },
       ],
     });
-    expect(tasks).toEqual([{ taskId: "cmd-1", description: "npm test", kind: "command" }]);
+    expect(tasks).toEqual([
+      { taskId: "cmd-1", itemId: "item-1", description: "npm test", kind: "command" },
+    ]);
   });
 
   it("excludes rolled_back items when the latest run is waiting", () => {
@@ -147,6 +250,8 @@ describe("derivePendingBackgroundWork", () => {
     expect(tasks).toEqual([
       {
         taskId: "cmd-new",
+        itemId: "item-new",
+        runId: "run-2",
         description: "still pending",
         kind: "command",
       },
@@ -176,7 +281,9 @@ describe("derivePendingBackgroundWork", () => {
         },
       ],
     });
-    expect(tasks).toEqual([{ taskId: "cmd-1", description: "npm test", kind: "command" }]);
+    expect(tasks).toEqual([
+      { taskId: "cmd-1", itemId: "item-1", description: "npm test", kind: "command" },
+    ]);
   });
 
   it("dedupes roster entries against turn items by native task id", () => {
@@ -202,7 +309,12 @@ describe("derivePendingBackgroundWork", () => {
       ],
     });
     expect(tasks).toEqual([
-      { taskId: "task-9", description: "Agent review", kind: "background_task" },
+      {
+        taskId: "task-9",
+        itemId: "item-sub",
+        description: "Agent review",
+        kind: "background_task",
+      },
     ]);
   });
 
@@ -230,7 +342,7 @@ describe("derivePendingBackgroundWork", () => {
       ],
     });
     expect(tasks).toEqual([
-      { taskId: "mon-2", description: "finite monitor", kind: "background_task" },
+      { taskId: "mon-2", itemId: "item-2", description: "finite monitor", kind: "background_task" },
     ]);
   });
 
@@ -307,6 +419,7 @@ describe("derivePendingBackgroundWork", () => {
     expect(tasks).toEqual([
       {
         taskId: "cmd-null",
+        itemId: "item-null-run",
         description: "orphan item",
         kind: "command",
       },
@@ -398,13 +511,15 @@ describe("derivePendingBackgroundWork kinds", () => {
       },
       {
         taskId: "item-sub-other",
+        itemId: "item-sub-other",
         description: "Review src/math.ts",
         kind: "subagent",
         childThreadId: "thread:other",
       },
-      { taskId: "cmd", description: "npm test", kind: "command" },
+      { taskId: "cmd", itemId: "item-cmd", description: "npm test", kind: "command" },
       {
         taskId: "item-run",
+        itemId: "item-run",
         description: "vp run check:changed",
         kind: "command",
         awaited: true,
@@ -436,6 +551,7 @@ describe("derivePendingBackgroundWork kinds", () => {
     expect(tasks).toEqual([
       {
         taskId: "remote",
+        itemId: "item-remote",
         description: "Build on the Mac",
         kind: "subagent",
         remoteChild: { environmentId: "env-mac", threadId: "thread-there", label: "Mac mini" },

@@ -16,6 +16,7 @@ import {
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
   OrchestrationV2DispatchCommandError,
+  OrchestrationV2PendingBackgroundTask,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
@@ -49,6 +50,24 @@ const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
 );
 
 describe("orchestration V2 contracts", () => {
+  it("round-trips a newer task kind's source and timing without its private payload", () => {
+    const codec = Schema.toCodecJson(OrchestrationV2PendingBackgroundTask);
+    const identity = {
+      taskId: "alias",
+      nativeItemId: "native",
+      itemId: "item",
+      sourceThreadId: "child",
+      runId: "run",
+      startedAt: DateTime.formatIso(now),
+    };
+    const decoded = Schema.decodeSync(codec)({
+      ...identity,
+      kind: "future",
+      command: "private",
+    });
+    expect(Schema.encodeSync(codec)(decoded)).toEqual({ ...identity, kind: "background_task" });
+  });
+
   it.each(["message-not-found", "limit-reached"] as const)(
     "preserves the %s message star rejection across RPC encoding",
     (messageStarReason) => {

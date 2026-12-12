@@ -2,7 +2,7 @@ import { t, msg } from "~/i18n";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { Dispatch } from "react";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
 import type { ComposerHandleRef } from "../../composerHandleContext";
@@ -22,6 +22,8 @@ import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   type EnvironmentId,
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2Subagent,
   type ScopedThreadRef,
   type ThreadId,
   ProviderInteractionMode,
@@ -38,6 +40,7 @@ import {
   BACKGROUND_WORK_STOP_RETRY_AFTER_MS,
   type BackgroundWorkStopRequest,
   isBackgroundWorkStopPending,
+  deriveThreadFooterRowModel,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { useAcknowledgeThreadWoke, useThreadActions } from "../../hooks/useThreadActions";
 import { settleAndAdvance } from "../../settleAndAdvance";
@@ -72,6 +75,7 @@ import { vcsEnvironment } from "../../state/vcs";
 import { useChildThreadInputs, readThreadShell, waitForThreadShell } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { environmentShell } from "../../state/shell";
+import { useBackgroundWorkDetails } from "./BackgroundWorkDetails";
 import { ThreadStatusLine } from "./ThreadStatusLine";
 import { formatRelativeTimeLabel } from "../../timestampFormat";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -131,9 +135,10 @@ interface ThreadLifecycleInput {
   readonly isWorking: boolean;
   /** Also true while the server prepares, starts, or queues a run this client did not send. */
   readonly runIsLive: boolean;
-  readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItem>[0]["tasks"];
-  readonly turnItems: Parameters<typeof backgroundWorkNowItem>[0]["turnItems"];
-  readonly subagents: Parameters<typeof backgroundWorkNowItem>[0]["subagents"];
+  readonly pendingBackgroundTasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
+  readonly slottedApprovalChildKeys?: ReadonlySet<string> | undefined;
+  readonly turnItems: ThreadStructure["turnItems"];
+  readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
   readonly activePendingApproval: PendingThreadRequests["activePendingApproval"];
   readonly activePendingUserInput: PendingThreadRequests["activePendingUserInput"];
   readonly localCheckoutBranchMismatch: {
@@ -450,6 +455,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   );
   const handleStopBackgroundWork = async () => {
     if (
+      runIsLive ||
       isStoppingBackgroundWork ||
       !activeThread ||
       !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
@@ -496,6 +502,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const handleStopBackgroundTask = async (taskId: string, target: SubagentStopTarget) => {
     const threadKey = `${environmentId}:${activeThreadId}`;
     if (
+      runIsLive ||
       stoppingTaskIds[threadKey] !== undefined ||
       !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
     )
@@ -578,16 +585,34 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   };
   const onOpenRelatedThreadStable = useStableCallback(onOpenRelatedThread);
   const childThreadInputs = useChildThreadInputs(activeThreadRef);
-  const childInputNow = childInputNowItem(
-    {
-      childThreadInputs,
-      parentAwaitingUser: Boolean(
-        activePendingApproval || activePendingUserInput || activeThreadShell?.hasPendingUserInput,
-      ),
-      onOpenThread: onOpenRelatedThreadStable,
-    },
-    t,
-  );
+  const footer = activeThread
+    ? deriveThreadFooterRowModel(
+        {
+          environmentId,
+          threadId: activeThread.id,
+          tasks: activeBackgroundTasks,
+          turnItems,
+          subagents,
+          runIsLive,
+          childThreadInputs,
+          slottedApprovalChildKeys: input.slottedApprovalChildKeys,
+        },
+        t,
+      )
+    : null;
+  const childInputProps = {
+    parentAwaitingUser: Boolean(
+      activePendingApproval || activePendingUserInput || activeThreadShell?.hasPendingUserInput,
+    ),
+    onOpenThread: onOpenRelatedThreadStable,
+    childThreadInputs,
+  };
+  // Scroll-to-end still needs to report a child whose approval is already in the footer.
+  const childInputNow = childInputNowItem(childInputProps, t);
+  const footerChildInput =
+    footer && footer.childThreadInputs !== childThreadInputs
+      ? childInputNowItem({ ...childInputProps, childThreadInputs: footer.childThreadInputs }, t)
+      : childInputNow;
 
   const sendStandaloneCommand = async (text: string, failureMessage: string) => {
     if (!activeThread || !clientSettingsHydrated || sendInFlightRef.current) return;
@@ -671,6 +696,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const runStopNow =
     activeThread && runStop !== null
       ? runStopNowItem({
+          environmentId,
           threadId: activeThread.id,
           stop: runStop,
           canForceStop: forceStop.canForceStop,
@@ -678,14 +704,21 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           onForceStop: () => void forceStop.forceStopThread(activeThread.id, runStop.runId),
         })
       : null;
-  const backgroundWorkNow = activeThread
-    ? backgroundWorkNowItem(
-        {
+  const { backgroundWorkDetails, detailsTrigger, showDetails } = useBackgroundWorkDetails({
+    environmentId,
+    ownerKey: routeThreadKey,
+    background: footer?.background ?? null,
+    runIsLive,
+    onOpenThread: onOpenRelatedThreadStable,
+  });
+  const backgroundWorkNow =
+    activeThread && footer
+      ? backgroundWorkNowItem({
           environmentId,
           threadId: activeThread.id,
-          tasks: activeBackgroundTasks,
-          turnItems,
-          subagents,
+          presentation: footer.background,
+          detailsTrigger,
+          showDetails,
           // Interrupt stops the active run first, not this work; the composer owns that Stop.
           stopDisabled: runIsLive || !canOperateThread || isStoppingBackgroundWork,
           stopping: isStoppingBackgroundWork,
@@ -693,23 +726,21 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           stoppingTaskId,
           onStopTask: handleStopBackgroundTaskStable,
           onOpenThread: onOpenRelatedThreadStable,
-        },
-        t,
-      )
-    : null;
+        })
+      : null;
   const stall = useThreadStall(activeThreadShell);
   const stalledNow =
     activeThread && stall
-      ? stalledNowItem({ threadId: activeThread.id, lastEventAt: stall.lastEventAt })
+      ? stalledNowItem({ environmentId, threadId: activeThread.id, lastEventAt: stall.lastEventAt })
       : null;
-  // The relative times read the clock; nowMinute re-renders them on the minute.
   const snoozedUntil = activeThreadShell?.snoozedUntil ?? null;
   const settledAt = activeThreadShell?.settledAt ?? null;
   const settledReason = settledReasonLabel(activeThreadShell?.settledReason);
   // Same rounding as the sidebar's snoozed shelf, so both read the same hour.
   const snoozeNow = `${nowMinute}:00.000Z`;
+  const nowMs = Date.parse(snoozeNow);
   const snoozeWake =
-    snoozedUntil && Date.parse(snoozedUntil) > Date.parse(snoozeNow)
+    snoozedUntil && Date.parse(snoozedUntil) > nowMs
       ? snoozeWakeLabel(snoozedUntil, { now: snoozeNow }, t)
       : null;
   const threadStatusLine = activeThreadSnoozed ? (
@@ -717,7 +748,6 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       <ThreadStatusLine
         icon={<AlarmClockIcon />}
         label={snoozeWake ? t("Snoozed, {time} left", { time: snoozeWake }) : t("Snoozed")}
-        clockMinute={nowMinute}
         actionLabel={isUnsnoozing ? t("Waking...") : t("Wake now")}
         actionDisabled={!canTriageThread || isUnsnoozing}
         onAction={() => void handleUnsnoozeActiveThreadStable()}
@@ -730,13 +760,12 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
         settledAt === null
           ? (settledReason ?? t("Settled"))
           : settledReason === null
-            ? t("Settled {time}", { time: formatRelativeTimeLabel(settledAt, undefined, t) })
+            ? t("Settled {time}", { time: formatRelativeTimeLabel(settledAt, nowMs, t) })
             : t("{reason} · {time}", {
                 reason: settledReason,
-                time: formatRelativeTimeLabel(settledAt, undefined, t),
+                time: formatRelativeTimeLabel(settledAt, nowMs, t),
               })
       }
-      clockMinute={nowMinute}
       actionLabel={isUnsettling ? t("Un-settling...") : t("Un-settle")}
       actionDisabled={!canOperateThread || isUnsettling}
       onAction={() => void handleUnsettleActiveThreadStable()}
@@ -861,7 +890,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     acknowledgeActiveThreadWoke,
     activeBranchMismatchKey,
     // A Stop that went unanswered needs the user; one in progress is the thread's work.
-    attentionNow: runStop?.state === "unresponsive" ? runStopNow : childInputNow,
+    attentionNow: runStop?.state === "unresponsive" ? runStopNow : footerChildInput,
     workNow: runStop?.state === "stopping" ? runStopNow : (backgroundWorkNow ?? stalledNow),
     childInputNow,
     goalNow,
@@ -874,5 +903,6 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     setBranchMismatchDismissTick,
     showBranchMismatchBanner,
     threadStatusLine,
+    backgroundWorkDetails,
   };
 }
