@@ -138,3 +138,16 @@ describe("chat canvas model", () => {
     );
   });
 });
+
+it("shares the overlapping preview's lower inset with timeline follow", () => {
+  const model = resolveChatCanvasModel({
+    measurements: measurements(700),
+    detailsCardMeasurement: null,
+    threadRef,
+    preview,
+    detailsCardInlineOpen: false,
+  });
+  expect(model.layout.overlapsChat).toBe(true);
+  expect(model.previewInset).toBe(Math.ceil(model.container.height - model.layout.frame!.y));
+  expect(model.previewInset).toBeGreaterThan(180);
+});

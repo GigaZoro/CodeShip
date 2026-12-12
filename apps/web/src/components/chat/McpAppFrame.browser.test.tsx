@@ -1,6 +1,6 @@
 import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { injectMcpAppDocumentBootstrap } from "@t3tools/shared/mcpApp";
 
@@ -86,6 +86,46 @@ const nextInitializedFrom = () =>
   });
 
 describe("McpAppFrame", () => {
+  it("expands out of a narrow chat canvas and returns to the same inline row", async () => {
+    setup(
+      injectMcpAppDocumentBootstrap(`<button>Expand</button><script>
+      document.querySelector("button").onclick = () => parent.postMessage({
+        jsonrpc: "2.0", id: 1, method: "ui/request-display-mode", params: { mode: "fullscreen" }
+      }, "*");
+      parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized" }, "*");
+    </script>`),
+    );
+    const initialized = nextInitializedFrom();
+    await using screen = await render(
+      <div data-chat-canvas style={{ width: 340 }}>
+        <McpAppFrame
+          environmentId={EnvironmentId.make("environment")}
+          threadId={ThreadId.make("thread")}
+          conversationThreadId={ThreadId.make("thread")}
+          itemId={TurnItemId.make("item")}
+          revision="1"
+          app={{
+            attachmentId: "attachment",
+            server: "Demo",
+            tool: "show",
+            resourceUri: "ui://demo/app",
+          }}
+          onSendMessage={undefined}
+        />
+      </div>,
+    );
+    await initialized;
+    const frame = screen.getByTitle("Demo app");
+    const row = frame.element().parentElement!.parentElement!;
+    const before = row.getBoundingClientRect();
+    expect(frame.element().clientWidth).toBe(340);
+    await page.frameLocator(frame).getByRole("button", { name: "Expand" }).click();
+    await vi.waitFor(() => expect(frame.element().clientWidth).toBe(window.innerWidth));
+    expect(row.getBoundingClientRect().height).toBe(before.height);
+    await screen.getByRole("button", { name: "Exit full screen" }).click();
+    expect(frame.element().clientWidth).toBe(340);
+  });
+
   it("keeps a reopened app when the old document's second teardown finishes late", async () => {
     setup(APP_HTML);
     const firstInitialized = nextInitializedFrom();

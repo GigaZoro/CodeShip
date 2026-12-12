@@ -26,7 +26,7 @@ export function ChatBannerLane(props: {
     setThreadErrorBannerDismissTick,
   } = props;
   return (
-    <div className="z-30 flex shrink-0 flex-col ps-(--chat-lane-inset-start,0px) pe-(--chat-lane-inset-end,0px) empty:hidden not-empty:pb-2">
+    <div className="z-30 flex max-h-[40%] shrink-0 flex-col overflow-y-auto overscroll-contain ps-(--chat-lane-inset-start,0px) pe-(--chat-lane-inset-end,0px) empty:hidden not-empty:pb-2">
       <ThreadErrorBanner
         error={threadError}
         errorClass={threadErrorClass}
