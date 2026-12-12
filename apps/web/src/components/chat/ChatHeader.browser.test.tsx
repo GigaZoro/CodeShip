@@ -22,9 +22,12 @@ vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
 }));
 
 import { render, stubGlobal } from "../../../test/render";
+import "~/index.css";
+import { PopoverCreateHandle } from "../ui/popover";
+import { ThreadVitalsStrip } from "./ThreadVitalsStrip";
 import { ChatHeader } from "./ChatHeader";
 
-function header(title: string, storedTitle = title) {
+function header(title: string, { storedTitle = title, withParent = false } = {}) {
   return (
     <>
       <ChatHeader
@@ -34,7 +37,10 @@ function header(title: string, storedTitle = title) {
         storedThreadTitle={storedTitle}
         isServerThread
         activeProject={null}
-        parentThreadLink={null}
+        parentThreadLink={
+          withParent ? { threadId: ThreadId.make("parent"), title: "Origin" } : null
+        }
+        activeThreadLinkOrigin={withParent ? "Work" : null}
         onOpenThread={() => {}}
         onNewThreadInProject={() => {}}
       />
@@ -75,7 +81,7 @@ it.each(["blur", "Enter"] as const)(
 
 it("renames a side chat from its stored name, not the translated one it shows", async () => {
   persisted.title = "Side chat";
-  await using screen = await render(header("Бічний чат", persisted.title));
+  await using screen = await render(header("Бічний чат", { storedTitle: persisted.title }));
   await screen.getByRole("button", { name: "Thread actions for Бічний чат" }).dblClick();
   const input = screen.getByRole("textbox", { name: "Thread title" });
   await expect.element(input).toHaveValue("Side chat");
@@ -114,4 +120,41 @@ it("keeps the Escape that cancels a rename from also reaching window shortcuts",
   await expect.element(input).not.toBeInTheDocument();
   expect(persisted.title).toBe("New thread");
   expect(windowEscapes).toEqual([true]);
+});
+
+it("keeps breadcrumb targets apart, collapsing the parent before paint and preserving the origin during rename", async () => {
+  await using screen = await render(
+    <div style={{ width: 340 }}>{header("A", { withParent: true })}</div>,
+  );
+  const parent = screen.getByRole("button", { name: "Open parent thread: Origin" }).element();
+  const title = screen.getByRole("button", { name: "Thread actions for A" });
+  const origin = screen.getByText("From Work");
+  expect(parent.querySelector("[data-parent-breadcrumb-ellipsis]")).toBeVisible();
+  const parentBox = parent.getBoundingClientRect();
+  const titleBox = title.element().getBoundingClientRect();
+  for (const box of [parentBox, titleBox]) {
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(24);
+  }
+  expect(titleBox.left).toBeGreaterThan(parentBox.right);
+  const before = origin.element().getBoundingClientRect();
+  expect(before.left - titleBox.right).toBeGreaterThanOrEqual(6);
+  await title.getByRole("heading").dblClick();
+  await screen.getByRole("textbox", { name: "Thread title" }).fill("A longer title");
+  expect(origin.element().getBoundingClientRect().toJSON()).toEqual(before.toJSON());
+});
+
+it("keeps context pressure visible in a 500px split", async () => {
+  await using screen = await render(
+    <div className="@container/chat-header" style={{ width: 500 }}>
+      <ThreadVitalsStrip
+        environmentId={EnvironmentId.make("environment")}
+        gitCwd={null}
+        isGitRepo={false}
+        pullRequests={[]}
+        contextUsedPercentage={91}
+        handle={PopoverCreateHandle()}
+      />
+    </div>,
+  );
+  await expect.element(screen.getByText("91% context")).toBeVisible();
 });

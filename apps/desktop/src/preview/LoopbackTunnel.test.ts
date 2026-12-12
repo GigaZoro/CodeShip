@@ -110,6 +110,7 @@ const makeTunnel = (
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ElectronWindow.ElectronWindow, {
+              hasTitleBarOverlay: () => false,
               currentMainOrFirst: Effect.succeedSome(window as unknown as Electron.BrowserWindow),
             }),
             host ?? Layer.empty,
