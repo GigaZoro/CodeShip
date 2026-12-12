@@ -1442,7 +1442,11 @@ describe("RepoConcurrencyAdmission.check", () => {
     "a delayed %s cannot restore a peer cleared by a newer disabled status read",
     (delay) =>
       Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
+        const hold = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
         const link = makeLink(PEER_A_ID);
         let enabled = true;
         let delayed = false;
@@ -1451,11 +1455,11 @@ describe("RepoConcurrencyAdmission.check", () => {
           peerLinksEnabled: () => enabled,
           onStoredList: () => Effect.succeed([link]),
           onPeerList: () =>
-            (delayed && delay === "list" ? Deferred.await(release) : Effect.void).pipe(
+            (delayed && delay === "list" ? hold : Effect.void).pipe(
               Effect.as([offline ? makeLink(PEER_A_ID, { status: "unreachable" }) : link]),
             ),
           onPeerCall: () =>
-            (delayed && delay === "probe" ? Deferred.await(release) : Effect.void).pipe(
+            (delayed && delay === "probe" ? hold : Effect.void).pipe(
               Effect.as({
                 capacity: {
                   activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: 1 },
@@ -1469,12 +1473,11 @@ describe("RepoConcurrencyAdmission.check", () => {
           yield* check;
           delayed = true;
           const older = yield* check.pipe(Effect.forkChild);
-          yield* TestClock.adjust(Duration.millis(1));
+          yield* Deferred.await(started);
           enabled = false;
           assert.deepEqual(yield* admission.parkedImplementationSlots!, []);
-          yield* TestClock.adjust(Duration.millis(1));
           yield* Deferred.succeed(release, undefined);
-          yield* Fiber.join(older);
+          assert.equal((yield* Fiber.join(older)).activeCount, 0);
           enabled = true;
           offline = true;
           assert.equal((yield* check).activeCount, 0);
@@ -1738,9 +1741,9 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
-  const firstContactAnswer = (holder: string) => ({
+  const firstContactAnswer = (holder: string, count = 3) => ({
     capacity: {
-      activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: 3 },
+      activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: count },
       implementationSlotHoldersByRepo: {
         [REPO_IDENTITY.canonicalKey]: [
           {
@@ -1753,14 +1756,21 @@ describe("RepoConcurrencyAdmission.check", () => {
         ],
       },
       implementationBudget: { limit: 9 },
-      occupiedImplementationSeats: 3,
+      occupiedImplementationSeats: count,
     },
   });
 
-  it.effect.each(["status read", "seat share", "pending probe", "overlapping probe"] as const)(
+  it.effect.each([
+    "status read",
+    "seat share",
+    "pending probe",
+    "overlapping probe",
+    "overlapping miss",
+  ] as const)(
     "counts a reachable first contact when a newer %s has no repository answer",
     (newer) =>
       Effect.gen(function* () {
+        const overlapping = newer === "overlapping probe" || newer === "overlapping miss";
         const delayed = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
         const holdFirst = Deferred.succeed(delayed, undefined).pipe(
@@ -1778,8 +1788,7 @@ describe("RepoConcurrencyAdmission.check", () => {
             // Seed a different peer so the local status read checks stored links.
             lists += 1;
             if (lists === 1) return Effect.succeed([makeLink(PEER_A_ID)]);
-            if (lists === 2 && newer !== "overlapping probe")
-              return holdFirst.pipe(Effect.as([peer]));
+            if (lists === 2 && !overlapping) return holdFirst.pipe(Effect.as([peer]));
             return Effect.succeed(
               offline ? [makeLink(PEER_B_ID, { status: "unreachable" })] : [peer],
             );
@@ -1789,15 +1798,19 @@ describe("RepoConcurrencyAdmission.check", () => {
             if (id === PEER_A_ID)
               return Effect.succeed({ capacity: { activeImplementationThreadsByRepo: {} } });
             calls += 1;
-            if (calls === 1 && newer === "overlapping probe") {
+            if (calls === 1 && overlapping) {
               return holdFirst.pipe(Effect.as(firstContactAnswer("thread:direct")));
             }
-            const newerProbe =
-              newer === "overlapping probe" || (newer === "pending probe" && calls === 1);
-            if (newerProbe) {
+            if (overlapping || (newer === "pending probe" && calls === 1)) {
               return Deferred.succeed(probing, undefined).pipe(
                 Effect.andThen(Deferred.await(releaseProbe)),
-                Effect.as(firstContactAnswer("thread:newer")),
+                Effect.andThen(
+                  newer === "overlapping miss"
+                    ? Effect.fail(
+                        new OrchestratorMcpFailure({ code: "unreachable", message: "offline" }),
+                      )
+                    : Effect.succeed(firstContactAnswer("thread:newer")),
+                ),
               );
             }
             return Effect.succeed(firstContactAnswer("thread:direct"));
@@ -1811,7 +1824,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           const first = yield* check.pipe(Effect.forkChild);
           yield* Deferred.await(delayed);
           const second =
-            newer === "pending probe" || newer === "overlapping probe"
+            newer === "pending probe" || overlapping
               ? yield* check.pipe(Effect.forkChild)
               : undefined;
           if (second) yield* Deferred.await(probing);
@@ -1826,16 +1839,81 @@ describe("RepoConcurrencyAdmission.check", () => {
           const winner = second ? yield* Fiber.join(second) : direct;
           offline = true;
           const cached = yield* check;
+          const latestHolder =
+            second && newer !== "overlapping miss" ? "thread:newer" : "thread:direct";
           for (const [decision, holder] of [
             [direct, "thread:direct"],
-            [winner, second ? "thread:newer" : "thread:direct"],
-            [cached, second ? "thread:newer" : "thread:direct"],
+            [winner, latestHolder],
+            [cached, latestHolder],
           ] as const) {
             assert.deepEqual([decision.activeCount, decision.allowed], [3, false]);
             assert.equal(decision.breakdown[1]?.holders?.[0]?.threadId, ThreadId.make(holder));
           }
-          // The direct result is for this caller alone while a newer measurement is pending.
+          // A newer probe in flight still prevents publication of older tuning inputs.
           if (second) assert.equal(directSeats, localSeats);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.each([
+    { miss: "offline listing", ageMs: 1 },
+    { miss: "offline listing", ageMs: 600_000 },
+    { miss: "transient probe failure", ageMs: 1 },
+    { miss: "transient probe failure", ageMs: 600_000 },
+  ] as const)(
+    "counts a fresh answer after a newer $miss with a $ageMs ms old answer",
+    ({ miss, ageMs }) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const peer = makeLink(PEER_A_ID);
+        const links = [peer];
+        const parked = ageMs === 600_000;
+        let calls = 0;
+        const layer = makeAdmissionLayer({
+          options: { limit: 3 },
+          peerLinks: links,
+          onPeerCall: () => {
+            calls += 1;
+            if (calls === 1)
+              return Effect.succeed(firstContactAnswer("thread:seed", parked ? 3 : 1));
+            if (calls === 2) {
+              return Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(firstContactAnswer("thread:fresh")),
+              );
+            }
+            return Effect.fail(
+              new OrchestratorMcpFailure({ code: "unreachable", message: "offline" }),
+            );
+          },
+        });
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const check = admission.check({ projectId: TARGET_PROJECT_ID });
+          yield* check;
+          yield* TestClock.adjust(Duration.millis(ageMs));
+          const first = yield* check.pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          const offline = { ...peer, status: "unreachable" as const };
+          if (miss === "offline listing") links[0] = offline;
+          const newer = yield* check;
+          assert.deepEqual([newer.activeCount, newer.allowed], [parked ? 0 : 1, true]);
+          yield* TestClock.adjust(Duration.millis(1));
+          yield* Deferred.succeed(release, undefined);
+          const late = yield* Fiber.join(first);
+          links[0] = offline;
+          yield* TestClock.adjust(Duration.millis(599_998));
+          const cached = yield* check;
+          for (const decision of [late, cached]) {
+            assert.deepEqual([decision.activeCount, decision.allowed], [3, false]);
+            assert.equal(
+              decision.breakdown[1]?.holders?.[0]?.threadId,
+              ThreadId.make("thread:fresh"),
+            );
+          }
+          yield* TestClock.adjust(Duration.millis(1));
+          assert.equal((yield* check).activeCount, 0);
         }).pipe(Effect.provide(layer));
       }),
   );

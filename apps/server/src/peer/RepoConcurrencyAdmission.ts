@@ -715,24 +715,27 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     {
       readonly answer: PeerAnswer | undefined;
       readonly link: ObservedPeer | undefined;
-      readId: number;
+      // Only an answer or a definitive clear can supersede another capacity decision.
+      readonly decisionReadId: number;
+      readonly pendingProbes: Set<number>;
       readonly observedAtNanos: bigint;
       readonly pendingReturns: Set<string> | undefined;
       readonly aliases: Map<string, ReadonlyArray<string>>;
-      missed: boolean;
+      miss: { readonly readId: number; readonly label: string } | undefined;
     }
   >();
   // Status needs a missed probe to report an outage. Any reuse must respect the age limit.
   const parkedAnswer = (environmentId: EnvironmentId, now: bigint, reusing = false) => {
     const last = lastPeerObservations.get(environmentId);
-    if (!last?.answer || !(last.missed || reusing)) return undefined;
+    if (!last?.answer || !(last.miss || reusing)) return undefined;
     const age = Duration.nanos(now - last.observedAtNanos);
     return Duration.isGreaterThanOrEqualTo(age, PEER_COUNT_REUSE_WINDOW)
       ? { answer: last.answer, age }
       : undefined;
   };
 
-  // Concurrent checks observe the same peer; only the newest observation may replace the stored one.
+  // An unanswered first probe registers the pairing for revocation without displacing
+  // an earlier probe that can still report capacity. Preserve any prior clear as well.
   const recordPeerObservation = (
     environmentId: EnvironmentId,
     readId: number,
@@ -741,7 +744,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     link?: PeerLink,
   ) => {
     const last = lastPeerObservations.get(environmentId);
-    if (last && readId < last.readId) return undefined;
+    if (last && readId < last.decisionReadId) return undefined;
+    const starting = link !== undefined && answer === undefined;
     // One probe refreshes every repository, but each checks its own limit on its next admission.
     const parked = answer && parkedAnswer(environmentId, observedAtNanos);
     const previous = parked ? new Set(occupiedRepos(parked.answer).keys()) : last?.pendingReturns;
@@ -750,11 +754,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const observation = {
       answer,
       link: link && { environmentId, label: link.label, linkedAt: link.linkedAt },
-      readId,
+      decisionReadId: starting ? (last?.decisionReadId ?? 0) : readId,
+      pendingProbes: last?.pendingProbes ?? new Set<number>(),
       observedAtNanos,
       pendingReturns,
       aliases: pendingReturns && last ? last.aliases : new Map<string, ReadonlyArray<string>>(),
-      missed: false,
+      miss: answer && last?.miss && last.miss.readId > readId ? last.miss : undefined,
     };
     lastPeerObservations.set(environmentId, observation);
     return observation;
@@ -1012,13 +1017,35 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         Effect.catchDefect(() => Effect.succeed(DEFINITE_MISS)),
       );
 
+  const recordPeerMiss = (
+    link: ObservedPeer,
+    targetKeys: ReadonlyArray<string>,
+    readId: number,
+  ) => {
+    const last = lastPeerObservations.get(link.environmentId);
+    if (
+      !last?.link ||
+      !DateTime.Equivalence(last.link.linkedAt, link.linkedAt) ||
+      readId < last.decisionReadId
+    )
+      return;
+    if (!last.miss || readId > last.miss.readId) last.miss = { readId, label: link.label };
+    // A return can be seen through separate single-remote clones of this checkout.
+    if (
+      targetKeys.length > 1 &&
+      last.answer &&
+      peerSlotsForKeys(last.answer.countsByRepo, last.answer.holdersByRepo, targetKeys) > 0
+    ) {
+      for (const key of targetKeys) last.aliases.set(key, targetKeys);
+    }
+  };
+
   // A superseded probe still needs the winning count for its own decision. It cannot
   // refresh the answer, claim a return warning or publish stale tuning inputs.
   const cachedPeerCount = (
     link: ObservedPeer,
     targetKeys: ReadonlyArray<string>,
     now: bigint,
-    missedReadId?: number,
   ): PeerCount => {
     const last = lastPeerObservations.get(link.environmentId);
     if (!last?.answer || !last.link || !DateTime.Equivalence(last.link.linkedAt, link.linkedAt)) {
@@ -1029,16 +1056,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     }
     const { answer } = last;
     const count = peerSlotsForKeys(answer.countsByRepo, answer.holdersByRepo, targetKeys);
-    if (missedReadId !== undefined && missedReadId >= last.readId) {
-      last.readId = missedReadId;
-      last.missed = true;
-      // A return can be seen through separate single-remote clones of this checkout.
-      if (targetKeys.length > 1 && count > 0) {
-        for (const key of targetKeys) last.aliases.set(key, targetKeys);
-      }
-    }
     const parked = parkedAnswer(link.environmentId, now, true);
-    const label = missedReadId === last.readId ? link.label : last.link.label;
+    const label = last.miss?.label ?? last.link.label;
     return {
       entry: {
         environmentId: link.environmentId,
@@ -1059,13 +1078,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     if (readId >= latestListing.readId) return false;
     const linkedAt = latestListing.pairings.get(link.environmentId);
     if (!linkedAt || !DateTime.Equivalence(linkedAt, link.linkedAt)) return true;
-    const last = lastPeerObservations.get(link.environmentId);
-    if (!last || readId >= last.readId) return false;
-    return (
-      last.answer !== undefined ||
-      !last.link ||
-      !DateTime.Equivalence(last.link.linkedAt, link.linkedAt)
-    );
+    return (lastPeerObservations.get(link.environmentId)?.decisionReadId ?? 0) > readId;
   };
 
   const countPeer = Effect.fn("RepoConcurrencyAdmission.countPeer")(function* (
@@ -1073,17 +1086,24 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     link: PeerLinkSummary,
     targetKeys: ReadonlyArray<string>,
     readId: number,
-  ): Effect.fn.Return<PeerCount> {
+  ): Effect.fn.Return<PeerCount | undefined> {
     const probeStartedAtNanos = yield* Clock.monotonicTimeNanos;
-    if (hasNewerPeerDecision(link, readId)) {
-      return cachedPeerCount(link, targetKeys, probeStartedAtNanos);
+    if (hasNewerPeerDecision(link, readId)) return undefined;
+    if (link.status !== "reachable") {
+      recordPeerMiss(link, targetKeys, readId);
+      return undefined;
     }
     // A status read can revoke the link while even its first probe is in flight.
-    if (link.status === "reachable" && !lastPeerObservations.get(link.environmentId)?.answer) {
-      recordPeerObservation(link.environmentId, readId, probeStartedAtNanos, undefined, link);
-    }
-    const outcome =
-      link.status === "reachable" ? yield* probePeer(client, link.environmentId) : TRANSIENT_MISS;
+    const last = lastPeerObservations.get(link.environmentId);
+    const current = last?.link
+      ? last
+      : recordPeerObservation(link.environmentId, readId, probeStartedAtNanos, undefined, link);
+    if (!current) return undefined;
+    current.pendingProbes.add(readId);
+    const outcome = yield* probePeer(client, link.environmentId).pipe(
+      Effect.ensuring(Effect.sync(() => current.pendingProbes.delete(readId))),
+    );
+    if (hasNewerPeerDecision(link, readId)) return undefined;
     if (outcome._tag === "answered") {
       const observation = recordPeerObservation(
         link.environmentId,
@@ -1092,15 +1112,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         outcome,
         link,
       );
+      if (!observation) return undefined;
       const entry = {
         environmentId: link.environmentId,
         label: link.label,
         count: peerSlotsForKeys(outcome.countsByRepo, outcome.holdersByRepo, targetKeys),
         holders: holdersForKeys(outcome.holdersByRepo, targetKeys),
       } satisfies RepoConcurrencyMachineCount;
-      // A newer probe may own the cache without having answered. Keep our reply
-      // local until the final pairing check, without publishing any tuning data.
-      if (!observation) return { entry, answered: undefined };
       if (targetKeys.length > 1) {
         for (const key of targetKeys) observation.aliases.set(key, targetKeys);
       }
@@ -1115,9 +1133,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         },
       };
     }
-    if (!outcome.transient)
-      recordPeerObservation(link.environmentId, readId, probeStartedAtNanos, undefined);
-    return cachedPeerCount(link, targetKeys, yield* Clock.monotonicTimeNanos, readId);
+    if (outcome.transient) recordPeerMiss(link, targetKeys, readId);
+    else recordPeerObservation(link.environmentId, readId, probeStartedAtNanos, undefined);
+    return undefined;
   });
 
   // In shadow mode the legacy repository count would refuse the very drain that brings an
@@ -1339,18 +1357,25 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     // checkout is still being read. Resolve every answer together before using it.
     const resolvePeerCounts = (batch: Effect.Success<typeof readPeerCounts>, now: bigint) => {
       if (!batch) return { counts: [] as PeerCount[], returnedFromParking: false };
-      const { links, readId, counts } = batch;
+      const { links, readId } = batch;
+      const counts: PeerCount[] = [];
       let returnedFromParking = false;
       for (const [index, link] of links.entries()) {
-        if (hasNewerPeerDecision(link, readId)) {
-          counts[index] = cachedPeerCount(link, targetKeys, now);
+        // Resolve misses here too. A concurrent probe can answer while this batch waits.
+        const count = batch.counts[index];
+        if (!count || hasNewerPeerDecision(link, readId)) {
+          counts.push(cachedPeerCount(link, targetKeys, now));
           continue;
         }
-        // Only a fresh answer used by this decision can consume a return warning.
-        const count = counts[index];
-        if (!count?.answered || count.entry.count === 0) continue;
         const observation = lastPeerObservations.get(link.environmentId);
-        if (!observation?.pendingReturns) continue;
+        // Count the valid answer, but withhold tuning while a later probe is outstanding.
+        if (observation?.pendingProbes.values().some((pending) => pending > readId)) {
+          counts.push({ entry: count.entry, answered: undefined });
+          continue;
+        }
+        counts.push(count);
+        // Only a fresh answer used by this decision can consume a return warning.
+        if (count.entry.count === 0 || !observation?.pendingReturns) continue;
         const pending = observation.pendingReturns;
         if (!targetKeys.some((key) => pending.has(key))) continue;
         returnedFromParking = true;
@@ -1363,7 +1388,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       if (readId < latestListing.readId) {
         const listed = new Set(links.map((link) => link.environmentId));
         for (const [id, last] of lastPeerObservations) {
-          if (last.readId > readId && last.link && last.answer && !listed.has(id)) {
+          if (
+            last.link &&
+            last.answer &&
+            !listed.has(id) &&
+            Math.max(last.decisionReadId, last.miss?.readId ?? 0) > readId
+          ) {
             counts.push(cachedPeerCount(last.link, targetKeys, now));
           }
         }
