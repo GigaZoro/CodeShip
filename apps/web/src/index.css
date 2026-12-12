@@ -161,7 +161,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --workspace-controls-top: 0px;
   --chat-safe-start: env(safe-area-inset-left);
   --chat-safe-end: env(safe-area-inset-right);
-  --workspace-controls-end: var(--workspace-controls-right);
   --workspace-controls-left: calc(env(safe-area-inset-left) + 0.75rem);
   --workspace-controls-right: calc(env(safe-area-inset-right) + 0.75rem);
   --workspace-native-controls-inset: 0px;
@@ -629,7 +628,15 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 :root:dir(rtl) {
   --chat-safe-start: env(safe-area-inset-right);
   --chat-safe-end: env(safe-area-inset-left);
-  --workspace-controls-end: var(--workspace-controls-left);
+}
+
+/* Resolve the physical inset here, where the fullscreen or traffic-light override is in scope. */
+@utility workspace-controls-end {
+  inset-inline-end: var(--workspace-controls-right);
+  margin-inline-end: 1px;
+  &:dir(rtl) {
+    inset-inline-end: var(--workspace-controls-left);
+  }
 }
 
 @utility topbar-scroll-fade {

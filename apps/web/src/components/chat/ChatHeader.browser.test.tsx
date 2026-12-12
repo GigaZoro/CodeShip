@@ -139,7 +139,15 @@ it("keeps breadcrumb targets apart, collapsing the parent before paint and prese
   const before = origin.element().getBoundingClientRect();
   expect(before.left - titleBox.right).toBeGreaterThanOrEqual(6);
   await title.getByRole("heading").dblClick();
-  await screen.getByRole("textbox", { name: "Thread title" }).fill("A longer title");
+  const input = screen.getByRole("textbox", { name: "Thread title" });
+  await input.fill("A longer title");
+  const inputWidth = input.element().getBoundingClientRect().width;
+  expect(inputWidth).toBeGreaterThanOrEqual(160);
+  expect(inputWidth).toBe(input.element().closest("li")!.getBoundingClientRect().width);
+  expect(origin.element().getBoundingClientRect().toJSON()).toEqual(before.toJSON());
+  expect(origin.element()).not.toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  expect(origin.element()).toBeVisible();
   expect(origin.element().getBoundingClientRect().toJSON()).toEqual(before.toJSON());
 });
 
