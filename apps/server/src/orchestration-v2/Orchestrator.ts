@@ -3833,6 +3833,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const providerFailed =
           options?.userStarted !== true &&
           failure !== null &&
+          originalRun.queueReleasedForFailure !== failedRun?.id &&
           failure.class !== "validation_error" &&
           failure.class !== "usage_limit" &&
           failedRun?.providerInstanceId === originalRun.providerInstanceId;
@@ -3942,7 +3943,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection.thread.providerInstanceId === failedRun.providerInstanceId &&
           settings.autoResumeLimitedThreads &&
           !limitRecoveryDeclined(projection.thread.limitRecovery, failedRun.id) &&
-          !(yield* projectionStore.hasRunInterruptRequest(threadId, failedRun.id))
+          (yield* projectionStore.getLimitRecoveryCandidates({
+            failedThreadId: threadId,
+            now: nowForLimits ?? (yield* DateTime.now),
+            autoResume: true,
+            snooze: settings.snoozeLimitedThreads,
+            waiting: switching || settings.redeemUsageResets,
+          })).some(
+            (candidate) =>
+              candidate.latestRunId === failedRun.id && !candidate.latestRunStopRequested,
+          )
         )
           return;
         let nextRun = originalRun;
@@ -21303,9 +21313,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : undefined;
         for (const run of queued) {
           const position = sendNowOrder?.findIndex((other) => other.id === run.id);
-          const unheld = draining
-            ? { ...withQueueHold(run, false), queueHeldByUpdateDrain: true }
-            : withQueueHold(run, false);
+          const unheld = {
+            ...withQueueHold(run, false),
+            ...(run.queueHeldByFailure === undefined
+              ? {}
+              : { queueReleasedForFailure: run.queueHeldByFailure }),
+            ...(draining ? { queueHeldByUpdateDrain: true } : {}),
+          };
           yield* emit(
             events,
             command,

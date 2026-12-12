@@ -1003,6 +1003,8 @@ export interface ProjectionStoreV2Shape {
     readonly snooze: boolean;
     readonly waiting?: boolean;
     readonly observeStops?: boolean;
+    /** Check only this thread's failed turn before starting its next queued message. */
+    readonly failedThreadId?: ThreadId;
   }) => Effect.Effect<ReadonlyArray<ProjectionLimitRecoveryCandidate>, ProjectionStoreV2Error>;
   /** Threads whose latest run failed on a rejected login within `maxAgeMs`. */
   readonly getSignedOutCandidates: (options: {
@@ -6398,6 +6400,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             LIMIT 1
           )
           WHERE t.deleted_at IS NULL
+            ${options.failedThreadId === undefined ? sql.literal("") : sql`AND t.thread_id = ${options.failedThreadId}`}
             -- The sweep runs every scheduler tick. Without this list the latest-run
             -- lookup above sorts every run of every thread, tens of milliseconds
             -- for one long thread; only threads with a usage-limit failure qualify. These are
@@ -6406,6 +6409,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
               -- Spelled as in 099_BackgroundRecoveryIndexes so the partial index serves it.
               WHERE failure.type = 'error' AND failure.status = 'failed'
+                ${options.failedThreadId === undefined ? sql.literal("") : sql`AND failure.thread_id = ${options.failedThreadId}`}
                 AND CASE WHEN json_valid(failure.payload_json) THEN
                   json_extract(failure.payload_json, '$.failure.class') = 'usage_limit'
                   ELSE 0 END
@@ -6491,7 +6495,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               row.completed_at === null ? null : DateTime.makeUnsafe(row.completed_at),
           });
         }
-        if (options.waiting !== true) return candidates;
+        if (options.failedThreadId !== undefined || options.waiting !== true) return candidates;
         // Only account switching and reset credits act on a held turn; the provider resumes it at the
         // reset itself.
         const heldRows = yield* sql<{
