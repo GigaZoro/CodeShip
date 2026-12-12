@@ -43,6 +43,7 @@ import {
   threadReadTargetTitle,
   resolveTimelineMinimapHitStrip,
   type MessagesTimelineRow,
+  timelineItemType,
   workEntryDisplayLabel,
   threadReadLabelPrefix,
   workEntryReadOutput,
@@ -161,6 +162,36 @@ describe("resolveAssistantMessageCopyState", () => {
       visible: true,
     });
   });
+});
+
+it("uses a bounded number of row types for long messages, even as ids change", () => {
+  const fixture = makeStreamingTimelineFixture();
+  const rows = deriveMessagesTimelineRows({
+    timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: fixture.visibleTurnItems,
+      optimisticMessages: [],
+    }),
+    isWorking: false,
+    turnDiffSummaries: [],
+    supportsConversationRollback: false,
+  });
+  const types = new Set<string>();
+  for (const row of rows) {
+    if (row.kind !== "message") continue;
+    for (let i = 0; i < 100; i++) {
+      types.add(
+        timelineItemType({
+          ...row,
+          message: {
+            ...row.message,
+            id: MessageId.make(String(i)),
+            text: "very long ".repeat(500 + i),
+          },
+        }),
+      );
+    }
+  }
+  expect(types.size).toBe(2);
 });
 
 describe("deriveMessagesTimelineRows", () => {

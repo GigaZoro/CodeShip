@@ -1,6 +1,7 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 import "~/index.css";
+import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { makeStreamingTimelineFixture } from "../../test-fixtures";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
@@ -13,12 +14,13 @@ import { WorktreeSetupCard } from "./WorktreeSetupCard";
 const createdAt = "2026-03-17T19:12:28.000Z";
 
 function feedback() {
+  const fixture = makeStreamingTimelineFixture();
   return (
     <FeedbackRequestCard
       environmentId={EnvironmentId.make("local")}
       visibility="local"
       item={{
-        ...makeStreamingTimelineFixture().visibleTurnItems[0]!.item,
+        ...fixture.base("feedback", fixture.runId, 1),
         type: "feedback_request",
         feedbackStatus: "sent",
         preview: {
@@ -139,4 +141,16 @@ it("allocates no space for an empty work log block", async () => {
     </section>,
   );
   expect(screen.container.querySelector("section")!.getBoundingClientRect().height).toBe(0);
+});
+
+it("opens completed feedback from the keyboard without animating the virtual row", async () => {
+  await using screen = await render(feedback());
+  await userEvent.tab();
+  const trigger = screen.container.querySelector('[data-slot="collapsible-trigger"]')!;
+  expect.soft(trigger).toBe(document.activeElement);
+  expect.soft(getComputedStyle(trigger).boxShadow).not.toBe("none");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByText("Preview")).toBeVisible();
+  const panel = screen.container.querySelector('[data-slot="collapsible-panel"]')!;
+  expect(getComputedStyle(panel).transitionDuration).toBe("0s");
 });

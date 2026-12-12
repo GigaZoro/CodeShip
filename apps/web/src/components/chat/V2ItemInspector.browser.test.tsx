@@ -10,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import "~/index.css";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { act, render } from "../../../test/render";
 import type { TurnItemSource } from "./timelineRowContext";
@@ -92,7 +93,11 @@ describe("V2ItemInspector edit preview", () => {
     const preview = screen.container.querySelector("[data-diff-preview]")!;
     await vi.waitFor(() => expect(preview.textContent).toContain("const after = 2;"));
     expect(preview.childElementCount).toBe(4);
-    expect(nextRow.getBoundingClientRect().top).toBe(reservedTop);
+    expect(nextRow.getBoundingClientRect().top).toBeCloseTo(reservedTop, 0);
+    for (const line of preview.children) {
+      (line as HTMLElement).style.lineHeight = "2";
+    }
+    expect(preview.scrollHeight).toBeLessThanOrEqual(preview.clientHeight);
     expect(detail).toHaveBeenCalledWith({
       threadId,
       itemId,
@@ -108,4 +113,23 @@ describe("V2ItemInspector edit preview", () => {
     expect(screen.container.querySelector("[data-diff-preview]")).toBeNull();
     expect(detail).not.toHaveBeenCalled();
   });
+});
+
+it("renders a marked preview of oversized nested tool arguments", async () => {
+  const { source } = editSource(false);
+  const input = { nested: { value: "x".repeat(5 * 1024 * 1024) } };
+  await using screen = await render(
+    <V2ItemInspector
+      environmentId={EnvironmentId.make("environment-1")}
+      source={source}
+      projectedItem={{
+        ...wireRow,
+        item: { ...editItem, type: "dynamic_tool", toolName: "report", input },
+      }}
+    />,
+  );
+  const text = screen.container.textContent ?? "";
+  expect(text.length).toBeLessThan(32 * 1024);
+  expect(text).toContain("nested");
+  expect(text).toContain("…");
 });

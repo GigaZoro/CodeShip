@@ -95,6 +95,22 @@ describe("CommandOutputPanel", () => {
     expect(text.indexOf("12 lines not shown")).toBeLessThan(text.indexOf("tail 0"));
   });
 
+  it("keeps sticky actions outside the work group fade and clear of long receipts", async () => {
+    await using screen = await renderPanel(
+      outputAtom(view({ text: lines(80), truncated: false, running: false })),
+      { receipt: "Long receipt ".repeat(8) },
+    );
+    const toolbar = screen.getByRole("toolbar").element();
+    const scroller = screen.container;
+    scroller.style.cssText =
+      "width:320px;height:100px;overflow:auto;--fade-size:24px;--work-group-header-inset:var(--fade-size)";
+    scroller.scrollTop = 50;
+    const bounds = scroller.getBoundingClientRect();
+    const actions = toolbar.getBoundingClientRect();
+    expect.soft(actions.top).toBeGreaterThanOrEqual(bounds.top + 24);
+    expect(actions.right).toBeLessThanOrEqual(bounds.right);
+  });
+
   it("names a command that printed nothing in the cell header", async () => {
     await using screen = await renderPanel(
       outputAtom(view({ text: "", truncated: false, running: false })),

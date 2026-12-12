@@ -28,7 +28,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Switch } from "../ui/switch";
-import { WorkLogRow } from "./WorkLog";
+import { WorkLogButton } from "./WorkLog";
 
 const TITLE = msg("Feedback for the T3 team");
 
@@ -50,7 +50,7 @@ export function FeedbackRequestCard(props: {
       <Collapsible data-v2-item-type={item.type}>
         <CollapsibleTrigger
           render={
-            <WorkLogRow
+            <WorkLogButton
               icon={<Icon className="size-3.5 text-icon-muted" aria-hidden />}
               label={
                 <>
@@ -61,7 +61,7 @@ export function FeedbackRequestCard(props: {
             />
           }
         />
-        <CollapsiblePanel>
+        <CollapsiblePanel animate={false}>
           <div className="pt-2 pb-1 ps-(--chat-rail-start)">
             <FeedbackPreview preview={item.preview} />
           </div>
@@ -191,7 +191,7 @@ function FeedbackPreview({ preview }: { readonly preview: AgentFeedbackPreview }
             <ChevronDownIcon className="size-3.5" aria-hidden />
             {feedbackTraceSummary(preview.trace, t)}
           </CollapsibleTrigger>
-          <CollapsiblePanel>
+          <CollapsiblePanel animate={false}>
             <ol className="mt-2 flex max-h-80 min-w-0 flex-col gap-1 overflow-y-auto font-mono text-xs">
               {feedbackTraceLines(preview.trace, t).map((entry) => (
                 <li key={entry.key} className="min-w-0">
