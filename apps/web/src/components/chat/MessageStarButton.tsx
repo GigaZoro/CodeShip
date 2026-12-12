@@ -22,19 +22,33 @@ import { TimelineRowCtx } from "./timelineRowContext";
 
 const command = orchestrationEnvironment.v2.dispatchCommand;
 
-export function MessageStarButton({ messageId }: { readonly messageId: MessageId }) {
+export function MessageStarButton({
+  messageId,
+  showReadOnlyMarker = false,
+}: {
+  readonly messageId: MessageId;
+  readonly showReadOnlyMarker?: boolean;
+}) {
   const { threadRef } = use(TimelineRowCtx);
-  return <MessageStarAction threadRef={threadRef} messageId={messageId} />;
+  return (
+    <MessageStarAction
+      threadRef={threadRef}
+      messageId={messageId}
+      showReadOnlyMarker={showReadOnlyMarker}
+    />
+  );
 }
 
 export function MessageStarAction({
   threadRef,
   messageId,
   unstarLabel,
+  showReadOnlyMarker,
 }: {
   readonly threadRef: ScopedThreadRef | null;
   readonly messageId: MessageId;
   readonly unstarLabel?: string;
+  readonly showReadOnlyMarker?: boolean;
 }) {
   const starred = useAtomValue(environmentThreadDetails.isMessageStarredAtom(threadRef, messageId));
   const allowed = useAtomValue(
@@ -48,7 +62,7 @@ export function MessageStarAction({
     !allowed ||
     config?.environment.capabilities.threadMessageStars !== true
   )
-    return null;
+    return showReadOnlyMarker && starred ? <StarMarker /> : null;
 
   const unstarOnly = unstarLabel !== undefined;
   const label = starred || unstarOnly ? t("Unstar message") : t("Star message");
@@ -102,7 +116,10 @@ export function MessageStarAction({
 export function MessageStarMarker({ messageId }: { readonly messageId: MessageId }) {
   const { threadRef } = use(TimelineRowCtx);
   const starred = useAtomValue(environmentThreadDetails.isMessageStarredAtom(threadRef, messageId));
-  if (!starred) return null;
+  return starred ? <StarMarker /> : null;
+}
+
+function StarMarker() {
   return (
     <StarIcon role="img" aria-label={t("Starred")} className="size-3 fill-current text-primary" />
   );

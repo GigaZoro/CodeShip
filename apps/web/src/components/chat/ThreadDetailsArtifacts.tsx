@@ -7,6 +7,7 @@ import { useLiveRefresh } from "../../hooks/useLiveRefresh";
 import { artifactKey, artifactRouteOptions, useArtifacts } from "../artifacts/artifactsState";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
+import { THREAD_DETAILS_PRIMARY_CLASS } from "./threadDetailsPanelStyles";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 
 export function ThreadDetailsArtifacts({ environmentId, threadId }: ScopedThreadRef) {
@@ -32,7 +33,7 @@ export function ThreadDetailsArtifacts({ environmentId, threadId }: ScopedThread
           </AlertAction>
         </Alert>
       ) : isLoading && artifacts.length === 0 ? (
-        <p role="status" className="px-2.5 text-sm text-muted-foreground">
+        <p role="status" className="px-2.5 text-xs text-muted-foreground">
           {t("Loading artifacts...")}
         </p>
       ) : null}
@@ -42,7 +43,7 @@ export function ThreadDetailsArtifacts({ environmentId, threadId }: ScopedThread
             <li key={artifactKey(artifact)}>
               <Link
                 {...artifactRouteOptions(artifact)}
-                className="flex min-h-8 items-center rounded-md px-2.5 py-1 text-sm underline decoration-muted-foreground underline-offset-2 [overflow-wrap:anywhere] hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                className={`${THREAD_DETAILS_PRIMARY_CLASS} flex min-h-8 items-center rounded-md px-2.5 py-1 underline decoration-muted-foreground underline-offset-2 [overflow-wrap:anywhere] hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset`}
               >
                 {artifact.title.trim() || t("Untitled artifact")}
               </Link>
