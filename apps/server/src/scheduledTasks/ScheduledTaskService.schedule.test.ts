@@ -2756,6 +2756,123 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect(
+  "gives a capacity retry the next slot before a recently run schedule can take it again",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const holder = yield* Ref.make<string | null>(null);
+      const launched = yield* Ref.make<ReadonlyArray<string>>([]);
+      const releaseCheck = yield* Deferred.make<void>();
+      const layer = runHistoryLayer(
+        (input) =>
+          Effect.gen(function* () {
+            yield* Ref.update(launched, (titles) => [...titles, input.title]);
+            if (input.projectId === "project-run-history") yield* Ref.set(holder, input.title);
+            return { threadId: ThreadId.make(`thread:${input.title}`), resumed: false } as never;
+          }),
+        Layer.empty,
+        MemoryAdmission.layerTest(),
+        layerSharedTaskDependencies(
+          [
+            {
+              id: "project-run-history",
+              title: "Repo",
+              workspaceRoot: "/work/repo",
+              canonicalKey: null,
+            },
+          ],
+          undefined,
+          Layer.mock(RunConditionCheck.RunConditionCheck)({
+            run: () =>
+              Deferred.await(releaseCheck).pipe(
+                Effect.as({ outcome: "run", failure: null, exitCode: 0, detail: null }),
+              ),
+          }),
+        ),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        RepoConcurrencyAdmission.layerTest(({ projectId }) =>
+          Ref.get(holder).pipe(
+            Effect.map((active) => {
+              const full = projectId === "project-run-history" && active !== null;
+              return {
+                allowed: !full,
+                activeCount: full ? 1 : 0,
+                requestedCount: 1,
+                limit: 1,
+                repoKey: projectId,
+                breakdown: [],
+              };
+            }),
+          ),
+        ),
+      );
+
+      const recoveryId = yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* service.upsert(
+          yield* historyTask("Coordinator", {
+            schedule: { type: "interval", everyMs: 180_000 },
+            threadMode: "new_thread",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: recovery } = yield* service.upsert(
+          yield* historyTask("Recovery", {
+            schedule: { type: "once", runAt: "2026-11-10T12:03:30.000Z" },
+            runCondition: { command: "check" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* service.upsert(
+          yield* historyTask("Independent", {
+            projectId: "project-other",
+            schedule: { type: "once", runAt: "2026-11-10T12:08:00.000Z" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+
+        // Both tasks have now been refused. The coordinator retries first at 12:08,
+        // but recovery has been waiting longer, even after another refusal at 12:07:30.
+        yield* TestClock.adjust("465 seconds");
+        expect(yield* Ref.get(holder)).toBe("Coordinator");
+        expect((yield* service.listRuns({ id: recovery.id })).runs).toMatchObject([
+          { skipReason: "repo_capacity" },
+          { skipReason: "repo_capacity" },
+          { skipReason: "repo_capacity" },
+        ]);
+        return recovery.id;
+      }).pipe(Effect.provide(layer));
+
+      // Restart between retries. Keep the check open across another coordinator attempt.
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* Ref.set(holder, null);
+        yield* TestClock.adjust("140 seconds");
+        expect(yield* Ref.get(launched)).toEqual(["Coordinator", "Independent"]);
+        expect(
+          (yield* service.list()).tasks.find((task) => task.id === recoveryId)?.runCheckStartedAt,
+        ).toBe("2026-11-10T12:09:30.000Z");
+        yield* Deferred.succeed(releaseCheck, undefined);
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* Ref.get(holder)).toBe("Recovery");
+        expect((yield* service.listRuns({ id: recoveryId })).runs[0]).toMatchObject({
+          outcome: "succeeded",
+          check: { outcome: "run" },
+        });
+
+        yield* Ref.set(holder, null);
+        yield* TestClock.adjust("125 seconds");
+        expect(yield* Ref.get(launched)).toEqual([
+          "Coordinator",
+          "Independent",
+          "Recovery",
+          "Coordinator",
+        ]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect.each([
   {
     name: "changes waiting to land",
@@ -3076,9 +3193,8 @@ it.effect(
           }),
         ]);
 
-        // 2. Drop back to 3/4 and trigger a scheduled launch: while launch is in flight,
-        // a concurrent admission on the same repo sees 4/4 and is rejected.
-        yield* Ref.set(activeCount, 3);
+        // Two slots free up. Checked has the first retry, so Reserved can use the spare.
+        yield* Ref.set(activeCount, 2);
         const { task: reservedTask } = yield* service.upsert(
           yield* historyTask("Reserved", {
             schedule: { type: "once", runAt: "2026-11-10T12:00:50.000Z" },
@@ -3088,6 +3204,12 @@ it.effect(
         const tickFiber = yield* TestClock.adjust("30 seconds").pipe(Effect.forkChild);
         yield* Deferred.await(launchEntered);
 
+        expect(yield* admission.check({ projectId })).toMatchObject({
+          allowed: true,
+          activeCount: 3,
+        });
+        // A third thread becomes active while the scheduled launch still holds its reservation.
+        yield* Ref.set(activeCount, 3);
         const concurrentCheck = yield* admission.withReservation({ projectId }, () =>
           Effect.succeed("should-not-admit"),
         );

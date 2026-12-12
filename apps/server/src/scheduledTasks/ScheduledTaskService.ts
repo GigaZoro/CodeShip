@@ -1234,7 +1234,7 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
     SELECT * FROM scheduled_tasks
     WHERE enabled = 1 AND next_run_at IS NOT NULL
       AND next_run_at <= ${iso(now)} AND last_run_status <> 'running'
-    ORDER BY next_run_at ASC, task_id ASC
+    ORDER BY COALESCE(repo_wait_since, next_run_at), task_id
   `.pipe(NodeSqliteClient.readOnly);
   const tasks: DueTask[] = [];
   for (const row of rows) {
@@ -2518,6 +2518,7 @@ export const layer = Layer.effect(
         UPDATE scheduled_tasks
         SET updated_at = ${input.startedAtIso},
             last_run_at = ${input.startedAtIso},
+            repo_wait_since = NULL, repo_wait_key = NULL,
             backoff_interval_ms = CASE
               WHEN ${input.trigger} IN ('scheduled', 'catch_up')
                 AND backoff_interval_ms IS NOT NULL AND EXISTS (
@@ -3817,6 +3818,7 @@ export const layer = Layer.effect(
             const moved = yield* sql`
               UPDATE scheduled_tasks
               SET next_run_at = ${next},
+                  repo_wait_since = NULL, repo_wait_key = NULL,
                   updated_at = ${iso(now)}
                   ${
                     runError === undefined
@@ -3899,6 +3901,7 @@ export const layer = Layer.effect(
       unmoved: ReturnType<typeof occurrenceUnmoved>,
       skip: {
         readonly reason: (typeof QUIET_SKIP_REASONS)[number];
+        readonly repoWaitKey?: string | null;
         readonly usageHold?: string;
         readonly next: string | null;
         readonly now: DateTime.DateTime;
@@ -3912,12 +3915,26 @@ export const layer = Layer.effect(
         readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback>;
       },
     ) {
-      const { reason, next, now, startedAt = now, usageHold, ...details } = skip;
+      const {
+        reason,
+        next,
+        now,
+        startedAt = now,
+        usageHold,
+        repoWaitKey = null,
+        ...details
+      } = skip;
       const scheduledFor = fire.scheduledFor ?? task.nextRunAt;
       const skipped = yield* sql.withTransaction(
         Effect.gen(function* () {
           const moved = yield* sql`
-            UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${iso(now)}, usage_hold_json = ${usageHold ?? null}
+            UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${iso(now)}, usage_hold_json = ${usageHold ?? null},
+              repo_wait_key = ${repoWaitKey},
+              repo_wait_since = CASE
+                WHEN ${repoWaitKey} IS NULL THEN NULL
+                WHEN repo_wait_key = ${repoWaitKey} THEN repo_wait_since
+                ELSE next_run_at
+              END
             WHERE ${unmoved}
             RETURNING task_id
           `;
@@ -4061,6 +4078,42 @@ export const layer = Layer.effect(
       } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
     });
 
+    // A retry may still be on its timer or running its check when a newer schedule sees room.
+    // Leave one slot for each older waiter, but never hold a spare slot or a wake that needs none.
+    const yieldsToCapacityRetry = Effect.fn("ScheduledTaskService.yieldsToCapacityRetry")(
+      function* (
+        task: ScheduledTask,
+        input: RepoConcurrencyAdmission.RepoConcurrencyCheckInput,
+        decision: RepoConcurrencyAdmission.RepoConcurrencyDecision,
+      ) {
+        if (
+          input.scheduledPurpose !== "implementation" ||
+          decision.repoKey === null ||
+          decision.requestedCount === 0
+        ) {
+          return false;
+        }
+        const spare = decision.limit - decision.activeCount - decision.requestedCount;
+        const inProgress = [
+          ...(yield* Ref.get(runChecks)).keys(),
+          ...(yield* Ref.get(backgroundRuns)),
+        ];
+        const now = iso(yield* localNow);
+        const older = yield* sql`
+          SELECT 1 FROM scheduled_tasks
+          WHERE repo_wait_key = ${decision.repoKey} AND repo_wait_since IS NOT NULL
+            AND enabled = 1 AND last_run_status <> 'running'
+            AND (next_run_at >= ${now} OR ${sql.in("task_id", inProgress)})
+            AND (repo_wait_since, task_id) < (
+              SELECT COALESCE(repo_wait_since, next_run_at), task_id
+              FROM scheduled_tasks WHERE task_id = ${task.id}
+            )
+          LIMIT 1 OFFSET ${Math.max(0, spare)}
+        `.pipe(NodeSqliteClient.readOnly);
+        return older.length > 0;
+      },
+    );
+
     const recordRepoCapacityDeferral = Effect.fn("ScheduledTaskService.recordRepoCapacityDeferral")(
       function* (
         task: ScheduledTask,
@@ -4090,6 +4143,7 @@ export const layer = Layer.effect(
             : occurrenceAsChecked(task, checked.condition);
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
           reason: "repo_capacity",
+          repoWaitKey: decision.repoKey,
           next,
           now,
           ...(checked === undefined ? {} : { startedAt: checked.startedAt, check: checked.check }),
@@ -4101,7 +4155,7 @@ export const layer = Layer.effect(
               taskId: task.id,
               projectId: task.projectId,
               scheduledFor: fire.scheduledFor ?? task.nextRunAt,
-              gate: decision.gateFailure ?? "repo_capacity",
+              gate: decision.allowed ? "older_retry" : (decision.gateFailure ?? "repo_capacity"),
               activeCount: decision.activeCount,
               limit: decision.limit,
               repoKey: decision.repoKey,
@@ -4134,7 +4188,9 @@ export const layer = Layer.effect(
         const input = yield* repoAdmissionInput(task);
         if (input === null) return false;
         const decision = yield* repoConcurrencyAdmission.value.check(input);
-        if (decision.allowed) return false;
+        if (decision.allowed && !(yield* yieldsToCapacityRetry(task, input, decision))) {
+          return false;
+        }
         return yield* recordRepoCapacityDeferral(task, fire, decision, checked);
       },
       (effect, task) =>
@@ -4179,7 +4235,12 @@ export const layer = Layer.effect(
         }
         const admission = repoConcurrencyAdmission.value;
         const outcome = yield* admission
-          .withReservation(input, () => Effect.exit(run()))
+          .withReservation(input, (decision) =>
+            Effect.gen(function* () {
+              if (yield* yieldsToCapacityRetry(task, input, decision)) return null;
+              return yield* Effect.exit(run());
+            }),
+          )
           .pipe(
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
@@ -4197,7 +4258,7 @@ export const layer = Layer.effect(
           yield* run();
           return "ran" as const;
         }
-        if (!outcome.admitted) {
+        if (!outcome.admitted || outcome.value === null) {
           yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
@@ -5298,7 +5359,8 @@ export const layer = Layer.effect(
             .withTransaction(
               Effect.gen(function* () {
                 const moved = yield* sql`
-                  UPDATE scheduled_tasks SET next_run_at = ${deferredTo}, updated_at = ${iso(now)}
+                  UPDATE scheduled_tasks SET next_run_at = ${deferredTo}, updated_at = ${iso(now)},
+                    repo_wait_since = NULL, repo_wait_key = NULL
                   WHERE task_id = ${task.id} AND next_run_at = ${task.nextRunAt}
                   RETURNING task_id
                 `;
@@ -5360,7 +5422,8 @@ export const layer = Layer.effect(
           yield* sql
             .withTransaction(
               sql`
-                UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${iso(now)}
+                UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${iso(now)},
+                  repo_wait_since = NULL, repo_wait_key = NULL
                 WHERE task_id = ${task.id} AND next_run_at = ${task.nextRunAt}
               `.pipe(
                 Effect.andThen(
