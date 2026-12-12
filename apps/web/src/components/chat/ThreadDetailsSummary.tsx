@@ -44,14 +44,13 @@ export function ThreadDetailsSummary(props: {
       : null,
   );
   const changes = status ? (status.branchChanges ?? status.workingTree) : null;
-  // It sits over the branch line, so it needs one.
-  const pr = status?.refName ? (status.pr ?? null) : null;
+  const pr = status?.pr;
   const prState = pr
     ? resolvePullRequestState({ state: pr.state, isDraft: pr.isDraft === true })
     : null;
   return (
     // The pull request opens from its own button, which a toggle button cannot contain.
-    <div className="relative">
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center">
       <ThreadDetailsControl
         usageId="summary.toggle"
         size="sm"
@@ -87,12 +86,6 @@ export function ThreadDetailsSummary(props: {
             <span className="flex min-w-0 items-center gap-2.5 text-xs font-normal text-muted-foreground">
               <GitBranchIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
               <MiddleTruncate value={status.refName} className="min-w-0 flex-1" />
-              {/* An invisible copy of the pull request button holds its room on this line. */}
-              {pr && prState ? (
-                <span aria-hidden className="invisible inline-flex shrink-0 items-center gap-1">
-                  <prState.Icon className="size-3.5" />#{pr.number}
-                </span>
-              ) : null}
             </span>
           ) : null}
         </span>
@@ -106,33 +99,34 @@ export function ThreadDetailsSummary(props: {
         />
       </ThreadDetailsControl>
       {pr && prState ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              // An inline button keeps a small target, so it never takes taps meant for the toggle.
-              <InlineButton
-                data-ui-usage="summary.pr"
-                aria-label={t("Open pull request #{number}, {state}: {title}", {
-                  number: pr.number,
-                  state: prState.label.toLowerCase(),
-                  title: pr.title,
-                })}
-                className="absolute end-9 bottom-2"
-                onClick={(event) => openPrLink(event, pr.url, threadRef)}
-                onAuxClick={(event) => openPrLink(event, pr.url, threadRef)}
-              />
-            }
-          >
-            <span
-              className={cn("inline-flex items-center gap-1 tabular-nums", prState.toneClassName)}
+        <span className="flex items-center px-2 text-xs">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <InlineButton
+                  data-ui-usage="summary.pr"
+                  aria-label={t("Open pull request #{number}, {state}: {title}", {
+                    number: pr.number,
+                    state: prState.label.toLowerCase(),
+                    title: pr.title,
+                  })}
+                  className="min-h-6"
+                  onClick={(event) => openPrLink(event, pr.url, threadRef)}
+                  onAuxClick={(event) => openPrLink(event, pr.url, threadRef)}
+                />
+              }
             >
-              <prState.Icon aria-hidden className="size-3.5" />#{pr.number}
-            </span>
-          </TooltipTrigger>
-          <TooltipPopup side="left" className="max-w-72">
-            #{pr.number} · {prState.label}: {pr.title}
-          </TooltipPopup>
-        </Tooltip>
+              <span
+                className={cn("inline-flex items-center gap-1 tabular-nums", prState.toneClassName)}
+              >
+                <prState.Icon aria-hidden className="size-3.5" />#{pr.number}
+              </span>
+            </TooltipTrigger>
+            <TooltipPopup side="left" className="max-w-72">
+              #{pr.number} · {prState.label}: {pr.title}
+            </TooltipPopup>
+          </Tooltip>
+        </span>
       ) : null}
     </div>
   );
