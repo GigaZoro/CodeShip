@@ -1,4 +1,5 @@
 import { recordFixClaim } from "../failures/contracts.ts";
+import { freezeTurnIdentities } from "../failures/turnIdentity.ts";
 import { AgentSessionSource } from "@t3tools/contracts/agentSessions";
 import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
 import {
@@ -4272,6 +4273,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 payload_json = excluded.payload_json,
                 inline_work_output = excluded.inline_work_output
             `;
+              if (itemPayload.type === "error" || itemPayload.status === "failed") {
+                yield* freezeTurnIdentities(sql, {
+                  item: itemPayload.id,
+                  attempt: itemPayload.type === "error" ? itemPayload.retry?.attempt : undefined,
+                });
+              }
               break;
             }
             case "checkpoint-scope.created": {

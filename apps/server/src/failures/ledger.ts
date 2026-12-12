@@ -19,7 +19,16 @@ export function captureTurnItems(source: string, range: string, live = false) {
     ? `json_object('codeshipSha',ctx.codeship_sha,'agentConfigSha',ctx.agent_config_sha,
     'providerCliVersions',(SELECT json_group_object(instance_id,version) FROM failure_provider_versions))`
     : "'{}'";
-  return `INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,occurred_at,evidence,facets,environment)
+  // A retry can replace this item before the first receipt is read. Keep only the driver's
+  // fixed refusal shape and the typed catalog verdict. No diagnostic text goes into the ledger.
+  const message = "json_extract(i.payload_json,'$.failure.message')";
+  const refusal = `CASE WHEN json_valid(i.payload_json) THEN
+    json_extract(i.payload_json,'$.failure.code')='option_not_supported'
+    AND length(${message}) <= 220
+    AND ${message} GLOB 'The model "?*" does not support "reasoningEffort=?*".'
+    AND length(${message})-length(replace(${message},'"',''))=4
+    AND ${message} NOT GLOB '*[^a-zA-Z0-9._ ="-]*' END`;
+  return `INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,occurred_at,evidence,facets,environment,masked_template)
     SELECT ${turnAttemptSql},
       CASE WHEN (${retry}) > 1 THEN 'turn-retry:'||json_array(i.turn_item_id,(${retry})-1) END,
       'codeship', i.type,
@@ -33,11 +42,22 @@ export function captureTurnItems(source: string, range: string, live = false) {
       i.updated_at, json_object('threadId',i.thread_id,'turnItemId',i.turn_item_id,'runId',i.run_id),
       json_object('provider',r.provider,'model',CASE WHEN json_valid(r.payload_json) THEN substr(json_extract(r.payload_json,'$.modelSelection.model'),1,256) END,
         'option', CASE WHEN json_valid(r.payload_json) THEN substr(json_extract(r.payload_json,'$.modelSelection.options'),1,1024) END,
-        'accountAlias',r.provider_instance_id,'machineAlias',${live ? "ctx.machine_alias" : "NULL"}), ${environment}
+        'catalogVerdict', CASE WHEN json_valid(i.payload_json) THEN
+          CASE json_type(i.payload_json,'$.failure.catalogAdvertised')
+            WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' END END,
+        'accountAlias',r.provider_instance_id,'machineAlias',${live ? "ctx.machine_alias" : "NULL"}), ${environment},
+      CASE WHEN ${refusal} THEN 'The model "<MODEL>" does not support "reasoningEffort=<EFFORT>".' ELSE '[masked]' END
     FROM ${source} i LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
     ${live ? "CROSS JOIN failure_runtime ctx" : ""}
     WHERE (${range}) AND (${failedTurnSql}) ON CONFLICT(attempt_id) DO NOTHING`;
 }
+
+export const turnCaptureTriggers = ["INSERT", "UPDATE OF status,payload_json"].map(
+  (operation, index) =>
+    `CREATE TRIGGER failure_turn_${index} AFTER ${operation} ON ${turnTable}
+      WHEN NEW.type='error' OR NEW.status='failed' OR (NEW.type='dynamic_tool' AND NEW.status='completed')
+      BEGIN ${captureTurnItems(turnTable, "i.rowid=NEW.rowid", true)}; END`,
+);
 
 export const failureSchema = [
   `CREATE TABLE failure_runtime(id INTEGER PRIMARY KEY CHECK(id=1),machine_alias TEXT NOT NULL,codeship_sha TEXT,agent_config_sha TEXT)`,
@@ -93,12 +113,7 @@ export const failureSchema = [
         'scheduled_run_failed',coalesce(NEW.completed_at,${now}),json_object('runId',NEW.run_id,'threadId',NEW.thread_id))
       ON CONFLICT(attempt_id) DO NOTHING;
     END`,
-  ...["INSERT", "UPDATE OF status,payload_json"].map(
-    (operation, index) =>
-      `CREATE TRIGGER failure_turn_${index} AFTER ${operation} ON ${turnTable}
-      WHEN NEW.type='error' OR NEW.status='failed' OR (NEW.type='dynamic_tool' AND NEW.status='completed')
-      BEGIN ${captureTurnItems(turnTable, "i.rowid=NEW.rowid", true)}; END`,
-  ),
+  ...turnCaptureTriggers,
 ];
 
 export const failureRetention = [

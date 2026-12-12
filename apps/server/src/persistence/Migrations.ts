@@ -222,6 +222,7 @@ import CodeShipMigration0081 from "./CodeShipMigrations/081_ThreadPullRequestLin
 import CodeShipMigration0083 from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
 import createLedger from "./CodeShipMigrations/084_FailureLedger.ts";
 import backfillLedger from "./CodeShipMigrations/085_FailureLedgerBackfill.ts";
+import failureTurnIdentity from "./CodeShipMigrations/086_FailureTurnIdentity.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -431,6 +432,7 @@ const codeShipMigrationEntries = [
   [83, "FailureQueueHoldOwnership", CodeShipMigration0083],
   [84, "FailureLedger", createLedger],
   [85, "FailureLedgerBackfill", backfillLedger],
+  [86, "FailureTurnIdentity", failureTurnIdentity],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

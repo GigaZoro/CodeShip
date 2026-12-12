@@ -8,6 +8,7 @@ import { Command, Flag, GlobalFlag } from "effect/cli";
 import { authLocationFlags, resolveCliAuthConfig } from "../cli/config.ts";
 import { classifyEffortRefusal } from "../provider/CodexEffortRefusal.ts";
 import { exportFailure } from "./failureExport.ts";
+import type { FailureCauseKey } from "./causeKey.ts";
 
 const digest = (domain: string, value: string) =>
   NodeCrypto.createHash("sha256")
@@ -29,7 +30,6 @@ interface LocalRow {
   build: string | null;
   config: string | null;
   ingested_at: string;
-  message: string | null;
   advertised: "true" | "false" | null;
   cause_id: string;
   recovered: string | null;
@@ -87,27 +87,21 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       coalesce(p.producer,e.producer) producer,
       CASE WHEN p.seq IS NULL THEN e.code ELSE p.code END AS code,
       coalesce(p.masked_template,e.masked_template) masked_template,e.occurred_at,
-      coalesce(p.attempt_id,e.attempt_id) AS cause_id, p.class AS recovered,
-      CASE WHEN json_valid(i.payload_json) THEN json_type(i.payload_json,'$.failure.catalogAdvertised') END AS advertised,
+      coalesce(p.attempt_id,CASE WHEN e.class IN ('heal','success','rotation') THEN e.retry_of END,e.attempt_id) AS cause_id,
+      coalesce(p.class, CASE WHEN e.class IN ('heal','success','rotation') THEN e.class END) AS recovered,
+      json_extract(coalesce(p.facets,e.facets),'$.catalogVerdict') AS advertised,
       json_extract(coalesce(p.evidence,e.evidence),'$.threadId') AS thread,
       json_extract(coalesce(p.facets,e.facets),'$.provider') AS provider,
       json_extract(e.facets,'$.accountAlias') AS account,
       json_extract(e.environment,'$.codeshipSha') AS build,
-      json_extract(e.environment,'$.agentConfigSha') AS config,e.ingested_at,
-      CASE WHEN json_valid(i.payload_json) THEN substr(coalesce(
-        json_extract(i.payload_json,'$.failure.message'), json_extract(i.payload_json,'$.message'),
-        json_extract(i.payload_json,'$.error')),1,4096) END AS message
+      json_extract(e.environment,'$.agentConfigSha') AS config,e.ingested_at
     FROM failure_events e
     LEFT JOIN failure_events p ON p.attempt_id=e.retry_of AND e.class IN ('heal','success','rotation')
-    LEFT JOIN orchestration_v2_projection_turn_items i
-      ON i.thread_id=json_extract(coalesce(p.evidence,e.evidence),'$.threadId')
-      AND i.turn_item_id=json_extract(coalesce(p.evidence,e.evidence),'$.turnItemId')
     WHERE e.seq>? ORDER BY e.seq LIMIT 256
   `)
     .all(after) as unknown as LocalRow[];
   const receipts = rows.map((row) => {
-    const message =
-      row.message ?? (row.masked_template === "[masked]" ? null : row.masked_template);
+    const message = row.masked_template === "[masked]" ? null : row.masked_template;
     const refusal = classifyEffortRefusal({
       code: row.code,
       message,
@@ -131,7 +125,13 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
     };
     // Opaque fallback keys stay unique even when masking removes every useful character.
     const exported =
-      exportFailure(input) ??
+      exportFailure(
+        input,
+        undefined,
+        row.code == null && /^fpv1:[a-f0-9]{64}$/.test(row.masked_template)
+          ? (row.masked_template as FailureCauseKey)
+          : undefined,
+      ) ??
       exportFailure({
         ...input,
         code: digest("unknown", row.cause_id),

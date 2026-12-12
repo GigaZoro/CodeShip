@@ -267,6 +267,7 @@ describe("runMigrations", () => {
           [83, "FailureQueueHoldOwnership"],
           [84, "FailureLedger"],
           [85, "FailureLedgerBackfill"],
+          [86, "FailureTurnIdentity"],
         ]);
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },

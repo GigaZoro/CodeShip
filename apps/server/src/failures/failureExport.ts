@@ -7,6 +7,7 @@ import {
   resolveFailureCause,
   type FailureAliases,
   type FailureCauseInput,
+  type FailureCauseKey,
 } from "./causeKey.ts";
 
 const COMPONENTS = [
@@ -128,8 +129,12 @@ function stableCode(value: unknown): ExportCode | null {
  * The evidence handle must be indexed alongside its local reference when the ledger records it.
  * The same reference on different machines addresses different evidence.
  */
-export function exportFailure(input: LocalFailure, aliases?: FailureAliases) {
-  const cause = identifyFailureCause(input);
+export function exportFailure(
+  input: LocalFailure,
+  aliases?: FailureAliases,
+  captured?: FailureCauseKey,
+) {
+  const cause = captured ? { key: captured, effortRefusal: null } : identifyFailureCause(input);
   const time = isoTime(input.time);
   if (cause === null || time === null) return null;
   const resolved = resolveFailureCause(cause.key, aliases);

@@ -4,6 +4,47 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { recordFixClaim, recordScheduledReceipt } from "./contracts.ts";
 import { requiredOperation } from "./requiredOperation.ts";
+import { failureSchema } from "./ledger.ts";
+import { freezeTurnIdentities } from "./turnIdentity.ts";
+import { identifyFailureCause } from "./causeKey.ts";
+import failureTurnIdentity from "../persistence/CodeShipMigrations/086_FailureTurnIdentity.ts";
+
+it.effect(
+  "freezes opaque uncoded fingerprints in both the live write and the bounded migration",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id,run_id,updated_at,status,type,payload_json)`;
+      yield* sql`CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,provider,provider_instance_id,payload_json)`;
+      yield* sql`CREATE TABLE scheduled_task_runs(run_id,thread_id,started_at,outcome,completed_at)`;
+      yield* sql`CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation)`;
+      for (const statement of failureSchema) yield* sql.unsafe(statement);
+      const message = "Cannot parse HTTP 429 on private-host";
+      const expected = identifyFailureCause({
+        component: "codeship",
+        operation: "error",
+        message,
+      })?.key;
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+      VALUES ('live','t','run','stamp','failed','error',json_object('retry',json_object('attempt',1),'failure',json_object('message',${message})))`;
+      yield* freezeTurnIdentities(sql, { item: "live", attempt: 1 });
+      expect((yield* sql`SELECT masked_template FROM failure_events`)[0]?.masked_template).toBe(
+        expected,
+      );
+      yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.failure.message','different')`;
+      yield* freezeTurnIdentities(sql, { item: "live", attempt: 1 });
+      yield* sql`WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<256)
+      INSERT INTO orchestration_v2_projection_turn_items SELECT 'old'||x,'t','run','stamp','failed','error',json_object('failure',json_object('message',${message})) FROM seq`;
+      const first = yield* failureTurnIdentity.step(undefined);
+      expect(first.next).toBeDefined();
+      const last = yield* failureTurnIdentity.step(first.next);
+      expect(last.next).toBeUndefined();
+      const rows =
+        yield* sql`SELECT masked_template,count(*) n FROM failure_events GROUP BY masked_template`;
+      expect(rows).toEqual([{ masked_template: expected, n: 257 }]);
+      expect(JSON.stringify(rows)).not.toContain("private-host");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
 
 it("requires a terminal repository gate or an explicit marker", () => {
   expect(requiredOperation("vp test run broken.test.ts")).toBeNull();

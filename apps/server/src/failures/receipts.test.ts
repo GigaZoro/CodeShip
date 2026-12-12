@@ -98,6 +98,56 @@ it("adopts only verified effort mismatches and never exports local diagnostic va
   expect(() => receiptPage(db, -1)).toThrow();
 });
 
+it("keeps the original quoted refusal across retries, recovery and removal of the projection", () => {
+  using db = openLedger();
+  db.exec(
+    "INSERT INTO orchestration_v2_projection_runs VALUES('run','codex','private-account','{}','t','running',NULL,'2026-12-02T10:00:00.000Z')",
+  );
+  const record = db.prepare(
+    `INSERT INTO orchestration_v2_projection_turn_items VALUES('same','t','run',?,'running','error',?)
+     ON CONFLICT(turn_item_id) DO UPDATE SET payload_json=excluded.payload_json`,
+  );
+  const failure = (attempt: number, catalogAdvertised: boolean) =>
+    JSON.stringify({
+      retry: { attempt },
+      failure: {
+        class: "provider_error",
+        code: "option_not_supported",
+        message: 'The model "gpt-6.2-astra" does not support "reasoningEffort=ultra".',
+        catalogAdvertised,
+      },
+    });
+  record.run(at, failure(1, true));
+  const first = receiptPage(db, 0).receipts[0];
+  expect(first).toMatchObject({
+    kind: "contract",
+    cause: NodeCrypto.createHash("sha256")
+      .update(
+        JSON.stringify([
+          "fpv1",
+          "delegation",
+          "delegate_task",
+          "effort",
+          "effort_catalog_mismatch",
+        ]),
+      )
+      .digest("hex"),
+  });
+  record.run(at, failure(2, false));
+  db.exec("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
+  const { receipts } = receiptPage(db, 0);
+  expect(receipts[0]).toEqual(first);
+  expect(receipts[1]?.cause).not.toEqual(first?.cause);
+  expect(receipts[2]).toMatchObject({ kind: "heal", cause: receipts[1]?.cause });
+  db.exec("DELETE FROM orchestration_v2_projection_turn_items");
+  expect(receiptPage(db, 0).receipts).toEqual(receipts);
+  expect(JSON.stringify(db.prepare("SELECT * FROM failure_events").all())).not.toMatch(
+    /astra|ultra/,
+  );
+  db.exec("DELETE FROM failure_events WHERE class!='heal'");
+  expect(receiptPage(db, 0).receipts).toEqual([receipts[2]]);
+});
+
 it("uses the original cause of a heal and keeps an opaque unclassifiable event from blocking the page", () => {
   using db = openLedger();
   const insert =
