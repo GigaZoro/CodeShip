@@ -215,6 +215,9 @@ it("opens an idle child beside the thread, and in its place with the modifier", 
       showSideChats
     />,
   );
+  expect(
+    getComputedStyle(screen.getByText("Previous agents", { exact: true }).element()).overflowY,
+  ).toBe("visible");
   await screen.getByRole("button", { name: /Previous agents/ }).click();
   const child = screen.getByRole("button", { name: /Idle child/ });
   await expect.element(child).toBeEnabled();
