@@ -3383,7 +3383,7 @@ it.effect("SQL shells use the latest subagent owner for duplicate provider-threa
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const threadId = yield* addRolledBackRecoveryCandidate("duplicate-provider-thread-owner");
     const initial = yield* store.getThreadProjection(threadId);
-    const at = initial.updatedAt;
+    const at = DateTime.add(initial.updatedAt, { seconds: 1 });
     const otherThreadId = yield* addRolledBackRecoveryCandidate(
       "duplicate-provider-thread-owner:other",
     );
@@ -3452,6 +3452,8 @@ it.effect("SQL shells use the latest subagent owner for duplicate provider-threa
     const item = {
       ...initial.turnItems[0]!,
       id: TurnItemId.make("item:duplicate-provider-thread-owner"),
+      runId: initial.runs[0]!.id,
+      startedAt: initial.updatedAt,
       providerThreadId,
       nativeItemRef: { driver, nativeId: nativeTaskId, strength: "strong" as const },
       type: "subagent" as const,
@@ -3472,19 +3474,22 @@ it.effect("SQL shells use the latest subagent owner for duplicate provider-threa
       occurredAt: at,
       payload: item,
     });
+    const otherItem = {
+      ...item,
+      id: TurnItemId.make("item:duplicate-provider-thread-owner:other"),
+      threadId: otherThreadId,
+      runId: otherRun.id,
+      nodeId: otherRun.rootNodeId,
+      subagentId: NodeId.make("node:duplicate-provider-thread-owner:other"),
+      startedAt: at,
+      updatedAt: at,
+    };
     yield* store.apply({
       id: EventId.make("event:duplicate-provider-thread-owner:other-item"),
       type: "turn-item.updated",
       threadId: otherThreadId,
       occurredAt: at,
-      payload: {
-        ...item,
-        id: TurnItemId.make("item:duplicate-provider-thread-owner:other"),
-        threadId: otherThreadId,
-        runId: otherRun.id,
-        nodeId: otherRun.rootNodeId,
-        subagentId: NodeId.make("node:duplicate-provider-thread-owner:other"),
-      },
+      payload: otherItem,
     });
     yield* store.apply({
       id: EventId.make("event:duplicate-provider-thread-owner:switched"),
@@ -3498,9 +3503,19 @@ it.effect("SQL shells use the latest subagent owner for duplicate provider-threa
       },
     });
     assert.deepEqual((yield* store.getThreadProjection(otherThreadId)).providerThreads, []);
+    const owned = (source: typeof item) => ({
+      taskId: nativeTaskId,
+      description: source.title,
+      kind: "subagent" as const,
+      providerInstanceId,
+      itemId: source.id,
+      sourceThreadId: source.threadId,
+      runId: source.runId,
+      startedAt: source.startedAt,
+    });
     const assertOwners = Effect.fnUntraced(function* (
       targetThreadId: ThreadId,
-      expected: ReadonlyArray<unknown>,
+      expected: Array<ReturnType<typeof owned>>,
     ) {
       const listed = (yield* store.getShellSnapshot()).threads.find(
         (thread) => thread.id === targetThreadId,
@@ -3515,11 +3530,8 @@ it.effect("SQL shells use the latest subagent owner for duplicate provider-threa
         );
       }
     });
-    const owned = [
-      { taskId: nativeTaskId, description: item.title, kind: "subagent", providerInstanceId },
-    ];
-    yield* assertOwners(threadId, owned);
-    yield* assertOwners(otherThreadId, owned);
+    yield* assertOwners(threadId, [owned(item)]);
+    yield* assertOwners(otherThreadId, [owned(otherItem)]);
     yield* store.apply({
       id: EventId.make("event:duplicate-provider-thread-owner:stopped"),
       type: "turn-item.updated",
@@ -3528,6 +3540,7 @@ it.effect("SQL shells use the latest subagent owner for duplicate provider-threa
       payload: { ...item, status: "cancelled", completedAt: at },
     });
     yield* assertOwners(threadId, []);
+    yield* assertOwners(otherThreadId, [owned(otherItem)]);
     const ownerSnapshot = (yield* store.getThreadProjection(threadId)).providerThreads[0]!;
     // Rollback writes its provider snapshot before the rolled-back run events.
     yield* store.apply({
