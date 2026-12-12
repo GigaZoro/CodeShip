@@ -51,14 +51,15 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     <>
       <div className="relative min-w-0 px-1 py-0.5">
         <MessageAuthorHeading>{"T3.CodeShip"}</MessageAuthorHeading>
-        <div className="pointer-events-none absolute end-0 top-0 z-10 flex items-center gap-1">
-          <MessageStarMarker messageId={row.message.id} />
-          {row.projectedItem && !row.showAssistantMeta ? (
-            <div className="pointer-events-auto opacity-0 group-hover/assistant:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
-              <MessageStarButton messageId={row.message.id} />
-            </div>
-          ) : null}
-        </div>
+        {!row.showAssistantMeta || !row.projectedItem ? (
+          <div className="float-end ms-1 empty:hidden opacity-0 has-[[aria-pressed=true]]:opacity-100 has-[[role=img]]:opacity-100 group-hover/assistant:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
+            {row.projectedItem ? (
+              <MessageStarButton messageId={row.message.id} showReadOnlyMarker />
+            ) : (
+              <MessageStarMarker messageId={row.message.id} />
+            )}
+          </div>
+        ) : null}
         <div data-thread-find-text="true">
           <AssistantCitationSource
             messageId={row.message.id}
@@ -266,7 +267,7 @@ function AssistantMessageMeta({
         "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
         alwaysVisible
           ? "opacity-100"
-          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
+          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100 has-[[aria-pressed=true]]:opacity-100 has-[[role=img]]:opacity-100",
         className,
       )}
     >
@@ -279,7 +280,7 @@ function AssistantMessageMeta({
         streaming={copyStreaming}
       />
       {!alwaysVisible && projectedItem?.item.type === "assistant_message" ? (
-        <MessageStarButton messageId={message.id} />
+        <MessageStarButton messageId={message.id} showReadOnlyMarker />
       ) : null}
       {projectedItem?.item.type === "assistant_message" ? (
         <AssistantForkButton projectedItem={projectedItem} />
