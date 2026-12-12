@@ -295,9 +295,11 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
       {modelSwitch ? (
         <ModelSwitchRow environmentId={ctx.activeThreadEnvironmentId} modelSwitch={modelSwitch} />
       ) : null}
-      <div className="relative">
-        <UserMessageContent row={row} />
-        <div className="pointer-events-none absolute end-0 top-0 -translate-y-1/2">
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start">
+        <div className="min-w-0">
+          <UserMessageContent row={row} />
+        </div>
+        <div className="pointer-events-none ms-1 mt-1 empty:hidden">
           <MessageStarMarker messageId={row.message.id} />
         </div>
       </div>

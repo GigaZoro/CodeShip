@@ -34,6 +34,10 @@ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 
 import "~/index.css";
 
+import { RegistryProvider } from "@effect/atom-react";
+import { messageStarCommand } from "@t3tools/client-runtime/state/threads";
+import { orchestrationEnvironment } from "../../state/orchestration";
+import { serverEnvironment } from "../../state/server";
 import { environmentThreadDetails } from "../../state/threads";
 import { act, fakeTimers, render, stubGlobal } from "../../../test/render";
 import { emulateMotionPreference } from "../../../test/emulatedMedia";
@@ -855,6 +859,73 @@ describe("MessagesTimeline work rows", () => {
 });
 
 describe("MessagesTimeline messages", () => {
+  it("keeps a single star on a live reply and clears the user bubble on narrow screens", async () => {
+    const fixture = makeStreamingTimelineFixture("Still answering");
+    const threadRef = { environmentId: ENVIRONMENT_ID, threadId: fixture.threadId };
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [fixture.visibleTurnItems[3]!, fixture.visibleTurnItems[5]!],
+      optimisticMessages: [],
+    });
+    const container = document.createElement("div");
+    container.style.cssText = "height: 640px; width: 320px; display: flex; flex-direction: column;";
+    await using screen = await render(
+      <RegistryProvider
+        initialValues={[
+          [
+            environmentThreadDetails.isMessageStarredAtom(threadRef, MessageId.make("live-user")),
+            true,
+          ],
+          [
+            environmentThreadDetails.isMessageStarredAtom(
+              threadRef,
+              MessageId.make("live-assistant"),
+            ),
+            true,
+          ],
+          [
+            orchestrationEnvironment.v2.dispatchCommand.permissionAtom(
+              ENVIRONMENT_ID,
+              messageStarCommand,
+            ),
+            true,
+          ],
+          [
+            serverEnvironment.configValueAtom(ENVIRONMENT_ID),
+            {
+              environment: {
+                platform: { os: "darwin" },
+                capabilities: { threadMessageStars: true },
+              },
+            },
+          ],
+        ]}
+      >
+        <MessagesTimeline
+          {...baseProps()}
+          timelineEntries={entries}
+          threadDetailRef={threadRef}
+          isWorking
+          latestRun={{
+            runId: fixture.runId,
+            status: "running",
+            startedAt: fixture.time(5),
+            completedAt: null,
+          }}
+        />
+      </RegistryProvider>,
+      { container },
+    );
+    await expect.element(screen.getByText("Still answering")).toBeVisible();
+    const reply = container.querySelector('[data-message-role="assistant"]')!;
+    expect
+      .soft(reply.querySelectorAll('[aria-label="Starred"], [aria-label="Unstar message"]'))
+      .toHaveLength(1);
+    expect.soft(reply.querySelector('[aria-label="Unstar message"]')).not.toBeNull();
+    const user = container.querySelector('[data-message-role="user"]')!;
+    const bubble = user.querySelector("[data-user-message-bubble]")!.getBoundingClientRect();
+    const star = user.querySelector('[aria-label="Starred"]')!.getBoundingClientRect();
+    expect(star.left).toBeGreaterThanOrEqual(bubble.right);
+  });
   it("settles when equally long messages have very different rendered heights", async () => {
     const props = baseProps();
     const tall = message("a\n\n".repeat(6000), { role: "assistant" }, "tall");
