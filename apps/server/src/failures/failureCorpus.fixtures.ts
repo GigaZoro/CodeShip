@@ -23,6 +23,9 @@ const providerTurnStart = {
   producer: "provider",
 } as const;
 
+// Keep only the ledger dimensions and code. Neither raw payloads nor local identifiers belong here.
+const recorded = { component: "codeship", producer: "codeship", operation: "error" } as const;
+
 const corpusInputs = {
   solUltra: {
     ...codexRefusal,
@@ -110,6 +113,12 @@ const corpusInputs = {
   authRefresh: { ...providerTurnStart, code: "auth_refresh_failed" },
   modelUnsupported: { ...providerTurnStart, code: "model_not_supported" },
   optionUnsupported: { ...providerTurnStart, code: "option_not_supported" },
+  turnStart: { ...recorded, code: "turn_start_failed" },
+  turnOption: { ...recorded, code: "option_not_supported" },
+  turnAuth: { ...recorded, code: "authentication_failed" },
+  turnWorkspace: { ...recorded, code: "workspace_preparation_failed" },
+  toolError: { ...recorded, operation: "dynamic_tool", code: "mcp_is_error" },
+  scheduledFailure: { ...recorded, operation: "scheduled_final", code: "scheduled_run_failed" },
 } satisfies Record<string, Partial<LocalFailure>>;
 
 export type CorpusCase = keyof typeof corpusInputs;
@@ -118,12 +127,14 @@ export function corpusFailure(id: CorpusCase): LocalFailure {
   return { ...occurrence, ...corpusInputs[id] };
 }
 
-// The local turn-item sample retains only reviewed failure codes and their frequencies.
+// The sample includes coded error items, failed tool responses and terminal schedule failures.
 export const historicalCounts = {
-  startFailed: 13,
-  optionUnsupported: 26,
-  authFailed: 11,
-  workspace: 2,
+  turnStart: 13,
+  turnOption: 26,
+  turnAuth: 11,
+  turnWorkspace: 7,
+  toolError: 37,
+  scheduledFailure: 56,
 } as const satisfies Partial<Record<CorpusCase, number>>;
 
 export const equivalentPairs: ReadonlyArray<readonly [CorpusCase, CorpusCase]> = [
@@ -227,4 +238,10 @@ export const goldenKeys = {
   authRefresh: "fpv1:e7859700a1e1129d78d67f6cc0144f86005d2ddc92765703b3b80884ae1a6f4b",
   modelUnsupported: "fpv1:b6c8757259e940abe91bcdbed3593ed0602ae97da802998f16dc388fd81b49b1",
   optionUnsupported: "fpv1:716b917c94b2b178f0db4639dcfa2330ec407bbf0f7d92490c01ba697e99bcba",
+  turnStart: "fpv1:205318c5f361e0b4fa897f02a943efe5152fafd8f2ddfc838582390ad895498a",
+  turnOption: "fpv1:75cdd22e790d9e5c175f7467c0cc813a6816819024cb72cbc08dcbac785a84cb",
+  turnAuth: "fpv1:68c7ed826e7370ec8d2ff68d5e0b33db646d24fa6500e5b93b6a309f798822e5",
+  turnWorkspace: "fpv1:0bcea9d2ce6b8bd93dccc4f267a9b3e2805a22daca7f341e870b1621bbd3de76",
+  toolError: "fpv1:7c4c845f260d4c62a57e8fb0d06cc5029ab09aeb44bf2a64562b8ff132d52489",
+  scheduledFailure: "fpv1:abb55518b10d551f56938df6bcdc03ce6b47af3defc1fb97b9e3b26f838d0916",
 } as const satisfies Record<CorpusCase, string>;

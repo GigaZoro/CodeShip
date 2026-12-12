@@ -1,3 +1,6 @@
+// @test-input ../provider/CodexEffortRefusal.ts
+// @test-input ../../../../packages/shared/src/redaction.ts
+// @test-input ./receipts.ts
 import { describe, expect, it } from "vite-plus/test";
 import { resolveFailureCause, type FailureCauseKey } from "./causeKey.ts";
 import {
@@ -27,13 +30,10 @@ describe("failure corpus", () => {
     const historical = (Object.entries(historicalCounts) as [CorpusCase, number][]).flatMap(
       ([id, count]) => Array.from({ length: count }, () => id),
     );
-    const replay = [
-      ...historical,
-      ...Array.from(
-        { length: 200 - historical.length },
-        (_, index) => cases[index % cases.length]!,
-      ),
-    ];
+    expect(historical).toHaveLength(150);
+    // Every synthetic boundary case gets a turn, even as the historical sample grows.
+    const replay = [...historical, ...cases];
+    expect(replay.length).toBeGreaterThanOrEqual(200);
     for (const seed of [13, 61, 907]) {
       for (const machine of ["replica-a", "replica-b"]) {
         for (const id of shuffled(replay, seed)) {
