@@ -35,6 +35,12 @@ describe("stepPreviewMiniPlayerGesture", () => {
     });
   });
 
+  it("mirrors the horizontal drag delta for a frame measured from inline start", () => {
+    expect(
+      stepPreviewMiniPlayerGesture({ ...gesture, direction: null, rtl: true }, pointer, container),
+    ).toEqual({ kind: "move", position: { x: 1056, y: 393 } });
+  });
+
   it("resizes at the shape the gesture started with", () => {
     const step = stepPreviewMiniPlayerGesture(gesture, pointer, container);
     expect(step).toEqual({ kind: "resize", frame: { x: 936, y: 393, width: 328, height: 219 } });

@@ -12,8 +12,7 @@ const THREAD_DETAILS_PANEL_SPLIT_GROUP_SURFACE_CLASS = `${THREAD_DETAILS_PANEL_H
 
 export const THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS = "gap-2.5 px-2.5 text-start";
 
-export const THREAD_DETAILS_PANEL_LABEL_CLASS =
-  "[text-box:trim-both_cap_alphabetic] overflow-x-clip overflow-y-visible";
+export const THREAD_DETAILS_PANEL_LABEL_CLASS = "text-cap-trim overflow-x-clip overflow-y-visible";
 
 export const THREAD_DETAILS_PRIMARY_CLASS = "text-[13px] font-medium";
 
