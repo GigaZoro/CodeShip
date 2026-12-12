@@ -246,14 +246,50 @@ it.effect("freezes the same effort refusal formats as the shared classifier", ()
         through: messages.length,
       });
       const receipts = receiptPage(db, 0).receipts;
-      expect(receipts.map((row) => row.kind)).toEqual([
-        "runtime",
-        "runtime",
-        "contract",
-        "contract",
-        "contract",
-      ]);
+      // The structured refusal is deterministic even when its text cannot prove the specific effort family.
+      expect(receipts.every((row) => row.kind === "contract")).toBe(true);
+      expect(receipts.slice(0, 2).every((row) => row.cause !== receipts[2]?.cause)).toBe(true);
       expect(new Set(receipts.slice(2).map((row) => row.cause)).size).toBe(1);
+    }),
+  ),
+);
+
+it.effect("keeps typed provider option evidence through recovery and the historical upgrade", () =>
+  withLedgerFile((db) =>
+    Effect.gen(function* () {
+      db.exec(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('run','antigravity','a','{}','t','running',NULL,'2026-12-02T10:00:00.000Z')",
+      );
+      const insert = db.prepare(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES(?,'t','run',?,'running','error',?)",
+      );
+      for (const [index, catalogAdvertised] of [true, false, undefined].entries()) {
+        insert.run(
+          String(index),
+          at,
+          JSON.stringify({
+            retry: { attempt: 1 },
+            failure: {
+              code: "option_not_supported",
+              catalogAdvertised,
+              message: "private diagnostic about thought_level",
+            },
+          }),
+        );
+      }
+      db.exec(
+        "UPDATE orchestration_v2_projection_turn_items SET status='completed' WHERE turn_item_id='0'",
+      );
+      const before = receiptPage(db, 0).receipts;
+      expect(new Set(before.map((row) => row.cause)).size).toBe(3);
+      expect(before.map((row) => row.kind)).toEqual(["contract", "contract", "contract", "heal"]);
+      expect(before[3]?.cause).toBe(before[0]?.cause);
+      expect(JSON.stringify(before)).not.toMatch(/private|thought_level|antigravity/);
+      db.exec("UPDATE failure_events SET facets=json_remove(facets,'$.catalogVerdict')");
+      yield* failureTurnIdentity.step(undefined);
+      expect(receiptPage(db, 0).receipts).toEqual(before);
+      db.exec("DELETE FROM failure_events WHERE class!='heal'");
+      expect(receiptPage(db, 0).receipts).toEqual([before[3]]);
     }),
   ),
 );

@@ -51,9 +51,9 @@ export const freezeTurnIdentities = Effect.fn("FailureLedger.freezeTurnIdentitie
       : row.code === null
         ? identifyFailureCause(input)?.key
         : undefined;
-    if (!template) continue;
     const verdict = row.verdict === "true" || row.verdict === "false" ? row.verdict : null;
-    yield* sql`UPDATE failure_events SET masked_template=${template},
+    if (!template && !(row.code === "option_not_supported" && verdict !== null)) continue;
+    yield* sql`UPDATE failure_events SET masked_template=${template ?? "[masked]"},
         facets=json_set(facets,'$.catalogVerdict',${verdict})
       WHERE seq=${row.seq} AND length(cast(facets||environment||evidence||attempt_id||producer||stage||class||coalesce(retry_of,'')||coalesce(code,'') AS BLOB)) < 32512`;
   }

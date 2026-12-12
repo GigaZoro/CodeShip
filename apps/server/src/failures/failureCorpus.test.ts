@@ -81,6 +81,20 @@ describe("failure corpus", () => {
     }
   });
 
+  it("splits typed option refusals by verified catalog verdict without adopting unrelated options", () => {
+    const option = corpusFailure("optionUnsupported");
+    const outcomes = [true, false, null].map((catalogAdvertised) =>
+      exportFailure({ ...option, catalogAdvertised, variant: { provider: "claude" } })!,
+    );
+    expect(new Set(outcomes.map((row) => row.canonicalCauseKey)).size).toBe(3);
+    expect(outcomes.every((row) => row.adoptedItemId === null)).toBe(true);
+    expect(outcomes[2]?.causeKey).toBe(goldenKeys.optionUnsupported);
+    const other = corpusFailure("codedRateLimit");
+    expect(exportFailure({ ...other, catalogAdvertised: false })?.causeKey).toBe(
+      goldenKeys.codedRateLimit,
+    );
+  });
+
   it("resolves chained duplicate and migration aliases and restores the original key on split", () => {
     const original = goldenKeys.bypass;
     const intermediate = goldenKeys.unknownCatalog;

@@ -51,7 +51,7 @@ function maskedTemplate(value: unknown): string | null {
 function keyFor(
   component: string,
   operation: string,
-  source: "effort" | "code" | "template",
+  source: "effort" | "option" | "code" | "template",
   identity: string,
 ): FailureCauseKey {
   const hash = NodeCrypto.createHash("sha256")
@@ -72,6 +72,12 @@ export function identifyFailureCause(input: FailureCauseInput) {
   const effortRefusal = classifyEffortRefusal(input);
   if (effortRefusal !== null) {
     return { key: keyFor(component, operation, "effort", effortRefusal), effortRefusal };
+  }
+  // Only the specific effort classifier can adopt an existing Codex item.
+  // Unknown verdicts keep their existing fpv1 code key.
+  if (code === "option_not_supported" && typeof input.catalogAdvertised === "boolean") {
+    const identity = input.catalogAdvertised ? "advertised" : "unadvertised";
+    return { key: keyFor(component, operation, "option", identity), effortRefusal };
   }
   if (dimension(code)) {
     return { key: keyFor(component, operation, "code", code), effortRefusal };

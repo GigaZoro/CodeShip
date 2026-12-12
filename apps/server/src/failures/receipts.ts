@@ -160,7 +160,10 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       attempt: local("attempt", row.attempt_id),
       chat: row.thread ? local("thread", row.thread) : null,
       account: exported.variant.account?.split(":")[1] ?? null,
-      kind: refusal && !row.recovered ? "contract" : category(row),
+      kind:
+        !row.recovered && (refusal || row.code === "option_not_supported")
+          ? "contract"
+          : category(row),
       at: Date.parse(exported.firstSeen),
       config: row.config && /^[0-9a-f]{40}$/.test(row.config) ? row.config : null,
       build: row.build && /^[0-9a-f]{40}$/.test(row.build) ? row.build : null,
