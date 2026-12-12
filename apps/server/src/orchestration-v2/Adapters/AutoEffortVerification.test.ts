@@ -401,6 +401,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
         }
         const failure = makeProviderFailure({ cause: exit.cause });
         assert.equal(failure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
+        assert.strictEqual(failure.catalogAdvertised, false);
         assert.isTrue(isConfirmedPreSendOptionOrModelRejection(exit.cause));
         assert.equal(
           transcript.filter((entry) => entry.method === "session/prompt").length,
@@ -485,10 +486,9 @@ describe("AB#7416 pre-send model and effort verification", () => {
         if (!Exit.isFailure(exit)) {
           throw new Error("expected openSession to fail");
         }
-        assert.equal(
-          makeProviderFailure({ cause: exit.cause }).code,
-          OPTION_NOT_SUPPORTED_FAILURE_CODE,
-        );
+        const failure = makeProviderFailure({ cause: exit.cause });
+        assert.equal(failure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
+        assert.strictEqual(failure.catalogAdvertised, true);
         assert.isTrue(isConfirmedPreSendOptionOrModelRejection(exit.cause));
         assert.equal(transcript.filter((e) => e.method === "session/prompt").length, 0);
       }
@@ -737,6 +737,10 @@ describe("AB#7416 pre-send model and effort verification", () => {
           makeProviderFailure({ cause: missingExit.cause }).code,
           OPTION_NOT_SUPPORTED_FAILURE_CODE,
         );
+        assert.strictEqual(
+          makeProviderFailure({ cause: missingExit.cause }).catalogAdvertised,
+          false,
+        );
         assert.isTrue(isConfirmedPreSendOptionOrModelRejection(missingExit.cause));
       }).pipe(Effect.provide(adapterTestLayer)),
   );
@@ -848,6 +852,22 @@ describe("AB#7416 pre-send model and effort verification", () => {
         OPTION_NOT_SUPPORTED_FAILURE_CODE,
       );
       assert.isTrue(isConfirmedPreSendOptionOrModelRejection(unsupportedExit.cause));
+      assert.strictEqual(
+        makeProviderFailure({ cause: unsupportedExit.cause }).catalogAdvertised,
+        false,
+      );
+      const unknown = yield* Effect.exit(
+        verifyClaudeModelSelection({
+          instanceId: claudeId,
+          model: "unlisted-test-model",
+          options: [{ id: "effort", value: "unsupported-level" }],
+        }),
+      );
+      if (!Exit.isFailure(unknown))
+        throw new Error("expected invalid effort on an uncatalogued model to fail");
+      const failure = makeProviderFailure({ cause: unknown.cause });
+      assert.equal(failure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
+      assert.isUndefined(failure.catalogAdvertised);
     }),
   );
 
@@ -987,18 +1007,6 @@ describe("AB#7416 pre-send model and effort verification", () => {
         assert.strictEqual(
           makeProviderFailure({ cause: lunaUltraExit.cause }).catalogAdvertised,
           false,
-        );
-        assert.strictEqual(
-          makeProviderFailure({
-            cause: new ProviderOptionSelectionError({
-              model: "gpt-6-luna",
-              optionId: "reasoningEffort",
-              value: "ultra",
-              reason: "unsupported_value",
-              catalogAdvertised: true,
-            }),
-          }).catalogAdvertised,
-          true,
         );
 
         const nonReasoningExit = yield* Effect.exit(
@@ -1141,6 +1149,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
         assert.equal(emptyOptsFailure.class, "transport_error");
         assert.equal(emptyOptsFailure.code, "prompt_not_sent");
         assert.equal(emptyOptsFailure.detail, "AcpCatalogUnavailableError");
+        assert.isUndefined(emptyOptsFailure.catalogAdvertised);
 
         // 3. Non-empty witness catalog excluding requested model -> AcpModelSelectionError with modelScope
         const witnessId = ProviderInstanceId.make("acp_witness_catalog");

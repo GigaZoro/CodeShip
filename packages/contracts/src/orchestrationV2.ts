@@ -2285,7 +2285,7 @@ export const GoogleAccountVerificationUrl = TrimmedNonEmptyString.check(
 /** Producers must redact credentials from diagnostic text before construction. */
 export const OrchestrationV2ProviderFailure = Schema.Struct({
   class: OrchestrationV2ProviderFailureClass,
-  /** Present only when an option refusal was checked against the selected model's catalog. */
+  /** Present only when the adapter checked the refused value against its applicable catalog. */
   catalogAdvertised: Schema.optionalKey(Schema.Boolean),
   message: OrchestrationV2ProviderFailureMessage,
   code: Schema.NullOr(OrchestrationV2ProviderFailureCode),

@@ -26,6 +26,15 @@ import {
 import * as IdAllocator from "./IdAllocator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
+it("keeps catalog verdicts out of unrelated failure codes", () => {
+  const failure = makeProviderFailure({
+    class: "provider_error",
+    code: "provider_rejected",
+    catalogAdvertised: true,
+  });
+  assert.notProperty(failure, "catalogAdvertised");
+});
+
 it("redacts credentials and URL secrets from provider failures", () => {
   const failure = makeProviderFailure({
     message:

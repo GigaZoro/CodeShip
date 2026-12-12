@@ -9658,6 +9658,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   optionId: selection.id,
                   value: selection.value,
                   reason: "missing_option",
+                  ...(hasNoSessionCatalog ? {} : { catalogAdvertised: false }),
                 });
               }
               continue;
@@ -9680,6 +9681,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     optionId: selection.id,
                     value: selection.value,
                     reason: "unsupported_value",
+                    catalogAdvertised: false,
                   });
                 }
                 continue;
@@ -9687,6 +9689,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             if (bindingEffort && typeof selection.value === "string") {
               const requestedValue = selection.value;
+              // Only select options passed the explicit live value check above.
+              const catalogEvidence = option?.type === "select" ? { catalogAdvertised: true } : {};
               const setResult = yield* runtime.setConfigOption(selection.id, requestedValue).pipe(
                 Effect.mapError((error) =>
                   error._tag === "AcpRequestError"
@@ -9695,6 +9699,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         optionId: selection.id,
                         value: requestedValue,
                         reason: "rejected",
+                        ...catalogEvidence,
                         cause: error,
                       })
                     : error,
@@ -9711,6 +9716,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   optionId: selection.id,
                   value: requestedValue,
                   reason: "not_applied",
+                  ...catalogEvidence,
                 });
               }
             } else {

@@ -1124,7 +1124,6 @@ export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexMo
             optionId: "reasoningEffort",
             value: normalized,
             reason: "unsupported_value",
-            ...(advertisedEfforts === undefined ? {} : { catalogAdvertised: true }),
             cause,
           }),
       ),

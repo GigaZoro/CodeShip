@@ -76,6 +76,7 @@ export function verifyClaudeModelSelection(
           optionId: "effort",
           value: rawEffort,
           reason: "unsupported_value",
+          ...(catalogModel === undefined ? {} : { catalogAdvertised: false }),
         }),
       );
     }
