@@ -12,7 +12,7 @@ import {
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 
-import { Trash2Icon, XIcon } from "lucide-react";
+import { SearchIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
@@ -41,13 +41,14 @@ import ChatView from "../ChatView";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { BackgroundThreadContext } from "./backgroundThread";
-import { closeThreadFindIn } from "./threadFindStore";
+import { useEnvironment } from "../../state/environments";
+import { closeThreadFindIn, openThreadFind } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 /**
  * A side chat or a subagent as a tab: the thread's own chat, which decides its bottom, the
  * composer or the read-only bar, as it does on the main screen. The tab names it and closes it,
- * so only a side chat, which has actions of its own, gets a header.
+ * and both kinds offer Find in their own header.
  */
 export default function SideThreadPane(props: {
   /** The thread whose panel shows the tab. */
@@ -99,6 +100,7 @@ export default function SideThreadPane(props: {
   // A tab opens for side chats and subagents only, so an unloaded one is still one of them.
   const kind = sideThreadKindOf(thread) ?? "subagent";
   const isSideChat = kind === "side-chat";
+  const findEnabled = useEnvironment(parentRef.environmentId)?.serverConfig?.threadFind === true;
   const canOperate = useEnvironmentScope(parentRef.environmentId, AuthOrchestrationOperateScope);
   const mergeBack = useAtomCommand(threadEnvironment.mergeBack, { reportFailure: false });
   const [bringingBack, setBringingBack] = useState(false);
@@ -202,62 +204,77 @@ export default function SideThreadPane(props: {
       data-testid="side-thread-pane"
       className="flex h-full min-h-0 flex-col"
     >
-      {isSideChat ? (
-        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1 pl-3">
-          <h2 className="min-w-0 flex-1 truncate text-xs font-medium">{title}</h2>
-          <SharedTooltipTrigger
-            render={
-              <Button
-                variant="ghost"
-                size="xs"
-                aria-disabled={bringBackBlockedReason !== null || bringingBack || undefined}
-                onClick={() => void bringBack()}
-              >
-                {t("Bring back")}
-              </Button>
-            }
-            label={
-              bringBackBlockedReason ?? t("Adds this side chat to the main thread's next message.")
-            }
-            side="bottom"
-          />
-          <SharedTooltipTrigger
-            render={
-              <Button
-                variant="ghost"
-                size="xs"
-                aria-disabled={!canAddToChat || undefined}
-                onClick={addToChat}
-              >
-                {t("Add to chat")}
-              </Button>
-            }
-            label={
-              canAddToChat
-                ? t("Adds this side chat to the main thread's next message.")
-                : t("Available after the first message.")
-            }
-            side="bottom"
-          />
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border ps-3 pe-1 pointer-coarse:h-11 pointer-coarse:gap-3">
+        <h2 className="min-w-0 flex-1 truncate text-xs font-medium" dir="auto">
+          {title}
+        </h2>
+        {findEnabled && renderState !== "missing" ? (
           <Button
             variant="ghost"
             size="icon-xs"
-            aria-label={t("Delete side chat")}
-            disabled={!canOperate || shell === null || deleting}
-            onClick={() => void deleteSideChat()}
+            aria-label={t("Find in thread")}
+            onClick={() => openThreadFind(scopedThreadKey(threadRef))}
           >
-            <Trash2Icon />
+            <SearchIcon />
           </Button>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label={t("Close side chat")}
-            onClick={props.onClose}
-          >
-            <XIcon />
-          </Button>
-        </div>
-      ) : null}
+        ) : null}
+        {isSideChat ? (
+          <>
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-disabled={bringBackBlockedReason !== null || bringingBack || undefined}
+                  onClick={() => void bringBack()}
+                >
+                  {t("Bring back")}
+                </Button>
+              }
+              label={
+                bringBackBlockedReason ??
+                t("Adds this side chat to the main thread's next message.")
+              }
+              side="bottom"
+            />
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-disabled={!canAddToChat || undefined}
+                  onClick={addToChat}
+                >
+                  {t("Add to chat")}
+                </Button>
+              }
+              label={
+                canAddToChat
+                  ? t("Adds this side chat to the main thread's next message.")
+                  : t("Available after the first message.")
+              }
+              side="bottom"
+            />
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={t("Delete side chat")}
+              disabled={!canOperate || shell === null || deleting}
+              onClick={() => void deleteSideChat()}
+            >
+              <Trash2Icon />
+            </Button>
+          </>
+        ) : null}
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          aria-label={isSideChat ? t("Close side chat") : t("Close tab")}
+          onClick={props.onClose}
+        >
+          <XIcon />
+        </Button>
+      </div>
       {renderState === "missing" ? (
         <p className="p-3 text-xs text-muted-foreground">
           {isSideChat ? t("This side chat was deleted.") : t("This thread is no longer available.")}

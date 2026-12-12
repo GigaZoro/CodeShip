@@ -168,8 +168,8 @@ describe("ElectronWindow", () => {
       getAllWindowsMock.mockReturnValue([framed, overlay, { isDestroyed: () => false }]);
 
       const seen: Array<boolean> = [];
-      yield* electronWindow.syncAllAppearance((_window, { titleBarOverlay }) =>
-        Effect.sync(() => seen.push(titleBarOverlay)),
+      yield* electronWindow.syncAllAppearance((window) =>
+        Effect.sync(() => seen.push(electronWindow.hasTitleBarOverlay(window))),
       );
 
       assert.deepEqual(seen, [false, true, false]);

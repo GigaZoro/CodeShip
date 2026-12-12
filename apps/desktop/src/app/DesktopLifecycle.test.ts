@@ -82,6 +82,7 @@ function layerElectronWindow(destroyAll: Effect.Effect<void> = Effect.void) {
     reveal: () => Effect.void,
     sendAll: () => Effect.void,
     destroyAll,
+    hasTitleBarOverlay: () => false,
     syncAllAppearance: () => Effect.void,
   });
 }
