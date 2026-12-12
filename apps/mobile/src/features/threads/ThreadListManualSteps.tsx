@@ -8,6 +8,7 @@ import {
   manualStepClassName,
   manualStepShownText,
   manualStepsFailureMessage,
+  manualStepsCoverageText,
   detectedManualStepKey,
   type DetectedManualStepEntry,
   type ManualStepClass,
@@ -24,6 +25,7 @@ import { Pressable, View } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { RowPressable } from "../../components/ui/RowPressable";
+import { useNowMinuteMs } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { getFormattingLocale, t } from "../../lib/i18n";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
@@ -437,7 +439,7 @@ function useManualStepsExpanded() {
 
 function shown(state: ManualStepsState | null): state is ManualStepsState {
   if (state === null) return false;
-  return state.view.status === "failed" || (state.view.status === "listed" && state.view.count > 0);
+  return state.view.status === "listed" && state.view.count > 0;
 }
 
 /**
@@ -450,6 +452,7 @@ export function ThreadListManualSteps(props: {
 }) {
   const { state, refresh } = useManualSteps();
   const { expanded, toggle } = useManualStepsExpanded();
+  const nowMs = useNowMinuteMs();
   if (!shown(state)) return null;
   const count = state.view.status === "listed" ? state.view.count : 0;
   const reviewEnvironmentId =
@@ -469,6 +472,27 @@ export function ThreadListManualSteps(props: {
             : t("Expands the manual steps."),
         }}
       />
+      {expanded && state.view.status === "listed" && state.view.coverage.total > 0 ? (
+        <View className={props.pane === "sidebar" ? "px-3 py-2" : "px-5 py-2"}>
+          <Text className="text-xs text-muted-foreground">
+            {manualStepsCoverageText(state.view.coverage, nowMs)}
+          </Text>
+          {state.view.readFailures.map(({ environmentId, machine, reason }) => (
+            <Pressable
+              key={environmentId}
+              accessibilityRole="button"
+              accessibilityHint={t("Reads ThreadPage again.")}
+              className="py-2"
+              onPress={refresh}
+            >
+              <Text className="text-sm text-destructive-foreground">
+                {machine} · {manualStepsFailureMessage(reason)}
+              </Text>
+              <Text className="mt-1 text-sm font-t3-medium text-primary">{t("Retry")}</Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
       {expanded && state.view.status === "listed" && state.view.classes.length > 0 ? (
         <SameCauseHeading pane={props.pane} />
       ) : null}
@@ -509,19 +533,6 @@ export function ThreadListManualSteps(props: {
             )),
           ])
         : null}
-      {expanded && state.view.status === "failed" ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityHint={t("Reads ThreadPage again.")}
-          className={props.pane === "sidebar" ? "px-3 py-2" : "px-5 py-2"}
-          onPress={refresh}
-        >
-          <Text className="text-sm text-destructive-foreground">
-            {manualStepsFailureMessage(state.view.reason)}
-          </Text>
-          <Text className="mt-1 text-sm font-t3-medium text-primary">{t("Retry")}</Text>
-        </Pressable>
-      ) : null}
     </View>
   );
 }

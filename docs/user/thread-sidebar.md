@@ -109,10 +109,11 @@ A working thread whose agent has sent nothing for 10 minutes reads **Stalled**, 
 thread's activity line and its **Details** status, with the time since its last event; a thread
 you started that stalls also waits in Needs you. A tool that reports progress, such as a long
 build, keeps it from stalling, and the next event clears it. Change the limit, or turn it off,
-in **Settings → Threads → Mark stalled threads**. Failed and stalled runs in threads an agent
-started, scheduled task runs included, are left to agents: they show in the thread list but don't
-wait in Needs you. The longest wait comes
-first, and each row shows how long it has waited and what the thread asks. Approve or decline an
+in **Settings → Threads → Mark stalled threads**. Agents handle failures and stalls in chats
+they started, including scheduled runs. Persistent problems appear under
+[Automation repairs](#automation-repairs).
+
+The longest wait comes first, and each row shows how long it has waited and what the thread asks. Approve or decline an
 approval, pick an answer to a question that offers choices, or settle a failed run, right in the
 box; select a row to open its thread. When the chat is too narrow for the Details column, on pages
 other than a thread, and on mobile, they appear at the top of the thread list, below scheduled
@@ -176,6 +177,16 @@ Each row resolves in place with **Sign in** or **Try again**, and two or more of
 single action for all of them, except API-credit accounts, whose **Check** can bill: those always
 need their own click, and say so beside the button.
 
+### Automation repairs
+
+On web and desktop, **Automation could not fix these problems** groups failed agent runs,
+stalled runs and unmerged work by cause. Look in **Needs you** or at the top of the thread
+list when the Details column is closed. Expand a group to open its chats.
+
+A group appears after two Chat Doctor checks or six hours. A retry or settlement clears the
+old run. Chat Doctor checks the checkout again to clear merged changes. These reports leave
+the **Needs you** count unchanged.
+
 ## Choose where scheduled tasks show
 
 Each scheduled task has a place in the app:
@@ -235,8 +246,7 @@ under a header per folder, with tasks
 without one under **No group** at the end. Each header shows how many tasks the group has, its
 next run, and its runs, failures and usage-limited runs in the last 24 hours. Click a header to
 collapse it; each device remembers which groups you collapsed. The machine and project filter
-still applies inside groups. The chats each task starts go in a sidebar folder with the group's
-name; see [Put chats in folders](#put-chats-in-folders).
+still applies inside groups. A group organizes tasks without filing their run chats.
 
 **Pause group** turns off every task of the group that is on, and **Resume group** turns back on
 only those, so a task you had already paused stays paused. Switching a task on or off yourself
@@ -273,11 +283,10 @@ Choose **All** or clear the filter to see every status again.
 Choose tags in the same filter menu to show threads with **any** of those tags.
 Status and tag filters can be combined. Clear the filters to return to the full list.
 While a filter is on, **Settled** counts only the matches already loaded.
-In **Settled** and chat folders, **Show more** reveals another batch of matches.
+In **Settled**, **Show more** reveals another batch of matches.
 If there are too few matches already loaded, the press reads one more page
 from each available machine at the current cutoff. A page may contain no matches.
-In chat folders on web and desktop, **Show less** returns to the preview and releases the pages
-that folder loaded. Changing filters also resets folder paging. If a page read fails, use
+Changing filters resets paging. If a page read fails, use
 **Could not load older threads. Retry** to try it again.
 
 ## Tag threads
@@ -523,24 +532,19 @@ palette, or right-click a chat and choose **Move to folder → New folder…**. 
 with **Remove from folder**. With several chats selected, the right-click menu moves them all. On
 mobile, open a chat's menu and choose **Move to folder**.
 
-Folders sit at the top of the active list, above project and machine folders, and hold their
-chats' active threads first and their settled ones after, so **Settled** leaves out chats that are
-in a folder. **Show N more** below a folder lists the rest of its chats, loading ones settled long
-ago from their machine. Pinned and snoozed chats stay in
-**Pinned** and **Snoozed**, and a chat that needs you or is working also shows in those sections,
-as with project folders. Folder names match regardless of case.
+On web and desktop, folders show active chats above the project and machine folders.
+**Show N more** expands the preview and **Show less** folds it again. When the last chat
+leaves the active list, the folder disappears from the sidebar. Saved names are still available
+under **Move to folder**. Pinned and snoozed chats stay in **Pinned** and **Snoozed**.
 
-Right-click a folder to rename it, delete it, or move it up or down; on mobile, its **…** button
-renames or deletes it. Renaming or deleting a folder
-changes every connected machine: deleting it takes its chats out of it, and scheduled tasks in the
-group of the same name lose their group. A folder you make stays while empty. Each machine keeps
-its folders and their order, so every device connected to it shows the same list. Agents can file a chat with
-`t3_thread_organize`, using `move_to_folder` or `remove_from_folder`.
+Settling a chat moves it to **Settled** and keeps the folder you chose. In the sidebar filter
+menu, choose a folder next to **Settled** to see its past chats. **All folders** restores the
+full history. Reopening a chat brings it back to its folder.
 
-A scheduled task's **Group** is the folder its chats go in, so every chat a task in the
-"Autopilot" group starts lands in the **Autopilot** folder. Changing a task's group moves the chats
-it already started and the chat it sends to, except those you moved to another folder yourself. See
-[Group scheduled tasks](#group-scheduled-tasks).
+Right-click a folder to rename it, delete it, or move it up or down. A rename applies to chats
+on connected machines, including settled chats. Deleting a folder removes the assignment and
+keeps the chats. Neither action changes [scheduled task groups](#group-scheduled-tasks).
+Agents can file a chat with `t3_thread_organize`, using `move_to_folder` or `remove_from_folder`.
 
 ## Mute, follow, or color-code a thread
 

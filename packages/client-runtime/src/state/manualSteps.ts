@@ -5,6 +5,7 @@ import {
   ManualStepStartChatError,
   ThreadId,
   WS_METHODS,
+  type AutomationRepair,
   type DetectedManualStep,
   type DetectedManualStepsResult,
   type EnvironmentId,
@@ -37,17 +38,49 @@ import {
   createWritableQueryAtomFamily,
 } from "./runtime.ts";
 
+const LIST_REFRESH_MS = 5 * 60_000;
+
+interface ManualStepsReadFailure {
+  readonly status: "failed";
+  readonly reason: ManualStepsListFailure | "offline";
+  readonly environmentId: EnvironmentId;
+  readonly machine: string;
+  readonly cachedSteps?: ReadonlyArray<ManualStep>;
+}
+
+interface ManualStepsCoverage {
+  readonly read: number;
+  readonly total: number;
+  readonly oldestReadAt: string | null;
+}
+
+export function manualStepsCoverageText(coverage: ManualStepsCoverage, nowMs: number) {
+  const { read, total, oldestReadAt } = coverage;
+  if (total === 0) return null;
+  const ageMs = oldestReadAt === null ? NaN : nowMs - Date.parse(oldestReadAt);
+  if (!Number.isFinite(ageMs)) return t("{read}/{total} machines read", { read, total });
+  const minutes = Math.max(0, Math.floor(ageMs / 60_000));
+  return ageMs >= 2 * LIST_REFRESH_MS
+    ? t("{read}/{total} machines read · stale · oldest read {minutes} min ago", {
+        read,
+        total,
+        minutes,
+      })
+    : t("{read}/{total} machines read · oldest read {minutes} min ago", { read, total, minutes });
+}
+
 /** One machine's answer. `offline` covers a server that could not be asked. */
 export type ManualStepsSource =
   | { readonly status: "loading" }
   | { readonly status: "not-connected" }
   | {
       readonly status: "listed";
+      readonly checkedAt: string;
       readonly steps: ReadonlyArray<ManualStep>;
       /** Set when this machine serves `manualSteps.review` and this client may ask it. */
       readonly reviewEnvironmentId?: EnvironmentId;
     }
-  | { readonly status: "failed"; readonly reason: ManualStepsListFailure | "offline" };
+  | ManualStepsReadFailure;
 
 /** One machine's answer to `manualSteps.detected`. */
 export type DetectedManualStepsSource =
@@ -195,16 +228,15 @@ export type ManualStepsView =
   | { readonly status: "loading" }
   /** No machine has a ThreadPage token. */
   | { readonly status: "not-connected" }
-  | { readonly status: "failed"; readonly reason: ManualStepsListFailure | "offline" }
   | {
       readonly status: "listed";
       readonly groups: ReadonlyArray<ManualStepGroup>;
       /** Classes with two or more steps; their steps are not in `groups`. */
       readonly classes: ReadonlyArray<ManualStepClass>;
-      /** Items to do: each class once, every other step and detected sign-in. */
+      /** Items to do: each class once, every other step, sign-in and failed read. */
       readonly count: number;
-      /** Why no ThreadPage steps are shown while detected ones are; absent when ThreadPage listed. */
-      readonly threadPageIssue?: ManualStepsListFailure | "offline";
+      readonly readFailures: ReadonlyArray<ManualStepsReadFailure>;
+      readonly coverage: ManualStepsCoverage;
       /**
        * The one machine that reviews every ThreadPage step for this user: the lowest environment id
        * among those that are connected, list, serve reviews and let this client ask. Null when
@@ -249,6 +281,7 @@ export function manualStepClassDetails(entry: ManualStepClass): ReadonlyArray<st
 }
 
 export interface ManualStepsState {
+  readonly repairs?: ReadonlyArray<AutomationRepair & { readonly environmentId: EnvironmentId }>;
   readonly view: ManualStepsView;
   /** A machine is reading ThreadPage now, on open, on a timer or on Refresh. */
   readonly refreshing: boolean;
@@ -485,21 +518,28 @@ function lowestReviewEnvironmentId(sources: ReadonlyArray<ManualStepsSource>) {
   return lowest;
 }
 
-/**
- * One machine's ThreadPage list is enough to show, and detected steps need no ThreadPage at all.
- * A ThreadPage failure shows alone only when nothing else is there to show.
- */
+/** Machines share pending lists, but a scheduled check can use only its own machine's token. */
 export function combineManualSteps(
   sources: ReadonlyArray<ManualStepsSource>,
   detectedSources: ReadonlyArray<DetectedManualStepsSource> = [],
   chatHosts: ReadonlyArray<ManualStepChatHost> = [],
 ): ManualStepsView {
-  const listed = sources.flatMap((source) => (source.status === "listed" ? [source.steps] : []));
+  const listed = sources.filter((source) => source.status === "listed");
   const detected = detectedEntries(detectedSources);
-  const failures = sources.flatMap((source) => (source.status === "failed" ? [source] : []));
-  const failure = failures.find((source) => source.reason !== "offline") ?? failures[0];
-  if (listed.length > 0 || detected.length > 0) {
-    const { classes, unclassed } = classifyManualSteps(latestByThread(listed.flat()));
+  const readFailures = sources.filter((source) => source.status === "failed");
+  if (listed.length > 0 || detected.length > 0 || readFailures.length > 0) {
+    const oldestReadAt = listed.reduce<string | null>(
+      (oldest, source) =>
+        oldest === null || source.checkedAt < oldest ? source.checkedAt : oldest,
+      null,
+    );
+    const steps = listed.flatMap((source) => source.steps);
+    // Keep an offline snapshot visible when no other server can supply a fresh copy.
+    const { classes, unclassed } = classifyManualSteps(
+      latestByThread(
+        listed.length ? steps : readFailures.flatMap((source) => source.cachedSteps ?? []),
+      ),
+    );
     const groups = groupManualSteps(unclassed, detected);
     return {
       status: "listed",
@@ -507,9 +547,14 @@ export function combineManualSteps(
       classes,
       count: groups.reduce(
         (total, group) => total + group.steps.length + group.detected.length,
-        classes.length,
+        classes.length + readFailures.length,
       ),
-      ...(listed.length === 0 && failure !== undefined ? { threadPageIssue: failure.reason } : {}),
+      readFailures,
+      coverage: {
+        read: listed.length,
+        total: sources.filter((source) => source.status !== "not-connected").length,
+        oldestReadAt,
+      },
       reviewEnvironmentId: lowestReviewEnvironmentId(sources),
       chatHosts: [...chatHosts].sort((left, right) =>
         left.environmentId.localeCompare(right.environmentId),
@@ -522,7 +567,7 @@ export function combineManualSteps(
   ) {
     return { status: "loading" };
   }
-  return failure === undefined ? { status: "not-connected" } : failure;
+  return { status: "not-connected" };
 }
 
 const isManualStepsListError = Schema.is(ManualStepsListError);
@@ -530,24 +575,30 @@ const isManualStepReviewError = Schema.is(ManualStepReviewError);
 
 function manualStepsSource(
   result: AsyncResult.AsyncResult<ManualStepsListResult, unknown>,
-  reviewEnvironmentId: EnvironmentId | undefined,
+  reader: ManualStepChatHost,
+  reviews: boolean,
 ): ManualStepsSource {
-  const value = AsyncResult.value(result);
-  if (Option.isSome(value)) {
-    return value.value._tag === "NotConnected"
-      ? { status: "not-connected" }
-      : {
-          status: "listed",
-          steps: value.value.steps,
-          ...(reviewEnvironmentId === undefined ? {} : { reviewEnvironmentId }),
-        };
+  const value = Option.getOrUndefined(AsyncResult.value(result));
+  // AsyncResult.value also returns a previous success after a failed refresh.
+  if (result._tag === "Failure") {
+    const error = Cause.findErrorOption(result.cause);
+    const reason =
+      Option.isSome(error) && isManualStepsListError(error.value) ? error.value.reason : "offline";
+    return {
+      status: "failed",
+      environmentId: reader.environmentId,
+      machine: reader.machine,
+      reason,
+      ...(reason === "offline" && value?._tag === "Listed" ? { cachedSteps: value.steps } : {}),
+    };
   }
-  if (result._tag !== "Failure") return { status: "loading" };
-  const error = Cause.findErrorOption(result.cause);
+  if (value === undefined) return { status: "loading" };
+  if (value._tag === "NotConnected") return { status: "not-connected" };
   return {
-    status: "failed",
-    reason:
-      Option.isSome(error) && isManualStepsListError(error.value) ? error.value.reason : "offline",
+    status: "listed",
+    checkedAt: value.checkedAt,
+    steps: value.steps,
+    ...(reviews ? { reviewEnvironmentId: reader.environmentId } : {}),
   };
 }
 
@@ -610,7 +661,7 @@ export function manualStepReviewState(
 
 interface ManualStepsKey {
   /** Environments that serve `manualSteps.list`. */
-  readonly list: ReadonlyArray<EnvironmentId>;
+  readonly list: ReadonlyArray<ManualStepChatHost>;
   /** Environments that serve `manualSteps.detected`; older servers do not. */
   readonly detected: ReadonlyArray<EnvironmentId>;
   /** Connected environments that serve `manualSteps.review`; older servers do not. */
@@ -639,7 +690,10 @@ export function manualStepsEnvironmentIdsKey(
   const connected = (environmentId: EnvironmentId) =>
     connectedEnvironmentIds.includes(environmentId);
   const key: ManualStepsKey = {
-    list: serving("manualSteps"),
+    list: serving("manualSteps").map((environmentId) => ({
+      environmentId,
+      machine: serverConfigs.get(environmentId)!.environment.label,
+    })),
     detected: serving("detectedManualSteps"),
     reviews: serving("manualStepReviews").filter(connected),
     // The chat is a thread without a project, which a server whose data sits inside a checkout
@@ -664,7 +718,7 @@ export function createManualStepsEnvironmentAtoms<R, E>(
     tag: WS_METHODS.manualStepsList,
     // Each read asks ThreadPage for every machine folder, so an open panel shares one briefly.
     staleTimeMs: 60_000,
-    refreshIntervalMs: 5 * 60_000,
+    refreshIntervalMs: LIST_REFRESH_MS,
   });
   const detected = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:manual-steps:detected",
@@ -764,8 +818,9 @@ export function createManualStepsEnvironmentAtoms<R, E>(
       host,
       permission: startChat.permissionAtom(host.environmentId),
     }));
-    const listEntries = key.list.map((environmentId) => ({
+    const listEntries = key.list.map(({ environmentId, machine }) => ({
       environmentId,
+      machine,
       servesReviews: key.reviews.includes(environmentId),
       list: list({ environmentId, input: {} }),
       permission: reviewAgain.permissionAtom(environmentId),
@@ -778,12 +833,20 @@ export function createManualStepsEnvironmentAtoms<R, E>(
         const results = listEntries.map((entry) => get(entry.list));
         const detectedResults = detectedAtoms.map((atom) => get(atom));
         return {
+          repairs: detectedResults.flatMap((result, index) =>
+            result._tag === "Success"
+              ? (result.value.repairs ?? []).map((row) => ({
+                  ...row,
+                  environmentId: key.detected[index]!,
+                }))
+              : [],
+          ),
           view: combineManualSteps(
             results.map((result, index) => {
               const entry = listEntries[index]!;
               // A reviewer serves reviews and lets this client run `reviewAgain`, the same scope.
               const reviews = entry.servesReviews && get(entry.permission);
-              return manualStepsSource(result, reviews ? entry.environmentId : undefined);
+              return manualStepsSource(result, entry, reviews);
             }),
             detectedResults.map((result, index) =>
               detectedManualStepsSource(key.detected[index]!, result),

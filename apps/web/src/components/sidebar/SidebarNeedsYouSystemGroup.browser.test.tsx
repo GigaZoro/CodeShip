@@ -11,6 +11,7 @@ import type {
   EnvironmentId,
   ManualStep,
   ProviderInstanceId,
+  ThreadId,
 } from "@t3tools/contracts";
 import { useEffect, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
@@ -21,7 +22,7 @@ import "~/index.css";
 import { axeViolations } from "../../../test/axe";
 import { render } from "../../../test/render";
 import { SidebarNeedsYouPanel } from "./SidebarNeedsYouPanel";
-import { SidebarNeedsYouSystemGroup } from "./SidebarNeedsYouSystemGroup";
+import { AutomationRepairRows, SidebarNeedsYouSystemGroup } from "./SidebarNeedsYouSystemGroup";
 import { useSignInWalk } from "./useSignInWalk";
 
 const environmentId = "environment-mac" as EnvironmentId;
@@ -123,6 +124,8 @@ const view = (
   count: detectedEntries.length + steps.length,
   reviewEnvironmentId: null,
   chatHosts: [],
+  readFailures: [],
+  coverage: { read: 0, total: 0, oldestReadAt: null },
 });
 
 /** Holds what the server would list, and drops a blocker once its action lifts it. */
@@ -608,4 +611,26 @@ it.each([
   for (const row of systemRows()) expect(whollyInside(row, systemList())).toBe(true);
   expectWholeSystemRows();
   expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+});
+
+it("opens the right chat from a single collapsed repair cause", async () => {
+  const onOpen = vi.fn();
+  const threads = ["first", "second"].map((title) => ({
+    id: title as ThreadId,
+    title,
+    environmentId,
+  }));
+  await using screen = await render(
+    <AutomationRepairRows
+      groups={[{ key: "failure", reason: "failed", detail: "Timed out", threads }]}
+      onOpen={onOpen}
+    />,
+  );
+  const row = screen.getByText("Timed out · 2 chats");
+  await expect.element(row).toBeVisible();
+  expect(screen.container.querySelector("details")?.open).toBe(false);
+  await row.click();
+  await screen.getByRole("button", { name: "second" }).click();
+  expect(onOpen).toHaveBeenCalledWith({ threadId: "second", environmentId });
+  expect(await axeViolations(screen.container)).toEqual([]);
 });

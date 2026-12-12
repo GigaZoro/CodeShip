@@ -17,7 +17,6 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -27,12 +26,10 @@ export class ThreadFolderService extends Context.Service<
   {
     /**
      * Renames a folder on this environment, or removes it with a null `to`: every thread in it,
-     * archived ones included, moves, and so do the group of each scheduled task named for it and
-     * the saved folder. Running it again finishes a partial move.
+     * archived ones included, moves with the saved folder. Running it again finishes a partial move.
      */
     readonly rename: (
       input: ThreadFolderRenameInput,
-      by: ScheduledTaskService.ScheduledTaskChanger,
     ) => Effect.Effect<ThreadFolderRenameResult, ThreadFolderError>;
     /** Saves folders so they stay while empty and keep their order; it never drops one. */
     readonly save: (
@@ -44,7 +41,6 @@ export class ThreadFolderService extends Context.Service<
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const random = yield* SecureRandom.SecureRandom;
   const settings = yield* ServerSettings.ServerSettingsService;
 
@@ -80,7 +76,7 @@ const make = Effect.gen(function* () {
   });
 
   const rename: ThreadFolderService["Service"]["rename"] = Effect.fn("ThreadFolderService.rename")(
-    function* (input, by) {
+    function* (input) {
       // Candidates are narrowed to threads with a folder in SQL; the name match is in JS because
       // names match ignoring case and repeated spaces.
       const candidates = yield* sql<{ readonly thread_id: string; readonly folder: string }>`
@@ -119,28 +115,11 @@ const make = Effect.gen(function* () {
         threadIds.push(threadId);
       }
 
-      const { tasks } = yield* scheduledTasks
-        .list({ resolveModels: false })
-        .pipe(Effect.mapError(fail("Could not list the scheduled tasks.")));
-      const taskIds: Array<(typeof tasks)[number]["id"]> = [];
-      for (const task of tasks) {
-        if (!sameThreadFolder(task.group, input.from)) continue;
-        yield* scheduledTasks.setGroup({ id: task.id, group: input.to }, by).pipe(
-          Effect.tapError((cause) =>
-            Effect.logWarning("Could not move a scheduled task to its renamed folder", {
-              taskId: task.id,
-              cause,
-            }),
-          ),
-          Effect.mapError(fail("Could not move a scheduled task to the folder.")),
-        );
-        taskIds.push(task.id);
-      }
       // Last, so a move that fails part way leaves the folder saved beside its remaining threads.
       const folders = yield* changeSaved((saved) =>
         renameSavedThreadFolder(saved, input.from, input.to),
       );
-      return { threadIds, taskIds, sequence, folders };
+      return { threadIds, taskIds: [], sequence, folders };
     },
   );
 

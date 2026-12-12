@@ -69,12 +69,16 @@ export function useOperatorBlockers<Thread>(threads: ReadonlyArray<Thread>) {
   const environmentIdsKey = JSON.stringify([...serverConfigs.keys()]);
   const usageHolds = useAtomValue(usageHoldsAtom(environmentIdsKey));
   const retryable = useAtomValue(retryableEnvironmentsAtom(environmentIdsKey));
-  const manualSteps = useManualSteps().state?.view ?? null;
-  return selectOperatorBlockers({
-    threads,
-    manualSteps,
-    usageHolds,
-    canRetryHold: (hold) =>
-      (JSON.parse(retryable) as ReadonlyArray<string>).includes(hold.environmentId),
-  });
+  const state = useManualSteps().state;
+  const manualSteps = state?.view ?? null;
+  return {
+    repairs: state?.repairs ?? [],
+    ...selectOperatorBlockers({
+      threads,
+      manualSteps,
+      usageHolds,
+      canRetryHold: (hold) =>
+        (JSON.parse(retryable) as ReadonlyArray<string>).includes(hold.environmentId),
+    }),
+  };
 }

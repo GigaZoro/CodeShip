@@ -55,6 +55,8 @@ const listed = (input: {
   count: 0,
   reviewEnvironmentId: null,
   chatHosts: [],
+  readFailures: [],
+  coverage: { read: 0, total: 0, oldestReadAt: null },
 });
 
 const hold = (
@@ -269,7 +271,6 @@ describe("selectOperatorBlockers", () => {
       null,
       { status: "loading" } as const,
       { status: "not-connected" } as const,
-      { status: "failed", reason: "unreachable" } as const,
     ]) {
       expect(select({ manualSteps }).blockers).toEqual([]);
     }

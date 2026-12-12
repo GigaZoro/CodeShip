@@ -14,10 +14,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-status";
 export { hasUnseenCompletion } from "@t3tools/client-runtime/state/thread-status";
 
-import {
-  resolveThreadFolders,
-  type ThreadFolderEntry,
-} from "@t3tools/client-runtime/thread-folders";
+import { resolveThreadFolders } from "@t3tools/client-runtime/thread-folders";
 import type {
   EnvironmentConnectionPhase,
   EnvironmentServerConfig,
@@ -1334,59 +1331,35 @@ export function sidebarUserFolderKey(folderKey: string): string {
   return `folder:${folderKey}`;
 }
 
-/**
- * User folders. `folderActive` lists the open threads a folder may take (working ones too, as
- * project folders hold them) and `active` the Active list they leave. A folder keeps its settled
- * threads apart, as it lists them only as far as its older ones are loaded. A saved folder stays
- * while empty; the others exist only while a thread, or an older one not loaded, names them.
- */
+/** Saved names determine order, but only active work earns a sidebar row. */
 export function partitionSidebarUserFolders<
   T extends { readonly folder?: string | null | undefined },
 >(input: {
   readonly saved: ReadonlyArray<string>;
-  /** Folders that older threads, not loaded, name. */
-  readonly older: ReadonlyArray<string>;
   readonly active: readonly T[];
   readonly folderActive: readonly T[];
   readonly settled: readonly T[];
-  /** False under a filter that hides every thread outside it, such as one chat's family. */
-  readonly keepEmpty?: boolean;
-}): {
-  readonly folders: ReadonlyArray<{
-    readonly entry: ThreadFolderEntry;
-    readonly threads: T[];
-    readonly settled: T[];
-  }>;
-  readonly active: readonly T[];
-  readonly settled: readonly T[];
-} {
-  const entries = resolveThreadFolders(input.saved, [
-    ...[...input.folderActive, ...input.settled].map((thread) => thread.folder),
-    ...input.older,
-  ]);
-  if (entries.length === 0) {
-    return { folders: [], active: input.active, settled: input.settled };
-  }
-  const folders = entries.map((entry) => ({ entry, threads: [] as T[], settled: [] as T[] }));
-  const byKey = new Map(folders.map((folder) => [folder.entry.key, folder] as const));
-  const folderOf = (thread: T) => {
+  readonly settledFolder?: string | undefined;
+}) {
+  const entries = resolveThreadFolders(
+    input.saved,
+    input.folderActive.map((thread) => thread.folder),
+  );
+  const folders = entries.map((entry) => ({ entry, threads: [] as T[] }));
+  const byKey = new Map(folders.map((folder) => [folder.entry.key, folder]));
+  for (const thread of input.folderActive) {
     const key = threadFolderKeyOf(thread.folder);
-    return key === null ? undefined : byKey.get(key);
-  };
-  for (const thread of input.folderActive) folderOf(thread)?.threads.push(thread);
-  const settled = input.settled.filter((thread) => {
-    const folder = folderOf(thread);
-    folder?.settled.push(thread);
-    return folder === undefined;
-  });
-  const active = input.active.filter((thread) => folderOf(thread) === undefined);
+    if (key !== null) byKey.get(key)?.threads.push(thread);
+  }
   return {
-    folders:
-      input.keepEmpty === false
-        ? folders.filter((folder) => folder.threads.length > 0 || folder.settled.length > 0)
-        : folders,
-    active,
-    settled,
+    folders: folders.filter((folder) => folder.threads.length > 0),
+    active: input.active.filter((thread) => threadFolderKeyOf(thread.folder) === null),
+    settled:
+      input.settledFolder === undefined
+        ? input.settled
+        : input.settled.filter(
+            (thread) => threadFolderKeyOf(thread.folder) === input.settledFolder,
+          ),
   };
 }
 

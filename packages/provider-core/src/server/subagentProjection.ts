@@ -70,6 +70,8 @@ export function makeSubagentChildThread(input: {
   const {
     delegatedFrom: _delegatedFrom,
     repoCapBypass: _launchBypass,
+    kind: _workKind,
+    round: _workRound,
     scopeKey: _launchScopeKey,
     ...inherited
   } = input.parentThread;

@@ -22,6 +22,7 @@ import {
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   OrchestrationV2WorkflowOrigin,
   SpawnScopeKey,
+  ThreadWork,
 } from "@t3tools/contracts/orchestrationV2";
 import { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
 import { ProviderOptionSelection } from "@t3tools/contracts/model";
@@ -171,6 +172,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   description:
     "Start a top-level thread in its workspace with `message`. Project, model and modes default to yours. Outside a thread pass `projectId` or `scratch`. Your modes are the ceiling. Retry with the same `clientRequestId`. Use `t3_thread_read` or `t3_thread_wait` and share its `link`.",
   parameters: Schema.Struct({
+    ...ThreadWork.fields,
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
     scratch: Schema.optional(

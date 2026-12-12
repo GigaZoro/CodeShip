@@ -9,6 +9,7 @@ import {
   EnvironmentId,
   type LocalApi,
   ProjectId,
+  ProviderInstanceId,
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -606,6 +607,39 @@ describe("sidebar settled pagination", () => {
     await act(() => moreButton.click());
     expect(screen.container.querySelectorAll("[data-thread-item]")).toHaveLength(loadedRows);
   });
+});
+
+it("keeps persistent automation failures reachable without a details column", async () => {
+  const activeProject = project("active");
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  const updatedAt = "2024-01-01T04:05:00.000Z";
+  vi.mocked(useQuietThreadShells).mockReturnValue([
+    {
+      ...threadShell(activeProject.id, 0),
+      createdBy: "agent",
+      updatedAt,
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: "Background upload failed",
+        updatedAt,
+      },
+    },
+  ]);
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar
+        routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+        needsYouPanelTarget={null}
+      />
+    </SidebarProvider>,
+    { router: "/" },
+  );
+  const repairs = screen.getByRole("region", { name: "Automation could not fix these problems" });
+  await userEvent.click(repairs.getByText(/Background upload failed/));
+  await expect.element(repairs.getByRole("button", { name: "Thread 0" })).toBeVisible();
 });
 
 describe("sidebar filter menu", () => {

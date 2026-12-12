@@ -22,6 +22,7 @@ import {
   manualStepShownText,
   manualStepStartChatFailureMessage,
   manualStepsEnvironmentIdsKey,
+  manualStepsCoverageText,
   settleManualStepStart,
   type ManualStepReviewState,
   type ManualStepStart,
@@ -57,11 +58,14 @@ const step = (
   ...(fields.blockedBy === undefined ? {} : { blockedBy: fields.blockedBy }),
 });
 
+const checkedAt = "2026-12-12T10:00:00.000Z";
+
 describe("combineManualSteps", () => {
   it("merges every machine's list by thread, money first, then the newest", () => {
     const view = combineManualSteps([
       {
         status: "listed",
+        checkedAt,
         steps: [
           step("xcode", "Mac", { updatedAt: "2026-11-07T21:00:00.000Z" }),
           step("minions", "Mac", { updatedAt: "2026-11-07T22:00:00.000Z" }),
@@ -71,13 +75,14 @@ describe("combineManualSteps", () => {
       // A second machine reads the same ThreadPage lists, one step updated since.
       {
         status: "listed",
+        checkedAt,
         steps: [
           step("tray", "Zoro-PC", { updatedAt: "2026-11-07T23:00:00.000Z" }),
           step("contabo", "Zoro-VPS", { kind: "needs-you" }),
           step("apt", "Zoro-VPS", { updatedAt: "2026-11-07T23:30:00.000Z" }),
         ],
       },
-      { status: "failed", reason: "offline" },
+      { status: "loading" },
     ]);
     expect(view.status === "listed" ? view.count : null).toBe(5);
     expect(
@@ -99,38 +104,29 @@ describe("combineManualSteps", () => {
     [[{ status: "not-connected" }, { status: "not-connected" }], { status: "not-connected" }],
     [[{ status: "not-connected" }, { status: "loading" }], { status: "loading" }],
     [
-      [
-        { status: "failed", reason: "offline" },
-        { status: "failed", reason: "token-rejected" },
-      ],
-      { status: "failed", reason: "token-rejected" },
-    ],
-    [
-      [
-        { status: "failed", reason: "offline" },
-        { status: "listed", steps: [] },
-      ],
-      {
-        status: "listed",
-        groups: [],
-        classes: [],
-        count: 0,
-        reviewEnvironmentId: null,
-        chatHosts: [],
-      },
-    ],
-    [
       // The lowest id reviews every step, whatever order the sources arrive in.
       [
-        { status: "listed", steps: [] },
-        { status: "listed", steps: [], reviewEnvironmentId: EnvironmentId.make("env-c") },
-        { status: "listed", steps: [], reviewEnvironmentId: EnvironmentId.make("env-b") },
+        { status: "listed", checkedAt, steps: [] },
+        {
+          status: "listed",
+          checkedAt,
+          steps: [],
+          reviewEnvironmentId: EnvironmentId.make("env-c"),
+        },
+        {
+          status: "listed",
+          checkedAt,
+          steps: [],
+          reviewEnvironmentId: EnvironmentId.make("env-b"),
+        },
       ],
       {
         status: "listed",
         groups: [],
         classes: [],
         count: 0,
+        readFailures: [],
+        coverage: { read: 3, total: 3, oldestReadAt: checkedAt },
         reviewEnvironmentId: EnvironmentId.make("env-b"),
         chatHosts: [],
       },
@@ -143,6 +139,7 @@ describe("combineManualSteps", () => {
     const view = combineManualSteps([
       {
         status: "listed",
+        checkedAt,
         steps: [
           step("reboot-mac", "Mac", { classKey: "host-admin", reason: "break-glass" }),
           step("reboot-vps", "Zoro-VPS", {
@@ -160,6 +157,7 @@ describe("combineManualSteps", () => {
       // Another machine lists the same thread: it is still one step, not a class of two.
       {
         status: "listed",
+        checkedAt,
         steps: [step("gpu", "Mac", { classKey: "hardware", reason: "hardware" })],
       },
     ]);
@@ -243,7 +241,13 @@ describe("manualStepChatHost", () => {
       ]),
       [vps],
     );
-    expect(JSON.parse(key ?? "{}")).toMatchObject({ list: [pc, vps], reviews: [vps] });
+    expect(JSON.parse(key ?? "{}")).toMatchObject({
+      list: [
+        { environmentId: pc, machine: "PC" },
+        { environmentId: vps, machine: "VPS" },
+      ],
+      reviews: [vps],
+    });
   });
 });
 
@@ -339,6 +343,7 @@ describe("combineManualSteps with detected steps", () => {
       [
         {
           status: "listed",
+          checkedAt,
           steps: [step("xcode", "MacBook-Pro-Andrii"), step("disk", "Zoro-VPS")],
         },
       ],
@@ -380,18 +385,66 @@ describe("combineManualSteps with detected steps", () => {
     expect(view.status === "listed" ? view.count : null).toBe(2);
   });
 
-  it("names a ThreadPage failure beside findings, and fails alone only with nothing else", () => {
-    const failed = { status: "failed", reason: "token-rejected" } as const;
-    const withFinding = combineManualSteps(
-      [failed],
-      [{ status: "listed", environmentId: mac, steps: [detected("a", "Mac")] }],
+  it("keeps every machine's read failure beside a successful list and sign-ins until recovery", () => {
+    const good = { status: "listed", checkedAt, steps: [step("disk", "Mac")] } as const;
+    const rejected = {
+      status: "failed",
+      reason: "token-rejected",
+      environmentId: vps,
+      machine: "VPS",
+    } as const;
+    const offline = {
+      status: "failed",
+      reason: "offline",
+      environmentId: mac,
+      machine: "Mac",
+    } as const;
+    const findings = [
+      { status: "listed", environmentId: mac, steps: [detected("a", "Mac")] },
+    ] as const;
+    for (const sources of [
+      [good, rejected],
+      [rejected, good],
+    ]) {
+      const view = combineManualSteps(sources, findings);
+      expect(view).toMatchObject({
+        status: "listed",
+        count: 3,
+        readFailures: [rejected],
+        coverage: { read: 1, total: 2, oldestReadAt: checkedAt },
+      });
+    }
+    expect(combineManualSteps([offline, rejected], findings)).toMatchObject({
+      status: "listed",
+      count: 3,
+      readFailures: [offline, rejected],
+      coverage: { read: 0, total: 2, oldestReadAt: null },
+    });
+    expect(combineManualSteps([good, good], findings)).toMatchObject({
+      status: "listed",
+      count: 2,
+      readFailures: [],
+      coverage: { read: 2, total: 2, oldestReadAt: checkedAt },
+    });
+  });
+
+  it("marks the oldest successful read stale after two missed refreshes", () => {
+    const view = combineManualSteps([
+      { status: "listed", steps: [], checkedAt: "2026-12-12T10:09:00.000Z" },
+      { status: "listed", steps: [], checkedAt },
+      { status: "not-connected" },
+    ]);
+    assert(view.status === "listed");
+    const now = Date.parse(checkedAt);
+    expect(manualStepsCoverageText(view.coverage, now + 599_999)).toBe(
+      "2/2 machines read · oldest read 9 min ago",
     );
-    expect(withFinding.status === "listed" ? withFinding.threadPageIssue : null).toBe(
-      "token-rejected",
+    expect(manualStepsCoverageText(view.coverage, now + 600_000)).toBe(
+      "2/2 machines read · stale · oldest read 10 min ago",
     );
-    expect(
-      combineManualSteps([failed], [{ status: "listed", environmentId: mac, steps: [] }]),
-    ).toEqual(failed);
+  });
+
+  it("still waits for sign-ins when no machine has connected ThreadPage", () => {
     expect(combineManualSteps([{ status: "not-connected" }], [{ status: "loading" }])).toEqual({
       status: "loading",
     });

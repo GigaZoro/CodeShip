@@ -1676,6 +1676,9 @@ export const layerWsRpc = (
       const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
       const npmRelease = yield* NpmRelease.NpmRelease;
       const config = yield* ServerConfig.ServerConfig;
+      const repairStatus = DetectedManualSteps.readAutomationRepairs(config.dbPath).pipe(
+        Effect.provideService(FileSystem.FileSystem, yield* FileSystem.FileSystem),
+      );
       const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
@@ -2606,8 +2609,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.scheduledTasksSetGroupPaused]: (input) =>
           scheduledTasks.setGroupPaused(input, ScheduledTasks.CHANGED_IN_APP),
-        [WS_METHODS.threadFoldersRename]: (input) =>
-          threadFolders.rename(input, ScheduledTasks.CHANGED_IN_APP),
+        [WS_METHODS.threadFoldersRename]: (input) => threadFolders.rename(input),
         [WS_METHODS.threadFoldersSave]: (input) => threadFolders.save(input),
         [WS_METHODS.scheduledTasksReorderPinned]: (input) => scheduledTasks.reorderPinned(input),
         [WS_METHODS.scheduledTasksSetFollowsDefaultModel]: (input) =>
@@ -3023,7 +3025,11 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetStorageCleanupReport]: () => storageCleanup.reports,
         [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,
         [WS_METHODS.manualStepsList]: () => manualSteps.list,
-        [WS_METHODS.manualStepsDetected]: () => detectedManualSteps.list,
+        [WS_METHODS.manualStepsDetected]: Effect.fn("manualSteps.detected")(function* () {
+          const result = yield* detectedManualSteps.list;
+          const repairs = yield* repairStatus;
+          return repairs.length ? { ...result, repairs } : result;
+        }),
         [WS_METHODS.manualStepsReview]: (input) => manualStepReviews.review(input),
         [WS_METHODS.manualStepsReviewAgain]: (input) => manualStepReviews.reviewAgain(input),
         [WS_METHODS.manualStepsStartChat]: (input) =>

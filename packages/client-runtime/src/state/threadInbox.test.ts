@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   collectNeedsYouThreads,
+  collectAutomationRepairs,
   createInboxReturnTracker,
   isThreadWorking,
   needsYouFailureSummary,
@@ -424,6 +425,67 @@ describe("Needs you", () => {
       ...(stalledAfterMs === null ? {} : { stalledAfterMs }),
     };
   }
+
+  it("groups agent failures after two Doctor passes, scoped by machine and current run", () => {
+    const first = { ...failed("a", "2026-06-01T10:00:00.000Z"), createdBy: "agent" as const };
+    const second = { ...first, id: ThreadId.make("b") };
+    const otherMachine = { ...first, environmentId: EnvironmentId.make("other") };
+    const observations = [first, second].map((row) => ({
+      environmentId,
+      threadId: row.id,
+      runId: row.latestRun.runId,
+      reason: "failed" as const,
+      causeKey: "abc",
+      passes: 1 as const,
+      since: row.updatedAt,
+    }));
+    const rows = [first, second, otherMachine];
+    expect(collectAutomationRepairs(rows, observations, Date.parse(now))).toEqual([]);
+    const repeated = observations.map((row) => ({ ...row, passes: 2 as const }));
+    const groups = collectAutomationRepairs(rows, repeated, Date.parse(now));
+    expect(groups.map((group) => group.threads.map((thread) => thread.id))).toEqual([["a", "b"]]);
+    const retried = { ...first, latestRun: run("failed", "2026-06-01T11:00:00.000Z") };
+    expect(
+      collectAutomationRepairs(
+        [retried, { ...second, settledOverride: "settled" as const }],
+        repeated,
+        Date.parse(now),
+      ),
+    ).toEqual([]);
+    expect(collectNeedsYouThreads(rows, { now }).threads).toEqual([]);
+  });
+
+  it("falls back to six hours for failures and stalls, and clears a checkout after a clean observation", () => {
+    const old = "2026-06-01T06:00:00.000Z";
+    const failure = { ...failed("a", old), createdBy: "agent" as const };
+    const stall = { ...quiet("b", old), createdBy: "agent" as const };
+    const checkout = {
+      ...failure,
+      id: ThreadId.make("c"),
+      runtime: null,
+      latestRun: run("completed", old),
+      worktreePath: "/work",
+    };
+    const rows = [failure, stall, checkout];
+    const work = [
+      {
+        environmentId,
+        threadId: checkout.id,
+        runId: checkout.latestRun.runId,
+        since: old,
+        reason: "unlanded" as const,
+        causeKey: "unlanded",
+        passes: 1 as const,
+      },
+    ];
+    expect(collectAutomationRepairs(rows, work, Date.parse(now) - 1)).toEqual([]);
+    expect(
+      collectAutomationRepairs(rows, work, Date.parse(now))
+        .map((x) => x.reason)
+        .sort(),
+    ).toEqual(["failed", "stalled", "unlanded"]);
+    expect(collectAutomationRepairs([checkout], [], Date.parse(now))).toEqual([]);
+  });
 
   it("lists a working thread the user started once it has been quiet for the stall limit", () => {
     const justUnder = quiet("under", "2026-06-01T11:50:00.001Z");

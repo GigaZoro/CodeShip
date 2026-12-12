@@ -33,6 +33,7 @@ export function manualStepCountsByMachine(view: ManualStepsView | null): Map<str
   if (view?.status !== "listed") return counts;
   const add = (machine: string, amount: number) =>
     counts.set(machineKey(machine), (counts.get(machineKey(machine)) ?? 0) + amount);
+  for (const failure of view.readFailures) add(failure.machine, 1);
   for (const group of view.groups) add(group.machine, group.steps.length + group.detected.length);
   for (const step of view.classes.flatMap((entry) => entry.steps)) add(step.machine, 1);
   return counts;

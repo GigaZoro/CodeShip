@@ -1,13 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import { ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import { MAX_SAVED_THREAD_FOLDERS } from "@t3tools/contracts/threadFolders";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadFolderService from "./ThreadFolderService.ts";
@@ -16,7 +14,7 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 const SAVED = ["Other", "autopilot", "Ideas"];
 
 it.effect(
-  "renaming a folder moves its threads, tasks and saved place, archived ones included, and leaves a thread moved meanwhile",
+  "renaming a folder moves its threads and saved place, archived ones included, and leaves a thread moved meanwhile",
   () =>
     Effect.gen(function* () {
       const dispatched: Array<{
@@ -24,7 +22,6 @@ it.effect(
         folder: string | null;
         from: string | null | undefined;
       }> = [];
-      const taskMoves: Array<{ id: string; group: string | null; by: unknown }> = [];
       let sequence = 10;
       const layer = ThreadFolderService.layer.pipe(
         Layer.provide(
@@ -53,19 +50,6 @@ it.effect(
                       return { sequence, storedEvents: [] };
                     }),
             }),
-            Layer.mock(ScheduledTaskService.ScheduledTaskService)({
-              list: () =>
-                Effect.succeed({
-                  tasks: [
-                    { id: ScheduledTaskId.make("task:in"), group: "AUTOPILOT" },
-                    { id: ScheduledTaskId.make("task:out"), group: "Other" },
-                  ],
-                } as never),
-              setGroup: ({ id, group }, by) =>
-                Effect.sync(() => {
-                  taskMoves.push({ id, group, by });
-                }),
-            }),
             NodeCrypto.layer,
           ),
         ),
@@ -91,16 +75,13 @@ it.effect(
         `;
         }
         const service = yield* ThreadFolderService.ThreadFolderService;
-        const result = yield* service.rename(
-          { from: "Autopilot", to: null },
-          ScheduledTaskService.CHANGED_IN_APP,
-        );
+        const result = yield* service.rename({ from: "Autopilot", to: null });
         assert.deepEqual(
-          { result, dispatched, taskMoves },
+          { result, dispatched },
           {
             result: {
               threadIds: ["thread:active", "thread:archived"],
-              taskIds: ["task:in"],
+              taskIds: [],
               sequence: 12,
               folders: ["Other", "Ideas"],
             },
@@ -108,7 +89,6 @@ it.effect(
               { threadId: "thread:active", folder: null, from: "Autopilot" },
               { threadId: "thread:archived", folder: null, from: "Autopilot" },
             ],
-            taskMoves: [{ id: "task:in", group: null, by: ScheduledTaskService.CHANGED_IN_APP }],
           },
         );
       }).pipe(Effect.provide(layer));
@@ -138,7 +118,6 @@ it.effect("saving folders puts them first and keeps the ones it leaves out, up t
           Layer.mergeAll(
             ServerSettings.ServerSettingsService.layerTest({ threadFolders: SAVED }),
             Layer.mock(ThreadManagementService.ThreadManagementService)({}),
-            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
             NodeCrypto.layer,
           ),
         ),

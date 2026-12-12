@@ -1,5 +1,6 @@
 import { recordFixClaim } from "../failures/contracts.ts";
 import { freezeTurnIdentities } from "../failures/turnIdentity.ts";
+import { threadWork } from "@t3tools/contracts/orchestrationV2";
 import { AgentSessionSource } from "@t3tools/contracts/agentSessions";
 import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
 import {
@@ -2808,6 +2809,7 @@ export function threadShellFromProjection(
     ...(projection.thread.workflowRun === undefined
       ? {}
       : { workflowRun: projection.thread.workflowRun }),
+    ...threadWork(projection.thread),
     ...(projection.thread.launchedFrom === undefined
       ? {}
       : { launchedFrom: projection.thread.launchedFrom }),
@@ -3156,6 +3158,7 @@ function shellFromState(input: {
     ...(input.state.thread.workflowRun === undefined
       ? {}
       : { workflowRun: input.state.thread.workflowRun }),
+    ...threadWork(input.state.thread),
     ...(input.state.thread.launchedFrom === undefined
       ? {}
       : { launchedFrom: input.state.thread.launchedFrom }),

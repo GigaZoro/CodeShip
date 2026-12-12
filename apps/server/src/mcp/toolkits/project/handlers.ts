@@ -1,3 +1,4 @@
+import { threadWork } from "@t3tools/contracts/orchestrationV2";
 import { linkedQuotaProof } from "../../../orchestration-v2/AutoQuotaRouting.ts";
 import {
   CommandId,
@@ -1028,6 +1029,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 projectId: placement.projectId,
                 workspaceStrategy: placement.workspaceStrategy,
                 // A thread inherits its caller's modes, which the other machine cannot see.
+                ...threadWork(input, caller),
                 ...(caller === undefined
                   ? {}
                   : {
@@ -1036,7 +1038,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                     }),
               },
               // A machine that predates the repo cap counts every launch, so it may ignore this.
-              { ignorableArguments: ["capExemption"] },
+              { ignorableArguments: ["capExemption", "workKey", "kind", "round"] },
             )
             .pipe(
               Effect.asSome,
@@ -1178,6 +1180,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   : { workflowRun: input.workflowRun }),
                 ...(tags.length === 0 ? {} : { tags }),
                 ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
+                ...threadWork(input, caller),
                 ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
               }).pipe(
                 Effect.mapError((error) => {

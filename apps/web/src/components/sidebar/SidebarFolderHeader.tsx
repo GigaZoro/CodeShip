@@ -202,7 +202,6 @@ export const SidebarUserFolderHeader = memo(function SidebarUserFolderHeader(pro
   folderKey: string;
   collapsed: boolean;
   hiddenThreads: readonly EnvironmentThreadShell[];
-  olderCount: number;
   onToggle: (folderKey: string, siblings: boolean) => void;
   onContextMenu: (
     entry: ThreadFolderEntry,
@@ -219,26 +218,10 @@ export const SidebarUserFolderHeader = memo(function SidebarUserFolderHeader(pro
       label={entry.name}
       collapsed={props.collapsed}
       hiddenThreads={props.hiddenThreads}
-      olderCount={props.olderCount}
       onToggle={(siblings) => props.onToggle(folderKey, siblings)}
       onContextMenu={(position, source) => props.onContextMenu(entry, position, source)}
       newThread={null}
     />
-  );
-});
-
-/** The muted row an open folder shows while it has no chats. */
-export const SidebarUserFolderEmptyRow = memo(function SidebarUserFolderEmptyRow(props: {
-  folderKey: string;
-}) {
-  return (
-    <li
-      role="none"
-      className="list-none px-(--sidebar-row-content-inset) py-1.5 ps-9 text-xs text-sidebar-muted-foreground"
-      data-sidebar-parent={sidebarFolderRowId(props.folderKey)}
-    >
-      {t("No chats")}
-    </li>
   );
 });
 
@@ -257,8 +240,6 @@ function SidebarFolderHeader(props: {
   newThread: { readonly label: string; readonly onClick: () => void } | null;
   collapsed: boolean;
   hiddenThreads: readonly EnvironmentThreadShell[];
-  /** Older threads the folder holds that are not loaded, counted with the hidden ones. */
-  olderCount?: number;
   dragging?: boolean;
   dropLineOffset?: number | null;
   onToggle: (siblings: boolean) => void;
@@ -267,7 +248,7 @@ function SidebarFolderHeader(props: {
 }) {
   const { onContextMenu, onDragStart, newThread } = props;
   const { rowId, parentRowId, collapsed, hiddenThreads } = props;
-  const closedCount = hiddenThreads.length + (props.olderCount ?? 0);
+  const closedCount = hiddenThreads.length;
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const dot = collapsed
     ? resolveSidebarFolderDot(
@@ -373,8 +354,7 @@ function SidebarFolderHeader(props: {
   );
 }
 
-/** What the row under an open folder does: list `count` more, fold, or retry a failed read. */
-export type SidebarFolderMoreState = "show" | "less" | "loading" | "retry";
+export type SidebarFolderMoreState = "show" | "less";
 
 /** The row under an open folder that lists the threads past its preview, or folds them again. */
 export const SidebarFolderMoreRow = memo(function SidebarFolderMoreRow(props: {
@@ -382,8 +362,7 @@ export const SidebarFolderMoreRow = memo(function SidebarFolderMoreRow(props: {
   /** Set when the folder sits in a machine folder, so the label lines up with nested titles. */
   nested: boolean;
   state: SidebarFolderMoreState;
-  /** Null when a filter hides how many older threads match. */
-  count: number | null;
+  count: number;
   onToggle: (folderKey: string) => void;
 }) {
   const { folderKey, state } = props;
@@ -391,26 +370,15 @@ export const SidebarFolderMoreRow = memo(function SidebarFolderMoreRow(props: {
     <li className="list-none">
       <button
         type="button"
-        data-sidebar-row={
-          state === "retry" ? `folder-retry:${folderKey}` : sidebarFolderMoreRowId(folderKey)
-        }
+        data-sidebar-row={sidebarFolderMoreRowId(folderKey)}
         data-sidebar-parent={sidebarFolderRowId(folderKey)}
-        disabled={state === "loading"}
         onClick={() => props.onToggle(folderKey)}
         className={cn(
           "flex h-(--sidebar-folder-header-height) w-full cursor-pointer items-center rounded-md pe-2.5 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default",
           props.nested ? "ps-15.5" : "ps-9",
         )}
       >
-        {state === "loading"
-          ? t("Loading")
-          : state === "retry"
-            ? t("Could not load older threads. Retry")
-            : state === "less"
-              ? t("Show less")
-              : props.count === null
-                ? t("Show more")
-                : t("Show {count} more", { count: props.count })}
+        {state === "less" ? t("Show less") : t("Show {count} more", { count: props.count })}
       </button>
     </li>
   );

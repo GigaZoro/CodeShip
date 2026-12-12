@@ -152,7 +152,10 @@ function threadRunStatusIsActive(status: ThreadRuntimeSummary["status"]): boolea
   );
 }
 
-export interface EnvironmentThreadShell {
+export interface EnvironmentThreadShell extends Pick<
+  OrchestrationV2ThreadShell,
+  "workKey" | "kind" | "round"
+> {
   readonly environmentId: EnvironmentId;
   readonly id: ThreadId;
   readonly projectId: ProjectId;
@@ -342,6 +345,9 @@ export function presentThreadShell(
     linkOrigin: thread.linkOrigin ?? null,
     delegatedFrom: thread.delegatedFrom ?? null,
     workflowRun: thread.workflowRun ?? null,
+    ...(thread.workKey === undefined ? {} : { workKey: thread.workKey }),
+    ...(thread.kind === undefined ? {} : { kind: thread.kind }),
+    ...(thread.round === undefined ? {} : { round: thread.round }),
     launchedFrom: thread.launchedFrom ?? null,
     scheduledTaskId: thread.scheduledTaskId ?? null,
     activeProviderThreadId: thread.activeProviderThreadId,

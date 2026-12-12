@@ -6,6 +6,7 @@ import {
   ForwardCompatibleArray,
   IsoDateTime,
   ReaderLanguageField,
+  RunId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
@@ -129,7 +130,19 @@ export const DetectedManualStep = Schema.Struct({
 });
 export type DetectedManualStep = typeof DetectedManualStep.Type;
 
+/** Counts for one unresolved run. No raw Chat Doctor logs cross the connection. */
+export const AutomationRepair = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+  reason: Schema.Literals(["failed", "stalled", "unlanded"]),
+  causeKey: TrimmedNonEmptyString.check(Schema.isPattern(/^[a-z0-9-]{1,64}$/)),
+  since: IsoDateTime,
+  passes: Schema.Literals([1, 2]),
+});
+export type AutomationRepair = typeof AutomationRepair.Type;
+
 export const DetectedManualStepsResult = Schema.Struct({
+  repairs: Schema.optional(ForwardCompatibleArray(AutomationRepair)),
   steps: ForwardCompatibleArray(DetectedManualStep),
   checkedAt: IsoDateTime,
 });

@@ -180,8 +180,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Supports changing a task's folder without resaving the whole task. */
   scheduledTaskSetGroup: Schema.optionalKey(Schema.Boolean),
   /**
-   * Stores a thread's `folder` (`thread.folder.set`), files a scheduled task's
-   * chats in its group's folder, and serves `threadFolders.rename`; hide folder actions where absent.
+   * Stores a thread's `folder` (`thread.folder.set`), and serves `threadFolders.rename`; hide folder actions where absent.
    */
   threadFolders: Schema.optionalKey(Schema.Boolean),
   /** Accepts the thread.message.star command. */

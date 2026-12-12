@@ -30,7 +30,10 @@ import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 import { type EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { SidebarNeedsYouPanel } from "./sidebar/SidebarNeedsYouPanel";
-import { SidebarNeedsYouSystemGroup } from "./sidebar/SidebarNeedsYouSystemGroup";
+import {
+  AutomationRepairRows,
+  SidebarNeedsYouSystemGroup,
+} from "./sidebar/SidebarNeedsYouSystemGroup";
 import { useOperatorBlockers } from "./sidebar/useOperatorBlockers";
 import {
   needsYouFocusTargetProps,
@@ -83,6 +86,7 @@ import {
   threadWokeAt,
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
+  collectAutomationRepairs,
   collectNeedsYouThreads,
   asLaunchingThread,
   createInboxReturnTracker,
@@ -227,12 +231,7 @@ import {
   savedThreadFoldersAtom,
   threadEnvironment,
 } from "../state/threads";
-import {
-  type OlderSettledShelf,
-  useOlderSettledShelf,
-  useOlderSettledShelfGrowth,
-  useOlderSettledShelves,
-} from "../state/olderSettledShelf";
+import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
@@ -266,6 +265,7 @@ import {
   useThreadFolderActions,
 } from "../hooks/useThreadFolderActions";
 import {
+  resolveThreadFolders,
   anyEnvironmentSupportsThreadFolders,
   type ThreadFolderEntry,
 } from "@t3tools/client-runtime/thread-folders";
@@ -400,7 +400,6 @@ import {
   SidebarFolderMoreRow,
   SidebarMachineFolderHeader,
   SidebarProjectFolderHeader,
-  SidebarUserFolderEmptyRow,
   SidebarUserFolderHeader,
   sidebarFolderMoreRowId,
   sidebarFolderRowId,
@@ -589,13 +588,12 @@ interface SidebarFolderContents {
   readonly expansionKeys: readonly string[];
   readonly collapsed: boolean;
   readonly threads: readonly EnvironmentThreadShell[];
-  /** The chats an open folder lists, children of closed parents included; paging counts these. */
-  readonly shownChatCount: number;
   readonly hiddenThreads: readonly EnvironmentThreadShell[];
-  /** Older threads past the listed ones: not loaded, or not listed yet. */
-  readonly olderCount: number;
-  /** The row under an open folder that lists past its preview, or folds it again. Its count is null when a filter hides it. */
-  readonly more: { readonly state: SidebarFolderMoreState; readonly count: number | null } | null;
+  readonly more: {
+    readonly state: SidebarFolderMoreState;
+    readonly count: number;
+    readonly shown: number;
+  } | null;
 }
 
 interface SidebarProjectFolder extends SidebarFolderContents {
@@ -617,11 +615,6 @@ interface SidebarMachineFolder extends SidebarFolderContents {
 interface SidebarUserFolder extends SidebarFolderContents {
   readonly kind: "user";
   readonly entry: ThreadFolderEntry;
-  readonly shelf: OlderSettledShelf;
-  readonly listedSettledCount: number;
-  readonly listedCount: number;
-  /** A filter hides how many of its older settled threads not loaded yet match. */
-  readonly olderUncounted: boolean;
 }
 
 type SidebarFolder = SidebarProjectFolder | SidebarMachineFolder | SidebarUserFolder;
@@ -640,6 +633,7 @@ const EMPTY_ENVIRONMENT_IDS: ReadonlySet<EnvironmentId> = new Set();
 const keepNoFolder = () => false;
 
 export function useSidebarThreads(input: {
+  readonly settledFolder?: string | undefined;
   readonly statusFilter: ThreadListStatusFilter;
   readonly tagFilter: ReadonlySet<string>;
   readonly sort: ThreadListSort;
@@ -734,17 +728,18 @@ export function useSidebarThreads(input: {
   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
   // A target holds only in the view it was raised in; another view starts from the first page.
+  const settledScopeKey = JSON.stringify([projectScopeKey, input.settledFolder]);
   const [settledTail, setSettledTail] = useState({
-    scopeKey: projectScopeKey,
+    scopeKey: settledScopeKey,
     count: SETTLED_TAIL_INITIAL_COUNT,
   });
-  if (settledTail.scopeKey !== projectScopeKey) {
-    setSettledTail({ scopeKey: projectScopeKey, count: SETTLED_TAIL_INITIAL_COUNT });
+  if (settledTail.scopeKey !== settledScopeKey) {
+    setSettledTail({ scopeKey: settledScopeKey, count: SETTLED_TAIL_INITIAL_COUNT });
   }
   const unfilteredVisibleCount =
-    settledTail.scopeKey === projectScopeKey ? settledTail.count : SETTLED_TAIL_INITIAL_COUNT;
+    settledTail.scopeKey === settledScopeKey ? settledTail.count : SETTLED_TAIL_INITIAL_COUNT;
   const filterViewKey = JSON.stringify([
-    projectScopeKey,
+    settledScopeKey,
     input.statusFilter,
     [...input.tagFilter].sort(),
   ]);
@@ -785,12 +780,14 @@ export function useSidebarThreads(input: {
     snoozedThreads,
     settledThreads: allSettledThreads,
   } = partition;
-  // Older settled threads load in pages, and a shelf lists them only as far as they are loaded:
-  // the Settled shelf those in no folder, and each folder its own.
+  const selectedFolder = input.settledFolder;
   const settledScopes = olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys);
   const olderSettledShelf = useOlderSettledShelf(
     {
-      scopes: settledScopes.map((scope) => ({ ...scope, folder: null })),
+      scopes:
+        selectedFolder === undefined
+          ? settledScopes
+          : settledScopes.map((scope) => ({ ...scope, folder: selectedFolder })),
       expanded: settledShelfExpanded,
       visibleCount: settledVisibleCount,
       filtered,
@@ -814,56 +811,28 @@ export function useSidebarThreads(input: {
           );
   const userFolderSplit = partitionSidebarUserFolders({
     saved: savedFolders,
-    older: olderSettledShelf.folderNames,
+    settledFolder: input.settledFolder,
     active: allActiveThreads,
     folderActive: folderCandidates,
     settled: allSettledThreads,
-    keepEmpty: !chatFamilyFiltered,
   });
   const activeThreads = userFolderSplit.active;
   const listedActiveThreads = nest(activeThreads);
   const settledThreads = userFolderSplit.settled;
-  const folderShelves = useOlderSettledShelves(
-    userFolderSplit.folders.map(({ entry }) => {
-      const key = sidebarUserFolderKey(entry.key);
-      return {
-        id: entry.key,
-        scopes: settledScopes.map((scope) => ({ ...scope, folder: entry.key })),
-        expanded: resolveProjectExpanded(projectExpandedById, [key]),
-        visibleCount: filtered ? 0 : (targets?.folders?.get(key) ?? 0),
-        filtered,
-      };
-    }),
-    {
-      requested: targets?.folderPages,
-      setRequested: pageRequestSetters.folder,
-    },
-  );
-  const listedFolderSettled = userFolderSplit.folders.map(({ settled }, index) =>
-    settled.filter(folderShelves[index]!.isListed),
+  const settledFolderOptions = resolveThreadFolders(
+    [],
+    [...allSettledThreads.map((thread) => thread.folder), ...olderSettledShelf.folderNames],
   );
   const listedSettledThreads = settledThreads.filter(olderSettledShelf.isListed);
   useOlderSettledShelfGrowth([
     { shelf: olderSettledShelf, listedCount: listedSettledThreads.length },
-    ...folderShelves.map((shelf, index) => ({
-      shelf,
-      listedCount: listedFolderSettled[index]!.length,
-    })),
   ]);
   // Older pages page in for a status or tag filter, but never for a family filter: the family
   // is resolved from loaded chats, so no unloaded one is in it.
   const pagesOlderSettled = !chatFamilyFiltered;
   // A filter cannot tell which older settled threads not loaded yet match, so it counts loaded ones.
-  const olderSettledCount = (shelf: OlderSettledShelf) => {
-    if (!pagesOlderSettled) return { counted: 0, uncounted: false };
-    const unloaded = shelf.unloadedCount;
-    return {
-      counted: filtered ? 0 : unloaded,
-      uncounted: (filtered || unloaded === 0) && shelf.hasMorePages,
-    };
-  };
-  const olderSettled = olderSettledCount(olderSettledShelf);
-  const settledCount = settledThreads.length + olderSettled.counted;
+  const settledCount =
+    settledThreads.length + (pagesOlderSettled && !filtered ? olderSettledShelf.unloadedCount : 0);
   const visibleSettledThreads = (() => {
     const visible = listedSettledThreads.slice(0, settledVisibleCount);
     if (
@@ -898,68 +867,51 @@ export function useSidebarThreads(input: {
     hasUnseenServerWake(thread, partition.snoozeNow) ||
     keepsSidebarFolderPreviewPlace(thread);
   // A closed folder still shows the open thread, and hints at the rest. An open one shows a
-  // preview, then lists the rest and pages in its older threads, a page per press.
+  // preview, then lists the rest on request.
   const folderContents = (
     key: string,
     expansionKeys: readonly string[],
     threads: readonly EnvironmentThreadShell[],
     expanded: boolean,
-    older: {
-      readonly shelf: OlderSettledShelf;
-      readonly count: number;
-      readonly hasHiddenLoaded: boolean;
-      readonly uncounted: boolean;
-      readonly countLess: boolean;
-    } | null = null,
+    batch = false,
   ): SidebarFolderContents => {
-    const olderCount = older?.count ?? 0;
     if (!expanded) {
       return {
         key,
         expansionKeys,
         collapsed: true,
         threads: routeThreadOnly(threads, routeRowThreadKey),
-        shownChatCount: 0,
         hiddenThreads: threads.filter((thread) => threadShellKey(thread) !== shelfRouteThreadKey),
-        olderCount,
         more: null,
       };
     }
     const target = targets?.folders?.get(key);
-    const batchFolder = filtered && older !== null;
     const families = chatFamilies(threads);
     const preview = capSidebarFolderThreads(
       families?.threads ?? threads,
       SIDEBAR_FOLDER_PREVIEW_COUNT,
       keepInFolderPreview,
-      batchFolder ? target : undefined,
+      batch ? target : undefined,
       families === null ? undefined : (thread) => families.rootOf.get(thread),
     );
-    const showingAll =
-      !batchFolder &&
-      target !== undefined &&
-      (preview.overflow.length > 0 || older?.shelf.hasPages === true);
-    const count =
-      (showingAll ? 0 : preview.overflow.length) + Math.min(olderCount, SETTLED_TAIL_PAGE_COUNT);
-    const uncounted = older?.uncounted === true;
-    const canShowMore =
-      (preview.overflow.length > 0 && !showingAll) ||
-      (pagesOlderSettled && older?.shelf.hasMorePages === true) ||
-      older?.hasHiddenLoaded === true;
+    const showingAll = !batch && preview.overflow.length > 0 && target !== undefined;
     return {
       key,
       expansionKeys,
       collapsed: false,
       threads: nest(showingAll ? threads : preview.visible),
-      shownChatCount: showingAll ? threads.length : preview.visible.length,
       hiddenThreads: EMPTY_THREADS,
-      olderCount,
-      more: older?.shelf.loading
-        ? { state: "loading", count: 0 }
-        : canShowMore
-          ? { state: "show", count: uncounted || older?.countLess ? null : count }
-          : showingAll || (batchFolder && target !== undefined)
-            ? { state: "less", count: 0 }
+      more:
+        preview.overflow.length > 0 && !showingAll
+          ? {
+              state: "show",
+              count: batch
+                ? Math.min(SETTLED_TAIL_PAGE_COUNT, preview.overflow.length)
+                : preview.overflow.length,
+              shown: preview.visible.length,
+            }
+          : target !== undefined
+            ? { state: "less", count: 0, shown: threads.length }
             : null,
     };
   };
@@ -1021,37 +973,20 @@ export function useSidebarThreads(input: {
       }),
     };
   };
-  const userFolders = userFolderSplit.folders.map(
-    ({ entry, threads, settled }, index): SidebarUserFolder => {
-      const key = sidebarUserFolderKey(entry.key);
-      const shelf = folderShelves[index]!;
-      const listed = listedFolderSettled[index]!;
-      const older = olderSettledCount(shelf);
-      const combined = [...threads, ...listed];
-      const contents = folderContents(
+  const userFolders = userFolderSplit.folders.map(({ entry, threads }): SidebarUserFolder => {
+    const key = sidebarUserFolderKey(entry.key);
+    return {
+      ...folderContents(
         key,
         [key],
-        combined,
+        threads,
         resolveProjectExpanded(projectExpandedById, [key]),
-        {
-          shelf,
-          count: older.counted + settled.length - listed.length,
-          hasHiddenLoaded: settled.length > listed.length,
-          uncounted: older.uncounted,
-          countLess: filtered,
-        },
-      );
-      return {
-        ...contents,
-        kind: "user",
-        entry,
-        shelf,
-        listedSettledCount: listed.length,
-        listedCount: combined.length,
-        olderUncounted: older.uncounted,
-      };
-    },
-  );
+        filtered,
+      ),
+      kind: "user",
+      entry,
+    };
+  });
   const userFolderThreadKeys = new Set(
     userFolderSplit.folders.flatMap((folder) => folder.threads.map(threadShellKey)),
   );
@@ -1154,6 +1089,7 @@ export function useSidebarThreads(input: {
       ...snoozedThreads,
       ...allSettledThreads,
     ],
+    settledFolderOptions,
     settledVisibleCount,
     settledCount,
     olderSettledShelf,
@@ -1172,7 +1108,7 @@ export function useSidebarThreads(input: {
         setViewTargets((current) => ({ ...current, settled: count }));
       } else {
         setSettledTail({
-          scopeKey: projectScopeKey,
+          scopeKey: settledScopeKey,
           count: unfilteredVisibleCount + SETTLED_TAIL_PAGE_COUNT,
         });
       }
@@ -1232,29 +1168,12 @@ export function useSidebarThreads(input: {
       );
     },
     toggleFolderOverflow: (key: string) => {
-      const folder = userFolders.find((candidate) => candidate.key === key);
-      if (filtered && folder?.more?.state === "show") {
-        const count = folder.shelf.showMoreFiltered(folder.shownChatCount, folder.listedCount);
-        setViewTargets((current) => ({
-          ...current,
-          folders: new Map(current.folders).set(key, count),
-        }));
-        return;
-      }
+      const more = userFolders.find((candidate) => candidate.key === key)?.more;
       setViewTargets((current) => {
         if (current.viewKey !== filterViewKey) return current;
         const next = new Map(current.folders);
-        if (folder?.more?.state === "less") {
-          next.delete(key);
-          const folderPages = new Map(current.folderPages);
-          folderPages.delete(folder.entry.key);
-          return { ...current, folders: next, folderPages };
-        }
-        if (folder?.shelf.hasMorePages) {
-          next.set(key, folder.listedSettledCount + SETTLED_TAIL_PAGE_COUNT);
-        } else if (!next.delete(key)) {
-          next.set(key, 0);
-        }
+        if (filtered && more?.state === "show") next.set(key, more.shown + SETTLED_TAIL_PAGE_COUNT);
+        else if (!next.delete(key)) next.set(key, 0);
         return { ...current, folders: next };
       });
     },
@@ -1790,7 +1709,8 @@ export default function Sidebar({
     SidebarTagFilter,
   );
   const tagFilter = new Set(selectedTags);
-  const hasThreadFilters = statusFilter !== "all" || tagFilter.size > 0;
+  const [settledFolder, setSettledFolder] = useState<ThreadFolderEntry | null>(null);
+  const hasThreadFilters = statusFilter !== "all" || tagFilter.size > 0 || settledFolder !== null;
   const persistedProjectScopeKeys = useUiStateStore((store) => store.sidebarProjectScopeKeys);
   const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
   const persistedMachineScopeIds = useUiStateStore((store) => store.sidebarMachineScopeIds);
@@ -2143,6 +2063,7 @@ export default function Sidebar({
     settledThreads,
     snoozeNow,
     searchableThreads,
+    settledFolderOptions,
     settledVisibleCount,
     settledCount,
     olderSettledShelf,
@@ -2185,6 +2106,7 @@ export default function Sidebar({
     workingNestedRows,
     topLevelDropKeys,
   } = useSidebarThreads({
+    settledFolder: settledFolder?.key,
     statusFilter,
     tagFilter,
     sort: threadSort,
@@ -2240,7 +2162,9 @@ export default function Sidebar({
   const whileAway =
     awaySummary !== null && awaySummary.finished + awaySummary.recovered > 0 ? awaySummary : null;
   const operatorBlockers = useOperatorBlockers(needsYouNowThreads);
+  const repairGroups = collectAutomationRepairs(threads, operatorBlockers.repairs, nowMs);
   const needsYouBoxShown =
+    repairGroups.length > 0 ||
     needsYouThreads.length > 0 ||
     finishedNotSeenThreads.length > 0 ||
     operatorBlockers.blockers.length > 0 ||
@@ -4727,6 +4651,33 @@ export default function Sidebar({
                         {t("Choose Default sorting to manually arrange active threads.")}
                       </p>
                     )}
+                    {settledFolderOptions.length > 0 || settledFolder !== null ? (
+                      <div className="flex items-center justify-between gap-2 px-2.5 pt-2 text-xs text-muted-foreground">
+                        <span>{t("Settled")}</span>
+                        <Select
+                          value={settledFolder?.key ?? ""}
+                          onValueChange={(key) => {
+                            clearSelection();
+                            setSettledFolder(
+                              settledFolderOptions.find((entry) => entry.key === key) ?? null,
+                            );
+                            if (!settledShelfExpanded) toggleSettledShelf();
+                          }}
+                        >
+                          <SelectTrigger aria-label={t("Filter settled chats by folder")} size="xs">
+                            <SelectValue>{settledFolder?.name ?? t("All folders")}</SelectValue>
+                          </SelectTrigger>
+                          <SelectPopup>
+                            <SelectItem value="">{t("All folders")}</SelectItem>
+                            {settledFolderOptions.map((entry) => (
+                              <SelectItem key={entry.key} value={entry.key}>
+                                {entry.name}
+                              </SelectItem>
+                            ))}
+                          </SelectPopup>
+                        </Select>
+                      </div>
+                    ) : null}
                     {tagFilterOptions.length > 0 ? (
                       <fieldset className="px-2.5 pt-2 text-xs text-muted-foreground">
                         <legend>{t("Filter by tags")}</legend>
@@ -5003,6 +4954,9 @@ export default function Sidebar({
               <div className="mt-1 flex items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
                 <span>
                   {[
+                    ...(settledFolder
+                      ? [t("Settled in {folder}", { folder: settledFolder.name })]
+                      : []),
                     ...(statusFilter === "all" ? [] : [t(THREAD_LIST_STATUS_LABELS[statusFilter])]),
                     ...(tagFilter.size === 0
                       ? []
@@ -5016,6 +4970,7 @@ export default function Sidebar({
                     clearSelection();
                     setStatusFilter("all");
                     setSelectedTags([]);
+                    setSettledFolder(null);
                   }}
                 >
                   {t("Clear filter")}
@@ -5394,7 +5349,11 @@ export default function Sidebar({
                         onNavigateToThread={navigateToThread}
                       />,
                     ];
-                    if (needsYouPanelTarget === null && needsYouThreads.length > 0) {
+                    const repairs =
+                      repairGroups.length > 0 ? (
+                        <AutomationRepairRows groups={repairGroups} onOpen={navigateToThread} />
+                      ) : null;
+                    if (needsYouPanelTarget === null && (needsYouThreads.length > 0 || repairs)) {
                       items.push(
                         ...(needsYouNowThreads.length > 0
                           ? [
@@ -5418,6 +5377,11 @@ export default function Sidebar({
                               ),
                             ]
                           : []),
+                        repairs && (
+                          <li key="automation-repairs" role="none">
+                            {repairs}
+                          </li>
+                        ),
                         <li
                           key="needs-you-divider"
                           aria-hidden
@@ -5482,10 +5446,13 @@ export default function Sidebar({
                               renderBoxRow(thread, "later"),
                             )}
                             system={
-                              <SidebarNeedsYouSystemGroup
-                                selection={operatorBlockers}
-                                onSignIn={signInWalk.start}
-                              />
+                              <>
+                                <SidebarNeedsYouSystemGroup
+                                  selection={operatorBlockers}
+                                  onSignIn={signInWalk.start}
+                                />
+                                {repairs}
+                              </>
                             }
                             systemCount={operatorBlockers.blockers.length}
                             finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
@@ -5500,18 +5467,6 @@ export default function Sidebar({
                       );
                     }
                     const pushFolderMoreRow = (folder: SidebarFolder, nested: boolean) => {
-                      if (folder.kind === "user" && !folder.collapsed && folder.shelf.failed) {
-                        items.push(
-                          <SidebarFolderMoreRow
-                            key={`folder-retry:${folder.key}`}
-                            folderKey={folder.key}
-                            nested={nested}
-                            state="retry"
-                            count={0}
-                            onToggle={folder.shelf.retry}
-                          />,
-                        );
-                      }
                       if (folder.more === null) return;
                       items.push(
                         <SidebarFolderMoreRow
@@ -5534,7 +5489,6 @@ export default function Sidebar({
                             folderKey={folder.key}
                             collapsed={folder.collapsed}
                             hiddenThreads={folder.hiddenThreads}
-                            olderCount={folder.olderCount}
                             onToggle={toggleFolder}
                             onContextMenu={handleUserFolderContextMenu}
                           />,
@@ -5546,21 +5500,6 @@ export default function Sidebar({
                               sectionByThreadKey.get(threadShellKey(thread)) ?? "active",
                               folder,
                             ),
-                          );
-                        }
-                        if (
-                          !folder.collapsed &&
-                          folder.threads.length === 0 &&
-                          folder.hiddenThreads.length === 0 &&
-                          folder.olderCount === 0 &&
-                          !folder.shelf.failed &&
-                          !folder.olderUncounted
-                        ) {
-                          items.push(
-                            <SidebarUserFolderEmptyRow
-                              key={`user-folder-empty:${folder.key}`}
-                              folderKey={folder.key}
-                            />,
                           );
                         }
                         pushFolderMoreRow(folder, false);

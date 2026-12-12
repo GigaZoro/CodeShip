@@ -21,7 +21,16 @@ describe("sidebar rail counts", () => {
     { view: null, expected: { kind: "none" } },
     { view: { status: "loading" }, expected: { kind: "none" } },
     { view: { status: "listed", groups: [], count: 0 }, expected: { kind: "none" } },
-    { view: { status: "failed", reason: "unreachable" }, expected: { kind: "none" } },
+    {
+      view: {
+        status: "listed",
+        groups: [],
+        classes: [],
+        readFailures: [{ reason: "token-rejected" }],
+        count: 1,
+      },
+      expected: { kind: "count", count: 1, moneyDecisions: 0 },
+    },
     {
       view: {
         status: "listed",

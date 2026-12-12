@@ -24,6 +24,8 @@ import {
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2LaunchedFrom,
   type SpawnScopeKey,
+  type ThreadWork,
+  threadWork,
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2ProviderThreadNativeMetadata,
   isDelegatedAppThread,
@@ -112,7 +114,7 @@ export interface ThreadLaunchInitialMessage {
   readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
 }
 
-export interface ThreadLaunchInput {
+export interface ThreadLaunchInput extends ThreadWork {
   readonly onMilestone?: (
     milestone: "chat_created" | "prompt_sent",
     threadId: ThreadId,
@@ -1972,6 +1974,7 @@ const make = Effect.gen(function* () {
                   ...(input.repoCapBypass === undefined
                     ? {}
                     : { repoCapBypass: input.repoCapBypass }),
+                  ...threadWork(input),
                   ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                   createdBy: input.createdBy,
                   creationSource: input.creationSource,

@@ -216,6 +216,34 @@ export const ThreadSettledReason = Schema.Literals([
 export type ThreadSettledReason = typeof ThreadSettledReason.Type;
 export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
+/** Related work may run in parallel. Only scopeKey can reuse or replace another launch. */
+export const ThreadWork = Schema.Struct({
+  workKey: Schema.optional(
+    TrimmedNonEmptyString.check(
+      Schema.isMaxLength(256),
+      Schema.isPattern(/^(?:AB#[1-9][0-9]*|process:[^\s]+|adhoc:[a-z0-9][a-z0-9._-]*)$/),
+    ),
+  ).annotate({
+    description:
+      "Shared work identity. Inherits the parent's key when omitted. Does not deduplicate tasks.",
+  }),
+  kind: Schema.optional(
+    Schema.Literals(["review", "slice", "landing", "fix", "brainstorm", "run"]),
+  ),
+  round: Schema.optional(PositiveInt),
+});
+export type ThreadWork = typeof ThreadWork.Type;
+
+/** A child may name its own key. Its kind and round always describe its own work. */
+export function threadWork(input: ThreadWork, parent?: Pick<ThreadWork, "workKey">): ThreadWork {
+  const workKey = input.workKey ?? parent?.workKey;
+  return {
+    ...(workKey === undefined ? {} : { workKey }),
+    ...(input.kind === undefined ? {} : { kind: input.kind }),
+    ...(input.round === undefined ? {} : { round: input.round }),
+  };
+}
+
 /** Names the work a spawn is for, such as a work item, so a second spawn for it finds the first. */
 export const SpawnScopeKey = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 export type SpawnScopeKey = typeof SpawnScopeKey.Type;
@@ -590,6 +618,7 @@ export const OrchestrationV2OrganizeAfterRun = Schema.Struct({
 export type OrchestrationV2OrganizeAfterRun = typeof OrchestrationV2OrganizeAfterRun.Type;
 
 export const OrchestrationV2AppThread = Schema.Struct({
+  ...ThreadWork.fields,
   ...OrchestrationV2CreationFields,
   id: ThreadId,
   projectId: ProjectId,
@@ -3038,6 +3067,7 @@ export type OrchestrationV2LatestVisibleMessageSummary =
   typeof OrchestrationV2LatestVisibleMessageSummary.Type;
 
 export const OrchestrationV2ThreadShell = Schema.Struct({
+  ...ThreadWork.fields,
   ...OrchestrationV2CreationFields,
   id: ThreadId,
   projectId: ProjectId,
@@ -4062,6 +4092,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.create"),
+    ...ThreadWork.fields,
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     threadId: ThreadId,
@@ -4622,6 +4653,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
+    ...ThreadWork.fields,
     worktreeTarget: Schema.optional(DelegatedWorktreeTarget),
     workflowParticipation: Schema.optional(ProviderWorkflowParticipation),
     role: Schema.optional(DelegatedTaskRole),

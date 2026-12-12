@@ -1,4 +1,3 @@
-import { useAtomValue } from "@effect/atom-react";
 import {
   hasMoreSettledMatches,
   type OlderSettledScope,
@@ -15,8 +14,7 @@ import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../test/render";
 import { useSidebarThreads } from "../components/Sidebar";
 import { makeThreadFixture } from "../test-fixtures";
-import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
-import { olderSettledThreads, threadFamilies } from "./threads";
+import { olderSettledThreads } from "./threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "./olderSettledShelf";
 
 const environmentId = EnvironmentId.make("env-a");
@@ -81,19 +79,17 @@ describe("useOlderSettledShelf", () => {
         tags: ["work"],
       });
     });
-    const pageMounted = Atom.make(false);
     function FolderView({
       projectScopeKey,
       filtered = false,
-      hasServer = false,
+      settledFolder,
       activeCount = 7,
     }: {
       projectScopeKey: string;
       filtered?: boolean;
-      hasServer?: boolean;
+      settledFolder?: string;
       activeCount?: number;
     }) {
-      const hasPage = useAtomValue(pageMounted);
       const list = useSidebarThreads({
         projectScopeKey,
         scopedProjectKeys: null,
@@ -102,10 +98,11 @@ describe("useOlderSettledShelf", () => {
         sort: "default",
         lastActivityOrder: new Map(),
         locallyUnreadKeys: new Set(),
-        serverConfigs: new Map(hasServer ? [[environmentId, {} as EnvironmentServerConfig]] : []),
+        serverConfigs: new Map([[environmentId, {} as EnvironmentServerConfig]]),
+        settledFolder,
         connectedEnvironmentIds: [environmentId],
         optimisticDrop: null,
-        threads: [...threads.slice(0, activeCount), ...(hasPage ? pageThreads : [])],
+        threads: [...threads.slice(0, activeCount), ...pageThreads],
         delegatedUnderParent: new Set(),
         hiddenTaskThreadKeys: new Set(),
         routeRowThreadKey: null,
@@ -117,6 +114,7 @@ describe("useOlderSettledShelf", () => {
       return (
         <>
           <output>{folder.threads.length}</output>
+          <span>{list.settledCount} settled</span>
           {folder.more?.state === "show" || folder.more?.state === "less" ? (
             <button type="button" onClick={() => list.toggleFolderOverflow(folder.key)}>
               {folder.more.state === "less" ? "Show less" : "Show more"}
@@ -125,96 +123,22 @@ describe("useOlderSettledShelf", () => {
         </>
       );
     }
-    const before = "2026-01-02T00:00:00.000Z";
-    const folderShelf = (status: "ready" | "failed", exhausted = false) =>
-      Atom.make([
-        new Map<EnvironmentId, OlderSettledShelfEnvironment>([
-          [
-            environmentId,
-            {
-              older: {
-                before,
-                beforeMs: Date.parse(before),
-                counts: new Map([[first, 3]]),
-                folders: null,
-              },
-              unloaded: exhausted ? 0 : 3,
-              pages: { reads: [], frontier: exhausted ? null : { settledAt: before }, status },
-            },
-          ],
-        ]),
-      ]);
-    const ready = folderShelf("ready");
-    const failed = folderShelf("failed");
-    const exhausted = folderShelf("ready", true);
     const empty = Atom.make<
       ReadonlyArray<ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>>
     >([]);
+    using shelves = vi.spyOn(olderSettledThreads, "shelvesAtom").mockReturnValue(empty);
     await using screen = await render(<FolderView projectScopeKey="project-a" />);
     const listed = screen.getByRole("status");
-    {
-      using shelves = vi
-        .spyOn(olderSettledThreads, "shelvesAtom")
-        .mockImplementation(([scopes]) =>
-          scopes?.[0]?.scope.folder === "autopilot" ? ready : empty,
-        );
-      await screen.rerender(
-        <FolderView projectScopeKey="project-filtered" filtered hasServer activeCount={35} />,
-      );
-      await userEvent.click(screen.getByRole("button", { name: "Show more" }));
-      expect.soft(listed.element().textContent).toBe("30");
-      expect.soft(shelves.mock.calls.flat(3).some(({ pages }) => pages > 0)).toBe(false);
-      await screen.rerender(<FolderView projectScopeKey="project-few" filtered hasServer />);
-      await userEvent.click(screen.getByRole("button", { name: "Show more" }));
-      expect(listed.element().textContent).toBe("7");
-      expect(shelves.mock.calls.flat(3).some(({ pages }) => pages === 1)).toBe(true);
-      expect(shelves.mock.calls.flat(3).some(({ pages }) => pages > 1)).toBe(false);
-    }
-    {
-      using shelves = vi
-        .spyOn(olderSettledThreads, "shelvesAtom")
-        .mockImplementation(([scopes]) => {
-          const entry = scopes?.[0];
-          if (entry?.scope.folder !== "autopilot") return empty;
-          return entry.pages > 0 ? exhausted : ready;
-        });
-      using _mount = vi.spyOn(threadFamilies, "mountRows").mockImplementation((registry) => {
-        registry.set(pageMounted, true);
-        return () => registry.set(pageMounted, false);
-      });
-      for (const filtered of [true, false]) {
-        await screen.rerender(
-          <AppAtomRegistryProvider>
-            <FolderView
-              projectScopeKey={String(filtered)}
-              filtered={filtered}
-              hasServer
-              activeCount={3}
-            />
-          </AppAtomRegistryProvider>,
-        );
-        await expect.element(listed).toHaveTextContent("3");
-        await userEvent.click(screen.getByRole("button", { name: "Show more" }));
-        await expect.element(listed).toHaveTextContent("6");
-        await userEvent.click(screen.getByRole("button", { name: "Show less" }));
-        expect.soft(listed.element().textContent).toBe("3");
-        expect.soft(shelves.mock.calls.at(-1)?.flat(2)[0]?.pages).toBe(0);
-      }
-    }
-    {
-      using _shelves = vi
-        .spyOn(olderSettledThreads, "shelvesAtom")
-        .mockImplementation(([scopes]) => {
-          const entry = scopes?.[0];
-          if (entry?.scope.folder !== "autopilot") return empty;
-          return entry.pages > 0 ? failed : ready;
-        });
-      await screen.rerender(<FolderView projectScopeKey="project-failure" hasServer />);
-      await userEvent.click(screen.getByRole("button", { name: "Show more" }));
-      expect(listed.element().textContent).toBe("7");
-      await userEvent.click(screen.getByRole("button", { name: "Show less" }));
-      expect.soft(listed.element().textContent).toBe("5");
-    }
+    await expect.element(screen.getByText("3 settled")).toBeInTheDocument();
+    await screen.rerender(
+      <FolderView projectScopeKey="project-filtered" filtered activeCount={35} />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(listed.element().textContent).toBe("30");
+    expect(shelves.mock.calls.flat(3).some(({ scope }) => scope.folder !== undefined)).toBe(false);
+    await screen.rerender(<FolderView projectScopeKey="project-a" settledFolder="other" />);
+    await expect.element(screen.getByText("0 settled")).toBeInTheDocument();
+    expect(shelves.mock.calls.at(-1)?.flat(2)[0]?.scope.folder).toBe("other");
     await screen.rerender(<FolderView projectScopeKey="project-a" />);
     expect(listed.element().textContent).toBe("5");
     await userEvent.click(screen.getByRole("button", { name: "Show more" }));

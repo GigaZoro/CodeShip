@@ -1,0 +1,70 @@
+import { CommandId, ThreadId } from "@t3tools/contracts";
+import { expect } from "e2e";
+import * as Effect from "effect/Effect";
+
+import { T3_HOME } from "../e2e.config.ts";
+import { rpcClient, runPromise, test, WEB } from "./t3.ts";
+
+test(
+  "Settling the last chat hides its folder but keeps its history searchable",
+  WEB,
+  async ({ t3, app, screen, browser }) => {
+    const project = await t3.project("Workspace");
+    const active = await t3.thread({
+      project,
+      title: "Release checklist",
+      messages: ["Review the landing checklist"],
+    });
+    const done = await t3.thread({
+      project,
+      title: "Previous latency check",
+      messages: ["Summarize last week"],
+    });
+    const unrelated = await t3.thread({
+      project,
+      title: "Earlier release",
+      messages: ["Recap the last release"],
+    });
+    await runPromise(
+      Effect.gen(function* () {
+        const client = yield* rpcClient(T3_HOME, app.baseUrl ?? "");
+        for (const [thread, folder] of [
+          [active, "Landing"],
+          [done, "Delivery speed"],
+          [unrelated, "Landing"],
+        ] as const) {
+          yield* client["orchestration.dispatchCommand"]({
+            type: "thread.folder.set",
+            commandId: CommandId.make("file-" + thread.threadId),
+            threadId: ThreadId.make(thread.threadId),
+            folder,
+          });
+        }
+        for (const thread of [done, unrelated]) {
+          yield* client["orchestration.dispatchCommand"]({
+            type: "thread.settle",
+            commandId: CommandId.make("settle-" + thread.threadId),
+            threadId: ThreadId.make(thread.threadId),
+          });
+        }
+      }).pipe(Effect.scoped),
+    );
+    await browser.setViewport({ width: 1360, height: 940 });
+    await t3.open(active);
+    await expect(screen.getByText("Landing", { exact: true })).toBeVisible({ timeout: 60_000 });
+    await app.screenshot("active-folders");
+    await expect(screen.getByText("Delivery speed", { exact: true })).not.toBeVisible();
+    await screen.getByRole("button", "Settled 2").tap();
+    const otherRow = screen.getByRole("button", "Earlier release", { exact: false });
+    await expect(otherRow).toBeVisible();
+    await screen.getByRole("combobox", /^Filter (and group threads|threads by project)/).tap();
+    await screen.getByRole("combobox", "Filter settled chats by folder").tap();
+    await screen.getByRole("option", "Delivery speed").tap();
+    await browser.keyboard.press("Escape");
+    await expect(otherRow).not.toBeVisible();
+    await expect(
+      screen.getByRole("button", "Previous latency check", { exact: false }),
+    ).toBeVisible();
+    await app.screenshot("settled-history");
+  },
+);

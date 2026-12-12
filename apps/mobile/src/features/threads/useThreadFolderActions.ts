@@ -126,9 +126,7 @@ export function useThreadFolderActions() {
   const confirmDeleteFolder = (name: string) =>
     Dialog.confirm({
       title: t("Delete folder “{name}”?", { name }),
-      message: t(
-        "Its chats move out of the folder. Scheduled tasks in this group lose their group.",
-      ),
+      message: t("Its chats move out of the folder. Scheduled task groups stay unchanged."),
       confirmText: t("Delete"),
       destructive: true,
       onConfirm: () => void changeFolderEverywhere(name, null, t("Could not delete folder")),

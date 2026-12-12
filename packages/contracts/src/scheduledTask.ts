@@ -46,7 +46,7 @@ export function scheduledTaskCapExemptionForPeer(
     : { capExemption };
 }
 
-/** Free text such as "Machine care"; tasks whose labels match form one group, the folder of their chats. */
+/** Free text such as "Machine care"; tasks whose labels match form one scheduled task group. */
 export const ScheduledTaskGroupLabel = ThreadFolder;
 
 export const MIN_SCHEDULED_TASK_INTERVAL_MS = 60_000;

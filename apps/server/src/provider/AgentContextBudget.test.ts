@@ -265,34 +265,48 @@ it.effect("records each published MCP tool list revision", () =>
   }).pipe(Effect.provide(NodeCrypto.layer)),
 );
 
+interface PublishedInput {
+  properties: Record<string, unknown>;
+  required?: ReadonlyArray<string>;
+}
+
+// Keep hashing the original inputs so pinned catalogs can still send exactly those.
+function withoutOptionalFields(input: PublishedInput, added: readonly string[]) {
+  const properties = { ...input.properties };
+  for (const field of added) {
+    expect(properties[field]).toBeDefined();
+    expect(input.required ?? []).not.toContain(field);
+    delete properties[field];
+  }
+  return { ...input, properties };
+}
+
 it.effect("keeps previously published tool inputs available", () =>
   Effect.gen(function* () {
     const digest = yield* Digest.Digest;
     const list = yield* mcpToolListJson("win32", true);
     const tools = JSON.parse(list) as ReadonlyArray<{
       name: string;
-      inputSchema: {
-        properties: Record<string, unknown>;
-        required?: ReadonlyArray<string>;
-      };
+      inputSchema: PublishedInput;
     }>;
     const inputContracts = yield* Effect.forEach(tools, ({ name, inputSchema }) => {
       let publishedSchema = inputSchema;
-      // Keep hashing the original inputs so pinned catalogs can still send exactly those.
-      const added =
-        name === "delegate_task"
-          ? ["reviewTarget", "worktreeCommit"]
-          : name === "t3_thread_launch"
-            ? ["requiredWorktreeCommit"]
-            : [];
-      if (added.length > 0) {
-        const properties = { ...inputSchema.properties };
-        for (const field of added) {
-          expect(properties[field]).toBeDefined();
-          expect(inputSchema.required ?? []).not.toContain(field);
-          delete properties[field];
-        }
-        publishedSchema = { ...inputSchema, properties };
+      const work = ["workKey", "kind", "round"];
+      if (name === "delegate_task") {
+        publishedSchema = withoutOptionalFields(inputSchema, [
+          "reviewTarget",
+          "worktreeCommit",
+          ...work,
+        ]);
+      } else if (name === "t3_thread_launch") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["requiredWorktreeCommit", ...work]);
+      } else if (name === "create_threads") {
+        publishedSchema = withoutOptionalFields(inputSchema, work);
+        const threads = publishedSchema.properties.threads as { items: PublishedInput };
+        publishedSchema.properties.threads = {
+          ...threads,
+          items: withoutOptionalFields(threads.items, work),
+        };
       }
       return digest
         .digestHex(Digest.sha256, new TextEncoder().encode(stableStringify(publishedSchema)))

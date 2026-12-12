@@ -1,4 +1,5 @@
 // @effect-diagnostics globalTimers:off - Shelf placement timers run in web and native clients, outside an Effect runtime.
+import type { AutomationRepair, EnvironmentId } from "@t3tools/contracts";
 import { errorMessageSummary } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 
@@ -112,6 +113,82 @@ export function needsYouFailureSummary(
 ): string | undefined {
   if (reason !== "failed" && reason !== "limited") return undefined;
   return errorMessageSummary(thread.runtime?.lastError ?? undefined);
+}
+
+/** These are status rows only. A repair never creates a question or changes the Needs you badge. */
+export function collectAutomationRepairs<
+  T extends NeedsYouInput &
+    Pick<EnvironmentThreadShell, "id" | "environmentId"> &
+    Partial<Pick<EnvironmentThreadShell, "worktreePath" | "archivedAt">>,
+>(
+  threads: readonly T[],
+  observations: readonly (AutomationRepair & { readonly environmentId: EnvironmentId })[],
+  nowMs: number,
+) {
+  type Group = {
+    key: string;
+    reason: AutomationRepair["reason"];
+    detail: string | undefined;
+    threads: T[];
+  };
+  const groups = new Map<string, Group>();
+  const byThread = new Map(
+    observations.map((row) => [JSON.stringify([row.environmentId, row.threadId]), row]),
+  );
+  const now = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+  for (const thread of threads) {
+    if (
+      thread.createdBy !== "agent" ||
+      thread.archivedAt ||
+      thread.settledOverride === "settled" ||
+      effectiveSnoozed(thread, { now })
+    )
+      continue;
+    const scopedId = JSON.stringify([thread.environmentId, thread.id]);
+    const seen = byThread.get(scopedId);
+    const current = seen && seen.runId === thread.latestRun?.runId ? seen : undefined;
+    const status = resolveThreadStatus(thread);
+    const stall = status === "working" ? resolveThreadStall(thread) : null;
+    let reason: AutomationRepair["reason"];
+    let since: number;
+    let detail: string | undefined;
+    if (status === "failed" || status === "limited") {
+      if (
+        status === "limited" &&
+        thread.limitRecovery?.autoResume &&
+        thread.limitRecovery.runId === thread.latestRun?.runId
+      )
+        continue;
+      reason = "failed";
+      since = threadNeedsYouSince(thread, status);
+      detail = needsYouFailureSummary(thread, status);
+    } else if (stall && nowMs >= stall.stalledAt) {
+      reason = "stalled";
+      since = stall.lastEventAt;
+    } else if (
+      status === "ready" &&
+      current?.reason === "unlanded" &&
+      thread.worktreePath &&
+      thread.latestRun?.status === "completed"
+    ) {
+      reason = "unlanded";
+      since = Date.parse(current.since);
+    } else continue;
+    const same =
+      current?.reason === reason && (reason !== "stalled" || Date.parse(current.since) >= since);
+    if (
+      !Number.isFinite(since) ||
+      since <= 0 ||
+      (nowMs - since < 6 * 60 * 60_000 && !(same && current.passes >= 2))
+    )
+      continue;
+    const cause = same ? current.causeKey : reason === "failed" ? (detail ?? scopedId) : reason;
+    const key = JSON.stringify([reason, cause]);
+    const group = groups.get(key) ?? { key, reason, detail, threads: [] as T[] };
+    group.threads.push(thread);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
 }
 
 /** When the thread started waiting on the user, in epoch milliseconds. */

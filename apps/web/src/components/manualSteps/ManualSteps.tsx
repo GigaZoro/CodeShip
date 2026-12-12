@@ -3,6 +3,7 @@ import {
   manualStepClassDetails,
   manualStepClassName,
   manualStepsFailureMessage,
+  manualStepsCoverageText,
   detectedManualStepKey,
   type DetectedManualStepEntry,
   type ManualStepChatHost,
@@ -16,6 +17,7 @@ import { Link, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, CircleDollarSignIcon, KeyRoundIcon, LayersIcon } from "lucide-react";
 import { lazy, Suspense, useId, useState, type MouseEvent } from "react";
 
+import { useNowMinute } from "../../hooks/useNowMinute";
 import { attachSidebarTree } from "../../lib/sidebarTree";
 import { cn } from "../../lib/utils";
 import { useManualSteps } from "../../state/manualSteps";
@@ -34,12 +36,21 @@ import { t } from "~/i18n";
 const SignInAllDialog = lazy(() => import("./SignInAllDialog"));
 
 /** Settings → Threads, at the ThreadPage token. */
-function ConnectThreadPageLink(props: { readonly size?: "xs" | "sm" }) {
+function ConnectThreadPageLink(props: {
+  readonly size?: "xs" | "sm";
+  readonly environmentId?: EnvironmentId;
+}) {
   return (
     <Button
       size={props.size ?? "sm"}
       variant="outline"
-      render={<Link to="/settings/threads" hash={searchableSetting("threadpage-token").id} />}
+      render={
+        <Link
+          to="/settings/threads"
+          search={props.environmentId ? { machine: props.environmentId } : {}}
+          hash={searchableSetting("threadpage-token").id}
+        />
+      }
     >
       {t("Connect ThreadPage")}
     </Button>
@@ -157,44 +168,42 @@ function ManualStepsSkeleton() {
   );
 }
 
-/** Detected sign-ins can list while ThreadPage fails; this says why its steps are missing. */
-function ThreadPageIssueNote(props: { readonly view: ManualStepsView }) {
-  if (props.view.status !== "listed" || props.view.threadPageIssue === undefined) return null;
+function ThreadPageReads({
+  view,
+}: {
+  readonly view: Extract<ManualStepsView, { status: "listed" }>;
+}) {
+  const minute = useNowMinute();
+  const coverage = manualStepsCoverageText(view.coverage, Date.parse(`${minute}:00Z`));
   return (
-    <p role="status" className="px-2 py-1.5 text-xs text-muted-foreground">
-      {t("ThreadPage steps are not shown. {reason}", {
-        reason: manualStepsFailureMessage(props.view.threadPageIssue),
-      })}
-    </p>
+    <div role="status" className="grid gap-2 text-sm">
+      {coverage && <p className="text-xs text-muted-foreground">{coverage}</p>}
+      {view.readFailures.map(({ environmentId, machine, reason }) => (
+        <div
+          key={environmentId}
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3"
+        >
+          <p>
+            <strong>{machine}</strong> · {manualStepsFailureMessage(reason)}
+          </p>
+          {reason === "token-rejected" ||
+          reason === "token-unreadable" ||
+          reason === "access-denied" ? (
+            <ConnectThreadPageLink size="xs" environmentId={environmentId} />
+          ) : null}
+        </div>
+      ))}
+    </div>
   );
 }
 
-/** Why the page shows no list: still loading, not connected, failed, or nothing to do. */
-function ManualStepsBody(props: { readonly view: ManualStepsView; readonly onRetry: () => void }) {
-  const { view } = props;
+function ManualStepsBody({ view }: { readonly view: ManualStepsView }) {
   if (view.status === "loading") return <ManualStepsSkeleton />;
   if (view.status === "not-connected") {
     return (
       <div className="grid justify-items-start gap-2 px-2 py-1.5 text-xs text-muted-foreground">
         <p>{t("Connect ThreadPage to see the steps only you can do, from every machine.")}</p>
         <ConnectThreadPageLink size="xs" />
-      </div>
-    );
-  }
-  if (view.status === "failed") {
-    return (
-      <div role="alert" className="grid justify-items-start gap-2 px-2 py-1.5 text-xs">
-        <p className="text-destructive-foreground">{manualStepsFailureMessage(view.reason)}</p>
-        <div className="flex gap-2">
-          <Button size="xs" variant="outline" onClick={props.onRetry}>
-            {t("Retry")}
-          </Button>
-          {view.reason === "token-rejected" ||
-          view.reason === "token-unreadable" ||
-          view.reason === "access-denied" ? (
-            <ConnectThreadPageLink size="xs" />
-          ) : null}
-        </div>
       </div>
     );
   }
@@ -400,21 +409,19 @@ function ManualStepsPageBody(props: { readonly onStartSignInWalk: StartSignInWal
           {t("Refresh")}
         </Button>
       </div>
+      {view.status === "listed" && <ThreadPageReads view={view} />}
       {view.status === "listed" && view.count > 0 ? (
-        <>
-          <ManualStepsPageList
-            classes={view.classes}
-            groups={view.groups}
-            reviewEnvironmentId={view.reviewEnvironmentId}
-            chatHosts={view.chatHosts}
-            selectedThreadId={selectedThreadId}
-            onStartSignInWalk={props.onStartSignInWalk}
-          />
-          <ThreadPageIssueNote view={view} />
-        </>
+        <ManualStepsPageList
+          classes={view.classes}
+          groups={view.groups}
+          reviewEnvironmentId={view.reviewEnvironmentId}
+          chatHosts={view.chatHosts}
+          selectedThreadId={selectedThreadId}
+          onStartSignInWalk={props.onStartSignInWalk}
+        />
       ) : (
         <div className="rounded-2xl border border-border/70 bg-sidebar p-1.5 text-sidebar-foreground">
-          <ManualStepsBody view={view} onRetry={refresh} />
+          <ManualStepsBody view={view} />
         </div>
       )}
     </div>

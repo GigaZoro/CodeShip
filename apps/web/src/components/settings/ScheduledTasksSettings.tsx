@@ -2354,7 +2354,7 @@ function ScheduledTaskEditorForm({
               <div className="flex items-start justify-between gap-3 text-xs text-muted-foreground">
                 <div id="scheduled-task-group-description" className="space-y-0.5">
                   <p>{t("Tasks with the same group are listed and paused together.")}</p>
-                  <p>{t("This task's chats go in a sidebar folder with this name.")}</p>
+                  <p>{t("Groups organize scheduled tasks. They do not move chats.")}</p>
                 </div>
                 <span className="shrink-0 tabular-nums">
                   {`${draft.group.length} / ${MAX_THREAD_FOLDER_LENGTH}`}

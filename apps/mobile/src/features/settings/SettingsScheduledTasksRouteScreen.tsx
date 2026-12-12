@@ -425,7 +425,7 @@ function GroupField(props: {
         {t("Tasks with the same group are listed and paused together.")}
       </Text>
       <Text className="text-sm text-foreground-muted">
-        {t("This task's chats go in a sidebar folder with this name.")}
+        {t("Groups organize scheduled tasks. They do not move chats.")}
       </Text>
     </View>
   );

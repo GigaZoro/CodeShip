@@ -1,4 +1,8 @@
-import type { DetectedManualStep, DetectedManualStepsResult } from "@t3tools/contracts/manualSteps";
+import {
+  AutomationRepair,
+  type DetectedManualStep,
+  type DetectedManualStepsResult,
+} from "@t3tools/contracts/manualSteps";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -6,6 +10,8 @@ import { providerLoginExpiry } from "@t3tools/shared/providerLoginExpiry";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
@@ -67,6 +73,32 @@ export function selectDetectedManualSteps(input: {
   }
   return [...steps.values()];
 }
+
+const decodeRepairs = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ observations: Schema.Array(AutomationRepair) })),
+);
+
+/** Chat Doctor atomically replaces the report beside the database it inspected. Absence is
+ * normal on machines without the helper. A broken report must never mask login steps. */
+export const readAutomationRepairs = Effect.fn("DetectedManualSteps.readAutomationRepairs")(
+  function* (dbPath: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const file = dbPath + ".repairs.json";
+    const stat = yield* fs.stat(file);
+    if (stat.type !== "File" || stat.size > 2_000_000n) {
+      return yield* Effect.logWarning("Ignoring invalid Chat Doctor report").pipe(Effect.as([]));
+    }
+    const report = yield* decodeRepairs(yield* fs.readFileString(file));
+    return report.observations;
+  },
+  Effect.catch((error) =>
+    error._tag === "PlatformError" && error.reason._tag === "NotFound"
+      ? Effect.succeed([])
+      : Effect.logWarning("Unable to read Chat Doctor report", { kind: error._tag }).pipe(
+          Effect.as([]),
+        ),
+  ),
+);
 
 export class DetectedManualSteps extends Context.Service<
   DetectedManualSteps,

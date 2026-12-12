@@ -291,6 +291,7 @@ const escalationDenied = (refusal: DispatchModeRefusal) =>
   });
 
 export interface StartedModes {
+  readonly workKey?: string;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
   /** The linked environment the caller acts for. The thread must carry it. */
@@ -319,6 +320,7 @@ export const startsThreads = <P, A, E, R>(
         requested.interactionMode,
       ),
       linkOrigin: callerLinkOrigin(caller),
+      ...(caller.caller?.workKey === undefined ? {} : { workKey: caller.caller.workKey }),
     } satisfies StartedModes;
   });
   return declare(
@@ -587,7 +589,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
             Effect.provideService(NamedThisEnvironment, environmentId !== undefined),
           );
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
-        yield* (remote as RemoteCheck<typeof params>)(params);
+        const admission = yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
         // The peer trusts `delegatedFrom`, `delegatedRole` and `delegatedTaskRole` from this link, so only RemoteDelegation sets them, never a caller.
         const {
@@ -600,10 +602,23 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
           delegatedRole?: unknown;
           delegatedTaskRole?: unknown;
         };
-        const result = yield* forwarding.value.call(scope, tool, target, {
-          ...safeParams,
-          environmentId,
-        });
+        const result = yield* forwarding.value.call(
+          scope,
+          tool,
+          target,
+          {
+            ...(name === "t3_thread_launch" &&
+            Predicate.hasProperty(admission, "workKey") &&
+            typeof admission.workKey === "string"
+              ? { workKey: admission.workKey }
+              : {}),
+            ...safeParams,
+            environmentId,
+          },
+          name === "t3_thread_launch"
+            ? { ignorableArguments: ["workKey", "kind", "round"] }
+            : undefined,
+        );
         return forwarded === undefined ? result : yield* forwarded(params, target, result);
       });
   }

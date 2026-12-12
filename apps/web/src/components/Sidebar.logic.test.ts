@@ -1981,81 +1981,52 @@ describe("groupSidebarThreadsByProject", () => {
 describe("partitionSidebarUserFolders", () => {
   const thread = (id: string, folder?: string | null) => ({ id, folder });
 
-  it("takes a folder's threads out of Active and Settled, matching names by case", () => {
+  it("lists only active and working chats in folders and leaves every settled chat on its shelf", () => {
     const active = [thread("a1", "Autopilot"), thread("a2"), thread("a3", "autopilot ")];
     const working = thread("w1", "AUTOPILOT");
     const settled = [thread("s1", "Autopilot"), thread("s2", "Other"), thread("s3")];
     const result = partitionSidebarUserFolders({
-      saved: [],
-      // Named only by an older thread not loaded, in another spelling of a folder too.
-      older: ["Archive", "OTHER"],
+      saved: ["Empty", "Autopilot"],
       active,
       folderActive: [active[0]!, active[1]!, working, active[2]!],
       settled,
     });
-    const ids = (entries: ReadonlyArray<{ readonly id: string }>) => entries.map(({ id }) => id);
     expect(
-      result.folders.map((folder) => [folder.entry.name, ids(folder.threads), ids(folder.settled)]),
-    ).toEqual([
-      ["Archive", [], []],
-      ["Autopilot", ["a1", "w1", "a3"], ["s1"]],
-      ["Other", [], ["s2"]],
-    ]);
-    expect(ids(result.active)).toEqual(["a2"]);
-    expect(ids(result.settled)).toEqual(["s3"]);
+      result.folders.map(({ entry, threads }) => [entry.name, threads.map((row) => row.id)]),
+    ).toEqual([["Autopilot", ["a1", "w1", "a3"]]]);
+    expect(result.active).toEqual([active[1]]);
+    expect(result.settled).toEqual(settled);
   });
 
-  it("keeps a saved folder while empty and orders saved folders first", () => {
-    const active = [thread("a1", "Zed")];
+  it("hides a saved folder after its last chat settles without losing folder membership", () => {
+    const settled = [thread("s1", "Family")];
     const result = partitionSidebarUserFolders({
-      saved: ["Empty", "zed"],
-      older: [],
-      active,
-      folderActive: active,
-      settled: [],
+      saved: ["Family"],
+      active: [],
+      folderActive: [],
+      settled,
     });
-    expect(result.folders.map((folder) => [folder.entry.name, folder.threads.length])).toEqual([
-      ["Empty", 0],
-      ["zed", 1],
-    ]);
-    expect(
-      partitionSidebarUserFolders({
-        saved: [],
-        older: [],
-        active: [],
-        folderActive: [],
-        settled: [],
-      }).folders,
-    ).toEqual([]);
+    expect(result.folders).toEqual([]);
+    expect(result.settled).toEqual([{ id: "s1", folder: "Family" }]);
   });
 
-  it("drops a saved or older-named folder with no listed thread when empty folders are not kept", () => {
-    const active = [thread("a1", "Family"), thread("a2")];
+  it("filters only settled rows by normalized folder, keeping active rows in place", () => {
+    const active = [thread("a", "Other")];
     const result = partitionSidebarUserFolders({
-      saved: ["Machine care", "Family"],
-      older: ["Review loop"],
+      saved: [],
       active,
       folderActive: active,
-      settled: [thread("s1", "Settled family")],
-      keepEmpty: false,
+      settledFolder: "delivery",
+      settled: [thread("x", "Delivery "), thread("y", "Other"), thread("z")],
     });
-    expect(
-      result.folders.map((folder) => [
-        folder.entry.name,
-        folder.threads.length,
-        folder.settled.length,
-      ]),
-    ).toEqual([
-      ["Family", 1, 0],
-      ["Settled family", 0, 1],
-    ]);
+    expect(result.settled.map((row) => row.id)).toEqual(["x"]);
+    expect(result.folders[0]?.threads).toEqual(active);
   });
 
   it("lists no folder for a thread outside Active and Settled", () => {
     // Pinned and snoozed threads sit in neither list, so they name no folder here.
     const result = partitionSidebarUserFolders({
       saved: [],
-      older: [],
       active: [thread("a1")],
       folderActive: [thread("a1")],
       settled: [],

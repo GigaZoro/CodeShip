@@ -1,3 +1,4 @@
+import { threadWork } from "@t3tools/contracts/orchestrationV2";
 // @effect-diagnostics nodeBuiltinImport:off -- a short synchronous digest of a prompt; Effect Crypto is async and the summary is built synchronously.
 import {
   CommandId,
@@ -1569,6 +1570,7 @@ function listItemFromShell(
     model: shell.modelSelection.model,
     updatedAt: DateTime.formatIso(shell.updatedAt),
     parentThreadId: shell.lineage.parentThreadId,
+    ...threadWork(shell),
     ...(shell.launchedFrom ? { launchedFrom: shell.launchedFrom } : {}),
     ...(shell.folder ? { folder: shell.folder } : {}),
     ...(shell.queueHeld === true ? { queueHeld: true } : {}),
@@ -1646,6 +1648,7 @@ function threadDetail(
     ...(projection.thread.delegatedFrom == null
       ? {}
       : { delegatedFrom: projection.thread.delegatedFrom }),
+    ...threadWork(projection.thread),
     ...(projection.thread.launchedFrom ? { launchedFrom: projection.thread.launchedFrom } : {}),
     runCount,
     itemCount,
@@ -5650,6 +5653,7 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { tags: [delegatedRoleTag(nonImplementationRole)] }),
                 ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
+                ...threadWork(input),
                 ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
               })
               .pipe(
@@ -6310,6 +6314,7 @@ const make = Effect.gen(function* () {
                       ? {}
                       : { linkOrigin: parent.thread.linkOrigin }),
                     ...(initialMessage === undefined ? {} : { initialMessage }),
+                    ...threadWork({ ...threadWork(input), ...threadWork(request) }, parent.thread),
                     launchedFrom: { threadId: scope.thread.threadId },
                     ...intentTags(request),
                     ...(repoCapBypass === undefined || holdsNoSlot(request)

@@ -150,6 +150,8 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         delegatedFrom: _delegatedFrom,
         launchedFrom: _launchedFrom,
         repoCapBypass: _repoCapBypass,
+        kind: _workKind,
+        round: _workRound,
         scopeKey: _scopeKey,
         starredMessageIds: _starredMessageIds,
         workflowRun: _workflowRun,

@@ -2065,6 +2065,11 @@ const catalog: MessageCatalog = {
   "{reachable} of {count} reachable, from {sources} environments":
     "Доступно: {reachable} із {count}; кількість вихідних середовищ: {sources}",
   "{reaction}, {count}": "{reaction}, {count}",
+  "{read}/{total} machines read": "Успішно прочитано з {read}/{total} комп’ютерів",
+  "{read}/{total} machines read · oldest read {minutes} min ago":
+    "Успішно прочитано з {read}/{total} комп’ютерів · найдавніше читання {minutes} хв тому",
+  "{read}/{total} machines read · stale · oldest read {minutes} min ago":
+    "Успішно прочитано з {read}/{total} комп’ютерів · дані застаріли · найдавніше читання {minutes} хв тому",
   "{reason}": "{reason}",
   "{reason}\n\nFalling back to the Windows backend so T3.CodeShip can open. Re-enable the WSL backend from Settings > Machines & access once the WSL distro is fixed.":
     "{reason}\n\nПерехід на бекенд Windows, щоб T3.CodeShip міг відкритися. Увімкніть бекенд WSL знову в розділі «Налаштування > Комп’ютери й доступ», коли дистрибутив WSL буде виправлено.",
@@ -2954,6 +2959,7 @@ const catalog: MessageCatalog = {
   "All connected environments": "Усі підключені середовища",
   "All drafts": "Усі чернетки",
   "All environments": "Усі середовища",
+  "All folders": "Усі папки",
   "All I/O bytes": "Усі байти вводу-виводу",
   "All kinds": "Усі види",
   "All labels": "Усі мітки",
@@ -3610,6 +3616,7 @@ const catalog: MessageCatalog = {
   "Automatically use an available provider, or choose a model for new threads and new scheduled tasks.":
     "Автоматично використовувати доступного провайдера або вибрати модель для нових чатів і нових запланованих завдань.",
   Automation: "Автоматизація",
+  "Automation could not fix these problems": "Автоматично усунути ці проблеми не вдалося",
   "Automation: {summary}": "Автоматизація: {summary}",
   automations: "автоматизації",
   Automations: "Автоматизації",
@@ -8290,6 +8297,7 @@ const catalog: MessageCatalog = {
   "Filter repositories": "Фільтрувати репозиторії",
   "Filter review files": "Фільтр файлів рев’ю",
   "Filter settings environments and projects": "Фільтр середовищ і проєктів у налаштуваннях",
+  "Filter settled chats by folder": "Фільтрувати завершені чати за папкою",
   "Filter these machines by name": "Фільтрувати ці комп’ютери за назвою",
   "Filter threads": "Фільтр чатів",
   "Filter threads by environment": "Фільтрувати чати за середовищем",
@@ -8664,6 +8672,8 @@ const catalog: MessageCatalog = {
   "Grouping rule decides how each checkout joins project groups in the sidebar. Changing it can move a checkout to a different project.":
     "Правило групування визначає, як кожна робоча копія потрапляє до груп проєктів у бічній панелі. Його зміна може перемістити робочу копію до іншого проєкту.",
   "Grouping rule for {path} on {environment}": "Правило групування для {path} у {environment}",
+  "Groups organize scheduled tasks. They do not move chats.":
+    "Групи впорядковують заплановані завдання й не переміщують чати.",
   "Grows {size} a day": "Зростає на {size} за день",
   Guest: "Гість",
   "Guest link": "Гостьове посилання",
@@ -9370,8 +9380,8 @@ const catalog: MessageCatalog = {
     "Його доступ змінився. Оновіть, щоб знову зчитати дані про використання.",
   "Its agents stop and the run cannot be resumed.":
     "Агенти зупиняться, і запуск не можна буде продовжити.",
-  "Its chats move out of the folder. Scheduled tasks in this group lose their group.":
-    "Її чати вийдуть із папки. Заплановані завдання цієї групи втратять групу.",
+  "Its chats move out of the folder. Scheduled task groups stay unchanged.":
+    "Чати буде вилучено з папки. Групи запланованих завдань не зміняться.",
   "Its cookies and logins are deleted. Desktop tabs already open in this profile stay open until you close them; server browser tabs close now.":
     "Його cookie та входи буде видалено. Вкладки на комп’ютері, вже відкриті в цьому профілі, залишаться відкритими, доки ви їх не закриєте; вкладки браузера на сервері закриються одразу.",
   "Its CPU is overloaded (load {load} on {cpuCount} cores).":
@@ -10933,7 +10943,6 @@ const catalog: MessageCatalog = {
   "No changed files to commit.": "Немає змінених файлів для коміту.",
   "No changes": "Немає змін",
   "No changes to commit": "Немає змін для коміту",
-  "No chats": "Немає чатів",
   "No chats match these filters": "Жоден чат не відповідає цим фільтрам",
   "No chats match these filters.": "Жоден чат не відповідає цим фільтрам.",
   "No chats settled in this period.": "За цей період жоден чат не завершено.",
@@ -14309,6 +14318,7 @@ const catalog: MessageCatalog = {
   "Run Script: {script}": "Запустити скрипт: {script}",
   "Run setup again": "Запустити налаштування знову",
   "Run setup script": "Запустити скрипт налаштування",
+  "Run stalled": "Виконання зупинилося",
   "Run T3.CodeShip's CLI as `t3` from any terminal.":
     "Запускайте CLI T3.CodeShip як `t3` з будь-якого терміналу.",
   "Run tests": "Запустити тести",
@@ -15098,6 +15108,7 @@ const catalog: MessageCatalog = {
   "Settled by its agent": "Завершено його агентом",
   "Settled by you": "Завершено вами",
   "Settled chats": "Завершені чати",
+  "Settled in {folder}": "Завершені в папці «{folder}»",
   "Settled thread": "Завершений чат",
   "Settled threads": "Завершені чати",
   "Settled when its agent-started work finished":
@@ -18301,8 +18312,6 @@ const catalog: MessageCatalog = {
     "Це завдання змінили, відколи ви його відкрили, тому нічого не збережено. Ваші зміни лишилися нижче. Завантаження найновішої версії замінить їх.",
   "This task was deleted or belongs to a different project. Check your project filter.":
     "Це завдання видалено, або воно належить до іншого проєкту. Перевірте фільтр проєктів.",
-  "This task's chats go in a sidebar folder with this name.":
-    "Чати цього завдання потрапляють у папку бічної панелі з цією назвою.",
   "This terminal route needs an active thread and workspace.":
     "Для цього маршруту термінала потрібні активний чат і робочий простір.",
   "This text appears more than once. Choose the passage you selected.":
@@ -18476,7 +18485,6 @@ const catalog: MessageCatalog = {
   "ThreadPage opens in its own tab": "ThreadPage відкривається в окремій вкладці",
   "ThreadPage refused the token. Save a new one in Settings.":
     "ThreadPage відхилив токен. Збережіть новий у налаштуваннях.",
-  "ThreadPage steps are not shown. {reason}": "Кроки з ThreadPage не показано. {reason}",
   "ThreadPage stopped": "ThreadPage зупинився",
   "ThreadPage token": "Токен ThreadPage",
   "ThreadPage token on {machine}": "Токен ThreadPage на {machine}",
@@ -19582,6 +19590,7 @@ const catalog: MessageCatalog = {
   "Unlock aspect ratio": "Розблокувати співвідношення сторін",
   "Unlock viewport aspect ratio": "Розблокувати співвідношення сторін області перегляду",
   Unlocked: "Розблоковано",
+  "Unmerged changes": "Необ’єднані зміни",
   "Unmute {title}": "Увімкнути звук: {title}",
   "Unmute tab": "Увімкнути звук вкладки",
   "Unnamed passkey": "Безіменний ключ доступу",

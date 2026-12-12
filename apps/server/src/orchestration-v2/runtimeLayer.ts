@@ -381,7 +381,7 @@ const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
   ),
 );
 const layerThreadFolderProvided = ThreadFolderService.layer.pipe(
-  Layer.provide(Layer.merge(layerThreadManagementProvided, layerScheduledTaskProvided)),
+  Layer.provide(layerThreadManagementProvided),
 );
 const layerScratchThreadPromotionProvided = ScratchThreadPromotion.layer.pipe(
   Layer.provide(

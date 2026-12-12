@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 
 import {
   OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpCreateThreadsInput,
   OrchestratorMcpSaveScheduledTaskInput,
   OrchestratorMcpScheduledTask,
   OrchestratorMcpDelegateTaskInput,
@@ -19,6 +20,7 @@ import {
 } from "./providerWorkflow.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
+const decodeCreateThreads = Schema.decodeUnknownSync(OrchestratorMcpCreateThreadsInput);
 const decodeWorkflowRounds = Schema.decodeSync(ProviderWorkflowRounds);
 const decodeScheduledTask = Schema.decodeUnknownSync(OrchestratorMcpScheduledTask);
 const decodeDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
@@ -466,4 +468,25 @@ describe("delegate_task declarative Auto routing constraints", () => {
     });
     expect(degraded.degradedReason).toBe("no-dissimilar-provider-available");
   });
+});
+
+it("preserves work identity separately from a task's replacement scope and accepts older calls", () => {
+  const identity = { workKey: "AB#9452", kind: "review", round: 2 };
+  expect(
+    decodeDelegateTaskInput({ task: "Check", scopeKey: "check-1", ...identity }),
+  ).toMatchObject({ ...identity, scopeKey: "check-1" });
+  expect(decodeCreateThreads({ threads: [identity, {}] }).threads).toEqual([identity, {}]);
+  expect(decodeDelegateTaskInput({ task: "Check" }).workKey).toBeUndefined();
+  for (const workKey of ["process:task:abc", "adhoc:thread-planning"]) {
+    expect(decodeDelegateTaskInput({ task: "Check", workKey }).workKey).toBe(workKey);
+  }
+  for (const invalid of [
+    { workKey: "AB#-1" },
+    { workKey: "unstructured text" },
+    { kind: "other" },
+    { round: 0 },
+    { round: 1.5 },
+  ]) {
+    expect(() => decodeDelegateTaskInput({ task: "Check", ...invalid })).toThrow();
+  }
 });

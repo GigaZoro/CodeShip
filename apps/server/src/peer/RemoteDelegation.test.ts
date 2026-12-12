@@ -1159,6 +1159,7 @@ const seedParent = (
       threadId: parentThreadId,
       projectId,
       title: "Laptop parent",
+      workKey: "AB#9452",
       modelSelection: parentModelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -1728,12 +1729,17 @@ it.effect("a task named only by environment inherits the parent's model, within 
 
       const result = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
+        kind: "run",
+        round: 2,
         target: { environmentId: box.environmentId, options: { reasoningEffort: "max" } },
       });
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
       // The parent's model by its slug and options, the given option over its own, and the
       // link's modes rather than the parent's.
       expect(yield* Ref.get(thread.launched)).toMatchObject({
+        workKey: "AB#9452",
+        kind: "run",
+        round: 2,
         modelSelection: {
           ...modelSelection,
           options: [{ ...effort, value: "max" }, tier, standard],

@@ -38,6 +38,11 @@ do; reply there when you are done. When the description also has a line `Chat: <
 T3.CodeShip thread link, the step shows **Open chat**, which opens the chat that set it Waiting.
 That works when the app is connected to the machine the chat runs on.
 
+Manual steps shows how many machines read ThreadPage and the age of the oldest successful
+read. After two missed five-minute checks, the line says **stale**. A failed read names the
+machine even when another machine can still load your list. If ThreadPage refuses a token,
+choose **Connect ThreadPage** on that row to open the affected machine’s settings.
+
 Agents also add a line `Class: <key> · Reason: <why> · Probe: <check> · Blocked by: AB#<id>`. The
 class names the root cause; the reason says why a person is needed (money, bot check, legal,
 hardware or break-glass); the probe is the check that closes the step once it passes; and the

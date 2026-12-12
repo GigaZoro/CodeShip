@@ -77,6 +77,7 @@ import {
   DelegatedWorktreeCommit,
   OrchestrationV2ReviewVerdict,
   SpawnScopeKey,
+  ThreadWork,
   ThreadSettledReason,
   OrchestrationV2RunStatus,
   OrchestrationV2TaskCommand,
@@ -325,6 +326,7 @@ export type OrchestratorMcpReviewAssignmentResult =
   typeof OrchestratorMcpReviewAssignmentResult.Type;
 
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
+  ...ThreadWork.fields,
   task: OrchestratorMcpPrompt,
   // Some providers send the whole target object as JSON text.
   target: Schema.optional(
@@ -682,6 +684,7 @@ export const OrchestratorMcpThreadIntent = ThreadIntent.annotate({
 });
 
 export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
+  ...ThreadWork.fields,
   prompt: Schema.optional(OrchestratorMcpPrompt),
   title: Schema.optional(OrchestratorMcpTitle),
   target: Schema.optional(OrchestratorMcpModelTarget),
@@ -693,6 +696,7 @@ export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
 export type OrchestratorMcpCreateThreadRequest = typeof OrchestratorMcpCreateThreadRequest.Type;
 
 export const OrchestratorMcpCreateThreadsInput = Schema.Struct({
+  ...ThreadWork.fields,
   threads: Schema.Array(OrchestratorMcpCreateThreadRequest).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(20),
@@ -783,6 +787,7 @@ export const OrchestratorMcpThreadBackgroundTask = Schema.Struct({
 export type OrchestratorMcpThreadBackgroundTask = typeof OrchestratorMcpThreadBackgroundTask.Type;
 
 export const OrchestratorMcpThreadListItem = Schema.Struct({
+  ...ThreadWork.fields,
   threadId: ThreadId,
   title: Schema.String,
   link: Schema.optional(Schema.String),
@@ -852,6 +857,7 @@ export const OrchestratorMcpThreadReadInput = Schema.Struct({
 export type OrchestratorMcpThreadReadInput = typeof OrchestratorMcpThreadReadInput.Type;
 
 export const OrchestratorMcpThreadDetail = Schema.Struct({
+  ...ThreadWork.fields,
   threadId: ThreadId,
   projectId: ProjectId,
   title: Schema.String,

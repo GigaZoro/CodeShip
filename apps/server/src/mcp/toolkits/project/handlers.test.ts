@@ -442,6 +442,9 @@ it.effect(
         defaultRuntimeMode: RuntimeMode,
         params: {
           readonly title: string;
+          readonly workKey?: string;
+          readonly kind?: "fix";
+          readonly round?: number;
           readonly generateTitle?: boolean;
           readonly message?: string;
           readonly runtimeMode?: RuntimeMode;
@@ -478,6 +481,13 @@ it.effect(
         title: "Fix",
         message: "Fix the bug",
       });
+      const identity = { workKey: "AB#9452", kind: "fix" as const, round: 2 };
+      const identified = yield* launchWith("full-access", "approval-required", {
+        ...identity,
+        title: "Fix",
+        message: "Fix the bug",
+      });
+      expect(identified.launched[0]).toMatchObject(identity);
       expect(belowCeiling.result).toMatchObject({
         projectId: belowCeiling.projectId,
         modelSelection: belowCeiling.modelSelection,

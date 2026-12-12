@@ -2392,7 +2392,14 @@ it.effect.each([
           yield* TestClock.setTime(Date.parse(task.nextRunAt!) + 1_000);
           yield* poll;
           const launched = [yield* Queue.take(launches), yield* Queue.take(launches)];
-          const comparable = ({ onMilestone: _onMilestone, ...input }: LaunchInput) => ({
+          for (const launch of launched) {
+            assert.equal(launch.workKey, `process:${launch.initialMessage?.scheduledTaskId}`);
+          }
+          const comparable = ({
+            onMilestone: _onMilestone,
+            workKey: _workKey,
+            ...input
+          }: LaunchInput) => ({
             ...input,
             commandId: null,
             threadId: null,
@@ -3431,7 +3438,7 @@ it.effect("a group pause turns off the group's running tasks and resume turns on
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a run that starts a chat puts it in the task's group folder", () =>
+it.effect("a scheduled task group never assigns a folder to a new chat", () =>
   withRunConditions(
     () => Effect.succeed(NO_WORK),
     ({ service, launches }) =>
@@ -3441,21 +3448,33 @@ it.effect("a run that starts a chat puts it in the task's group folder", () =>
           ScheduledTaskService.CHANGED_IN_APP,
         );
         yield* service.runNow({ id: task.id });
-        assert.equal((yield* Queue.take(launches)).folder, "Autopilot");
+        const launch = yield* Queue.take(launches);
+        assert.isUndefined(launch.folder);
+        assert.equal(launch.workKey, `process:${task.id}`);
+        assert.equal(launch.kind, "run");
+        const { task: legacy } = yield* service.upsert(
+          conditionTask({ id: ScheduledTaskId.make("legacy task") }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* service.runNow({ id: legacy.id });
+        assert.match((yield* Queue.take(launches)).workKey ?? "", /^process:sha256:[0-9a-f]{64}$/);
       }),
   ),
 );
 
 it.effect(
-  "a task's group files its chats from before they were tracked and after their runs are pruned, and leaves the ones the user moved",
+  "retires only settled automatic assignments once and preserves user moves and active chats",
   () =>
     Effect.gen(function* () {
       const folders = new Map<string, string | undefined>([
-        ["thread:legacy", undefined],
+        ["thread:legacy", "Autopilot"],
+        ["thread:active", "Autopilot"],
+        ["thread:detached", "Autopilot"],
         ["thread:moved", "Elsewhere"],
-        ["thread:raced", undefined],
+        ["thread:raced", "Autopilot"],
       ]);
       const moves: Array<readonly [string, string | null, string | null | undefined]> = [];
+      let failedReads = 0;
       const workers = new Map<string, Effect.Effect<void>>();
       const makeLayer = () =>
         ScheduledTaskService.layer.pipe(
@@ -3469,7 +3488,18 @@ it.effect(
               }),
               Layer.mock(ThreadManagementService.ThreadManagementService)({
                 getThreadShell: (threadId) =>
-                  Effect.succeed({ deletedAt: null, folder: folders.get(threadId) } as never),
+                  threadId === "thread:offline" && failedReads++ === 0
+                    ? Effect.fail(
+                        new Orchestrator.OrchestratorDispatchError({
+                          commandId: CommandId.make("offline"),
+                          commandType: "thread.folder.set",
+                        }),
+                      )
+                    : Effect.succeed({
+                        deletedAt: null,
+                        settledOverride: threadId === "thread:active" ? "active" : "settled",
+                        folder: folders.get(threadId),
+                      } as never),
                 dispatch: (command) => {
                   if (command.type !== "thread.folder.set") return Effect.succeed({} as never);
                   // The user files this chat between the pass's read and its move.
@@ -3516,51 +3546,53 @@ it.effect(
           ScheduledTaskService.CHANGED_IN_APP,
         );
       }).pipe(Effect.provide(makeLayer()));
-      // As before chats were tracked: only run history names them, and none is in the group yet.
-      yield* sql`DROP TABLE scheduled_task_threads`;
-      const at = "2026-11-10T12:00:00.000Z";
+      yield* sql`CREATE TABLE scheduled_task_threads (
+        task_id TEXT NOT NULL, thread_id TEXT NOT NULL, filed_folder TEXT,
+        detached INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task_id, thread_id)
+      )`;
+      // Fill the first batch. An unavailable chat must not preempt the next batch on retry.
+      yield* sql`INSERT INTO scheduled_task_threads VALUES (${task.id}, 'thread:offline', 'Autopilot', 0)`;
+      yield* sql`
+        WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n < 99)
+        INSERT INTO scheduled_task_threads SELECT ${task.id}, 'old-' || n, 'Autopilot', 0 FROM ids
+      `;
       for (const threadId of folders.keys()) {
         yield* sql`
-          INSERT INTO scheduled_task_runs (run_id, task_id, trigger, scheduled_for, started_at,
-            completed_at, outcome, thread_id)
-          VALUES (${`run-${threadId}`}, ${task.id}, 'manual', ${at}, ${at}, ${at}, 'started',
-            ${threadId})
+          INSERT INTO scheduled_task_threads (task_id, thread_id, filed_folder, detached)
+          VALUES (${task.id}, ${threadId}, 'Autopilot', ${threadId === "thread:detached" ? 1 : 0})
         `;
       }
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
-        yield* workers.get("scheduled-task-chat-folders") ?? Effect.die("not registered");
-        const afterStartup = Object.fromEntries(folders);
-        yield* sql`DELETE FROM scheduled_task_runs WHERE task_id = ${task.id}`;
+        const migrate = workers.get("scheduled-task-chat-folders") ?? Effect.die("not registered");
+        yield* migrate;
+        yield* migrate;
+        assert.equal(failedReads, 1);
+        assert.deepEqual(Object.fromEntries(folders), {
+          "thread:legacy": undefined,
+          "thread:active": "Autopilot",
+          "thread:detached": "Autopilot",
+          "thread:moved": "Elsewhere",
+          "thread:raced": "Mine",
+        });
+        folders.set("thread:legacy", "Autopilot");
+        yield* migrate;
+        yield* migrate;
+        assert.equal(failedReads, 2);
         yield* service.setGroup(
           { id: task.id, group: "Machine care" },
           ScheduledTaskService.CHANGED_IN_APP,
         );
-        assert.deepEqual(
-          { afterStartup, afterChange: Object.fromEntries(folders), moves },
-          {
-            afterStartup: {
-              "thread:legacy": "Autopilot",
-              "thread:moved": "Elsewhere",
-              "thread:raced": "Mine",
-            },
-            afterChange: {
-              "thread:legacy": "Machine care",
-              "thread:moved": "Elsewhere",
-              "thread:raced": "Mine",
-            },
-            moves: [
-              ["thread:legacy", "Autopilot", null],
-              ["thread:raced", "Autopilot", null],
-              ["thread:legacy", "Machine care", "Autopilot"],
-            ],
-          },
-        );
+        assert.deepEqual(moves, [
+          ["thread:legacy", null, "Autopilot"],
+          ["thread:raced", null, "Autopilot"],
+        ]);
+        assert.equal(folders.get("thread:legacy"), "Autopilot");
       }).pipe(Effect.provide(makeLayer()));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a group change during a launch moves the chat it starts", () =>
+it.effect("a group change during a launch leaves the new chat unfiled", () =>
   Effect.gen(function* () {
     const folders = new Map<string, string | null | undefined>();
     const duringLaunch = yield* Ref.make<Effect.Effect<void>>(Effect.void);
@@ -3615,19 +3647,18 @@ it.effect("a group change during a launch moves the chat it starts", () =>
           .pipe(Effect.asVoid, Effect.orDie),
       );
       yield* service.runNow({ id: task.id });
-      assert.equal(folders.get("thread:new"), "Machine care");
+      assert.isUndefined(folders.get("thread:new"));
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect(
-  "a run a restart cut links its chat only once settled, files it as its launch did, and its task keeps that outcome when the next startup is cut too or gets it from a later startup that can read the chat, and each run is counted once across both startups, an older build's pruned skip under its reason's new name",
+  "a run a restart cut links its chat only once settled, and its task keeps that outcome when the next startup is cut too or gets it from a later startup that can read the chat, and each run is counted once across both startups, an older build's pruned skip under its reason's new name",
   () =>
     Effect.gen(function* () {
       const cutAt = "2026-11-10T12:00:00.000Z";
       const skippedAt = "2026-11-10T11:00:00.000Z";
       const moves: Array<string> = [];
-      const workers = new Map<string, Effect.Effect<void>>();
       const makeLayer = () =>
         ScheduledTaskService.layer.pipe(
           Layer.provide(
@@ -3664,13 +3695,7 @@ it.effect(
                 isScratchProject: () => Effect.succeed(false),
               }),
               NodeCrypto.layer,
-              Layer.succeed(Scheduler.Scheduler, {
-                register: <E2, R>(name: string, work: Effect.Effect<void, E2, R>) =>
-                  Effect.gen(function* () {
-                    const context = yield* Effect.context<R>();
-                    workers.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
-                  }),
-              }),
+              Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
             ),
           ),
         );
@@ -3726,7 +3751,6 @@ it.effect(
         return yield* cutChat;
       }).pipe(Effect.provide(makeLayer()));
       const afterRestart = yield* Effect.gen(function* () {
-        yield* workers.get("scheduled-task-chat-folders") ?? Effect.die("not registered");
         return {
           linked: yield* cutChat,
           tasks: yield* sql`
@@ -3735,10 +3759,6 @@ it.effect(
           `,
           sidebar: yield* sql`
             SELECT task_id, last_run_thread_id FROM scheduled_task_sidebar ORDER BY task_id
-          `,
-          chats: yield* sql`
-            SELECT task_id, thread_id, filed_folder, detached FROM scheduled_task_threads
-            ORDER BY task_id
           `,
           counts: yield* sql`
             SELECT task_id, day, outcome, skip_reason, count FROM scheduled_task_daily_counts
@@ -3762,20 +3782,6 @@ it.effect(
             { task_id: "task:cut", last_run_thread_id: "thread:cut" },
             { task_id: "task:misread", last_run_thread_id: "thread:misread" },
             { task_id: "task:settled", last_run_thread_id: null },
-          ],
-          chats: [
-            {
-              task_id: "task:cut",
-              thread_id: "thread:cut",
-              filed_folder: "Autopilot",
-              detached: 0,
-            },
-            {
-              task_id: "task:misread",
-              thread_id: "thread:misread",
-              filed_folder: "Autopilot",
-              detached: 0,
-            },
           ],
           counts: [
             { task_id: "task:cut", ...counted },
@@ -4583,41 +4589,26 @@ it.effect("moving a thread's tasks to another project advances their revision", 
 it.effect("answers a save with the task it wrote, not what a later edit left", () =>
   Effect.gen(function* () {
     const id = ScheduledTaskId.make("task:revision-response");
-    const edit: { run: Effect.Effect<void> } = { run: Effect.void };
-    yield* Effect.gen(function* () {
-      const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const sql = yield* SqlClient.SqlClient;
-      const created = (yield* service.upsert(
-        revisionTaskInput(id),
-        ScheduledTaskService.CHANGED_IN_APP,
-      )).task;
-      // Filing the task's chats runs after the save commits; another client edits meanwhile.
-      yield* sql`
-        INSERT INTO scheduled_task_threads (task_id, thread_id, filed_folder)
-        VALUES (${id}, 'thread:filed', 'Old folder')
-      `;
-      edit.run = service
-        .setEnabled({ id, enabled: false }, ScheduledTaskService.CHANGED_IN_APP)
-        .pipe(Effect.asVoid, Effect.orDie);
-      const saved = (yield* service.upsert(
-        revisionTaskInput(id, {
-          group: "Autopilot",
-          requireExisting: true,
-          expectedRevision: created.revision,
-        }),
-        ScheduledTaskService.CHANGED_IN_APP,
-      )).task;
-      const [stored] = (yield* service.list()).tasks;
-      assert.equal(saved.revision, (created.revision ?? 0) + 1);
-      assert.equal(stored?.revision, (created.revision ?? 0) + 2);
-    }).pipe(
-      Effect.provide(
-        revisionTestLayer({
-          getThreadShell: () => edit.run.pipe(Effect.as(null)),
-        }).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
-      ),
-    );
-  }),
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const created = (yield* service.upsert(
+      revisionTaskInput(id),
+      ScheduledTaskService.CHANGED_IN_APP,
+    )).task;
+    const saved = (yield* service.upsert(
+      revisionTaskInput(id, {
+        group: "Autopilot",
+        requireExisting: true,
+        expectedRevision: created.revision,
+      }),
+      ScheduledTaskService.CHANGED_IN_APP,
+    )).task;
+    yield* service.setEnabled({ id, enabled: false }, ScheduledTaskService.CHANGED_IN_APP);
+    const [stored] = (yield* service.list()).tasks;
+    assert.equal(saved.revision, (created.revision ?? 0) + 1);
+    assert.equal(stored?.revision, (created.revision ?? 0) + 2);
+  }).pipe(
+    Effect.provide(revisionTestLayer().pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
 );
 
 it.effect("keeps counting revisions when a deleted task's id is created again", () =>

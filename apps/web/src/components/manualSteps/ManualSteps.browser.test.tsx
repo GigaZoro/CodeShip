@@ -75,6 +75,8 @@ vi.mock("../../state/manualSteps", async (importOriginal) => {
             classes: [],
             reviewEnvironmentId: null,
             chatHosts: [],
+            readFailures: [],
+            coverage: { read: 0, total: 0, oldestReadAt: null },
             groups: [
               {
                 machine: "Desk",

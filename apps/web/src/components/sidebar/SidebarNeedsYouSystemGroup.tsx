@@ -1,3 +1,6 @@
+import type { AutomationRepair, ScopedThreadRef } from "@t3tools/contracts";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { useAtomValue } from "@effect/atom-react";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type {
@@ -395,5 +398,56 @@ export function SidebarNeedsYouSystemGroup(props: {
         </ul>
       </div>
     </div>
+  );
+}
+
+/** Repairs are informational. Keep these out of the system count and the retry-all actions. */
+export function AutomationRepairRows(props: {
+  groups: ReadonlyArray<{
+    key: string;
+    reason: AutomationRepair["reason"];
+    detail: string | undefined;
+    threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "environmentId" | "title">>;
+  }>;
+  onOpen: (ref: ScopedThreadRef) => void;
+}) {
+  if (props.groups.length === 0) return null;
+  return (
+    <section
+      aria-label={t("Automation could not fix these problems")}
+      className="min-h-12 shrink-[10000] overflow-y-auto overscroll-contain px-2 py-1"
+    >
+      <h3 className="text-xs font-medium text-muted-foreground">
+        {t("Automation could not fix these problems")}
+      </h3>
+      {props.groups.map((group) => {
+        const cause =
+          group.reason === "unlanded"
+            ? t("Unmerged changes")
+            : group.reason === "stalled"
+              ? t("Run stalled")
+              : (group.detail ?? t("Run failed"));
+        return (
+          <details key={group.key}>
+            <summary className="cursor-pointer rounded-sm py-1 text-sm wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+              {cause} · {tn(group.threads.length, "{count} chat", "{count} chats")}
+            </summary>
+            {group.threads.map((thread) => {
+              const ref = scopeThreadRef(thread.environmentId, thread.id);
+              return (
+                <button
+                  type="button"
+                  className="block min-h-7 w-full rounded-sm px-2 py-1 text-start text-sm wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  key={scopedThreadKey(ref)}
+                  onClick={() => props.onOpen(ref)}
+                >
+                  {thread.title}
+                </button>
+              );
+            })}
+          </details>
+        );
+      })}
+    </section>
   );
 }

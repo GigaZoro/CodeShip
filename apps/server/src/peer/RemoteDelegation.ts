@@ -1,3 +1,4 @@
+import { threadWork } from "@t3tools/contracts/orchestrationV2";
 import type { QuotaProfileBinding, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   linkedWorkflowSeat,
@@ -593,6 +594,9 @@ const make = Effect.gen(function* () {
             };
       // A peer that predates the repo cap counts every launch, so it may ignore these two.
       const ignorableLaunchArguments = [
+        "workKey",
+        "kind",
+        "round",
         "matchedRemote",
         "capExemption",
         "delegatedRole",
@@ -690,6 +694,7 @@ const make = Effect.gen(function* () {
           target.environmentId,
           {
             ...where.target,
+            ...threadWork(input, parent.thread),
             title: input.title ?? parent.thread.title,
             launchId: remoteThreadId,
             delegatedFrom,
@@ -707,6 +712,7 @@ const make = Effect.gen(function* () {
               ...(target.options ? { options: target.options } : {}),
             },
           },
+          { ignorableArguments: ["workKey", "kind", "round"] },
         );
         const observed = preview.quotaBinding;
         if (
@@ -873,6 +879,7 @@ const make = Effect.gen(function* () {
                 remoteChild.environmentId,
                 {
                   ...where.target,
+                  ...threadWork(input, parent.thread),
                   ...(where.matchedRemote === undefined
                     ? {}
                     : { matchedRemote: where.matchedRemote }),

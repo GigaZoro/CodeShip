@@ -1,4 +1,7 @@
+import { ThreadId, RunId } from "@t3tools/contracts/baseSchemas";
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -241,3 +244,29 @@ describe("DetectedManualSteps layer", () => {
     }),
   );
 });
+
+it.effect(
+  "reads only typed repair observations beside this machine's database and tolerates absent or malformed reports",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const db = (yield* fs.makeTempDirectoryScoped()) + "/fixture.sqlite";
+      const read = DetectedManualSteps.readAutomationRepairs(db);
+      assert.deepEqual(yield* read, []);
+      yield* fs.writeFileString(db + ".repairs.json", "{");
+      assert.deepEqual(yield* read, []);
+      const observation = {
+        threadId: ThreadId.make("a"),
+        runId: RunId.make("run"),
+        reason: "failed" as const,
+        causeKey: "abc",
+        passes: 2 as const,
+        since: "2026-12-01T12:00:00.000Z",
+      };
+      yield* fs.writeFileString(
+        db + ".repairs.json",
+        JSON.stringify({ observations: [{ ...observation, error: "private" }] }),
+      );
+      assert.deepEqual(yield* read, [observation]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

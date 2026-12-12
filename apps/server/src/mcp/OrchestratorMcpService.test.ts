@@ -6416,6 +6416,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               threadId: parentThreadId,
               projectId,
               title: "MCP parent",
+              workKey: "AB#9452",
+              kind: "brainstorm",
+              round: 3,
               modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
               runtimeMode: "auto",
               interactionMode: "default",
@@ -6436,6 +6439,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             const request = {
               threads: [{ target: { driverKind: driver, model } }],
               clientRequestId: "create-retry",
+              kind: "slice" as const,
             };
             const first = yield* service.createThreads(scope, request);
             const child = first.threads[0]!;
@@ -6468,6 +6472,9 @@ describe("OrchestratorMcpService provider resolution", () => {
             const started = yield* service.createThreads(scope, withPrompt);
             assert.equal(started.threads[0]?.threadId, child.threadId);
             const before = yield* orchestrator.getThreadProjection(child.threadId);
+            assert.equal(before.thread.workKey, "AB#9452");
+            assert.equal(before.thread.kind, "slice");
+            assert.isUndefined(before.thread.round);
             assert.deepEqual(before.runs[0]?.modelSelection, selection);
             assert.equal(before.messages.length, 1);
             // The created chat names the chat whose agent created it.

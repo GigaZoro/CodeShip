@@ -36,7 +36,8 @@ describe("manualStepCountsByMachine", () => {
   it("counts listed steps and detected sign-ins under the machine's name", () => {
     const counts = manualStepCountsByMachine({
       status: "listed",
-      count: 4,
+      count: 7,
+      readFailures: [{ machine: "Server" }],
       groups: [
         { machine: "Desk", steps: [{ machine: "Desk" }, { machine: "Desk" }], detected: [{}] },
         { machine: "Server", steps: [], detected: [{}] },
@@ -44,13 +45,14 @@ describe("manualStepCountsByMachine", () => {
       classes: [{ steps: [{ machine: "Desk" }, { machine: "Server" }] }],
     } as never);
     expect(counts.get(machineKey("Desk"))).toBe(4);
-    expect(counts.get(machineKey("Server"))).toBe(2);
+    expect(counts.get(machineKey("Server"))).toBe(3);
   });
 
   it("files spellings of one machine together, as the manual-steps view does", () => {
     const counts = manualStepCountsByMachine({
       status: "listed",
       count: 2,
+      readFailures: [],
       groups: [{ machine: "build_01", steps: [{ machine: "build_01" }], detected: [] }],
       classes: [{ steps: [{ machine: "Build-01" }] }],
     } as never);

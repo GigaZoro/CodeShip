@@ -150,7 +150,7 @@ export function useThreadFolderActions() {
   };
 
   /**
-   * Each machine moves its chats, tasks and saved folder; all show at once. A machine that
+   * Each machine moves its chats and saved folder; all show at once. A machine that
    * refuses keeps its chats in the old folder, so the folder still shows there.
    */
   const changeFolderEverywhere = async (from: string, to: string | null, failureTitle: string) => {
@@ -175,7 +175,7 @@ export function useThreadFolderActions() {
   const deleteFolder = async (entry: ThreadFolderEntry) => {
     const message = [
       t("Delete folder “{name}”?", { name: entry.name }),
-      t("Its chats move out of the folder. Scheduled tasks in this group lose their group."),
+      t("Its chats move out of the folder. Scheduled task groups stay unchanged."),
     ].join("\n");
     const confirmed =
       (await requestConfirmDialog(message, { variant: "destructive" })) ??

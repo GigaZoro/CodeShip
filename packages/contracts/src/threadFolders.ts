@@ -8,7 +8,7 @@ export const MAX_THREAD_FOLDER_LENGTH = 60;
 /** How many folders one environment keeps saved. */
 export const MAX_SAVED_THREAD_FOLDERS = 100;
 
-/** A sidebar folder such as "Autopilot". A scheduled task's group is the folder of its chats. */
+/** A sidebar folder such as "Autopilot". */
 export const ThreadFolder = TrimmedNonEmptyString.check(
   Schema.isMaxLength(MAX_THREAD_FOLDER_LENGTH),
 );
@@ -112,7 +112,7 @@ export type ThreadFolderSaveResult = typeof ThreadFolderSaveResult.Type;
 /** Renames a folder on one environment, or removes it with a null `to`. */
 export const ThreadFolderRenameInput = Schema.Struct({
   from: ThreadFolder,
-  /** Null takes every thread out of the folder and clears the group of its scheduled tasks. */
+  /** Null takes every thread out of the folder. */
   to: Schema.NullOr(ThreadFolder),
 });
 export type ThreadFolderRenameInput = typeof ThreadFolderRenameInput.Type;
@@ -120,7 +120,7 @@ export type ThreadFolderRenameInput = typeof ThreadFolderRenameInput.Type;
 export const ThreadFolderRenameResult = Schema.Struct({
   /** The threads that moved, archived ones included. */
   threadIds: Schema.Array(ThreadId),
-  /** The scheduled tasks whose group changed. */
+  /** Older servers also renamed matching task groups. Empty on servers with independent groups. */
   taskIds: Schema.Array(ScheduledTaskId),
   /** The event sequence once every thread moved; 0 when none did. */
   sequence: NonNegativeInt,
