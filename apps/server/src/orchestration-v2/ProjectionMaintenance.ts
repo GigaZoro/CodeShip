@@ -1,3 +1,4 @@
+import { failureRetention } from "../failures/ledger.ts";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2DomainEvent,
@@ -692,6 +693,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     const pruneEventStore = Effect.fn("ProjectionMaintenance.pruneEventStore")(
       function* (betweenPages: Effect.Effect<void> = Effect.void) {
         const now = yield* DateTime.now;
+        for (const statement of failureRetention)
+          yield* sql.unsafe(statement).pipe(NodeSqliteClient.inBackground);
         const metadata = yield* sql<MetadataRow>`
           SELECT projection_name, last_sequence, updated_at
           FROM orchestration_v2_projection_metadata

@@ -1,3 +1,4 @@
+import * as SqlClient from "effect/sql/SqlClient";
 import { isProviderWorkspaceSnapshotCurrent } from "@t3tools/contracts/provider";
 import {
   defaultInstanceIdForDriver,
@@ -904,6 +905,7 @@ export const layer = Layer.effect(
     );
     const syncSemaphore = yield* Semaphore.make(1);
 
+    const failureDb = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
     const persistProvider = Effect.fn("ProviderRegistry.persistProvider")(function* (
       provider: ServerProvider,
     ) {
@@ -917,6 +919,15 @@ export const layer = Layer.effect(
         workspaceRescannedAt: _workspaceRescannedAt,
         ...machineProvider
       } = provider;
+      if (failureDb !== undefined && provider.version) {
+        yield* failureDb`INSERT INTO failure_provider_versions(instance_id,version)
+          VALUES(${key},${provider.version.slice(0, 128)}) ON CONFLICT(instance_id) DO UPDATE
+          SET version=excluded.version WHERE version<>excluded.version`.pipe(
+          Effect.catch(() =>
+            Effect.logWarning("Could not save provider version for local failure reports"),
+          ),
+        );
+      }
       yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),

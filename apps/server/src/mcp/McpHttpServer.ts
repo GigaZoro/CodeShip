@@ -1,3 +1,4 @@
+import * as SqlClient from "effect/sql/SqlClient";
 import { AuthSessionId, type RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DeviceToolError } from "@t3tools/contracts/device";
 import { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
@@ -1408,6 +1409,7 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
   registration: Effect.Effect<A, E, R>,
 ) {
   const server = yield* McpServer.McpServer;
+  const ledger = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const tracingServer = McpServer.McpServer.of({
     ...server,
     addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
@@ -1425,7 +1427,27 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 "mcp.tool.name": name,
               },
             },
-            () => options.handle(payload),
+            () =>
+              options.handle(payload).pipe(
+                Effect.tap((result) => {
+                  if (
+                    ledger === undefined ||
+                    result instanceof McpSchema.InputRequired ||
+                    result.isError !== true
+                  )
+                    return Effect.void;
+                  return Effect.gen(function* () {
+                    const caller = Option.getOrUndefined(
+                      yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+                    )?.thread;
+                    yield* ledger`INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
+                  VALUES('mcp:'||lower(hex(randomblob(16))),'codeship',${name},'contract_violation','mcp_is_error',
+                    strftime('%Y-%m-%dT%H:%M:%fZ','now'), json_object('threadId',${caller?.threadId ?? null}))`;
+                  }).pipe(
+                    Effect.catch(() => Effect.logWarning("Could not record local MCP failure")),
+                  );
+                }),
+              ),
           ),
       });
     }),

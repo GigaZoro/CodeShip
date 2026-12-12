@@ -2612,6 +2612,7 @@ export const layer = Layer.effect(
 
     // Only for a task that still exists, so a run finishing after a delete leaves no orphan.
     const writeRunRecord = (record: {
+      readonly promptMessageId?: string;
       readonly id: string;
       readonly taskId: ScheduledTaskId;
       readonly trigger: ScheduledTaskRunTrigger;
@@ -2632,7 +2633,7 @@ export const layer = Layer.effect(
         INSERT INTO scheduled_task_runs (
           run_id, task_id, trigger, scheduled_for, started_at, completed_at, outcome,
           error, skip_reason, ran_on, failover_from, failover_to, failover_reason, failover_mcp_servers_json,
-          check_json, usage_limit_json, memory_json, unresolved_fallbacks_json
+          check_json, usage_limit_json, memory_json, unresolved_fallbacks_json, prompt_message_id
         )
         SELECT ${record.id}, ${record.taskId}, ${record.trigger}, ${record.scheduledFor},
           ${record.startedAt}, ${record.completedAt}, ${record.outcome},
@@ -2643,12 +2644,13 @@ export const layer = Layer.effect(
           ${record.check === undefined ? null : JSON.stringify(record.check)},
           ${record.usageLimit === undefined ? null : encodeRunUsageLimitJson(record.usageLimit)},
           ${record.memory === undefined ? null : encodeRunMemoryJson(record.memory)},
-          ${record.unresolvedFallbacks?.length ? encodeRunUnresolvedFallbacksJson(record.unresolvedFallbacks) : null}
+          ${record.unresolvedFallbacks?.length ? encodeRunUnresolvedFallbacksJson(record.unresolvedFallbacks) : null},
+          ${record.promptMessageId ?? null}
         WHERE EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${record.taskId})
         -- A retry reopens only an attempt that kept no chat. A failed run keeps its chat only once its
         -- prompt arrived (its chat reported it incomplete, or it stalled), and that result stays.
         ON CONFLICT (run_id) DO UPDATE SET
-          outcome = 'running', started_at = excluded.started_at, completed_at = NULL,
+          outcome = 'running', started_at = excluded.started_at, completed_at = NULL, prompt_message_id = excluded.prompt_message_id,
           error = NULL, chat_folder = NULL, check_json = excluded.check_json,
           unresolved_fallbacks_json = excluded.unresolved_fallbacks_json
         WHERE scheduled_task_runs.outcome = 'failed' AND scheduled_task_runs.thread_id IS NULL
@@ -3389,8 +3391,15 @@ export const layer = Layer.effect(
         // Set only once the mark committed, so a rolled-back attempt's error path cannot finish a
         // delivered run it never took over.
         runRecordId = begun.runId;
+        const fireKey =
+          webhook === undefined
+            ? launchKey(runRecordId)
+            : `${active.id}:webhook:${webhook.deliveryId}`;
+        const commandId = CommandId.make(`scheduled-task:${fireKey}`);
+        const messageId = promptMessageId(fireKey);
         yield* insertRunRecord({
           id: runRecordId,
+          promptMessageId: messageId,
           taskId: active.id,
           trigger: recordTrigger,
           scheduledFor,
@@ -3410,12 +3419,6 @@ export const layer = Layer.effect(
           });
         yield* milestone("started", recordTrigger);
 
-        const fireKey =
-          webhook === undefined
-            ? launchKey(runRecordId)
-            : `${active.id}:webhook:${webhook.deliveryId}`;
-        const commandId = CommandId.make(`scheduled-task:${fireKey}`);
-        const messageId = promptMessageId(fireKey);
         // Every occurrence serves a demand: a retry or replay of it keeps the same one, and the
         // machines sharing a one-machine task name it by its slot, so a takeover keeps it too.
         const identity: { readonly demandId?: string | null } = begun.demand;

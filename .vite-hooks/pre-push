@@ -13,6 +13,12 @@ done)
 # A push that moves only the landing lease, as when a lander gives the turn back, has nothing to verify, so it must
 # not depend on this working tree's scripts loading.
 [ -n "$to_main" ] || exit 0
+report_terminal_failure() {
+  result=$?
+  [ "$result" -eq 0 ] || node apps/server/src/failures/required-operation.cjs pre_push "$result"
+  exit "$result"
+}
+trap report_terminal_failure EXIT
 printf '%s\n' "$refs" | node .github/scripts/landing-turn.cjs verify "$2" || exit 1
 printf '%s\n' "$to_main" | while IFS= read -r line; do
   remote_sha=${line##* }

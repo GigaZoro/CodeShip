@@ -1,3 +1,4 @@
+import { recordFixClaim, recordScheduledReceipt } from "../failures/contracts.ts";
 import { AgentSessionSource } from "@t3tools/contracts/agentSessions";
 import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
 import {
@@ -3617,6 +3618,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   ),
                 )}
             `;
+              if (event.payload.status === "completed" && event.payload.completedAt !== null) {
+                yield* recordScheduledReceipt(
+                  sql,
+                  event.payload.userMessageId,
+                  event.threadId,
+                  yield* encodePayloadTimestamp(event.payload.completedAt),
+                );
+              }
               break;
             }
             case "run.background-work-cancelled": {
@@ -4174,6 +4183,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 payload_json = excluded.payload_json,
                 search_text = excluded.search_text
             `;
+              if (event.payload.role === "assistant" && !event.payload.streaming) {
+                yield* recordFixClaim(sql, event.payload, updatedAt);
+              }
               break;
             }
             case "plan.updated": {

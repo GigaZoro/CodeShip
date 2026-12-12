@@ -220,6 +220,8 @@ import CodeShipMigration0079 from "./CodeShipMigrations/079_AutoQuotaExclusions.
 import CodeShipMigration0080 from "./CodeShipMigrations/080_ScheduledTaskIntervalBackoff.ts";
 import CodeShipMigration0081 from "./CodeShipMigrations/081_ThreadPullRequestLinksIndex.ts";
 import CodeShipMigration0083 from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
+import createLedger from "./CodeShipMigrations/084_FailureLedger.ts";
+import backfillLedger from "./CodeShipMigrations/085_FailureLedgerBackfill.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -427,6 +429,8 @@ const codeShipMigrationEntries = [
   [80, "ScheduledTaskIntervalBackoff", CodeShipMigration0080],
   [81, "ThreadPullRequestLinksIndex", CodeShipMigration0081],
   [83, "FailureQueueHoldOwnership", CodeShipMigration0083],
+  [84, "FailureLedger", createLedger],
+  [85, "FailureLedgerBackfill", backfillLedger],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

@@ -300,11 +300,16 @@ it.effect("rejects a metadata-only response when the screenshot is saved", () =>
       });
       const result = yield* callSnapshot({ save: true });
       expect(result.isError).toBe(true);
+      const sql = yield* SqlClient.SqlClient;
+      expect(
+        yield* sql`SELECT class,code,json_extract(evidence,'$.threadId') AS caller FROM failure_events
+        WHERE stage='preview_snapshot'`,
+      ).toEqual([{ class: "contract_violation", code: "mcp_is_error", caller: threadId }]);
       expect(result.content).toEqual([
         { type: "text", text: expect.stringContaining("did not contain requested PNG pixels") },
       ]);
     }),
-  ).pipe(Effect.provide(layerTest)),
+  ).pipe(Effect.provide(layerTest.pipe(Layer.provideMerge(Sqlite.layerMemory)))),
 );
 
 const layerRecordingTools = (calls: Array<unknown>) => {

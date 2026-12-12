@@ -6617,15 +6617,19 @@ async function main(
 }
 
 if (require.main === module) {
-  main(process.argv.slice(2)).then(
-    (code) => {
-      process.exitCode = code;
-    },
-    (error) => {
-      console.error(error.message);
-      process.exitCode = 1;
-    },
-  );
+  const finish = (code) => {
+    process.exitCode = code;
+    if (code !== 0 && ["land", "land-rebased"].includes(process.argv[2])) {
+      require("../../apps/server/src/failures/required-operation.cjs").reportRequiredOutcome(
+        "landing",
+        code,
+      );
+    }
+  };
+  main(process.argv.slice(2)).then(finish, (error) => {
+    console.error(error.message);
+    finish(1);
+  });
 }
 
 module.exports = {

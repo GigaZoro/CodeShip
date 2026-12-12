@@ -1,3 +1,4 @@
+import { requiredOperation } from "../failures/requiredOperation.ts";
 // @effect-diagnostics nodeBuiltinImport:off - A command outlives the server, so it starts detached and unreferenced, outside every Effect scope.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
@@ -3438,12 +3439,13 @@ const make = Effect.gen(function* () {
                         INSERT INTO command_runs (
                           task_id, thread_id, run_id, label, command, shell, cwd, directory, pid,
                           process_identity, unit, status, exit_code, started_at, deadline_at,
-                          ended_at, delivered_at
+                          ended_at, delivered_at, required_operation
                         ) VALUES (
                           ${row.task_id}, ${row.thread_id}, ${row.run_id}, ${row.label},
                           ${row.command}, ${row.shell}, ${row.cwd}, ${row.directory}, ${row.pid},
                           ${row.process_identity}, ${row.unit}, ${row.status}, ${row.exit_code},
-                          ${row.started_at}, ${row.deadline_at}, ${row.ended_at}, ${row.delivered_at}
+                          ${row.started_at}, ${row.deadline_at}, ${row.ended_at}, ${row.delivered_at},
+                          ${requiredOperation(row.command)}
                         )
                       `,
                         ),

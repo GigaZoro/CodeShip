@@ -1,0 +1,106 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Local producers can also report before the server starts.
+import * as NodeCrypto from "node:crypto";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
+import * as Schema from "effect/Schema";
+
+const token = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,255}$/));
+const instant = Schema.String.check(Schema.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/));
+const Report = Schema.Struct({
+  attemptId: token,
+  retryOf: Schema.optional(token),
+  producer: token,
+  stage: token,
+  class: token,
+  code: Schema.optional(token),
+  occurredAt: instant,
+  observedAt: Schema.optional(instant),
+  facets: Schema.optional(
+    Schema.Struct({
+      model: Schema.optional(token),
+      option: Schema.optional(token),
+      provider: Schema.optional(token),
+      accountAlias: Schema.optional(token),
+      machineAlias: Schema.optional(token),
+    }),
+  ),
+  environment: Schema.optional(
+    Schema.Struct({
+      codeshipSha: Schema.optional(token),
+      agentConfigSha: Schema.optional(token),
+      providerCliVersions: Schema.optional(Schema.Record(token, token)),
+    }),
+  ),
+  evidence: Schema.optional(
+    Schema.Struct({
+      threadId: Schema.optional(token),
+      turnItemId: Schema.optional(token),
+      runId: Schema.optional(token),
+      localRef: Schema.optional(token),
+    }),
+  ),
+});
+const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Report), {
+  onExcessProperty: "error",
+});
+
+export function dailyFailureVolume(path: string) {
+  using db = new NodeSqlite.DatabaseSync(path, { readOnly: true, timeout: 5000 });
+  return db
+    .prepare(`SELECT day,sum(events) AS events,count(*) AS signatures,sum(overflow) AS overflow
+    FROM failure_daily WHERE day>=date('now','-6 days') GROUP BY day ORDER BY day`)
+    .all();
+}
+
+export async function reportFailure(path: string, input: AsyncIterable<Uint8Array>) {
+  const digest = NodeCrypto.createHash("sha256");
+  let bytes = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of input) {
+    bytes += chunk.byteLength;
+    digest.update(chunk);
+    if (bytes <= 32768) chunks.push(Buffer.from(chunk));
+  }
+  const database = NodeURL.pathToFileURL(path);
+  database.searchParams.set("mode", "rw");
+  using db = new NodeSqlite.DatabaseSync(database.href, { timeout: 5000 });
+
+  const result = bytes <= 32768 ? decode(Buffer.concat(chunks).toString("utf8")) : undefined;
+  if (result?._tag !== "Some") {
+    const key = digest.digest("hex");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare(`INSERT INTO failure_invalid VALUES(?,1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        ON CONFLICT(digest) DO UPDATE SET attempts=min(3,attempts+1), last_seen=excluded.last_seen`).run(
+        key,
+      );
+      db.prepare(`INSERT INTO failure_deadletter SELECT digest,?,last_seen FROM failure_invalid
+        WHERE digest=? AND (attempts>=3 OR ?=1) ON CONFLICT DO NOTHING`).run(
+        bytes > 32768 ? "oversize" : "invalid_report",
+        key,
+        Number(bytes > 32768),
+      );
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    throw new Error(bytes > 32768 ? "Failure report exceeds 32 KiB." : "Invalid failure report.");
+  }
+  const row = result.value;
+  db.prepare(`INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,
+    occurred_at,observed_at,facets,environment,evidence) VALUES(?,?,?,?,?,?,?,coalesce(?,strftime('%Y-%m-%dT%H:%M:%fZ','now')),?,?,?)
+    ON CONFLICT(attempt_id) DO NOTHING`).run(
+    row.attemptId,
+    row.retryOf ?? null,
+    row.producer,
+    row.stage,
+    row.class,
+    row.code ?? null,
+    row.occurredAt,
+    row.observedAt ?? null,
+    JSON.stringify(row.facets ?? {}),
+    JSON.stringify(row.environment ?? {}),
+    JSON.stringify(row.evidence ?? {}),
+  );
+}

@@ -38,6 +38,7 @@ Object.assign(process.env, {
 // `pushGivingBack` pushes main holding the landing turn, as `land` does, so only the check:changed pass decides.
 const fixture = (root) => {
   const work = path.join(root, "work");
+  process.env.T3CODE_HOME = path.join(root, "test-t3-home");
   const git = (...args) =>
     execFileSync("git", args, { cwd: work, encoding: "utf8", stdio: "pipe" }).trim();
   const write = (file, text) => {
@@ -53,6 +54,7 @@ const fixture = (root) => {
   execFileSync("git", ["init", "-b", "main", "work"], { cwd: root, stdio: "pipe" });
   for (const file of [
     ".vite-hooks/pre-push",
+    "apps/server/src/failures/required-operation.cjs",
     ".github/scripts/release-notes.cjs",
     ".github/scripts/git-history.cjs",
     ".github/scripts/check-changed-receipt.cjs",
