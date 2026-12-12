@@ -145,6 +145,7 @@ function sameRunObservation(
 interface TimelineFollowInput {
   readonly legendListRef: RefObject<LegendListRef | null>;
   readonly composerTimelineInset: number;
+  readonly previewInset?: number;
   readonly routeThreadKey: string;
   readonly activeThreadKey: string | null;
   readonly isServerThread: boolean;
@@ -167,6 +168,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   const {
     legendListRef,
     composerTimelineInset,
+    previewInset = 0,
     routeThreadKey,
     activeThreadKey,
     isServerThread,
@@ -276,9 +278,13 @@ export function useTimelineFollow(input: TimelineFollowInput) {
       setTimelineAnchor({ threadKey: activeThreadKey, messageId: startedRunAnchor });
     }
   }
+  const endInset = Math.max(composerTimelineInset, previewInset);
+  const readScrollPadding = useStableCallback(() =>
+    Math.max(followStore.readComposerOverlayHeight(), previewInset),
+  );
   const timelineRealContentOverflowsViewport = () =>
     timelineContentOverflowsViewport(legendListRef.current?.getState(), {
-      composerInset: composerTimelineInset,
+      composerInset: endInset,
       anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
     });
   const pageScrollControllerRef = useRef<ReturnType<typeof createPageScrollController> | null>(
@@ -330,13 +336,13 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   const scrollToEndStable = useStableCallback(scrollToEnd);
   // The list does not follow footer layout, so the resting composer cannot scroll it. Growth
   // above the composer (a new notice) would cover the last rows instead.
-  const followedInsetRef = useRef(composerTimelineInset);
+  const followedInsetRef = useRef(endInset);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the list after its bottom inset grows
   useLayoutEffect(() => {
-    const grew = composerTimelineInset > followedInsetRef.current;
-    followedInsetRef.current = composerTimelineInset;
+    const grew = endInset > followedInsetRef.current;
+    followedInsetRef.current = endInset;
     if (grew && readCurrentFollow().mode === "following") scrollToEndStable();
-  }, [composerTimelineInset, readCurrentFollow, scrollToEndStable]);
+  }, [endInset, readCurrentFollow, scrollToEndStable]);
 
   const handleNavigation = (navigation: TimelineNavigation) => {
     const awayFromEnd = () => resolveTimelineIsAtEnd(legendListRef.current?.getState()) === false;
@@ -356,7 +362,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     const unsubscribe = viewport.subscribe(handleNavigationStable);
     const controller = createPageScrollController({
       getContainer: () => viewport.scrollNode,
-      getScrollPaddingBottomPx: followStore.readComposerOverlayHeight,
+      getScrollPaddingBottomPx: readScrollPadding,
       onScrollStart: handlePageScrollStart,
     });
     pageScrollControllerRef.current = controller;

@@ -284,7 +284,7 @@ export const ChatHeader = memo(function ChatHeader({
   };
   return (
     <div
-      className="@container/chat-header flex min-w-0 flex-1 items-center gap-2 sm:gap-3"
+      className="@container/chat-header flex min-w-0 flex-1 items-center gap-2 sm:gap-3 pointer-coarse:gap-5"
       onContextMenu={handleHeaderContextMenu}
     >
       <WorkspaceBreadcrumb

@@ -1,3 +1,4 @@
+import "~/index.css";
 import { StrictMode } from "react";
 import { EnvironmentId, ProjectId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
@@ -128,13 +129,24 @@ it("does not reopen the popover when the card returns from inline mode", async (
 });
 
 it("floats over the chat while the column is closed, keeps focus inside and closes on Escape", async () => {
+  const { innerWidth, innerHeight } = window;
+  await page.viewport(1000, 600);
+  await using _viewport = { [Symbol.asyncDispose]: () => page.viewport(innerWidth, innerHeight) };
   using fixture = setup({ columnOpen: false });
-  await using _screen = await render(<Card threadRef={threadB} inline fixture={fixture} />);
+  fixture.anchor.current.style.height = "240px";
+  await using _screen = await render(
+    <Card threadRef={threadB} inline fixture={fixture} rows={10} />,
+  );
   await expect.element(page.getByText("Details for thread-b")).not.toBeInTheDocument();
 
   await act(() => useRightPanelStore.getState().setThreadPanelPopoverOpen(threadB, true));
   const dialog = page.getByRole("dialog");
   await expect.element(dialog.getByText("Details for thread-b")).toBeVisible();
+  await vi.waitFor(() => {
+    const bounds = dialog.element().getBoundingClientRect();
+    expect(bounds.height).toBeLessThanOrEqual(600 - fixture.anchor.current.offsetHeight);
+    expect(bounds.bottom).toBeLessThanOrEqual(600);
+  });
   await userEvent.tab();
   await userEvent.tab();
   expect(dialog.element().contains(document.activeElement)).toBe(true);
