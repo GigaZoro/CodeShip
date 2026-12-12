@@ -1682,6 +1682,21 @@ export const OrchestratorMcpListScheduledTasksResult = Schema.Struct({
 export type OrchestratorMcpListScheduledTasksResult =
   typeof OrchestratorMcpListScheduledTasksResult.Type;
 
+/** A linked machine can check one shared schedule without receiving its prompt or run details. */
+export const OrchestratorMcpSharedTaskActivityInput = Schema.Struct({
+  scheduledTaskId: ScheduledTaskId,
+});
+export const OrchestratorMcpSharedTaskActivityResult = Schema.Struct({
+  activity: Schema.NullOr(
+    Schema.Struct({
+      lastRunAt: Schema.NullOr(IsoDateTime),
+      lastSkippedAt: Schema.NullOr(IsoDateTime),
+    }),
+  ),
+});
+export type OrchestratorMcpSharedTaskActivityResult =
+  typeof OrchestratorMcpSharedTaskActivityResult.Type;
+
 /** For a linked machine: the shared tasks it may hold, so it can pull newer copies with no client open. */
 export const OrchestratorMcpSharedScheduledTasksInput = Schema.Struct({
   forEnvironmentId: EnvironmentId,

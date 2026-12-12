@@ -1,5 +1,6 @@
 import { AuthMcpClientAccess, AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpSharedTaskActivityResult } from "@t3tools/contracts/orchestratorMcp";
 import {
   LINKED_ENVIRONMENTS_SETTINGS_PATH,
   PEER_LINK_AGENTS_ONLY_NOTE,
@@ -398,6 +399,82 @@ const environmentListCommand = Command.make("list", { ...authLocationFlags, json
   ),
 );
 
+// A cached list can be several minutes old. A deadline needs a fresh response from the peer,
+// and a peer that did not answer is different from one that answered with no matching task.
+const readTaskActivity = Effect.fn("environment.readTaskActivity")(function* (
+  scheduledTaskId: string,
+  peers: ReadonlyArray<string>,
+) {
+  const client = yield* PeerMcpClient.PeerMcpClient;
+  return yield* Effect.forEach(
+    [...new Set(peers)],
+    (id) =>
+      Effect.gen(function* () {
+        const environmentId = EnvironmentId.make(id);
+        const unavailable = { environmentId, status: "unavailable" };
+        const result = yield* client
+          .call({
+            environmentId,
+            // Older peers are unavailable. Listing tasks as a fallback would return prompt text.
+            tool: "t3_shared_task_activity",
+            arguments: { scheduledTaskId },
+            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+            success: OrchestratorMcpSharedTaskActivityResult,
+            maxResultBytes: 8192,
+          })
+          .pipe(
+            Effect.timeoutOption("8 seconds"),
+            Effect.orElseSucceed(() => Option.none()),
+          );
+        if (Option.isNone(result)) return unavailable;
+        const { activity } = result.value;
+        if (activity === null) return { environmentId, status: "missing" };
+        return {
+          environmentId,
+          status: "ok",
+          lastRunAt: activity.lastRunAt,
+          lastSkippedAt: activity.lastSkippedAt,
+        };
+      }),
+    { concurrency: 4 },
+  );
+});
+
+const environmentTaskStatusCommand = Command.make("task-status", {
+  ...authLocationFlags,
+  task: Argument.String("task-id").pipe(Argument.withDescription("The shared scheduled task ID.")),
+  peers: Flag.String("peer").pipe(
+    Flag.withDescription("Linked environment ID to query. Repeat for more."),
+    Flag.atLeast(1),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Read the latest run and skip times of one shared task on each named machine as JSON.",
+  ),
+  Command.withHandler((flags) =>
+    runWithPeerLinks(
+      flags,
+      (links) =>
+        Effect.gen(function* () {
+          if (!(yield* links.enabled))
+            return yield* new EnvironmentLinkUsageError({
+              detail: PeerLinks.LINKED_ENVIRONMENTS_OFF,
+            });
+          return yield* readTaskActivity(flags.task, flags.peers).pipe(
+            Effect.provide(
+              PeerMcpClient.layer.pipe(
+                Layer.provide(Layer.succeed(PeerLinks.PeerLinks, links)),
+                Layer.provide(FetchHttpClient.layer),
+              ),
+            ),
+            Effect.flatMap((rows) => Console.log(JSON.stringify(rows))),
+          );
+        }),
+      { quietLogs: true },
+    ),
+  ),
+);
+
 const environmentUnlinkCommand = Command.make("unlink", {
   ...authLocationFlags,
   environmentId: Argument.String("environment-id").pipe(
@@ -430,6 +507,7 @@ export const environmentCommand = Command.make("environment").pipe(
   Command.withSubcommands([
     environmentLinkCommand,
     environmentListCommand,
+    environmentTaskStatusCommand,
     environmentUnlinkCommand,
   ]),
 );

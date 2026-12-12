@@ -211,6 +211,7 @@ it.effect("only request_secret and send_to_user ask Claude Code to load them up 
 // needs the agent-context-increase label. Lower the values when the text shrinks.
 // Only another environment's peer link sees these, never an agent.
 const PEER_LINK_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "t3_shared_task_activity",
   "t3_shared_scheduled_tasks",
   "t3_claim_scheduled_task_occurrence",
   "t3_shared_settings",

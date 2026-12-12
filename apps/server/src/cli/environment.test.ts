@@ -1,5 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - CLI integration exercises the filesystem boundary.
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import {
+  OrchestratorMcpFailure,
+  OrchestratorMcpSharedTaskActivityInput,
+  OrchestratorMcpSharedTaskActivityResult,
+} from "@t3tools/contracts/orchestratorMcp";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { PEER_LINK_AGENTS_ONLY_NOTE } from "@t3tools/contracts/peerLink";
 import * as NodePath from "node:path";
@@ -19,6 +25,10 @@ import { Command } from "effect/cli";
 import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 
 import * as DateTime from "effect/DateTime";
 
@@ -146,6 +156,111 @@ it.effect("links a file of environments, reports each line, and fails when one d
       expect(redacted).not.toMatch(/alice|hunter2|s3cret/);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect(
+  "reads current shared task activity from only the named peers without printing their prompts",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "task-activity-" });
+        const { settingsPath } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+        yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({ linkedEnvironmentsEnabled: true }),
+        );
+        const toolkit = Toolkit.make(
+          Tool.make("t3_shared_task_activity", {
+            description: "Return one shared task's activity.",
+            parameters: OrchestratorMcpSharedTaskActivityInput,
+            success: OrchestratorMcpSharedTaskActivityResult,
+            failure: OrchestratorMcpFailure,
+            dependencies: [
+              McpInvocationContext.McpInvocationContext,
+              ThreadManagement.ThreadManagementService,
+            ],
+          }).annotate(McpSchema.EnabledWhen, McpInvocationContext.visibleToPeerLinks),
+        );
+        const inputs: unknown[] = [];
+        const stamp = "2026-12-12T06:38:32.510Z";
+        const handlers = McpToolAccess.toLayer(toolkit, {
+          t3_shared_task_activity: McpToolAccess.reads((input) => {
+            inputs.push(input);
+            if (input.scheduledTaskId === "refused") {
+              return Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: "private diagnostic",
+                }),
+              );
+            }
+            return Effect.succeed({
+              activity:
+                input.scheduledTaskId === "shared-task"
+                  ? { lastRunAt: null, lastSkippedAt: stamp }
+                  : null,
+            });
+          }),
+        });
+        const http = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+        const peer = yield* servePeer(
+          descriptorOf("peer-one", "Peer"),
+          McpHttpServer.toolkitRegistration(toolkit, handlers),
+        ).pipe(Effect.provideContext(http));
+        const code = yield* peer.auth.issuePairingCredential({
+          access: "auto",
+          purpose: "peer-link",
+        });
+        yield* runCli([
+          "environment",
+          "link",
+          peer.url,
+          "--access",
+          "auto",
+          "--pairing-code",
+          code.credential,
+          "--base-dir",
+          baseDir,
+        ]);
+        const check = (task: string) =>
+          Effect.gen(function* () {
+            const start = (yield* TestConsole.logLines).length;
+            yield* runCli([
+              "environment",
+              "task-status",
+              task,
+              "--peer",
+              "peer-one",
+              "--peer",
+              "unlinked",
+              "--base-dir",
+              baseDir,
+            ]);
+            const lines = (yield* TestConsole.logLines).slice(start);
+            expect(lines).toHaveLength(1);
+            return JSON.parse(String(lines[0]));
+          });
+        expect(yield* check("shared-task")).toEqual([
+          { environmentId: "peer-one", status: "ok", lastRunAt: null, lastSkippedAt: stamp },
+          { environmentId: "unlinked", status: "unavailable" },
+        ]);
+        expect(yield* check("missing")).toEqual([
+          { environmentId: "peer-one", status: "missing" },
+          { environmentId: "unlinked", status: "unavailable" },
+        ]);
+        expect(yield* check("refused")).toEqual([
+          { environmentId: "peer-one", status: "unavailable" },
+          { environmentId: "unlinked", status: "unavailable" },
+        ]);
+        expect(inputs).toEqual([
+          { scheduledTaskId: "shared-task" },
+          { scheduledTaskId: "missing" },
+          { scheduledTaskId: "refused" },
+        ]);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
 
 const expiresAt = DateTime.makeUnsafe("2027-01-01T00:00:00.000Z");

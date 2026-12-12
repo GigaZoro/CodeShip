@@ -45,6 +45,8 @@ import {
   OrchestratorMcpFleetPausesResult,
   OrchestratorMcpSharedScheduledTasksInput,
   OrchestratorMcpSharedScheduledTasksResult,
+  OrchestratorMcpSharedTaskActivityInput,
+  OrchestratorMcpSharedTaskActivityResult,
   OrchestratorMcpSharedSettingsResult,
   OrchestratorMcpSaveScheduledTaskInput,
   OrchestratorMcpScheduleTaskResult,
@@ -100,8 +102,8 @@ const linkingDependencies = [
 const linkBackDependencies = [...dependencies, PeerLinkBack.PeerLinkBack];
 /** Serving the settings shared with other machines. */
 const sharedSettingsDependencies = [...dependencies, SharedSettings.SharedSettings];
-/** Holding a fleet pause on this machine's own scheduler. */
-const fleetPauseHoldDependencies = [...dependencies, ScheduledTaskService.ScheduledTaskService];
+/** Access to this machine's own scheduler. */
+const schedulerDependencies = [...dependencies, ScheduledTaskService.ScheduledTaskService];
 /** A send there may record a follow-up to a remote task. */
 const sendDependencies = [...dependencies, RemoteDelegation.RemoteDelegation];
 const threadMetadataDependencies = [
@@ -260,6 +262,20 @@ const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const SharedTaskActivityTool = Tool.make("t3_shared_task_activity", {
+  description: "For a linked machine, read one shared task's latest run and no-work skip times.",
+  parameters: OrchestratorMcpSharedTaskActivityInput,
+  success: OrchestratorMcpSharedTaskActivityResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: schedulerDependencies,
+})
+  .annotate(Tool.Title, "Check shared task activity")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.visibleToPeerLinks);
+
 const SharedScheduledTasksTool = Tool.make("t3_shared_scheduled_tasks", {
   description:
     "For a linked machine: this environment's shared scheduled tasks it may hold, with deletions and machine orders.",
@@ -326,7 +342,7 @@ const FleetPauseHoldTool = Tool.make("t3_fleet_pause_hold", {
   success: OrchestratorMcpFleetPauseHoldResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies: fleetPauseHoldDependencies,
+  dependencies: schedulerDependencies,
 })
   .annotate(Tool.Title, "Hold a fleet pause")
   .annotate(Tool.Readonly, false)
@@ -581,6 +597,7 @@ export const OrchestratorToolkit = Toolkit.make(
   ReviewAssignmentTool,
   ScheduleTaskTool,
   ListScheduledTasksTool,
+  SharedTaskActivityTool,
   SharedScheduledTasksTool,
   ClaimScheduledTaskOccurrenceTool,
   FleetPauseTool,

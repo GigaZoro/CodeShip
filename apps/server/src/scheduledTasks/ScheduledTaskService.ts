@@ -23,7 +23,10 @@ import {
   isOrchestrationV2TerminalRunStatus,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
-import type { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
+import type {
+  OrchestratorMcpSharedScheduledTasksResult,
+  OrchestratorMcpSharedTaskActivityResult,
+} from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   compareScheduledTaskSharedRevisions,
@@ -787,6 +790,9 @@ export class ScheduledTaskService extends Context.Service<
       forEnvironmentId: EnvironmentId,
       options: { readonly recordPuller: boolean; readonly supportsDrainCapExemption?: boolean },
     ) => Effect.Effect<OrchestratorMcpSharedScheduledTasksResult, ScheduledTaskError>;
+    readonly sharedActivity: (
+      id: ScheduledTaskId,
+    ) => Effect.Effect<OrchestratorMcpSharedTaskActivityResult, ScheduledTaskError>;
     /**
      * Machines a shared task in this project reaches without a link from here: those in the
      * project's machine order, and those that pulled shared tasks from here in the last 30 days.
@@ -6069,6 +6075,25 @@ export const layer = Layer.effect(
         timeZone: Effect.sync(() => DateTime.zoneToString(DateTime.zoneMakeLocal())),
       }).pipe(Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })));
 
+    // A one-minute check should read neither prompts nor run counts for unrelated tasks.
+    const sharedActivity: ScheduledTaskService["Service"]["sharedActivity"] = Effect.fn(
+      "ScheduledTaskService.sharedActivity",
+    )(function* (id) {
+      const rows = yield* sql<{ lastRunAt: string | null; lastSkippedAt: string | null }>`
+        SELECT t.last_run_at AS lastRunAt,
+          (SELECT started_at FROM scheduled_task_runs r
+            WHERE r.task_id = t.task_id AND r.skip_reason = 'no_work'
+            ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1) AS lastSkippedAt
+        FROM scheduled_tasks t JOIN scheduled_task_shared sh USING (task_id)
+        WHERE t.task_id = ${id}
+      `.pipe(
+        Effect.mapError((cause) =>
+          taskError("Could not check shared task activity.", { taskId: id, cause }),
+        ),
+      );
+      return { activity: rows[0] ?? null };
+    });
+
     const sharedCopies: ScheduledTaskService["Service"]["sharedCopies"] = Effect.fn(
       "ScheduledTaskService.sharedCopies",
     )(
@@ -8901,6 +8926,7 @@ export const layer = Layer.effect(
       delete: deleteTask,
       applyShared,
       sharedCopies,
+      sharedActivity,
       knownMachineIds,
       claimOccurrence,
       deleteForThread,

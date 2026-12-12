@@ -515,6 +515,10 @@ Paste one only for an address you trust: the code is sent there.
   list (bottom-left of the sidebar). A linked machine that is missing there is
   marked in **Linked environments**; choose **Add to this app** (one click for a
   machine on your T3 Connect account, otherwise paste a pairing code from it).
+- Run `t3 environment task-status <task-id> --peer <environment-id>` to check a shared task
+  directly. Repeat `--peer` for more machines. The JSON result has the most recent run
+  and no-work skip times. `missing` means the machine has no shared task with that ID.
+  `unavailable` means it could not answer, including when it runs an older version.
 - A link works one way: this machine's agents reach the other machine, not the reverse. To
   link both ways in one step, tick **Also let {machine} reach this machine** in the same
   dialog, or add `--both-ways` to `t3 environment link`. This machine makes the pairing code

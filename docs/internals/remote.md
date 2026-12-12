@@ -202,6 +202,11 @@ task may leave out any machine that pulled from here in the last 30 days or is i
 machine order. Any reader may call the tool, so only a peer link whose own environment is the one
 it asks for is recorded; otherwise anyone could add a machine that a task may then exclude.
 
+The peer-only `t3_shared_task_activity` lookup reads one shared task by ID.
+It returns the latest run and no-work skip timestamps. Private and missing tasks
+give the same empty answer. If the peer lacks this lookup, the CLI reports
+it as unavailable and never requests the task list.
+
 - **Highest revision wins, per task.** A machine stamps its own edits with
   `max(now, previous + 1 ms)` and its id, and keeps a stamp it receives as-is,
   so every machine settles on the same copy even with skewed clocks.

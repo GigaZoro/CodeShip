@@ -240,6 +240,31 @@ const taskOf = (
     .list()
     .pipe(Effect.map(({ tasks }) => tasks.find((task) => task.id === (id as ScheduledTaskId))));
 
+it.effect("only shared task activity crosses a peer link, including normal skips", () =>
+  withService((service, sql) =>
+    Effect.gen(function* () {
+      const { task } = yield* service.upsert(
+        upsertInput({ enabled: false }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const at = "2026-09-09T11:58:00.000Z";
+      const skipped = "2026-09-09T11:59:00.000Z";
+      expect(yield* service.sharedActivity(task.id)).toEqual({
+        activity: { lastRunAt: null, lastSkippedAt: null },
+      });
+      yield* sql`UPDATE scheduled_tasks SET last_run_at=${at} WHERE task_id=${task.id}`;
+      yield* sql`INSERT INTO scheduled_task_runs
+        (run_id,task_id,trigger,scheduled_for,started_at,completed_at,outcome,skip_reason)
+        VALUES ('skip',${task.id},'scheduled',${skipped},${skipped},${skipped},'skipped','no_work')`;
+      expect(yield* service.sharedActivity(task.id)).toEqual({
+        activity: { lastRunAt: at, lastSkippedAt: skipped },
+      });
+      yield* service.upsert(upsertInput({ shared: null }), ScheduledTaskService.CHANGED_IN_APP);
+      expect(yield* service.sharedActivity(task.id)).toEqual({ activity: null });
+    }),
+  ),
+);
+
 it.effect(
   "sharing stamps a revision and the project: none for scratch, the repository otherwise",
   () =>

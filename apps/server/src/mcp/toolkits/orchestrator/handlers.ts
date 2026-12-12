@@ -190,6 +190,12 @@ const handlers = {
       return yield* service.listScheduledTasks(scope, input);
     }),
   ),
+  t3_shared_task_activity: McpToolAccess.reads(({ scheduledTaskId }) =>
+    Effect.gen(function* () {
+      const tasks = yield* ScheduledTaskService.ScheduledTaskService;
+      return yield* tasks.sharedActivity(scheduledTaskId).pipe(Effect.mapError(unavailable));
+    }),
+  ),
   t3_shared_scheduled_tasks: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
