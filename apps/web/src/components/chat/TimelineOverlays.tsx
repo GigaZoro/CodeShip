@@ -33,8 +33,8 @@ export function ScrollToEndButton(props: {
 }) {
   return (
     <div
-      className="chat-scroll-to-bottom pointer-events-none absolute z-30 flex justify-center py-1.5"
-      style={{ bottom: props.bottom }}
+      className="chat-scroll-to-bottom pointer-events-none absolute top-0 z-30 flex flex-col items-center justify-end-safe py-1.5"
+      style={{ bottom: Math.max(0, props.bottom) }}
     >
       <Button
         data-scroll-to-end="true"

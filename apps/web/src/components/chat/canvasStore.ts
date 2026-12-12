@@ -185,6 +185,12 @@ export function resolveChatCanvasModel({
     detailsCard,
     findBar,
   });
+  // The timeline and its follow controller must agree on the last unobscured pixel.
+  const frame = layout.overlapsChat ? layout.frame : null;
+  const previewInset =
+    frame && frame.y + frame.height / 2 >= container.height / 2
+      ? Math.ceil(container.height - frame.y)
+      : 0;
   const detailsCardPlacement = resolveThreadDetailsCardLayout({
     container,
     narrowestWidth: measurements.narrowestWidth ?? measurements.width,
@@ -199,6 +205,7 @@ export function resolveChatCanvasModel({
     container,
     lane,
     layout,
+    previewInset,
     detailsCardTopInset,
     preferredDetailsCard,
     detailsCardPlacement,

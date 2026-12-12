@@ -201,15 +201,6 @@ const TIMELINE_LIST_HEADER = <div className="h-3 sm:h-4" />;
 const TIMELINE_LIST_FADE_HEADER = (
   <div className="h-[var(--workspace-titlebar-scroll-fade-height)]" />
 );
-// A floating preview over the lower half of a narrow chat covers the timeline's last rows,
-// so the end must scroll them above it as it does for the composer.
-function resolveTimelineEndInset(composerInset: number, canvas: ReturnType<typeof useChatCanvas>) {
-  const frame = canvas?.layout.overlapsChat ? canvas.layout.frame : null;
-  const height = canvas?.container.height ?? 0;
-  if (!frame || frame.y + frame.height / 2 < height / 2) return composerInset;
-  return Math.max(composerInset, Math.ceil(height - frame.y));
-}
-
 function TimelineListFooter({
   composerInset,
   onGrow,
@@ -500,7 +491,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   anchorMessageId,
   onAnchorReady,
   onAnchorSizeChanged,
-  contentInsetEndAdjustment: composerInsetEnd,
+  contentInsetEndAdjustment,
   onIsAtEndChange,
   liveFollowEnabled,
   onViewportAttach,
@@ -513,7 +504,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
   pullRequests = EMPTY_PULL_REQUESTS,
 }: MessagesTimelineProps) {
   const canvas = useChatCanvas();
-  const contentInsetEndAdjustment = resolveTimelineEndInset(composerInsetEnd, canvas);
   const listIdentityKey = displayThreadKey ?? routeThreadKey;
   // Snapshot restore positions on identity changes; ongoing scroll writes must not move them.
   // Find open at the opening is part of the snapshot: opening find later
@@ -1270,9 +1260,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const measureTimelineGutter = (viewportElement: HTMLElement) => {
     const lane = viewportElement.querySelector<HTMLElement>("[data-timeline-root]");
     // ChatCanvas can shift the lane off center, so measure the gutter the minimap sits in.
-    const sideGutter = lane
-      ? lane.getBoundingClientRect().left - viewportElement.getBoundingClientRect().left
-      : 0;
+    const bounds = viewportElement.getBoundingClientRect();
+    const laneBounds = lane?.getBoundingClientRect();
+    const sideGutter = !laneBounds
+      ? 0
+      : getComputedStyle(viewportElement).direction === "rtl"
+        ? bounds.right - laneBounds.right
+        : laneBounds.left - bounds.left;
     const nextHasPersistentGutter = resolveTimelineMinimapHasPersistentGutter(sideGutter);
     setMinimapHasPersistentGutter((current) =>
       current === nextHasPersistentGutter ? current : nextHasPersistentGutter,
@@ -1500,7 +1494,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       : null;
     viewportRef.current = viewport;
     const stopPreservingReadingPosition = scrollNode
-      ? preserveReadingPosition(scrollNode, shouldPreserveReadingPosition)
+      ? preserveReadingPosition(scrollNode, shouldPreserveReadingPosition, "[data-timeline-root]")
       : undefined;
     const detachViewport = viewport ? onViewportAttach?.(viewport) : undefined;
     const stopRememberingRelease = viewport?.onFollowReleased(rememberReleasedPosition);
@@ -2014,6 +2008,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 ListFooterComponent={timelineListFooter}
               />
               <TimelineMinimap
+                bottomInset={contentInsetEndAdjustment}
                 threadDetailRef={threadDetailRef}
                 items={minimapItems}
                 promptItems={minimapPrompts}
@@ -2072,7 +2067,7 @@ const StickyCurrentPromptHeader = memo(function StickyCurrentPromptHeader({
           onClick={() => {
             onJumpToPrompt(promptRowIndex);
           }}
-          className="sticky-current-prompt-pill pointer-events-auto flex h-9 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-3 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="sticky-current-prompt-pill pointer-events-auto flex h-9 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-3 text-start text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <span
             data-sticky-current-prompt-label="true"

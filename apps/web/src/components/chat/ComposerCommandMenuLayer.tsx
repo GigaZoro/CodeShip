@@ -4,7 +4,7 @@ import { observeResize } from "~/lib/observeResize";
 
 type ComposerCommandMenuPosition = {
   bottom: number;
-  left: number;
+  inlineStart: number;
   maxHeight: number;
   width: number;
 };
@@ -14,7 +14,10 @@ function composerCommandMenuPositionsEqual(
   b: ComposerCommandMenuPosition,
 ): boolean {
   return (
-    a.bottom === b.bottom && a.left === b.left && a.maxHeight === b.maxHeight && a.width === b.width
+    a.bottom === b.bottom &&
+    a.inlineStart === b.inlineStart &&
+    a.maxHeight === b.maxHeight &&
+    a.width === b.width
   );
 }
 
@@ -51,9 +54,12 @@ export function ComposerCommandMenuLayer(props: {
       const drawerInsetRem = Number.parseFloat(
         window.getComputedStyle(form ?? anchor).getPropertyValue("--chat-composer-drawer-inset"),
       );
-      const drawerInset = drawerInsetRem * rootFontSizePx;
+      const drawerInset = Number.isFinite(drawerInsetRem) ? drawerInsetRem * rootFontSizePx : 0;
       const width = rect.width - drawerInset * 2;
-      if (width <= 0) {
+      if (
+        width <= 0 ||
+        ![width, rect.left, rect.right, rect.top, rootFontSizePx].every(Number.isFinite)
+      ) {
         setPosition(null);
         return;
       }
@@ -65,7 +71,10 @@ export function ComposerCommandMenuLayer(props: {
       const next = {
         // With too little room above, the menu slides down over the composer instead of past the window top.
         bottom: canOverflowTop ? bottom : Math.min(bottom, window.innerHeight - maxHeight),
-        left: rect.left + drawerInset,
+        inlineStart:
+          (getComputedStyle(document.body).direction === "rtl"
+            ? window.innerWidth - rect.right
+            : rect.left) + drawerInset,
         maxHeight,
         width,
       };
@@ -95,11 +104,11 @@ export function ComposerCommandMenuLayer(props: {
 
   return createPortal(
     <div
-      className="pointer-events-auto fixed z-40 flex flex-col"
+      className="pointer-events-none fixed z-40 flex flex-col [&_[data-composer-banner-surface]>*]:pointer-events-auto"
       data-composer-drawer-layer="true"
       style={{
         bottom: position.bottom,
-        left: position.left,
+        insetInlineStart: position.inlineStart,
         maxHeight: position.maxHeight,
         width: position.width,
       }}
