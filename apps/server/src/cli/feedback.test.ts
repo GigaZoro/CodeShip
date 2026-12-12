@@ -1,3 +1,6 @@
+// The command tree is assembled through binCli, one import beyond the changed-test selector.
+// @test-input ./**/*.ts
+// @test-input ../failures/{cli,receipts}.ts
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
