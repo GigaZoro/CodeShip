@@ -1669,12 +1669,38 @@ function threadMovedOnFrom(run: OrchestrationV2Run, runs: ReadonlyArray<Orchestr
 function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): OrchestrationV2Run {
   const {
     queueHeldByFailure: _byFailure,
+    queueReleasedForFailure: release,
     queueHeldByRestart: _byRestart,
     queueHeldByUpdateDrain: _byDrain,
     queueHeldByRepoCap: _byRepoCap,
     ...rest
   } = run;
-  return { ...rest, queueHeld };
+  return {
+    ...rest,
+    queueHeld,
+    ...(!queueHeld && release ? { queueReleasedForFailure: release } : {}),
+  };
+}
+
+// Stop can replace a failure hold. A person's release acknowledges the latest
+// failure even then, but never a later failure of the same retried run.
+function releaseQueueByUser(
+  run: OrchestrationV2Run,
+  latest: OrchestrationV2Run | null | undefined,
+  draining: boolean,
+): OrchestrationV2Run {
+  return {
+    ...withQueueHold(run, false),
+    ...(latest?.status === "failed"
+      ? {
+          queueReleasedForFailure: {
+            runId: latest.id,
+            completedAtMs: latest.completedAt?.epochMilliseconds ?? null,
+          },
+        }
+      : {}),
+    ...(draining ? { queueHeldByUpdateDrain: true } : {}),
+  };
 }
 
 function withFailureQueueHold(run: OrchestrationV2Run, owner: RunId | undefined) {
@@ -3833,7 +3859,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const providerFailed =
           options?.userStarted !== true &&
           failure !== null &&
-          originalRun.queueReleasedForFailure !== failedRun?.id &&
+          !(
+            originalRun.queueReleasedForFailure &&
+            originalRun.queueReleasedForFailure.runId === failedRun?.id &&
+            originalRun.queueReleasedForFailure.completedAtMs ===
+              (failedRun.completedAt?.epochMilliseconds ?? null)
+          ) &&
           failure.class !== "validation_error" &&
           failure.class !== "usage_limit" &&
           failedRun?.providerInstanceId === originalRun.providerInstanceId;
@@ -3954,7 +3985,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               candidate.latestRunId === failedRun.id && !candidate.latestRunStopRequested,
           )
         )
-          return;
+          // A zero-work refusal can age out of recovery without a thread event.
+          return options?.admitRepoCapRun ? undefined : ("quota-blocked" as const);
         let nextRun = originalRun;
         // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
         // Buffered notifications and linked seats belong to their original provider.
@@ -11196,9 +11228,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: held.id,
         providerInstanceId: held.providerInstanceId,
         occurredAt: nowForQueue,
-        payload: updateDraining
-          ? { ...withQueueHold(held, false), queueHeldByUpdateDrain: true }
-          : withQueueHold(held, false),
+        payload: releaseQueueByUser(held, latestRun, updateDraining),
       });
     }
     if (shouldQueue) {
@@ -11494,8 +11524,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerInstanceId: queued.providerInstanceId,
             occurredAt: now,
             payload: {
-              ...queued,
-              ...(heldRunsToRelease.includes(queued) ? { queueHeld: false } : {}),
+              ...(heldRunsToRelease.includes(queued)
+                ? releaseQueueByUser(queued, latestRun, updateDraining)
+                : queued),
               queuePosition: (queued.queuePosition ?? queued.ordinal) + 1,
             },
           });
@@ -17591,6 +17622,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const draining = yield* isUpdateDraining;
     const emitEvent = emit(events, command);
     for (const run of runs) {
+      if (run.status === "queued" && run.queueReleasedForFailure?.runId === command.runId) {
+        const { queueReleasedForFailure: _release, ...rest } = run;
+        yield* emitEvent({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: rest,
+        });
+        continue;
+      }
       // The repo-cap queue alone starts a send held by the cap; a failed run's retry is not a slot.
       if (
         run.status !== "queued" ||
@@ -21311,15 +21354,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ...queuedRunsInDeliveryOrder(projection).filter((run) => run.id !== selectedRun.id),
               ]
             : undefined;
+        const latestFailure = latestExecutedRun(projection.runs);
         for (const run of queued) {
           const position = sendNowOrder?.findIndex((other) => other.id === run.id);
-          const unheld = {
-            ...withQueueHold(run, false),
-            ...(run.queueHeldByFailure === undefined
-              ? {}
-              : { queueReleasedForFailure: run.queueHeldByFailure }),
-            ...(draining ? { queueHeldByUpdateDrain: true } : {}),
-          };
+          const unheld = releaseQueueByUser(run, latestFailure, draining);
           yield* emit(
             events,
             command,

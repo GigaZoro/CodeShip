@@ -770,7 +770,9 @@ or one a rejected login stopped after its agent started working, when the provid
 supports native continuation; otherwise send a message to continue. Do this when
 the provider reports no reset time, because nothing continues the turn on its own.
 Queued messages stay saved while the limit blocks the thread. They run after
-the continuation finishes.
+the continuation finishes. If a turn did some work and the provider gave no
+reset time, there is no automatic continuation. With account switching enabled,
+queued messages can start on another available account.
 
 When the provider reports a reset time, choose **Resume at reset** to schedule a
 continuation. You can cancel it from the thread. When the limit holds only one model,

@@ -1795,6 +1795,14 @@ for (const scenario of [
   "cancel-before-reset",
   "resumed-after-failure",
   "null-reset-after-work",
+  "message-after-failure",
+  "stop-then-resume",
+  "stop-then-message",
+  "send-now-after-failure",
+  "stop-then-send-now",
+  "null-reset-six-hours",
+  "null-reset-after-work-six-hours",
+  "released-run-fails-again",
 ] as const) {
   const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
   const queueRouting = accountRoutingLayer.pipe(
@@ -1872,11 +1880,16 @@ for (const scenario of [
         assert.isDefined(queued);
         const now = yield* DateTime.now;
         // Exhaustion happens after enqueue. The thread-local case precedes its global record.
+        const manualRelease =
+          scenario.endsWith("-after-failure") ||
+          scenario.startsWith("stop-then-") ||
+          scenario === "released-run-fails-again";
         const refusedAt = DateTime.formatIso(now);
         if (
           scenario !== "thread-limit" &&
           scenario !== "owed-continuation" &&
-          scenario !== "null-reset-after-work"
+          !scenario.startsWith("null-reset-after-work") &&
+          scenario !== "null-reset-six-hours"
         ) {
           recordedLimits.set(modelSelection.instanceId, [
             { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })) },
@@ -1894,7 +1907,7 @@ for (const scenario of [
         ) {
           recordedLimits.set(alternateInstanceId, [{ refusedAt, resetAt: null }]);
         }
-        if (scenario === "resumed-after-failure")
+        if (manualRelease)
           recordedLimits.set(alternateInstanceId, [
             { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 5 })) },
           ]);
@@ -2002,13 +2015,12 @@ for (const scenario of [
           });
         } else {
           const failureClass =
-            scenario.startsWith("provider-failure") || scenario === "resumed-after-failure"
+            scenario.startsWith("provider-failure") || manualRelease
               ? "provider_error"
               : "usage_limit";
-          const resetAt =
-            scenario === "null-reset-after-work"
-              ? null
-              : DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+          const resetAt = scenario.startsWith("null-reset")
+            ? null
+            : DateTime.formatIso(DateTime.add(now, { hours: 1 }));
           yield* eventSink.write({
             events: [
               {
@@ -2063,7 +2075,7 @@ for (const scenario of [
               limitRecovery: { runId: active.id, resetAt: resetAt!, autoResume: false },
             });
           }
-          if (scenario === "null-reset-after-work")
+          if (scenario.startsWith("null-reset-after-work"))
             yield* eventSink.write({
               events: [
                 {
@@ -2096,20 +2108,85 @@ for (const scenario of [
                 },
               ],
             });
-          yield* orchestrator.resumeQueuedRuns;
-          if (scenario === "resumed-after-failure") {
+          if (!scenario.endsWith("six-hours")) yield* orchestrator.resumeQueuedRuns;
+          if (
+            scenario === "null-reset-six-hours" ||
+            scenario === "null-reset-after-work-six-hours"
+          ) {
+            recordedLimits.set(alternateInstanceId, [
+              { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { hours: 6 })) },
+            ]);
+            yield* orchestrator.resumeQueuedRuns;
+            yield* TestClock.adjust("7 hours");
+          } else if (manualRelease) {
             const readQueued = Effect.map(orchestrator.getThreadProjection(threadId), (view) =>
               view.runs.find((item) => item.id === queued.id),
             );
             assert.equal((yield* readQueued)?.queueHeldByFailure, active.id);
-            yield* orchestrator.dispatch({
-              type: "queue.resume",
-              commandId: CommandId.make(`${threadId}:resume`),
-              threadId,
-            });
-            const resumed = yield* readQueued;
-            assert.equal(resumed?.status, "queued");
-            assert.notEqual(resumed?.queueHeld, true);
+            if (scenario.startsWith("stop-then-"))
+              yield* orchestrator.dispatch({
+                type: "thread.stop",
+                commandId: CommandId.make(`${threadId}:stop`),
+                threadId,
+              });
+            if (scenario.includes("send-now"))
+              yield* orchestrator.dispatch({
+                type: "queued-run.start",
+                commandId: CommandId.make(`${threadId}:start`),
+                threadId,
+                runId: queued.id,
+              });
+            else if (!scenario.includes("message"))
+              yield* orchestrator.dispatch({
+                type: "queue.resume",
+                commandId: CommandId.make(`${threadId}:resume`),
+                threadId,
+              });
+            else
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`${threadId}:typed`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:typed`),
+                text: "Go on",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                modelSelection,
+                dispatchMode: { type: "start_immediately" },
+              });
+            const released = yield* readQueued;
+            assert.equal(released?.status, "queued");
+            assert.notEqual(released?.queueHeld, true, "released by the person");
+            yield* orchestrator.resumeQueuedRuns;
+            if (scenario === "released-run-fails-again") {
+              const later = DateTime.add(now, { minutes: 1 });
+              yield* TestClock.adjust("1 minute");
+              for (const status of ["starting", "failed"] as const)
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`${threadId}:again:${status}`),
+                      type: "run.updated",
+                      threadId,
+                      runId: active.id,
+                      providerInstanceId: active.providerInstanceId,
+                      occurredAt: later,
+                      ...(status === "starting" ? { reopensTerminalRun: true as const } : {}),
+                      payload: {
+                        ...active,
+                        status,
+                        startedAt: later,
+                        completedAt: status === "failed" ? later : null,
+                      },
+                    },
+                  ],
+                });
+              yield* TestClock.adjust("5 minutes");
+              const again = yield* readQueued;
+              assert.equal(again?.queueHeld, true, "the second failure holds the queue");
+              return;
+            }
             yield* TestClock.adjust("5 minutes");
           } else if (scenario === "null-reset-after-work") {
             const store = yield* ProjectionStore.ProjectionStoreV2;

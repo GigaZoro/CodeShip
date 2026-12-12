@@ -1132,8 +1132,10 @@ export const OrchestrationV2Run = Schema.Struct({
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
   queueHeldByFailure: Schema.optional(RunId),
-  /** A manual release survives quota retries and restarts until another run fails. */
-  queueReleasedForFailure: Schema.optional(RunId),
+  /** A manual release survives quota retries and restarts until a new attempt or failure. */
+  queueReleasedForFailure: Schema.optional(
+    Schema.Struct({ runId: RunId, completedAtMs: Schema.NullOr(NonNegativeInt) }),
+  ),
   /** Held by a restart, not a person: the thread's next completed run releases it. */
   queueHeldByRestart: Schema.optional(Schema.Boolean),
   /** Held by an update drain, not a person: released when drain clears or right after restart. */
