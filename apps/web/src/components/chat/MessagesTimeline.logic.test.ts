@@ -161,6 +161,22 @@ describe("resolveAssistantMessageCopyState", () => {
 });
 
 describe("deriveMessagesTimelineRows", () => {
+  it("omits the thinking slot until setup or compaction ends", () => {
+    const input = {
+      timelineEntries: [],
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      isWorking: true,
+    };
+    for (const activity of [{ isPreparingWorktree: true }, { isCompacting: true }]) {
+      const pending = deriveMessagesTimelineRowsWithState({ ...input, ...activity }, null);
+      expect(pending.rows.map((row) => row.kind)).not.toContain("thinking");
+      expect(
+        deriveMessagesTimelineRowsWithState(input, pending).rows.map((row) => row.kind),
+      ).toContain("thinking");
+    }
+  });
+
   it.each([
     ["html-render", "reply-run", true],
     ["mcp-app", "reply-run", true],
