@@ -3,15 +3,15 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { environmentThreadDetails } from "../../state/threads";
 import {
-  isBackgroundCommand,
   subagentGroupSummary,
   summarizeSubagentStatuses,
+  taskGroupKind,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { memo, use, useState } from "react";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, ListTodoIcon, TerminalIcon, UsersIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { Collapsible, CollapsibleTrigger, CollapsiblePanel } from "../ui/collapsible";
-import { EnvironmentSubagentAvatar, SubagentElapsed, V2LifecycleRow } from "./V2LifecycleRow";
+import { SubagentElapsed, V2LifecycleRow } from "./V2LifecycleRow";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
 import { LinkRequestCard } from "./LinkRequestCard";
 import { SecretRequestCard } from "./SecretRequestCard";
@@ -62,6 +62,12 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   );
 }
 
+const TASK_GROUP_ICONS = {
+  agents: UsersIcon,
+  commands: TerminalIcon,
+  tasks: ListTodoIcon,
+} as const;
+
 const V2SubagentGroup = memo(function V2SubagentGroup({
   row,
 }: {
@@ -96,6 +102,7 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
     };
   });
   const summary = subagentGroupSummary(agents);
+  const GroupIcon = TASK_GROUP_ICONS[taskGroupKind(agents)];
   const statusSummary = summarizeSubagentStatuses(agents.map(({ status }) => status));
   const toggleExpanded = (open: boolean) => {
     ctx.onToggleWorkEntry(row.id, expanded);
@@ -106,34 +113,19 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
   return (
     <WorkLogBlock continues={row.continuesWorkLog}>
       <Collapsible open={expanded} onOpenChange={toggleExpanded} data-subagent-group>
-        {/* pr-3.25 matches the panel border, padding, and row inset so the times line up. */}
+        {/* pe-3.25 matches the panel border, padding, and row inset so the times line up. */}
         <CollapsibleTrigger
           aria-label={summary.label}
           aria-description={statusSummary}
           className={cn(
-            "flex w-full min-w-0 items-center gap-2.5 py-2 pr-3.25 text-left transition-opacity hover:opacity-100",
+            "flex w-full min-w-0 items-center gap-1.5 py-2 ps-0.5 pe-3.25 text-start transition-opacity hover:opacity-100",
             expanded || summary.active
               ? "text-foreground opacity-100"
               : "text-muted-foreground opacity-55",
           )}
         >
-          <span className="flex shrink-0 items-center -space-x-1.5" aria-hidden>
-            {agents.slice(0, 3).map(({ item, status, ...task }) => (
-              <EnvironmentSubagentAvatar
-                key={item.id}
-                isCommand={isBackgroundCommand(task)}
-                environmentId={ctx.activeThreadEnvironmentId}
-                providerInstanceId={item.providerInstanceId}
-                driver={item.driver}
-                remote={item.remoteChild}
-                status={agents.length === 1 ? status : undefined}
-              />
-            ))}
-            {agents.length > 3 ? (
-              <span className="relative inline-flex size-6 items-center justify-center rounded-full bg-muted text-3xs font-medium text-muted-foreground ring-2 ring-background">
-                +{agents.length - 3}
-              </span>
-            ) : null}
+          <span className="flex size-6 shrink-0 items-center justify-center" aria-hidden>
+            <GroupIcon className="size-4" />
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-xs font-semibold">{summary.label}</span>
@@ -152,7 +144,7 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
           <ChevronDownIcon
             aria-hidden
             className={cn(
-              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              "size-4 shrink-0 text-muted-foreground transition-transform",
               expanded && "rotate-180",
             )}
           />

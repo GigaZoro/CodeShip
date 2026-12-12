@@ -416,6 +416,13 @@ describe("MessagesTimeline work rows", () => {
     await vi.waitFor(() => expect(peeks()[0]?.textContent).toContain("PEEK_TAIL_LINE"));
     expect(peeks()).toHaveLength(1);
     expect(liveRow()?.contains(peeks()[0]!)).toBe(true);
+    const peekIndent = () => {
+      const peek = peeks()[0]!;
+      const parent = peek.closest("[data-work-entry-id], [data-timeline-row-id]")!;
+      return peek.getBoundingClientRect().left - parent.getBoundingClientRect().left;
+    };
+    const rail = 2 * parseFloat(getComputedStyle(document.documentElement).fontSize);
+    expect.soft(peekIndent()).toBe(rail);
 
     // Expanded, the group lists the command itself, which carries the one peek instead.
     await screen.getByRole("button", { name: /Running command/ }).click();
@@ -423,6 +430,8 @@ describe("MessagesTimeline work rows", () => {
       expect(liveRow()?.querySelector("[data-command-output-peek]")).toBeNull(),
     );
     expect(peeks()).toHaveLength(1);
+
+    expect(peekIndent()).toBe(rail);
 
     // An interrupted run can leave its command marked in progress while a new send is pending.
     await screen.rerender(
@@ -767,6 +776,10 @@ describe("MessagesTimeline work rows", () => {
     ]);
     const line = document.querySelector<HTMLElement>('[data-failure-summary="tool-failed"]');
     expect(line?.getAttribute("aria-live")).toBe("polite");
+    const row = line!.closest("[data-work-entry-id]")!;
+    expect(line!.getBoundingClientRect().left - row.getBoundingClientRect().left).toBe(
+      2 * parseFloat(getComputedStyle(document.documentElement).fontSize),
+    );
     expect(line?.textContent).toBe("FAIL src/a.test.ts > adds");
     await click(screen.button(/vp test/));
     expect(line?.textContent).toBe("");
@@ -3249,6 +3262,9 @@ it("renders automatic compaction as one live divider that finishes with its reas
     .toBeVisible();
   expect(container.querySelectorAll('[role="separator"]')).toHaveLength(1);
   expect(container.textContent).not.toContain("Compacting before");
+  const arrow = screen.getByRole("separator").element().querySelectorAll("svg")[1]!;
+  container.dir = "rtl";
+  expect(getComputedStyle(arrow).rotate).toBe("180deg");
 });
 
 it("shows an approval's characters that a screen would not draw, and the beginning and end of one too long to show", async () => {

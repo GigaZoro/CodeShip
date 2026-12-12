@@ -131,7 +131,7 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
 import { type FoldFinishedWork, type TimestampFormat } from "@t3tools/contracts/settings";
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
-import { TimelineSystemDivider } from "./TimelineSystemDivider";
+import { TimelineDivider, TimelineSystemDivider } from "./TimelineSystemDivider";
 
 import { forwardWheelToTimeline } from "./timelineMinimapWheel";
 import { createTimelineMinimapPositionStore, TimelineMinimap } from "./TimelineMinimap";
@@ -837,6 +837,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     expandedWorkGroupIds,
     foldFinishedWork,
     isWorking,
+    isPreparingWorktree,
+    isCompacting,
     runlessWorkActive,
     activeTurnStartedAt,
     turnDiffSummaries,
@@ -2081,13 +2083,13 @@ function TimelineHistoryControl(props: MessagesTimelineHistoryControls) {
             disabled={props.loading}
             aria-label={t("Load earlier turns")}
             onClick={() => props.onLoadEarlier()}
-            className="flex w-full cursor-pointer items-center gap-3 py-1.5 text-muted-foreground text-xs hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default"
+            className="group w-full cursor-pointer focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default"
           >
-            <span aria-hidden="true" className="h-px flex-1 bg-border/70" />
-            <span className="shrink-0">
-              {props.loading ? t("Loading earlier turns…") : t("Load earlier turns")}
-            </span>
-            <span aria-hidden="true" className="h-px flex-1 bg-border/70" />
+            <TimelineDivider>
+              <span className="shrink-0 group-hover:text-foreground">
+                {props.loading ? t("Loading earlier turns…") : t("Load earlier turns")}
+              </span>
+            </TimelineDivider>
           </button>
         ) : null}
         {props.error !== null ? (
@@ -2309,11 +2311,15 @@ function ContextCompactionTimelineRow({
             ? tx("{title} {before} {arrow} {after} tokens", {
                 title: row.title,
                 ...row.tokenCounts,
-                arrow: <ArrowRightIcon aria-hidden="true" className="size-3" />,
+                arrow: (
+                  <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0 rtl:rotate-180" />
+                ),
               })
             : tx("Context compacted {before} {arrow} {after} tokens", {
                 ...row.tokenCounts,
-                arrow: <ArrowRightIcon aria-hidden="true" className="size-3" />,
+                arrow: (
+                  <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0 rtl:rotate-180" />
+                ),
               })}
         </>
       ) : (
@@ -2330,20 +2336,17 @@ function ContextCompactionTimelineRow({
     <div
       role="separator"
       aria-label={row.failure ? t("{label}: {failure}", { label, failure: row.failure }) : label}
-      className={cn(
-        "mx-auto flex w-full max-w-(--chat-content-max-width) items-center gap-3 py-1 text-xs",
-        row.failed ? "text-destructive-foreground" : "text-muted-foreground",
-      )}
+      className="mx-auto w-full max-w-(--chat-content-max-width)"
     >
-      <span className={cn("h-px flex-1", row.failed ? "bg-destructive/30" : "bg-border/70")} />
-      <span
-        ref={row.active ? observeVisibleAnimation : undefined}
-        className="relative min-w-0 overflow-hidden"
-      >
-        {content}
-        {row.active ? <ActivityShimmerOverlay>{content}</ActivityShimmerOverlay> : null}
-      </span>
-      <span className={cn("h-px flex-1", row.failed ? "bg-destructive/30" : "bg-border/70")} />
+      <TimelineDivider tone={row.failed ? "danger" : "neutral"}>
+        <span
+          ref={row.active ? observeVisibleAnimation : undefined}
+          className="relative min-w-0 overflow-hidden"
+        >
+          {content}
+          {row.active ? <ActivityShimmerOverlay>{content}</ActivityShimmerOverlay> : null}
+        </span>
+      </TimelineDivider>
     </div>
   );
 }
