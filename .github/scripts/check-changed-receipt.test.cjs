@@ -54,7 +54,7 @@ const fixture = (root) => {
   execFileSync("git", ["init", "-b", "main", "work"], { cwd: root, stdio: "pipe" });
   for (const file of [
     ".vite-hooks/pre-push",
-    "apps/server/src/failures/required-operation.cjs",
+    ".github/scripts/required-operation.cjs",
     ".github/scripts/release-notes.cjs",
     ".github/scripts/git-history.cjs",
     ".github/scripts/check-changed-receipt.cjs",

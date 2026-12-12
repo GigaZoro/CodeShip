@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ResumableMigration from "../persistence/ResumableMigration.ts";
+import { recoverySchema } from "./recovery.ts";
 import { captureTurnItems, failureSchema } from "./ledger.ts";
 
 export const createLedger = Effect.gen(function* () {
@@ -10,7 +11,7 @@ export const createLedger = Effect.gen(function* () {
   yield* sql`ALTER TABLE command_runs ADD COLUMN required_operation TEXT`;
   yield* sql`ALTER TABLE scheduled_task_runs ADD COLUMN prompt_message_id TEXT`;
   yield* sql`CREATE INDEX scheduled_run_prompt ON scheduled_task_runs(prompt_message_id) WHERE prompt_message_id IS NOT NULL`;
-  for (const statement of failureSchema) yield* sql.unsafe(statement);
+  for (const statement of [...failureSchema, ...recoverySchema]) yield* sql.unsafe(statement);
 });
 
 export const backfillLedger = ResumableMigration.make({

@@ -6620,10 +6620,7 @@ if (require.main === module) {
   const finish = (code) => {
     process.exitCode = code;
     if (code !== 0 && ["land", "land-rebased"].includes(process.argv[2])) {
-      require("../../apps/server/src/failures/required-operation.cjs").reportRequiredOutcome(
-        "landing",
-        code,
-      );
+      require("./required-operation.cjs").reportRequiredOutcome("landing", code);
     }
   };
   main(process.argv.slice(2)).then(finish, (error) => {
