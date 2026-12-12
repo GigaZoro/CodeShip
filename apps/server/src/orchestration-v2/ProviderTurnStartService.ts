@@ -4497,9 +4497,10 @@ export const layer: Layer.Layer<
           sideChatHandoff !== undefined ||
           restartNote !== "" ||
           noteContinuation;
-        // Pending context turns the resume into a prompted turn, which needs no native resume.
+        // Automatic recovery also carries the manual guard to ensure the stopped run is still latest.
         if (
           manualResume &&
+          run.automaticContinuationOfRunId === undefined &&
           unsentResumeMessage === undefined &&
           session.resumeTurn === undefined &&
           !carriesPendingContext
@@ -4991,7 +4992,12 @@ export const layer: Layer.Layer<
                     !turnInput.message.attachments.some((current) => current.id === missed.id),
                 );
           // Like pending history, pending images need a prompt; native resume carries none.
-          const prompted = context !== "" || missedAttachments.length > 0;
+          const prompted =
+            context !== "" ||
+            missedAttachments.length > 0 ||
+            (turnInput.resume === true &&
+              run.automaticContinuationOfRunId !== undefined &&
+              session.resumeTurn === undefined);
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
             turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;

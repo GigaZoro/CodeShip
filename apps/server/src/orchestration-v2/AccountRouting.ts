@@ -3039,10 +3039,12 @@ export const layer = Layer.effect(
                 (input.retrying && provider.auth.status === "unknown")),
           );
           if (recheck.length > 0) {
-            yield* Effect.forEach(recheck, (provider) => observe(provider.instanceId), {
-              concurrency: 4,
-              discard: true,
-            });
+            // A candidate must not hold up ready accounts for the full turn-start probe budget.
+            yield* Effect.forEach(
+              recheck,
+              (provider) => observe(provider.instanceId).pipe(Effect.timeoutOption("8 seconds")),
+              { concurrency: 4, discard: true },
+            );
             snapshots = yield* providerRegistry.getProviders;
           }
         }

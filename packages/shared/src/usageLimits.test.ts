@@ -28,6 +28,7 @@ import {
   findLimitAccountWindow,
   elapsedShare,
   limitsFreshness,
+  meterReadingShowsRoom,
   DEFAULT_SOFT_DRAIN_5H_PERCENT,
   DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT,
   accountHeadroomPercent,
@@ -753,6 +754,40 @@ it.each([
   expect(exhaustedUsageWindow(live, now, model) !== undefined).toBe(applies);
   expect(exhaustedUsageWindow(live, now, null)).toBeUndefined();
 });
+
+it.each(["gemini-argon", "gemini-carbon"] as const)(
+  "matches %s refusals to the reported Gemini pool and respects a separate allowance",
+  (scope) => {
+    const shared = provider({
+      driver: ProviderDriverKind.make("antigravity"),
+      usageLimits: {
+        source: "antigravity-acp",
+        checkedAt: "2026-09-03T11:00:00Z",
+        windows: [
+          {
+            ...window,
+            id: "gemini-5h",
+            scope: "gemini-default",
+            observedAt: "2026-09-03T11:00:00Z",
+          },
+        ],
+      },
+    });
+    const separate = {
+      ...shared,
+      usageLimits: {
+        ...shared.usageLimits!,
+        windows: [...shared.usageLimits!.windows, { ...window, id: `${scope}-5h`, scope }],
+      },
+    };
+    expect(refusalScopeCoversModel(shared, scope, "gemini-4-neon")).toBe(true);
+    expect(refusalScopeCoversModel(shared, scope, "claude-opus-5-5")).toBe(false);
+    expect(refusalScopeCoversModel(separate, scope, "gemini-4-neon")).toBe(false);
+    expect(meterReadingShowsRoom(shared, scope, "2026-09-03T10:30:00Z")).toBe(false);
+    expect(meterReadingShowsRoom(shared, scope, "2026-09-03T09:00:00Z")).toBe(true);
+    expect(meterReadingShowsRoom(separate, scope, "2026-09-03T09:00:00Z")).toBe(false);
+  },
+);
 
 // A refusal holds, and work lifts it, only on the quota its scope names.
 it.each([

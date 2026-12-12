@@ -125,12 +125,13 @@ function unavailableAntigravityLimits(
 function groupScope(group: string): ServerProviderUsageWindow["scope"] {
   if (/^gemini(?: models)?$/i.test(group)) return "gemini-default";
   if (/^gemini(?: 4)? argon(?: models)?$/i.test(group)) return "gemini-argon";
+  if (/^gemini(?: 4)? carbon(?: models)?$/i.test(group)) return "gemini-carbon";
   if (/^claude (?:and|&) gpt(?: models)?$/i.test(group)) return "third-party";
   return "unknown";
 }
 
 /** Maps `agy usage --json` output; groups such as Gemini and Claude/GPT are metered apart. */
-function antigravityUsageOutputToLimits(
+export function antigravityUsageOutputToLimits(
   stdout: string,
   checkedAt: string,
 ): ServerProviderUsageLimits {

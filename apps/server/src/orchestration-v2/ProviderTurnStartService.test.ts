@@ -286,6 +286,7 @@ const addLiveWorktree = (workspaceRoot: string, worktreePath: string) =>
 function makeLocalCommandHarness(input: {
   readonly text: string;
   readonly manualContinuation?: boolean;
+  readonly automaticContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
   readonly nativeGoals?: boolean;
@@ -397,6 +398,9 @@ function makeLocalCommandHarness(input: {
   const messageId = MessageId.make("message-native-account-command");
   const reviewTaskId = NodeId.make("review-task");
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
+    ...(input.automaticContinuation
+      ? { automaticContinuationOfRunId: RunId.make("stopped-run") }
+      : {}),
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
     ...(input.pinnedReviewHead === undefined ? {} : { outputSchema: { type: "object" } }),
     id: runId,
@@ -4369,6 +4373,28 @@ effectIt.effect("sends new steering text when restarting a manual continuation",
     expect(harness.startTurn.mock.calls[0]?.[0].message.text).toBe("New steering instruction");
     expect(harness.startRootRun.mock.calls[0]?.[0].resume).toBe(false);
   }),
+);
+
+effectIt.effect.each([true, false])(
+  "automatic recovery prompts only providers without native resume (unsupported: %s)",
+  (nativeResumeUnsupported) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "",
+        manualContinuation: true,
+        automaticContinuation: true,
+        nativeResumeUnsupported,
+        sideChat: { contextRun: "delivered" },
+      });
+      yield* harness.start;
+      expect(harness.settledRuns).toEqual([]);
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      const turn = harness.startTurn.mock.calls[0]?.[0];
+      expect(turn?.resume === true).toBe(!nativeResumeUnsupported);
+      expect(turn?.message.text).toBe(
+        nativeResumeUnsupported ? "Continue where you left off." : "",
+      );
+    }),
 );
 
 effectIt.effect("refuses unsupported resume instead of manufacturing a user prompt", () =>

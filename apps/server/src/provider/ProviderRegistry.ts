@@ -2033,7 +2033,7 @@ export const layer = Layer.effect(
           const source = buildSnapshotSource(instance);
           const fresh = yield* source.refresh.pipe(
             Effect.flatMap((row) => correlateSnapshotWithSource(source, row)),
-            Effect.timeout("8 seconds"),
+            Effect.timeout(instance.autoStartAccountTimeoutMs ?? 8_000),
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
             ),

@@ -162,17 +162,42 @@ export function antigravityQuotaMeter(
 const isAntigravityQuotaMeter = (scope: string): scope is AntigravityQuotaMeter =>
   (ANTIGRAVITY_QUOTA_METERS as ReadonlyArray<string>).includes(scope);
 
+// ACP can report a single Gemini allowance even when the catalog lists Argon and Carbon.
+function reportedQuotaMeter(
+  provider: Pick<ServerProvider, "driver" | "usageLimits">,
+  meter: AntigravityQuotaMeter | undefined,
+) {
+  const limits = provider.usageLimits;
+  if (
+    (meter !== "gemini-argon" && meter !== "gemini-carbon") ||
+    limits?.source !== "antigravity-acp" ||
+    limits.unavailable !== undefined
+  )
+    return meter;
+  let shared = false;
+  for (const window of limits.windows) {
+    const scope = usageWindowScope(provider.driver, window);
+    if (scope === meter) return meter;
+    if (scope === "gemini-default") shared = true;
+  }
+  return shared ? "gemini-default" : meter;
+}
+
 /**
  * Whether a usage-limit refusal scoped to `scope` holds `model`, or work on `model` lifts it. An
  * Antigravity refusal names its quota meter, which a model's words cannot show.
  */
 export function refusalScopeCoversModel(
-  provider: Pick<ServerProvider, "driver" | "models"> | undefined,
+  provider: Pick<ServerProvider, "driver" | "models" | "usageLimits"> | undefined,
   scope: string,
   model: string | null | undefined,
 ): boolean {
   if (provider?.driver === "antigravity" && isAntigravityQuotaMeter(scope)) {
-    return model != null && antigravityQuotaMeter(provider.models, model) === scope;
+    return (
+      model != null &&
+      reportedQuotaMeter(provider, antigravityQuotaMeter(provider.models, model)) ===
+        reportedQuotaMeter(provider, scope)
+    );
   }
   return usageScopeCoversModel(scope, model);
 }
@@ -197,8 +222,9 @@ export function meterReadingShowsRoom(
   if (!isAntigravityQuotaMeter(scope) || provider.usageLimits?.unavailable !== undefined)
     return false;
   const readAfterMs = Date.parse(refusedAt) + METER_REFUSAL_MIN_HOLD_MS;
+  const reported = reportedQuotaMeter(provider, scope);
   const meter = (provider.usageLimits?.windows ?? []).filter(
-    (window) => usageWindowScope(provider.driver, window) === scope,
+    (window) => usageWindowScope(provider.driver, window) === reported,
   );
   return (
     meter.length > 0 &&
@@ -210,7 +236,7 @@ export function meterReadingShowsRoom(
 
 /** Whether a rate window covers a canonical model slug. Pass null for account-wide windows. */
 export function usageWindowAppliesToModel(
-  provider: Pick<ServerProvider, "driver" | "models">,
+  provider: Pick<ServerProvider, "driver" | "models" | "usageLimits">,
   window: ServerProviderUsageWindow,
   model: string | null,
 ): boolean {
@@ -238,7 +264,7 @@ export function usageWindowAppliesToModel(
     case "gemini-argon":
     case "gemini-carbon":
     case "third-party":
-      return antigravityQuotaMeter(provider.models, model) === scope;
+      return reportedQuotaMeter(provider, antigravityQuotaMeter(provider.models, model)) === scope;
     case "opencode-go":
       return model.startsWith("opencode-go/");
     case "cursor-auto":

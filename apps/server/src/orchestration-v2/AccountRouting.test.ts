@@ -3158,6 +3158,45 @@ describe("a thread whose provider has no account with room", () => {
     });
 
     it.each([
+      ["gemini-4-carbon", "gemini-carbon"],
+      ["gemini-pro-orchestrator-argon", "gemini-argon"],
+    ] as const)("uses the shared Gemini quota for %s unless separately metered", (model, scope) => {
+      const account = agAccount(agMain);
+      const weekly = {
+        id: "gemini-weekly",
+        scope: "gemini-default",
+        kind: "weekly",
+        label: "Gemini",
+        usedPercent: 100,
+        resetsAt: meterReset,
+      } as const;
+      const eligibility = (dedicated: boolean, at = nowMs) =>
+        automaticAccountEligibility(
+          {
+            ...account,
+            auth: { status: "authenticated", funding: "included" },
+            models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+            usageLimits: {
+              checkedAt: "2026-11-03T11:59:00.000Z",
+              source: "antigravity-acp",
+              windows: dedicated
+                ? [weekly, { ...weekly, id: scope + "-weekly", scope, usedPercent: 10 }]
+                : [weekly],
+            },
+          },
+          { settings: agSettings(), projectId, model, nowMs: at, recordedLimits: new Map() },
+        );
+      assert.equal(eligibility(true).kind, "eligible");
+      assert.equal(eligibility(false, Date.parse(meterReset) + 1).kind, "eligible");
+      assert.deepEqual(eligibility(false), {
+        kind: "usage_limited",
+        model,
+        onCredits: false,
+        limitedUntilMs: Date.parse(meterReset),
+      });
+    });
+
+    it.each([
       {
         meter: "third-party",
         model: "claude-opus-5-5",
@@ -4064,7 +4103,13 @@ describe("verified funding for automatic admission", () => {
           const cached = yield* routing.quotaCandidateContext({ ...request, cachedOnly: true });
           assert.deepEqual(cached.selections, []);
           assert.deepEqual(yield* Ref.get(probes), []);
-          const current = yield* routing.quotaCandidateContext(request);
+          const selection = yield* routing.quotaCandidateContext(request).pipe(Effect.forkChild);
+          yield* TestClock.adjust("8 seconds");
+          assert.isDefined(
+            selection.pollUnsafe(),
+            "a stalled probe must not block the ready account",
+          );
+          const current = yield* Fiber.join(selection);
           assert.deepEqual(current.selections, [
             {
               instanceId,
@@ -4100,7 +4145,7 @@ describe("verified funding for automatic admission", () => {
                         Effect.andThen(
                           id === instanceId
                             ? Ref.set(snapshots, [ready, signedOut]).pipe(Effect.as(ready))
-                            : Effect.succeed(null),
+                            : Effect.never,
                         ),
                       ),
                   }),

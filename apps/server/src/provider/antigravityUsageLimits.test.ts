@@ -10,7 +10,10 @@ import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
-import { makeAntigravityUsageProbe } from "./antigravityUsageLimits.ts";
+import {
+  antigravityUsageOutputToLimits,
+  makeAntigravityUsageProbe,
+} from "./antigravityUsageLimits.ts";
 
 // Recorded from `agy usage --json` 1.5.25 (descriptions trimmed).
 const USAGE_OUTPUT = {
@@ -237,6 +240,22 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
 
 // The probe hashes refresh tokens, so every probe test needs Node's Digest.
 const probeServices = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+
+it("keeps dedicated Gemini family meters distinct from the shared pool", () => {
+  const groups = ["Gemini Models", "Gemini 4 Carbon Models", "Gemini Argon"].map((name, index) => ({
+    name,
+    buckets: [{ id: String(index), window: "weekly", remaining_fraction: 0.5 }],
+  }));
+  const limits = antigravityUsageOutputToLimits(
+    JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups } } }),
+    "2026-12-12T00:00:00.000Z",
+  );
+  expect(limits.windows.map((window) => window.scope)).toEqual([
+    "gemini-default",
+    "gemini-carbon",
+    "gemini-argon",
+  ]);
+});
 
 // The fake agy is a POSIX shell script.
 describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {

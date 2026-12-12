@@ -5357,7 +5357,7 @@ it.layer(
         }),
     );
 
-    it.effect("returns the cached provider list when a manual refresh fails", () =>
+    it.effect("allows a fresh Codex account check but never a cached login", () =>
       Effect.gen(function* () {
         const codexDriver = ProviderDriverKind.make("codex");
         const codexInstanceId = ProviderInstanceId.make("codex");
@@ -5374,7 +5374,11 @@ it.layer(
           slashCommands: [],
           skills: [],
         } as const satisfies ServerProvider;
+        let refresh: Effect.Effect<ServerProvider> = Effect.die(
+          new Error("simulated refresh failure"),
+        );
         const instance = {
+          autoStartAccountTimeoutMs: 60_000,
           instanceId: codexInstanceId,
           driverKind: codexDriver,
           continuationIdentity: {
@@ -5392,7 +5396,7 @@ it.layer(
                 }),
               ),
             getSnapshot: Effect.succeed(cachedProvider),
-            refresh: Effect.die(new Error("simulated refresh failure")),
+            refresh: Effect.suspend(() => refresh),
             streamChanges: Stream.empty,
             bindUsageLimits: Effect.succeed(() => Effect.void),
             refreshAfterRedemption: Effect.die("unused"),
@@ -5442,6 +5446,19 @@ it.layer(
             withBundledCompatibility(cachedProvider),
           ]);
           assert.isNull(yield* registry.observeAutoStartAccount!(codexInstanceId));
+          const observe = registry.observeAutoStartAccount!(codexInstanceId);
+          refresh = Effect.never;
+          const stalled = yield* observe.pipe(Effect.forkChild);
+          yield* TestClock.adjust("60 seconds");
+          assert.isDefined(stalled.pollUnsafe());
+          assert.isNull(yield* Fiber.join(stalled));
+
+          refresh = Effect.succeed({ ...cachedProvider, version: "2.0.0" }).pipe(
+            Effect.delay("12 seconds"),
+          );
+          const observation = yield* observe.pipe(Effect.forkChild);
+          yield* TestClock.adjust("12 seconds");
+          assert.equal((yield* Fiber.join(observation))?.version, "2.0.0");
         }).pipe(Effect.provide(runtimeServices));
       }),
     );

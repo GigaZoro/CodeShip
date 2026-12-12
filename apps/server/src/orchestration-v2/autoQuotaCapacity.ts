@@ -261,7 +261,7 @@ export function autoQuotaCapacities(
             !limits || limits.unavailable?.reason === "unsupported"
               ? []
               : limits.windows
-                  .filter((window) => usageWindowAppliesToModel(provider, window, admission.model))
+                  .filter((window) => usageWindowAppliesToModel(observed, window, admission.model))
                   .map((window) => {
                     const scope = usageWindowScope(provider.driver, window);
                     const membership = typeof scope === "object" ? [...scope.models].sort() : scope;

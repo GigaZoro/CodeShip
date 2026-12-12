@@ -170,6 +170,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
         );
 
+        expect(instance.autoStartAccountTimeoutMs).toBe(60_000);
         const checked = Option.getOrThrow(
           yield* Stream.merge(
             Stream.fromEffect(instance.snapshot.getSnapshot),
