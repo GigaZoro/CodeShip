@@ -313,7 +313,8 @@ test("the CLI continues with main's copy of the script after it rebases before t
     fs.writeFileSync(
       path.join(scripts, "landing-turn.cjs"),
       'console.log(`main\'s copy: ${process.argv.slice(2).join(" ")}`);\n' +
-        "console.log(Object.keys(JSON.parse(process.env.T3_LANDING_RECORD).phases).join());\n",
+        "console.log(Object.keys(JSON.parse(process.env.T3_LANDING_RECORD).phases).join());\n" +
+        "if (require('node:fs').existsSync('parent.txt')) process.exitCode = 1;\n",
     );
     git(seed, "commit", "-qam", "main's script");
     git(seed, "push", "-q", "origin", "HEAD:main");
@@ -343,7 +344,7 @@ test("the CLI continues with main's copy of the script after it rebases before t
         cwd: parent,
         terminalOutcome: (status) => outcomes.push(status),
       }),
-      0,
+      1,
     );
     assert.deepEqual(outcomes, ["rebased"]);
     const run = cli("land");

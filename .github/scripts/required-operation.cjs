@@ -8,14 +8,7 @@ function reportRequiredOutcome(
   send = spawnSync,
   { outcome, insideLanding = false } = {},
 ) {
-  if (
-    exitCode === 0 ||
-    outcome === "conflict" ||
-    outcome === "rebased" ||
-    outcome === "remote-owned" ||
-    insideLanding
-  )
-    return;
+  if (exitCode === 0 || outcome === "conflict" || outcome === "rebased" || insideLanding) return;
   const report = {
     attemptId: randomUUID(),
     producer: "codeship_gate",

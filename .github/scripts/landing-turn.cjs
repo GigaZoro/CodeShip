@@ -5213,7 +5213,7 @@ const REMOTE_RUN_SHELL = [
   'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
   'git -C "$REMOTE_DIR" worktree add --quiet -B "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
   'if [ -n "$FINALIZE_CMD" ]; then set -- land --local --finalize "$FINALIZE_CMD"; else set -- land --local; fi',
-  '( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!',
+  '( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export T3_LANDING_REMOTE_WORKER=1; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!',
   "RC=0",
   'wait "$CHILD_PID" || RC=$?',
   'CHILD_PID=""',
@@ -6465,14 +6465,7 @@ async function main(
         ...(runRemote === undefined ? {} : { runRemote }),
       });
       if (remoteResult.status !== "remote-unavailable") {
-        // The remote lander reports its own terminal result. This host owns preflight and transport failures.
-        const reportedThere =
-          remoteResult.remote !== undefined && isValidRemoteLandingResult(remoteResult);
-        terminalOutcome?.(
-          reportedThere && remoteResult.status !== "conflict"
-            ? "remote-owned"
-            : remoteResult.status,
-        );
+        terminalOutcome?.(remoteResult.status);
         console.log(JSON.stringify(remoteResult));
         return remoteResult.status === "landed" && remoteResult.releaseConfirmed !== false ? 0 : 1;
       }
@@ -6631,7 +6624,12 @@ if (require.main === module) {
   let outcome;
   const finish = (code) => {
     process.exitCode = code;
-    if (code !== 0 && ["land", "land-rebased"].includes(process.argv[2])) {
+    // The initiating host owns the command receipt even when the worker dies before printing a result.
+    if (
+      code !== 0 &&
+      process.env.T3_LANDING_REMOTE_WORKER !== "1" &&
+      ["land", "land-rebased"].includes(process.argv[2])
+    ) {
       require("./required-operation.cjs").reportRequiredOutcome("landing", code, undefined, {
         outcome,
       });

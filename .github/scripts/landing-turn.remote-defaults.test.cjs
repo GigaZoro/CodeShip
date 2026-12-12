@@ -297,6 +297,8 @@ test(
         finalizeCommand: "echo done",
       });
       assert.ok(cmdWithoutFinalize.includes("set -- land --local"));
+      assert.ok(cmdWithoutFinalize.includes("T3_LANDING_REMOTE_WORKER=1"));
+      assert.ok(cmdWithFinalize.includes("T3_LANDING_REMOTE_WORKER=1"));
       assert.ok(cmdWithFinalize.includes('set -- land --local --finalize "$FINALIZE_CMD"'));
 
       // Seed real landing-turn.cjs + helper scripts into origin/main with a fast passing check:changed stub.

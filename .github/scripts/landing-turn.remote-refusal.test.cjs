@@ -38,7 +38,9 @@ test("AB#8737: a failed remote probe refuses the landing with one host-free reco
     const logs = [];
     t.mock.method(console, "log", (line) => logs.push(String(line)));
 
+    const outcomes = [];
     const exitCode = await main(["land", "--remote", "secret-box"], {
+      terminalOutcome: (status) => outcomes.push(status),
       cwd: local,
       probeRetryMs: 0,
       execSsh: sshFailure("zoro@secret-box: Permission denied (publickey).\n"),
@@ -46,6 +48,7 @@ test("AB#8737: a failed remote probe refuses the landing with one host-free reco
     });
 
     assert.equal(exitCode, 1);
+    assert.deepEqual(outcomes, ["remote-refused"]);
     assert.equal(git(origin, "rev-parse", "main"), mainBefore);
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
     const result = JSON.parse(logs.at(-1));

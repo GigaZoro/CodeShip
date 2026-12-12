@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
@@ -19,7 +19,7 @@ const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
 const { reportRequiredOutcome } = require("./required-operation.cjs");
 
-test("the workstation records a failed remote transport but leaves results to the remote lander", async (t) => {
+test("the initiating command records remote failures once and skips conflicts", async (t) => {
   const { root, clone, commit, git } = setup();
   try {
     const cwd = clone("remote-receipts");
@@ -33,6 +33,7 @@ test("the workstation records a failed remote transport but leaves results to th
       [{ status: "conflict", files: ["work.txt"] }, 1],
       [{ status: "check-failed" }, 1],
       [{ status: "landed", commit: tip, releaseConfirmed: false }, 1],
+      [{ status: "landed", commit: tip }, 1],
       [null, 1],
       [null, 255],
     ]) {
@@ -63,16 +64,92 @@ test("the workstation records a failed remote transport but leaves results to th
     }
     assert.deepEqual(outcomes, [
       "conflict",
-      "remote-owned",
-      "remote-owned",
+      "check-failed",
+      "landed",
+      "remote-failed",
       "remote-failed",
       "remote-disconnected",
     ]);
-    assert.deepEqual(receipts, ["remote-failed", "remote-disconnected"]);
+    assert.deepEqual(receipts, outcomes.slice(1));
+    fs.writeFileSync(path.join(cwd, "dirty.txt"), "work");
+    assert.equal(
+      await main(["land", "--remote", "linux-box"], {
+        cwd,
+        terminalOutcome: (status) => outcomes.push(status),
+        probeHost: () => assert.fail("preflight must stop the launch"),
+      }),
+      1,
+    );
+    assert.equal(outcomes.at(-1), "uncommitted");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "a worker that throws before printing a result leaves its only receipt to the initiating command",
+  POSIX_ONLY,
+  async (t) => {
+    const { root, clone, commit, git } = setup();
+    try {
+      const worker = clone("worker");
+      commit(worker, "work.txt");
+      git(worker, "remote", "set-url", "origin", path.join(root, "missing.git"));
+      const receipts = path.join(root, "receipts");
+      fs.writeFileSync(path.join(root, "t3"), '#!/bin/sh\ncat >> "$REPORTS"\n', { mode: 0o755 });
+      const run = spawnSync(
+        process.execPath,
+        [path.join(__dirname, "landing-turn.cjs"), "land", "--local"],
+        {
+          cwd: worker,
+          encoding: "utf8",
+          timeout: 60000,
+          env: {
+            ...process.env,
+            PATH: root + ":" + process.env.PATH,
+            REPORTS: receipts,
+            T3_LANDING_REMOTE_WORKER: "1",
+          },
+        },
+      );
+      assert.equal(run.status, 1, run.stderr);
+      assert.equal(run.stdout.trim(), "");
+      const cwd = clone("caller");
+      commit(cwd, "work.txt");
+      t.mock.method(console, "log", () => {});
+      let outcome;
+      const code = await main(["land", "--remote", "linux-box"], {
+        cwd,
+        probeHost: async ({ host }) => ({
+          host,
+          ok: true,
+          dir: "/srv/CodeShip",
+          load1: 0.1,
+          cpus: 4,
+        }),
+        runRemote: async () => ({ code: run.status, stdout: run.stdout }),
+        terminalOutcome: (status) => {
+          outcome = status;
+        },
+      });
+      assert.equal(outcome, "remote-failed");
+      const local = [];
+      reportRequiredOutcome(
+        "landing",
+        code,
+        (_cmd, _args, opts) => {
+          local.push(JSON.parse(opts.input));
+          return { status: 0 };
+        },
+        { outcome },
+      );
+      assert.equal(local.length, 1);
+      assert.equal(fs.existsSync(receipts), false, "a failed worker also reported this command");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 test("AB#7668: syncLocalAfterRemoteLand fails closed on broken index and untracked files, preserves FETCH_HEAD, and uses reset --keep when clean", async (t) => {
   const { root, origin, git, clone, commit } = setup();
