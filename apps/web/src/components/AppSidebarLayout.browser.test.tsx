@@ -8,9 +8,9 @@ vi.mock(import("~/env"), async (original) => ({ ...(await original()), isElectro
 
 import { AppSidebarLayout } from "./AppSidebarLayout";
 
-async function renderMacosDesktopLayout({ fullscreen }: { fullscreen: boolean }) {
+async function renderDesktopLayout(fullscreen: boolean, platform: string) {
   await using stack = new AsyncDisposableStack();
-  stack.use(vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel"));
+  stack.use(vi.spyOn(navigator, "platform", "get").mockReturnValue(platform));
   const listeners = new Set<(fullscreen: boolean) => void>();
   stack.use(
     stubGlobal("desktopBridge", {
@@ -48,16 +48,19 @@ async function renderMacosDesktopLayout({ fullscreen }: { fullscreen: boolean })
 }
 
 // regression: #19079
-describe("window drag regions on macOS desktop", () => {
+describe("window drag regions on desktop", () => {
   // A fullscreen window cannot move, and Electron sends a stray pointermove after a press
   // inside a drag region, which starts a tab drag and swallows the click.
-  it("are off in native fullscreen and back after leaving it", async () => {
-    await using layout = await renderMacosDesktopLayout({ fullscreen: true });
+  it.each(["MacIntel", "Win32", "Linux x86_64"])(
+    "are off in native fullscreen and back after leaving it on %s",
+    async (platform) => {
+      await using layout = await renderDesktopLayout(true, platform);
 
-    expect(layout.appRegion(), "titlebar in native fullscreen").not.toBe("drag");
+      expect(layout.appRegion(), "titlebar in native fullscreen").not.toBe("drag");
 
-    await layout.setFullscreen(false);
+      await layout.setFullscreen(false);
 
-    expect(layout.appRegion(), "titlebar after leaving native fullscreen").toBe("drag");
-  });
+      expect(layout.appRegion(), "titlebar after leaving native fullscreen").toBe("drag");
+    },
+  );
 });

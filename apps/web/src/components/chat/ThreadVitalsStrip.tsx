@@ -1,6 +1,5 @@
 import type { EnvironmentId, ThreadPullRequestLink } from "@t3tools/contracts";
 import { CircleXIcon, GitBranchIcon, TriangleAlertIcon } from "lucide-react";
-import { Fragment } from "react";
 
 import { useEnvironmentQuery } from "../../state/query";
 import { vcsEnvironment } from "../../state/vcs";
@@ -49,19 +48,35 @@ export function ThreadVitalsStrip(props: {
     contextUsedPercentage: props.contextUsedPercentage,
   });
   if (vitals.length === 0) return null;
+  const tier = (vital: ThreadVital) => {
+    if (vital.kind === "context" || vital.kind === "checksFailing") return 0;
+    if (vital.kind === "branch") return 2;
+    return 1;
+  };
+  const firstTier = Math.min(...vitals.map(tier));
+  const visibleAt = (level: number) =>
+    level === firstTier
+      ? "inline-flex"
+      : level === 1
+        ? "hidden @xl/chat-header:inline-flex"
+        : "hidden @2xl/chat-header:inline-flex";
   return (
     <PopoverTrigger
       handle={props.handle}
       data-thread-vitals
       render={<Button variant="ghost-muted" size="xs" />}
-      className="hidden min-w-0 shrink overflow-hidden @2xl/chat-header:inline-flex [-webkit-app-region:no-drag]"
+      className="hidden min-w-0 max-w-[55%] shrink overflow-hidden @md/chat-header:inline-flex [-webkit-app-region:no-drag]"
     >
       <span className="sr-only">{t("Thread details:")} </span>
       {vitals.map((vital, index) => (
-        <Fragment key={vital.kind}>
-          {index > 0 ? <span aria-hidden>·</span> : null}
+        <span key={vital.kind} className={`${visibleAt(tier(vital))} min-w-0 items-center gap-1.5`}>
+          {index > 0 ? (
+            <span aria-hidden className={visibleAt(Math.min(...vitals.slice(0, index).map(tier)))}>
+              ·
+            </span>
+          ) : null}
           <VitalSegment vital={vital} />
-        </Fragment>
+        </span>
       ))}
     </PopoverTrigger>
   );

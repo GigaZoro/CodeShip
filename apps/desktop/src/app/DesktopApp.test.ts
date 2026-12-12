@@ -254,12 +254,12 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           Layer.mock(ElectronMenu.ElectronMenu, {}),
           Layer.mock(ElectronShell.ElectronShell, {}),
           Layer.mock(ElectronTheme.ElectronTheme, { shouldUseDarkColors: Effect.succeed(false) }),
-          Layer.mock(
-            ElectronWindow.ElectronWindow,
-            stub.runningInstall
+          Layer.mock(ElectronWindow.ElectronWindow, {
+            hasTitleBarOverlay: () => false,
+            ...(stub.runningInstall
               ? { create: () => Effect.succeed(stub.runningInstall!.window) }
-              : {},
-          ),
+              : {}),
+          }),
           Layer.mock(MacPermissions.MacPermissions, {}),
           Layer.mock(AppleSpeech.AppleSpeech, {}),
           Layer.mock(LoopbackTunnel.LoopbackTunnel, {}),
