@@ -22,7 +22,7 @@ const buttonVariants = cva(
         "icon-micro":
           "size-5 rounded-sm p-0 before:rounded-[calc(var(--radius-sm)-1px)] pointer-fine:after:absolute pointer-fine:after:size-full pointer-fine:after:min-h-6 pointer-fine:after:min-w-6 [&_svg:not([class*='size-'])]:size-3",
         "icon-tiny":
-          "size-4 p-0 pointer-fine:after:absolute pointer-fine:after:size-full pointer-fine:after:min-h-6 pointer-fine:after:min-w-6 [&_svg:not([class*='size-'])]:size-3",
+          "size-4 rounded-sm p-0 before:rounded-[calc(var(--radius-sm)-1px)] pointer-fine:after:absolute pointer-fine:after:size-full pointer-fine:after:min-h-6 pointer-fine:after:min-w-6 [&_svg:not([class*='size-'])]:size-3",
         "icon-sm": "size-8 sm:size-7",
         "icon-sm-pill": "size-8 rounded-full before:rounded-full sm:size-7",
         "icon-xl":
@@ -42,6 +42,8 @@ const buttonVariants = cva(
         xs: "h-7 gap-1.5 px-[calc(--spacing(2)-1px)] text-sm sm:h-6 sm:text-xs [&_svg:not([class*='size-'])]:size-4 sm:[&_svg:not([class*='size-'])]:size-3.5",
       },
       variant: {
+        "message-action":
+          "rounded-full border-transparent bg-message-action text-message-action-foreground shadow-xs before:rounded-full hover:bg-message-action-hover",
         default:
           "not-disabled:inset-shadow-[0_1px_--theme(--color-white/16%)] border-primary bg-primary text-primary-foreground shadow-primary/24 shadow-xs [:active,[data-pressed]]:inset-shadow-[0_1px_--theme(--color-black/8%)] [:disabled,:active,[data-pressed]]:shadow-none [:hover,[data-pressed]]:bg-primary/90",
         destructive:
@@ -109,8 +111,11 @@ const inlineButtonVariants = cva(
     defaultVariants: { tone: "default" },
     variants: {
       touchTarget: {
-        padded: "pointer-coarse:min-h-11 pointer-coarse:px-1.5",
         minimum: "relative hit-area",
+        overlay:
+          "relative min-h-6 justify-center pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:top-1/2 pointer-coarse:after:h-11 pointer-coarse:after:-translate-y-1/2",
+        padded:
+          "min-h-6 min-w-6 justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-1.5",
       },
       tone: {
         default: "text-foreground",

@@ -1,11 +1,13 @@
+import { RunId } from "@t3tools/contracts";
 import { InfoIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
 import { render } from "../../../test/render";
+import { usageLimitRecoveryBannerItem } from "./UsageLimitRecoveryBanner";
 import { ComposerBanner } from "./ComposerBanner";
 import {
   ComposerBannerStack,
@@ -148,4 +150,67 @@ it("opens the details of a long notice right above its button", async () => {
     expect(gap).toBeGreaterThanOrEqual(0);
     expect(gap).toBeLessThan(8);
   });
+});
+
+it.each([320, 375])(
+  "provides a single overflow action for the entire notice at %ipx",
+  async (width) => {
+    const title = "A long notice title ".repeat(6).trim();
+    const description = "A long description ".repeat(12).trim();
+    await using screen = await render(
+      <div style={{ width }}>
+        <ComposerBannerStack
+          detached
+          items={[{ ...notice(title), description: <output>{description}</output> }]}
+        />
+      </div>,
+    );
+    const trigger = screen.getByRole("button");
+    await expect.element(trigger).toBeVisible();
+    await trigger.click();
+    const popup = page.getByLabelText("Notice details");
+    await expect.element(popup).toBeVisible();
+    expect(popup.element().textContent).toContain(title);
+    expect(popup.element().textContent).toContain(description);
+    expect(document.querySelectorAll("output")).toHaveLength(1);
+  },
+);
+
+it("keeps the same recovery row height on touch and marks only the action being saved", async () => {
+  const update = Promise.withResolvers<void>();
+  const item = usageLimitRecoveryBannerItem({
+    runId: RunId.make("run"),
+    errorCode: null,
+    resetAt: "2099-10-20T13:00:00Z",
+    stoppedAt: "2099-10-20T12:00:00Z",
+    settled: false,
+    requestPending: false,
+    snoozedUntil: null,
+    recovery: null,
+    timestampFormat: "24-hour",
+    onChange: () => update.promise,
+  });
+  await using screen = await render(
+    <div style={{ width: 768 }}>
+      <ComposerBannerStack detached items={[item]} />
+    </div>,
+  );
+  const snooze = screen.getByRole("button", { name: "Snooze until reset" });
+  await expect.element(snooze).toBeVisible();
+  const banner = screen.container.querySelector("[data-slot=composer-banner]")!;
+  const height = banner.getBoundingClientRect().height;
+  await using _restore = {
+    async [Symbol.asyncDispose]() {
+      update.resolve();
+      await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    },
+  };
+  await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  expect(matchMedia("(pointer: coarse)").matches).toBe(true);
+  expect(banner.getBoundingClientRect().height).toBe(height);
+  await snooze.click();
+  await expect.element(screen.getByRole("button", { name: "Saving..." })).toBeDisabled();
+  await expect.element(screen.getByRole("button", { name: "Resume at reset" })).toBeDisabled();
+  update.resolve();
+  await expect.element(snooze).toBeEnabled();
 });

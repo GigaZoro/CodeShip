@@ -302,7 +302,7 @@ function ModelPickerList({
   return (
     <div
       className={cn(
-        "relative min-h-0 overflow-hidden pr-px",
+        "relative min-h-0 overflow-hidden pe-px",
         itemKeys.length > 0 ? "flex-1" : "h-0",
       )}
     >
@@ -316,7 +316,7 @@ function ModelPickerList({
           estimatedItemSize={MODEL_LIST_ESTIMATED_ITEM_SIZE}
           drawDistance={480}
           recycleItems
-          contentContainerClassName="pl-2 pr-px"
+          contentContainerClassName="ps-2 pe-px"
           ItemSeparatorComponent={ModelListSeparator}
           onLayout={updateScrollFades}
           onScroll={updateScrollFades}
@@ -378,6 +378,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   auto?: {
     /** What the Auto row says under its name, such as the model it chose. */
     readonly detail: string;
+    readonly description?: string | null;
     readonly checked: boolean;
     readonly onSelect: () => void;
   };
@@ -1091,7 +1092,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           <div
             className={cn(
               "flex min-h-0 flex-1 flex-col overflow-hidden bg-muted/40",
-              showSidebar && "border-l border-border/70",
+              showSidebar && "border-s border-border/70",
             )}
           >
             <ComboboxSearchInput
@@ -1254,7 +1255,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       aria-expanded={unavailable ? undefined : subProviderSection.isExpanded}
                       className="group w-full cursor-pointer"
                     >
-                      <div className="min-w-0 flex-1 text-left">
+                      <div className="min-w-0 flex-1 text-start">
                         <div className="flex min-w-0 items-center gap-2">
                           <div className="min-w-0 truncate text-sm font-normal leading-snug">
                             {subProviderSection.name}
@@ -1340,10 +1341,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               </p>
             ) : null}
             {showFavoritesTab && props.auto?.checked ? (
-              <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
-                {t(
-                  "Auto chooses a provider when work starts, using available allowance and reset times.",
-                )}
+              <p className="max-h-28 shrink-0 overflow-y-auto border-t border-border/70 px-3 py-2 text-xs leading-snug wrap-anywhere text-muted-foreground">
+                {props.auto.description ??
+                  t(
+                    "Auto chooses a provider when work starts, using available allowance and reset times.",
+                  )}
               </p>
             ) : null}
             {props.listFooter}

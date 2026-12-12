@@ -75,6 +75,42 @@ describe("isActiveUsageLimitRecoveryState", () => {
 });
 
 describe("usageLimitRecoveryBannerItem", () => {
+  it("groups an API credit hold with other environment limits and resolves its explanation", () => {
+    const item = usageLimitRecoveryBannerItem(
+      {
+        runId: RunId.make("credit"),
+        errorCode: "api_credit_exhausted",
+        resetAt: null,
+        stoppedAt: stoppedAt.toISOString(),
+        settled: false,
+        requestPending: false,
+        snoozedUntil: null,
+        recovery: null,
+        timestampFormat: "24-hour",
+        onChange: async () => {},
+        credit: {
+          linkedPlanInstanceId: ProviderInstanceId.make("claude_test"),
+          grantUsd: 10,
+          cycleStart: "2026-10-01T00:00:00Z",
+          cycleEnd: "2026-11-01T00:00:00Z",
+          billingConfirmedUntil: "2026-10-31T00:00:00Z",
+          balanceState: "exhausted",
+          checkedAt: stoppedAt.toISOString(),
+          meteringStartedAt: "2026-10-01T00:00:00Z",
+          spendUsd: 1,
+          estimatedRemainingUsd: 9,
+          spendSource: "metered",
+          unpricedUsage: false,
+          stopKind: "provider_refused",
+        },
+        creditNow: stoppedAt.getTime(),
+      },
+      () => "translated",
+    );
+    expect(item.group).toBe("environment");
+    expect(item.description).toBe("translated");
+  });
+
   it.each([
     ["12-hour", "Resets 5:30 PM"],
     ["24-hour", "Resets 17:30"],

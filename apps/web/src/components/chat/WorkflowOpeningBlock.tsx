@@ -127,7 +127,7 @@ function WorkflowMemberRow(props: {
     .replace(/\s+/g, " ")
     .trim();
   const className =
-    "group/subagent flex w-full min-w-0 items-center gap-2.5 rounded-md px-2 py-1.5 text-left";
+    "group/subagent flex w-full min-w-0 items-center gap-2.5 rounded-md px-2 py-1.5 text-start";
   return (
     <li>
       <Tooltip>

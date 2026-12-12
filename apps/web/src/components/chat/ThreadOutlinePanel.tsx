@@ -56,7 +56,7 @@ function StarredMessageOutline({ threadRef }: { readonly threadRef: ScopedThread
                   onClick={() => revealTimelineStarredMessage(threadKey, id)}
                 >
                   <StarIcon aria-hidden className="size-3 shrink-0 fill-current text-primary" />
-                  <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+                  <span className="min-w-0 flex-1 truncate text-start">{label}</span>
                 </ThreadDetailsControl>
               </div>
               <MessageStarAction threadRef={threadRef} messageId={id} unstarLabel={label} />
@@ -121,7 +121,7 @@ function PromptOutline({ threadKey }: { readonly threadKey: string }) {
                   />
                   <span
                     className={cn(
-                      "min-w-0 flex-1 truncate text-left",
+                      "min-w-0 flex-1 truncate text-start",
                       current ? "text-foreground" : "font-normal text-foreground/70",
                     )}
                   >

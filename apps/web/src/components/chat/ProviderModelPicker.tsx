@@ -90,6 +90,13 @@ function lockBackgroundScroll(popup: HTMLElement | null) {
   };
 }
 
+export interface AutoChosenModel {
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly description?: string | null;
+  readonly onCredits?: boolean;
+}
+
 /** What a docked effort column needs from its picker: the model it serves. */
 export const DockedPickerContext = createContext<{ modelLabel: string }>({ modelLabel: "" });
 
@@ -147,7 +154,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     readonly checked: boolean;
     readonly onSelect: () => void;
     /** The model Auto chose for the current or next turn; absent before its first choice. */
-    readonly chosen?: { readonly instanceId: ProviderInstanceId; readonly model: string } | null;
+    readonly chosen?: AutoChosenModel | null;
   };
 }) {
   const composerFloatingLayerProps = useComposerMenuProps();
@@ -234,6 +241,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     ? {
         checked: autoProp.checked,
         onSelect: autoProp.onSelect,
+        description: autoProp.chosen?.description ?? null,
         detail: autoChosen?.full ?? t("Choose a provider automatically"),
       }
     : null;
@@ -315,11 +323,16 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     ? selectedEntries.map((selection) => selection.fullLabel).join(", ") || t("Choose models")
     : undefined;
   // On Auto, the trigger names the model Auto chose instead of the selection's placeholder model.
+  const credits = autoChecked && autoProp.chosen?.onCredits ? t("Credits") : null;
   const autoAccessibleLabel = autoChecked
-    ? [t("Auto"), autoChosen?.full].filter(Boolean).join(", ")
+    ? [t("Auto"), autoChosen?.full, credits].filter(Boolean).join(", ")
     : null;
   const triggerTooltipContent = [
-    autoAccessibleLabel ?? props.triggerLabel ?? allModelNames ?? triggerLabel,
+    (autoChecked ? auto?.description : null) ??
+      autoAccessibleLabel ??
+      props.triggerLabel ??
+      allModelNames ??
+      triggerLabel,
     props.triggerDetail,
     shortcutLabel,
   ]
@@ -520,13 +533,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                   iconClassName={cn("size-4", props.activeProviderIconClassName)}
                   indicatorBackground={props.instanceIndicatorBackground ?? "var(--contrast-input)"}
                   badgeClassName={cn(
-                    "right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-5xs",
+                    "end-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-5xs",
                     size === "xs" && "shadow-none",
                   )}
                 />
               </span>
             ) : null}
-            {props.isComposerOwned ? (
+            {props.isComposerOwned && !(autoChecked && auto?.description) ? (
               <span {...triggerTextProps}>{triggerText}</span>
             ) : (
               <SharedTooltipTrigger
@@ -536,6 +549,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 {triggerText}
               </SharedTooltipTrigger>
             )}
+            {credits ? <span className="shrink-0"> · {credits}</span> : null}
           </span>
           {props.triggerSuffix}
           {selectedModel?.isUnavailable &&
@@ -580,7 +594,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 {picker}
                 <div
                   data-model-picker-effort
-                  className="flex min-h-0 w-48 flex-col sm:shrink-0 border-l border-border/70 bg-muted/40 max-sm:h-64 max-sm:w-full max-sm:border-t max-sm:border-l-0"
+                  className="flex min-h-0 w-48 flex-col sm:shrink-0 border-s border-border/70 bg-muted/40 max-sm:h-64 max-sm:w-full max-sm:border-t max-sm:border-s-0"
                   onKeyDown={(event) => {
                     if (event.key !== "ArrowLeft" || event.altKey || event.ctrlKey || event.metaKey)
                       return;

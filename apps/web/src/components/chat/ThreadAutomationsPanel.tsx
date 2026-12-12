@@ -156,14 +156,14 @@ function ThreadAutomationRow(props: {
               {task.failingCheck ? (
                 <TriangleAlertIcon
                   aria-hidden
-                  className={cn(THREAD_DETAILS_PANEL_ICON_CLASS, "text-warning-foreground")}
+                  className={cn(THREAD_DETAILS_PANEL_ICON_CLASS, "text-calm-attention")}
                 />
               ) : (
                 <CalendarClockIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
               )}
               <span
                 className={cn(
-                  "absolute -right-1 -top-1 size-1.5 rounded-full",
+                  "chat-status-dot absolute -end-1 -top-1 size-1.5 rounded-full",
                   STATUS_DOT_CLASS[task.lastRunStatus],
                 )}
                 aria-hidden
@@ -210,7 +210,7 @@ function ThreadAutomationRow(props: {
               </p>
             ) : null}
             {task.failingCheck ? (
-              <p className="text-warning-foreground">
+              <p className="text-calm-attention">
                 <FailingCheckSentence failing={task.failingCheck} />
               </p>
             ) : null}

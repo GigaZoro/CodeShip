@@ -202,7 +202,7 @@ export const ComposerStashMenu = memo(function ComposerStashMenu(props: {
                   <button
                     data-ui-usage="stash.restore"
                     type="button"
-                    className="min-w-0 flex-1 cursor-pointer truncate text-left text-foreground/80 outline-none before:absolute before:inset-0 before:rounded-sm focus-visible:before:ring-2 focus-visible:before:ring-inset focus-visible:before:ring-ring"
+                    className="min-w-0 flex-1 cursor-pointer truncate text-start text-foreground/80 outline-none before:absolute before:inset-0 before:rounded-sm focus-visible:before:ring-2 focus-visible:before:ring-inset focus-visible:before:ring-ring"
                     data-stash-restore={entry.id}
                     aria-label={t("Restore stashed prompt: {prompt}", {
                       prompt: stashEntrySnippet(entry),
@@ -223,7 +223,7 @@ export const ComposerStashMenu = memo(function ComposerStashMenu(props: {
                       )}
                     </span>
                   ) : missingImageCount(entry) > 0 ? (
-                    <span className="shrink-0 text-warning-foreground">
+                    <span className="shrink-0 text-calm-attention">
                       {tn(
                         missingImageCount(entry),
                         "{count} image dropped",

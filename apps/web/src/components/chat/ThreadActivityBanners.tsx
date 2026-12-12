@@ -165,11 +165,7 @@ export function runStopNowItem(input: {
   const title = unresponsive ? t("Agent not responding to Stop") : t("Stopping");
   return {
     id: `run-stop:${input.threadId}`,
-    icon: unresponsive ? (
-      <TriangleAlertIcon className="text-warning-foreground" />
-    ) : (
-      <CircleStopIcon />
-    ),
+    icon: unresponsive ? <TriangleAlertIcon className="text-calm-attention" /> : <CircleStopIcon />,
     announce: title,
     title,
     description: unresponsive
@@ -194,7 +190,7 @@ export function stalledNowItem(input: {
   const title = t("Stalled: no events from the agent");
   return {
     id: `stalled:${input.threadId}`,
-    icon: <TimerOffIcon className="text-warning-foreground" />,
+    icon: <TimerOffIcon className="text-calm-attention" />,
     title,
     announce: title,
     meta: <LiveDurationText environmentId={input.environmentId} startedAt={input.lastEventAt} />,
@@ -347,17 +343,13 @@ export function undeliveredResultsNowItem(
             )}
           </li>
         )),
+    meta: only ? resolve(msg("Finished · waiting to continue")) : undefined,
     actions:
-      only !== undefined ? (
-        <>
-          <span className="shrink-0">{resolve(msg("Finished · waiting to continue"))}</span>
-          {onlyThreadId === undefined ? null : (
-            <InlineButton tone="muted" onClick={() => input.onOpenThread(onlyThreadId)}>
-              {t("Open")}
-            </InlineButton>
-          )}
-        </>
-      ) : undefined,
+      onlyThreadId === undefined ? undefined : (
+        <InlineButton tone="muted" onClick={() => input.onOpenThread(onlyThreadId)}>
+          {t("Open")}
+        </InlineButton>
+      ),
   };
 }
 

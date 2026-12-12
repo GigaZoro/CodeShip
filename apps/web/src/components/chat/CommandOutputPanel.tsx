@@ -490,7 +490,7 @@ export function CommandOutputPanel(props: {
           <Button
             size="xs"
             variant="outline"
-            className="absolute bottom-2 left-1/2 -translate-x-1/2"
+            className="absolute bottom-2 start-1/2 -translate-x-1/2 rtl:translate-x-1/2"
             onClick={jumpToLatest}
           >
             <ArrowDownIcon aria-hidden />

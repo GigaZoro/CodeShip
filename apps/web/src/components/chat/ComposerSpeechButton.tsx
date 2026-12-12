@@ -79,7 +79,7 @@ function RecordingStatus(props: {
       <span
         aria-hidden
         className={cn(
-          "size-2 shrink-0 rounded-full",
+          "chat-status-dot size-2 shrink-0 rounded-full",
           preparing ? "bg-muted-foreground/40" : "bg-destructive",
         )}
       />

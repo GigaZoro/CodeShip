@@ -39,6 +39,20 @@ Build new UI the same way. Compose or extend a component instead of copying its 
 When a call site repeats a treatment another one already uses, make it a variant or a slot on the
 shared component. A new composer banner or notice uses the `ComposerBanner` slots.
 
+## Chat layout
+
+A chat can be a narrow pane in a wide window. Derive the composer and timeline gutters
+from the same `[data-chat-canvas]` container and logical insets. A banner takes space in
+the layout. Find, the minimap and floating controls must respect the remaining message area
+and leave the composer clickable. The `--chat-rail-*` values align expanded work and its
+summary even when a virtualized group spans multiple rows.
+
+`InlineStatusRow` centers its icon in one line of text (`1lh`). Keep controls separate from
+the shrinking label and the live announcement separate from the clock. A clipped label gets
+one way to read it in full. Use an existing Details action when it already shows that content.
+Approvals stay in the composer stack so the command and decision remain together even when
+the editor is unavailable.
+
 ## Claim a slot or remove one
 
 The user reads these surfaces all day, so each holds a fixed number of things. **Removal-first:**

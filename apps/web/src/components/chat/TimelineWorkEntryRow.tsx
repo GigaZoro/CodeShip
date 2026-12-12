@@ -664,9 +664,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             />
           ) : null}
           {createdThread ? (
-            <button
-              type="button"
-              className="shrink-0 rounded-sm text-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            <InlineButton
+              touchTarget="overlay"
               aria-label={
                 createdThread.title != null
                   ? // oxlint-disable-next-line t3code/no-stored-thread-title -- the tool result's title, never a side chat
@@ -680,7 +679,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               onKeyDown={stopRowToggle}
             >
               {t("Open chat")}
-            </button>
+            </InlineButton>
           ) : null}
           {notifiedSubagentThreadId ? (
             <InlineButton
