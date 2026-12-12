@@ -1738,6 +1738,159 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
+  const firstContactAnswer = (holder: string) => ({
+    capacity: {
+      activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: 3 },
+      implementationSlotHoldersByRepo: {
+        [REPO_IDENTITY.canonicalKey]: [
+          {
+            threadId: ThreadId.make(holder),
+            title: holder,
+            reason: "active",
+            createdAt: "",
+            worktreePath: null,
+          },
+        ],
+      },
+      implementationBudget: { limit: 9 },
+      occupiedImplementationSeats: 3,
+    },
+  });
+
+  it.effect.each(["status read", "seat share", "pending probe", "overlapping probe"] as const)(
+    "counts a reachable first contact when a newer %s has no repository answer",
+    (newer) =>
+      Effect.gen(function* () {
+        const delayed = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const holdFirst = Deferred.succeed(delayed, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        const probing = yield* Deferred.make<void>();
+        const releaseProbe = yield* Deferred.make<void>();
+        const peer = makeLink(PEER_B_ID);
+        let lists = 0;
+        let calls = 0;
+        let offline = false;
+        const layer = makeAdmissionLayer({
+          options: { limit: 3 },
+          onPeerList: () => {
+            // Seed a different peer so the local status read checks stored links.
+            lists += 1;
+            if (lists === 1) return Effect.succeed([makeLink(PEER_A_ID)]);
+            if (lists === 2 && newer !== "overlapping probe")
+              return holdFirst.pipe(Effect.as([peer]));
+            return Effect.succeed(
+              offline ? [makeLink(PEER_B_ID, { status: "unreachable" })] : [peer],
+            );
+          },
+          onStoredList: () => Effect.succeed([peer]),
+          onPeerCall: (id) => {
+            if (id === PEER_A_ID)
+              return Effect.succeed({ capacity: { activeImplementationThreadsByRepo: {} } });
+            calls += 1;
+            if (calls === 1 && newer === "overlapping probe") {
+              return holdFirst.pipe(Effect.as(firstContactAnswer("thread:direct")));
+            }
+            const newerProbe =
+              newer === "overlapping probe" || (newer === "pending probe" && calls === 1);
+            if (newerProbe) {
+              return Deferred.succeed(probing, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseProbe)),
+                Effect.as(firstContactAnswer("thread:newer")),
+              );
+            }
+            return Effect.succeed(firstContactAnswer("thread:direct"));
+          },
+        });
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const check = admission.check({ projectId: TARGET_PROJECT_ID });
+          yield* check;
+          const localSeats = yield* admission.lastObservedFleetSeats!;
+          const first = yield* check.pipe(Effect.forkChild);
+          yield* Deferred.await(delayed);
+          const second =
+            newer === "pending probe" || newer === "overlapping probe"
+              ? yield* check.pipe(Effect.forkChild)
+              : undefined;
+          if (second) yield* Deferred.await(probing);
+          if (newer === "status read")
+            assert.deepEqual(yield* admission.parkedImplementationSlots!, []);
+          if (newer === "seat share")
+            assert.equal((yield* admission.seatShares!).peers.get(PEER_B_ID), 3 / 9);
+          yield* Deferred.succeed(release, undefined);
+          const direct = yield* Fiber.join(first);
+          const directSeats = yield* admission.lastObservedFleetSeats!;
+          yield* Deferred.succeed(releaseProbe, undefined);
+          const winner = second ? yield* Fiber.join(second) : direct;
+          offline = true;
+          const cached = yield* check;
+          for (const [decision, holder] of [
+            [direct, "thread:direct"],
+            [winner, second ? "thread:newer" : "thread:direct"],
+            [cached, second ? "thread:newer" : "thread:direct"],
+          ] as const) {
+            assert.deepEqual([decision.activeCount, decision.allowed], [3, false]);
+            assert.equal(decision.breakdown[1]?.holders?.[0]?.threadId, ThreadId.make(holder));
+          }
+          // The direct result is for this caller alone while a newer measurement is pending.
+          if (second) assert.equal(directSeats, localSeats);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.each(["removal", "replacement"] as const)(
+    "discards a first answer after %s while another peer is still responding",
+    (change) =>
+      Effect.gen(function* () {
+        const busy = makeLink(PEER_A_ID);
+        const slow = makeLink(PEER_B_ID);
+        const current =
+          change === "removal"
+            ? []
+            : [makeLink(PEER_A_ID, { linkedAt: DateTime.add(busy.linkedAt, { seconds: 1 }) })];
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        let links = [busy, slow];
+        const layer = makeAdmissionLayer({
+          options: { limit: 3 },
+          onPeerList: () => Effect.succeed(links),
+          onStoredList: () => Effect.succeed([...current, slow]),
+          onPeerCall: (id) =>
+            id === PEER_B_ID
+              ? Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as({ capacity: { activeImplementationThreadsByRepo: {} } }),
+                )
+              : Effect.succeed(firstContactAnswer("thread:busy")),
+        });
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const check = admission.check({ projectId: TARGET_PROJECT_ID });
+          const first = yield* check.pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          yield* TestClock.adjust(Duration.millis(1));
+          assert.deepEqual(yield* admission.parkedImplementationSlots!, []);
+          yield* Deferred.succeed(release, undefined);
+          const delayed = yield* Fiber.join(first);
+          const seats = yield* admission.lastObservedFleetSeats!;
+          links = current.map((peer) => ({ ...peer, status: "unreachable" as const }));
+          const offline = yield* check;
+          for (const decision of [delayed, offline]) {
+            assert.equal(decision.activeCount, 0);
+            assert.deepEqual(
+              decision.breakdown.flatMap((entry) => entry.holders ?? []),
+              [],
+            );
+          }
+          assert.equal(seats, yield* admission.lastObservedFleetSeats!);
+          links = current;
+          assert.equal((yield* check).activeCount, change === "replacement" ? 3 : 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect.each([
     { older: "full", newer: "full", gap: 1 },
     { older: "lower", newer: "full", gap: 1 },
