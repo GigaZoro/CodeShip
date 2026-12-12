@@ -69,6 +69,26 @@ describe("isActiveUsageLimitRecoveryState", () => {
 });
 
 describe("usageLimitRecoveryBannerItem", () => {
+  it("groups an API credit hold with other environment limits and resolves its explanation", () => {
+    const item = usageLimitRecoveryBannerItem(
+      {
+        runId: RunId.make("credit"),
+        errorCode: "api_credit_exhausted",
+        resetAt: null,
+        stoppedAt: stoppedAt.toISOString(),
+        settled: false,
+        requestPending: false,
+        snoozedUntil: null,
+        recovery: null,
+        timestampFormat: "24-hour",
+        onChange: async () => {},
+      },
+      () => "translated",
+    );
+    expect(item.group).toBe("environment");
+    expect(item.description).toBe("translated");
+  });
+
   it.each([
     ["12-hour", "Resets 5:30 PM"],
     ["24-hour", "Resets 17:30"],

@@ -956,6 +956,9 @@ export function calmStatusVariables(
   const popover = opaque(colors.surfaceOverlay, canvas);
   const surfaces = [
     canvas,
+    opaque(colors.surface, canvas),
+    opaque(colors.surfaceRaised, canvas),
+    opaque(colors.warningSurface, canvas),
     sidebar,
     opaque(colors.sidebarRowHover, sidebar),
     opaque(colors.sidebarRowActive, sidebar),

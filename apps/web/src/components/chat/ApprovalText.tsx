@@ -37,7 +37,7 @@ export function ApprovalText({
       />
       {cut ? (
         <>
-          <span className="block font-sans text-xs text-warning-foreground">
+          <span className="block font-sans text-xs text-calm-attention">
             {tn(
               hiddenLength,
               "… {count} character in the middle is not shown. The text ends with:",
@@ -52,13 +52,13 @@ export function ApprovalText({
             onClipped={setEndClipped}
           />
           {clipped || endClipped ? (
-            <span className="block font-sans text-xs text-warning-foreground">
+            <span className="block font-sans text-xs text-calm-attention">
               {t("Scroll each part to read all of it.")}
             </span>
           ) : null}
         </>
       ) : clipped ? (
-        <span className="block font-sans text-xs text-warning-foreground">
+        <span className="block font-sans text-xs text-calm-attention">
           {t("Scroll to read all of it.")}
         </span>
       ) : null}
@@ -103,7 +103,7 @@ function ApprovalTextBox({
       {parts.map((part, index) =>
         part.named ? (
           // oxlint-disable-next-line react/no-array-index-key -- parts never reorder and two may read alike
-          <span key={index} className="rounded-xs bg-warning-surface text-warning-foreground">
+          <span key={index} className="rounded-xs bg-warning-surface text-calm-attention">
             {part.text}
           </span>
         ) : (

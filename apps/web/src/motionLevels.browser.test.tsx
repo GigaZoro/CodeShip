@@ -65,6 +65,30 @@ const scopeOf = (animation: Animation) =>
   )?.dataset.motionScope ?? "outside";
 
 describe("motion levels", () => {
+  it.each([
+    ["off", "no-preference"],
+    ["expressive", "reduce"],
+  ] as const)(
+    "keeps preview and stash indicators still at %s with %s",
+    async (motion, preference) => {
+      await using _preference = await emulateMotionPreference(preference);
+      using _motion = setRootMotion(motion);
+      await using screen = await render(
+        <div>
+          <div className="preview-loading-progress" data-loading="true" />
+          <div className="animate-stash-pulse-row" />
+          <div className="animate-stash-pulse-row-alt" />
+          <div className="animate-stash-pulse-count" />
+        </div>,
+      );
+      const indicators = screen.container.firstElementChild!.children;
+      expect(Array.from(indicators, (node) => getComputedStyle(node).animationName)).toEqual(
+        Array(4).fill("none"),
+      );
+      expect(getComputedStyle(indicators[0]!).opacity).toBe("1");
+    },
+  );
+
   it("runs loops everywhere at Expressive", async () => {
     await using _preference = await emulateMotionPreference("no-preference");
     using _motion = setRootMotion("expressive");

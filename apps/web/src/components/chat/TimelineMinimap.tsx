@@ -280,7 +280,7 @@ export function TimelineMinimap({
                     "pointer-events-none absolute start-0 origin-left rtl:origin-right -translate-y-1/2 transition-transform duration-150",
                     starred
                       ? "size-2 text-primary opacity-80 transition-[transform,opacity] data-[in-view=true]:opacity-100"
-                      : "h-0.5 w-6 max-w-full rounded-full after:absolute after:inset-0 after:rounded-full after:bg-foreground/55 after:opacity-0 after:transition-opacity after:duration-150 data-[in-view=true]:after:opacity-100",
+                      : "chat-status-dot h-0.5 w-6 max-w-full rounded-full after:absolute after:inset-0 after:rounded-full after:bg-foreground/55 after:opacity-0 after:transition-opacity after:duration-150 data-[in-view=true]:after:opacity-100",
                     starred
                       ? activeDistance === 0 && "scale-150"
                       : [
@@ -316,7 +316,7 @@ export function TimelineMinimap({
               // A dot, not a strip, so the mark reads by shape as well as by its accent colour.
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute -start-[3px] size-1.5 -translate-y-1/2 rounded-full bg-primary"
+                className="chat-status-dot pointer-events-none absolute -start-[3px] size-1.5 -translate-y-1/2 rounded-full bg-primary"
                 data-minimap-unseen
                 style={{ top: `${unseenTopPercent}%` }}
               />
