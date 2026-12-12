@@ -58,8 +58,9 @@ the brief can ask for the review directly. `target.projectId` selects the
 repository, and `target.environmentId` can select a linked environment. The
 destination fetches the commit if needed and refuses an unavailable commit with
 `worktree_commit_unavailable` before creating a worktree. The pinned delegate's
-first turn waits up to 10 minutes for setup. If the wait times out, the launch
-reports the failure and the setup action can continue. Worktree delegates
+first turn waits for setup to succeed at the requested commit. The wait ends
+after 10 minutes without setup output or 30 minutes in total. A timeout fails
+the launch even if the setup action continues and finishes later. Worktree delegates
 without an explicit commit follow the project's action settings.
 
 Each independent delegated review round uses a new `delegate_task` call with the

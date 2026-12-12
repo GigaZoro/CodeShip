@@ -391,6 +391,8 @@ export const installWorktreeDependencies = async (
   try {
     const cwd = NodePath.join(staging, "repo");
     git(staging, "clone", "--quiet", "--shared", "--no-checkout", "--", worktree, cwd);
+    // Vendored references are for readers in the real checkout, never inputs to the private install.
+    git(cwd, "-c", "core.hooksPath=", "sparse-checkout", "set", "--no-cone", "/*", "!/.repos/");
     git(cwd, "-c", "core.hooksPath=", "checkout", "--quiet", "--detach", head);
     await install(cwd);
     if (windowsSetupHost) {

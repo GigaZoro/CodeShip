@@ -2518,6 +2518,8 @@ it.live(
         yield* fs.writeFileString(path.join(cwd, "package.json"), "{}");
         yield* fs.writeFileString(path.join(cwd, "pnpm-workspace.yaml"), "packages:\n  - apps/*\n");
         yield* fs.writeFileString(path.join(cwd, "pnpm-lock.yaml"), "# review inputs\n");
+        yield* fs.makeDirectory(path.join(cwd, ".repos"));
+        yield* fs.writeFileString(path.join(cwd, ".repos", "reference.ts"), "reference");
         yield* command(cwd, ["add", "."]);
         yield* command(cwd, ["commit", "-m", "Review this revision"]);
         const headAt = (at: string) =>
@@ -2526,6 +2528,7 @@ it.live(
         yield* fs.writeFileString(path.join(cwd, "pnpm-lock.yaml"), "# parent inputs\n");
         yield* command(cwd, ["commit", "-am", "Advance the parent"]);
         const parent = yield* headAt(cwd);
+        let stagedReferences: boolean | undefined;
         const launchedHarness = harness({
           git: {
             resolveCommit: ({ cwd: at, revision }) =>
@@ -2542,6 +2545,7 @@ it.live(
                 const input = await NodeFSP.readFile(path.join(stage, "pnpm-lock.yaml"), "utf8");
                 const modules = path.join(stage, "node_modules");
                 await NodeFSP.mkdir(modules);
+                stagedReferences = (await NodeFSP.readdir(stage)).includes(".repos");
                 await NodeFSP.writeFile(path.join(modules, ".modules.yaml"), "{}");
                 await NodeFSP.writeFile(path.join(modules, "install-input"), input);
               };
@@ -2586,6 +2590,8 @@ it.live(
           );
           assert.equal(yield* headAt(cwd), parent);
           assert.equal(yield* headAt(worktreePath), reviewed);
+          assert.isTrue(yield* fs.exists(path.join(worktreePath, ".repos", "reference.ts")));
+          assert.isFalse(stagedReferences, "the private install copied vendored references");
           assert.equal(
             yield* fs.readFileString(path.join(worktreePath, "node_modules/install-input")),
             "# review inputs\n",
@@ -5338,6 +5344,12 @@ it.effect("attributes worktree branch name generation to the launch run's demand
 
 it.effect.each([
   "finishes",
+  "finishes after progress",
+  "goes quiet after progress",
+  "keeps printing",
+  "is cancelled after progress",
+  "fails after progress",
+  "changes HEAD after progress",
   "hangs",
   "leaves a live marker",
   "has a shared deadline",
@@ -5351,13 +5363,14 @@ it.effect.each([
     const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "delegated-setup-marker-" });
     const pinned = scenario !== "runs unpinned";
     const head = "b".repeat(40);
+    let checkout = head;
     let actionInterrupted = false;
     if (scenario === "leaves a live marker" || scenario === "has a shared deadline") {
       yield* fs.makeDirectory(path.join(cwd, ".t3"));
       yield* fs.writeFileString(path.join(cwd, ".t3", setupMarkers.running), `${process.pid}\n`);
     }
     const harness = makeHarness({
-      git: { resolveCommit: () => Effect.succeed({ commitSha: head }) },
+      git: { resolveCommit: () => Effect.succeed({ commitSha: checkout }) },
       hasCommit: () => Effect.succeed(true),
       createWorktree: ({ newRefName }) =>
         Effect.succeed({ worktree: { path: cwd, refName: newRefName ?? "feature" } }),
@@ -5416,46 +5429,74 @@ it.effect.each([
         return;
       }
       assert.equal((yield* projection()).runs[0]?.status, "preparing");
-      if (scenario === "finishes") {
+      const output = harness.runSetup.mock.calls[0]?.[0].observeCompletion?.onOutputLine;
+      assert.isDefined(output);
+      const succeeds = scenario === "finishes" || scenario === "finishes after progress";
+      if (scenario.endsWith("after progress") || scenario === "keeps printing") {
+        yield* TestClock.adjust("9 minutes");
+        yield* output("Installing dependencies");
+        yield* TestClock.adjust("3 minutes");
+        assert.equal((yield* projection()).runs[0]?.status, "preparing");
+        yield* output("Verifying dependencies");
+        yield* TestClock.adjust("4 minutes");
+        assert.equal((yield* projection()).runs[0]?.status, "preparing");
+        assert.lengthOf(harness.runSetup.mock.calls, 1);
+      }
+      if (scenario === "is cancelled after progress") {
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        assert.isTrue(yield* tracker.cancel(launched.threadId));
         yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
-        yield* threads.streamStoredEventsFrom({ threadId: launched.threadId }).pipe(
-          Stream.filter(
-            ({ event }) => event.type === "run.updated" && event.payload.status === "starting",
-          ),
-          Stream.runHead,
-        );
-        assert.equal((yield* projection()).runs[0]?.status, "starting");
+        assert.isTrue(actionInterrupted);
+      } else if (
+        succeeds ||
+        scenario === "fails after progress" ||
+        scenario === "changes HEAD after progress"
+      ) {
+        if (scenario === "changes HEAD after progress") checkout = "c".repeat(40);
+        yield* Deferred.succeed(completion, {
+          exitCode: scenario === "fails after progress" ? 1 : 0,
+          durationMs: 1,
+        });
       } else {
         if (scenario === "has a shared deadline") {
           yield* TestClock.adjust("9 minutes");
           yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
           yield* TestClock.adjust("2 minutes");
+        } else if (scenario === "goes quiet after progress") {
+          yield* TestClock.adjust("7 minutes");
+        } else if (scenario === "keeps printing") {
+          yield* output("Checking files");
+          yield* TestClock.adjust("8 minutes");
+          assert.equal((yield* projection()).runs[0]?.status, "preparing");
+          yield* output("Checking more files");
+          yield* TestClock.adjust("7 minutes");
         } else {
           yield* TestClock.adjust("11 minutes");
         }
         assert.isFalse(actionInterrupted, "timeout interrupted the action's completion observer");
         assert.equal(harness.closeTerminal.mock.calls.length, 0);
-        if (scenario === "has a shared deadline") {
-          assert.equal((yield* projection()).runs[0]?.status, "failed");
-        } else {
-          yield* threads.streamStoredEventsFrom({ threadId: launched.threadId }).pipe(
-            Stream.filter(
-              ({ event }) => event.type === "run.updated" && event.payload.status === "failed",
-            ),
-            Stream.runHead,
-          );
-        }
-        const failed = yield* projection();
+        const failed = yield* preparationSettled(launched.threadId);
         assert.equal(failed.runs[0]?.status, "failed");
+        const reason =
+          scenario === "keeps printing" ? "30 minutes total" : "10 minutes without setup output";
         assert.isTrue(
           failed.turnItems.some(
             (item) =>
               item.type === "command_execution" &&
-              item.output?.includes("Worktree setup timed out"),
+              item.output?.includes(`Worktree setup timed out after ${reason}`),
           ),
         );
         yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
       }
+      const settled = yield* preparationSettled(launched.threadId);
+      assert.equal(settled.runs[0]?.status, succeeds ? "starting" : "failed");
+      const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
+        CommandId.make("command:delegated-setup:release"),
+      );
+      assert.lengthOf(
+        effects.filter(({ request }) => request.type === "provider-turn.start"),
+        succeeds ? 1 : 0,
+      );
     }).pipe(Effect.provide(harness.layer));
   }).pipe(Effect.provide(NodeServices.layer)),
 );

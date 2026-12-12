@@ -10,6 +10,7 @@ import {
   type WorktreeSetupStageStatus,
 } from "@t3tools/contracts/worktreeSetup";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -369,13 +370,18 @@ export const runTrackedSetupScript = Effect.fn("WorktreeSetupTracker.runScript")
   observe: boolean,
 ) {
   const { threadId } = input;
+  const lastOutput = yield* Ref.make<bigint | null>(null);
   yield* tracker.stageStatus(threadId, "setup-script", "running");
   const setup = yield* runner.runForThread({
     ...input,
     ...(observe
       ? {
           observeCompletion: {
-            onOutputLine: (line) => tracker.appendTail(threadId, "setup-script", line),
+            onOutputLine: (line) =>
+              Clock.monotonicTimeNanos.pipe(
+                Effect.flatMap((at) => Ref.set(lastOutput, at)),
+                Effect.andThen(tracker.appendTail(threadId, "setup-script", line)),
+              ),
           },
         }
       : {}),
@@ -395,6 +401,7 @@ export const runTrackedSetupScript = Effect.fn("WorktreeSetupTracker.runScript")
   if (!setup.completion) yield* tracker.stageStatus(threadId, "setup-script", "done");
   return {
     ...setup,
+    lastOutputNanos: Ref.get(lastOutput),
     completion: setup.completion?.pipe(
       Effect.tap(({ exitCode }) =>
         tracker.stageStatus(

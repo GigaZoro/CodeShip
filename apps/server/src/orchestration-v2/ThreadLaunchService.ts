@@ -318,7 +318,27 @@ export const resolveExactWorktreeCommit = Effect.fn(
   return yield* resolves;
 });
 
-const DELEGATED_SETUP_TIMEOUT = "10 minutes" as const;
+const SETUP_IDLE_LIMIT = "10 minutes";
+const SETUP_TOTAL_LIMIT = "30 minutes";
+
+// Only this attempt's output extends the wait. A live PID or a noisy script cannot hold it forever.
+const setupDeadline = Effect.fn("ThreadLaunchService.setupDeadline")(function* (
+  lastOutputNanos: Effect.Effect<bigint | null>,
+) {
+  const start = yield* Clock.monotonicTimeNanos;
+  const limit = start + Duration.toNanosUnsafe(SETUP_TOTAL_LIMIT);
+  const idle = Duration.toNanosUnsafe(SETUP_IDLE_LIMIT);
+  let remaining = idle;
+  while (remaining > 0n) {
+    yield* Effect.sleep(Duration.nanos(remaining));
+    const now = yield* Clock.monotonicTimeNanos;
+    if (now >= limit) return `${SETUP_TOTAL_LIMIT} total`;
+    const last = (yield* lastOutputNanos) ?? start;
+    const deadline = last + idle;
+    remaining = (deadline < limit ? deadline : limit) - now;
+  }
+  return `${SETUP_IDLE_LIMIT} without setup output`;
+});
 
 // The marker is worktree content. A nonblocking, bounded read keeps a replaced marker from holding startup.
 const readSetupPid = async (directory: string, marker: string) => {
@@ -1438,7 +1458,7 @@ const make = Effect.gen(function* () {
         const recording =
           completion === undefined ? null : yield* completion.pipe(Effect.forkIn(preparationScope));
         if (recording !== null) stopSetupObserver = Fiber.interrupt(recording);
-        yield* Effect.gen(function* () {
+        const expired = yield* Effect.gen(function* () {
           if (recording !== null) {
             const { exitCode } = yield* Fiber.join(recording);
             yield* requireSuccessfulSetup(exitCode);
@@ -1461,19 +1481,13 @@ const make = Effect.gen(function* () {
               "Worktree setup failed. Check Worktree setup before retrying.",
             );
           }
-        }).pipe(
-          Effect.timeoutOrElse({
-            duration: DELEGATED_SETUP_TIMEOUT,
-            orElse: () => {
-              stopSetupObserver = Effect.void;
-              return Effect.fail(
-                setupError(
-                  `Worktree setup timed out after ${DELEGATED_SETUP_TIMEOUT}. The wait stopped. Check Worktree setup before retrying.`,
-                ),
-              );
-            },
-          }),
-        );
+        }).pipe(Effect.raceFirst(setupDeadline(setup?.lastOutputNanos ?? Effect.succeed(null))));
+        if (expired !== undefined) {
+          stopSetupObserver = Effect.void;
+          return yield* setupError(
+            `Worktree setup timed out after ${expired}. The wait stopped. Check Worktree setup before retrying.`,
+          );
+        }
       } else if (completion !== undefined) {
         if (setup?.async) {
           const recording = yield* completion.pipe(
