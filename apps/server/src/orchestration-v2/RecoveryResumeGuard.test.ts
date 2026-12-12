@@ -2023,7 +2023,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
   });
 
   it.effect(
-    "persists recoveryOrigin on restart_active, skips queued-run.start on superseded delegates, and keeps compact handoff across multi-step cross-provider switches",
+    "persists recoveryOrigin on restart_active, skips queued-run.start on superseded delegates, keeps compact cross-provider handoffs, and preserves queued same-instance context",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(T0_MS);
@@ -2031,6 +2031,13 @@ describe("Orchestrator recovery guards end-to-end", () => {
         const harness = yield* makeMultiProviderHarness(
           "r2-regressions",
           [
+            makeProvider({
+              instanceId: CODEX_A,
+              driver: CODEX_DRIVER,
+              model: "gpt-5.4",
+              remainingPercent: 80,
+              now,
+            }),
             makeProvider({
               instanceId: CLAUDE_A,
               driver: CLAUDE_DRIVER,
@@ -2076,6 +2083,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
             readonly outcome: "completed" | "failed";
             readonly assistantText?: string;
             readonly errorMessage?: string;
+            readonly networkFailure?: boolean;
           }) =>
             Effect.gen(function* () {
               const { started } = input;
@@ -2147,13 +2155,20 @@ describe("Orchestrator recovery guards end-to-end", () => {
                   threadDisposition: "reusable",
                 });
               } else {
-                const failure = {
-                  class: "usage_limit" as const,
-                  code: "usage_limit",
-                  message: input.errorMessage ?? "Limit reached",
-                  retryable: true,
-                  resetAt: DateTime.formatIso(DateTime.add(ts, { hours: 2 })),
-                };
+                const failure = input.networkFailure
+                  ? {
+                      class: "transport_error" as const,
+                      code: "network",
+                      message: "Network dropped",
+                      retryable: true,
+                    }
+                  : {
+                      class: "usage_limit" as const,
+                      code: "usage_limit",
+                      message: input.errorMessage ?? "Limit reached",
+                      retryable: true,
+                      resetAt: DateTime.formatIso(DateTime.add(ts, { hours: 2 })),
+                    };
                 yield* Queue.offer(started.events, {
                   type: "provider_turn.updated",
                   driver: started.driver,
@@ -2504,6 +2519,80 @@ describe("Orchestrator recovery guards end-to-end", () => {
           assert.notInclude(msHandoff!.summaryText, "RAW_CLAUDE_TRANSCRIPT_SECRET");
           assert.include(msHandoff!.summaryText, "Original goal:");
           assert.include(msHandoff!.summaryText, "Latest request: Run 2 on Antigravity A");
+
+          const threadId = ThreadId.make("thread:queued-same-instance");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:queued-same"),
+            projectId,
+            threadId,
+            title: "Queued recovery after a provider switch",
+            modelSelection: { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: harness.cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const startUserTurn = (index: number, instanceId: ProviderInstanceId) =>
+            Effect.gen(function* () {
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`msg:queued-same:${index}`),
+                threadId,
+                messageId: MessageId.make(`m:queued-same:${index}`),
+                modelSelection: {
+                  instanceId,
+                  model: instanceId === CLAUDE_A ? "claude-opus-4-6" : "gpt-5.4",
+                },
+                text: `User request ${index}`,
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "web",
+              });
+              yield* worker.drain();
+              return takeTurn(threadId, instanceId);
+            });
+          yield* finishTurn({
+            started: yield* startUserTurn(1, CLAUDE_A),
+            outcome: "completed",
+            assistantText: "Claude answer",
+          });
+          const failed = yield* startUserTurn(2, CODEX_A);
+          yield* finishTurn({ started: failed, outcome: "failed", networkFailure: true });
+          const active = yield* startUserTurn(3, CODEX_A);
+          assert.equal(active.turn.providerThread.id, failed.turn.providerThread.id);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("recovery:queued-same"),
+            threadId,
+            messageId: MessageId.make("m:recovery:queued-same"),
+            automaticContinuationOfRunId: failed.turn.runId,
+            text: "Continue.",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "server",
+          });
+          const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+          assert.equal(queued.status, "queued");
+          assert.equal(queued.providerInstanceId, CODEX_A);
+          yield* finishTurn({
+            started: active,
+            outcome: "completed",
+            assistantText: "Codex answer",
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          yield* worker.drain();
+          const resumed = takeTurn(threadId, CODEX_A);
+          assert.equal(resumed.turn.runId, queued.id);
+          assert.equal(resumed.turn.providerThread.id, active.turn.providerThread.id);
+          assert.deepEqual(
+            resumed.turn.providerThread.nativeThreadRef,
+            active.turn.providerThread.nativeThreadRef,
+          );
         }).pipe(Effect.provide(harness.layer));
       }),
   );

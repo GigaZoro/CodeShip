@@ -4010,51 +4010,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           freshContext,
         );
         const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
-        const isQueuedRecoveryCrossProviderSwitch =
-          !freshContext &&
-          isRecoveryRun(queuedRun, projection) &&
-          ((activeProviderThread !== undefined &&
-            activeProviderThread.driver !== targetAdapter.driver) ||
-            projection.runs.some((run) => {
-              if (!isHandoffSourceRun(run) || run.ordinal < contextBoundary) return false;
-              const driver = providerThreadForRun(projection, run)?.driver;
-              return driver !== undefined && driver !== targetAdapter.driver;
-            }));
-        // A run queued before a fresh run started is bound to the conversation that run left behind.
-        const followsLatestContext =
-          !freshContext &&
-          (followsCurrent ||
-            storedProviderThread.providerInstanceId !== queuedRun.providerInstanceId ||
-            providerThreadPredatesBoundary(storedProviderThread, contextBoundary));
-        const targetProviderThread = isQueuedRecoveryCrossProviderSwitch
-          ? undefined
-          : followsLatestContext
-            ? activeProviderThread?.providerInstanceId === queuedRun.providerInstanceId &&
-              !providerThreadPredatesBoundary(activeProviderThread, contextBoundary)
-              ? activeProviderThread
-              : rootProviderThreadsForProvider(projection, queuedRun.providerInstanceId)[0]
-            : freshContext &&
-                // The reserved row belongs to the instance the run queued on, which may have changed.
-                (storedProviderThread.providerInstanceId !== queuedRun.providerInstanceId ||
-                  storedProviderThread.firstRunOrdinal !== null ||
-                  storedProviderThread.nativeThreadRef !== null)
-              ? undefined
-              : storedProviderThread;
-        const queuedProviderThread =
-          targetProviderThread ??
-          pendingQueuedProviderThread(
-            threadId,
-            targetAdapter.driver,
-            queuedRun.providerInstanceId,
-            // The queue reserved `pending:<run>` for this run; another run may have taken it. An edit
-            // that moved the run to another instance of the same driver must not replace that row.
-            freshContext || isQueuedRecoveryCrossProviderSwitch
-              ? `pending:${queuedRun.id}:fresh`
-              : storedProviderThread.providerInstanceId === queuedRun.providerInstanceId
-                ? `pending:${queuedRun.id}`
-                : `pending:${queuedRun.id}:${queuedRun.providerInstanceId}`,
-            now,
-          );
         const selectionChanged = !modelSelectionsEqual(
           projection.thread.modelSelection,
           queuedRun.modelSelection,
@@ -4108,6 +4063,62 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           switchPlan.transition.type === "restart_and_resume" &&
           activeProviderThread !== undefined &&
           activeProviderThread.nativeThreadRef !== null;
+        const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
+        const isProviderSwitch =
+          !freshContext &&
+          !canResumeAcrossInstances &&
+          latestHandoffRun !== undefined &&
+          latestHandoffRun.providerInstanceId !== queuedRun.providerInstanceId;
+        const isQueuedRecoveryCrossProviderSwitch =
+          isProviderSwitch &&
+          isRecoveryRun(queuedRun, projection) &&
+          ((activeProviderThread !== undefined &&
+            activeProviderThread.driver !== targetAdapter.driver) ||
+            projection.runs.some((run) => {
+              if (
+                !isHandoffSourceRun(run) ||
+                run.ordinal < contextBoundary ||
+                run.ordinal > latestHandoffRun.ordinal
+              )
+                return false;
+              const driver = providerThreadForRun(projection, run)?.driver;
+              return driver !== undefined && driver !== targetAdapter.driver;
+            }));
+        // A run queued before a fresh run started is bound to the conversation that run left behind.
+        const followsLatestContext =
+          !freshContext &&
+          (followsCurrent ||
+            storedProviderThread.providerInstanceId !== queuedRun.providerInstanceId ||
+            providerThreadPredatesBoundary(storedProviderThread, contextBoundary));
+        const targetProviderThread = isQueuedRecoveryCrossProviderSwitch
+          ? undefined
+          : followsLatestContext
+            ? activeProviderThread?.providerInstanceId === queuedRun.providerInstanceId &&
+              !providerThreadPredatesBoundary(activeProviderThread, contextBoundary)
+              ? activeProviderThread
+              : rootProviderThreadsForProvider(projection, queuedRun.providerInstanceId)[0]
+            : freshContext &&
+                // The reserved row belongs to the instance the run queued on, which may have changed.
+                (storedProviderThread.providerInstanceId !== queuedRun.providerInstanceId ||
+                  storedProviderThread.firstRunOrdinal !== null ||
+                  storedProviderThread.nativeThreadRef !== null)
+              ? undefined
+              : storedProviderThread;
+        const queuedProviderThread =
+          targetProviderThread ??
+          pendingQueuedProviderThread(
+            threadId,
+            targetAdapter.driver,
+            queuedRun.providerInstanceId,
+            // The queue reserved `pending:<run>` for this run; another run may have taken it. An edit
+            // that moved the run to another instance of the same driver must not replace that row.
+            freshContext || isQueuedRecoveryCrossProviderSwitch
+              ? `pending:${queuedRun.id}:fresh`
+              : storedProviderThread.providerInstanceId === queuedRun.providerInstanceId
+                ? `pending:${queuedRun.id}`
+                : `pending:${queuedRun.id}:${queuedRun.providerInstanceId}`,
+            now,
+          );
         const busySessionIds = new Set<ProviderSessionId>();
         // An account move ends the replaced process; its turn is told what background work ended.
         for (const session of canResumeAcrossInstances ? [] : releasableSessions) {
@@ -4175,16 +4186,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
-        const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
         const targetLastCompletedRun = lastDeliveredRunForProviderThread(
           projection,
           queuedProviderThread.id,
         );
-        const isProviderSwitch =
-          !freshContext &&
-          !canResumeAcrossInstances &&
-          latestHandoffRun !== undefined &&
-          latestHandoffRun.providerInstanceId !== queuedRun.providerInstanceId;
         const requiresFullProviderSwitchContext =
           isProviderSwitch &&
           (pendingMergeBackTransfer !== undefined || isQueuedRecoveryCrossProviderSwitch);
