@@ -15,18 +15,37 @@ export default Effect.gen(function* () {
   yield* createUsageStopReplay(sql, sql.literal("0"));
 });
 
-export function createUsageStopReplay(sql: SqlClient.SqlClient, uncertainSteering: Fragment) {
+export function createUsageStopReplay(
+  sql: SqlClient.SqlClient,
+  uncertainSteering: Fragment,
+  { message, joins }: { message: Fragment; joins: Fragment } = {
+    message: sql.literal("initiating.payload_json ->> 'userMessageId'"),
+    joins: sql`
+      LEFT JOIN orchestration_events created
+        ON created.sequence = d.attempt_sequence AND created.event_type = 'run-attempt.created'
+      LEFT JOIN orchestration_v2_projection_run_attempts attempt
+        ON attempt.attempt_id = created.payload_json ->> '$.id'
+      LEFT JOIN orchestration_events initiating ON initiating.sequence = (
+        SELECT r.sequence FROM orchestration_events r
+        WHERE r.command_id = created.command_id AND r.stream_id = created.stream_id
+          AND r.event_type IN ('run.created','run.updated')
+          AND r.payload_json ->> 'id' = attempt.run_id
+          AND r.payload_json ->> 'activeAttemptId' = attempt.attempt_id
+        ORDER BY r.sequence LIMIT 1
+      )`,
+  },
+) {
   return sql`CREATE VIEW usage_stop_replay AS
     WITH decisions AS (
       SELECT d.source_key, d.occurrence_key, d.observed_ms,
         CASE
           WHEN d.occurrence_key IS NULL OR (${uncertainSteering}) THEN 4
-          WHEN attempt.attempt_id IS NOT NULL AND initiating.payload_json ->> 'userMessageId' IS NULL THEN 4
+          WHEN attempt.attempt_id IS NOT NULL AND ${message} IS NULL THEN 4
           WHEN EXISTS (
             SELECT 1 FROM orchestration_v2_projection_turn_items steer
             WHERE steer.node_id = attempt.root_node_id AND steer.run_id = attempt.run_id
               AND steer.type = 'user_message' AND steer.status = 'completed'
-              AND steer.payload_json ->> 'messageId' IS NOT initiating.payload_json ->> 'userMessageId'
+              AND steer.payload_json ->> 'messageId' IS NOT ${message}
               AND steer.payload_json ->> 'inputIntent' IN ('steer', 'promoted_queued_to_steer')
               AND NOT EXISTS (SELECT 1 FROM usage_stop_missed_steers missed
                 WHERE missed.provider_turn_id = steer.provider_turn_id
@@ -47,18 +66,7 @@ export function createUsageStopReplay(sql: SqlClient.SqlClient, uncertainSteerin
           ELSE 4
         END AS rank
       FROM usage_stop_decisions d
-      LEFT JOIN orchestration_events created
-        ON created.sequence = d.attempt_sequence AND created.event_type = 'run-attempt.created'
-      LEFT JOIN orchestration_v2_projection_run_attempts attempt
-        ON attempt.attempt_id = created.payload_json ->> '$.id'
-      LEFT JOIN orchestration_events initiating ON initiating.sequence = (
-        SELECT r.sequence FROM orchestration_events r
-        WHERE r.command_id = created.command_id AND r.stream_id = created.stream_id
-          AND r.event_type IN ('run.created','run.updated')
-          AND r.payload_json ->> 'id' = attempt.run_id
-          AND r.payload_json ->> 'activeAttemptId' = attempt.attempt_id
-        ORDER BY r.sequence LIMIT 1
-      )
+      ${joins}
     )
     SELECT source_key, occurrence_key,
       CASE MIN(rank) WHEN 0 THEN 'recovered' WHEN 1 THEN 'failed_attempt' WHEN 2 THEN 'pinned'
