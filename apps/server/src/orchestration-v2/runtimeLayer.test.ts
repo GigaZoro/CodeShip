@@ -1800,6 +1800,9 @@ for (const scenario of [
   "stop-then-message",
   "send-now-after-failure",
   "stop-then-send-now",
+  "restart-disabled",
+  "stale-destination",
+  "restart-after-failure",
   "null-reset-six-hours",
   "null-reset-after-work-six-hours",
   "released-run-fails-again",
@@ -1833,8 +1836,9 @@ for (const scenario of [
         const eventSink = yield* EventSink.EventSinkV2;
         const settings = yield* ServerSettings.ServerSettingsService;
         yield* settings.updateSettings({
-          autoResumeLimitedThreads: true,
-          failoverLimitedThreads: scenario !== "repo-cap-disabled",
+          autoResumeLimitedThreads: scenario !== "restart-disabled",
+          failoverLimitedThreads:
+            scenario !== "repo-cap-disabled" && scenario !== "restart-disabled",
           providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
         });
         const threadId = ThreadId.make(`queue-recovery-${scenario}`);
@@ -1860,7 +1864,8 @@ for (const scenario of [
           worktreePath: process.cwd(),
         });
 
-        for (const index of scenario === "reordered" ? [0, 1, 2] : [0, 1]) {
+        const staleDestination = scenario === "stale-destination";
+        for (const index of scenario === "reordered" || staleDestination ? [0, 1, 2] : [0, 1]) {
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make(`${threadId}:${index}`),
@@ -2014,6 +2019,9 @@ for (const scenario of [
             runId: queued.id,
           });
         } else {
+          const failedAccount = staleDestination ? alternateInstanceId : active.providerInstanceId;
+          const later = DateTime.add(now, { seconds: 1 });
+          if (staleDestination) yield* TestClock.adjust("2 seconds");
           const failureClass =
             scenario.startsWith("provider-failure") || manualRelease
               ? "provider_error"
@@ -2029,7 +2037,7 @@ for (const scenario of [
                 threadId,
                 runId: active.id,
                 nodeId: active.rootNodeId!,
-                providerInstanceId: active.providerInstanceId,
+                providerInstanceId: failedAccount,
                 occurredAt: now,
                 payload: {
                   id: TurnItemId.make(`${threadId}:error`),
@@ -2061,12 +2069,45 @@ for (const scenario of [
                 type: "run.updated",
                 threadId,
                 runId: active.id,
-                providerInstanceId: active.providerInstanceId,
+                providerInstanceId: failedAccount,
                 occurredAt: now,
-                payload: { ...active, status: "failed", startedAt: now, completedAt: now },
+                payload: {
+                  ...active,
+                  providerInstanceId: failedAccount,
+                  modelSelection: { ...active.modelSelection, instanceId: failedAccount },
+                  status: "failed",
+                  startedAt: now,
+                  completedAt: now,
+                },
               },
+              ...(staleDestination
+                ? [
+                    {
+                      id: EventId.make(`${threadId}:newer`),
+                      type: "run.updated" as const,
+                      threadId,
+                      runId: queued.id,
+                      occurredAt: later,
+                      providerInstanceId: queued.providerInstanceId,
+                      payload: {
+                        ...queued,
+                        status: "completed" as const,
+                        startedAt: later,
+                        completedAt: later,
+                      },
+                    },
+                  ]
+                : []),
             ],
           });
+          if (staleDestination) {
+            yield* orchestrator.resumeQueuedRuns;
+            const view = yield* orchestrator.getThreadProjection(threadId);
+            const routed = view.runs.find((run) => run.id === second?.id);
+            assert.equal(routed?.status, "starting");
+            assert.equal(routed?.providerInstanceId, alternateInstanceId);
+            return;
+          }
           if (scenario === "thread-limit") {
             yield* orchestrator.dispatch({
               type: "thread.metadata.update",
@@ -2108,6 +2149,14 @@ for (const scenario of [
                 },
               ],
             });
+          if (scenario === "restart-disabled") {
+            const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+            yield* recovery.reconcile("startup");
+            assert.equal(yield* orchestrator.resumeQueuedRuns, 0);
+            const view = yield* orchestrator.getThreadProjection(threadId);
+            assert.isTrue(view.runs.find((run) => run.id === queued.id)?.queueHeldByRestart);
+            return;
+          }
           if (!scenario.endsWith("six-hours")) yield* orchestrator.resumeQueuedRuns;
           if (
             scenario === "null-reset-six-hours" ||
@@ -2116,6 +2165,9 @@ for (const scenario of [
             recordedLimits.set(alternateInstanceId, [
               { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { hours: 6 })) },
             ]);
+            yield* orchestrator.resumeQueuedRuns;
+            const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+            yield* recovery.reconcile("startup");
             yield* orchestrator.resumeQueuedRuns;
             yield* TestClock.adjust("7 hours");
           } else if (manualRelease) {
@@ -2158,6 +2210,10 @@ for (const scenario of [
             const released = yield* readQueued;
             assert.equal(released?.status, "queued");
             assert.notEqual(released?.queueHeld, true, "released by the person");
+            if (scenario === "restart-after-failure") {
+              const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+              yield* recovery.reconcile("startup");
+            }
             yield* orchestrator.resumeQueuedRuns;
             if (scenario === "released-run-fails-again") {
               const later = DateTime.add(now, { minutes: 1 });
