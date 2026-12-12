@@ -209,14 +209,19 @@ that reads the account's limits, so choose **Read limits** for the account under
 When a thread hits a usage limit**. A stopped thread moves to an account with room or resumes
 at the reset.
 
-An **Auto** thread that has already run keeps the provider its conversation is on. New Auto chats
+An **Auto** thread normally stays with its current provider. New Auto chats
 and tasks start wherever the most allowance remains, so they start on another provider while no
 Codex account has room.
 
-A thread pinned to an account or provider, and a delegate told to use a provider, stay on that
+Without automatic switching, pinned threads and delegates stay on the selected
 provider until you choose another. The composer shows the first reset and offers **Continue on**
 for accounts that can run now. Choosing one resumes the conversation and sends queued messages
-that followed the old selection to the new account. Messages queued with their own pick keep it.
+that followed the old selection to the new account. Messages queued with their own pick normally keep it.
+
+With **Switch to another account, else resume when the limit resets** enabled, CodeShip checks usage again before starting each queued
+message, including after a wait for a repository slot. If the selected account has reached a
+limit, CodeShip can switch to another eligible account or provider. An interrupted turn gets
+its continuation first. If no account has room, the message stays queued until a retry.
 
 ### Keep working on prepaid credits
 

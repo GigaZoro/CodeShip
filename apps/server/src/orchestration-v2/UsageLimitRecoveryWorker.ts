@@ -32,6 +32,7 @@ import {
   type AccountEligibility,
   accountsWithRoom,
   autoLimitFailoverTarget,
+  MIN_FAILOVER_WAIT_MS,
   hasActiveAuthRefreshCooldown,
   type McpSignIns,
   nextAutoFailoverRoomAt,
@@ -58,9 +59,6 @@ import { hashUnit } from "./NetworkRecoveryPlan.ts";
 import { CONTINUE_PROMPT } from "./RestartContinuation.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { routineSpan } from "@t3tools/shared/observability";
-
-// A cooldown this short is cheaper to wait out than to move the thread to another account for good.
-const MIN_FAILOVER_WAIT_MS = 5 * 60_000;
 
 export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 

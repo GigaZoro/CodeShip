@@ -53,7 +53,7 @@ import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import { AccountRouting, failoverLimitedLaunch, runLiftsScope } from "./AccountRouting.ts";
+import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
 import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
@@ -1782,31 +1782,40 @@ const recoveryProviders = (now: DateTime.Utc) =>
 for (const scenario of [
   "repo-cap",
   "thread-limit",
+  "owed-continuation",
+  "worktree-failure",
+  "provider-failure",
+  "provider-failure-no-room",
+  "reordered",
+  "switch-off",
+  "near-reset",
   "repo-cap-no-room",
   "repo-cap-disabled",
   "after-reset",
   "cancel-before-reset",
 ] as const) {
   const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
-  const queueRouting = Layer.mock(AccountRouting)({
-    failoverLaunch: (input) =>
-      Effect.gen(function* () {
-        const now = yield* DateTime.now;
-        return failoverLimitedLaunch({
-          ...input,
-          settings: {
-            ...DEFAULT_SERVER_SETTINGS,
-            failoverLimitedThreads: true,
-            providerInstances: { [alternateInstanceId]: { driver } },
-          },
-          providers: recoveryProviders(now),
-          mcpSignInsNeeded: new Map(),
-          recordedLimits,
-          nowMs: DateTime.toEpochMillis(now),
-        });
-      }),
-  });
-
+  const queueRouting = accountRoutingLayer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest({
+          failoverLimitedThreads: true,
+          autoResumeLimitedThreads: true,
+          providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
+        }).pipe(Layer.orDie),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.map(DateTime.now, recoveryProviders),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({
+          listLoaded: () => Effect.succeedNone,
+          discover: () => Effect.succeedNone,
+        }),
+      ),
+    ),
+  );
   it.layer(layerTest.pipe(Layer.provide(queueRouting)))("queued account recovery", (it) => {
     it.effect(`checks queued account availability at dispatch (${scenario})`, () =>
       Effect.gen(function* () {
@@ -1819,6 +1828,13 @@ for (const scenario of [
           providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
         });
         const threadId = ThreadId.make(`queue-recovery-${scenario}`);
+        yield* seedProject({
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Checkout",
+          workspaceRoot: `${process.cwd()}/src`,
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
         yield* orchestrator.dispatch({
           type: "thread.create",
           commandId: CommandId.make(`${threadId}:create`),
@@ -1834,7 +1850,7 @@ for (const scenario of [
           worktreePath: process.cwd(),
         });
 
-        for (const index of [0, 1]) {
+        for (const index of scenario === "reordered" ? [0, 1, 2] : [0, 1]) {
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make(`${threadId}:${index}`),
@@ -1848,24 +1864,41 @@ for (const scenario of [
             dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
           });
         }
-        const [active, queued] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        const initial = yield* orchestrator.getThreadProjection(threadId);
+        const [active, queued, second] = initial.runs;
         assert.isDefined(active);
         assert.isDefined(queued);
         const now = yield* DateTime.now;
         // Exhaustion happens after enqueue. The thread-local case precedes its global record.
         const refusedAt = DateTime.formatIso(now);
-        if (scenario !== "thread-limit") {
+        if (scenario !== "thread-limit" && scenario !== "owed-continuation") {
           recordedLimits.set(modelSelection.instanceId, [
             { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })) },
           ]);
         }
-        if (scenario === "repo-cap-no-room") {
+        if (scenario === "near-reset") {
+          recordedLimits.set(modelSelection.instanceId, [
+            { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 4 })) },
+          ]);
+        }
+        if (
+          scenario === "repo-cap-no-room" ||
+          scenario === "provider-failure-no-room" ||
+          scenario === "worktree-failure"
+        ) {
           recordedLimits.set(alternateInstanceId, [{ refusedAt, resetAt: null }]);
         }
-        if (scenario === "after-reset" || scenario === "cancel-before-reset") {
-          recordedLimits.set(alternateInstanceId, [
-            { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 5 })) },
-          ]);
+        if (
+          scenario === "after-reset" ||
+          scenario === "cancel-before-reset" ||
+          scenario === "reordered" ||
+          scenario === "switch-off" ||
+          scenario === "near-reset"
+        ) {
+          if (scenario !== "near-reset")
+            recordedLimits.set(alternateInstanceId, [
+              { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 5 })) },
+            ]);
           yield* eventSink.write({
             events: [
               {
@@ -1889,8 +1922,48 @@ for (const scenario of [
               commandId: CommandId.make(`${threadId}:cancel`),
             });
           }
+          if (scenario === "reordered") {
+            assert.isDefined(second);
+            yield* orchestrator.dispatch({
+              type: "queued-run.reorder",
+              threadId,
+              runId: second.id,
+              beforeRunId: queued.id,
+              commandId: CommandId.make(`${threadId}:reorder`),
+            });
+          }
+          if (scenario === "switch-off")
+            yield* settings.updateSettings({ failoverLimitedThreads: false });
           yield* TestClock.adjust("5 minutes");
-        } else if (scenario !== "thread-limit") {
+        } else if (scenario === "worktree-failure") {
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:missing`),
+                type: "thread.metadata-updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...initial.thread, worktreePath: null },
+              },
+              {
+                id: EventId.make(`${threadId}:failed`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: {
+                  ...active,
+                  status: "failed",
+                  workspacePreparation: { type: "worktree", baseRef: "main" },
+                  startedAt: null,
+                  completedAt: now,
+                },
+              },
+            ],
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          yield* TestClock.adjust("5 minutes");
+        } else if (scenario.startsWith("repo-cap")) {
           yield* eventSink.write({
             events: [
               {
@@ -1918,6 +1991,10 @@ for (const scenario of [
             runId: queued.id,
           });
         } else {
+          const failureClass = scenario.startsWith("provider-failure")
+            ? "provider_error"
+            : "usage_limit";
+          const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
           yield* eventSink.write({
             events: [
               {
@@ -1945,9 +2022,10 @@ for (const scenario of [
                   completedAt: now,
                   updatedAt: now,
                   failure: {
-                    class: "usage_limit",
+                    class: failureClass,
+                    resetAt,
                     message: "Usage limit reached",
-                    code: "usage_limit",
+                    code: failureClass,
                     retryable: null,
                   },
                 },
@@ -1959,14 +2037,46 @@ for (const scenario of [
                 runId: active.id,
                 providerInstanceId: active.providerInstanceId,
                 occurredAt: now,
-                payload: { ...active, status: "failed", completedAt: now },
+                payload: { ...active, status: "failed", startedAt: now, completedAt: now },
               },
             ],
           });
+          if (scenario === "thread-limit") {
+            yield* orchestrator.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`${threadId}:decline`),
+              threadId,
+              limitRecovery: { runId: active.id, resetAt, autoResume: false },
+            });
+          }
           yield* orchestrator.resumeQueuedRuns;
+          if (failureClass === "provider_error") yield* TestClock.adjust("5 minutes");
         }
         const after = yield* orchestrator.getThreadProjection(threadId);
         const started = after.runs.find((run) => run.id === queued.id);
+        if (scenario === "owed-continuation") {
+          assert.equal(started?.status, "queued");
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          const candidates = yield* store.getLimitRecoveryCandidates({
+            now,
+            autoResume: true,
+            snooze: false,
+            waiting: true,
+          });
+          assert.equal(candidates.find((item) => item.id === threadId)?.latestRunId, active.id);
+          return;
+        }
+        if (scenario === "worktree-failure" || scenario.startsWith("provider-failure")) {
+          assert.equal(started?.status, "queued");
+          assert.isTrue(started?.queueHeld);
+          if (scenario !== "worktree-failure") assert.equal(started?.queueHeldByFailure, active.id);
+          return;
+        }
+        if (scenario === "reordered") {
+          assert.equal(started?.status, "queued");
+          assert.equal(after.runs.find((run) => run.id === second?.id)?.status, "starting");
+          return;
+        }
         if (scenario === "cancel-before-reset") {
           assert.equal(started?.status, "cancelled");
           assert.deepEqual(after.thread.modelSelection, modelSelection);
@@ -1978,7 +2088,9 @@ for (const scenario of [
           return;
         }
         const expected =
-          scenario === "repo-cap-disabled" ? modelSelection.instanceId : alternateInstanceId;
+          scenario === "repo-cap-disabled" || scenario === "switch-off" || scenario === "near-reset"
+            ? modelSelection.instanceId
+            : alternateInstanceId;
         assert.equal(started?.status, "starting");
         assert.equal(started?.providerInstanceId, expected);
         assert.notEqual(started?.queueHeldByRepoCap, true);

@@ -1136,6 +1136,7 @@ interface LaunchInput {
     readonly threadLimited: boolean;
     readonly runtimeMode: RuntimeMode;
     readonly sameDriverOnly: boolean;
+    readonly auto: boolean;
   };
   readonly selection: ModelSelection;
   readonly projectId: ProjectId;
@@ -1462,19 +1463,20 @@ function planFirstMove(
   return picked === undefined ? null : { selection: picked.selection, until: planWait.end };
 }
 
+// A cooldown this short is cheaper to wait out than to move the thread to another account for good.
+export const MIN_FAILOVER_WAIT_MS = 5 * 60_000;
+
 function routeQueuedLaunch(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
   queue: NonNullable<LaunchInput["queue"]>,
 ): LaunchRoute {
   const { selection } = input;
   const current = input.providers.find((provider) => provider.instanceId === selection.instanceId);
-  if (
-    !current ||
-    !input.settings.failoverLimitedThreads ||
-    (!queue.threadLimited && accountLimitEnd(current, input, selection.model) === null)
-  ) {
-    return { selection, failover: null };
-  }
+  if (!current || !input.settings.failoverLimitedThreads) return { selection, failover: null };
+  const end = accountLimitEnd(current, input, selection.model);
+  if (!queue.threadLimited && end === null) return { selection, failover: null };
+  const blocked = { selection, failover: null, queueBlocked: true } as const;
+  if (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS) return blocked;
   // A refusal on this thread can precede the account-wide projection. Never select it again.
   const candidates = {
     ...input,
@@ -1489,20 +1491,21 @@ function routeQueuedLaunch(
     model: selection.model,
     preferEarliestReset: input.scheduled === true,
   }).find((account) => account.instanceId !== current.instanceId);
-  const cross =
-    queue.sameDriverOnly || (other && !other.onCredits)
-      ? undefined
-      : crossProviderRoutes(candidates, current.driver)[0];
-  if (cross && (!other || !cross.onCredits)) {
-    return {
-      selection: cross.selection,
-      failover: { reason: "usageLimit", crossProviderFrom: current.instanceId },
-    };
-  }
-  if (!other) return { selection, failover: null, queueBlocked: true };
+  const target = autoLimitFailoverTarget(
+    { ...candidates, runtimeMode: queue.runtimeMode },
+    other,
+    queue,
+  );
+  if (!target || target.instanceId === current.instanceId) return blocked;
+  const destination = candidates.providers.find(
+    (provider) => provider.instanceId === target.instanceId,
+  );
   return {
-    selection: { ...selection, instanceId: other.instanceId, model: other.model },
-    failover: { reason: "usageLimit" },
+    selection: pinnedModelSelection(target),
+    failover:
+      destination?.driver === current.driver
+        ? { reason: "usageLimit" }
+        : { reason: "usageLimit", crossProviderFrom: current.instanceId },
   };
 }
 
@@ -1574,6 +1577,7 @@ export function autoLimitFailoverTarget(
         readonly onCredits: boolean;
       }
     | undefined,
+  queue?: LaunchInput["queue"],
 ): ModelSelection | undefined {
   if (sameProvider !== undefined && !sameProvider.onCredits) {
     return {
@@ -1587,7 +1591,7 @@ export function autoLimitFailoverTarget(
     (provider) => provider.instanceId === input.selection.instanceId,
   );
   let sameProviderAlternateCredit: ModelSelection | undefined;
-  if (current !== undefined) {
+  if (current !== undefined && (queue === undefined || queue.auto)) {
     const currentCanonical = canonicalModel(current, input.selection.model);
     for (const candidate of driverFailoverModels(input.settings, input.providers, current.driver)) {
       if (canonicalModel(current, candidate.model) === currentCanonical) continue;
@@ -1596,11 +1600,13 @@ export function autoLimitFailoverTarget(
         background: true,
         driver: current.driver,
         model: candidate.model,
-      }).filter((account) =>
-        supportsRuntimeMode(
-          input.providers.find((provider) => provider.instanceId === account.instanceId),
-          input.runtimeMode,
-        ),
+      }).filter(
+        (account) =>
+          (!queue || account.instanceId !== current.instanceId) &&
+          supportsRuntimeMode(
+            input.providers.find((provider) => provider.instanceId === account.instanceId),
+            input.runtimeMode,
+          ),
       );
       const plan = accounts.find((account) => !account.onCredits);
       if (plan !== undefined) {
@@ -1628,7 +1634,7 @@ export function autoLimitFailoverTarget(
     }
   }
   const cross =
-    current === undefined
+    current === undefined || queue?.sameDriverOnly
       ? []
       : crossProviderRoutes(
           {

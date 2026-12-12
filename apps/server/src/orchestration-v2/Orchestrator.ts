@@ -166,7 +166,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { AccountRouting } from "./AccountRouting.ts";
+import { AccountRouting, MIN_FAILOVER_WAIT_MS } from "./AccountRouting.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   isDrainingRef,
@@ -3652,7 +3652,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly latestRunEnded?: boolean;
       readonly userStarted?: boolean;
       readonly admitRepoCapRun?: boolean;
-      readonly retryLimitedRunId?: RunId;
       readonly onUpdateDrainRefused?: () => void;
       readonly onAdmitted?: () => void;
     },
@@ -3690,11 +3689,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ? run.queueHeldByRepoCap === true
                     : run.queueHeld !== true),
               );
-        if (
-          options?.retryLimitedRunId !== undefined &&
-          storedQueuedRun?.id !== options.retryLimitedRunId
-        )
-          return;
         while (
           storedQueuedRun !== undefined &&
           isStalePullRequestWatchWake(projection, storedQueuedRun)
@@ -3792,57 +3786,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const originalRun = withQueuedModel(storedQueuedRun);
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         const switching = usageLimitRecoveryChoice(settings) === "switch-and-resume";
-        if (options?.retryLimitedRunId !== undefined && !switching) return;
         const nowForLimits = options?.userStarted === true ? undefined : yield* DateTime.now;
         const threadLimited = usageLimitHoldsQueue(
           projection,
           originalRun.providerInstanceId,
           nowForLimits,
         );
-        let nextRun = originalRun;
-        // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
-        // Buffered notifications and linked seats belong to their original provider.
-        if (
-          Option.isSome(accountRouting) &&
-          switching &&
-          storedMessage !== undefined &&
-          !isBufferedProviderNotification(storedMessage) &&
-          originalRun.autoRoute?.linkedBinding === undefined &&
-          !ServerSettings.isProviderInstanceDisabledForQueue(
-            settings,
-            projection.thread.projectId,
-            originalRun.providerInstanceId,
-          )
-        ) {
-          const route = yield* accountRouting.value.failoverLaunch({
-            selection: originalRun.modelSelection,
-            projectId: projection.thread.projectId,
-            requesterThreadId: threadId,
-            scheduled: storedMessage.scheduledTaskId !== undefined,
-            discoverMcpSignIns: false,
-            queue: {
-              threadLimited,
-              runtimeMode: projection.thread.runtimeMode,
-              sameDriverOnly: projection.thread.reviewAssignment !== undefined,
-            },
-          });
-          // RepoCapWakeQueue owns its own retry and its slot. Ordinary queues have no such wake.
-          if (route.queueBlocked) return options?.admitRepoCapRun ? undefined : originalRun.id;
-          if (route.failover?.reason === "usageLimit") {
-            const { autoRoute: _superseded, ...run } = originalRun;
-            nextRun = {
-              ...run,
-              modelSelection: route.selection,
-              providerInstanceId: route.selection.instanceId,
-            };
-          }
-        }
-        if (
-          nextRun === originalRun
-            ? threadLimited
-            : usageLimitHoldsQueue(projection, nextRun.providerInstanceId, nowForLimits)
-        )
-          return;
         // Waits without a hold: lowering the thread's mode starts the queue again. No wake waits
         // here: this server refuses runs and mode switches above its ceiling, so no session exists.
         if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
@@ -3851,9 +3800,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // Failed worktree creation would run queued work in the project checkout; wait for the
         // user. No wake waits here: no provider started, and leaving a worktree stops sessions.
         const failedRun = latestExecutedRun(projection.runs);
-        const endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
+        // Recovery can race the run-end handler. Repo-cap admission already checked whether
+        // this failure owned the send, including a fresh send in the same clock tick.
+        const recoverFailure =
+          options?.admitRepoCapRun !== true &&
+          options?.userStarted !== true &&
+          options?.endedRunId === undefined &&
+          failedRun?.status === "failed" &&
+          runPredatedOrAccompanied(originalRun, failedRun);
+        const endedRunId =
+          options?.latestRunEnded === true || recoverFailure ? failedRun?.id : options?.endedRunId;
         const failedRunId =
-          options?.latestRunEnded === true && failedRun?.status === "failed"
+          (options?.latestRunEnded === true || recoverFailure) && failedRun?.status === "failed"
             ? failedRun.id
             : options?.failedRunId;
         const failure =
@@ -3876,8 +3834,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           options?.userStarted !== true &&
           failure !== null &&
           failure.class !== "validation_error" &&
-          failedRun?.providerInstanceId === nextRun.providerInstanceId;
-        const hardHold = worktreeMissing || instanceDisabledForProject(nextRun.providerInstanceId);
+          failure.class !== "usage_limit" &&
+          failedRun?.providerInstanceId === originalRun.providerInstanceId;
+        const hardHold =
+          worktreeMissing || instanceDisabledForProject(originalRun.providerInstanceId);
         const queueHeld = hardHold || providerFailed;
         // A buffered wake is a turn the provider already started; held, it works with no run and
         // its tool calls are refused. So a hold judges each wake by its own provider: it starts the
@@ -3973,6 +3933,66 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           options?.onAdmitted?.();
           if (wake === undefined) return wakes.length > 0;
         }
+        // Recovery works on the latest turn. Starting a new one would erase its claim to a continuation.
+        if (
+          !wake &&
+          threadLimited &&
+          failedRun?.status === "failed" &&
+          failedRun.providerInstanceId === originalRun.providerInstanceId &&
+          projection.thread.providerInstanceId === failedRun.providerInstanceId &&
+          settings.autoResumeLimitedThreads &&
+          !limitRecoveryDeclined(projection.thread.limitRecovery, failedRun.id) &&
+          !(yield* projectionStore.hasRunInterruptRequest(threadId, failedRun.id))
+        )
+          return;
+        let nextRun = originalRun;
+        // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
+        // Buffered notifications and linked seats belong to their original provider.
+        if (
+          !wake &&
+          Option.isSome(accountRouting) &&
+          switching &&
+          storedMessage !== undefined &&
+          !isBufferedProviderNotification(storedMessage) &&
+          originalRun.autoRoute?.linkedBinding === undefined
+        ) {
+          const route = yield* accountRouting.value.failoverLaunch({
+            selection: originalRun.modelSelection,
+            projectId: projection.thread.projectId,
+            requesterThreadId: threadId,
+            scheduled: storedMessage.scheduledTaskId !== undefined,
+            discoverMcpSignIns: false,
+            queue: {
+              threadLimited,
+              auto:
+                threadIsAuto(projection.thread) &&
+                (originalRun.autoRoute !== undefined || followsCurrentConversation(storedMessage)),
+              runtimeMode: projection.thread.runtimeMode,
+              sameDriverOnly: projection.thread.reviewAssignment !== undefined,
+            },
+          });
+          // RepoCapWakeQueue owns its own retry and its slot. Ordinary queues have no such wake.
+          if (route.queueBlocked)
+            return options?.admitRepoCapRun ? undefined : ("quota-blocked" as const);
+          if (route.failover?.reason === "usageLimit") {
+            const { autoRoute: _superseded, ...run } = originalRun;
+            nextRun = {
+              ...run,
+              ...(route.failover.crossProviderFrom === undefined
+                ? {}
+                : { crossProviderFailoverFrom: route.failover.crossProviderFrom }),
+              modelSelection: route.selection,
+              providerInstanceId: route.selection.instanceId,
+            };
+          }
+        }
+        if (
+          !wake &&
+          (nextRun === originalRun
+            ? threadLimited
+            : usageLimitHoldsQueue(projection, nextRun.providerInstanceId, nowForLimits))
+        )
+          return;
         const queuedRun = wake ?? nextRun;
         selectedRunId = queuedRun.id;
         const queuedMessage = projection.messages.find(
@@ -4913,24 +4933,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // The account can regain room without a thread event. Coalesce retries, then re-read the
   // queue under its lock so a pause, cancellation or reordered message takes precedence.
-  const queuedLimitRetries = yield* FiberMap.make<RunId>();
+  const queuedLimitRetries = yield* FiberMap.make<ThreadId>();
   const retryLimitedQueue = Effect.fn("Orchestrator.retryLimitedQueue")(
-    function* (threadId: ThreadId, runId: RunId) {
+    function* (threadId: ThreadId) {
       while (true) {
-        yield* Effect.sleep("5 minutes");
-        const blocked = yield* threadDispatch.withLock(
-          threadId,
-          startNextQueuedRunOnce(threadId, { retryLimitedRunId: runId }),
-        );
-        if (blocked !== runId) return;
+        yield* Effect.sleep(MIN_FAILOVER_WAIT_MS);
+        const blocked = yield* threadDispatch.withLock(threadId, startNextQueuedRunOnce(threadId));
+        if (blocked !== "quota-blocked") return;
       }
     },
-    (effect, threadId, runId) =>
+    (effect, threadId) =>
       effect.pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("Queued usage-limit retry failed", { threadId, runId, cause }),
+          Effect.logWarning("Queued usage-limit retry failed", { threadId, cause }),
         ),
-        FiberMap.run(queuedLimitRetries, runId, { onlyIfMissing: true }),
+        FiberMap.run(queuedLimitRetries, threadId, { onlyIfMissing: true }),
         Effect.asVoid,
       ),
   );
@@ -4943,7 +4960,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         () => startNextQueuedRunOnce(args[0]),
       ),
       Effect.flatMap((result) =>
-        typeof result === "string" ? retryLimitedQueue(args[0], result) : Effect.void,
+        result === "quota-blocked" ? retryLimitedQueue(args[0]) : Effect.void,
       ),
     );
 
