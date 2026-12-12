@@ -1,3 +1,10 @@
+import { allScheduledTasksUp } from "@t3tools/client-runtime/scheduled-task-attention";
+import {
+  normalProcesses,
+  TaskHealth,
+  useNormalGroupExpansion,
+} from "../settings/ScheduledTaskHealth";
+import { useNowMinute } from "../../hooks/useNowMinute";
 import { resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
 import { closestCenter, DndContext, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-kit/modifiers";
@@ -82,6 +89,7 @@ import {
 import {
   Fragment,
   memo,
+  useId,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -299,6 +307,7 @@ function SidebarPinnedTaskCopyRow(props: {
   const { copy } = props;
   const navigate = useNavigate();
   const runNow = useRunNow();
+  const healthId = useId();
   const rowStatus = pinnedTaskRowStatus(copy.task, copy.status);
   const isActive =
     copy.runThreadRef !== null && scopedThreadKey(copy.runThreadRef) === props.routeThreadKey;
@@ -346,10 +355,11 @@ function SidebarPinnedTaskCopyRow(props: {
         data-sidebar-row={`task:${copy.environmentId}:${copy.task.id}`}
         data-sidebar-parent={props.parentRowId}
         aria-label={label}
+        aria-describedby={healthId}
         aria-current={isActive ? "page" : undefined}
         data-testid="sidebar-pinned-task-copy-row"
         className={cn(
-          "relative flex h-8 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-md ps-8 pe-(--sidebar-row-content-inset) text-left text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          "relative flex h-12 pb-4 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-md ps-8 pe-(--sidebar-row-content-inset) text-left text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           isActive ? "bg-sidebar-row-active" : "hover:bg-sidebar-row-hover",
         )}
         onClick={openRun}
@@ -385,6 +395,9 @@ function SidebarPinnedTaskCopyRow(props: {
         </span>
         <span className="shrink-0 text-secondary-label tabular-nums">
           <RunTiming rowStatus={rowStatus} workingThread={copy.runThread} />
+        </span>
+        <span className="absolute inset-x-2 bottom-0.5 ps-6">
+          <TaskHealth id={healthId} tasks={[copy.task]} />
         </span>
       </div>
     </li>
@@ -464,6 +477,7 @@ const SidebarPinnedTaskRow = memo(function SidebarPinnedTaskRow(props: {
     .map(({ environmentId }) => environmentId);
   const [runsOpen, setRunsOpen] = useState(false);
   const [open, setOpen] = useState(false);
+  const healthId = useId();
   const rowStatus = pinnedTaskGroupRowStatus(copies);
   const isActive = copies.some(
     ({ runThreadRef }) =>
@@ -747,11 +761,12 @@ const SidebarPinnedTaskRow = memo(function SidebarPinnedTaskRow(props: {
               data-sidebar-row={rowId}
               data-sidebar-parent={props.parentRowId}
               aria-label={accessibility.label}
+              aria-describedby={healthId}
               aria-current={accessibility.current}
               aria-expanded={several ? open : undefined}
               data-testid="sidebar-pinned-task-row"
               className={cn(
-                "group/sidebar-row relative flex h-9 w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-md px-(--sidebar-row-content-inset) text-left text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                "group/sidebar-row relative flex h-13 pb-4 w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-md px-(--sidebar-row-content-inset) text-left text-sidebar-foreground outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                 isActive ? "bg-sidebar-row-active" : "hover:bg-sidebar-row-hover",
                 isDragging &&
                   "bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active shadow-lg",
@@ -830,6 +845,9 @@ const SidebarPinnedTaskRow = memo(function SidebarPinnedTaskRow(props: {
                 </TooltipPopup>
               </Tooltip>
             ) : null}
+          </span>
+          <span className="absolute inset-x-(--sidebar-row-content-inset) bottom-0.5">
+            <TaskHealth id={healthId} tasks={copies.map((copy) => copy.task)} />
           </span>
           {lead.status === "idle" || lead.status === "failed" ? (
             <IntervalWaitBar task={(pinnedTaskGroupNextCopy(copies) ?? lead).task} />
@@ -923,6 +941,7 @@ function PinnedTaskCopyDetails(props: {
 /** A sidebar folder of pinned tasks: its rows' count, an all-paused hint, and its pause action. */
 function SidebarPinnedTaskFolderHeader(props: {
   folderKey: string;
+  normal: boolean;
   label: string;
   rowId: string;
   groups: ReadonlyArray<PinnedTaskGroup>;
@@ -983,7 +1002,7 @@ function SidebarPinnedTaskFolderHeader(props: {
                 {t("Paused")}
               </span>
             ) : null}
-            {props.groups.length}
+            {props.normal ? normalProcesses(props.groups.length) : props.groups.length}
           </span>
         }
       >
@@ -1014,6 +1033,8 @@ export const SidebarPinnedTasksBlock = memo(function SidebarPinnedTasksBlock(pro
   );
   // Keys this client sent, shown until the server's list reflects them, so a drop does not snap back.
   const [held, setHeld] = useState<HeldPinOrder | null>(null);
+  const nowMinute = useNowMinute();
+  const { expanded: opened, toggleNormal } = useNormalGroupExpansion();
   const [collapsedFolders, setCollapsedFolders] = useLocalStorage(
     COLLAPSED_FOLDERS_KEY,
     NO_COLLAPSED_FOLDERS,
@@ -1113,11 +1134,20 @@ export const SidebarPinnedTasksBlock = memo(function SidebarPinnedTasksBlock(pro
           const folderKey = section.key;
           const parentRowId =
             folderKey === null ? "shelf:scheduled" : `scheduled-folder:${folderKey}`;
-          const closed = folderKey !== null && collapsedFolders.includes(folderKey);
+          const normal =
+            folderKey !== null &&
+            allScheduledTasksUp(
+              section.items.flatMap((group) => group.copies.map((copy) => copy.task)),
+              Date.parse(`${nowMinute}:00.000Z`),
+            );
+          const closed =
+            folderKey !== null &&
+            (normal ? !opened.includes(folderKey) : collapsedFolders.includes(folderKey));
           return (
             <Fragment key={parentRowId}>
               {folderKey !== null && (
                 <SidebarPinnedTaskFolderHeader
+                  normal={normal}
                   folderKey={folderKey}
                   label={section.label ?? folderKey}
                   rowId={parentRowId}
@@ -1125,11 +1155,13 @@ export const SidebarPinnedTasksBlock = memo(function SidebarPinnedTasksBlock(pro
                   expanded={!closed}
                   pause={pause}
                   onToggle={() =>
-                    setCollapsedFolders((current) =>
-                      current.includes(folderKey)
-                        ? current.filter((entry) => entry !== folderKey)
-                        : [...current, folderKey],
-                    )
+                    normal
+                      ? toggleNormal(folderKey)
+                      : setCollapsedFolders((current) =>
+                          current.includes(folderKey)
+                            ? current.filter((entry) => entry !== folderKey)
+                            : [...current, folderKey],
+                        )
                   }
                 />
               )}

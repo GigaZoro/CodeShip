@@ -1,4 +1,4 @@
-import type { ScheduledTask } from "@t3tools/contracts";
+import type { LinkedScheduledTask, ScheduledTask } from "@t3tools/contracts";
 
 type TaskAttention = Pick<
   ScheduledTask,
@@ -64,4 +64,53 @@ export function orderByMostUrgentTask<T>(
     }))
     .sort((left, right) => (left.rank === right.rank ? 0 : left.rank < right.rank ? -1 : 1))
     .map(({ row }) => row);
+}
+
+const LATE_GRACE_MS = 60_000;
+type HealthTask = Pick<
+  ScheduledTask,
+  | "enabled"
+  | "schedule"
+  | "lastRunAt"
+  | "lastRunStatus"
+  | "lastNoWorkSkip"
+  | "lastActualRunFailed"
+  | "failingCheck"
+  | "runSummary"
+> &
+  Pick<LinkedScheduledTask, "createdAt">;
+
+export function scheduledTaskHealth(task: HealthTask, nowMs: number) {
+  const { schedule, runSummary } = task;
+  // Older machines only report no-work skips. A held skip can leave "failed" on the task row.
+  const skippedAt = task.lastNoWorkSkip?.at;
+  const skipped =
+    skippedAt != null && (!task.lastRunAt || Date.parse(skippedAt) > Date.parse(task.lastRunAt));
+  const latest = runSummary?.outcomes[0] ?? (skipped ? "skipped" : task.lastRunStatus);
+  const heartbeat =
+    runSummary?.latestAt ?? (skipped ? skippedAt : task.lastRunAt) ?? task.createdAt;
+  const late =
+    schedule.type === "interval" &&
+    heartbeat != null &&
+    nowMs - Date.parse(heartbeat) > 2 * schedule.everyMs + LATE_GRACE_MS;
+  const failed = runSummary?.outcomes.length
+    ? latest === "failed"
+    : !skipped && isFailingScheduledTask(task);
+  const state = !task.enabled
+    ? "paused"
+    : task.failingCheck != null || failed
+      ? "down"
+      : late
+        ? "late"
+        : "up";
+  return {
+    state,
+    lastWorkedAt:
+      runSummary?.lastSucceededAt ?? (task.lastRunStatus === "succeeded" ? task.lastRunAt : null),
+    outcomes: runSummary?.outcomes ?? (latest === "never" ? [] : [latest]),
+  } as const;
+}
+
+export function allScheduledTasksUp(tasks: readonly HealthTask[], nowMs: number) {
+  return tasks.length > 0 && tasks.every((task) => scheduledTaskHealth(task, nowMs).state === "up");
 }

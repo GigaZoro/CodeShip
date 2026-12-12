@@ -188,6 +188,8 @@ const make = Effect.gen(function* () {
         schedule: task.schedule,
         nextRunAt: task.nextRunAt,
         lastRunStatus: task.lastRunStatus,
+        ...(task.createdAt && { createdAt: task.createdAt }),
+        ...(task.runSummary && { runSummary: task.runSummary }),
         lastRunAt: task.lastRun?.at ?? null,
         shared: task.shared === true,
         lastNoWorkSkip: task.lastSkipped ?? null,

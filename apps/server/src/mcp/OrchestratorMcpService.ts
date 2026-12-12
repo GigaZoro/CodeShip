@@ -3934,6 +3934,9 @@ const make = Effect.gen(function* () {
               ).pipe(
                 Effect.map((summary) => ({
                   ...summary,
+                  ...(scope.client?.linked && task.runSummary
+                    ? { createdAt: task.createdAt, runSummary: task.runSummary }
+                    : {}),
                   runCounts: runCounts.get(task.id) ?? NO_RECENT_RUN_COUNTS,
                 })),
               ),

@@ -1,3 +1,4 @@
+import { normalProcesses, useNormalGroupExpansion } from "./ScheduledTaskHealth";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts";
 import { ChevronDownIcon } from "lucide-react";
@@ -14,7 +15,10 @@ import {
   type ScheduledTaskGroupHealth,
   type ScheduledTaskListItem,
 } from "@t3tools/client-runtime/scheduled-task-groups";
-import { orderByMostUrgentTask } from "@t3tools/client-runtime/scheduled-task-attention";
+import {
+  allScheduledTasksUp,
+  orderByMostUrgentTask,
+} from "@t3tools/client-runtime/scheduled-task-attention";
 import type { ScheduledTaskCopy } from "@t3tools/client-runtime/scheduled-task-sharing";
 import {
   isAtomCommandInterrupted,
@@ -166,6 +170,7 @@ function GroupHealth({ health }: { readonly health: ScheduledTaskGroupHealth }) 
 function ScheduledTaskGroupHeader({
   label,
   count,
+  normal,
   anyOn,
   nextRunAt,
   health,
@@ -176,6 +181,7 @@ function ScheduledTaskGroupHeader({
   /** Null for the tasks without a group. */
   readonly label: string | null;
   readonly count: number;
+  readonly normal: boolean;
   readonly anyOn: boolean;
   readonly nextRunAt: string | null;
   readonly health: ScheduledTaskGroupHealth | null;
@@ -199,19 +205,21 @@ function ScheduledTaskGroupHeader({
           {label ?? t("No group")}
         </span>
         <span className="shrink-0 text-xs text-muted-foreground">
-          {tn(count, "{count} task", "{count} tasks")}
+          {normal ? normalProcesses(count) : tn(count, "{count} task", "{count} tasks")}
         </span>
       </button>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-        {count > 0 && !anyOn ? (
-          <span>{t("Paused")}</span>
-        ) : nextRunAt !== null ? (
-          <span>
-            {tx("Next run {when}", { when: <ScheduledRelativeLabel value={nextRunAt} /> })}
-          </span>
-        ) : null}
-        {health !== null ? <GroupHealth health={health} /> : null}
-      </div>
+      {(!normal || expanded) && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+          {count > 0 && !anyOn ? (
+            <span>{t("Paused")}</span>
+          ) : nextRunAt !== null ? (
+            <span>
+              {tx("Next run {when}", { when: <ScheduledRelativeLabel value={nextRunAt} /> })}
+            </span>
+          ) : null}
+          {health !== null ? <GroupHealth health={health} /> : null}
+        </div>
+      )}
       {action}
     </div>
   );
@@ -241,6 +249,7 @@ export function ScheduledTaskGroupSections({
   );
   const { environments } = useEnvironments();
   const nowMinute = useNowMinute();
+  const { expanded: opened, toggleNormal } = useNormalGroupExpansion();
   const { isCollapsed, toggle } = useCollapsedGroups();
   const pause = useScheduledTaskGroupPause();
 
@@ -284,19 +293,27 @@ export function ScheduledTaskGroupSections({
         const groupAction =
           section.key === null ? null : scheduledTaskGroupAction(targets.map(({ task }) => task));
         const label = section.label ?? t("No group");
-        const expanded = !isCollapsed(section.key);
+        const key = section.key;
+        const normal =
+          key !== null &&
+          allScheduledTasksUp(
+            section.items.flatMap(scheduledTaskListItemCopies).map((copy) => copy.task),
+            Date.parse(`${nowMinute}:00.000Z`),
+          );
+        const expanded = normal ? opened.includes(key) : !isCollapsed(key);
         return (
           <div key={storedGroupKey(section.key)}>
             <ScheduledTaskGroupHeader
               label={section.label}
-              count={summary.count}
+              normal={normal}
+              count={normal ? section.items.length : summary.count}
               anyOn={section.items.some((item) =>
                 scheduledTaskListItemCopies(item).some(({ task }) => task.enabled),
               )}
               nextRunAt={summary.nextRunAt}
               health={summary.health}
               expanded={expanded}
-              onToggle={() => toggle(section.key)}
+              onToggle={() => (normal ? toggleNormal(key) : toggle(key))}
               action={
                 groupAction === null ? null : (
                   <Button

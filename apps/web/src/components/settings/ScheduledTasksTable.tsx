@@ -1,3 +1,4 @@
+import { TaskHealth } from "./ScheduledTaskHealth";
 import { CirclePlayIcon, PauseIcon } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { Skeleton } from "../ui/skeleton";
@@ -599,9 +600,16 @@ function LastResult({
     !task.lastRunError &&
     !decision &&
     task.failingCheck == null;
-  if (quiet) return <NotRunYet />;
+  if (quiet)
+    return (
+      <>
+        <TaskHealth tasks={[task]} />
+        <NotRunYet />
+      </>
+    );
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+      <TaskHealth tasks={[task]} />
       <RunStatusBadge task={task} />
       <TaskFailureRatio task={task} />
       <TaskLastRun environmentId={environmentId} task={task} />

@@ -50,6 +50,8 @@ import {
   ScheduledTaskDescription,
   ScheduledTaskError,
   ScheduledTaskFailingCheck,
+  ScheduledTaskRunSummary,
+  SCHEDULED_TASK_OUTCOME_LIMIT,
   type ScheduledTaskGetWebhookDeliveryInput,
   type ScheduledTaskGetWebhookDeliveryResult,
   type ScheduledTaskListResult,
@@ -455,6 +457,7 @@ const decodeRunConditionJson = Schema.decodeUnknownEffect(
 const decodeNoWorkSkipJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTaskNoWorkSkip),
 );
+const decodeRunSummary = Schema.decodeUnknownEffect(Schema.fromJsonString(ScheduledTaskRunSummary));
 const decodeFailingCheckJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTaskFailingCheck),
 );
@@ -615,6 +618,7 @@ interface ScheduledTaskRow {
   readonly run_condition_json?: string | null;
   /** The newest no-work skip from scheduled_task_runs; it outlives the condition that made it. */
   readonly no_work_skip_json?: string | null;
+  readonly run_summary_json?: string;
   /** The newest check from scheduled_task_runs while the task's condition keeps failing, else null. */
   readonly failing_check_json?: string | null;
   /** From scheduled_task_prompt_files: null when the task runs its own prompt. */
@@ -1118,6 +1122,9 @@ const decodeRow = Effect.fnUntraced(
       updatedAt: row.updated_at,
       nextRunAt: row.next_run_at,
       lastRunAt: row.last_run_at,
+      ...(row.run_summary_json === undefined
+        ? {}
+        : { runSummary: yield* decodeRunSummary(row.run_summary_json) }),
       lastRunStatus: row.last_run_status,
       lastRunError: row.last_run_error,
       runCount: row.run_count,
@@ -1744,9 +1751,25 @@ export const layer = Layer.effect(
         WHERE rc.task_id = scheduled_tasks.task_id)
     )`;
 
-    const selectAllRows = () =>
+    // oxlint-disable-next-line t3code/require-json-wrapped-subquery -- lastSucceededAt is a timestamp string, not nested JSON.
+    const runSummaryColumn = sql`(
+      SELECT json_object(
+        'latestAt', max(recent.started_at),
+        'lastSucceededAt', (SELECT r.started_at FROM scheduled_task_runs r
+          WHERE r.task_id = scheduled_tasks.task_id AND r.outcome = 'succeeded'
+          ORDER BY r.started_at DESC LIMIT 1),
+        'outcomes', json_group_array(recent.outcome ORDER BY recent.started_at DESC, recent.run_id DESC)
+      ) FROM (
+        SELECT started_at, run_id, outcome FROM scheduled_task_runs
+        WHERE task_id = scheduled_tasks.task_id
+        ORDER BY started_at DESC, run_id DESC LIMIT ${SCHEDULED_TASK_OUTCOME_LIMIT}
+      ) recent
+    ) AS run_summary_json,`;
+
+    const selectAllRows = (includeSummary = false) =>
       sql<ScheduledTaskRow>`
       SELECT
+        ${includeSummary ? runSummaryColumn : sql``}
         task_id,
         last_run_id,
         title,
@@ -1849,7 +1872,7 @@ export const layer = Layer.effect(
     `.pipe(NodeSqliteClient.readOnly);
 
     const listRows = Effect.fn("ScheduledTaskService.listRows")(function* (resolveModels = true) {
-      const rows = yield* selectAllRows();
+      const rows = yield* selectAllRows(true);
       const origin = yield* readWebhookOrigin;
       const resolveModel = withDefaultModel(yield* readSettings);
       const withCheck = withRunCheck(yield* Ref.get(runChecks));

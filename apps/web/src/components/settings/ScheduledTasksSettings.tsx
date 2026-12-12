@@ -1,3 +1,4 @@
+import { TaskHealth } from "./ScheduledTaskHealth";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
@@ -928,6 +929,7 @@ function LinkedScheduledTaskRow({
                 : t("{schedule} · paused", { schedule })
               : tx("{schedule} · {status}", { schedule, status: <TaskNextRun task={task} /> })}
           </span>
+          <TaskHealth tasks={[task]} />
           <RunStatusBadge task={task} />
           {task.lastRunAt !== null && task.lastRunStatus !== "running" ? (
             <span>

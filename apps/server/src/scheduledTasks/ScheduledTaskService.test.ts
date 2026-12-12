@@ -13,6 +13,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   type ScheduledTask,
   ScheduledTaskError,
+  ScheduledTaskRunSkipReason,
   type ScheduledTaskRunCheck,
   type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
@@ -3161,6 +3162,38 @@ it.effect("a check that skips a caught-up missed run records it as a catch-up", 
         assert.equal((yield* service.list()).tasks[0]!.nextRunAt, isoAt(14, 7));
       }),
   ),
+);
+
+it.effect(
+  "includes every skip reason in the ten latest outcomes without losing the last success",
+  () =>
+    withRunConditions(
+      () => Effect.succeed(NO_WORK),
+      ({ service, sql }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            conditionTask(),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          yield* service.runNow({ id: task.id });
+          const worked = (yield* runsOf(service))[0]!.startedAt;
+          for (const [index, reason] of ScheduledTaskRunSkipReason.literals.entries()) {
+            const at = DateTime.formatIso(DateTime.makeUnsafe(Date.parse(worked) + index + 1));
+            yield* sql`
+          INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at, completed_at, outcome, skip_reason)
+          VALUES (${reason}, ${task.id}, 'scheduled', ${at}, ${at}, 'skipped', ${reason})
+        `;
+            const summary = (yield* service.list()).tasks[0]!.runSummary;
+            assert.equal(summary?.latestAt, at);
+            assert.equal(summary?.outcomes[0], "skipped");
+            assert.equal(summary?.lastSucceededAt, worked);
+          }
+          assert.deepEqual(
+            (yield* service.list()).tasks[0]!.runSummary?.outcomes,
+            Array(10).fill("skipped"),
+          );
+        }),
+    ),
 );
 
 it.effect(

@@ -426,6 +426,8 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
         (current) => current.lastOccurrenceSkippedWithError === true,
       );
       expect(skippedAfterSuccess.lastActualRunFailed).toBe(false);
+      expect(skippedAfterSuccess.runSummary?.outcomes[0]).toBe("skipped");
+      expect(skippedAfterSuccess.runSummary?.lastSucceededAt).toBe(quiet.lastRunAt);
 
       // Released but still queued behind the busy run: the next skip is quiet and the row keeps
       // the held error, which is still not a failed run.

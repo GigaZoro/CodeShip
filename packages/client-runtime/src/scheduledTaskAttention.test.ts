@@ -1,8 +1,11 @@
+import { ScheduledTaskRunSkipReason, ScheduledTaskRunOutcome } from "@t3tools/contracts";
 import type { ScheduledTask } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   isFailingScheduledTask,
+  scheduledTaskHealth,
+  allScheduledTasksUp,
   orderByMostUrgentTask,
   scheduledTaskAttentionRank,
   sortTasksForAttention,
@@ -113,5 +116,75 @@ describe("orderByMostUrgentTask", () => {
       "Paused",
       "Empty",
     ]);
+  });
+});
+
+describe("scheduledTaskHealth", () => {
+  const at = "2026-12-01T10:00:00.000Z";
+  const now = Date.parse(at);
+  const old = "2026-12-01T08:00:00.000Z";
+  const task = {
+    enabled: true,
+    schedule: { type: "interval", everyMs: 60_000 },
+    createdAt: old,
+    lastRunStatus: "failed",
+    lastRunAt: old,
+  } as const;
+
+  it.each(ScheduledTaskRunSkipReason.literals)(
+    "counts %s as a heartbeat, never a failure or work",
+    (reason) => {
+      const occurrence = { startedAt: at, outcome: "skipped", skipReason: reason };
+      const runSummary = {
+        latestAt: occurrence.startedAt,
+        lastSucceededAt: old,
+        outcomes: [occurrence.outcome],
+      };
+      expect(scheduledTaskHealth({ ...task, runSummary }, now)).toEqual({
+        state: "up",
+        lastWorkedAt: old,
+        outcomes: ["skipped"],
+      });
+    },
+  );
+
+  it.each(ScheduledTaskRunOutcome.literals)("reads the latest %s from history", (outcome) => {
+    const runSummary = {
+      latestAt: at,
+      lastSucceededAt: outcome === "succeeded" ? at : null,
+      outcomes: [outcome],
+    };
+    expect(scheduledTaskHealth({ ...task, runSummary }, now)).toEqual({
+      state: outcome === "failed" ? "down" : "up",
+      lastWorkedAt: runSummary.lastSucceededAt,
+      outcomes: [outcome],
+    });
+  });
+
+  it("keeps empty and mixed groups open and never marks webhooks late", () => {
+    const webhook = {
+      ...task,
+      schedule: { type: "webhook" as const, signature: null },
+      lastRunStatus: "succeeded" as const,
+    };
+    expect(allScheduledTasksUp([], now)).toBe(false);
+    expect(allScheduledTasksUp([webhook], now)).toBe(true);
+    expect(allScheduledTasksUp([webhook, task], now)).toBe(false);
+  });
+
+  it("allows two intervals and one minute of grace, including before the first run", () => {
+    const fresh = { ...task, createdAt: at, lastRunAt: null, lastRunStatus: "never" as const };
+    expect(scheduledTaskHealth(fresh, now + 180_000).state).toBe("up");
+    expect(scheduledTaskHealth(fresh, now + 180_001).state).toBe("late");
+  });
+
+  it("prioritizes pause over a failing check and the check over lateness", () => {
+    const broken = {
+      ...task,
+      lastRunStatus: "succeeded" as const,
+      failingCheck: { at, check: { outcome: "failed", failure: null, exitCode: 1, detail: null } },
+    };
+    expect(scheduledTaskHealth(broken, now).state).toBe("down");
+    expect(scheduledTaskHealth({ ...broken, enabled: false }, now).state).toBe("paused");
   });
 });

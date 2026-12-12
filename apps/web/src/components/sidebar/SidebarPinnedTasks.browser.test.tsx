@@ -169,6 +169,30 @@ it("creates a folder from the Scheduled context menu and preserves pin order whe
   const pinnedRows = screen.getByRole("treeitem", { name: /^(Review issues|Audit changes)/ });
   await expect.element(pinnedRows.first()).toHaveAccessibleName(/^Review issues/);
   await expect.element(pinnedRows.last()).toHaveAccessibleName(/^Audit changes/);
+
+  const healthy = {
+    ...task,
+    group: "Maintenance",
+    schedule: { type: "fixed_time" as const, timeOfDay: "09:00" },
+  };
+  registry.set(
+    tasks,
+    AsyncResult.success({
+      tasks: [
+        healthy,
+        {
+          ...healthy,
+          id: ScheduledTaskId.make("audit"),
+          title: "Audit changes",
+          pinOrderKey: "a1",
+        },
+      ],
+    }),
+  );
+  await expect.element(folder).toHaveAccessibleName(/2 processes normal/);
+  await expect.element(folder).toHaveAttribute("aria-expanded", "false");
+  await folder.click();
+  await expect.element(pinnedRows.first().getByText("Up", { exact: true })).toBeVisible();
 });
 
 it("shows a task shared by two machines as one row that expands to each machine's copy", async () => {
@@ -211,6 +235,7 @@ it("shows a task shared by two machines as one row that expands to each machine'
   const row = screen.getByRole("treeitem", { name: /^Review issues/ });
   // One machine's failure names that machine instead of reading as healthy or failed everywhere.
   await expect.element(row).toHaveAccessibleName(/Failed on Server/);
+  await expect.element(row.getByText("Down", { exact: true })).toBeVisible();
   await expect.element(row).toHaveAttribute("aria-expanded", "false");
   await expect.element(screen.getByRole("treeitem", { name: /^Laptop/ })).not.toBeInTheDocument();
   row.element().focus();

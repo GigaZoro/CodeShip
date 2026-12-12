@@ -449,6 +449,14 @@ export const ScheduledTaskRunUnresolvedFallback = Schema.Struct({
 });
 export type ScheduledTaskRunUnresolvedFallback = typeof ScheduledTaskRunUnresolvedFallback.Type;
 
+export const SCHEDULED_TASK_OUTCOME_LIMIT = 10;
+export const ScheduledTaskRunSummary = Schema.Struct({
+  latestAt: Schema.NullOr(IsoDateTime),
+  lastSucceededAt: Schema.NullOr(IsoDateTime),
+  /** Newest first, including skips. Older clients tolerate new outcomes. */
+  outcomes: Schema.Array(Schema.String).check(Schema.isMaxLength(SCHEDULED_TASK_OUTCOME_LIMIT)),
+});
+
 /** One time a task fired, including fires that failed before a thread existed or were skipped. */
 export const ScheduledTaskRunRecord = Schema.Struct({
   id: TrimmedNonEmptyString,
@@ -788,6 +796,7 @@ export const ScheduledTask = Schema.Struct({
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
+  runSummary: Schema.optional(ScheduledTaskRunSummary),
   lastRunError: Schema.NullOr(Schema.String),
   /** True when the newest occurrence skipped with an error on this machine. */
   lastOccurrenceSkippedWithError: Schema.optional(Schema.Boolean),
@@ -889,9 +898,11 @@ export const LinkedScheduledTask = Schema.Struct({
   projectId: ProjectId,
   /** Null when that machine did not list the project. */
   projectTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.optional(IsoDateTime),
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
+  runSummary: Schema.optional(ScheduledTaskRunSummary),
   lastRunAt: Schema.NullOr(IsoDateTime),
   shared: Schema.Boolean,
   /** Absent from servers without run conditions. */

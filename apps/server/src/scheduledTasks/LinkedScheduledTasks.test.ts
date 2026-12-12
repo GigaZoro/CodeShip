@@ -28,6 +28,11 @@ const peerTask = {
   schedule: { type: "interval", everyMs: 1_800_000 },
   nextRunAt: "2026-11-07T15:30:00.000Z",
   lastRunStatus: "succeeded",
+  runSummary: {
+    latestAt: "2026-11-07T15:30:00.000Z",
+    lastSucceededAt: "2026-11-07T15:00:00.000Z",
+    outcomes: ["skipped", "succeeded"],
+  },
   lastRun: { at: "2026-11-07T15:00:00.000Z", outcome: "completed" },
   // A later skip is not a run, so it leaves "last run" alone.
   lastSkipped: {
@@ -107,6 +112,7 @@ it.effect("keeps a linked machine's tasks while it is offline, until its link is
               projectTitle: "PolyBot",
               lastRunAt: "2026-11-07T15:00:00.000Z",
               lastNoWorkSkip: peerTask.lastSkipped,
+              runSummary: peerTask.runSummary,
               shared: false,
             },
           ],

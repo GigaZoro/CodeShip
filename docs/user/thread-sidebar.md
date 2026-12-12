@@ -237,6 +237,22 @@ machines**, with the tasks each one last reported, even while it is offline. The
 there and refresh every few minutes. To change them, add the machine under
 **Settings → Machines & access**.
 
+### Check scheduled task health
+
+On web and desktop, **Scheduled tasks** and the **Scheduled** sidebar show the last successful
+run and up to ten recent outcomes, newest on the right. A skip counts as a sign the scheduler
+is running, even when it found no work. It leaves the last successful run unchanged.
+
+- **Up** means the task is enabled and no problem has been detected.
+- **Late** means an interval task has gone more than two intervals plus one minute without a
+  run or skip. Before the first run, the clock starts at creation.
+- **Down** means the latest occurrence failed or the run condition is repeatedly failing.
+- **Paused** means the task is switched off.
+
+Linked machines show their last reported history. Check when the machine last answered before
+acting on a late task. A folder whose tasks are all Up starts folded into a **processes normal**
+summary. Select the summary to see the tasks.
+
 ### Group scheduled tasks
 
 Choose **New folder** on the **Scheduled tasks** page to create an empty folder. To add a task,

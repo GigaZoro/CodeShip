@@ -235,6 +235,40 @@ describe("ScheduledTaskList", () => {
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
   });
 
+  it("folds a healthy Machine care group and reveals a later failure", async () => {
+    using ctx = setup();
+    const care = task("care", "Check disk", {
+      group: "Machine care",
+      schedule: { type: "fixed_time", timeOfDay: "09:00" },
+      lastRunStatus: "failed",
+      runSummary: {
+        latestAt: base.createdAt,
+        lastSucceededAt: base.createdAt,
+        outcomes: ["skipped", "succeeded"],
+      },
+    });
+    seed(ctx.registry, laptop, [care]);
+    seed(ctx.registry, desktop, []);
+    await using screen = await renderList(ctx.registry);
+    const header = screen.getByRole("button", { name: /Machine care.*1 process normal/ });
+    await expect.element(header).toHaveAttribute("aria-expanded", "false");
+    await header.click();
+    await expect.element(screen.getByText("Up", { exact: true })).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: /started, skipped/ })).toBeVisible();
+    await header.click();
+    seed(ctx.registry, laptop, [
+      {
+        ...care,
+        runSummary: {
+          latestAt: base.createdAt,
+          lastSucceededAt: base.createdAt,
+          outcomes: ["failed"],
+        },
+      },
+    ]);
+    await expect.element(screen.getByText("Down", { exact: true })).toBeVisible();
+  });
+
   it("orders folders by their most urgent task, keeping the folder order among equals", async () => {
     using ctx = setup();
     await page.viewport(1280, 800);
