@@ -9,6 +9,10 @@ it("requires a terminal repository gate or an explicit marker", () => {
   expect(requiredOperation("vp test run broken.test.ts")).toBeNull();
   expect(requiredOperation("echo 'T3_REQUIRED_OPERATION=delivery'")).toBeNull();
   expect(requiredOperation("T3_REQUIRED_OPERATION=migration node migrate.mjs")).toBe("migration");
+  expect(requiredOperation("node .github/scripts/landing-turn.cjs land")).toBeNull();
+  expect(
+    requiredOperation("node .github/scripts/landing-turn.cjs land-rebased --head sha"),
+  ).toBeNull();
   expect(requiredOperation("vp run check:changed")).toBe("repository_gate");
 });
 
@@ -24,7 +28,13 @@ it.effect("joins reports and proof to their own occurrence or fix chat", () =>
       const threadId = "chat" + n;
       const runId = "run" + n + ":scheduled";
       yield* sql`INSERT INTO scheduled_task_runs VALUES(${runId},${threadId},'succeeded',${n % 2 === 0 ? null : "completed"},NULL)`;
-      yield* recordScheduledReceipt(sql, "scheduled-task-message:" + runId, threadId, "2026-12-02");
+      yield* recordScheduledReceipt(
+        sql,
+        "scheduled-task-message:" + runId,
+        threadId,
+        "2026-12-02",
+        { timedOut: false, resultRun: { status: "completed" } },
+      );
       yield* sql`INSERT INTO monitoring_fix_chats VALUES(${threadId},'2026-12-01')`;
       if (n % 2 !== 0)
         yield* sql`INSERT INTO command_runs VALUES(${threadId},'2026-12-02','vp test run','exited',0)`;
@@ -34,6 +44,15 @@ it.effect("joins reports and proof to their own occurrence or fix chat", () =>
         "2026-12-02",
       );
     }
+    yield* sql`INSERT INTO scheduled_task_runs VALUES('background','task','succeeded',NULL,NULL)`;
+    yield* recordScheduledReceipt(sql, "scheduled-task-message:background", "task", "2026-12-02", {
+      timedOut: true,
+    });
+    yield* sql`UPDATE scheduled_task_runs SET reported_outcome='completed' WHERE run_id='background'`;
+    yield* recordScheduledReceipt(sql, "scheduled-task-message:background", "task", "2026-12-03", {
+      timedOut: false,
+      resultRun: { status: "completed" },
+    });
     const rows = yield* sql<{
       code: string;
       n: number;

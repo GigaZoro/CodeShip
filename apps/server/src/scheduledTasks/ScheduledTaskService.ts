@@ -1,3 +1,4 @@
+import { recordScheduledReceipt } from "../failures/contracts.ts";
 import {
   CommandId,
   EnvironmentId,
@@ -3071,13 +3072,26 @@ export const layer = Layer.effect(
       const { runs } = yield* threadManagement.getProjectThreadRecords(thread, ["runs"]);
       const dispatched = runs.find((run) => run.userMessageId === messageId);
       if (dispatched === undefined) return;
-      const { run } = yield* threadManagement.waitForThread({
+      const settlement = yield* threadManagement.waitForThread({
         ...thread,
         runId: dispatched.id,
+        untilDelegatedWorkSettled: true,
         timeoutMs: RUN_OUTCOME_WAIT_MS,
       });
+      const { run } = settlement;
       if (run === null || !isOrchestrationV2TerminalRunStatus(run.status)) return;
       if (run.status === "completed") {
+        yield* recordScheduledReceipt(
+          sql,
+          messageId,
+          threadId,
+          iso(yield* localNow),
+          settlement,
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not verify the scheduled run receipt", { taskId, cause }),
+          ),
+        );
         const removed = yield* sql`
           DELETE FROM scheduled_tasks
           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}

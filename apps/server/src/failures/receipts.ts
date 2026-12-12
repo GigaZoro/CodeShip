@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A read-only local CLI also works when the daemon has stopped.
 import * as NodeCrypto from "node:crypto";
-import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
 import * as Schema from "effect/Schema";
 import { printJson } from "../cli/thread.ts";
@@ -28,6 +27,8 @@ interface LocalRow {
   provider: string | null;
   account: string | null;
   build: string | null;
+  config: string | null;
+  ingested_at: string;
   message: string | null;
   advertised: "true" | "false" | null;
   cause_id: string;
@@ -59,9 +60,17 @@ function category(row: LocalRow) {
 }
 
 /** Only opaque identifiers and fixed vocabulary cross the boundary. The caller owns the ack. */
-export function receiptPage(db: NodeSqlite.DatabaseSync, machine: string, after: number) {
+export function receiptPage(db: NodeSqlite.DatabaseSync, after: number) {
   if (!Number.isSafeInteger(after) || after < 0) throw new RangeError("Invalid failure cursor");
+  const machine = db
+    .prepare("SELECT machine_alias FROM failure_runtime WHERE id=1")
+    .get()?.machine_alias;
+  if (typeof machine !== "string" || !machine) throw new Error("Missing local source identity");
   const source = digest("machine", machine);
+  const local = (domain: string, value: string) =>
+    NodeCrypto.createHmac("sha256", machine)
+      .update(JSON.stringify([domain, value]))
+      .digest("hex");
   const rows = db
     .prepare(`
     SELECT e.seq,e.attempt_id,e.class,coalesce(p.stage,e.stage) stage,
@@ -74,6 +83,7 @@ export function receiptPage(db: NodeSqlite.DatabaseSync, machine: string, after:
       json_extract(coalesce(p.facets,e.facets),'$.provider') AS provider,
       json_extract(e.facets,'$.accountAlias') AS account,
       json_extract(e.environment,'$.codeshipSha') AS build,
+      json_extract(e.environment,'$.agentConfigSha') AS config,e.ingested_at,
       CASE WHEN json_valid(i.payload_json) THEN substr(coalesce(
         json_extract(i.payload_json,'$.failure.message'), json_extract(i.payload_json,'$.message'),
         json_extract(i.payload_json,'$.error')),1,4096) END AS message
@@ -100,7 +110,10 @@ export function receiptPage(db: NodeSqlite.DatabaseSync, machine: string, after:
       catalogAdvertised:
         row.advertised === "true" ? true : row.advertised === "false" ? false : null,
       message,
-      variant: { provider: row.provider, account: row.account },
+      variant: {
+        provider: row.provider,
+        account: row.account ? local("account", row.account) : null,
+      },
       producer: row.producer,
       machine,
       time: row.occurred_at,
@@ -114,21 +127,41 @@ export function receiptPage(db: NodeSqlite.DatabaseSync, machine: string, after:
         code: digest("unknown", row.cause_id),
         message: null,
       });
-    if (!exported) throw new Error("Unexportable failure at sequence " + row.seq);
+    if (!exported) {
+      // Old or incompatible producers must not block a whole page. Keep the sequence and signal one pipeline defect.
+      const ingested = Date.parse(row.ingested_at);
+      return {
+        seq: row.seq,
+        source,
+        attempt: local("attempt", row.attempt_id),
+        cause: digest("pipeline", "invalid_record_v1"),
+        kind: "pipeline",
+        at: Number.isSafeInteger(ingested) ? ingested : 0,
+        chat: null,
+        account: null,
+        build: null,
+        config: null,
+      };
+    }
     return {
       seq: row.seq,
       source,
       cause: exported.fingerprintTag.slice(3),
-      attempt: digest("attempt", row.attempt_id),
-      chat: row.thread ? digest("thread", row.thread) : null,
+      attempt: local("attempt", row.attempt_id),
+      chat: row.thread ? local("thread", row.thread) : null,
       account: exported.variant.account?.split(":")[1] ?? null,
       kind: refusal && !row.recovered ? "contract" : category(row),
       at: Date.parse(exported.firstSeen),
+      config: row.config && /^[0-9a-f]{40}$/.test(row.config) ? row.config : null,
       build: row.build && /^[0-9a-f]{40}$/.test(row.build) ? row.build : null,
     };
   });
   const dead = db.prepare("SELECT count(*) AS depth FROM failure_deadletter").get();
-  const head = db.prepare("SELECT coalesce(max(seq),0) AS head FROM failure_events").get();
+  const head = db
+    .prepare(
+      "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='failure_events'),0) AS head",
+    )
+    .get();
   return { source, receipts, deadLetters: Number(dead?.depth), head: Number(head?.head) };
 }
 
@@ -153,7 +186,7 @@ export const failureReceiptsCommand = Command.make("failure-receipts", {
       const page = yield* Effect.try({
         try: () => {
           using db = new NodeSqlite.DatabaseSync(config.dbPath, { readOnly: true, timeout: 5000 });
-          return receiptPage(db, NodeOS.hostname(), flags.after);
+          return receiptPage(db, flags.after);
         },
         catch: () => new ReceiptReadError({}),
       });

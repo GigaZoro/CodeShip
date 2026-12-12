@@ -880,3 +880,19 @@ test("a lander queued for main's turn ends on a conflict with a main that moved 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("temporary landing gates cannot report to the installed failure ledger", () => {
+  assert.equal(process.env.T3CODE_HOME, path.join(process.env.XDG_CACHE_HOME, "test-t3-home"));
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const recorded = [];
+  const send = (_cmd, _args, opts) => {
+    recorded.push(JSON.parse(opts.input).stage);
+    return { status: 0 };
+  };
+  reportRequiredOutcome("landing", 1, send, { outcome: "conflict" });
+  reportRequiredOutcome("landing", 1, send, { outcome: "rebased" });
+  reportRequiredOutcome("pre_push", 1, send, { insideLanding: true });
+  reportRequiredOutcome("landing", 1, send, { outcome: "check-failed" });
+  reportRequiredOutcome("pre_push", 1, send);
+  assert.deepEqual(recorded, ["landing", "pre_push"]);
+});

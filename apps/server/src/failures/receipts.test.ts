@@ -39,7 +39,7 @@ it("adopts only verified effort mismatches and never exports local diagnostic va
       }),
     );
   }
-  const page = receiptPage(db, "private-machine", 0);
+  const page = receiptPage(db, 0);
   expect(page.head).toBe(3);
   expect(new Set(page.receipts.map((row) => row.cause)).size).toBe(3);
   expect(page.receipts[0]).toMatchObject({
@@ -57,9 +57,9 @@ it("adopts only verified effort mismatches and never exports local diagnostic va
       .digest("hex"),
   });
   expect(JSON.stringify(page)).not.toMatch(/private|example-model|reasoningEffort|ultra/);
-  expect(receiptPage(db, "private-machine", 1).receipts).toEqual(page.receipts.slice(1));
-  expect(receiptPage(db, "private-machine", 3).receipts).toEqual([]);
-  expect(() => receiptPage(db, "private-machine", -1)).toThrow();
+  expect(receiptPage(db, 1).receipts).toEqual(page.receipts.slice(1));
+  expect(receiptPage(db, 3).receipts).toEqual([]);
+  expect(() => receiptPage(db, -1)).toThrow();
 });
 
 it("uses the original cause of a heal and keeps an opaque unclassifiable event from blocking the page", () => {
@@ -72,7 +72,7 @@ it("uses the original cause of a heal and keeps an opaque unclassifiable event f
   insert.run("three", null, "run", "runtime", null, at, "12345");
   insert.run("four", null, "run", "runtime", null, at, "12345");
   insert.run("five", null, "run", "contract_violation", "mcp_is_error", at, "[masked]");
-  const { receipts } = receiptPage(db, "local", 0);
+  const { receipts } = receiptPage(db, 0);
   expect(receipts[1]).toMatchObject({ kind: "heal", cause: receipts[0]?.cause });
   expect(receipts[2]?.cause).not.toEqual(receipts[3]?.cause);
   expect(receipts[4]?.kind).toEqual("mcp");
@@ -95,7 +95,7 @@ it("captures an actual retry recovery once and leaves ordinary success alone", (
   }
   db.exec("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
   db.exec("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
-  const { receipts } = receiptPage(db, "local", 0);
+  const { receipts } = receiptPage(db, 0);
   expect(receipts.filter((x) => x.kind === "heal")).toHaveLength(1);
   expect(receipts.filter((x) => x.kind === "rotation")).toHaveLength(1);
   expect(receipts.find((x) => x.kind === "heal")?.cause).toBe(receipts[0]?.cause);
@@ -108,7 +108,48 @@ it("separates account rotation from schedule recovery and ignores ordinary runs"
     UPDATE scheduled_task_runs SET outcome='succeeded';
     INSERT INTO orchestration_v2_projection_runs VALUES('run','codex','private','{"autoRouteRefusals":[{}]}','t','running',NULL,'${at}');
     UPDATE orchestration_v2_projection_runs SET status='completed';`);
-  const page = receiptPage(db, "local", 0);
+  const page = receiptPage(db, 0);
   expect(page.receipts.map((row) => row.kind)).toEqual(["rotation", "heal", "rotation"]);
   expect(JSON.stringify(page)).not.toContain("private");
+});
+
+it("advances past malformed historical events, keeps opaque source identities and never regresses a retained cursor", () => {
+  using db = openLedger();
+  const insert = db.prepare(
+    "INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,environment) VALUES(?,'codeship',?,'runtime','refused',?,?)",
+  );
+  const config = "c".repeat(40);
+  for (const [i, stamp] of [
+    at,
+    "2026-02-30T00:00:00.000Z",
+    "2026-12-01T25:00:00.000Z",
+    at,
+    at,
+  ].entries()) {
+    insert.run(
+      "attempt" + i,
+      i === 3 ? "x".repeat(129) : "gate",
+      stamp,
+      JSON.stringify({ agentConfigSha: config }),
+    );
+  }
+  const page = receiptPage(db, 0);
+  expect(page.receipts.map((row) => row.kind)).toEqual([
+    "runtime",
+    "pipeline",
+    "pipeline",
+    "pipeline",
+    "runtime",
+  ]);
+  expect(page.receipts[4]).toMatchObject({ config });
+  expect(page.receipts.every((row) => Number.isSafeInteger(row.at))).toBe(true);
+  expect(page.source).not.toEqual(
+    NodeCrypto.createHash("sha256")
+      .update(JSON.stringify(["machine", "host"]))
+      .digest("hex"),
+  );
+  expect(receiptPage(db, 0).source).toBe(page.source);
+  expect(receiptPage(db, 1).receipts).toEqual(page.receipts.slice(1));
+  db.exec("DELETE FROM failure_events");
+  expect(receiptPage(db, 5)).toMatchObject({ head: 5, receipts: [] });
 });

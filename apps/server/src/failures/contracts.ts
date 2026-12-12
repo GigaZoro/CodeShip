@@ -44,7 +44,12 @@ export const recordScheduledReceipt = Effect.fn("FailureLedger.scheduledReceipt"
   messageId: string,
   threadId: string,
   occurredAt: string,
+  settlement: {
+    readonly timedOut: boolean;
+    readonly resultRun?: { readonly status: string } | undefined;
+  },
 ) {
+  if (settlement.timedOut || settlement.resultRun?.status !== "completed") return;
   const prefix = "scheduled-task-message:";
   if (!messageId.startsWith(prefix)) return;
   const key = messageId.slice(prefix.length);
@@ -53,7 +58,7 @@ export const recordScheduledReceipt = Effect.fn("FailureLedger.scheduledReceipt"
       'missing_run_receipt',${occurredAt},json_object('runId',run_id,'threadId',${threadId})
     FROM scheduled_task_runs WHERE (prompt_message_id=${messageId} OR
         (prompt_message_id IS NULL AND run_id IN (${key},${key.replace(/:scheduled$/, ":catch_up")})))
-      AND (thread_id=${threadId} OR (outcome='running' AND thread_id IS NULL))
-      AND outcome IN ('running','succeeded') AND reported_outcome IS NULL
+      AND thread_id=${threadId}
+      AND outcome='succeeded' AND reported_outcome IS NULL
     ON CONFLICT(attempt_id) DO NOTHING`;
 });

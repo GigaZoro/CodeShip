@@ -10,6 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { GIT_OUTPUT_MAX_BYTES } from "../../../../.github/scripts/git-history.cjs";
 
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
+declare const __T3CODE_BUILD_COMMIT__: string;
 const sha = (value: string | undefined) =>
   value && /^[a-f0-9]{40,64}$/i.test(value) ? value : null;
 async function revision(root: string, override: string | undefined) {
@@ -37,7 +38,9 @@ export const snapshotFailureRuntime = Effect.fn("FailureLedger.snapshotRuntime")
   );
   const [codeshipSha, agentConfigSha] = yield* Effect.promise(() =>
     Promise.all([
-      revision(NodePath.resolve(import.meta.dirname, "../../../.."), sourceOverride),
+      typeof __T3CODE_BUILD_COMMIT__ === "string"
+        ? (sha(__T3CODE_BUILD_COMMIT__) ?? sha(sourceOverride))
+        : revision(NodePath.resolve(import.meta.dirname, "../../../.."), sourceOverride),
       revision(NodePath.join(NodeOS.homedir(), ".agents"), configOverride),
     ]),
   );

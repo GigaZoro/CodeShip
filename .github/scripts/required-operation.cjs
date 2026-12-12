@@ -2,8 +2,13 @@ const { randomUUID } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 
 // Keep the original gate result even when a host has not installed the ledger migration yet.
-function reportRequiredOutcome(stage, exitCode, send = spawnSync) {
-  if (exitCode === 0) return;
+function reportRequiredOutcome(
+  stage,
+  exitCode,
+  send = spawnSync,
+  { outcome, insideLanding = false } = {},
+) {
+  if (exitCode === 0 || outcome === "conflict" || outcome === "rebased" || insideLanding) return;
   const report = {
     attemptId: randomUUID(),
     producer: "codeship_gate",
@@ -21,4 +26,7 @@ function reportRequiredOutcome(stage, exitCode, send = spawnSync) {
 }
 
 module.exports = { reportRequiredOutcome };
-if (require.main === module) reportRequiredOutcome(process.argv[2], Number(process.argv[3]));
+if (require.main === module)
+  reportRequiredOutcome(process.argv[2], Number(process.argv[3]), spawnSync, {
+    insideLanding: process.argv[2] === "pre_push" && Boolean(process.env.T3_LANDING_TURN),
+  });

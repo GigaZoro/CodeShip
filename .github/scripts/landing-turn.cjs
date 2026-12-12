@@ -6426,6 +6426,7 @@ async function main(
     probeTimeoutMs,
     probeRetryMs,
     statfs,
+    terminalOutcome,
   } = {},
 ) {
   const [command, ...rest] = argv;
@@ -6543,9 +6544,11 @@ async function main(
           ],
           { ...process.env, [RECORD_ENV]: carry },
         );
+        if (relaunch.status !== null && relaunch.status !== undefined) terminalOutcome?.("rebased");
         if (relaunch.status === 0 || relaunch.signal || relaunch.stopped) staysForWork = false;
         return relaunch.status ?? 1;
       }
+      terminalOutcome?.(result.status);
       console.log(
         JSON.stringify(result.status === "check-failed" ? { ...result, ...checkFailure } : result),
       );
@@ -6617,13 +6620,20 @@ async function main(
 }
 
 if (require.main === module) {
+  let outcome;
   const finish = (code) => {
     process.exitCode = code;
     if (code !== 0 && ["land", "land-rebased"].includes(process.argv[2])) {
-      require("./required-operation.cjs").reportRequiredOutcome("landing", code);
+      require("./required-operation.cjs").reportRequiredOutcome("landing", code, undefined, {
+        outcome,
+      });
     }
   };
-  main(process.argv.slice(2)).then(finish, (error) => {
+  main(process.argv.slice(2), {
+    terminalOutcome: (status) => {
+      outcome = status;
+    },
+  }).then(finish, (error) => {
     console.error(error.message);
     finish(1);
   });

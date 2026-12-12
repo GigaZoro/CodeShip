@@ -3,14 +3,19 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as Schema from "effect/Schema";
+import { isoTime } from "./failureExport.ts";
 
 const token = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,255}$/));
-const instant = Schema.String.check(Schema.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/));
+const dimension = token.check(Schema.isMaxLength(128));
+const instant = Schema.String.check(
+  Schema.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/),
+  Schema.makeFilter((value) => isoTime(value) !== null),
+);
 const Report = Schema.Struct({
   attemptId: token,
   retryOf: Schema.optional(token),
-  producer: token,
-  stage: token,
+  producer: dimension,
+  stage: dimension,
   class: token,
   code: Schema.optional(token),
   occurredAt: instant,

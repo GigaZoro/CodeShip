@@ -108,7 +108,7 @@ function opaqueId<const Domain extends string>(
   return `${domain}1:${hash}`;
 }
 
-function isoTime(value: LocalFailure["time"]): string | null {
+export function isoTime(value: LocalFailure["time"]): string | null {
   const ms = typeof value === "string" && UTC_TIME.test(value) ? Date.parse(value) : value;
   if (typeof ms !== "number" || !Number.isSafeInteger(ms) || Math.abs(ms) > 8.64e15) return null;
   const iso = DateTime.formatIso(DateTime.makeUnsafe(ms));

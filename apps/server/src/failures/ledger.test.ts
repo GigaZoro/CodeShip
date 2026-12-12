@@ -90,6 +90,15 @@ it("quarantines invalid reports by digest and accepts the next valid attempt", a
       class: "required_operation_failed",
       occurredAt: "2026-12-01T12:00:00.000Z",
     });
+    for (const invalid of [
+      { occurredAt: "2026-02-30T10:00:00.000Z" },
+      { observedAt: "2026-12-01T25:00:00.000Z" },
+      { producer: "p".repeat(129) },
+      { stage: "x".repeat(129) },
+    ])
+      await expect(report(JSON.stringify({ ...JSON.parse(valid), ...invalid }))).rejects.toThrow(
+        "Invalid failure",
+      );
     await report(valid);
     await report(valid);
     expect(db.prepare("SELECT count(*) n FROM failure_events").get()?.n).toBe(1);

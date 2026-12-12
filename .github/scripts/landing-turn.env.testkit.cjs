@@ -24,6 +24,7 @@ process.on("exit", () => {
 
 Object.assign(process.env, {
   XDG_CACHE_HOME: cache,
+  T3CODE_HOME: path.join(cache, "test-t3-home"),
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_AUTHOR_NAME: "Fixture",
