@@ -65,14 +65,18 @@ const usage = (
 });
 
 /** One instance's resets on `login`; instances made on the same login share its lock. */
-const makeResetsOn = Effect.fnUntraced(function* (login: Login, fake: FakeClaude) {
+const makeResetsOn = Effect.fnUntraced(function* (
+  login: Login,
+  fake: FakeClaude,
+  environment: NodeJS.ProcessEnv = {},
+) {
   const reads = yield* Queue.unbounded<void>();
   const resets = yield* withFakeClaude(
     fake,
     ClaudeResetCredits.makeClaudeLimitResets({
       accountConfigPath: login.accountConfigPath,
       loginKey: login.directory,
-      terminal: { binaryPath: "claude", environment: {}, cwd: `${login.directory}/limit-reset` },
+      terminal: { binaryPath: "claude", environment, cwd: `${login.directory}/limit-reset` },
       onRead: Queue.offer(reads, undefined).pipe(Effect.asVoid),
     }),
   ).pipe(Effect.provideService(HostProcess.Platform, "linux"));
@@ -262,6 +266,27 @@ describe("withUsage", () => {
 it.layer(Layer.mergeAll(NodeServices.layer, ResetCreditCoordinator.layerTest))(
   "makeClaudeLimitResets",
   (it) => {
+    it.effect("never spends an injected token's reset on behalf of the saved browser login", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const login = yield* writeConfig(GRANTED_ON, "browser");
+        const fake = makeFakeClaude({ reactions: GRANTS_REACTIONS });
+        const { resets, finishedRead } = yield* makeResetsOn(login, fake, {
+          CLAUDE_CODE_OAUTH_TOKEN: "other-login",
+        });
+        const rejected = yield* resets
+          .claim(usageAccountKey("browser"), "full")
+          .pipe(Effect.result);
+        expect(rejected).toMatchObject({ _tag: "Failure", failure: { reason: "accountChanged" } });
+        expect(fake.spawns).toEqual([]);
+        yield* resets.current(usage(40));
+        yield* finishedRead;
+        expect(yield* resets.current(usage(40))).toMatchObject({
+          resetCredits: { availableCount: 3 },
+        });
+      }),
+    );
+
     it.effect("with both flags off publishes no grants and starts no terminal", () =>
       Effect.gen(function* () {
         const { resets, fake } = yield* makeResets(undefined, { reactions: GRANTS_REACTIONS });

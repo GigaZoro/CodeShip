@@ -48,6 +48,10 @@ const ISO_DATETIME_PATTERN =
 
 const textDecoder = new TextDecoder();
 const fingerprint = (token: string) => NodeCrypto.createHash("sha256").update(token).digest("hex");
+export const claudeOAuthTokenProfileId = (environment: NodeJS.ProcessEnv) => {
+  const token = environment.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+  return token ? `oauth-token:${fingerprint(token).slice(0, 16)}` : undefined;
+};
 const decodeConfig = Schema.decodeUnknownSync(ClaudeSettings);
 const decodeConfigOption = Schema.decodeUnknownOption(ClaudeSettings);
 const isProviderInstanceId = Schema.is(ProviderInstanceId);

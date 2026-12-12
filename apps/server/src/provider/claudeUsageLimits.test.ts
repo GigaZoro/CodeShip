@@ -316,6 +316,87 @@ describe("claudeRateLimitEventToUpdate", () => {
     },
   );
 
+  // Five native Claude frames from one token-configured instance. Times and usage are anonymized.
+  const weeklyFrames = [
+    {
+      status: "allowed",
+      resetsAt: 1792760400,
+      rateLimitType: "seven_day",
+      overageStatus: "rejected",
+      overageDisabledReason: "org_level_disabled",
+      isUsingOverage: false,
+      unifiedWindows: { seven_day: { utilization: 0.41, resetsAt: 1792760400, status: "allowed" } },
+    },
+    {
+      status: "allowed_warning",
+      resetsAt: 1792760400,
+      rateLimitType: "seven_day",
+      utilization: 0.57,
+      overageStatus: "rejected",
+      overageDisabledReason: "org_level_disabled",
+      isUsingOverage: false,
+      unifiedWindows: { seven_day: { utilization: 0.57, resetsAt: 1792760400, status: "allowed" } },
+      overageEnabled: false,
+    },
+    {
+      status: "allowed_warning",
+      resetsAt: 1792760400,
+      rateLimitType: "seven_day",
+      utilization: 0.66,
+      overageStatus: "rejected",
+      overageDisabledReason: "org_level_disabled",
+      isUsingOverage: false,
+      unifiedWindows: { seven_day: { utilization: 0.66, resetsAt: 1792760400, status: "allowed" } },
+    },
+    {
+      status: "allowed_warning",
+      resetsAt: 1792760400,
+      rateLimitType: "seven_day",
+      utilization: 0.75,
+      overageStatus: "rejected",
+      overageDisabledReason: "org_level_disabled",
+      isUsingOverage: false,
+      surpassedThreshold: 0.75,
+      unifiedWindows: {
+        seven_day: {
+          utilization: 0.75,
+          resetsAt: 1792760400,
+          status: "allowed_warning",
+          surpassedThreshold: 0.75,
+        },
+      },
+    },
+    {
+      status: "allowed_warning",
+      resetsAt: 1792760400,
+      rateLimitType: "seven_day",
+      utilization: 0.86,
+      overageStatus: "rejected",
+      overageDisabledReason: "org_level_disabled",
+      isUsingOverage: false,
+      surpassedThreshold: 0.75,
+      unifiedWindows: {
+        seven_day: {
+          utilization: 0.86,
+          resetsAt: 1792760400,
+          status: "allowed_warning",
+          surpassedThreshold: 0.75,
+        },
+      },
+    },
+  ] as const;
+
+  it.each(weeklyFrames)("reads recorded weekly window %# with status $status", (info) => {
+    const update = claudeRateLimitEventToUpdate(info, noNames);
+    expect(update?.windows).toEqual([
+      expect.objectContaining({
+        id: "seven_day",
+        usedPercent: info.unifiedWindows.seven_day.utilization * 100,
+        resetsAt: "2026-10-23T13:00:00.000Z",
+      }),
+    ]);
+  });
+
   it("reads the unified windows emitted by setup-token sessions without top-level utilization", () => {
     const event = {
       status: "allowed" as const,

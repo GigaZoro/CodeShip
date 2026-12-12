@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 import {
+  appendAutoRouteRefusal,
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
@@ -1916,7 +1917,7 @@ export const layer: Layer.Layer<
                       ...unstarted,
                       run: {
                         ...run,
-                        autoRouteRefusals: [...(run.autoRouteRefusals ?? []), run.autoRoute],
+                        autoRouteRefusals: appendAutoRouteRefusal(run, run.autoRoute),
                       },
                     }
                   : unstarted,

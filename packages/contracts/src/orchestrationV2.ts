@@ -30,6 +30,7 @@ import {
   MessageId,
   EnvironmentId,
   NodeId,
+  ForwardCompatibleOptional,
   ForwardCompatibleUnion,
   ForwardCompatibleUnionArray,
   GitRefName,
@@ -1087,6 +1088,31 @@ export const AutoRouteDecision = Schema.Struct({
 });
 export type AutoRouteDecision = typeof AutoRouteDecision.Type;
 
+export const MAX_AUTO_ROUTE_REFUSALS = 32;
+
+function recentAutoRouteRefusals(history: readonly AutoRouteDecision[]) {
+  return history.length > MAX_AUTO_ROUTE_REFUSALS
+    ? history.slice(-MAX_AUTO_ROUTE_REFUSALS)
+    : history;
+}
+
+export function appendAutoRouteRefusal(
+  run: Pick<OrchestrationV2Run, "autoRouteRefusals">,
+  decision: AutoRouteDecision,
+) {
+  return recentAutoRouteRefusals([...(run.autoRouteRefusals ?? []), decision]);
+}
+
+// Older runs had no bound. Keep the latest evidence and leave saturated runs ineligible for retry.
+const AutoRouteRefusals = Schema.Array(AutoRouteDecision)
+  .pipe(
+    Schema.decode({
+      decode: SchemaGetter.transform(recentAutoRouteRefusals),
+      encode: SchemaGetter.passthrough(),
+    }),
+  )
+  .check(Schema.isMaxLength(MAX_AUTO_ROUTE_REFUSALS));
+
 export const OrchestrationV2Run = Schema.Struct({
   /** The original demand for this work. Historical runs can omit it. */
   demandId: Schema.optional(Schema.NullOr(DemandId)),
@@ -1095,8 +1121,8 @@ export const OrchestrationV2Run = Schema.Struct({
   ordinal: PositiveInt,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
-  autoRoute: Schema.optional(AutoRouteDecision),
-  autoRouteRefusals: Schema.optional(Schema.Array(AutoRouteDecision)),
+  autoRoute: ForwardCompatibleOptional(AutoRouteDecision),
+  autoRouteRefusals: ForwardCompatibleOptional(AutoRouteRefusals),
   crossProviderFailoverFrom: Schema.optional(ProviderInstanceId),
   providerThreadId: Schema.NullOr(ProviderThreadId),
   userMessageId: MessageId,
@@ -3332,6 +3358,9 @@ export const OrchestrationV2ThreadVisitJson = Schema.Struct({
 
 export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => ({
   ...fields,
+  // Execution replays this receipt to enforce funding. Dropping it would turn Auto into a manual run.
+  autoRoute: Schema.optional(AutoRouteDecision),
+  autoRouteRefusals: Schema.optional(AutoRouteRefusals),
   requestedAt: Schema.DateTimeUtcFromString,
   startedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),

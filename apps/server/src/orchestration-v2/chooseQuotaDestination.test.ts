@@ -91,6 +91,46 @@ const [a, b, c] = providers.map((p) => p.driver) as [
   ProviderDriverKind,
   ProviderDriverKind,
 ];
+it.effect(
+  "records only the winning funding proof and explains unverified and skipped alternatives",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const [winner, peer, skipped] = providers as [ServerProvider, ServerProvider, ServerProvider];
+      const result = yield* chooseQuotaDestination(
+        {
+          ...context,
+          providers: providers.map((p) => ({
+            ...p,
+            auth: { ...p.auth, fundingScope: "workspace" as const },
+          })),
+          workspaceFundingByModel: new Map([
+            [
+              winner.instanceId,
+              new Map([
+                ["main", "included" as const],
+                ["alternative", "unknown" as const],
+              ]),
+            ],
+            [peer.instanceId, new Map([["main", "unknown" as const]])],
+            [skipped.instanceId, new Map([["main", "included" as const]])],
+          ]),
+        },
+        "interactive",
+        { accepts: (p) => p.driver !== skipped.driver },
+      );
+      expect(result).toMatchObject({
+        kind: "selected",
+        decision: { driver: winner.driver },
+        fundingEvidence: "known",
+        exclusions: [
+          { instanceId: peer.instanceId, reason: "funding_unverified", fundingSource: "workspace" },
+          { instanceId: skipped.instanceId, reason: "not_eligible" },
+        ],
+      });
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 const rounds = [
   { id: "ideas", participants: [{ id: "first", role: "review", targets: [{ driverKind: a }] }] },
   {

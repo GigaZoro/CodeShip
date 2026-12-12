@@ -3,17 +3,30 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import {
+  AutoRoutingConstraints,
   CommandId,
+  DelegatedTaskRole,
   EnvironmentId,
+  IsoDateTime,
+  ModelSelection,
   NodeId,
+  PositiveInt,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderOptionSelection,
+  QuotaProfileBinding,
   RunAttemptId,
   RunId,
+  RuntimeMode,
   ScheduledTaskId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./index.ts";
 import {
+  appendAutoRouteRefusal,
+  AutoRouteDecision,
   latestProviderTurnForAttempt,
+  MAX_AUTO_ROUTE_REFUSALS,
   OrchestrationV2CheckpointFileSummary,
   OrchestrationV2DispatchCommandError,
   repositoryRewindCheckpoint,
@@ -22,6 +35,8 @@ import {
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
+  OrchestrationV2Run,
+  OrchestrationV2RunJson,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShellJson,
   OrchestrationV2SubagentJson,
@@ -47,6 +62,131 @@ it("preserves catalog evidence across a failure round trip and leaves older refu
     const record = { ...failure, ...proof };
     expect(decode(encode(record))).toEqual(record);
   }
+});
+
+describe("Auto receipts on mixed-version connections", () => {
+  // Pin the last client before the extra routing diagnostics, including its closed literals.
+  const AutoDecisionAt57cf2e767f = Schema.Struct({
+    version: Schema.Literal(1),
+    linkedBinding: Schema.optional(QuotaProfileBinding),
+    driver: ProviderDriverKind,
+    selection: ModelSelection,
+    entitlement: Schema.NullOr(Schema.String),
+    accountBinding: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    decidedAt: IsoDateTime,
+    workClass: Schema.Literals(["interactive", "scheduled", "delegated", "text"]),
+    requiredOptions: Schema.optional(Schema.Array(ProviderOptionSelection)),
+    reviewOfInstanceId: Schema.optional(ProviderInstanceId),
+    runtimeMode: Schema.optional(RuntimeMode),
+    routingConstraints: Schema.optional(AutoRoutingConstraints),
+    role: Schema.optional(DelegatedTaskRole),
+    pool: Schema.optional(Schema.String),
+    poolScope: Schema.optional(Schema.Literals(["account", "model", "shared"])),
+    comparisonUnavailable: Schema.optional(Schema.Literal(true)),
+    poolMinutes: Schema.optional(PositiveInt),
+    effort: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+    onCredits: Schema.optional(Schema.Boolean),
+    protectedTurns: Schema.optional(Schema.Finite),
+    reason: Schema.Literals([
+      "only_available",
+      "ordinary_allowance",
+      "tools_available",
+      "workflow_required",
+      "independent_review",
+      "workflow_headroom",
+      "available_capacity",
+      "upcoming_reset",
+      "depletion_balance",
+      "provider_rotation",
+    ]),
+    alternative: Schema.NullOr(ProviderDriverKind),
+    alternativeResetsAt: Schema.optional(IsoDateTime),
+    resetsAt: Schema.NullOr(IsoDateTime),
+    observedAt: Schema.NullOr(IsoDateTime),
+    inventory: Schema.Literals(["measured", "partial", "unknown"]),
+  });
+
+  const receipt = {
+    version: 1,
+    driver: "codex",
+    selection: { instanceId: "first", model: "gpt-6" },
+    entitlement: null,
+    accountBinding: "binding",
+    decidedAt: DateTime.formatIso(now),
+    workClass: "interactive",
+    reason: "provider_rotation",
+    alternative: null,
+    resetsAt: null,
+    observedAt: null,
+    inventory: "partial",
+  };
+  const run = {
+    id: "run",
+    threadId: "thread",
+    ordinal: 1,
+    providerInstanceId: "first",
+    modelSelection: receipt.selection,
+    autoRoute: receipt,
+    autoRouteRefusals: [receipt],
+    providerThreadId: null,
+    userMessageId: "message",
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "starting",
+    requestedAt: DateTime.formatIso(now),
+    startedAt: null,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  const wire = Schema.toCodecJson(OrchestrationV2Run);
+  const read = Schema.decodeUnknownSync(wire);
+  const readStored = Schema.decodeUnknownSync(OrchestrationV2RunJson);
+  it("keeps emitted Auto reasons and inventories readable by the older client", () => {
+    const legacy = Schema.decodeUnknownSync(
+      Schema.Struct({
+        autoRoute: Schema.optional(AutoDecisionAt57cf2e767f),
+        autoRouteRefusals: Schema.optional(Schema.Array(AutoDecisionAt57cf2e767f)),
+      }),
+    );
+    for (const reason of AutoRouteDecision.fields.reason.literals) {
+      for (const inventory of AutoRouteDecision.fields.inventory.literals) {
+        const autoRoute = { ...receipt, reason, inventory };
+        const encoded = Schema.encodeSync(wire)(readStored({ ...run, autoRoute }));
+        expect(legacy(encoded)).toEqual({ autoRoute, autoRouteRefusals: [receipt] });
+      }
+    }
+  });
+
+  it("drops only unreadable Auto evidence on the wire and rejects it in execution storage", () => {
+    const next = { ...run, autoRoute: { ...receipt, version: 2 } };
+    expect(read(next)).not.toHaveProperty("autoRoute");
+    expect(read(next).autoRouteRefusals).toEqual([receipt]);
+    expect(() => readStored(next)).toThrow();
+    const refusal = { ...run, autoRouteRefusals: [{ ...receipt, reason: "future" }] };
+    expect(read(refusal)).not.toHaveProperty("autoRouteRefusals");
+    expect(read(refusal).autoRoute).toEqual(receipt);
+    expect(() => readStored(refusal)).toThrow();
+  });
+
+  it("bounds prior Auto refusals without losing the latest refusal or the active payer", () => {
+    const autoRouteRefusals = Array.from({ length: MAX_AUTO_ROUTE_REFUSALS + 1 }, (_, index) => ({
+      ...receipt,
+      entitlement: String(index),
+    }));
+    const stored = readStored({ ...run, autoRouteRefusals });
+    expect(stored.autoRouteRefusals).toEqual(autoRouteRefusals.slice(1));
+    expect(read(Schema.encodeSync(wire)(stored)).autoRouteRefusals).toEqual(
+      autoRouteRefusals.slice(1),
+    );
+    const fromPeer = read({ ...run, autoRouteRefusals });
+    expect(fromPeer.autoRoute).toEqual(receipt);
+    expect(fromPeer.autoRouteRefusals).toEqual(autoRouteRefusals.slice(1));
+    expect(appendAutoRouteRefusal(stored, stored.autoRoute!)).toEqual([
+      ...autoRouteRefusals.slice(2),
+      receipt,
+    ]);
+  });
 });
 
 const decodeOrchestrationV2TurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);

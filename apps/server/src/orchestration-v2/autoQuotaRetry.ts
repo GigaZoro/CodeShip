@@ -5,15 +5,17 @@ import {
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
-import type {
-  AutoRouteDecision,
-  OrchestrationV2AppThread,
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ExecutionNode,
-  OrchestrationV2ProviderThread,
-  OrchestrationV2Run,
-  OrchestrationV2RunAttempt,
-  OrchestrationV2Subagent,
+import {
+  appendAutoRouteRefusal,
+  MAX_AUTO_ROUTE_REFUSALS,
+  type AutoRouteDecision,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
+  type OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ProviderWorkflowParticipation } from "@t3tools/contracts/providerWorkflow";
@@ -212,7 +214,9 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
       !modelSelectionsEqual(parent.modelSelection, current.selection))
   )
     return false;
-  const refused = [...(run.autoRouteRefusals ?? []), current];
+  // Leave room for the final refusal. Cycling out an earlier exclusion could restart the chain.
+  const refused = appendAutoRouteRefusal(run, current);
+  if (refused.length >= MAX_AUTO_ROUTE_REFUSALS) return false;
   const excluded = new Set(refused.map((decision) => decision.selection.instanceId));
   const commandId = CommandId.make(`auto-refusal:${attempt.id}`);
   if (input.role !== undefined && current.role !== undefined && input.role !== current.role)

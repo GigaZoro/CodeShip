@@ -208,14 +208,13 @@ export function rotatedAutoQuotaRoute(routes: readonly AutoQuotaCandidate[]): Au
 }
 
 /** Equalizes the first binding meter's exhaustion time, including unavoidable consumption on that meter. */
-function balanced(
-  routes: readonly AutoQuotaCandidate[],
-  time: AutoQuotaPolicyTime,
-): AutoQuotaCandidate[] | null {
+function balanced(routes: readonly AutoQuotaCandidate[], time: AutoQuotaPolicyTime) {
   const arrivals = time.flexibleArrivalsPerHour;
-  if (!nonnegative(arrivals) || arrivals === 0 || time.epochStartMs > time.nowMs) return null;
-  if (routes.some((r) => !r.budgets?.length || r.budgets.some((w) => w.fixedPerHour === null)))
-    return null;
+  if (time.epochStartMs > time.nowMs) return "future_epoch" as const;
+  if (!nonnegative(arrivals) || arrivals === 0) return "missing_arrivals" as const;
+  if (routes.some((r) => !r.budgets?.length)) return "missing_budget" as const;
+  if (routes.some((r) => r.budgets!.some((w) => w.fixedPerHour === null)))
+    return "missing_fixed_demand" as const;
   const elapsedHours = (time.nowMs - time.epochStartMs) / HOUR;
   const constraints = routes.map((r) =>
     r.budgets!.map((w) => ({
@@ -226,7 +225,7 @@ function balanced(
       fixed: w.fixedPerHour!,
     })),
   );
-  if (constraints.some((pools) => pools.some((p) => p.jobs <= 0))) return null;
+  if (constraints.some((pools) => pools.some((p) => p.jobs <= 0))) return "no_capacity" as const;
   const rate = (index: number, pace: number) =>
     Math.max(0, Math.min(...constraints[index]!.map((p) => p.jobs * pace - p.fixed)));
   let low = 0;
@@ -324,12 +323,16 @@ export function chooseAutoQuotaRoute(
     JSON.stringify([r.entitlement.driver, r.entitlement.key]),
   );
   const unique = [...groups.values()].map(rotatedAutoQuotaRoute);
-  let comparisonUnavailable = false;
+  let comparisonFailure: string | undefined;
   if (unique.length > 1) {
     routes = unique;
-    const comparable = uncertain ? null : balanced(routes, time);
-    if (comparable) narrow(comparable, "depletion_balance");
-    else comparisonUnavailable = true;
+    const comparable = uncertain
+      ? routes.some((r) => r.facts.acceptedContributionsLost === null)
+        ? "accepted_workflow"
+        : "prospective_workflow"
+      : balanced(routes, time);
+    if (typeof comparable === "string") comparisonFailure = comparable;
+    else narrow(comparable, "depletion_balance");
   } else routes = unique;
   const winner = rotatedAutoQuotaRoute(routes);
   if (routes.length > 1) {
@@ -340,7 +343,8 @@ export function chooseAutoQuotaRoute(
     winner,
     reason,
     alternative,
-    comparisonUnavailable,
+    comparisonUnavailable: comparisonFailure !== undefined,
+    ...(comparisonFailure ? { comparisonFailure } : {}),
     effectiveResetAtMs: expiry.get(winner) ?? null,
     alternativeResetAtMs: alternative ? (expiry.get(alternative) ?? null) : null,
   };

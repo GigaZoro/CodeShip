@@ -569,6 +569,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, isolatedHome))("discoverClaudeSkills
           CLAUDE_CODE_OAUTH_TOKEN: "token",
           CLAUDE_CODE_ACCOUNT_UUID: "77777777-8888-4999-aaaa-bbbbbbbbbbbb",
         })).map((skill) => skill.name),
+        [],
+      );
+      assert.deepEqual(
+        (yield* discoverClaudeSkills({ homePath: configDir }, undefined, {
+          CLAUDE_CODE_OAUTH_TOKEN: "token",
+          CLAUDE_CODE_ORGANIZATION_UUID: organization,
+          CLAUDE_CODE_ACCOUNT_UUID: "77777777-8888-4999-aaaa-bbbbbbbbbbbb",
+        })).map((skill) => skill.name),
         ["design:design-critique-other-account", "pstack:poteto-mode-other-account"],
       );
       yield* fs.writeFileString(

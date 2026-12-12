@@ -136,6 +136,11 @@ ACP agents can declare funding for each model
 through `_meta["t3.codes/funding"]` on its model entry or model-select choice. That declaration
 must hold across the workspaces where the instance advertises it.
 
+A Claude setup token and a browser login may share a configuration folder. The token takes
+precedence even when the CLI omits its source. Only a saved login can inherit account or workspace
+identity from that folder. Verify its payer against the active credential before trusting workspace
+funding. A usage window alone does not prove the payer.
+
 ## Process and account isolation
 
 Accounts of one provider share MCP server configuration but never MCP sign-ins. OAuth servers

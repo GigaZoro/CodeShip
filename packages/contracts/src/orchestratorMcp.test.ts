@@ -41,6 +41,16 @@ const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWai
 const decodeCapabilitiesResult = Schema.decodeUnknownSync(OrchestratorMcpCapabilitiesResult);
 
 describe("orchestrator MCP contracts", () => {
+  it("keeps a linked task result when the peer has a newer Auto receipt", () => {
+    const result = Schema.decodeSync(
+      OrchestratorMcpDelegateTaskResult.mapFields(({ taskId, autoRoute }) => ({
+        taskId,
+        autoRoute,
+      })),
+    )({ taskId: "delegate", autoRoute: { version: 2 } });
+    expect(result).toEqual({ taskId: "delegate" });
+  });
+
   it("keeps a peer's reasoning role and search when a forwarded capabilities result is decoded", () => {
     const result = decodeCapabilitiesResult({
       parentThreadId: null,

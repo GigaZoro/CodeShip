@@ -53,7 +53,9 @@ export const readClaudeThinkingOrganization = Effect.fn("claudeThinkingAccount.r
     const configPath = yield* claudeAccountConfigPath(
       configDir ? path.resolve(input.cwd, configDir) : undefined,
     );
-    return organizationId((yield* readClaudeAccountIdentity(configPath)).workspaceId);
+    return organizationId(
+      (yield* readClaudeAccountIdentity(configPath, input.environment)).workspaceId,
+    );
   },
 );
 

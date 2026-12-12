@@ -496,12 +496,12 @@ const resolveSyncedPluginBucket = Effect.fn("resolveSyncedPluginBucket")(functio
   const accountConfigPath = yield* claudeAccountConfigPath(
     config.homePath.trim() || environment.CLAUDE_CONFIG_DIR?.trim() ? configDirPath : undefined,
   );
-  const account = yield* readClaudeOauthAccount(accountConfigPath);
+  const account = yield* readClaudeOauthAccount(accountConfigPath, environment);
   const organizationId = environment.CLAUDE_CODE_ORGANIZATION_UUID ?? account?.organizationUuid;
   // A stored claude.ai login names its own account; an injected token uses the env account.
   const environmentAccountId = environment.CLAUDE_CODE_ACCOUNT_UUID;
   const accountId =
-    account !== undefined && !environment.CLAUDE_CODE_OAUTH_TOKEN
+    account !== undefined
       ? typeof account.accountUuid === "string"
         ? account.accountUuid
         : undefined

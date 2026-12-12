@@ -219,8 +219,11 @@ export const layer = Layer.effect(
           ...(background ? { background: true } : {}),
         });
         const chosen = yield* chooseQuotaDestination(context, input.workClass, input);
-        if (chosen.kind === "unavailable") {
+        if (chosen.exclusions.length || (chosen.kind === "selected" && chosen.comparisonFailure)) {
           yield* Effect.annotateCurrentSpan({
+            ...(chosen.kind === "selected" && chosen.comparisonFailure
+              ? { "auto.comparison_failure": chosen.comparisonFailure }
+              : {}),
             "auto.exclusions": chosen.exclusions.map(
               ({ instanceId, model, reason, fundingSource }) =>
                 [instanceId, model ?? "", reason, fundingSource].join(" "),
@@ -239,11 +242,12 @@ export const layer = Layer.effect(
         yield* recordQuotaShadow({
           ...(input.retryOfRunId === undefined ? {} : { retryOfRunId: input.retryOfRunId }),
           fundingEvidence:
-            chosen.kind === "unavailable" &&
-            chosen.exclusions.some((entry) => entry.reason === "funding_unverified")
-              ? "unknown"
-              : (context.fundingEvidence ?? "known"),
-          ...(chosen.kind === "unavailable" ? { exclusions: chosen.exclusions } : {}),
+            chosen.kind === "selected"
+              ? chosen.fundingEvidence
+              : chosen.exclusions.some((entry) => entry.reason === "funding_unverified")
+                ? "unknown"
+                : (context.catalogEvidence ?? "unknown"),
+          ...(chosen.exclusions.length ? { exclusions: chosen.exclusions } : {}),
           requestId: input.requestId,
           projectId: input.projectId,
           workClass: input.workClass,

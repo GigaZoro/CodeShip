@@ -11,6 +11,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
 } from "@t3tools/contracts/baseSchemas";
+import type { ServerProviderFunding } from "@t3tools/contracts/model";
 import type {
   AutoRouteDecision,
   OrchestrationV2DomainEvent,
@@ -451,6 +452,74 @@ it.effect(
     }).pipe(Effect.provide(fixtureLayer)),
 );
 
+it.effect("persists a verified winner even when another account has no funding proof", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const projectId = ProjectId.make(sample.projectId);
+    const providers = ["included", "unknown"].map((funding) => ({
+      instanceId: ProviderInstanceId.make(funding),
+      driver: proposed.driver,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready" as const,
+      checkedAt: proposed.decidedAt,
+      auth: { status: "authenticated" as const, fundingScope: "workspace" as const },
+      models: [{ slug: "main", name: "main", isCustom: false, capabilities: null }],
+      skills: [],
+      slashCommands: [],
+    }));
+    const [winner, other] = providers.map((p) => p.instanceId);
+    const routing = AutoQuotaRouting.layer.pipe(
+      Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+      Layer.provide(Layer.mock(ProviderInstanceRegistry)({ listInstances: Effect.succeed([]) })),
+      Layer.provide(
+        Layer.mock(AccountRouting.AccountRouting)({
+          quotaCandidateContext: () =>
+            Effect.succeed({
+              projectId,
+              nowMs: atMs,
+              providers,
+              selections: providers.map((p) => ({ instanceId: p.instanceId, model: "main" })),
+              executableInstanceIds: new Set(providers.map((p) => p.instanceId)),
+              workspaceFundingByModel: new Map<
+                ProviderInstanceId,
+                ReadonlyMap<string, ServerProviderFunding>
+              >([
+                [winner!, new Map([["main", "included"]])],
+                [other!, new Map([["main", "unknown"]])],
+              ]),
+              catalogEvidence: "unknown" as const,
+              mcpSignInsNeeded: new Map(),
+              recordedLimits: new Map(),
+              settings: {
+                ...DEFAULT_SERVER_SETTINGS,
+                providerInstances: Object.fromEntries(
+                  providers.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+                ),
+              },
+            }),
+        }),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
+      yield* routes.select({
+        requestId: CommandId.make("mixed-funding"),
+        projectId,
+        cwd: "/workspace",
+        workClass: "interactive",
+        accepts: () => true,
+      });
+    }).pipe(Effect.provide(routing));
+    expect(
+      yield* sql`SELECT funding_evidence, json_extract(exclusions_json, '$[0].reason') AS dropped
+      FROM auto_quota_shadow`,
+    ).toEqual([{ funding_evidence: "known", dropped: "funding_unverified" }]);
+  }).pipe(Effect.provide(fixtureLayer)),
+);
+
 it.effect("dates a request from before its delayed workspace lookup", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(atMs);
@@ -509,9 +578,15 @@ it.effect("dates a request from before its delayed workspace lookup", () =>
     yield* Deferred.succeed(workspace, undefined);
     yield* Fiber.join(waiting);
 
-    const rows = yield* sql<{ readonly requested_ms: number; readonly observed_ms: number }>`
-      SELECT requested_ms, observed_ms FROM auto_quota_shadow`;
-    expect(rows).toEqual([{ requested_ms: atMs, observed_ms: atMs + 3000 }]);
+    const rows = yield* sql<{
+      readonly requested_ms: number;
+      readonly observed_ms: number;
+      readonly funding_evidence: string;
+    }>`
+      SELECT requested_ms, observed_ms, funding_evidence FROM auto_quota_shadow`;
+    expect(rows).toEqual([
+      { requested_ms: atMs, observed_ms: atMs + 3000, funding_evidence: "unknown" },
+    ]);
   }).pipe(Effect.provide(fixtureLayer)),
 );
 

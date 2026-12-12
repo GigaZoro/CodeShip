@@ -779,7 +779,8 @@ export interface AutoQuotaCandidateRequest {
 }
 
 export interface AutoQuotaCandidateContext extends AccountRoutingContext {
-  readonly fundingEvidence?: "known" | "unknown";
+  readonly catalogEvidence?: "known" | "unknown";
+  readonly dropped?: readonly AutoRouteExclusion[];
   readonly settings: AccountRoutingContext["settings"] &
     Pick<ServerSettingsValue, "delegatedTaskModelSelections">;
   readonly projectId: ProjectId;
@@ -3087,7 +3088,22 @@ export const layer = Layer.effect(
                 },
               })
               .pipe(Effect.flatMap((rows) => workspaceCatalogs(rows, true)));
-        const candidates = providers.filter(local).map(catalog);
+        const kept: ServerProvider[] = [];
+        const dropped: AutoRouteExclusion[] = [];
+        for (const provider of providers) {
+          if (local(provider)) {
+            kept.push(provider);
+            continue;
+          }
+          const paid = isPayPerUseAccount(provider);
+          dropped.push({
+            instanceId: provider.instanceId,
+            model: null,
+            reason: paid ? "metered" : "not_eligible",
+            fundingSource: paid ? "snapshot" : "none",
+          });
+        }
+        const candidates = kept.map(catalog);
         const proofs = new Map<ProviderInstanceId, Map<string, ServerProviderFunding>>();
         const verify = input.cachedOnly
           ? providerRegistry.observedWorkspaceFunding
@@ -3230,17 +3246,8 @@ export const layer = Layer.effect(
           selections: candidates.flatMap(({ base }) => (base ? [base] : [])),
           executableInstanceIds: new Set(candidates.map(({ provider }) => provider.instanceId)),
           workspaceFundingByModel: proofs,
-          fundingEvidence: candidates.some(
-            ({ provider }) =>
-              unverifiedCatalogs.has(provider.instanceId) ||
-              (provider.auth.fundingScope === "workspace" &&
-                (!proofs.has(provider.instanceId) ||
-                  [...proofs.get(provider.instanceId)!.values()].some(
-                    (funding) => funding === "unknown",
-                  ))),
-          )
-            ? "unknown"
-            : "known",
+          dropped,
+          catalogEvidence: unverifiedCatalogs.size ? "unknown" : "known",
           creditAccess,
           recordedLimits,
           mcpSignInsNeeded: yield* readMcpSignIns(mcp, {

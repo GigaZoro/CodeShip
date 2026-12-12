@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  appendAutoRouteRefusal,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   type OrchestrationV2AppThread,
@@ -2916,7 +2917,7 @@ export const layer: Layer.Layer<
                       const run = canReroute
                         ? {
                             ...input.run,
-                            autoRouteRefusals: [...(input.run.autoRouteRefusals ?? []), decision],
+                            autoRouteRefusals: appendAutoRouteRefusal(input.run, decision),
                           }
                         : input.run;
                       const failure = start.ownershipFailed

@@ -9,6 +9,7 @@ import {
   clampedPositiveInt,
   ContextTransferId,
   EnvironmentId,
+  ForwardCompatibleOptional,
   IsoDateTime,
   MessageId,
   NodeId,
@@ -441,7 +442,7 @@ export function mcpAutoRouteEvidence(decision: AutoRouteDecision | undefined) {
 }
 
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
-  autoRoute: Schema.optional(OrchestratorMcpAutoRoute),
+  autoRoute: ForwardCompatibleOptional(OrchestratorMcpAutoRoute),
   taskId: NodeId,
   /** Null for a task that runs in a linked environment; see `remoteChild`. */
   childThreadId: Schema.NullOr(ThreadId),
@@ -897,7 +898,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
 export const OrchestratorMcpThreadRun = Schema.Struct({
-  autoRoute: Schema.optional(OrchestratorMcpAutoRoute),
+  autoRoute: ForwardCompatibleOptional(OrchestratorMcpAutoRoute),
   runId: RunId,
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,

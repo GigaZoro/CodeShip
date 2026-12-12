@@ -535,9 +535,17 @@ function routeExclusions(
     eligibleAccounts?.flatMap((account) => account.routes) ?? [],
     (route) => route.selection.instanceId,
   );
-  return context.providers.map((provider) => {
+  const drops = new Map(context.dropped?.map((entry) => [entry.instanceId, entry]));
+  const exclusions: AutoRouteExclusion[] = [];
+  for (const provider of context.providers) {
+    const drop = drops.get(provider.instanceId);
+    if (drop) {
+      exclusions.push(drop);
+      continue;
+    }
     const admitted = routes.get(provider.instanceId);
-    const limited = admitted?.find((route) => route.recovery.kind !== "ready");
+    if (admitted?.some((route) => route.recovery.kind === "ready")) continue;
+    const limited = admitted?.[0];
     const targeted = seat?.targets?.find(
       (target) =>
         !target.environmentId &&
@@ -545,17 +553,12 @@ function routeExclusions(
         (!target.providerInstanceId || target.providerInstanceId === provider.instanceId),
     );
     const profile = resolveQuotaAwareAutoProfiles(provider, () => true, required)[0];
-    const model =
-      (admitted?.find((route) => route.recovery.kind === "ready") ?? limited)?.selection.model ??
-      targeted?.model ??
-      profile?.model ??
-      null;
+    const model = limited?.selection.model ?? targeted?.model ?? profile?.model ?? null;
     const { source } = autoFundingEvidence(provider, model, context);
     let reason: AutoRouteExclusion["reason"] = "not_eligible";
-    if (admitted?.length && admitted.every((route) => route.recovery.kind !== "ready")) {
+    if (limited) {
       reason = "usage_limited";
     } else if (
-      !admitted?.length &&
       eligibleAccounts !== undefined &&
       context.executableInstanceIds.has(provider.instanceId) &&
       (!seat?.targets || targeted) &&
@@ -565,13 +568,14 @@ function routeExclusions(
       if (admission.kind === "funding_unverified" || admission.kind === "metered")
         reason = admission.kind;
     }
-    return {
+    exclusions.push({
       instanceId: provider.instanceId,
       model: autoDiagnosticModel(provider, model),
       reason,
       fundingSource: source,
-    };
-  });
+    });
+  }
+  return exclusions;
 }
 
 const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
@@ -862,15 +866,15 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     context.providers.find((p) => p.instanceId === options.reviewOfInstanceId)?.driver,
     capabilityTier === undefined ? undefined : preferredTier,
   );
+  const eligibleAccounts = accounts.map((a) => ({
+    ...a,
+    routes: a.routes.filter(
+      (r) =>
+        currentSelections.some((s) => modelSelectionsEqual(s, r.selection)) && rank(a, r) !== null,
+    ),
+  }));
+  const exclusions = routeExclusions(context, seat, options.requiredOptions, eligibleAccounts);
   if (!result) {
-    const eligibleAccounts = accounts.map((a) => ({
-      ...a,
-      routes: a.routes.filter(
-        (r) =>
-          currentSelections.some((s) => modelSelectionsEqual(s, r.selection)) &&
-          rank(a, r) !== null,
-      ),
-    }));
     const recovery = earliestAutoQuotaRecovery(eligibleAccounts);
     const limitedEntries =
       recovery.kind === "ready"
@@ -885,7 +889,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     return {
       kind: "unavailable" as const,
       recovery,
-      exclusions: routeExclusions(context, seat, options.requiredOptions, eligibleAccounts),
+      exclusions,
       ...(limitedDriver !== null && limitedAccounts.length > 0
         ? { limited: { driver: limitedDriver, accounts: limitedAccounts } }
         : {}),
@@ -956,6 +960,13 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   return {
     kind: "selected" as const,
     decision,
+    exclusions,
+    fundingEvidence:
+      winnerProvider &&
+      autoFundingEvidence(winnerProvider, decision.selection.model, context).funding === "included"
+        ? ("known" as const)
+        : ("unknown" as const),
+    comparisonFailure: result.comparisonFailure,
     rotation: rotatedAutoQuotaRoute(candidates).route.selection,
   };
 });

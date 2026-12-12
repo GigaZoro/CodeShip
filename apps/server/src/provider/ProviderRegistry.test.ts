@@ -6701,6 +6701,13 @@ it.layer(
         assert.match(tokenA.auth.profileId ?? "", /^oauth-token:[0-9a-f]{16}$/);
         assert.notStrictEqual(tokenA.auth.profileId, tokenB.auth.profileId);
         assert.strictEqual(tokenA.auth.label, "Claude token");
+        for (const tokenSource of [undefined, "oauth", "claude.ai"]) {
+          const injected = yield* statusFor(
+            { ...firstParty, tokenSource },
+            { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-ada" },
+          );
+          assert.strictEqual(injected.auth.profileId, tokenA.auth.profileId);
+        }
 
         for (const [account, environment] of [
           [

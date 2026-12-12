@@ -828,6 +828,55 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("isolates the Claude setup token from the browser account sharing its folder", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const homePath = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      yield* fs.writeFileString(
+        path.join(homePath, ".claude.json"),
+        JSON.stringify({
+          oauthAccount: { organizationUuid: "browser-org", accountUuid: "browser" },
+        }),
+      );
+      const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+        () =>
+          ({
+            initializationResult: async (): Promise<
+              Pick<ClaudeSdk.SDKControlInitializeResponse, "commands" | "account">
+            > => ({
+              commands: [],
+              account: { apiProvider: "firstParty", subscriptionType: "pro" },
+            }),
+            usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+              rate_limits_available: false,
+            }),
+          }) as ReturnType<typeof ClaudeSdk.query>,
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+      const id = ProviderInstanceId.make("token_account");
+      const { registry } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+        drivers: [ClaudeDriver],
+        configMap: {
+          [id]: {
+            driver: ClaudeDriver.driverKind,
+            enabled: true,
+            environment: [
+              { name: "CLAUDE_CODE_OAUTH_TOKEN", value: "other-login", sensitive: true },
+            ],
+            config: makeClaudeConfig({ enabled: true, binaryPath: process.execPath, homePath }),
+          },
+        },
+      });
+      const instance = yield* registry.getInstance(id);
+      const snapshot = yield* instance!.snapshot.refresh;
+      expect(snapshot.status).toBe("ready");
+      expect(snapshot.auth.workspaceId).toBeUndefined();
+      expect(snapshot.usageLimits?.accountKey).toBeUndefined();
+      expect(snapshot.auth.profileId).toMatch(/^oauth-token:[0-9a-f]{16}$/);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect.skipIf(isWindowsHost)(
     "scopes Claude's one-probe fallback to the logged-in organization",
     () =>

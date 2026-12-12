@@ -333,6 +333,9 @@ describe("pay-per-use account priority", () => {
       const paidOnly = yield* runWith([paid]);
       assert.deepEqual(paidOnly.selections, []);
       assert.isFalse(paidOnly.executableInstanceIds.has(primary));
+      assert.deepEqual(paidOnly.dropped, [
+        { instanceId: primary, reason: "metered", fundingSource: "snapshot", model: null },
+      ]);
       assert.deepEqual(
         (yield* runWith([paid, exhaustedPlan, healthyPlan])).selections.map((s) => s.instanceId),
         [second, third],
@@ -4211,18 +4214,18 @@ describe("verified funding for automatic admission", () => {
         const request = { projectId, cwd: "/project-a", registered, seats: [] };
         const shadow = yield* accounts.quotaCandidateContext({ ...request, cachedOnly: true });
         assert.deepEqual(shadow.selections, []);
-        assert.equal(shadow.fundingEvidence, "unknown");
+        assert.equal(shadow.catalogEvidence, "unknown");
         assert.deepEqual(probes, []);
         const first = yield* accounts.quotaCandidateContext(request);
         const selection = { instanceId: id, model: "showcase" };
         assert.deepEqual(first.selections, [selection]);
-        assert.equal(first.fundingEvidence, "known");
+        assert.equal(first.catalogEvidence, "known");
         const empty = { ...request, cwd: "/empty" };
         const confirmed = yield* accounts.quotaCandidateContext(empty);
         assert.deepEqual(confirmed.selections, []);
-        assert.equal(confirmed.fundingEvidence, "known");
+        assert.equal(confirmed.catalogEvidence, "known");
         assert.equal(
-          (yield* accounts.quotaCandidateContext({ ...empty, cachedOnly: true })).fundingEvidence,
+          (yield* accounts.quotaCandidateContext({ ...empty, cachedOnly: true })).catalogEvidence,
           "known",
         );
         assert.deepEqual(

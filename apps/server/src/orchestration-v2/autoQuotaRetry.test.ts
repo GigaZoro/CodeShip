@@ -1,6 +1,9 @@
 import { assert, it } from "@effect/vitest";
 import { CommandId, EnvironmentId, EventId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
+import {
+  type AutoRouteDecision,
+  MAX_AUTO_ROUTE_REFUSALS,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -64,6 +67,7 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
   it.effect.each([
     "starting",
     "running",
+    "refusal-limit",
     "cancelled",
     "owner-cancelled",
     "pinned-accept-first",
@@ -154,7 +158,15 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         const attempt = { ...projection.attempts[0]!, status: "running" as const, startedAt: at };
         assert.isUndefined(starting.delegatedTaskId);
         assert.deepEqual(projection.thread.forkedFrom, { type: "node", nodeId: parentTask.id });
-        const run = { ...starting, status, activeAttemptId: attempt.id, autoRoute: decision };
+        const run = {
+          ...starting,
+          status,
+          activeAttemptId: attempt.id,
+          autoRoute: decision,
+          ...(scenario === "refusal-limit"
+            ? { autoRouteRefusals: Array.from({ length: MAX_AUTO_ROUTE_REFUSALS }, () => decision) }
+            : {}),
+        };
         yield* sink.write({
           commandId: CommandId.make(`seed-auto-first-${scenario}`),
           events: [
@@ -218,6 +230,11 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
             routes: {
               withAdmission: (effect) => effect,
               select: (request) => {
+                assert.notEqual(
+                  scenario,
+                  "refusal-limit",
+                  "must not restart a saturated refusal chain",
+                );
                 assert.deepEqual(request.requiredOptions, requiredOptions);
                 assert.equal(request.role, "review");
                 assert.equal(request.reviewOfInstanceId, author);

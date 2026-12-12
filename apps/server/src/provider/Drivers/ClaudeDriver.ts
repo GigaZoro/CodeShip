@@ -544,12 +544,16 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // Per-instance capabilities cache: keyed on binary + resolved HOME so
     // account-specific probes never share auth metadata across instances.
     // A transient miss may reuse the last account once, but its usage windows keep their age.
+    const readIdentity = ClaudeResetCredits.readClaudeAccountIdentity(
+      accountConfigPath,
+      claudeEnvironment,
+    );
     const lastGoodCapabilities = yield* Ref.make<ClaudeCapabilitiesProbe | undefined>(undefined);
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
         probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
           Effect.flatMap((capabilities) =>
-            ClaudeResetCredits.readClaudeAccountIdentity(accountConfigPath).pipe(
+            readIdentity.pipe(
               Effect.map((identity) => ({
                 _tag: "fresh" as const,
                 capabilities: { ...capabilities, ...identity },
@@ -569,7 +573,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                 Effect.flatMap((capabilities) =>
                   capabilities === undefined
                     ? Effect.fail(error)
-                    : ClaudeResetCredits.readClaudeAccountIdentity(accountConfigPath).pipe(
+                    : readIdentity.pipe(
                         Effect.flatMap((identity) =>
                           identity.workspaceId === capabilities.workspaceId &&
                           identity.accountKey === capabilities.accountKey
@@ -826,7 +830,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       fundingForWorkspace: Effect.fn("ClaudeDriver.fundingForWorkspace")(
         function* (input) {
-          const readIdentity = ClaudeResetCredits.readClaudeAccountIdentity(accountConfigPath);
           const identity = yield* readIdentity;
           if (
             identity.workspaceId !== input.provider.auth.workspaceId ||

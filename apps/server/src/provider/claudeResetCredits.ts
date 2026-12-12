@@ -80,16 +80,21 @@ export interface ClaudeAccountIdentity {
   readonly accountKey?: string;
 }
 
-/** The `oauthAccount` block `.claude.json` holds; undefined when it has none or cannot be read. */
-export const readClaudeOauthAccount = (accountConfigPath: string) =>
-  readJson(Config, accountConfigPath).pipe(
-    Effect.map((config) => config.oauthAccount),
-    Effect.orElseSucceed(() => undefined),
-  );
+/** An injected token replaces the saved login, even when both use the same config folder. */
+export const readClaudeOauthAccount = (accountConfigPath: string, environment: NodeJS.ProcessEnv) =>
+  environment.CLAUDE_CODE_OAUTH_TOKEN?.trim() || environment.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+    ? Effect.undefined
+    : readJson(Config, accountConfigPath).pipe(
+        Effect.map((config) => config.oauthAccount),
+        Effect.orElseSucceed(() => undefined),
+      );
 
 /** The signed-in account `.claude.json` names; empty when it names none or cannot be read. */
-export const readClaudeAccountIdentity = (accountConfigPath: string) =>
-  readClaudeOauthAccount(accountConfigPath).pipe(
+export const readClaudeAccountIdentity = (
+  accountConfigPath: string,
+  environment: NodeJS.ProcessEnv,
+) =>
+  readClaudeOauthAccount(accountConfigPath, environment).pipe(
     Effect.map((account): ClaudeAccountIdentity => {
       const workspaceId = account?.organizationUuid?.trim();
       const accountKey = usageAccountKey(
@@ -345,7 +350,10 @@ export const makeClaudeLimitResets = Effect.fn("makeClaudeLimitResets")(function
   const programs = readClaudeLimitResetPrograms(options.accountConfigPath).pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
   );
-  const accountKey = readClaudeAccountIdentity(options.accountConfigPath).pipe(
+  const accountKey = readClaudeAccountIdentity(
+    options.accountConfigPath,
+    options.terminal.environment,
+  ).pipe(
     Effect.map((identity) => identity.accountKey),
     Effect.provideService(FileSystem.FileSystem, fs),
   );

@@ -234,6 +234,7 @@ describe("Auto quota routing", () => {
     expect(chooseAutoQuotaRoute(routes, time)).toMatchObject({
       reason: "provider_rotation",
       comparisonUnavailable: true,
+      comparisonFailure: "missing_budget",
     });
     const tied = [candidate("a", [{ jobs: 5 }]), candidate("b", [{ jobs: 5 }])];
     expect(chooseAutoQuotaRoute(tied, time)).toMatchObject({
@@ -257,6 +258,7 @@ describe("Auto quota routing", () => {
     expect(chooseAutoQuotaRoute([knownLoss, unknown], time)).toMatchObject({
       winner: knownLoss,
       alternative: unknown,
+      comparisonFailure: "accepted_workflow",
       reason: "provider_rotation",
       comparisonUnavailable: true,
     });

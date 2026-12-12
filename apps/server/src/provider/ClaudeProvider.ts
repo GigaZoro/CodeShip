@@ -4,8 +4,6 @@ import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsage
 import type { ServerProvider, ServerProviderSlashCommand } from "@t3tools/contracts/server";
 import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- a synchronous hash keeps the token out of the snapshot.
-import * as NodeCrypto from "node:crypto";
 
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
 import * as NodeChildProcess from "node:child_process";
@@ -59,6 +57,8 @@ import {
   withProviderFailureReason,
 } from "@t3tools/provider-core/server/providerOutput";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
+import { claudeCredentialPayer, readClaudeCredentials } from "./claudeLoginExpiry.ts";
+import { claudeOAuthTokenProfileId } from "./claudeOAuthToken.ts";
 import {
   ClaudeTermsReviewRequiredError,
   claudeSignedOutMessage,
@@ -788,11 +788,14 @@ const claudeLoginProfileId = Effect.fn("claudeLoginProfileId")(function* (
   environment: NodeJS.ProcessEnv,
 ): Effect.fn.Return<string | undefined, never, Path.Path> {
   if ((capabilities.apiProvider ?? "firstParty") !== "firstParty") return undefined;
-  if (hasApiKey(capabilities.apiKeySource)) return undefined;
-  const token = environment.CLAUDE_CODE_OAUTH_TOKEN?.trim();
-  if (capabilities.tokenSource === "CLAUDE_CODE_OAUTH_TOKEN" && token) {
-    return `oauth-token:${NodeCrypto.createHash("sha256").update(token).digest("hex").slice(0, 16)}`;
-  }
+  if (
+    hasApiKey(capabilities.apiKeySource) ||
+    normalizeClaudeAuthMethod(capabilities.tokenSource) === "apiKey" ||
+    environment.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+  )
+    return undefined;
+  const tokenProfile = claudeOAuthTokenProfileId(environment);
+  if (tokenProfile) return tokenProfile;
   if (capabilities.tokenSource !== undefined && capabilities.tokenSource !== "claude.ai") {
     return undefined;
   }
@@ -1070,7 +1073,9 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     !customApiEndpoint &&
     capabilities.apiProvider === "firstParty" &&
     !hasApiKey(capabilities.apiKeySource) &&
-    (capabilities.tokenSource === "oauth" ||
+    ((capabilities.tokenSource === undefined &&
+      Boolean(resolvedEnvironment.CLAUDE_CODE_OAUTH_TOKEN?.trim())) ||
+      capabilities.tokenSource === "oauth" ||
       capabilities.tokenSource === "claude.ai" ||
       capabilities.tokenSource === "CLAUDE_CODE_OAUTH_TOKEN");
   const nativeApiKey =
@@ -1220,6 +1225,15 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const environment = yield* makeClaudeEnvironment(settings, inherited);
+    const tokenProfile = claudeOAuthTokenProfileId(environment);
+    const { workspaceId, profileId } = provider.auth;
+    const accountKey = provider.usageLimits?.accountKey;
+    if (
+      environment.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ||
+      (tokenProfile && (profileId !== tokenProfile || workspaceId || accountKey)) ||
+      (!tokenProfile && profileId?.startsWith("oauth-token:"))
+    )
+      return "unknown" as const;
     const homePath = yield* resolveClaudeConfigDirPath(settings, environment, cwd);
     const tiers = yield* readConfirmedClaudeSettings({
       settings,
@@ -1238,6 +1252,7 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
       effective.ANTHROPIC_API_KEY ||
       effective.ANTHROPIC_AUTH_TOKEN ||
       effective.ANTHROPIC_CUSTOM_HEADERS ||
+      effective.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ||
       tiers.value.some(
         ({ settings: tier }) =>
           tier.apiKeyHelper ||
@@ -1272,6 +1287,24 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
       )
     )
       return "unknown" as const;
+    // The snapshot's IDs come from .claude.json, which can outlive the credential that pays.
+    const matchesCredential =
+      workspaceId || accountKey
+        ? readClaudeCredentials({
+            configDir: homePath,
+            claudeConfigDirEnv: environment.CLAUDE_CONFIG_DIR,
+          }).pipe(
+            Effect.map(Option.map(claudeCredentialPayer)),
+            Effect.map(
+              (payer) =>
+                Option.isSome(payer) &&
+                (!workspaceId || payer.value.workspaceId === workspaceId) &&
+                accountKey !== undefined &&
+                payer.value.accountKey === accountKey,
+            ),
+          )
+        : Effect.succeed(true);
+    if (!(yield* matchesCredential)) return "unknown" as const;
     const launchSettings = yield* readClaudeLaunchArgSettings({ settings, cwd, fileSystem, path });
     const capabilities = yield* probe(settings, environment, cwd, true, {
       settingSources: [...claudeSettingSources(settings)],
@@ -1286,6 +1319,8 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     if (
       capabilities.apiProvider !== "firstParty" ||
       hasApiKey(capabilities.apiKeySource) ||
+      (capabilities.tokenSource === "CLAUDE_CODE_OAUTH_TOKEN" && !tokenProfile) ||
+      !(yield* matchesCredential) ||
       !(
         ["oauth", "claude.ai", "CLAUDE_CODE_OAUTH_TOKEN"].includes(
           capabilities.tokenSource ?? "",

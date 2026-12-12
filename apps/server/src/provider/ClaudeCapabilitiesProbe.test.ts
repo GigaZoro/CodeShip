@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 
 import { query as claudeQuery } from "@anthropic-ai/claude-agent-sdk";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { usageAccountKey } from "@t3tools/provider-core/server/usageLimits";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -126,11 +127,12 @@ it.effect("verifies Claude's funding for the actual destination and active login
       email: string = provider.auth.email,
       tokenSource: string = "claude.ai",
       apiKeySource: string | undefined = undefined,
+      snapshot: ServerProvider = provider,
     ) =>
       claudeWorkspaceFunding(
         settings,
         { HOME: homePath },
-        { provider, cwd },
+        { provider: snapshot, cwd },
         (_settings, _environment, directory, _usage, launch) => {
           probes++;
           assert.equal(directory, cwd);
@@ -161,7 +163,7 @@ it.effect("verifies Claude's funding for the actual destination and active login
       );
     assert.equal(yield* funding(false), "included");
     assert.equal(yield* funding(false, provider.auth.email, "oauth"), "included");
-    assert.equal(yield* funding(false, provider.auth.email, "CLAUDE_CODE_OAUTH_TOKEN"), "included");
+    assert.equal(yield* funding(false, provider.auth.email, "CLAUDE_CODE_OAUTH_TOKEN"), "unknown");
     assert.equal(
       yield* funding(false, provider.auth.email, "oauth", "ANTHROPIC_API_KEY"),
       "unknown",
@@ -169,6 +171,35 @@ it.effect("verifies Claude's funding for the actual destination and active login
     assert.equal(yield* funding(true), "metered");
     assert.equal(yield* funding(null), "unknown");
     assert.equal(yield* funding(false, "other@example.test"), "unknown");
+    const savedWorkspace = {
+      ...provider,
+      auth: { ...provider.auth, workspaceId: "org-a" },
+      usageLimits: {
+        checkedAt: provider.checkedAt,
+        windows: [],
+        accountKey: usageAccountKey("member-a")!,
+      },
+    };
+    const writeCredential = (organizationUuid: string, accountUuid?: string) =>
+      fs.writeFileString(
+        path.join(homePath, ".credentials.json"),
+        JSON.stringify({ claudeAiOauth: { organizationUuid, accountUuid } }),
+      );
+    const savedFunding = funding(
+      false,
+      provider.auth.email,
+      "claude.ai",
+      undefined,
+      savedWorkspace,
+    ).pipe(Effect.provideService(HostProcess.Platform, "linux"));
+    yield* writeCredential("org-a", "member-a");
+    assert.equal(yield* savedFunding, "included");
+    yield* writeCredential("org-a");
+    assert.equal(yield* savedFunding, "unknown");
+    yield* writeCredential("org-a", "member-b");
+    assert.equal(yield* savedFunding, "unknown");
+    yield* writeCredential("org-b", "member-a");
+    assert.equal(yield* savedFunding, "unknown");
     const filename = path.join(cwd, ".claude", "settings.local.json");
     for (const local of [
       { env: { ANTHROPIC_BASE_URL: "https://gateway.example.test" } },
@@ -178,7 +209,47 @@ it.effect("verifies Claude's funding for the actual destination and active login
       yield* fs.writeFileString(filename, JSON.stringify(local));
       assert.equal(yield* funding(false), "unknown");
     }
-    assert.equal(probes, 7);
+    assert.equal(probes, 8);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("rejects a saved Claude profile before probing with an injected setup token", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const homePath = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const settings = yield* decodeClaudeSettings({ enabled: true, homePath });
+    const provider = {
+      instanceId: ProviderInstanceId.make("token"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      version: "1",
+      checkedAt: "2026-11-26T12:00:00Z",
+      auth: { status: "authenticated", profileId: `claude.ai:${homePath}` },
+      models: [],
+      slashCommands: [],
+      skills: [],
+    } as const satisfies ServerProvider;
+    let probes = 0;
+    const funding = yield* claudeWorkspaceFunding(
+      settings,
+      { HOME: homePath, CLAUDE_CODE_OAUTH_TOKEN: "other-login" },
+      { provider, cwd: homePath },
+      () => {
+        probes++;
+        return Effect.succeed({
+          email: undefined,
+          subscriptionType: "max",
+          tokenSource: "claude.ai",
+          apiKeySource: undefined,
+          apiProvider: "firstParty",
+          slashCommands: [],
+        });
+      },
+    );
+    assert.equal(funding, "unknown");
+    assert.equal(probes, 0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
