@@ -609,6 +609,33 @@ describe("sidebar settled pagination", () => {
   });
 });
 
+it("opens a folded child with one click on the agent count and can fold it again", async () => {
+  using stack = new DisposableStack();
+  const previous = getClientSettings();
+  stack.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, sidebarNestChildChats: true });
+  const owner = project("active");
+  const parent = threadShell(owner.id, 78);
+  const child = { ...threadShell(owner.id, 79), launchedFrom: { threadId: parent.id } };
+  vi.mocked(useProjects).mockReturnValue([owner]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([parent, child]);
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar
+        routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+        needsYouPanelTarget={null}
+      />
+    </SidebarProvider>,
+    { router: "/" },
+  );
+  const row = screen.getByRole("button", { name: /^Thread 79/ });
+  await expect.element(row).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: /Show child chats.*1 agent/ }));
+  await expect.element(row).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: /Hide child chats/ }));
+  await expect.element(row).not.toBeInTheDocument();
+});
+
 it("keeps persistent automation failures reachable without a details column", async () => {
   const activeProject = project("active");
   vi.mocked(useProjects).mockReturnValue([activeProject]);

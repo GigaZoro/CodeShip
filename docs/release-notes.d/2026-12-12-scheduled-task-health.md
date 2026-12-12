@@ -1,3 +1,3 @@
 ## 2026-12-12 — Check scheduled tasks at a glance
 
-- On web and desktop, Scheduled tasks and the Scheduled sidebar show each task’s health, last successful run and ten recent outcomes. Expand a healthy folder to inspect its tasks.
+- On web and desktop, Scheduled tasks and the Scheduled sidebar show each task’s health, last successful run and ten recent outcomes. Expand a healthy group to inspect its tasks. Fixed-time tasks appear as Late when their next run is more than a minute overdue.

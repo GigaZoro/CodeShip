@@ -4,7 +4,7 @@ import {
   TaskHealth,
   useNormalGroupExpansion,
 } from "../settings/ScheduledTaskHealth";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
 import { closestCenter, DndContext, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-kit/modifiers";
@@ -397,7 +397,11 @@ function SidebarPinnedTaskCopyRow(props: {
           <RunTiming rowStatus={rowStatus} workingThread={copy.runThread} />
         </span>
         <span className="absolute inset-x-2 bottom-0.5 ps-6">
-          <TaskHealth id={healthId} tasks={[copy.task]} />
+          <TaskHealth
+            id={healthId}
+            tasks={[copy.task]}
+            pausedLabelVisible={rowStatus.run?.status === "paused"}
+          />
         </span>
       </div>
     </li>
@@ -847,7 +851,11 @@ const SidebarPinnedTaskRow = memo(function SidebarPinnedTaskRow(props: {
             ) : null}
           </span>
           <span className="absolute inset-x-(--sidebar-row-content-inset) bottom-0.5">
-            <TaskHealth id={healthId} tasks={copies.map((copy) => copy.task)} />
+            <TaskHealth
+              id={healthId}
+              tasks={copies.map((copy) => copy.task)}
+              pausedLabelVisible={rowStatus.run?.status === "paused"}
+            />
           </span>
           {lead.status === "idle" || lead.status === "failed" ? (
             <IntervalWaitBar task={(pinnedTaskGroupNextCopy(copies) ?? lead).task} />
@@ -995,7 +1003,7 @@ function SidebarPinnedTaskFolderHeader(props: {
           }
         }}
         accessory={
-          <span className="flex items-center gap-1.5 font-normal tabular-nums">
+          <span className="flex items-center gap-1.5 whitespace-nowrap font-normal tabular-nums">
             {allPaused ? (
               <span className="inline-flex items-center gap-0.5">
                 <PauseIcon aria-hidden className="size-3" />
@@ -1033,7 +1041,7 @@ export const SidebarPinnedTasksBlock = memo(function SidebarPinnedTasksBlock(pro
   );
   // Keys this client sent, shown until the server's list reflects them, so a drop does not snap back.
   const [held, setHeld] = useState<HeldPinOrder | null>(null);
-  const nowMinute = useNowMinute();
+  const nowMs = useNowMinuteMs();
   const { expanded: opened, toggleNormal } = useNormalGroupExpansion();
   const [collapsedFolders, setCollapsedFolders] = useLocalStorage(
     COLLAPSED_FOLDERS_KEY,
@@ -1138,7 +1146,7 @@ export const SidebarPinnedTasksBlock = memo(function SidebarPinnedTasksBlock(pro
             folderKey !== null &&
             allScheduledTasksUp(
               section.items.flatMap((group) => group.copies.map((copy) => copy.task)),
-              Date.parse(`${nowMinute}:00.000Z`),
+              nowMs,
             );
           const closed =
             folderKey !== null &&

@@ -245,7 +245,8 @@ is running, even when it found no work. It leaves the last successful run unchan
 
 - **Up** means the task is enabled and no problem has been detected.
 - **Late** means an interval task has gone more than two intervals plus one minute without a
-  run or skip. Before the first run, the clock starts at creation.
+  run or skip. Before the first run, the clock starts at creation. A fixed-time task is late
+  when its next scheduled time is more than one minute past due on its machine.
 - **Down** means the latest occurrence failed or the run condition is repeatedly failing.
 - **Paused** means the task is switched off.
 
@@ -562,7 +563,9 @@ Settling a chat moves it to **Settled** and keeps the folder you chose. In the s
 menu, choose a folder next to **Settled** to see its past chats. **All folders** restores the
 full history. Reopening a chat brings it back to its folder.
 
-Right-click a folder to rename it, delete it, or move it up or down. A rename applies to chats
+To rename or delete a folder, choose it under **Manage folders** in the sidebar filter menu.
+This works even for an empty folder or one holding only settled chats. You can also right-click
+a visible folder to rename it, delete it, or move it up or down. A rename applies to chats
 on connected machines, including settled chats. Deleting a folder removes the assignment and
 keeps the chats. Neither action changes [scheduled task groups](#group-scheduled-tasks).
 Agents can file a chat with `t3_thread_organize`, using `move_to_folder` or `remove_from_folder`.

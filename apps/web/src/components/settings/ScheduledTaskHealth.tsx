@@ -2,7 +2,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { scheduledTaskHealth } from "@t3tools/client-runtime/scheduled-task-attention";
 import { formatTimeAgo } from "@t3tools/client-runtime/scheduled-task-pins";
 import { useState } from "react";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { t, tn } from "~/i18n";
 
 export function normalProcesses(count: number) {
@@ -41,11 +41,13 @@ const severity = { down: 3, late: 2, paused: 1, up: 0 };
 export function TaskHealth({
   tasks,
   id,
+  pausedLabelVisible = false,
 }: {
   readonly tasks: ReadonlyArray<Parameters<typeof scheduledTaskHealth>[0]>;
   readonly id?: string;
+  readonly pausedLabelVisible?: boolean;
 }) {
-  const nowMs = Date.parse(`${useNowMinute()}:00.000Z`);
+  const nowMs = useNowMinuteMs();
   const health = tasks
     .map((task) => scheduledTaskHealth(task, nowMs))
     .reduce((a, b) => (severity[b.state] > severity[a.state] ? b : a));
@@ -60,25 +62,29 @@ export function TaskHealth({
     runs: outcomes.map((item) => item.label).join(", "),
   });
   const worked =
-    health.lastWorkedAt === null
-      ? t("No successful run")
-      : t("Worked {ago}", { ago: formatTimeAgo(health.lastWorkedAt, nowMs) });
+    health.lastWorkedAt === null && outcomes.length === 0
+      ? t("Not run yet")
+      : health.lastWorkedAt === null
+        ? t("No successful run")
+        : t("Worked {ago}", { ago: formatTimeAgo(health.lastWorkedAt, nowMs) });
   return (
     <span
       id={id}
       className="flex w-full min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
     >
-      <span
-        className={
-          health.state === "down"
-            ? "font-medium text-destructive"
-            : health.state === "late"
-              ? "font-medium text-warning-foreground"
-              : "font-medium text-foreground"
-        }
-      >
-        {state}
-      </span>
+      {!(pausedLabelVisible && health.state === "paused") && (
+        <span
+          className={
+            health.state === "down"
+              ? "font-medium text-destructive"
+              : health.state === "late"
+                ? "font-medium text-warning-foreground"
+                : "font-medium text-foreground"
+          }
+        >
+          {state}
+        </span>
+      )}
       <span className="truncate">{worked}</span>
       {outcomes.length > 0 && (
         <SharedTooltipTrigger

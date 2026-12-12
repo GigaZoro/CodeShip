@@ -265,7 +265,13 @@ it.effect(
       };
       yield* fs.writeFileString(
         db + ".repairs.json",
-        JSON.stringify({ observations: [{ ...observation, error: "private" }] }),
+        JSON.stringify({
+          observations: [
+            { ...observation, reason: "new-reason" },
+            { ...observation, error: "private" },
+            null,
+          ],
+        }),
       );
       assert.deepEqual(yield* read, [observation]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

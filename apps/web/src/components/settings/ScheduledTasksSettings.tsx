@@ -662,7 +662,7 @@ export function ScheduledTasksSettings(target: {
           </Button>
         </div>
       </WorkspacePageHeader>
-      <SettingsPageContainer scopeLead={t("Showing tasks for")}>
+      <SettingsPageContainer width="expanded" scopeLead={t("Showing tasks for")}>
         {scope.kind === "unavailable" ? (
           <SettingsSection title={t("Unavailable selection")}>
             <SettingsRow title={scope.message} />
@@ -923,10 +923,8 @@ function LinkedScheduledTaskRow({
           </span>
           <span>
             {/* An offline machine runs nothing, so its reported next run would mislead. */}
-            {offline
-              ? task.enabled
-                ? schedule
-                : t("{schedule} · paused", { schedule })
+            {offline || !task.enabled
+              ? schedule
               : tx("{schedule} · {status}", { schedule, status: <TaskNextRun task={task} /> })}
           </span>
           <TaskHealth tasks={[task]} />

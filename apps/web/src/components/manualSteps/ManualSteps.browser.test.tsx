@@ -71,12 +71,19 @@ vi.mock("../../state/manualSteps", async (importOriginal) => {
           refreshing: false,
           view: {
             status: "listed",
-            count: entries.length,
+            count: entries.length + 1,
             classes: [],
             reviewEnvironmentId: null,
             chatHosts: [],
-            readFailures: [],
-            coverage: { read: 0, total: 0, oldestReadAt: null },
+            readFailures: [
+              {
+                status: "failed",
+                machine: "Laptop",
+                environmentId: EnvironmentId.make("laptop"),
+                reason: "token-rejected",
+              },
+            ],
+            coverage: { read: 1, total: 2, oldestReadAt: "2025-01-01T00:00:00.000Z" },
             groups: [
               {
                 machine: "Desk",
@@ -128,6 +135,11 @@ it("keeps a heading outline without skipped levels and no accessibility violatio
   await using _app = await openManualSteps();
   await expect.element(page.getByRole("heading", { name: "Laptop", level: 2 })).toBeVisible();
   const main = page.getByRole("main").element();
+  await expect.element(page.getByText(/1\/2 machines read · stale/)).toBeVisible();
+  await expect.element(page.getByText(/ThreadPage refused the token/)).toBeVisible();
+  await expect
+    .element(page.getByRole("link", { name: "Connect ThreadPage" }))
+    .toHaveAttribute("href", "/settings/threads?machine=laptop#threadpage-token");
   expect(headingOutlineProblems(main)).toEqual([]);
   expect(await axeViolations(main)).toEqual([]);
 });

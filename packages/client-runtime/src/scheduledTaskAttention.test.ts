@@ -172,6 +172,22 @@ describe("scheduledTaskHealth", () => {
     expect(allScheduledTasksUp([webhook, task], now)).toBe(false);
   });
 
+  it("uses the server's next fixed time, including weekday gaps, with a minute of grace", () => {
+    const daily = {
+      ...task,
+      schedule: { type: "fixed_time" as const, timeOfDay: "10:00", weekdays: [2, 4] },
+      nextRunAt: at,
+      lastRunStatus: "succeeded" as const,
+      lastRunAt: old,
+    };
+    expect(scheduledTaskHealth(daily, now + 60_000).state).toBe("up");
+    expect(scheduledTaskHealth(daily, now + 60_001).state).toBe("late");
+    expect(allScheduledTasksUp([daily], now + 60_001)).toBe(false);
+    expect(
+      scheduledTaskHealth({ ...daily, nextRunAt: "2026-12-03T10:00:00Z" }, now + 86_400_000).state,
+    ).toBe("up");
+  });
+
   it("allows two intervals and one minute of grace, including before the first run", () => {
     const fresh = { ...task, createdAt: at, lastRunAt: null, lastRunStatus: "never" as const };
     expect(scheduledTaskHealth(fresh, now + 180_000).state).toBe("up");

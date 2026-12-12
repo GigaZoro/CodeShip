@@ -29,7 +29,7 @@ import { t, tn, tx } from "~/i18n";
 import { cn } from "../../lib/utils";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { environmentAtomList, environmentIdsKey } from "../../state/environmentAtomList";
 import { useEnvironments } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
@@ -248,7 +248,7 @@ export function ScheduledTaskGroupSections({
       section.items.flatMap((item) => scheduledTaskListItemCopies(item).map(({ task }) => task)),
   );
   const { environments } = useEnvironments();
-  const nowMinute = useNowMinute();
+  const nowMs = useNowMinuteMs();
   const { expanded: opened, toggleNormal } = useNormalGroupExpansion();
   const { isCollapsed, toggle } = useCollapsedGroups();
   const pause = useScheduledTaskGroupPause();
@@ -266,7 +266,7 @@ export function ScheduledTaskGroupSections({
   });
   const statsResults = useScheduledTaskStats(
     statsEnvironmentIds,
-    scheduledTaskLastDayStatsInput(Date.parse(`${nowMinute}:00.000Z`)),
+    scheduledTaskLastDayStatsInput(nowMs),
   );
   const stats = new Map(
     statsResults.flatMap(({ environmentId, stats: list }) =>
@@ -298,7 +298,7 @@ export function ScheduledTaskGroupSections({
           key !== null &&
           allScheduledTasksUp(
             section.items.flatMap(scheduledTaskListItemCopies).map((copy) => copy.task),
-            Date.parse(`${nowMinute}:00.000Z`),
+            nowMs,
           );
         const expanded = normal ? opened.includes(key) : !isCollapsed(key);
         return (

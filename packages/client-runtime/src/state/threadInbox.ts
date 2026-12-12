@@ -132,6 +132,13 @@ export function collectAutomationRepairs<
     threads: T[];
   };
   const groups = new Map<string, Group>();
+  const eligible: {
+    thread: T;
+    reason: AutomationRepair["reason"];
+    detail: string | undefined;
+    cause: string | undefined;
+  }[] = [];
+  const knownCauses = new Map<string, string | null>();
   const byThread = new Map(
     observations.map((row) => [JSON.stringify([row.environmentId, row.threadId]), row]),
   );
@@ -182,8 +189,20 @@ export function collectAutomationRepairs<
       (nowMs - since < 6 * 60 * 60_000 && !(same && current.passes >= 2))
     )
       continue;
-    const cause = same ? current.causeKey : reason === "failed" ? (detail ?? scopedId) : reason;
-    const key = JSON.stringify([reason, cause]);
+    const cause = same ? current.causeKey : reason === "failed" ? undefined : reason;
+    if (reason === "failed" && detail && cause) {
+      const previous = knownCauses.get(detail);
+      knownCauses.set(detail, previous === undefined || previous === cause ? cause : null);
+    }
+    eligible.push({ thread, reason, detail, cause });
+  }
+  // An older machine may only supply error text. Match it to a Doctor signature only
+  // when that text identifies one cause, independent of the order the chats arrived.
+  for (const { thread, reason, detail, cause } of eligible) {
+    const signature = cause ?? (detail && knownCauses.get(detail));
+    const key = signature
+      ? JSON.stringify([reason, signature])
+      : JSON.stringify([reason, "fallback", detail ?? [thread.environmentId, thread.id]]);
     const group = groups.get(key) ?? { key, reason, detail, threads: [] as T[] };
     group.threads.push(thread);
     groups.set(key, group);

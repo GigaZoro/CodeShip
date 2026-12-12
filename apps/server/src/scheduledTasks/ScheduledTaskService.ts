@@ -5932,11 +5932,17 @@ export const layer = Layer.effect(
     `;
     if (legacyFiling.length > 0) {
       const cursor = yield* Ref.make<number | null>(0);
+      const resumeAt = yield* Ref.make(0);
       yield* scheduler.register(
         "scheduled-task-chat-folders",
         Effect.gen(function* () {
           const after = yield* Ref.get(cursor);
           if (after === null) return;
+          if (
+            after === 0 &&
+            DateTime.toEpochMillis(yield* DateTime.now) < (yield* Ref.get(resumeAt))
+          )
+            return;
           // Finish a bounded sweep before retrying failed rows, so a bad batch cannot block later chats.
           const rows = yield* sql<{
             rowid: number;
@@ -5951,11 +5957,9 @@ export const layer = Layer.effect(
             const threadId = ThreadId.make(row.thread_id);
             yield* Effect.gen(function* () {
               const shell = yield* threadManagement.getThreadShell(threadId);
-              if (
-                shell?.deletedAt === null &&
-                shell.settledOverride === "settled" &&
-                sameThreadFolder(shell.folder, row.filed_folder)
-              ) {
+              if (shell?.deletedAt === null && sameThreadFolder(shell.folder, row.filed_folder)) {
+                // Keep proof of the automatic filing until the chat settles or is moved.
+                if (shell.settledOverride !== "settled") return;
                 const uuid = yield* random.uuidV4();
                 yield* threadManagement
                   .dispatch({
@@ -5979,6 +5983,10 @@ export const layer = Layer.effect(
                 }),
               ),
             );
+          }
+          // Once a sweep finishes, revisit active or unavailable chats at most every 15 minutes.
+          if (rows.length === 0 && after !== 0) {
+            yield* Ref.set(resumeAt, DateTime.toEpochMillis(yield* DateTime.now) + 15 * 60_000);
           }
           yield* Ref.set(cursor, rows.at(-1)?.rowid ?? (after === 0 ? null : 0));
         }),

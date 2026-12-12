@@ -426,6 +426,33 @@ describe("Needs you", () => {
     };
   }
 
+  it("groups a six-hour fallback with the same reported cause in either order without joining two known causes", () => {
+    const first = { ...failed("a", "2026-06-01T04:00:00.000Z"), createdBy: "agent" as const };
+    const second = { ...first, id: ThreadId.make("b") };
+    const row = {
+      environmentId,
+      threadId: first.id,
+      runId: first.latestRun.runId,
+      reason: "failed" as const,
+      causeKey: "abc",
+      passes: 2 as const,
+      since: first.updatedAt,
+    };
+    for (const rows of [
+      [first, second],
+      [second, first],
+    ]) {
+      expect(collectAutomationRepairs(rows, [row], Date.parse(now))).toHaveLength(1);
+      expect(
+        collectAutomationRepairs(
+          rows,
+          [row, { ...row, threadId: second.id, causeKey: "different" }],
+          Date.parse(now),
+        ),
+      ).toHaveLength(2);
+    }
+  });
+
   it("groups agent failures after two Doctor passes, scoped by machine and current run", () => {
     const first = { ...failed("a", "2026-06-01T10:00:00.000Z"), createdBy: "agent" as const };
     const second = { ...first, id: ThreadId.make("b") };

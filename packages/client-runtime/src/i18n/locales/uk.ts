@@ -8431,6 +8431,7 @@ const catalog: MessageCatalog = {
   "Fold working and monitoring threads into a Working section. They return to the top of the list when they need you. While this is on, active threads are ordered by time and cannot be moved.":
     "Згортати чати в роботі та чати під наглядом у розділ «У роботі». Вони повертаються на початок списку, коли потрібні вам. Поки це ввімкнено, активні чати впорядковано за часом, і їх не можна переміщувати.",
   Folder: "Тека",
+  "Folder “{name}” saved": "Папку «{name}» збережено",
   "Folder actions for {name}": "Дії з папкою {name}",
   "Folder name": "Назва папки",
   "Folder on {machine}": "Папка на {machine}",
@@ -10230,6 +10231,7 @@ const catalog: MessageCatalog = {
   "Manage capture": "Керувати захопленням",
   "manage environments": "керування середовищами",
   "Manage environments": "Керувати середовищами",
+  "Manage folders": "Керувати папками",
   "Manage hidden models": "Керувати прихованими моделями",
   "Manage key": "Керувати ключем",
   "Manage on GitHub": "Керувати на GitHub",
@@ -10671,6 +10673,8 @@ const catalog: MessageCatalog = {
   "Move {name} up": "Перемістити {name} вгору",
   "Move {tab} down": "Перемістити {tab} вниз",
   "Move {tab} up": "Перемістити {tab} вгору",
+  "Move a chat into this folder to show it in the sidebar.":
+    "Перемістіть чат у цю папку, щоб вона з’явилася на бічній панелі.",
   "Move back to Needs you": "Повернути до «Потрібні ви»",
   "Move down": "Перемістити вниз",
   "Move draft to this line": "Перенести чернетку на цей рядок",

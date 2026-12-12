@@ -136,8 +136,10 @@ import {
   CheckIcon,
   ChevronDownIcon,
   FolderIcon,
+  PencilIcon,
   PlusIcon,
   SettingsIcon,
+  TrashIcon,
 } from "lucide-react";
 import {
   useEffect,
@@ -260,6 +262,7 @@ import {
 } from "./threadActionMenu.logic";
 import {
   readThreadFolderTargets,
+  readThreadFolderEntries,
   readThreadFolderMenuState,
   useThreadFolderActions,
 } from "../hooks/useThreadFolderActions";
@@ -1752,6 +1755,7 @@ export default function Sidebar({
   );
   const tagFilter = new Set(selectedTags);
   const [settledFolder, setSettledFolder] = useState<ThreadFolderEntry | null>(null);
+  const [managedFolderKey, setManagedFolderKey] = useState<string | null>(null);
   const hasThreadFilters = statusFilter !== "all" || tagFilter.size > 0 || settledFolder !== null;
   const persistedProjectScopeKeys = useUiStateStore((store) => store.sidebarProjectScopeKeys);
   const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
@@ -2351,6 +2355,16 @@ export default function Sidebar({
       onAbort: () => {},
     });
   });
+  const managedFolders = projectScopeMenuState.open ? readThreadFolderEntries() : [];
+  const canEditFolders = projectScopeMenuState.open && readThreadFolderTargets().length > 0;
+  const managedFolder = managedFolders.find((entry) => entry.key === managedFolderKey);
+  const editFolder = async (entry: ThreadFolderEntry, action: "renameFolder" | "deleteFolder") => {
+    dispatchProjectScopeMenu({ type: "open-changed", open: false });
+    if (await folderActions[action](entry)) {
+      setManagedFolderKey(null);
+      setSettledFolder((selected) => (selected?.key === entry.key ? null : selected));
+    }
+  };
   const handleUserFolderContextMenu = useStableCallback(
     (entry: ThreadFolderEntry, position: { x: number; y: number }, source: ContextMenuSource) => {
       const api = readLocalApi();
@@ -2395,10 +2409,10 @@ export default function Sidebar({
         if (clicked._tag === "Failure") return;
         switch (clicked.value) {
           case "rename-folder":
-            await folderActions.renameFolder(entry);
+            await editFolder(entry, "renameFolder");
             return;
           case "delete-folder":
-            await folderActions.deleteFolder(entry);
+            await editFolder(entry, "deleteFolder");
             return;
           case "move-up":
             await folderActions.moveFolder(entries, entry, -1);
@@ -4782,10 +4796,63 @@ export default function Sidebar({
                           size="xs"
                           variant="outline"
                           className="w-full"
-                          onClick={() => void folderActions.createFolder([])}
+                          disabled={!canEditFolders}
+                          onClick={() => {
+                            dispatchProjectScopeMenu({ type: "open-changed", open: false });
+                            void folderActions.createFolder([]);
+                          }}
                         >
                           {t("New folder…")}
                         </Button>
+                        {managedFolders.length > 0 && (
+                          <div className="mt-2 flex items-center gap-1">
+                            <Select
+                              value={managedFolder?.key ?? ""}
+                              onValueChange={setManagedFolderKey}
+                            >
+                              <SelectTrigger
+                                aria-label={t("Manage folders")}
+                                className="min-w-0 flex-1"
+                                size="xs"
+                              >
+                                <SelectValue>
+                                  {managedFolder?.name ?? t("Manage folders")}
+                                </SelectValue>
+                              </SelectTrigger>
+                              <SelectPopup>
+                                {managedFolders.map((entry) => (
+                                  <SelectItem key={entry.key} value={entry.key}>
+                                    {entry.name}
+                                  </SelectItem>
+                                ))}
+                              </SelectPopup>
+                            </Select>
+                            {managedFolder && (
+                              <>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={!canEditFolders}
+                                  aria-label={t("Rename folder…")}
+                                  title={t("Rename folder…")}
+                                  onClick={() => void editFolder(managedFolder, "renameFolder")}
+                                >
+                                  <PencilIcon className="size-3.5" />
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={!canEditFolders}
+                                  aria-label={t("Delete folder…")}
+                                  title={t("Delete folder…")}
+                                  onClick={() => void editFolder(managedFolder, "deleteFolder")}
+                                >
+                                  <TrashIcon className="size-3.5" />
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ) : null}
                     {hasFolders ? (

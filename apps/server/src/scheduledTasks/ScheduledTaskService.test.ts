@@ -3508,6 +3508,7 @@ it.effect(
       ]);
       const moves: Array<readonly [string, string | null, string | null | undefined]> = [];
       let failedReads = 0;
+      let activeSettled = false;
       const workers = new Map<string, Effect.Effect<void>>();
       const makeLayer = () =>
         ScheduledTaskService.layer.pipe(
@@ -3530,7 +3531,8 @@ it.effect(
                       )
                     : Effect.succeed({
                         deletedAt: null,
-                        settledOverride: threadId === "thread:active" ? "active" : "settled",
+                        settledOverride:
+                          threadId === "thread:active" && !activeSettled ? "active" : "settled",
                         folder: folders.get(threadId),
                       } as never),
                 dispatch: (command) => {
@@ -3609,9 +3611,14 @@ it.effect(
           "thread:raced": "Mine",
         });
         folders.set("thread:legacy", "Autopilot");
+        activeSettled = true;
         yield* migrate;
+        yield* migrate;
+        assert.equal(failedReads, 1);
+        yield* TestClock.adjust("15 minutes");
         yield* migrate;
         assert.equal(failedReads, 2);
+        assert.isUndefined(folders.get("thread:active"));
         yield* service.setGroup(
           { id: task.id, group: "Machine care" },
           ScheduledTaskService.CHANGED_IN_APP,
@@ -3619,6 +3626,7 @@ it.effect(
         assert.deepEqual(moves, [
           ["thread:legacy", null, "Autopilot"],
           ["thread:raced", null, "Autopilot"],
+          ["thread:active", null, "Autopilot"],
         ]);
         assert.equal(folders.get("thread:legacy"), "Autopilot");
       }).pipe(Effect.provide(makeLayer()));

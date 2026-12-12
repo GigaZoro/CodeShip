@@ -196,7 +196,6 @@
   "apps/web/src/hooks/useStartTriage.ts": 3,
   "apps/web/src/hooks/useThreadActionMenu.ts": 4,
   "apps/web/src/hooks/useThreadActions.ts": 2,
-  "apps/web/src/hooks/useThreadFolderActions.ts": 1,
   "apps/web/src/hooks/useThreadTagActions.ts": 2,
   "apps/web/src/lib/archiveThreadWithConfirm.ts": 1,
   "apps/web/src/lib/copyThreadReference.ts": 1,

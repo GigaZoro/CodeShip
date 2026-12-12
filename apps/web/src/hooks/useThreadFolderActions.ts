@@ -40,7 +40,7 @@ import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 
 /** Every folder the chats name, older ones not loaded too, or the user saved, in sidebar order. */
-function readThreadFolderEntries(): ReadonlyArray<ThreadFolderEntry> {
+export function readThreadFolderEntries(): ReadonlyArray<ThreadFolderEntry> {
   const threads = readThreadShells();
   // A machine with older settled chats holds its newest settled ones, so its shells name it.
   const olderNames = olderSettledFolderNames({
@@ -89,6 +89,7 @@ function failureToast(title: string, error: unknown) {
   toastManager.add(
     stackedThreadToast({
       type: "error",
+      data: { source: "user-action" },
       title,
       description: error instanceof Error ? error.message : t("An error occurred."),
     }),
@@ -134,6 +135,7 @@ export function useThreadFolderActions() {
       ),
     );
     for (const result of results) reportFailure(t("Failed to save folders"), result);
+    return results.some((result) => result._tag === "Success");
   };
 
   const saveFolder = (name: string) =>
@@ -146,7 +148,15 @@ export function useThreadFolderActions() {
   const createFolder = async (refs: ReadonlyArray<ScopedThreadRef>) => {
     const name = await requestNewFolderName();
     if (name === null) return;
-    await Promise.all([setFolder(refs, name), saveFolder(name)]);
+    const [, saved] = await Promise.all([setFolder(refs, name), saveFolder(name)]);
+    if (saved && refs.length === 0) {
+      toastManager.add({
+        type: "success",
+        data: { source: "user-action" },
+        title: t("Folder “{name}” saved", { name }),
+        description: t("Move a chat into this folder to show it in the sidebar."),
+      });
+    }
   };
 
   /**
@@ -160,6 +170,7 @@ export function useThreadFolderActions() {
       ),
     );
     for (const result of results) reportFailure(failureTitle, result);
+    return results.some((result) => result._tag === "Success");
   };
 
   const renameFolder = async (entry: ThreadFolderEntry) => {
@@ -169,7 +180,7 @@ export function useThreadFolderActions() {
       initialName: entry.name,
     });
     if (name === null || name === entry.name) return;
-    await changeFolderEverywhere(entry.name, name, t("Failed to rename folder"));
+    return changeFolderEverywhere(entry.name, name, t("Failed to rename folder"));
   };
 
   const deleteFolder = async (entry: ThreadFolderEntry) => {
@@ -181,7 +192,7 @@ export function useThreadFolderActions() {
       (await requestConfirmDialog(message, { variant: "destructive" })) ??
       window.confirm(message.replace("\n", " "));
     if (!confirmed) return;
-    await changeFolderEverywhere(entry.name, null, t("Failed to delete folder"));
+    return changeFolderEverywhere(entry.name, null, t("Failed to delete folder"));
   };
 
   /** Moves a folder one place among the shown ones; the whole order is saved so it stays when empty. */

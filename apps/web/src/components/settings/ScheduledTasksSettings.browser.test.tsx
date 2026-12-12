@@ -684,6 +684,9 @@ describe("ScheduledTasksSettings", () => {
     const table = screen.getByRole("table", { name: "Scheduled tasks" });
     const rows = table.getByRole("row");
     await expect.poll(() => rows.nth(1).element().textContent).toContain("Nightly backup check");
+    // At desktop width the history and its actions fit without sideways scrolling.
+    const region = table.element().parentElement!;
+    expect(region.scrollWidth).toBeLessThanOrEqual(region.clientWidth);
     await expect.poll(() => rows.nth(2).element().textContent).toContain("Repair backups");
     // Both failures are on screen at once, without scrolling to the second one.
     for (const index of [1, 2]) {

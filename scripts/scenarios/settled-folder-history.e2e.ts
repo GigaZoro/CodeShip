@@ -66,5 +66,30 @@ test(
       screen.getByRole("button", "Previous latency check", { exact: false }),
     ).toBeVisible();
     await app.screenshot("settled-history");
+    const filter = screen.getByRole("combobox", /^Filter (and group threads|threads by project)/);
+    const manage = screen.getByRole("combobox", "Manage folders");
+    await filter.tap();
+    await manage.tap();
+    await screen.getByRole("option", "Delivery speed").tap();
+    await screen.getByRole("button", "Rename folder…").tap();
+    await screen.getByRole("textbox", "Folder name").fill("Latency");
+    await screen.getByRole("button", "Rename", { exact: true }).tap();
+    await filter.tap();
+    await manage.tap();
+    await expect(screen.getByRole("option", "Latency")).toBeVisible();
+    await screen.getByRole("option", "Latency").tap();
+    await screen.getByRole("button", "New folder…").tap();
+    await screen.getByRole("textbox", "Folder name").fill("New project");
+    await screen.getByRole("button", "Create folder", { exact: true }).tap();
+    await filter.tap();
+    await manage.tap();
+    await screen.getByRole("option", "New project").tap();
+    await app.screenshot("manage-empty-folder");
+    await screen.getByRole("button", "Delete folder…").tap();
+    await screen.getByRole("button", "Confirm", { exact: true }).tap();
+    await filter.tap();
+    await manage.tap();
+    await expect(screen.getByRole("option", "Latency")).toBeVisible();
+    await expect(screen.getByRole("option", "New project")).not.toBeVisible();
   },
 );

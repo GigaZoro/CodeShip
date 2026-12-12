@@ -17,7 +17,7 @@ import { Link, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, CircleDollarSignIcon, KeyRoundIcon, LayersIcon } from "lucide-react";
 import { lazy, Suspense, useId, useState, type MouseEvent } from "react";
 
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { attachSidebarTree } from "../../lib/sidebarTree";
 import { cn } from "../../lib/utils";
 import { useManualSteps } from "../../state/manualSteps";
@@ -173,8 +173,8 @@ function ThreadPageReads({
 }: {
   readonly view: Extract<ManualStepsView, { status: "listed" }>;
 }) {
-  const minute = useNowMinute();
-  const coverage = manualStepsCoverageText(view.coverage, Date.parse(`${minute}:00Z`));
+  const nowMs = useNowMinuteMs();
+  const coverage = manualStepsCoverageText(view.coverage, nowMs);
   return (
     <div role="status" className="grid gap-2 text-sm">
       {coverage && <p className="text-xs text-muted-foreground">{coverage}</p>}

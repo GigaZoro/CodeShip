@@ -18,7 +18,7 @@ import { cn } from "../../lib/utils";
 import { formatRelativeTime, formatUpcomingTimestamp } from "../../timestampFormat";
 import { useClientSettings } from "../../hooks/useSettings";
 import { Link } from "@tanstack/react-router";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { pinnedTaskRunThreadId } from "@t3tools/client-runtime/scheduled-task-pins";
@@ -48,16 +48,16 @@ function relativeLabel(value: string | null, nowMs: number): string {
 
 // Use the label's minute tick because the compiler caches render-time Date.now() on the timestamp.
 export function ScheduledRelativeLabel(props: { value: string | null }) {
-  const nowMinute = useNowMinute();
-  return relativeLabel(props.value, Date.parse(`${nowMinute}:00.000Z`));
+  const nowMs = useNowMinuteMs();
+  return relativeLabel(props.value, nowMs);
 }
 
 function UpcomingTime(props: { value: string }) {
-  const nowMinute = useNowMinute();
+  const nowMs = useNowMinuteMs();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   return (
     <time dateTime={props.value}>
-      {formatUpcomingTimestamp(props.value, timestampFormat, Date.parse(`${nowMinute}:00.000Z`))}
+      {formatUpcomingTimestamp(props.value, timestampFormat, nowMs)}
     </time>
   );
 }

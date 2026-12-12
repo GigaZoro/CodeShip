@@ -193,6 +193,10 @@ it("creates a folder from the Scheduled context menu and preserves pin order whe
   await expect.element(folder).toHaveAttribute("aria-expanded", "false");
   await folder.click();
   await expect.element(pinnedRows.first().getByText("Up", { exact: true })).toBeVisible();
+  registry.set(tasks, AsyncResult.success({ tasks: [{ ...task, enabled: false }] }));
+  const paused = screen.getByRole("treeitem", { name: /^Review issues/ });
+  await expect.element(paused).toHaveAccessibleName(/Paused/);
+  expect(paused.getByText("Paused", { exact: true }).elements()).toHaveLength(1);
 });
 
 it("shows a task shared by two machines as one row that expands to each machine's copy", async () => {

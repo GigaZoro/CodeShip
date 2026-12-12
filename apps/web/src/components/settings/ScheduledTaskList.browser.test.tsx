@@ -185,6 +185,7 @@ describe("ScheduledTaskList", () => {
     await expect.poll(() => rows.nth(2).element().textContent).toContain("Due soon");
     await expect.poll(() => rows.nth(3).element().textContent).toContain("Due later");
     await expect.poll(() => rows.nth(4).element().textContent).toContain("Paused one");
+    expect(rows.nth(4).getByText("Paused", { exact: true }).elements()).toHaveLength(1);
     expect(rows.elements()).toHaveLength(5);
   });
 

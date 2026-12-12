@@ -1,3 +1,4 @@
+import { ForwardCompatibleArray } from "@t3tools/contracts/baseSchemas";
 import {
   AutomationRepair,
   type DetectedManualStep,
@@ -75,7 +76,7 @@ export function selectDetectedManualSteps(input: {
 }
 
 const decodeRepairs = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Struct({ observations: Schema.Array(AutomationRepair) })),
+  Schema.fromJsonString(Schema.Struct({ observations: ForwardCompatibleArray(AutomationRepair) })),
 );
 
 /** Chat Doctor atomically replaces the report beside the database it inspected. Absence is

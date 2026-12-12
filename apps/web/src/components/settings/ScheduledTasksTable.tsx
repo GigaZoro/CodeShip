@@ -580,19 +580,17 @@ function TaskNameCell({ task, children }: { readonly task: ScheduledTask; childr
   );
 }
 
-function NotRunYet() {
-  return <span className="text-xs text-muted-foreground">{t("Not run yet")}</span>;
-}
-
 /** What a copy's last run left behind: how it ended, when, and why a run was held or skipped. */
 function LastResult({
   environmentId,
   task,
   decision,
+  pausedLabelVisible,
 }: {
   readonly environmentId: EnvironmentId;
   readonly task: ScheduledTask;
   readonly decision?: string | null;
+  readonly pausedLabelVisible: boolean;
 }) {
   const quiet =
     task.lastRunStatus === "never" &&
@@ -600,16 +598,11 @@ function LastResult({
     !task.lastRunError &&
     !decision &&
     task.failingCheck == null;
-  if (quiet)
-    return (
-      <>
-        <TaskHealth tasks={[task]} />
-        <NotRunYet />
-      </>
-    );
+  const health = <TaskHealth tasks={[task]} pausedLabelVisible={pausedLabelVisible} />;
+  if (quiet) return health;
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-      <TaskHealth tasks={[task]} />
+      {health}
       <RunStatusBadge task={task} />
       <TaskFailureRatio task={task} />
       <TaskLastRun environmentId={environmentId} task={task} />
@@ -799,6 +792,7 @@ function LocalTaskRow({
   ).flatMap((snapshot) =>
     snapshot.tasks.some((candidate) => candidate.id === task.id) ? [snapshot.environmentId] : [],
   );
+  const status = scheduledTaskRowStatus([task]);
   const labelOf = (id: EnvironmentId) => {
     const entry = environments.find((candidate) => candidate.environmentId === id);
     return entry ? settingsScopeEnvironmentLabel(entry, environments) : id;
@@ -806,7 +800,7 @@ function LocalTaskRow({
   return (
     <tr className="border-t border-border/50 first:border-t-0">
       <td className={CELL}>
-        <TaskStatusBadge status={scheduledTaskRowStatus([task])} />
+        <TaskStatusBadge status={status} />
       </td>
       <TaskNameCell task={task}>
         {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
@@ -826,12 +820,18 @@ function LocalTaskRow({
         <div className="text-foreground">
           {scheduleLabel(task.schedule, timestampFormat, timeZone, task.nextRunAt)}
         </div>
-        <div className="text-muted-foreground">
-          <TaskNextRun task={task} />
-        </div>
+        {(task.enabled || task.blockedByPolicy !== undefined) && (
+          <div className="text-muted-foreground">
+            <TaskNextRun task={task} />
+          </div>
+        )}
       </td>
       <td className={CELL}>
-        <LastResult environmentId={environmentId} task={task} />
+        <LastResult
+          environmentId={environmentId}
+          task={task}
+          pausedLabelVisible={status === "paused"}
+        />
       </td>
       <td className={CELL}>
         <TaskRowActions
@@ -954,13 +954,14 @@ function SharedTaskTableRow({
     ]),
   ];
   const named = copies.length > 1;
+  const status = scheduledTaskRowStatus(copies.map((copy) => copy.task));
   const machineName = (id: EnvironmentId) => (
     <span className="font-medium text-foreground">{view.labelOf(id)}: </span>
   );
   return (
     <tr className="border-t border-border/50 first:border-t-0">
       <td className={CELL}>
-        <TaskStatusBadge status={scheduledTaskRowStatus(copies.map((copy) => copy.task))} />
+        <TaskStatusBadge status={status} />
       </td>
       <TaskNameCell task={task} />
       <td className={CELL}>
@@ -987,18 +988,16 @@ function SharedTaskTableRow({
         </div>
       </td>
       <td className={cn(CELL, "text-xs")}>
-        <div className="text-foreground">
-          {task.enabled
-            ? scheduleLabel(task.schedule)
-            : t("{schedule} · paused", { schedule: scheduleLabel(task.schedule) })}
-        </div>
+        <div className="text-foreground">{scheduleLabel(task.schedule)}</div>
         <ul className="space-y-0.5 text-muted-foreground">
-          {copies.map((copy) => (
-            <li key={copy.environmentId}>
-              {named ? machineName(copy.environmentId) : null}
-              <TaskNextRun task={copy.task} />
-            </li>
-          ))}
+          {copies
+            .filter(({ task }) => task.enabled || task.blockedByPolicy !== undefined)
+            .map((copy) => (
+              <li key={copy.environmentId}>
+                {named ? machineName(copy.environmentId) : null}
+                <TaskNextRun task={copy.task} />
+              </li>
+            ))}
         </ul>
       </td>
       <td className={CELL}>
@@ -1009,6 +1008,7 @@ function SharedTaskTableRow({
               <LastResult
                 environmentId={copy.environmentId}
                 task={copy.task}
+                pausedLabelVisible={status === "paused"}
                 decision={lastOneMachineDecisionLabel(view, copy.environmentId, copy.task)}
               />
             </li>
