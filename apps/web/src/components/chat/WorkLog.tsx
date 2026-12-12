@@ -23,13 +23,14 @@ export function WorkLogBlock({
 }) {
   return (
     <div
-      className={
+      className={cn(
+        "empty:hidden",
         continues || layout === "group-header"
           ? "pb-0"
           : layout === "group-content"
             ? "pb-1"
-            : "pb-2"
-      }
+            : "pb-2",
+      )}
     >
       {children}
     </div>
@@ -77,8 +78,14 @@ function WorkLogLine({ icon, label, trailing, wrapLabel, ...lineProps }: RowCont
         lineProps.role === "button" && focusRingClassName,
       )}
     >
-      <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-        {icon ? <WorkLogIcon>{icon}</WorkLogIcon> : null}
+      <div
+        className={cn("flex min-w-0 flex-1 gap-1.5", wrapLabel ? "items-start" : "items-baseline")}
+      >
+        {icon && wrapLabel ? (
+          <span className="flex h-lh w-6 shrink-0 items-center justify-center">{icon}</span>
+        ) : icon ? (
+          <WorkLogIcon>{icon}</WorkLogIcon>
+        ) : null}
         <div
           className={cn(
             "min-w-0 flex-1 text-secondary-label",
@@ -96,7 +103,7 @@ function WorkLogLine({ icon, label, trailing, wrapLabel, ...lineProps }: RowCont
 function useRowClassName(interactive: boolean, focusable = interactive) {
   const grouped = use(GroupedRows);
   return cn(
-    "group/timeline-row relative w-full min-w-0 rounded-md px-0.5 text-left transition-colors",
+    "group/timeline-row relative w-full min-w-0 rounded-md px-(--chat-rail-pad) text-start transition-colors [--chat-rail-pad:0.125rem] [--chat-rail-indent:calc(var(--chat-rail-start)_-_var(--chat-rail-pad,0px))]",
     grouped ? "py-0" : "py-0.5",
     interactive && "cursor-pointer",
     focusable && focusRingClassName,
@@ -183,7 +190,7 @@ export function WorkLogDetails({
       className={cn(
         "cursor-auto",
         kind === "text"
-          ? "ms-7 flex max-h-96 flex-col gap-3 overflow-auto px-0.5 py-1 select-text"
+          ? "ms-(--chat-rail-indent) flex max-h-96 flex-col gap-3 overflow-auto pe-0.5 py-1 select-text"
           : kind === "panel"
             ? "mt-0.5 mb-1.5 pb-2"
             : "mt-1",

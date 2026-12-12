@@ -19,7 +19,7 @@ import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
 import { assetMediaActionsSource } from "./ChatMarkdownMedia";
-import { Minimize2Icon, XIcon } from "lucide-react";
+import { ChevronRightIcon, Minimize2Icon, XIcon } from "lucide-react";
 import { Button } from "../ui/button";
 import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
 import {
@@ -367,20 +367,13 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   );
   return (
     <div className="border-b border-border/60 pb-2 pt-1">
-      <div
-        className={cn(
-          "flex h-6 min-w-0 items-baseline text-sm leading-relaxed text-muted-foreground tabular-nums",
-          shimmer ? "gap-2 px-1" : "gap-1.5 px-0.5",
-        )}
-      >
-        {shimmer ? null : (
-          <WorkLogIcon>
-            <WorkingSpark />
-          </WorkLogIcon>
-        )}
+      <div className="flex min-h-6 min-w-0 items-baseline gap-1.5 px-0.5 text-sm leading-relaxed text-muted-foreground tabular-nums">
+        <WorkLogIcon>
+          <WorkingSpark />
+        </WorkLogIcon>
         <span
           ref={shimmer ? observeVisibleAnimation : undefined}
-          className="relative shrink-0 overflow-hidden whitespace-nowrap"
+          className="relative min-w-0 overflow-hidden wrap-anywhere"
         >
           {label}
           {shimmer ? <ActivityShimmerOverlay>{label}</ActivityShimmerOverlay> : null}
@@ -407,7 +400,7 @@ function BackgroundWorktreeSetupChip({ snapshot }: { snapshot: WorktreeSetupSnap
           <Button
             variant="ghost-muted"
             size="micro"
-            className="ml-auto min-w-0 shrink-0"
+            className="ms-auto min-w-0 shrink-0"
             aria-label={t("Background setup is still running: {name}. Show setup progress.", {
               name: scriptName,
             })}
@@ -448,14 +441,8 @@ function CompactingLabel({ createdAt }: { createdAt: string | null }) {
 export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
   const ctx = use(TimelineRowCtx);
 
-  const {
-    isCompacting,
-    isPreparingWorktree,
-    liveAnswerPreview,
-    providerStartingLabel,
-    providerStarting,
-  } = use(TimelineRowActivityCtx);
-  if (isPreparingWorktree || isCompacting) return <WorkLogRow label="" />;
+  const { liveAnswerPreview, providerStartingLabel, providerStarting } =
+    use(TimelineRowActivityCtx);
   // A failed group keeps this disclosure while an approval waits, but nothing is thinking then.
   const live = ctx.pendingApprovals.size === 0;
   const activity = (
@@ -762,7 +749,19 @@ function WorkGroupHeader(props: {
       }
       label={<span className="block truncate">{props.label}</span>}
       trailing={
-        <TimelineRowTimestamp createdAt={props.createdAt} timestampFormat={props.timestampFormat} />
+        <>
+          <TimelineRowTimestamp
+            createdAt={props.createdAt}
+            timestampFormat={props.timestampFormat}
+          />
+          <ChevronRightIcon
+            aria-hidden
+            className={cn(
+              "size-4 shrink-0 text-icon-muted",
+              props.expanded ? "rotate-90" : "rtl:rotate-180",
+            )}
+          />
+        </>
       }
     />
   );

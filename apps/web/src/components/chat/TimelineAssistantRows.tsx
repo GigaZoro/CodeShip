@@ -169,7 +169,7 @@ function AssistantForkButton({
       render={
         <Button
           type="button"
-          size="xs"
+          size="icon-xs"
           variant="ghost"
           disabled={busy}
           onClick={() => {
@@ -203,7 +203,7 @@ function AssistantRetryButton({ messageId }: { readonly messageId: ChatMessage["
         render={
           <Button
             type="button"
-            size="xs"
+            size="icon-xs"
             variant="ghost"
             aria-disabled={blocked}
             onClick={() => {
@@ -332,7 +332,7 @@ function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemI
       render={
         <Button
           type="button"
-          size="xs"
+          size="icon-xs"
           variant="ghost-muted"
           onClick={reply}
           aria-label={t("Reply to this response")}

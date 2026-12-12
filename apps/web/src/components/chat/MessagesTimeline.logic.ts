@@ -1931,6 +1931,8 @@ export function deriveMessagesTimelineRows(
     /** Which settled turns fold their work; every one when omitted. */
     foldFinishedWork?: FoldFinishedWork;
     isWorking: boolean;
+    isPreparingWorktree?: boolean;
+    isCompacting?: boolean;
     /** Native subagent work has no app run; runless entries form the live response. */
     runlessWorkActive?: boolean;
     activeTurnStartedAt?: string | null;
@@ -2726,6 +2728,8 @@ export function deriveMessagesTimelineRows(
     input.latestRun?.turnEnded !== true &&
     !replyIsStreaming &&
     !setupOwnsWorkingSlot &&
+    !input.isPreparingWorktree &&
+    !input.isCompacting &&
     !hasActiveCompaction &&
     !compactionOnlyRunFinished &&
     (latestToolFailed || (!hasActivityRow && !input.pendingApprovalRequestIds?.size))
