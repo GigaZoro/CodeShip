@@ -2161,6 +2161,8 @@ export const layer = Layer.effect(
           -- another edit changed the schedule or enabled state meanwhile.
           next_run_at = CASE WHEN ${keepRunTiming}
             THEN scheduled_tasks.next_run_at ELSE excluded.next_run_at END,
+          repo_retry_at = CASE WHEN ${keepRunTiming}
+            THEN scheduled_tasks.repo_retry_at ELSE NULL END,
           backoff_interval_ms = CASE WHEN ${keepRunTiming}
             THEN scheduled_tasks.backoff_interval_ms ELSE NULL END,
           -- Only rotate changes a live token, so a save racing a rotation
@@ -2518,7 +2520,6 @@ export const layer = Layer.effect(
         UPDATE scheduled_tasks
         SET updated_at = ${input.startedAtIso},
             last_run_at = ${input.startedAtIso},
-            repo_wait_since = NULL, repo_wait_key = NULL,
             backoff_interval_ms = CASE
               WHEN ${input.trigger} IN ('scheduled', 'catch_up')
                 AND backoff_interval_ms IS NOT NULL AND EXISTS (
@@ -3818,7 +3819,6 @@ export const layer = Layer.effect(
             const moved = yield* sql`
               UPDATE scheduled_tasks
               SET next_run_at = ${next},
-                  repo_wait_since = NULL, repo_wait_key = NULL,
                   updated_at = ${iso(now)}
                   ${
                     runError === undefined
@@ -3900,7 +3900,7 @@ export const layer = Layer.effect(
       fire: ScheduledFire,
       unmoved: ReturnType<typeof occurrenceUnmoved>,
       skip: {
-        readonly reason: (typeof QUIET_SKIP_REASONS)[number];
+        readonly reason: (typeof QUIET_SKIP_REASONS)[number] | "older_retry";
         readonly repoWaitKey?: string | null;
         readonly usageHold?: string;
         readonly next: string | null;
@@ -3930,6 +3930,7 @@ export const layer = Layer.effect(
           const moved = yield* sql`
             UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${iso(now)}, usage_hold_json = ${usageHold ?? null},
               repo_wait_key = ${repoWaitKey},
+              repo_retry_at = ${repoWaitKey === null ? null : next},
               repo_wait_since = CASE
                 WHEN ${repoWaitKey} IS NULL THEN NULL
                 WHEN repo_wait_key = ${repoWaitKey} THEN repo_wait_since
@@ -3939,6 +3940,8 @@ export const layer = Layer.effect(
             RETURNING task_id
           `;
           if (moved.length === 0) return false;
+          // Leaving room for an older retry moves the timer without claiming the cap was hit.
+          if (reason === "older_retry") return true;
           yield* writeRunRecord({
             id: `${task.id}:${scheduledFor}:${reason}`,
             taskId: task.id,
@@ -3954,7 +3957,9 @@ export const layer = Layer.effect(
           return true;
         }),
       );
-      if (skipped) {
+      if (skipped && reason === "older_retry") {
+        yield* journal.record({ taskId: task.id, milestone: "deferred", detail: reason });
+      } else if (skipped) {
         yield* journal.record({
           taskId: task.id,
           runId: `${task.id}:${scheduledFor}:${reason}`,
@@ -4142,7 +4147,7 @@ export const layer = Layer.effect(
             ? occurrenceUnmoved(task)
             : occurrenceAsChecked(task, checked.condition);
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
-          reason: "repo_capacity",
+          reason: decision.allowed ? "older_retry" : "repo_capacity",
           repoWaitKey: decision.repoKey,
           next,
           now,
@@ -4150,7 +4155,9 @@ export const layer = Layer.effect(
         });
         if (skipped) {
           yield* Effect.logInfo(
-            "Deferring a schedule task run: repository concurrency cap reached",
+            decision.allowed
+              ? "Deferring a schedule task run for an older retry"
+              : "Deferring a schedule task run: repository concurrency cap reached",
             {
               taskId: task.id,
               projectId: task.projectId,
@@ -4235,11 +4242,10 @@ export const layer = Layer.effect(
         }
         const admission = repoConcurrencyAdmission.value;
         const outcome = yield* admission
-          .withReservation(input, (decision) =>
-            Effect.gen(function* () {
-              if (yield* yieldsToCapacityRetry(task, input, decision)) return null;
-              return yield* Effect.exit(run());
-            }),
+          .withReservation(
+            input,
+            () => Effect.exit(run()),
+            (decision) => yieldsToCapacityRetry(task, input, decision),
           )
           .pipe(
             Effect.catchCauseIf(
@@ -4258,7 +4264,7 @@ export const layer = Layer.effect(
           yield* run();
           return "ran" as const;
         }
-        if (!outcome.admitted || outcome.value === null) {
+        if (!outcome.admitted) {
           yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
@@ -5359,8 +5365,7 @@ export const layer = Layer.effect(
             .withTransaction(
               Effect.gen(function* () {
                 const moved = yield* sql`
-                  UPDATE scheduled_tasks SET next_run_at = ${deferredTo}, updated_at = ${iso(now)},
-                    repo_wait_since = NULL, repo_wait_key = NULL
+                  UPDATE scheduled_tasks SET next_run_at = ${deferredTo}, updated_at = ${iso(now)}
                   WHERE task_id = ${task.id} AND next_run_at = ${task.nextRunAt}
                   RETURNING task_id
                 `;
@@ -5422,8 +5427,7 @@ export const layer = Layer.effect(
           yield* sql
             .withTransaction(
               sql`
-                UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${iso(now)},
-                  repo_wait_since = NULL, repo_wait_key = NULL
+                UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${iso(now)}
                 WHERE task_id = ${task.id} AND next_run_at = ${task.nextRunAt}
               `.pipe(
                 Effect.andThen(

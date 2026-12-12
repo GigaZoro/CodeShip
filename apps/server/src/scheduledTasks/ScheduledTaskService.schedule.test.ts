@@ -2808,9 +2808,9 @@ it.effect(
         ),
       );
 
-      const recoveryId = yield* Effect.gen(function* () {
+      const { recoveryId, coordinatorId } = yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
-        yield* service.upsert(
+        const { task: coordinator } = yield* service.upsert(
           yield* historyTask("Coordinator", {
             schedule: { type: "interval", everyMs: 180_000 },
             threadMode: "new_thread",
@@ -2841,7 +2841,7 @@ it.effect(
           { skipReason: "repo_capacity" },
           { skipReason: "repo_capacity" },
         ]);
-        return recovery.id;
+        return { recoveryId: recovery.id, coordinatorId: coordinator.id };
       }).pipe(Effect.provide(layer));
 
       // Restart between retries. Keep the check open across another coordinator attempt.
@@ -2850,6 +2850,11 @@ it.effect(
         yield* Ref.set(holder, null);
         yield* TestClock.adjust("140 seconds");
         expect(yield* Ref.get(launched)).toEqual(["Coordinator", "Independent"]);
+        // Only the 12:06 attempt hit the cap. The next two gave way to recovery.
+        expect((yield* service.listRuns({ id: coordinatorId })).runs).toMatchObject([
+          { skipReason: "repo_capacity", scheduledFor: "2026-11-10T12:06:00.000Z" },
+          { outcome: "succeeded" },
+        ]);
         expect(
           (yield* service.list()).tasks.find((task) => task.id === recoveryId)?.runCheckStartedAt,
         ).toBe("2026-11-10T12:09:30.000Z");
@@ -2869,6 +2874,100 @@ it.effect(
           "Recovery",
           "Coordinator",
         ]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each(["sharing change", "project change", "pause", "no work", "successful run"] as const)(
+  "ends a capacity wait on %s and leaves the next opening available",
+  (change) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const full = yield* Ref.make(true);
+      const layer = runHistoryLayer(
+        (input) =>
+          Effect.succeed({
+            threadId: ThreadId.make(`thread:${input.title}`),
+            resumed: false,
+          } as never),
+        Layer.empty,
+        MemoryAdmission.layerTest(),
+        layerSharedTaskDependencies(
+          [
+            {
+              id: "project-run-history",
+              title: "Repo",
+              workspaceRoot: "/work/repo",
+              canonicalKey: "github.com/acme/repo",
+            },
+          ],
+          undefined,
+          Layer.mock(RunConditionCheck.RunConditionCheck)({
+            run: () =>
+              Effect.succeed({ outcome: "skip", failure: null, exitCode: 10, detail: null }),
+          }),
+        ),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        RepoConcurrencyAdmission.layerTest(({ projectId }) =>
+          Ref.get(full).pipe(
+            Effect.map((blocked) => ({
+              allowed: !blocked,
+              activeCount: blocked ? 1 : 0,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: projectId,
+              breakdown: [],
+            })),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const sql = yield* SqlClient.SqlClient;
+        const save = (title: string, overrides: Record<string, unknown> = {}) =>
+          historyTask(title, {
+            schedule: { type: "interval", everyMs: 600_000 },
+            threadMode: "new_thread",
+            ...(change === "no work" ? { runCondition: { command: "check" } } : {}),
+            ...overrides,
+          }).pipe(
+            Effect.flatMap((input) => service.upsert(input, ScheduledTaskService.CHANGED_IN_APP)),
+          );
+        const {
+          task: { id },
+        } = yield* save("Waiting");
+        yield* TestClock.adjust("605 seconds");
+        expect((yield* service.listRuns({ id })).runs[0]?.skipReason).toBe("repo_capacity");
+        const wait = sql`SELECT repo_wait_since, repo_wait_key FROM scheduled_tasks WHERE task_id = ${id}`;
+        yield* save("Renamed", { id });
+        expect(yield* wait).toEqual([
+          { repo_wait_since: "2026-11-10T12:10:00.000Z", repo_wait_key: "project-run-history" },
+        ]);
+        yield* Ref.set(full, false);
+        if (change === "sharing change") {
+          const { task } = yield* save("Renamed", {
+            id,
+            shared: { excludedEnvironmentIds: [], runOn: "one" },
+          });
+          expect(task.nextRunAt).toBe("2026-11-10T12:20:00.000Z");
+        } else if (change === "project change") {
+          const { task } = yield* save("Renamed", { id, projectId: "project-other" });
+          expect(task.nextRunAt).toBe("2026-11-10T12:12:00.000Z");
+        } else if (change === "pause") {
+          yield* service.setEnabled({ id, enabled: false }, ScheduledTaskService.CHANGED_IN_APP);
+        } else {
+          yield* TestClock.adjust("120 seconds");
+          expect((yield* service.listRuns({ id })).runs[0]).toMatchObject(
+            change === "no work" ? { skipReason: "no_work" } : { outcome: "succeeded" },
+          );
+        }
+        const { task: next } = yield* service.upsert(
+          yield* historyTask("Next", { schedule: { type: "interval", everyMs: 60_000 } }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* TestClock.adjust("65 seconds");
+        expect((yield* service.listRuns({ id: next.id })).runs[0]?.outcome).toBe("succeeded");
+        expect(yield* wait).toEqual([{ repo_wait_since: null, repo_wait_key: null }]);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

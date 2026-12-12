@@ -441,13 +441,13 @@ export class RepoConcurrencyAdmission extends Context.Service<
       input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
     ) => Effect.Effect<string>;
     /**
-     * Atomically checks capacity and reserves `requestedCount` local in-flight slots for the
-     * target repository across `use`, serializing only the check-and-reserve phase per repo key
-     * and releasing the reservation once `use` completes, fails, or is interrupted.
+     * Checks and reserves under the repository lock, then holds the slots until `use` exits.
+     * `shouldYield` runs under the lock before reserving. Keep it local and never nest reservations.
      */
     readonly withReservation: <A, E, R>(
       input: RepoConcurrencyCheckInput,
       use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
+      shouldYield?: (decision: RepoConcurrencyDecision) => Effect.Effect<boolean, E, R>,
     ) => Effect.Effect<RepoConcurrencyReservationResult<A>, E, R>;
   }
 >()("t3/peer/RepoConcurrencyAdmission") {}
@@ -1748,6 +1748,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   )(function* <A, E, R>(
     input: RepoConcurrencyCheckInput,
     use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
+    shouldYield?: (decision: RepoConcurrencyDecision) => Effect.Effect<boolean, E, R>,
   ) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
@@ -1776,7 +1777,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       let reservedUnit: InFlightUnitMember | undefined;
       let reserved: ReadonlyArray<InFlightReservation> = [];
       return Effect.gen(function* () {
-        const decision = yield* restore(
+        const result = yield* restore(
           withRepoCheckLocks(
             judgesLocally(input.scheduledPurpose) ? ["machine", ...targetKeys] : targetKeys,
             Effect.uninterruptibleMask((restoreInLock) =>
@@ -1784,7 +1785,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                 const { decision: evaluatedDecision, evaluated } = yield* restoreInLock(
                   evaluateTargets(targets, input, requestedCount, unitHead),
                 );
-                if (!evaluatedDecision.allowed) return evaluatedDecision;
+                if (
+                  !evaluatedDecision.allowed ||
+                  (shouldYield && (yield* restoreInLock(shouldYield(evaluatedDecision))))
+                ) {
+                  return { admitted: false, decision: evaluatedDecision } as const;
+                }
                 // Under its landing chat, a start counts once whether or not it takes a seat: in
                 // each repository the unit holds, and as a new slot in every other one.
                 const childOf = evaluated
@@ -1822,16 +1828,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                   inFlightReservations.add(reservation);
                   reserved = [reservation];
                 }
-                return evaluatedDecision;
+                return { admitted: true, decision: evaluatedDecision } as const;
               }),
             ),
           ),
         );
-        if (!decision.allowed) {
-          return { admitted: false, decision } satisfies RepoConcurrencyReservationResult<A>;
-        }
-        const value = yield* restore(use(decision));
-        return { admitted: true, decision, value } satisfies RepoConcurrencyReservationResult<A>;
+        if (!result.admitted) return result;
+        const value = yield* restore(use(result.decision));
+        return { ...result, value } satisfies RepoConcurrencyReservationResult<A>;
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
@@ -1931,9 +1935,13 @@ export const layerTest = (
     Effect.fn("RepoConcurrencyAdmission.withReservation")(function* <A, E, R>(
       input: RepoConcurrencyCheckInput,
       use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
+      shouldYield?: (decision: RepoConcurrencyDecision) => Effect.Effect<boolean, E, R>,
     ) {
       const decision = yield* checkFn(input);
-      if (!decision.allowed) {
+      if (
+        !decision.allowed ||
+        (shouldYield && decision.repoKey !== null && (yield* shouldYield(decision)))
+      ) {
         return { admitted: false, decision } satisfies RepoConcurrencyReservationResult<A>;
       }
       const value = yield* use(decision);

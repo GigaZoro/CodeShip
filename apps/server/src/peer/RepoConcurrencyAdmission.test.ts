@@ -2645,6 +2645,33 @@ describe("RepoConcurrencyAdmission.withReservation", () => {
     return { threads, activeWorkspaces };
   };
 
+  it.effect("leaves the last slot available while deciding whether to yield a reservation", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const input = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "implementation" } as const;
+      const result = yield* admission.withReservation(
+        input,
+        () => Effect.die("a yielding task must not launch"),
+        () =>
+          Effect.gen(function* () {
+            const concurrent = yield* admission.check(input);
+            assert.isTrue(concurrent.allowed);
+            assert.strictEqual(concurrent.activeCount, 3);
+            return true;
+          }),
+      );
+      assert.isFalse(result.admitted);
+      assert.isTrue(result.decision.allowed);
+      assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
+    }).pipe(
+      Effect.provide(
+        RepoConcurrencyAdmission.layerLive().pipe(
+          Layer.provide(makeAdmissionDependencies(makeThreeActiveFixture())),
+        ),
+      ),
+    ),
+  );
+
   it.effect(
     "serializes concurrent reservations on the same repo at 3/4, keeps local capacity unpolluted for peers, and releases slots after completion, failure, or interruption",
     () =>
