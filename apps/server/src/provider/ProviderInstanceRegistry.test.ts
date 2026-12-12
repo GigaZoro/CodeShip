@@ -866,6 +866,8 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
             enabled: true,
             environment: [
               { name: "CLAUDE_CODE_OAUTH_TOKEN", value: "other-login", sensitive: true },
+              // Let the test deadline bound both probes on a busy Windows runner.
+              { name: "T3CODE_CLAUDE_PROBE_TIMEOUT_MS", value: "180000", sensitive: false },
             ],
             config: makeClaudeConfig({ enabled: true, binaryPath: process.execPath, homePath }),
           },
@@ -875,17 +877,22 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       const snapshot = yield* instance!.snapshot.refresh;
       expect(snapshot.status).toBe("ready");
       expect(snapshot.usageLimits?.unavailable?.reason).toBe("probeFailed");
+      const weeklyReset = DateTime.makeUnsafe(snapshot.checkedAt).pipe(
+        DateTime.add({ days: 7 }),
+        DateTime.startOf("second"),
+      );
+      const resetsAt = DateTime.toEpochSeconds(weeklyReset);
       // An anonymized native setup-token frame. The CLI omitted both tokenSource
       // at initialization and top-level utilization in this weekly reading.
       const weeklyFrame = {
         status: "allowed",
-        resetsAt: 1792760400,
+        resetsAt,
         rateLimitType: "seven_day",
         overageStatus: "rejected",
         overageDisabledReason: "org_level_disabled",
         isUsingOverage: false,
         unifiedWindows: {
-          seven_day: { utilization: 0.41, resetsAt: 1792760400, status: "allowed" },
+          seven_day: { utilization: 0.41, resetsAt, status: "allowed" },
         },
       } as const;
       const update = claudeRateLimitEventToUpdate(weeklyFrame, { overageIncluded: undefined });
@@ -896,7 +903,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         expect.objectContaining({
           id: "seven_day",
           usedPercent: 41,
-          resetsAt: "2026-10-23T13:00:00.000Z",
+          resetsAt: DateTime.formatIso(weeklyReset),
         }),
       ]);
       expect(streamed.usageLimits?.accountKey).toBeUndefined();
