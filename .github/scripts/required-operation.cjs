@@ -26,7 +26,19 @@ function reportRequiredOutcome(
 }
 
 module.exports = { reportRequiredOutcome };
-if (require.main === module)
-  reportRequiredOutcome(process.argv[2], Number(process.argv[3]), spawnSync, {
-    insideLanding: process.argv[2] === "pre_push" && Boolean(process.env.T3_LANDING_TURN),
-  });
+if (require.main === module) {
+  const [stage, status] = process.argv.slice(2);
+  if (
+    process.argv.length !== 4 ||
+    stage !== "pre_push" ||
+    !/^(?:0|[1-9]\d{0,2})$/.test(status) ||
+    Number(status) > 255
+  ) {
+    console.error("usage: required-operation.cjs pre_push <exit-code>");
+    process.exitCode = 2;
+  } else {
+    reportRequiredOutcome(stage, Number(status), spawnSync, {
+      insideLanding: Boolean(process.env.T3_LANDING_TURN),
+    });
+  }
+}

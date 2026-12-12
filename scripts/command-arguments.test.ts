@@ -23,6 +23,8 @@ import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
 const UNREAD = "--no-such-argument";
+const gateReporter = "../.github/scripts/required-operation.cjs";
+const gateUsage = "usage: required-operation.cjs pre_push <exit-code>";
 
 type Refusal = readonly [argv: ReadonlyArray<string>, status: number, diagnostic: string];
 
@@ -98,6 +100,13 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
       1,
       "Usage: node .github/scripts/check-changed-receipt.cjs verify",
     ],
+  ],
+  [gateReporter]: [
+    [[UNREAD, "1"], 2, gateUsage],
+    [["pre_push"], 2, gateUsage],
+    [["pre_push", "1", UNREAD], 2, gateUsage],
+    [["pre_push", "1.5"], 2, gateUsage],
+    [["pre_push", "256"], 2, gateUsage],
   ],
   "../.github/scripts/ci-changes.cjs": [
     [[UNREAD], 1, unknownOption(UNREAD)],
@@ -769,6 +778,23 @@ describe("command-line scripts", () => {
   );
   afterAll(() => NodeFS.rmSync(empty, { recursive: true, force: true }));
 
+  it.each(["0", "1", "255"])(
+    "accepts pre-push status %s without reporting inside a landing",
+    (status) => {
+      const result = NodeChildProcess.spawnSync(
+        process.execPath,
+        [commandPath(gateReporter, empty), "pre_push", status],
+        {
+          cwd: empty,
+          encoding: "utf8",
+          env: { ...process.env, T3CODE_HOME: empty, T3_LANDING_TURN: "fixture" },
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toBe("");
+    },
+  );
+
   it("runs the release notes command from a disposable copy", () => {
     const file = releaseNotes;
     const sandbox = NodeFS.mkdtempSync(NodePath.join(empty, "copy-"));
@@ -819,6 +845,7 @@ describe("command-line scripts", () => {
         ),
         HOME: sandbox,
         USERPROFILE: sandbox,
+        ...(file === gateReporter ? { T3CODE_HOME: sandbox, PATH: sandbox } : {}),
         GIT_CEILING_DIRECTORIES: empty,
       };
       const path = commandPath(file, sandbox);
