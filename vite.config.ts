@@ -408,6 +408,13 @@ export default defineConfig({
         rules: { "t3code/no-provider-driver-branching": "error" },
       },
       {
+        files: ["apps/server/src/orchestration-v2/**"],
+        rules: {
+          "t3code/no-wall-clock-timeout-in-orchestration": "error",
+          "t3code/no-interrupt-swallowing-catch-cause": "error",
+        },
+      },
+      {
         files: ["packages/client-runtime/src/state/**", "apps/{web,mobile,desktop}/src/**"],
         rules: { "t3code/no-rpc-permission-bypass": ["error", { allowRawClientAccess: false }] },
       },

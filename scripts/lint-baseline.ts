@@ -21,6 +21,14 @@ const RATCHETS: Record<string, { paths: string[]; ignorePatterns: string[] }> = 
     paths: ["apps", "packages"],
     ignorePatterns: ["**/node_modules/**", "**/dist/**", "apps/marketing/**"],
   },
+  "no-wall-clock-timeout-in-orchestration": {
+    paths: ["apps/server/src/orchestration-v2"],
+    ignorePatterns: [],
+  },
+  "no-interrupt-swallowing-catch-cause": {
+    paths: ["apps/server/src/orchestration-v2"],
+    ignorePatterns: [],
+  },
 };
 
 const RULE = process.argv[2] ?? "";

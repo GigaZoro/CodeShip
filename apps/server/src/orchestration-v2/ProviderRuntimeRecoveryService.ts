@@ -1500,7 +1500,7 @@ export const make = Effect.gen(function* () {
         : [];
       const stoppedSessions = stoppableSessions.length;
       let retiredEffects: number;
-      let cancelledEffectIds: ReadonlyArray<string> = [];
+      let cancelledEffectIds: ReadonlyArray<EffectOutbox.CancelledClaim> = [];
       if (events.length === 0) {
         const retiredEffectIds = yield* outbox
           .cancelUnsettled({
@@ -1650,7 +1650,7 @@ export const make = Effect.gen(function* () {
     const groupSize = grouped ? 32 : 1;
     for (let offset = 0; offset < recoverableThreadIds.length; offset += groupSize) {
       const group = recoverableThreadIds.slice(offset, offset + groupSize);
-      const cancelledEffectIds: string[] = [];
+      const cancelledEffectIds: EffectOutbox.CancelledClaim[] = [];
       // Read and decide on the writer so shared sessions see earlier updates in this group.
       const reconcileGroup = Effect.gen(function* () {
         for (const threadId of group) {

@@ -14829,7 +14829,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           effectTypes: ["provider-runtime.continue"],
           reason: "declined",
         }),
-        [EffectOutbox.restartContinuationEffectId(active.id)],
+        [{ effectId: EffectOutbox.restartContinuationEffectId(active.id), workerId: null }],
       );
       yield* orchestrator.resumeQueuedRuns;
       assert.isUndefined((yield* heldRun()).queueHeldByRestart);

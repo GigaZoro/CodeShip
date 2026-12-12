@@ -56,6 +56,9 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     threadId: ThreadId,
     operation: Schema.Literals(["interrupt", "restart", "steer"]),
     providerTurnId: ProviderTurnId,
+    disposition: Schema.optional(
+      Schema.Literals(["retryable", "already_satisfied", "permanent_failure"]),
+    ),
     turnCompleted: Schema.optional(Schema.Boolean),
     requiresNewTurn: Schema.optional(Schema.Boolean),
     steerDeclined: Schema.optional(Schema.Boolean),
@@ -312,6 +315,7 @@ export const layer: Layer.Layer<
                 threadId: input.threadId,
                 operation: "interrupt",
                 providerTurnId: input.providerTurnId,
+                disposition: "permanent_failure",
                 cause: "No live provider session can confirm this subagent's outcome.",
               });
             }
@@ -323,6 +327,7 @@ export const layer: Layer.Layer<
                 threadId: input.threadId,
                 operation: "interrupt",
                 providerTurnId: input.providerTurnId,
+                disposition: "permanent_failure",
                 cause: "The provider does not support stopping a native subagent.",
               });
             }
@@ -343,6 +348,22 @@ export const layer: Layer.Layer<
             })
             .pipe(
               Effect.catchTags({
+                ProviderAdapterInterruptError: (cause) =>
+                  Effect.fail(
+                    new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "interrupt",
+                      providerTurnId: input.providerTurnId,
+                      disposition:
+                        cause.alreadyStopped &&
+                        cause.driver === loaded.providerThread.driver &&
+                        cause.providerThreadId === input.providerThreadId &&
+                        cause.providerTurnId === input.providerTurnId
+                          ? "already_satisfied"
+                          : "retryable",
+                      cause,
+                    }),
+                  ),
                 ProviderAdapterInterruptTimeoutError: (cause) =>
                   Effect.fail(
                     new ProviderTurnControlError({
@@ -362,7 +383,7 @@ export const layer: Layer.Layer<
               providerThreadId: input.providerThreadId,
               providerTurnId: input.providerTurnId,
               ...(runAttemptId === null ? {} : { attemptId: runAttemptId }),
-            }).pipe(Effect.timeoutOption("2 seconds"));
+            }).pipe(timeoutAwakeOrElse({ duration: "2 seconds", orElse: () => Effect.void }));
           }
         },
         (effect, input) =>
@@ -423,7 +444,11 @@ export const layer: Layer.Layer<
               const ingested = yield* runExecution
                 .awaitRootTerminalIngested(input.interruptedAttemptId)
                 .pipe(
-                  Effect.timeoutOption(INTERRUPTED_TERMINAL_INGEST_TIMEOUT),
+                  Effect.asSome,
+                  timeoutAwakeOrElse({
+                    duration: INTERRUPTED_TERMINAL_INGEST_TIMEOUT,
+                    orElse: () => Effect.succeedNone,
+                  }),
                   Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
                 );
               if (Option.isNone(ingested)) {

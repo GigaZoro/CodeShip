@@ -1,0 +1,11 @@
+{
+  "apps/server/src/orchestration-v2/AccountRouting.ts": 2,
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts": 20,
+  "apps/server/src/orchestration-v2/Adapters/ClaudeTaskOutputTail.ts": 1,
+  "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts": 21,
+  "apps/server/src/orchestration-v2/CheckpointService.ts": 2,
+  "apps/server/src/orchestration-v2/ProviderContinuationService.ts": 1,
+  "apps/server/src/orchestration-v2/ProviderSessionManager.ts": 6,
+  "apps/server/src/orchestration-v2/ThreadLaunchService.ts": 2,
+  "apps/server/src/orchestration-v2/ThreadManagementService.ts": 5
+}

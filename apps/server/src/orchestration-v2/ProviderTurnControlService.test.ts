@@ -35,7 +35,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
@@ -494,6 +494,96 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
       ),
     ),
   ),
+);
+
+it.effect.each([
+  ["matching turn", "already_satisfied"],
+  ["different provider", "retryable"],
+  ["different thread", "retryable"],
+  ["different turn", "retryable"],
+  ["unsupported child stop", "permanent_failure"],
+  ["missing session for child stop", "permanent_failure"],
+] as const)("classifies interrupt evidence for %s", ([target, disposition]) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("thread:stop-evidence");
+    const sessionId = ProviderSessionId.make("session:stop-evidence");
+    const providerTurnId = ProviderTurnId.make("turn:stop-evidence");
+    const providerThread = {
+      id: ProviderThreadId.make("thread:stop-provider"),
+      driver,
+      providerInstanceId,
+      providerSessionId: sessionId,
+    } as OrchestrationV2ProviderThread;
+    const projection = makeProjection({
+      now,
+      threadId,
+      providerThread,
+      providerTurnId,
+      attemptId: RunAttemptId.make("attempt:stop-evidence"),
+    });
+    const runtime = {
+      instanceId: providerInstanceId,
+      driver,
+      providerSessionId: sessionId,
+      interruptTurn: () =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterInterruptError({
+            driver: target === "different provider" ? ProviderDriverKind.make("claude") : driver,
+            providerThreadId:
+              target === "different thread"
+                ? ProviderThreadId.make("other-thread")
+                : providerThread.id,
+            providerTurnId:
+              target === "different turn" ? ProviderTurnId.make("other-turn") : providerTurnId,
+            alreadyStopped: true,
+          }),
+        ),
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    const control = ProviderTurnControlService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerProjectionStore(() =>
+            Effect.succeed({
+              providerThread,
+              providerTurn: projection.providerTurns[0],
+              attempt: projection.attempts[0],
+              message: undefined,
+              run: projection.runs[0],
+            }),
+          ),
+          layerSessions(
+            target === "missing session for child stop"
+              ? ProviderSessionId.make("other-session")
+              : sessionId,
+            runtime,
+          ),
+          Layer.mock(EventSink.EventSinkV2)({}),
+          McpAppModelContext.layerEmpty,
+          ProviderSkillsTestkit.layer,
+          ServerSettings.layerTest(),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(RunExecutionService.RunExecutionServiceV2)({}),
+        ),
+      ),
+    );
+    const error = yield* ProviderTurnControlService.ProviderTurnControlServiceV2.pipe(
+      Effect.flatMap((service) =>
+        service.interrupt({
+          threadId,
+          providerSessionId: sessionId,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          ...(disposition === "permanent_failure"
+            ? { subagent: { id: NodeId.make("child"), nativeTaskId: "child" } }
+            : {}),
+        }),
+      ),
+      Effect.flip,
+      Effect.provide(control),
+    );
+    assert.equal(error.disposition, disposition);
+  }),
 );
 
 it.effect("fails unresponsive when an adapter's steerTurn hangs past the awake timeout", () =>

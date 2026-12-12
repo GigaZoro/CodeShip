@@ -149,6 +149,7 @@ import {
   isTerminalDelegatedTaskStatus,
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -5018,7 +5019,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     (effect, threadId) =>
       effect.pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("Queued usage-limit retry failed", { threadId, cause }),
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Queued usage-limit retry failed", { threadId, cause }),
         ),
         FiberMap.run(queuedLimitRetries, threadId, { onlyIfMissing: true }),
         Effect.asVoid,

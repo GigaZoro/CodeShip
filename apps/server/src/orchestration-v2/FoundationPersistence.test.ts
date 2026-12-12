@@ -67,6 +67,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { EFFECT_TYPE_POLICY, type EffectTypePolicy } from "./EffectPolicy.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as EventStore from "./EventStore.ts";
@@ -78,6 +79,23 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+
+// Check the actual schema union so introducing a new request always requires an explicit policy.
+type AllEffectPolicies = Record<
+  EffectOutbox.OrchestrationEffectRequestV2["type"],
+  EffectTypePolicy
+>;
+const { "provider-turn.steer": steerPolicy, ...missingSteer } = EFFECT_TYPE_POLICY;
+// @ts-expect-error Missing the steer policy must fail type checking.
+const incompletePolicy: AllEffectPolicies = missingSteer;
+it("makes scheduling and recovery policy exhaustive", () => {
+  assert.deepEqual({ ...incompletePolicy, "provider-turn.steer": steerPolicy }, EFFECT_TYPE_POLICY);
+  for (const policy of Object.values(EFFECT_TYPE_POLICY)) {
+    assert.isTrue(Number.isSafeInteger(policy.maxAttempts) && policy.maxAttempts > 0);
+    assert.isTrue(Number.isSafeInteger(policy.timeoutSeconds) && policy.timeoutSeconds > 0);
+    if (policy.deliverBeforeDetach) assert.equal(policy.processLoss, "retire");
+  }
+});
 
 const workerStatements = vi.hoisted(
   (): Array<{ readonly readOnly: boolean; readonly sql: string }> => [],
@@ -2096,6 +2114,44 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
+  it.effect("a delayed cancellation cannot interrupt a re-armed claim of the same effect", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("thread:rearm-stale-cancellation");
+      const resume = EffectOutbox.restartContinuationEffect({
+        threadId,
+        commandId: CommandId.make("command:rearm-old"),
+        sourceRunId: RunId.make("run:rearm"),
+      });
+      yield* outbox.enqueue([resume]);
+      const first = Option.getOrThrow(yield* outbox.claimNext({ workerId: "old" }));
+      const oldWaiter = yield* outbox.awaitCancellation(first.id, "old").pipe(Effect.forkScoped);
+      const cancelled = yield* outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-runtime.continue"],
+        reason: "Cancelled first claim.",
+      });
+      yield* outbox.enqueue([{ ...resume, commandId: CommandId.make("command:rearm-new") }]);
+      const next = Option.getOrThrow(yield* outbox.claimNext({ workerId: "new" }));
+      const newWaiter = yield* outbox.awaitCancellation(next.id, "new").pipe(Effect.forkScoped);
+      const settlement = yield* outbox.awaitSettled(next.id).pipe(Effect.forkScoped);
+      yield* TestClock.adjust("1 millis");
+      assert.isUndefined(settlement.pollUnsafe());
+      yield* outbox.signalCancellations(cancelled);
+      yield* TestClock.adjust("1 millis");
+      assert.isUndefined(
+        newWaiter.pollUnsafe(),
+        "only the captured owner may receive cancellation",
+      );
+      assert.isDefined(oldWaiter.pollUnsafe());
+      assert.isUndefined(settlement.pollUnsafe(), "the replacement still owns its settlement");
+      yield* outbox.clearCancellation(first.id, "old");
+      assert.isFalse(yield* outbox.succeed({ effectId: first.id, workerId: "old" }));
+      assert.isTrue(yield* outbox.succeed({ effectId: next.id, workerId: "new" }));
+      yield* Fiber.join(settlement);
+    }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
+  );
+
   it.effect("re-arms a settled restart resume when a later restart cuts the same run", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
@@ -2895,7 +2951,10 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           effectTypes: ["provider-turn.start"],
           reason: "The owning run was interrupted.",
         });
-        assert.deepEqual(cancelledEffectIds, [effectId]);
+        assert.deepEqual(
+          cancelledEffectIds.map((claim) => claim.effectId),
+          [effectId],
+        );
         yield* outbox.signalCancellations(cancelledEffectIds);
         assert.isTrue(yield* Fiber.join(workerFiber));
         yield* Deferred.await(interrupted);
@@ -2956,7 +3015,10 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         effectTypes: ["provider-turn.start"],
         reason: "Test settle on cancel.",
       });
-      assert.deepEqual(cancelledEffectIds, [effectId]);
+      assert.deepEqual(
+        cancelledEffectIds.map((claim) => claim.effectId),
+        [effectId],
+      );
       // The cancel runs inside the commit transaction; waiters resolve only via
       // the post-commit signalCancellations, never from the cancel itself.
       yield* Effect.yieldNow;
@@ -4319,6 +4381,112 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           yield* outbox.succeed({ effectId: reclaimed.value.id, workerId: "recovery-worker" });
         }
       }),
+  );
+
+  it.effect.each(["stalled finalizer", "interrupted provider"] as const)(
+    "bounds a wedged process-bound steer with %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const id = "effect:wedged-steer-" + mode;
+        const threadId = ThreadId.make("thread:wedged-steer-" + mode);
+        const commandId = CommandId.make("command:wedged-steer-" + mode);
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const left = yield* Deferred.make<void>();
+        yield* outbox.enqueue([
+          {
+            id,
+            threadId,
+            commandId,
+            request: {
+              type: "provider-turn.steer",
+              providerSessionId: ProviderSessionId.make("session"),
+              providerThreadId: ProviderThreadId.make("provider-thread"),
+              providerTurnId: ProviderTurnId.make("turn"),
+              messageId: MessageId.make("message"),
+            },
+          },
+          { id: id + ":next", threadId, commandId, request: { type: "terminal.cleanup" } },
+        ]);
+        const workerLayer = EffectWorker.layerWithOptions().pipe(
+          Layer.provide(
+            Layer.merge(
+              Layer.succeed(EffectOutbox.EffectOutboxV2, outbox),
+              Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
+                execute: (effect) =>
+                  effect.id === id
+                    ? Deferred.succeed(entered, undefined).pipe(
+                        Effect.andThen(
+                          mode === "stalled finalizer" ? Effect.never : Effect.interrupt,
+                        ),
+                        Effect.ensuring(
+                          (mode === "stalled finalizer"
+                            ? Deferred.await(release)
+                            : Effect.void
+                          ).pipe(Effect.andThen(Deferred.succeed(left, undefined))),
+                        ),
+                      )
+                    : Effect.void,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const attempt = yield* worker.runOnce().pipe(Effect.forkScoped);
+          yield* Deferred.await(entered);
+          if (mode === "stalled finalizer") yield* TestClock.adjust("91 seconds");
+          else yield* Fiber.await(attempt);
+          assert.equal(Option.getOrThrow(yield* outbox.get(id)).status, "failed");
+          assert.isTrue(yield* Fiber.join(attempt));
+          assert.isTrue(yield* worker.runOnce());
+          assert.equal(Option.getOrThrow(yield* outbox.get(id + ":next")).status, "succeeded");
+          yield* Deferred.succeed(release, undefined);
+          yield* Deferred.await(left);
+          assert.equal(Option.getOrThrow(yield* outbox.get(id)).status, "failed");
+        }).pipe(
+          Effect.ensuring(Deferred.succeed(release, undefined)),
+          Effect.scoped,
+          Effect.provide(workerLayer),
+          Effect.ensuring(
+            outbox
+              .cancelUnsettled({
+                threadId,
+                effectTypes: ["provider-turn.steer", "terminal.cleanup"],
+                reason: "fixture complete",
+              })
+              .pipe(Effect.orDie),
+          ),
+        );
+      }),
+  );
+
+  it.effect("stops replaying a poison effect after repeated process loss", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("thread:repeated-process-loss");
+      const commandId = CommandId.make("command:repeated-process-loss");
+      const id = "effect:repeated-process-loss";
+      yield* outbox.enqueue([
+        { id, threadId, commandId, request: { type: "terminal.cleanup" } },
+        { id: "effect:after-poison", threadId, commandId, request: { type: "preview.cleanup" } },
+      ]);
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId: "crashing" }));
+        assert.equal(claimed.id, id);
+        assert.equal(claimed.attemptCount, attempt);
+        yield* outbox.reconcileAfterProcessLoss;
+      }
+      const retired = Option.getOrThrow(yield* outbox.get(id));
+      assert.equal(retired.status, "failed");
+      assert.isNull(retired.leaseOwner);
+      assert.isNotNull(retired.completedAt);
+      assert.match(retired.lastError ?? "", /process loss/i);
+      const next = Option.getOrThrow(yield* outbox.claimNext({ workerId: "healthy" }));
+      assert.equal(next.id, "effect:after-poison");
+      yield* outbox.succeed({ effectId: next.id, workerId: "healthy" });
+    }),
   );
 
   // A claim restriction lasts for the outbox's lifetime, so this test uses its own outbox.

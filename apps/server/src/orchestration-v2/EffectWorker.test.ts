@@ -229,7 +229,7 @@ it.effect.each([
           threadId,
           operation: "interrupt",
           providerTurnId,
-          ...(unresponsive ? { unresponsive } : {}),
+          ...(unresponsive ? { unresponsive } : { disposition: "already_satisfied" as const }),
           cause: unresponsive ? "Timed out." : "Provider turn is not active.",
         }),
       threads: {
@@ -252,6 +252,46 @@ it.effect.each([
       });
     }).pipe(Effect.provide(layer));
     assert.deepEqual(yield* Ref.get(events), dispatched);
+  }),
+);
+
+it.effect("does not settle an interrupt on unrelated inactive-thread error text", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const layer = layerExecutorFor({
+      events,
+      interrupt: () =>
+        new ProviderTurnControlService.ProviderTurnControlError({
+          threadId,
+          operation: "interrupt",
+          providerTurnId,
+          cause: "Thread example is not active.",
+        }),
+      threads: {
+        dispatch: (command) =>
+          Ref.update(events, (current) => [...current, command.type]).pipe(
+            Effect.as({ sequence: 1, storedEvents: [] }),
+          ),
+      },
+    });
+    const exit = yield* EffectWorker.OrchestrationEffectExecutorV2.pipe(
+      Effect.flatMap((executor) =>
+        executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          request: {
+            type: "provider-turn.interrupt",
+            providerSessionId: oldSessionId,
+            providerThreadId,
+            providerTurnId,
+          },
+        }),
+      ),
+      Effect.provide(layer),
+      Effect.exit,
+    );
+    assert.isTrue(Exit.isFailure(exit));
+    assert.deepEqual(yield* Ref.get(events), []);
   }),
 );
 
@@ -388,6 +428,21 @@ it.effect("does not report an answer whose last delivery attempt is interrupted"
   }),
 );
 
+// A new claim has its own incarnation, including on the same worker.
+function mockClaim(row: EffectOutbox.OrchestrationEffectV2) {
+  let current = row;
+  return {
+    claimNext: ({ workerId }: { readonly workerId: string }) =>
+      Effect.sync(() => {
+        current = { ...row, leaseOwner: workerId };
+        return Option.some(current);
+      }),
+    get: () => Effect.succeedSome(current),
+    awaitCancellation: () => Effect.never,
+    clearCancellation: () => Effect.void,
+  };
+}
+
 it.effect("requeues a claim when a pre-execution worker check fails", () =>
   Effect.gen(function* () {
     const now = DateTime.formatIso(yield* DateTime.now);
@@ -416,8 +471,9 @@ it.effect("requeues a claim when a pre-execution worker check fails", () =>
       }>
     >([]);
     const executionCount = yield* Ref.make(0);
+    const claim = mockClaim(claimedEffect);
     const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
+      ...claim,
       get: () =>
         Effect.fail(
           new EffectOutbox.EffectOutboxError({
@@ -453,7 +509,8 @@ it.effect("requeues a claim when a pre-execution worker check fails", () =>
     const retry = (yield* Ref.get(retries))[0];
     assert.isDefined(retry);
     assert.equal(retry.effectId, effectId);
-    assert.equal(retry.workerId, workerId);
+    assert.equal(retry.workerId, Option.getOrThrow(yield* claim.get()).leaseOwner);
+    assert.isTrue(retry.workerId.startsWith(`${workerId}:`));
     assert.equal(retry.delayMs, 0);
     assert.include(retry.error, "simulated cancellation-state read failure");
   }),
@@ -482,10 +539,7 @@ it.effect("keeps requeueing a failed claim while the database is locked", () =>
     const requeued = yield* Ref.make(false);
     const firstLockTimeout = yield* Deferred.make<void>();
     const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
-      get: () => Effect.succeedSome(claimedEffect),
-      awaitCancellation: () => Effect.never,
-      clearCancellation: () => Effect.void,
+      ...mockClaim(claimedEffect),
       retry: () =>
         Effect.gen(function* () {
           if ((yield* Ref.getAndUpdate(lockedWrites, (count) => count - 1)) > 0) {
@@ -557,10 +611,7 @@ it.effect.each([
       });
     });
     const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
-      get: () => Effect.succeedSome(claimedEffect),
-      awaitCancellation: () => Effect.never,
-      clearCancellation: () => Effect.void,
+      ...mockClaim(claimedEffect),
       succeed: () => Effect.fail(new EffectOutbox.EffectOutboxError({ operation: "succeed" })),
       retry: () => lockedWrite,
       fail: () => lockedWrite,
@@ -614,8 +665,9 @@ it.effect("arms cancellation before the durable pre-execution check", () =>
     let cancellationArmed = false;
     const executionCount = yield* Ref.make(0);
     const settlementCount = yield* Ref.make(0);
+    const claim = mockClaim(claimedEffect);
     const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
+      ...claim,
       awaitCancellation: () => {
         cancellationArmed = true;
         return Deferred.await(signal);
@@ -625,9 +677,8 @@ it.effect("arms cancellation before the durable pre-execution check", () =>
           if (cancellationArmed) {
             yield* Deferred.succeed(signal, undefined);
           }
-          return Option.some(claimedEffect);
+          return yield* claim.get();
         }),
-      clearCancellation: () => Effect.void,
       succeed: () => Ref.update(settlementCount, (count) => count + 1).pipe(Effect.as(true)),
     });
     const layerExecutor = Layer.succeed(
@@ -681,10 +732,7 @@ it.effect("terminalizes a process-bound claim when success settlement fails", ()
     const terminalErrors = yield* Ref.make<ReadonlyArray<string>>([]);
     const executionCount = yield* Ref.make(0);
     const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
-      get: () => Effect.succeedSome(claimedEffect),
-      awaitCancellation: () => Effect.never,
-      clearCancellation: () => Effect.void,
+      ...mockClaim(claimedEffect),
       succeed: () =>
         Effect.fail(
           new EffectOutbox.EffectOutboxError({

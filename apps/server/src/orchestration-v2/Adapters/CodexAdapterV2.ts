@@ -10096,9 +10096,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ];
               if (interruptTargetContexts.length === 0) {
                 if (turnInput.requestRuntimeRestart === true) return;
-                return yield* toProtocolError(
-                  `Provider turn ${turnInput.providerTurnId} is not active and cannot be interrupted.`,
-                );
+                return yield* new ProviderAdapter.ProviderAdapterInterruptError({
+                  driver: CODEX_PROVIDER,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
+                  alreadyStopped: true,
+                  cause: toProtocolError(
+                    `Provider turn ${turnInput.providerTurnId} is not active and cannot be interrupted.`,
+                  ),
+                });
               }
               const interruptTargets: Array<{
                 readonly context: ActiveCodexTurnContext;
@@ -10478,7 +10484,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   }),
               ).pipe(
                 Effect.mapError((cause) =>
-                  cause._tag === "ProviderAdapterInterruptTimeoutError"
+                  cause._tag === "ProviderAdapterInterruptTimeoutError" ||
+                  cause._tag === "ProviderAdapterInterruptError"
                     ? cause
                     : new ProviderAdapter.ProviderAdapterInterruptError({
                         driver: CODEX_PROVIDER,

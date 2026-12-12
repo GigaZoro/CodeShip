@@ -51,6 +51,10 @@ import requireDisposableRender from "./rules/require-disposable-render.ts";
 import requireJsonWrappedSubquery from "./rules/require-json-wrapped-subquery.ts";
 import requireSuppressionReason from "./rules/require-suppression-reason.ts";
 import noProviderDriverBranching from "./rules/no-provider-driver-branching.ts";
+import {
+  noWallClockTimeout,
+  noInterruptSwallowingCatchCause,
+} from "./rules/orchestration-waits.ts";
 import requireToastSource from "./rules/require-toast-source.ts";
 
 export default definePlugin({
@@ -109,6 +113,8 @@ export default definePlugin({
     "require-json-wrapped-subquery": requireJsonWrappedSubquery,
     "require-suppression-reason": requireSuppressionReason,
     "no-provider-driver-branching": noProviderDriverBranching,
+    "no-wall-clock-timeout-in-orchestration": noWallClockTimeout,
+    "no-interrupt-swallowing-catch-cause": noInterruptSwallowingCatchCause,
     "require-toast-source": requireToastSource,
   },
 });

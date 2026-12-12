@@ -482,6 +482,8 @@ export class ProviderAdapterInterruptError extends Schema.TaggedError<ProviderAd
     driver: ProviderDriverKind,
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
+    /** The adapter established that no work remains for this specific target. */
+    alreadyStopped: Schema.optional(Schema.Literal(true)),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
