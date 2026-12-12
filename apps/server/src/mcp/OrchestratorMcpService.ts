@@ -3279,6 +3279,9 @@ const make = Effect.gen(function* () {
         : {
             remoteChild: task.remoteChild,
             link: formatThreadLink(task.remoteChild, task.remoteChild.title),
+            ...(task.modelSelection === undefined
+              ? {}
+              : { options: task.modelSelection.options ?? [] }),
           }),
       ...(task.command === undefined ? {} : { command: task.command }),
       childRunId: null,

@@ -2284,6 +2284,7 @@ it.effect.each([
       expect(result.structuredContent).toMatchObject({
         providerInstanceId: started.instanceId,
         model: started.model,
+        options: "options" in started ? started.options : [],
       });
 
       const replay = yield* a.call("delegate_task", {
