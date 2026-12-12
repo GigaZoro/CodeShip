@@ -4944,9 +4944,12 @@ const make = Effect.gen(function* () {
         let reviewForDispatch = review;
         let deltaNote = "";
         let reviewedCheckout: OrchestrationV2ReviewSubject | undefined;
+        const isRetryOfAcceptedDelegation =
+          original !== undefined || (yield* threadManagement.hasReceipt(commandId));
+        const worktreeProjectId = input.target?.projectId ?? parent.thread.projectId;
         const pinnedProject =
-          worktreeCommit !== undefined && original === undefined && !isRemoteTarget
-            ? yield* requireProject(input.target?.projectId ?? parent.thread.projectId)
+          worktreeCommit !== undefined && !isRetryOfAcceptedDelegation && !isRemoteTarget
+            ? yield* requireProject(worktreeProjectId)
             : undefined;
         if (pinnedProject !== undefined && worktreeCommit !== undefined) {
           if (
@@ -4960,7 +4963,7 @@ const make = Effect.gen(function* () {
           ) {
             return yield* failure(
               "worktree_commit_unavailable",
-              `Commit ${worktreeCommit} is unavailable in project "${pinnedProject.title}". Push it to a remote configured there or select the project that contains it. No worktree was created.`,
+              `Commit ${worktreeCommit} is unavailable in project "${pinnedProject.title}". Push it to a remote configured there or pass the repository's target.projectId. No worktree was created.`,
             );
           }
         }
@@ -5139,8 +5142,6 @@ const make = Effect.gen(function* () {
             "A local task runs in this thread's project unless it gets its own checkout. Set isolation \"worktree\" to run in a new worktree of target.projectId's repository, omit target.projectId, or pass target.environmentId to run in that environment's project.",
           );
         }
-        const isRetryOfAcceptedDelegation =
-          original !== undefined || (yield* threadManagement.hasReceipt(commandId));
         const isPlanInteractionMode =
           reviewAssignment === undefined &&
           (input.interactionMode === "plan" ||
@@ -5155,7 +5156,7 @@ const make = Effect.gen(function* () {
           nonImplementationRole === undefined &&
           !isPlanInteractionMode;
         const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(
-          function* (repoCapBypass: RepoCapBypass | undefined) {
+          function* (repoCapBypass: RepoCapBypass | undefined, nonGitWorktree: boolean) {
             if (explicitEnvironmentId !== undefined) {
               return {
                 taskId: yield* delegateToEnvironment(explicitEnvironmentId).pipe(
@@ -5535,11 +5536,7 @@ const make = Effect.gen(function* () {
                 baseRef: subject.head,
                 startFromOrigin: false,
               };
-            } else if (
-              input.isolation === "worktree" &&
-              !isRetryOfAcceptedDelegation &&
-              (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
-            ) {
+            } else if (nonGitWorktree) {
               // A plain project folder has no commit of its own; `HEAD` leaves each repository on its default branch.
               workspaceStrategy = { type: "worktree", baseRef: "HEAD" };
             } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
@@ -5781,16 +5778,34 @@ const make = Effect.gen(function* () {
           if (placedTaskId !== undefined) {
             return { scope, parentRun, taskId: placedTaskId, existingForScopeKey: false };
           }
+          const nonGitWorktree =
+            input.isolation === "worktree" &&
+            worktreeCommit === undefined &&
+            explicitEnvironmentId === undefined &&
+            !isRetryOfAcceptedDelegation &&
+            (yield* threadLaunch.isNonGitProject(worktreeProjectId));
+          if (
+            nonGitWorktree &&
+            !(yield* threadLaunch
+              .hasTaskFolder(worktreeProjectId)
+              .pipe(Effect.mapError((error) => failure("orchestration_error", error.message))))
+          ) {
+            const project = yield* requireProject(worktreeProjectId);
+            return yield* failure(
+              "invalid_request",
+              `Project "${project.title}" cannot provide a worktree. Pass the repository's target.projectId to delegate_task.`,
+            );
+          }
           // A child on a named machine takes no seat here: that machine admits or declines it.
           const { taskId, prepareChildRun } =
             !needsRepoSlot || explicitEnvironmentId !== undefined
-              ? yield* dispatchDelegation(undefined)
+              ? yield* dispatchDelegation(undefined, nonGitWorktree)
               : input.capExemption !== undefined
                 ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
                     admission: repoConcurrencyAdmission,
                     projectId: input.target?.projectId ?? parent.thread.projectId,
                     exempt: true,
-                    use: () => dispatchDelegation(input.capExemption),
+                    use: () => dispatchDelegation(input.capExemption, nonGitWorktree),
                   })
                 : yield* withRepoSlotOrUserRequest({
                     admission: repoConcurrencyAdmission,
@@ -5804,7 +5819,7 @@ const make = Effect.gen(function* () {
                       : {}),
                     caller: parent.thread,
                     runId: parentRun.id,
-                    use: (bypass) => dispatchDelegation(bypass),
+                    use: (bypass) => dispatchDelegation(bypass, nonGitWorktree),
                   });
           if (prepareChildRun !== undefined) yield* prepareChildRun;
           return { scope, parentRun, taskId, existingForScopeKey: false };

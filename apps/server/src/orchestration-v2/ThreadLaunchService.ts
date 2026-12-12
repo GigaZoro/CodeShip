@@ -373,6 +373,8 @@ export class ThreadLaunchService extends Context.Service<
     >;
     /** True only when the project's folder is known not to be a Git repository. */
     readonly isNonGitProject: (projectId: ProjectId) => Effect.Effect<boolean>;
+    /** A plain project can still provide a worktree through its tracked repositories or custom layout. */
+    readonly hasTaskFolder: (projectId: ProjectId) => Effect.Effect<boolean, TaskFolderError>;
     readonly retryPreparation: (
       input: ThreadLaunchPreparationInput,
     ) => Effect.Effect<
@@ -2262,6 +2264,10 @@ const make = Effect.gen(function* () {
     launch,
     checkWorktreeBase,
     isNonGitProject,
+    hasTaskFolder: Effect.fn("ThreadLaunchService.hasTaskFolder")(function* (projectId: ProjectId) {
+      if (yield* managedFolders.isScratchProject(projectId)) return false;
+      return (yield* taskFolders.plan({ projectId })) !== null;
+    }),
     retryPreparation,
     prepareRun,
   });

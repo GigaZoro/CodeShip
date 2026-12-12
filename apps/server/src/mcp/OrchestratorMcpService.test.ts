@@ -4369,11 +4369,12 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
-  it.effect("gives a worktree child in a project whose folder holds several repositories", () =>
+  it.effect("admits a multi-repository worktree and refuses a project with no repository", () =>
     Effect.gen(function* () {
-      // A plain project folder: Git finds no repository at its root, only in a/ and b/.
+      const multiRepoId = ProjectId.make("project:several-repos");
+      const gitProjectId = ProjectId.make("project:git");
       const workspaceRoot = "/work/several-repos";
-      const commands: Array<unknown> = [];
+      const commands: Array<OrchestrationV2ServerCommand> = [];
       const task = {
         id: taskId,
         threadId: parentThreadId,
@@ -4421,8 +4422,14 @@ describe("OrchestratorMcpService provider resolution", () => {
         ]),
         adapterRegistryLayer([codexInstanceId]),
         Layer.mock(ProjectService.ProjectService)({
-          getById: () =>
-            Effect.succeedSome({ id: projectId, title: "parent", workspaceRoot } as never),
+          getById: (id) => {
+            const folders = {
+              [projectId]: "/scratch",
+              [multiRepoId]: workspaceRoot,
+              [gitProjectId]: "/work/repo",
+            };
+            return Effect.succeedSome({ id, title: id, workspaceRoot: folders[id] } as never);
+          },
         }),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -4439,21 +4446,45 @@ describe("OrchestratorMcpService provider resolution", () => {
         Layer.provide(Layer.mock(CommandRunner.CommandRunner)({})),
         Layer.provide(
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-            isNonGitProject: () => Effect.succeed(true),
+            isNonGitProject: (id) => Effect.succeed(id !== gitProjectId),
+            hasTaskFolder: (id) => Effect.succeed(id === multiRepoId),
           }),
         ),
         Layer.provide(
           Layer.mock(GitVcsDriver.GitVcsDriver)({
-            resolveCommit: ({ cwd }) => Effect.fail(notARepository(cwd)),
+            resolveCommit: ({ cwd, revision }) =>
+              cwd === "/work/repo" && revision === "refs/remotes/origin/trunk"
+                ? Effect.succeed({ commitSha: "a".repeat(40) })
+                : Effect.fail(notARepository(cwd)),
+            resolvePrimaryRemoteName: (cwd) => {
+              assert.equal(cwd, "/work/repo");
+              return Effect.succeed("origin");
+            },
+            resolveDefaultBranchName: () => Effect.succeed("trunk"),
           }),
         ),
         Layer.provide(dependencies),
       );
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const rejected = yield* Effect.result(
+          service.delegateTask(scope, {
+            task: "Review the changes.",
+            role: "review",
+            isolation: "worktree",
+            clientRequestId: "worktree-no-repo",
+          }),
+        );
+        assert.isTrue(Result.isFailure(rejected), "a worktree without a repository was accepted");
+        if (Result.isFailure(rejected)) {
+          assert.equal(rejected.failure.code, "invalid_request");
+          assert.include(rejected.failure.message, "target.projectId");
+        }
+        assert.isEmpty(commands);
         const result = yield* service
           .delegateTask(scope, {
             task: "Add a line to a/README.md.",
+            target: { projectId: multiRepoId },
             isolation: "worktree",
             mode: "async",
             clientRequestId: "worktree-several-repos",
@@ -4463,10 +4494,21 @@ describe("OrchestratorMcpService provider resolution", () => {
           Result.isSuccess(result),
           `worktree isolation was refused: ${Result.isFailure(result) ? result.failure.message : ""}`,
         );
-        assert.equal(
-          (commands[0] as { workspaceStrategy?: { type: string } }).workspaceStrategy?.type,
-          "worktree",
-        );
+        assert.deepInclude(commands[0], {
+          projectId: multiRepoId,
+          workspaceStrategy: { type: "worktree", baseRef: "HEAD" },
+        });
+        yield* service.delegateTask(scope, {
+          task: "Review the changes in the repository.",
+          role: "review",
+          target: { projectId: gitProjectId },
+          isolation: "worktree",
+          clientRequestId: "worktree-explicit-git-project",
+        });
+        assert.deepInclude(commands[1], {
+          projectId: gitProjectId,
+          workspaceStrategy: { type: "worktree", baseRef: "origin/trunk", startFromOrigin: true },
+        });
       }).pipe(Effect.provide(layerService));
     }).pipe(
       Effect.provide(

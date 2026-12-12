@@ -2261,6 +2261,7 @@ it.effect("launches a worktree request for Scratch at the root, in its own folde
   const harness = scratchHarness();
   return Effect.gen(function* () {
     const launches = yield* ThreadLaunch.ThreadLaunchService;
+    assert.isFalse(yield* launches.hasTaskFolder(projectId));
     yield* launches.checkWorktreeBase({ projectId, workspaceStrategy: worktreeStrategy });
     const launched = yield* launches.launch(
       launchInput({
@@ -4155,6 +4156,7 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
           ),
         checkWorktreeBase: launches.checkWorktreeBase,
         isNonGitProject: launches.isNonGitProject,
+        hasTaskFolder: launches.hasTaskFolder,
         retryPreparation: launches.retryPreparation,
         prepareRun: launches.prepareRun,
       }),
@@ -4889,6 +4891,7 @@ it.live.each(concurrentTaskFolderUses)("cancels task folder setup with %s", (con
       const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
       const threads = yield* ThreadManagement.ThreadManagementService;
       const taskFolders = yield* TaskFolders.TaskFolders;
+      assert.isTrue(yield* launches.hasTaskFolder(projectId));
       const launched = yield* launches.launch(
         launchInput({
           command: "launch:task-folder",
