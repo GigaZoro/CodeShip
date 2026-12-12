@@ -3,6 +3,7 @@ import {
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   TurnItemId,
+  EnvironmentId,
   NodeId,
   MessageId,
   ProviderInstanceId,
@@ -23,7 +24,9 @@ import { createModelCapabilities, createModelSelection } from "@t3tools/shared/m
 import { usageLimitBlockedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { describe, expect, it } from "vite-plus/test";
 
-import { v2Projection } from "./orchestrationV2TestFixtures.ts";
+import { v2Projection, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
+import { presentThreadShell } from "./models.ts";
+import { scopedThreadKey } from "../environment/scoped.ts";
 import {
   canResumeThread,
   backgroundWorkKindLabel,
@@ -39,6 +42,7 @@ import {
   formatSubagentEffort,
   isBackgroundWorkStopPending,
   presentPendingBackgroundWork,
+  deriveThreadFooterRowModel,
   previewHeldBackgroundWork,
   presentProviderGoal,
   presentRunStop,
@@ -1079,6 +1083,111 @@ describe("presentProviderGoal", () => {
 });
 
 describe("presentPendingBackgroundWork", () => {
+  const environmentId = EnvironmentId.make("owner");
+  const threadId = ThreadId.make("parent");
+  const sourceThreadId = ThreadId.make("child");
+  const runId = RunId.make("first");
+  const command = {
+    type: "command_execution",
+    threadId,
+    runId,
+    id: TurnItemId.make("item"),
+    nativeItemRef: {
+      nativeId: "native",
+      driver: ProviderDriverKind.make("codex"),
+      strength: "strong",
+    },
+    status: "running",
+    title: "Build",
+    input: "npm test",
+    startedAt: now,
+    updatedAt: now,
+    completedAt: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    parentItemId: null,
+    ordinal: 1,
+  } as const;
+  const task = {
+    kind: "command",
+    taskId: "provider",
+    nativeItemId: "native",
+    description: "Build",
+  } as const;
+  const context = { environmentId, threadId, turnItems: [command], subagents: [] };
+
+  it("suppresses only the slotted child approval in the footer view", () => {
+    const first = {
+      ...presentThreadShell(environmentId, v2ThreadShell),
+      hasPendingApprovals: true,
+    };
+    const second = { ...first, environmentId: EnvironmentId.make("remote") };
+    const childThreadInputs = Object.freeze([first, second]);
+    const model = deriveThreadFooterRowModel({
+      ...context,
+      tasks: [task],
+      childThreadInputs,
+      slottedApprovalChildKeys: new Set([scopedThreadKey({ environmentId, threadId: first.id })]),
+    });
+    expect(model.childThreadInputs).toEqual([second]);
+    expect(childThreadInputs).toEqual([first, second]);
+  });
+
+  it("keeps held and unheld work with colliding IDs distinct", () => {
+    const work = presentPendingBackgroundWork(
+      [task, { ...task, sourceThreadId, awaited: true, description: "Wait here" }],
+      undefined,
+      context,
+    );
+    expect(work?.title).toBe("Waiting · Wait here");
+    expect(new Set(work?.items.map((row) => row.key)).size).toBe(2);
+    expect(work?.items.map((row) => row.item?.id)).toEqual(["item", undefined]);
+  });
+
+  it("resolves the app runner by item id, keeping its node separate from same-label native commands", () => {
+    const runner = {
+      ...command,
+      type: "subagent",
+      id: TurnItemId.make("runner"),
+      subagentId: NodeId.make("node"),
+      origin: "app_owned",
+      driver: command.nativeItemRef.driver,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: null,
+      prompt: "Build",
+      result: null,
+      command: { command: "vp test", cwd: "/repo", timeoutMinutes: 20, logPath: "internal" },
+    } as const;
+    const work = presentPendingBackgroundWork([{ ...task, itemId: runner.id }], undefined, {
+      ...context,
+      turnItems: [runner, command],
+    });
+    expect(work?.items[0]?.item).toBe(runner);
+  });
+
+  it("refuses ambiguous, wrong run, wrong kind, and missing history instead of guessing by label", () => {
+    const other = { ...command, id: TurnItemId.make("other"), runId: RunId.make("other-run") };
+    const work = presentPendingBackgroundWork(
+      [
+        task,
+        { ...task, itemId: TurnItemId.make("missing") },
+        { ...task, runId: RunId.make("missing") },
+        { ...task, kind: "monitor" },
+        { ...task, runId },
+      ],
+      undefined,
+      { ...context, turnItems: [command, other] },
+    );
+    expect(work?.items.map((row) => row.item?.id)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      "item",
+      undefined,
+    ]);
+  });
+
   it("names a command by its script, not the shell that wraps it", () => {
     const presentation = presentPendingBackgroundWork([
       {

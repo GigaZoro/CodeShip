@@ -8,7 +8,7 @@ import type {
   ProviderUsageHold,
   ServerProvider,
 } from "@t3tools/contracts";
-import { getFormattingLocale, t } from "@t3tools/shared/i18n";
+import { getFormattingLocale, msg, t } from "@t3tools/shared/i18n";
 
 export interface HeldAccount {
   readonly provider: ServerProvider;
@@ -115,9 +115,11 @@ export function describeRetryOutcome(
     description: credits === null ? held : `${held} ${credits}`,
   };
 }
-export const apiCreditCheckDescription = () =>
-  t(
-    "Runs a tiny billable check when API credits are next in expiry order. The account stays blocked until the next cycle or the API confirms available credit.",
+export const apiCreditCheckDescription = (resolve: typeof t = t) =>
+  resolve(
+    msg(
+      "Runs a tiny billable check when API credits are next in expiry order. The account stays blocked until the next cycle or the API confirms available credit.",
+    ),
   );
 
 /** The selection a one-click switch applies: the alternative's account and model. */

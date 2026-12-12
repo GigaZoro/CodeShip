@@ -1,135 +1,343 @@
 import "~/index.css";
-import { EnvironmentId, ProviderDriverKind, ThreadId, TurnItemId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  TurnItemId,
+  NodeId,
+  RunId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
+import type { OrchestrationV2PendingBackgroundTask } from "@t3tools/contracts";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import { presentPendingBackgroundWork } from "@t3tools/client-runtime/state/thread-execution";
+import { ThreadNow } from "./ThreadNow";
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { recordServerClock, secondTick } from "@t3tools/client-runtime/clock";
 import * as DateTime from "effect/DateTime";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
+import { render } from "../../../test/render";
+import { useBackgroundWorkDetails } from "./BackgroundWorkDetails";
+import {
+  backgroundWorkNowItem,
+  stalledNowItem,
+  undeliveredResultsNowItem,
+} from "./ThreadActivityBanners";
+
+vi.mock(import("../../state/session"), async (original) => ({
+  ...(await original()),
+  useEnvironmentScope: () => true,
+}));
 vi.mock(import("./CommandOutputPanel"), () => ({
   useCommandOutputStreaming: () => true,
-  CommandOutputPanel: () => <div>Command output stream</div>,
+  CommandOutputPanel: ({ itemId, threadId }) => <div data-command-output={itemId}>{threadId}</div>,
 }));
-
-import { render } from "../../../test/render";
-import { backgroundWorkNowItem, undeliveredResultsNowItem } from "./ThreadActivityBanners";
-import { ThreadNow } from "./ThreadNow";
-
-it("opens full command details for short labels and keeps pending tasks current", async () => {
-  const command = "python3 audit.py -j 6\n> scratch/audit.log 2>&1";
-  const commandItem = (status: "running" | "completed") => ({
-    id: TurnItemId.make("bash-1"),
-    threadId: ThreadId.make("thread"),
-    runId: null,
-    nodeId: null,
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    parentItemId: null,
-    ordinal: 1,
-    status,
-    title: null,
-    startedAt: null,
-    completedAt: null,
-    updatedAt: DateTime.makeUnsafe("2026-11-09T00:00:00Z"),
-    type: "command_execution" as const,
-    input: command,
-    output: "Command running in background with ID: native-task",
-  });
-  const view = (
-    description?: string,
-    status: "running" | "completed" = "completed",
-    explicitItem = true,
-  ) => (
-    <ThreadNow
-      attention={null}
-      goal={null}
-      work={backgroundWorkNowItem({
-        environmentId: EnvironmentId.make("test"),
-        threadId: ThreadId.make("thread"),
-        tasks: [
-          {
-            taskId: "native-task",
-            itemId: explicitItem ? TurnItemId.make("bash-1") : undefined,
-            kind: "command",
-            description,
-            command,
-            awaited: true,
-          },
-        ],
-        turnItems: [
-          commandItem(status),
-          {
-            ...commandItem("running"),
-            id: TurnItemId.make("native-match"),
-            nativeItemRef: {
-              driver: ProviderDriverKind.make("codex"),
-              nativeId: "native-task",
-              strength: "strong",
-            },
-            ordinal: 2,
-          },
-        ],
-        subagents: [],
-        stopDisabled: false,
-        stopping: false,
-        onStop: async () => undefined,
-        stoppingTaskId: null,
-        onStopTask: () => {},
-        onOpenThread: () => undefined,
-      })}
-    />
-  );
-  await using screen = await render(view("Audit"));
-  await screen.getByRole("button", { name: "Details", exact: true }).click();
-  await vi.waitFor(() => expect(page.getByRole("dialog").element().textContent).toContain(command));
-  await expect.element(page.getByText("Command output stream")).not.toBeInTheDocument();
-
-  await screen.rerender(view(command));
-  await expect.element(page.getByRole("heading", { name: "Command", exact: true })).toBeVisible();
-  await screen.rerender(view());
-  await expect.element(page.getByRole("heading", { name: "Command", exact: true })).toBeVisible();
-
-  await screen.rerender(view("Check remaining modules", "running"));
-  await expect
-    .element(page.getByRole("heading", { name: "Check remaining modules" }))
-    .toBeVisible();
-  await expect.element(page.getByText("Command output stream")).toBeVisible();
-  await screen.rerender(view("Native fallback", "completed", false));
-  await expect.element(page.getByText("Command output stream")).toBeVisible();
-  await page.getByRole("button", { name: "Close", exact: true }).click();
-  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+const environmentId = EnvironmentId.make("owner");
+const threadId = ThreadId.make("parent");
+const runId = RunId.make("previous");
+const now = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+const runner = {
+  id: TurnItemId.make("runner-item"),
+  threadId,
+  runId,
+  nodeId: NodeId.make("runner-node"),
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 1,
+  status: "pending",
+  title: "Checks",
+  startedAt: null,
+  completedAt: null,
+  updatedAt: now,
+  type: "subagent",
+  subagentId: NodeId.make("runner-node"),
+  origin: "app_owned",
+  driver: ProviderDriverKind.make("codex"),
+  providerInstanceId: ProviderInstanceId.make("codex"),
+  childThreadId: null,
+  prompt: "vp test",
+  result: null,
+  progress: "Queued for a free slot",
+  command: { command: "vp test", cwd: "/project", timeoutMinutes: 30, logPath: "/secret/run.log" },
+} as const;
+const native = {
+  id: TurnItemId.make("native-item"),
+  threadId,
+  runId,
+  nodeId: null,
+  providerThreadId: null,
+  providerTurnId: null,
+  parentItemId: null,
+  nativeItemRef: { driver: runner.driver, nativeId: "provider-native", strength: "strong" },
+  ordinal: 2,
+  status: "running",
+  title: "Checks",
+  startedAt: now,
+  completedAt: null,
+  updatedAt: now,
+  type: "command_execution",
+  input: "npm test",
+} as const;
+const turnItems = [runner, native];
+const tasks = derivePendingBackgroundWork({
+  latestRun: { id: runId, ordinal: 1, status: "completed" },
+  providerThreads: [],
+  turnItems,
 });
 
-it("gives a subagent the same status as the background work line", async () => {
+function View(props: {
+  tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
+  turnItems: ThreadStructure["turnItems"];
+  runIsLive?: boolean;
+  onOpenThread?: (threadId: ThreadId, environmentId: EnvironmentId) => void;
+  onStop?: () => Promise<void>;
+}) {
+  const {
+    tasks,
+    turnItems,
+    runIsLive = false,
+    onOpenThread = () => undefined,
+    onStop = async () => undefined,
+  } = props;
+  const background = presentPendingBackgroundWork(tasks, undefined, {
+    environmentId,
+    threadId,
+    turnItems,
+    subagents: [],
+    runIsLive,
+  });
+  const { backgroundWorkDetails, detailsTrigger, showDetails } = useBackgroundWorkDetails({
+    environmentId,
+    background,
+    ownerKey: threadId,
+    onOpenThread,
+    runIsLive,
+  });
+  return (
+    <>
+      <ThreadNow
+        attention={null}
+        goal={null}
+        work={backgroundWorkNowItem({
+          environmentId,
+          threadId,
+          presentation: background,
+          detailsTrigger,
+          showDetails,
+          stopDisabled: runIsLive,
+          stopping: false,
+          stoppingTaskId: null,
+          onStop,
+          onStopTask: () => undefined,
+          onOpenThread,
+        })}
+      />
+      {backgroundWorkDetails}
+    </>
+  );
+}
+
+it("discloses the held runner's command and queue reason without streaming from the native command", async () => {
+  await using screen = await render(<View tasks={tasks} turnItems={turnItems} />);
+  await screen.getByRole("button", { name: "Details" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog).toBeVisible();
+  expect(dialog.element().textContent).toContain("Queued for a free slot");
+  expect(dialog.element().querySelector("[data-command-output]")).toBeNull();
+  await page.getByText("Command details", { exact: true }).click();
+  expect(dialog.element().textContent).toContain("vp test");
+  expect(dialog.element().textContent).toContain("/project");
+  expect(dialog.element().textContent).toContain("30m");
+  expect(dialog.element().textContent).not.toContain("/secret/run.log");
+  await dialog.getByRole("button", { name: "2. Checks" }).click();
+  await expect.element(dialog.getByText(threadId)).toBeVisible();
+  expect(
+    dialog.element().querySelector("[data-command-output]")?.getAttribute("data-command-output"),
+  ).toBe(native.id);
+  await dialog.getByRole("button", { name: "1. Checks" }).click();
+  expect(dialog.element().querySelector("[data-command-output]")).toBeNull();
+});
+
+it.each([-300000, 300000])(
+  "keeps one shared timer subscription across sibling updates with %dms skew",
+  async (skew) => {
+    const clock = DateTime.toEpochMillis(now);
+    const client = clock + 60000 + skew;
+    using _now = vi.spyOn(Date, "now").mockReturnValue(client);
+    using subscribe = vi.spyOn(secondTick, "subscribe");
+    recordServerClock(environmentId, {
+      serverTimeMs: clock + 60000,
+      requestedAtMs: client,
+      receivedAtMs: client,
+    });
+    try {
+      const view = (n: number) => {
+        const item = stalledNowItem({ environmentId, threadId, lastEventAt: clock });
+        return (
+          <div>
+            {item.meta}
+            <span>{n}</span>
+          </div>
+        );
+      };
+      await using screen = await render(view(1));
+      const registrations = subscribe.mock.calls.length;
+      expect(screen.getByText("1m 00s").query()).not.toBeNull();
+      await screen.rerender(view(2));
+      expect(subscribe).toHaveBeenCalledTimes(registrations);
+    } finally {
+      recordServerClock(environmentId, {
+        serverTimeMs: undefined,
+        requestedAtMs: client,
+        receivedAtMs: client,
+      });
+    }
+  },
+);
+
+it("keeps the explicit item ahead of native matches and updates a short label without changing selection", async () => {
+  const command = "python3 audit.py -j 6\n> scratch/audit.log 2>&1";
+  const view = (description: string | undefined, status: "completed" | "running") => (
+    <View
+      tasks={[
+        {
+          taskId: "provider-native",
+          kind: "command",
+          description,
+          command,
+          itemId: TurnItemId.make("explicit"),
+          awaited: true,
+        },
+      ]}
+      turnItems={[
+        { ...native, id: TurnItemId.make("explicit"), nativeItemRef: null, input: command, status },
+        native,
+      ]}
+    />
+  );
+  await using screen = await render(view("Audit", "completed"));
+  await screen.getByRole("button", { name: "Details" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Command details").click();
+  expect(dialog.element().textContent).toContain(command);
+  expect(dialog.element().querySelector("[data-command-output]")).toBeNull();
+  await screen.rerender(view(command, "completed"));
+  await expect.element(dialog.getByRole("heading", { name: "Command", exact: true })).toBeVisible();
+  await screen.rerender(view(undefined, "completed"));
+  await expect.element(dialog.getByRole("heading", { name: "Command", exact: true })).toBeVisible();
+  await screen.rerender(view("Check remaining modules", "running"));
+  await expect
+    .element(dialog.getByRole("heading", { name: "Check remaining modules" }))
+    .toBeVisible();
+  expect(
+    dialog.element().querySelector("[data-command-output]")?.getAttribute("data-command-output"),
+  ).toBe("explicit");
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Details" })).toHaveFocus();
+});
+
+it("opens the remote child from either control and distinguishes waiting from execution", async () => {
+  const onOpenThread = vi.fn();
+  const remoteChild = {
+    environmentId: EnvironmentId.make("peer"),
+    threadId: ThreadId.make("child"),
+    label: "Peer",
+  };
+  const child = {
+    kind: "subagent",
+    taskId: "review",
+    description: "Review refactor diffs",
+    remoteChild,
+  } as const;
   await using screen = await render(
-    <ThreadNow
-      attention={null}
-      goal={null}
-      work={backgroundWorkNowItem({
-        environmentId: EnvironmentId.make("test"),
-        threadId: ThreadId.make("thread"),
-        tasks: [
-          {
-            taskId: "subagent-task",
-            kind: "subagent",
-            description: "Review refactor diffs",
-            childThreadId: ThreadId.make("child"),
-          },
-        ],
-        turnItems: [],
-        subagents: [],
-        stopDisabled: false,
-        stopping: false,
-        onStop: async () => undefined,
-        stoppingTaskId: null,
-        onStopTask: () => {},
-        onOpenThread: () => undefined,
-      })}
-    />,
+    <View tasks={[child]} turnItems={[]} onOpenThread={onOpenThread} />,
   );
   await expect.element(page.getByText("Waiting · Review refactor diffs")).toBeVisible();
-  await screen.getByRole("button", { name: "Details", exact: true }).click();
+  await screen.getByRole("button", { name: "Open Review refactor diffs" }).click();
+  expect(onOpenThread).toHaveBeenCalledWith(remoteChild.threadId, remoteChild.environmentId);
+  await screen.getByRole("button", { name: "Details" }).click();
+  const dialog = page.getByRole("dialog");
   await expect
-    .element(page.getByRole("dialog").getByText("Waiting", { exact: true }))
+    .element(dialog.getByText("The chat is waiting for this work to finish."))
     .toBeVisible();
+  await dialog.getByRole("button", { name: "Open subagent" }).click();
+  expect(onOpenThread.mock.calls).toEqual([
+    [remoteChild.threadId, remoteChild.environmentId],
+    [remoteChild.threadId, remoteChild.environmentId],
+  ]);
+});
+
+it("keeps the selected task when its banner disappears during a new turn and never stops on close", async () => {
+  const onStop = vi.fn(async () => undefined);
+  const child = { kind: "subagent", taskId: "review", description: "Review" } as const;
+  const view = (pending: ReadonlyArray<OrchestrationV2PendingBackgroundTask>) => (
+    <View runIsLive tasks={pending} turnItems={turnItems} onStop={onStop} />
+  );
+  await using screen = await render(view([...tasks, child]));
+  await expect.element(screen.getByRole("button", { name: "Stop all" })).toBeDisabled();
+  await screen.getByRole("button", { name: "Details" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "3. Checks" }).click();
+  await expect.element(dialog.getByText(threadId)).toBeVisible();
+  await screen.rerender(view([child]));
+  expect(dialog.element().contains(document.activeElement)).toBe(true);
+  await expect.element(dialog.getByText("This work is no longer pending.")).toBeVisible();
+  expect(dialog.element().querySelector("[data-command-output]")).toBeNull();
+  await screen.rerender(view([]));
+  await expect.element(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Background work", { exact: true })).toHaveFocus();
+  expect(onStop).not.toHaveBeenCalled();
+});
+
+it("does not borrow a parent command when a child source is unavailable", async () => {
+  await using screen = await render(
+    <View
+      tasks={[
+        {
+          kind: "command",
+          taskId: "provider",
+          nativeItemId: "provider-native",
+          sourceThreadId: ThreadId.make("child"),
+        },
+      ]}
+      turnItems={turnItems}
+    />,
+  );
+  await screen.getByRole("button", { name: "Details" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByText("Command details unavailable")).toBeVisible();
+  expect(dialog.element().querySelector("[data-command-output]")).toBeNull();
+});
+
+it("observes only the visible selected native command and preserves focus on fresh snapshots", async () => {
+  using visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const view = () => (
+    <View
+      tasks={[{ kind: "command", taskId: "alias", nativeItemId: "provider-native" }]}
+      turnItems={[{ ...native }]}
+    />
+  );
+  await using screen = await render(view());
+  await screen.getByRole("button", { name: "Details" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByText(threadId)).toBeVisible();
+  const toggle = dialog.getByText("Command details");
+  await toggle.click();
+  await screen.rerender(view());
+  await expect.element(toggle).toHaveFocus();
+  visibility.mockReturnValue("hidden");
+  document.dispatchEvent(new Event("visibilitychange"));
+  await expect.element(dialog.getByText(threadId)).not.toBeInTheDocument();
+  visibility.mockReturnValue("visible");
+  document.dispatchEvent(new Event("visibilitychange"));
+  await expect.element(dialog.getByText(threadId)).toBeVisible();
+  await expect.element(toggle).toHaveFocus();
 });
 
 it("shows finished delegated tasks awaiting delivery as waiting to continue without destructive Stop", async () => {

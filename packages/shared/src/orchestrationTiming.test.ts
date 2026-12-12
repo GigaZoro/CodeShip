@@ -1,6 +1,24 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { deriveSubagentElapsedMs, formatDuration } from "./orchestrationTiming.ts";
+import { formatLiveDuration } from "./orchestrationTimingCopy.ts";
+
+it("keeps integer live timers accurate and never shrinks at minute or hour boundaries", () => {
+  let width = 0;
+  for (let second = 0; second <= 7200; second++) {
+    const label = formatLiveDuration(second * 1000 + 999);
+    const parts = /^(?:(\d+)h )?(?:(\d+)m )?(\d+)s$/.exec(label);
+    if (
+      !parts ||
+      label.length < width ||
+      Number(parts[1] ?? 0) * 3600 + Number(parts[2] ?? 0) * 60 + Number(parts[3]) !== second
+    ) {
+      throw new Error(`Invalid timer at ${second}s: ${label}`);
+    }
+    width = label.length;
+  }
+  expect(formatLiveDuration(3600000)).toBe("1h 00m 00s");
+});
 
 describe("deriveSubagentElapsedMs", () => {
   const startedAt = "2026-09-21T12:00:00.000Z";

@@ -1586,7 +1586,15 @@ describe("deriveThreadPendingBackgroundTasks", () => {
             ],
           }),
         ),
-      ).toEqual([{ taskId: "shell-1", description: "sleep 600", kind: "command" }]);
+      ).toEqual([
+        {
+          taskId: "shell-1",
+          itemId: "item-shell-1",
+          runId: "run-1",
+          description: "sleep 600",
+          kind: "command",
+        },
+      ]);
     },
   );
 
@@ -1615,6 +1623,8 @@ describe("deriveThreadPendingBackgroundTasks", () => {
     ).toEqual([
       {
         taskId: "child-session-1",
+        itemId: "item-child-session-1",
+        runId: "run-1",
         kind: "subagent",
         providerInstanceId: base.thread.providerInstanceId,
       },
