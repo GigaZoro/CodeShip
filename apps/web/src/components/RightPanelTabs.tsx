@@ -1683,7 +1683,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
           // The controls come earlier in the DOM, so this later no-drag box keeps them clickable.
           <span
             aria-hidden
-            className="pointer-events-none fixed top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] mr-px h-[var(--workspace-topbar-height)] w-(--titlebar-controls-width) [-webkit-app-region:no-drag]"
+            className="pointer-events-none fixed top-[var(--workspace-controls-top)] workspace-controls-end h-[var(--workspace-topbar-height)] w-(--titlebar-controls-width) [-webkit-app-region:no-drag]"
           />
         ) : null}
       </div>
