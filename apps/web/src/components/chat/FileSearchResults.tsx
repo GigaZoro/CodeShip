@@ -108,7 +108,7 @@ export function FileSearchResults(props: {
               <div className="mt-0.5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3">
                 {lines.map((result) => (
                   <div key={`${result.line}:${result.column ?? ""}`} className="contents">
-                    <span className="text-right text-muted-foreground/45 tabular-nums select-none">
+                    <span className="text-end text-muted-foreground/45 tabular-nums select-none">
                       {result.line}
                     </span>
                     <span className="line-clamp-3 break-words whitespace-pre-wrap text-muted-foreground">

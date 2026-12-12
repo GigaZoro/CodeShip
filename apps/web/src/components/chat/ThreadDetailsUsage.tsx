@@ -330,7 +330,7 @@ function UsageRow({
             {fill > 0 ? (
               <span
                 className={cn(
-                  "absolute inset-y-0 left-0 rounded-full",
+                  "absolute inset-y-0 start-0 rounded-full",
                   tone === "error"
                     ? "bg-error"
                     : tone === "warning"
@@ -359,7 +359,7 @@ function UsageRow({
             tone === "error"
               ? "text-error-foreground"
               : tone === "warning"
-                ? "text-warning-foreground"
+                ? "text-calm-attention"
                 : fill === null
                   ? "text-muted-foreground"
                   : "text-foreground/80",

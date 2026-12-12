@@ -29,6 +29,15 @@ const prompt: PendingUserInput = {
 it.each<{ focus: string; control: ReactNode; toggles: boolean }>([
   { focus: "a page button", control: <button type="button" aria-label="Focused" />, toggles: true },
   {
+    focus: "an alert dialog",
+    control: (
+      <div role="alertdialog">
+        <button type="button" aria-label="Focused" />
+      </div>
+    ),
+    toggles: false,
+  },
+  {
     focus: "a dialog",
     control: (
       <div role="dialog">
@@ -93,7 +102,7 @@ it.each<{ focus: string; control: ReactNode; toggles: boolean }>([
       <>
         {control}
         <ComposerPendingUserInputPanel
-          pendingUserInputs={[prompt]}
+          pendingUserInputs={[{ ...prompt, dismissible: true }]}
           cwd={undefined}
           threadRef={threadRef}
           respondingRequestIds={[]}
@@ -106,6 +115,7 @@ it.each<{ focus: string; control: ReactNode; toggles: boolean }>([
       </>,
     );
     await expect.element(screen.getByText("Incremental")).toBeVisible();
+    expect(screen.container.querySelector('button [role="button"], button button')).toBeNull();
     screen.getByLabelText("Focused").element().focus();
 
     await userEvent.keyboard("1");

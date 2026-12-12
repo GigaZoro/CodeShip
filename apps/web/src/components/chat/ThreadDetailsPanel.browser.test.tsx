@@ -1,3 +1,4 @@
+import { makeThreadFixture } from "~/test-fixtures";
 import { RegistryContext } from "@effect/atom-react";
 import {
   type AssetResource,
@@ -315,7 +316,9 @@ function Panel({
   worktreePath,
   workspaceMutationId = null,
   pendingControlRequest = null,
+  autoRoute,
 }: {
+  autoRoute?: string;
   fixture: ReturnType<typeof setup>;
   /** Renders an unsent draft in this mode instead of a started thread. */
   draftEnvMode?: "local" | "worktree";
@@ -382,8 +385,16 @@ function Panel({
         onUpdateProjectScript={scriptResult}
         onDeleteProjectScript={scriptResult}
         agentActions={null}
-        model={{ label: "Model", effortLabel: null }}
-        threadShell={null}
+        model={{ label: "Model", effortLabel: null, autoRoute: autoRoute ?? null }}
+        threadShell={
+          autoRoute
+            ? makeThreadFixture({
+                id: threadRef.threadId,
+                environmentId: threadRef.environmentId,
+                archivedAt: "2026-12-01T00:00:00Z",
+              })
+            : null
+        }
         usage={{} as never}
         pendingControlRequest={pendingControlRequest}
       />
@@ -405,6 +416,15 @@ it("names every thread details control for the usage counters", async () => {
   await expandControls();
   await expect.element(page.getByText("#27513")).toBeVisible();
   expect(findUnlabeledUsageControls()).toEqual([]);
+});
+
+it("keeps the Auto route with the model in an archived chat without an editor", async () => {
+  using fixture = setup({ workspaceRoot: SCRATCH_ROOT, folder: SCRATCH_ROOT });
+  const description = "Auto selected Claude · opus · Uses authorized credits";
+  await using _screen = await render(<Panel fixture={fixture} autoRoute={description} />);
+  const status = page.getByRole("region", { name: "Agent status" });
+  await expect.element(status.getByText("Model", { exact: true })).toBeVisible();
+  await expect.element(status.getByText(description)).toBeVisible();
 });
 
 it("offers no git controls in a No project thread, but shows its linked pull request", async () => {

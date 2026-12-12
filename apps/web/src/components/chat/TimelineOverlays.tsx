@@ -47,7 +47,7 @@ export function ScrollToEndButton(props: {
         <ChevronDownIcon className="size-3.5" />
         {t("Scroll to end")}
         {props.attention === null ? null : (
-          <span className="text-warning-foreground">
+          <span className="text-calm-attention">
             <span aria-hidden>· </span>
             {props.attention}
           </span>

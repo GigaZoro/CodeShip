@@ -84,7 +84,7 @@ function stageRowClassName(status: WorktreeSetupStage["status"]): string {
     case "failed":
       return "text-destructive-foreground";
     case "warning":
-      return "text-warning-foreground";
+      return "text-calm-attention";
     case "pending":
       return "text-secondary-label opacity-40";
     case "running":
@@ -131,7 +131,7 @@ function SetupHeaderRow({ snapshot }: { snapshot: WorktreeSetupSnapshot }) {
   const tone = failed
     ? "text-destructive-foreground"
     : finishedWithFailedStage
-      ? "text-warning-foreground"
+      ? "text-calm-attention"
       : "text-muted-foreground";
   return (
     <div className="border-b border-border/60 pb-2 pt-1">

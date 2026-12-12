@@ -1,3 +1,4 @@
+import type { AutoChosenModel } from "./ProviderModelPicker";
 import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import { copySnapshot } from "./copySnapshot";
@@ -413,7 +414,7 @@ export interface ChatComposerProps {
   supportsAttachmentUploads: boolean;
   supportsQuotaAwareAuto: boolean;
   /** The model Auto chose for this thread's current or next turn; null before its first choice. */
-  autoChosenSelection: Pick<ModelSelection, "instanceId" | "model"> | null;
+  autoChosenSelection: AutoChosenModel | null;
   supportsQuestionAttachments: boolean;
   maxFileAttachmentBytes: number | null;
   routeKind: "server" | "draft";
@@ -3925,7 +3926,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   type="button"
                   data-chat-composer-transition-prompt="true"
                   className={cn(
-                    "min-w-0 flex-1 truncate bg-transparent p-0 text-left text-sm focus:outline-none",
+                    "min-h-9 min-w-0 flex-1 truncate rounded-md bg-transparent p-0 text-start text-sm focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                     prompt.trim() ? "text-foreground" : "text-placeholder",
                   )}
                   onPointerDown={(event) => event.preventDefault()}
@@ -3959,11 +3960,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   isEditingQueuedMessage={isEditingQueuedMessage}
                   onInterrupt={handleInterruptPrimaryActionStable}
                 >
-                  <button
+                  <Button
                     data-ui-usage="send.collapsed"
-                    type="button"
+                    variant="message-action"
+                    size="icon"
                     data-chat-composer-transition-actions="true"
-                    className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
                     disabled={collapsedComposerPrimaryActionDisabled}
                     aria-label={collapsedComposerPrimaryActionLabel}
                     aria-busy={composerSendHeld || isSendBusy || undefined}
@@ -3997,7 +3998,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         />
                       </svg>
                     )}
-                  </button>
+                  </Button>
                 </CollapsedComposerStopAction>
               </div>
             ) : null}
@@ -4182,7 +4183,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 {showMobilePendingAnswerActions ? (
                   <div
                     data-chat-composer-mobile-pending-actions="true"
-                    className="absolute bottom-0 right-0 flex items-center justify-end gap-1"
+                    className="absolute bottom-0 end-0 flex items-center justify-end gap-1"
                   >
                     <ComposerPrimaryActions
                       compact
@@ -4348,7 +4349,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               <div
                 ref={restingComposerControlsRef}
                 data-chat-composer-resting-controls="true"
-                className="relative flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pb-2 text-muted-foreground/70 [&_button]:text-xs!"
+                className="relative flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pb-2 text-muted-foreground pointer-coarse:gap-3"
               >
                 {composerControls}
               </div>

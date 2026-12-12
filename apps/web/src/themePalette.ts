@@ -974,6 +974,9 @@ export function statusTextVariables(
   const sidebarRowSelected = opaque(colors.sidebarRowSelected, sidebar);
   const surfaces = [
     canvas,
+    opaque(colors.surface, canvas),
+    opaque(colors.surfaceRaised, canvas),
+    opaque(colors.warningSurface, canvas),
     sidebar,
     sidebarRowHover,
     opaque(colors.sidebarRowActive, sidebar),

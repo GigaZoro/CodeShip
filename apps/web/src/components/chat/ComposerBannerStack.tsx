@@ -2,10 +2,10 @@ import { t } from "~/i18n";
 import { InfoIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
+import { observeResize } from "~/lib/observeResize";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ComposerBanner, type ComposerBannerVariant } from "./ComposerBanner";
-import { observeResize } from "~/lib/observeResize";
 
 /**
  * Where a notice sits in the stack. The machine comes first, then what needs you; the
@@ -19,6 +19,7 @@ export interface ComposerBannerStackItem {
   readonly group?: ComposerBannerGroup;
   readonly icon: ReactNode;
   readonly title: ReactNode;
+  readonly titleOwnsDetails?: boolean;
   readonly description?: ReactNode;
   readonly children?: ReactNode;
   readonly actions?: ReactNode;
@@ -66,85 +67,84 @@ export function NoticeText({
   children,
   className,
   detailsLabel,
+  triggerSize = "icon-xs",
 }: {
   readonly children: ReactNode;
   readonly className: string;
   readonly detailsLabel: string;
+  readonly triggerSize?: "icon-xs" | "icon-tiny";
 }) {
   const textRef = useRef<HTMLSpanElement>(null);
   const detailsRef = useRef<HTMLButtonElement>(null);
-  const [detailsAtWidth, setDetailsAtWidth] = useState<number | null>(null);
-  const showDetails = detailsAtWidth !== null;
+  const [overflow, setOverflow] = useState<{
+    width: number;
+    content: string;
+    interactive: boolean;
+  } | null>(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures text overflow in the DOM via ResizeObserver and MutationObserver to show the details button
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only layout knows when the full notice stops fitting
   useLayoutEffect(() => {
     const text = textRef.current;
     if (!text) return;
-    const banner = text.closest("[data-slot=composer-banner]");
+    const scope = text.closest("[data-notice-scope]");
+    const row = text.parentElement?.parentElement;
     const range = document.createRange();
     const measure = () => {
-      // Ignore the space taken by the details button itself so it cannot
-      // sustain its own overflow after the text would otherwise fit.
-      const recoveredWidth = detailsRef.current ? detailsRef.current.offsetWidth + 4 : 0;
-      const hidden = getComputedStyle(text).position === "absolute";
-      const overflowing =
-        hidden ||
-        [text, ...text.querySelectorAll("*")].some((element) => {
-          // A range spans laid-out content only; scrollWidth also counts positioned layers
-          // such as a link's touch hit area, which overflow without cutting any text.
-          // The two rects can disagree by float rounding (~0.00001px on phones); real
-          // overflow is at least one layout unit, 1/64 of a device pixel.
-          range.selectNodeContents(element);
-          return (
-            range.getBoundingClientRect().width >
-            element.getBoundingClientRect().width + recoveredWidth + SUBPIXEL_ROUNDING
-          );
-        });
-      // The button's width can wrap the banner's actions onto a second row, which gives
-      // the text room and removes the button, which unwraps the row again. Once shown,
-      // the button stays until the banner itself gets wider than where it appeared.
-      const width = banner?.clientWidth ?? text.clientWidth;
-      setDetailsAtWidth((shownAt) =>
-        overflowing
-          ? (shownAt ?? width)
-          : banner && shownAt !== null && width <= shownAt
-            ? shownAt
-            : null,
-      );
+      // A Range excludes the positioned hit areas of inline actions.
+      range.selectNodeContents(text);
+      const natural = range.getBoundingClientRect().width;
+      const trigger = detailsRef.current;
+      const gap = row ? Number.parseFloat(getComputedStyle(row).columnGap) || 0 : 0;
+      const style = trigger && getComputedStyle(trigger);
+      const recovered =
+        trigger && style
+          ? trigger.getBoundingClientRect().width +
+            gap +
+            Number.parseFloat(style.marginInlineStart) +
+            Number.parseFloat(style.marginInlineEnd)
+          : 0;
+      const clipped = natural > text.getBoundingClientRect().width + recovered + SUBPIXEL_ROUNDING;
+      const width = scope?.clientWidth ?? text.clientWidth;
+      const content = text.textContent ?? "";
+      const interactive = text.querySelector("button, a[href]") !== null;
+      setOverflow((previous) => {
+        // An extra button can wrap the actions and make its own row wider.
+        const unchanged = previous?.content === content && previous.interactive === interactive;
+        if (!clipped && !(scope && unchanged && width <= previous.width)) return null;
+        return unchanged ? previous : { width, content, interactive };
+      });
     };
     measure();
-    const stopObserving = observeResize([text, banner ?? text], measure);
-    let content = text.textContent;
-    const mutations = new MutationObserver(() => {
-      if (text.textContent !== content) {
-        content = text.textContent;
-        setDetailsAtWidth(null);
-      }
-      measure();
-    });
+    const unobserve = observeResize(scope ? [text, scope] : text, measure);
+    const mutations = new MutationObserver(measure);
     mutations.observe(text, { childList: true, subtree: true, characterData: true });
     return () => {
-      stopObserving();
+      unobserve();
       mutations.disconnect();
     };
   }, []);
 
   return (
     <span className="contents">
-      <span ref={textRef} className={className}>
+      <span
+        ref={textRef}
+        className={className}
+        style={overflow === null ? { overflow: "visible" } : undefined}
+        inert={overflow?.interactive}
+      >
         {children}
       </span>
-      {showDetails ? (
+      {overflow ? (
         <Popover>
           <PopoverTrigger
             openOnHover
             render={
               <Button
                 ref={detailsRef}
-                size="icon-xs"
+                size={triggerSize}
                 variant="ghost-muted"
                 aria-label={detailsLabel}
-                className="flex-none self-center"
+                className="flex-none self-center pointer-coarse:mx-3.5"
               />
             }
           >
@@ -156,7 +156,9 @@ export function NoticeText({
             side="top"
             className="max-w-[min(30rem,calc(100vw-2rem))] whitespace-normal wrap-anywhere [--inline-button-text-align:start] [--inline-button-white-space:normal] [&_[data-slot=inline-button]]:max-w-full"
           >
-            <ComposerBanner.Scroll>{children}</ComposerBanner.Scroll>
+            <ComposerBanner.Scroll>
+              {overflow.interactive ? children : overflow.content}
+            </ComposerBanner.Scroll>
           </PopoverPopup>
         </Popover>
       ) : null}
@@ -182,32 +184,27 @@ function NoticeCard({
         <ComposerBanner.Icon className="h-(--composer-banner-icon-column) self-start">
           {item.icon}
         </ComposerBanner.Icon>
-        <ComposerBanner.Content className="items-baseline whitespace-nowrap">
-          <NoticeText
-            detailsLabel={
-              typeof item.title === "string"
-                ? t("Show full title: {title}", { title: item.title })
-                : t("Show title details")
-            }
-            className="min-w-0 truncate font-medium leading-7 sm:leading-6"
-          >
-            {item.title}
-          </NoticeText>
-          {item.description ? (
+        <ComposerBanner.Content className="min-h-(--composer-banner-icon-column) whitespace-nowrap">
+          {item.titleOwnsDetails ? (
+            item.title
+          ) : (
             <NoticeText
               detailsLabel={
                 typeof item.title === "string"
                   ? t("Show details: {title}", { title: item.title })
                   : t("Show notice details")
               }
-              className="w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only"
+              className="min-w-0 truncate"
             >
-              {item.description}
+              <span className="font-medium">{item.title}</span>
+              {item.description ? (
+                <span className="text-muted-foreground"> {item.description}</span>
+              ) : null}
             </NoticeText>
-          ) : null}
+          )}
         </ComposerBanner.Content>
         {item.actions || item.onDismiss ? (
-          <ComposerBanner.Actions className="min-w-14 sm:min-w-12">
+          <ComposerBanner.Actions className="min-w-14 max-w-full gap-2 sm:min-w-12 pointer-coarse:gap-5">
             {item.actions}
             {item.onDismiss ? (
               <ComposerBanner.Dismiss

@@ -122,7 +122,7 @@ const RepositorySection = memo(function RepositorySection(props: {
                 : (summary.branch ?? t("Detached HEAD"))}
           </span>
           {summary?.isRepository ? (
-            <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
+            <span className="ms-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
               {summary.pullRequest ? (
                 <span className="font-sans font-normal text-muted-foreground">
                   #{summary.pullRequest.number}

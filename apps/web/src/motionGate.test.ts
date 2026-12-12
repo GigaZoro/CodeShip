@@ -45,6 +45,22 @@ describe("motion gate", () => {
     expect(ungatedAnimations("/* animation: x 1s infinite; */".replace(COMMENT, ""))).toEqual([]);
   });
 
+  it("gates the finite stash and preview indicators for both motion preferences", () => {
+    const css = NodeFS.readFileSync(NodePath.join(SRC, "index.css"), "utf8");
+    const variant = css.split("@custom-variant motion-reduce {")[1]?.split("\n}")[0];
+    expect(variant).toContain("prefers-reduced-motion: reduce");
+    expect(variant).toContain('[data-motion="off"]');
+    const gated = css.match(/[^{}]+\{\s*@variant motion-reduce\s*\{[^{}]*animation:\s*none;/u)?.[0];
+    for (const selector of [
+      "animate-stash-pulse-row,",
+      "animate-stash-pulse-row-alt",
+      "animate-stash-pulse-count",
+      "preview-loading-progress",
+    ]) {
+      expect(gated).toContain("." + selector);
+    }
+  });
+
   it("gates every loop in the web app", () => {
     const css = NodeFS.readFileSync(NodePath.join(SRC, "index.css"), "utf8");
     const failures = sourceFiles(SRC).flatMap((path) => {

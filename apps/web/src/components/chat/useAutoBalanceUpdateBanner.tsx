@@ -93,6 +93,7 @@ export function useAutoBalanceUpdateBanner(
     variant: failed ? "error" : "default",
     group: "environment",
     icon: <ComposerServerUpdateIcon status={status} />,
+    titleOwnsDetails: true,
     title: (
       <Popover>
         <PopoverTrigger
@@ -104,6 +105,10 @@ export function useAutoBalanceUpdateBanner(
         </PopoverTrigger>
         <PopoverPopup side="top" align="start" width="md">
           <div className="space-y-3 text-xs">
+            <p className="font-medium">{title}</p>
+            {manual > 0 ? (
+              <p>{tn(manual, "{count} needs a manual update", "{count} need a manual update")}</p>
+            ) : null}
             {machines.map((machine) => (
               <div key={machine.environmentId} className="space-y-1">
                 <div className="font-medium">{machine.serverLabel}</div>
@@ -130,10 +135,6 @@ export function useAutoBalanceUpdateBanner(
         </PopoverPopup>
       </Popover>
     ),
-    description:
-      manual > 0
-        ? tn(manual, "{count} needs a manual update", "{count} need a manual update")
-        : undefined,
     actions:
       running === 0 && targets.length > 0 ? (
         <ServerUpdatesAction

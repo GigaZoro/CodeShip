@@ -15,6 +15,12 @@ Rules for writing tests, and for asking for them in review.
 - Use [the fixture directory helpers](../../apps/server/src/testUtils/fixtureDirectory.ts) for server test worktrees. Close subprocesses before removing their working directories. The helpers also retry briefly if Windows still holds a lock after process cleanup.
 - Proof for a bug fix depends on the bug. Logic, data, state, and protocol bugs get a failing test first (the fewest that fail on `main` for that reason, in an existing case of the module's test file where one fits), then the fix. Purely visual bugs (spacing, colour, alignment, a layout shift) get before/after captures as their proof and no test: do not add UI tests for nitpicks, and do not ask for one in review when a capture already shows it. A server-only fix with no visible surface ships the test plus a short runtime transcript.
 
+Use a browser assertion when the relationship between elements is part of the interaction. For
+example, a clipped status must stay on the same line as Stop without its overflow button stealing
+clicks. Compare the live boxes, including expanded hit areas, using the
+[chat geometry helpers](../../apps/web/src/components/chat/__tests__/layoutGeometry.ts). Keep
+absolute coordinates, typography and cosmetic spacing in the visual review.
+
 ## Waiting for work
 
 - The server is event-sourced, and side effects run after the command commits. In tests, drain the effect worker (`OrchestrationEffectWorkerV2.drain`) or await the specific persisted event or `Deferred` that marks the milestone. Never wait on sleeps or polling. A test that needs a timeout to pass is wrong. Concretely:

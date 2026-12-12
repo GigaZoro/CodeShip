@@ -1,7 +1,8 @@
 import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
-import { useAtomValue } from "@effect/atom-react";
-import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import type { ChildThreadApproval } from "@t3tools/client-runtime/state/thread-requests";
 import {
   fullAccessOverrideExplanation,
@@ -14,29 +15,39 @@ import {
 
 import { useState } from "react";
 import { useEnvironmentScope } from "../../state/session";
-import { childThreadApprovalsAtom, threadEnvironment } from "../../state/threads";
+import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { InlineButton } from "../ui/button";
+import { ComposerBanner } from "./ComposerBanner";
+import { Button, InlineButton } from "../ui/button";
 import { ApprovalText } from "./ApprovalText";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 import { PushHooksApprovalDetails } from "./PushHooksApprovalDetails";
 
-function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
+/** A provider can ask again under the same id, so the time tells the two requests apart. */
+function approvalKey({ thread, approval }: ChildThreadApproval) {
+  return [scopedThreadKey(thread), approval.requestId, approval.createdAt].join("\0");
+}
+
+function ChildApproval({
+  entry,
+  responding,
+  onAnswer,
+}: {
+  entry: ChildThreadApproval;
+  responding: boolean;
+  onAnswer: (state: "sending" | "sent" | "failed") => void;
+}) {
   const canRespond = useEnvironmentScope(entry.thread.environmentId, AuthOrchestrationOperateScope);
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
   const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
 
-  const [responding, setResponding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { approval } = entry;
   return (
     <section
       aria-label={t("Approval from {title}", { title: threadDisplayTitle(entry) })}
-      className="rounded-lg border border-border bg-background p-3 text-xs"
+      className="min-w-0 text-xs wrap-anywhere"
     >
-      <p className="mb-2 font-medium">
-        {t("Approval needed from {title}", { title: threadDisplayTitle(entry) })}
-      </p>
       {approval.pushHooks ? (
         <>
           <p className="mb-1">{t(PUSH_HOOKS_APPROVAL_QUESTION)}</p>
@@ -47,7 +58,7 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
       )}
       {approval.appName ? <p className="mt-2 text-muted-foreground">{approval.appName}</p> : null}
       {approval.responseCapability !== "live" ? (
-        <p className="mt-2 flex flex-wrap items-center gap-x-2 text-warning">
+        <p className="mt-2 flex flex-wrap items-center gap-x-2 text-calm-attention">
           {t("This thread's agent process has ended, so the request can't be answered.")}
           <InlineButton
             disabled={!canRespond}
@@ -77,14 +88,16 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
           options={approval.options}
           onRespondToApproval={async (requestId, decision) => {
             if (!canRespond || responding) return;
-            setResponding(true);
+            onAnswer("sending");
             setError(null);
             const result = await respond({
               environmentId: entry.thread.environmentId,
               input: { threadId: entry.thread.threadId, requestId, decision },
             });
-            // Stays locked after a success: the card is shown until the thread drops the request.
-            if (result._tag === "Success") return result;
+            if (result._tag === "Success") {
+              onAnswer("sent");
+              return result;
+            }
             if (!isAtomCommandInterrupted(result)) {
               const failure = squashAtomCommandFailure(result);
               setError(
@@ -93,7 +106,7 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
                   : t("Failed to submit approval decision."),
               );
             }
-            setResponding(false);
+            onAnswer("failed");
             return result;
           }}
         />
@@ -107,21 +120,71 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
   );
 }
 
-export function ChildThreadApprovals({ threadRef }: { threadRef: ScopedThreadRef | null }) {
-  const approvals = useAtomValue(childThreadApprovalsAtom(threadRef));
-  if (approvals.length === 0) return null;
+export function ChildThreadApprovals({ approvals }: { approvals: readonly ChildThreadApproval[] }) {
+  const [selected, setSelected] = useState<string | null>(null);
+  const [pendingKey, setPendingKey] = useState<string | null>(null);
+  // An answered card stays locked, and is shown until the thread drops the request.
+  const [answeredKeys, setAnsweredKeys] = useState<readonly string[]>([]);
+  const found = approvals.findIndex((entry) => approvalKey(entry) === selected);
+  const index = Math.max(0, found);
+  const entry = approvals[index];
+  const key = entry ? approvalKey(entry) : null;
+  if (selected !== key) setSelected(key);
+  if (!entry || !key) return null;
+  const pending = pendingKey === key;
+  const onPage = (next: number) => {
+    const target = approvals[next];
+    if (!pending && target) setSelected(approvalKey(target));
+  };
   return (
-    <div className="mb-2 flex max-h-80 flex-col gap-2 overflow-auto">
-      {approvals.map((entry) => (
-        <ChildApproval
-          key={JSON.stringify([
-            entry.thread.environmentId,
-            entry.thread.threadId,
-            entry.approval.requestId,
-          ])}
-          entry={entry}
-        />
-      ))}
-    </div>
+    <ComposerBanner.Attachment>
+      <ComposerBanner.Root density="spacious">
+        <div className="min-w-0 text-xs wrap-anywhere">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <p className="min-w-0 flex-1 max-h-20 overflow-y-auto font-medium" aria-live="polite">
+              {t("Approval needed from {title}", { title: threadDisplayTitle(entry) })}
+            </p>
+            {approvals.length > 1 ? (
+              <div className="flex items-center gap-2 tabular-nums pointer-coarse:gap-4">
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={t("Previous approval")}
+                  aria-disabled={pending || index === 0}
+                  onClick={() => onPage(index - 1)}
+                >
+                  <ChevronLeftIcon className="rtl:rotate-180" />
+                </Button>
+                <span>
+                  {t("{current} of {total}", { current: index + 1, total: approvals.length })}
+                </span>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={t("Next approval")}
+                  aria-disabled={pending || index === approvals.length - 1}
+                  onClick={() => onPage(index + 1)}
+                >
+                  <ChevronRightIcon className="rtl:rotate-180" />
+                </Button>
+              </div>
+            ) : null}
+          </div>
+
+          <ComposerBanner.Scroll key={key}>
+            <ChildApproval
+              entry={entry}
+              responding={pending || answeredKeys.includes(key)}
+              onAnswer={(state) => {
+                setPendingKey((current) =>
+                  state === "sending" ? key : current === key ? null : current,
+                );
+                if (state === "sent") setAnsweredKeys((keys) => [...keys, key]);
+              }}
+            />
+          </ComposerBanner.Scroll>
+        </div>
+      </ComposerBanner.Root>
+    </ComposerBanner.Attachment>
   );
 }
