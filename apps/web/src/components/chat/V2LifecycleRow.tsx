@@ -641,7 +641,13 @@ export function ModelSwitchRow(props: {
   const { from, to } = props.modelSwitch;
   return (
     <TimelineSystemDivider
-      label={`${describe(from, change.effort?.from)} → ${describe(to, change.effort?.to)}`}
+      label={
+        <>
+          <bdi className="truncate">{describe(from, change.effort?.from)}</bdi>
+          <span className="shrink-0 rtl:rotate-180">→</span>
+          <bdi className="truncate">{describe(to, change.effort?.to)}</bdi>
+        </>
+      }
     />
   );
 }
@@ -676,14 +682,14 @@ export function HandoffRow(props: {
                 model={endpoint.model}
               />
               {index < fromEndpoints.length - 1 ? (
-                <span aria-hidden="true" className="ml-0.5">
+                <span aria-hidden="true" className="ms-0.5">
                   ,
                 </span>
               ) : null}
             </span>
           ))}
           {fromEndpoints.length > 0 ? (
-            <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0" />
+            <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0 rtl:rotate-180" />
           ) : null}
           <HandoffEndpoint entries={entries} instanceId={to.instanceId} model={to.model} />
         </span>

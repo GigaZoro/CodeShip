@@ -539,7 +539,7 @@ function CommandOutputPeekLines(props: {
     <div
       aria-hidden
       data-command-output-peek
-      className="ms-7 mt-0.5 h-[5lh] overflow-hidden font-mono text-xs leading-normal whitespace-pre text-muted-foreground/80"
+      className="ms-(--chat-rail-indent) mt-0.5 h-[5lh] overflow-hidden font-mono text-xs leading-normal whitespace-pre text-muted-foreground/80"
     >
       {tail.split("\n").map((line, index) => (
         // oxlint-disable-next-line react/no-array-index-key -- lines are positional and rebuilt on each update
