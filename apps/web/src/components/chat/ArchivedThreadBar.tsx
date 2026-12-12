@@ -1,4 +1,4 @@
-import { t, tx } from "~/i18n";
+import { t } from "~/i18n";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   type AtomCommandResult,
@@ -16,6 +16,11 @@ import { useState } from "react";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { useEnvironmentScope } from "../../state/session";
 import { RelativeTime } from "../RelativeTime";
+import {
+  ReadOnlyComposerBar,
+  ReadOnlyComposerLead,
+  ReadOnlyComposerStatus,
+} from "./ReadOnlyComposerBar";
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 
@@ -50,38 +55,46 @@ export function ArchivedThreadBar(props: {
   };
 
   return (
-    <div className="flex min-h-12 items-center gap-3 rounded-2xl py-2 ps-5 pe-2 text-sm">
-      <ArchiveIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1 truncate text-muted-foreground">
-        {tx("Archived {time}. Unarchive it to send messages.", {
-          time: <RelativeTime timestamp={props.archivedAt} />,
-        })}
-      </span>
-      <Button
-        size="sm"
-        variant="ghost-destructive"
-        disabled={!canOperate || busy}
-        onClick={() => {
-          void run(
-            () => confirmAndDeleteThread(threadRef, { title: props.title }),
-            t("Failed to delete thread"),
-          );
-        }}
-      >
-        <Trash2Icon aria-hidden />
-        <span className="@max-[420px]/composer-surface:sr-only">{t("Delete")}</span>
-      </Button>
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={!canOperate || busy}
-        onClick={() => {
-          void run(() => unarchiveThread(threadRef), t("Failed to unarchive thread"));
-        }}
-      >
-        <ArchiveRestoreIcon aria-hidden />
-        <span className="@max-[320px]/composer-surface:sr-only">{t("Unarchive")}</span>
-      </Button>
-    </div>
+    <ReadOnlyComposerBar
+      actions={
+        <>
+          <Button
+            size="sm"
+            variant="ghost-destructive"
+            disabled={!canOperate || busy}
+            onClick={() => {
+              void run(
+                () => confirmAndDeleteThread(threadRef, { title: props.title }),
+                t("Failed to delete thread"),
+              );
+            }}
+          >
+            <Trash2Icon aria-hidden />
+            <span className="@max-[420px]/composer-surface:sr-only">{t("Delete")}</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canOperate || busy}
+            onClick={() => {
+              void run(() => unarchiveThread(threadRef), t("Failed to unarchive thread"));
+            }}
+          >
+            <ArchiveRestoreIcon aria-hidden />
+            <span className="@max-[320px]/composer-surface:sr-only">{t("Unarchive")}</span>
+          </Button>
+        </>
+      }
+    >
+      <ReadOnlyComposerLead>
+        <ArchiveIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <span className="truncate font-medium">{t("Archived")}</span>
+      </ReadOnlyComposerLead>
+      <ReadOnlyComposerStatus>
+        <RelativeTime timestamp={props.archivedAt} />
+        {" · "}
+        {t("Unarchive it to send messages.")}
+      </ReadOnlyComposerStatus>
+    </ReadOnlyComposerBar>
   );
 }

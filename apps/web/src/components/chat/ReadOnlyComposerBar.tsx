@@ -16,7 +16,9 @@ export function ReadOnlyComposerBar(props: {
       <div className="flex min-w-0 flex-1 items-center gap-3 @max-[560px]/composer-surface:flex-col @max-[560px]/composer-surface:items-start @max-[560px]/composer-surface:gap-0.5">
         {props.children}
       </div>
-      {props.actions}
+      {props.actions ? (
+        <div className="flex shrink-0 items-center gap-2 empty:hidden">{props.actions}</div>
+      ) : null}
     </div>
   );
 }
