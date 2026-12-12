@@ -80,7 +80,7 @@ import { requestConfirmDialog } from "../../confirmDialog";
 import { webhookAddress } from "@t3tools/client-runtime/webhook-address";
 import { Link, useBlocker, useNavigate, useRouter } from "@tanstack/react-router";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { useSaveScheduledTaskFolder } from "../../hooks/useScheduledTaskFolders";
 import {
   supportsScheduledTaskPlacement,
@@ -890,6 +890,7 @@ function LinkedMachineSection({
             machine={machine.label}
             task={task}
             offline={offline}
+            snapshotAt={machine.seenAt}
           />
         ))
       )}
@@ -903,11 +904,13 @@ function LinkedScheduledTaskRow({
   machine,
   task,
   offline,
+  snapshotAt,
 }: {
   readonly kind: EnvironmentMachineKind;
   readonly machine: string;
   readonly task: LinkedScheduledTask;
   readonly offline: boolean;
+  readonly snapshotAt: LinkedScheduledTaskMachine["seenAt"];
 }) {
   const schedule = scheduleLabel(task.schedule);
   const project = linkedProjectName(task.projectTitle);
@@ -927,7 +930,7 @@ function LinkedScheduledTaskRow({
               ? schedule
               : tx("{schedule} · {status}", { schedule, status: <TaskNextRun task={task} /> })}
           </span>
-          <TaskHealth tasks={[task]} />
+          <TaskHealth tasks={[{ ...task, snapshotAt }]} />
           <RunStatusBadge task={task} />
           {task.lastRunAt !== null && task.lastRunStatus !== "running" ? (
             <span>
@@ -1520,11 +1523,11 @@ function ScheduledTaskEditorForm({
     machineWitness === null || machineOrder.includes(machineWitness)
       ? machineOrder
       : [...machineOrder, machineWitness];
-  const editorNowMinute = useNowMinute();
+  const editorNowMs = useNowMinuteMs();
   const editorLinkWarnings = oneMachineLinkWarnings(
     sharedSnapshots,
     effectiveOneMachineOrder(machineOrder, draft.sharedExcludedEnvironmentIds, sharedMachineIds),
-    Date.parse(`${editorNowMinute}:00.000Z`),
+    editorNowMs,
     machineWitness,
   ).map((warning) =>
     describeOneMachineLinkWarning(

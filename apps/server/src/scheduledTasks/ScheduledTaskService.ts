@@ -106,6 +106,7 @@ import {
 import type { ScheduledTaskPlacement } from "@t3tools/contracts/settingsPrimitives";
 import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
@@ -5932,17 +5933,18 @@ export const layer = Layer.effect(
     `;
     if (legacyFiling.length > 0) {
       const cursor = yield* Ref.make<number | null>(0);
-      const resumeAt = yield* Ref.make(0);
+      const lastSweep = yield* Ref.make<bigint | null>(null);
+      const retryAfter = Duration.toNanosUnsafe(Duration.minutes(15));
       yield* scheduler.register(
         "scheduled-task-chat-folders",
         Effect.gen(function* () {
           const after = yield* Ref.get(cursor);
           if (after === null) return;
-          if (
-            after === 0 &&
-            DateTime.toEpochMillis(yield* DateTime.now) < (yield* Ref.get(resumeAt))
-          )
-            return;
+          if (after === 0) {
+            const finishedAt = yield* Ref.get(lastSweep);
+            if (finishedAt !== null && (yield* Clock.monotonicTimeNanos) - finishedAt < retryAfter)
+              return;
+          }
           // Finish a bounded sweep before retrying failed rows, so a bad batch cannot block later chats.
           const rows = yield* sql<{
             rowid: number;
@@ -5986,7 +5988,7 @@ export const layer = Layer.effect(
           }
           // Once a sweep finishes, revisit active or unavailable chats at most every 15 minutes.
           if (rows.length === 0 && after !== 0) {
-            yield* Ref.set(resumeAt, DateTime.toEpochMillis(yield* DateTime.now) + 15 * 60_000);
+            yield* Ref.set(lastSweep, yield* Clock.monotonicTimeNanos);
           }
           yield* Ref.set(cursor, rows.at(-1)?.rowid ?? (after === 0 ? null : 0));
         }),

@@ -39,7 +39,7 @@ import {
 } from "react";
 
 import { requestConfirmDialog } from "../../confirmDialog";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { useQuietThreadShell } from "../../state/entities";
 import { useEnvironmentProviders } from "../../state/environments";
@@ -108,11 +108,6 @@ function reportFailure(title: string, result: AtomCommandResult<unknown, unknown
   );
 }
 
-// Reads the minute tick because the compiler caches a render-time Date.now() on the timestamp.
-function useNowMs(): number {
-  return Date.parse(`${useNowMinute()}:00.000Z`);
-}
-
 // A time still counting is told to the second: its tenths would only flicker.
 const wholeSeconds = (ms: number) => Math.max(1000, Math.round(ms / 1000) * 1000);
 const elapsedOf = (beat: WorkflowBeat) =>
@@ -123,7 +118,7 @@ const noTick = () => 0;
 
 /** The clock a run is told by: to the second while it is under way, to the minute after. */
 function useRunNowMs(live: boolean): number {
-  const minute = useNowMs();
+  const minute = useNowMinuteMs();
   const second = useSyncExternalStore(
     live ? secondTick.subscribe : never,
     live ? secondTick.getSnapshot : noTick,
@@ -133,7 +128,7 @@ function useRunNowMs(live: boolean): number {
 }
 
 export function RelativeLabel({ value }: { readonly value: string }) {
-  return formatRelativeTimeLabel(value, useNowMs());
+  return formatRelativeTimeLabel(value, useNowMinuteMs());
 }
 
 const CHIP_TONES = [

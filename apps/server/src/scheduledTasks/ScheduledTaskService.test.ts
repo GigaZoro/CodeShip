@@ -3615,7 +3615,12 @@ it.effect(
         yield* migrate;
         yield* migrate;
         assert.equal(failedReads, 1);
-        yield* TestClock.adjust("15 minutes");
+        // Moving the wall clock back must not extend an in-process retry.
+        yield* TestClock.setTime(DateTime.toEpochMillis(yield* DateTime.now) - 60 * 60_000);
+        yield* TestClock.adjust("14 minutes");
+        yield* migrate;
+        assert.equal(failedReads, 1);
+        yield* TestClock.adjust("1 minute");
         yield* migrate;
         assert.equal(failedReads, 2);
         assert.isUndefined(folders.get("thread:active"));

@@ -74,12 +74,16 @@ type HealthTask = Pick<
   | "lastRunAt"
   | "lastRunStatus"
   | "lastNoWorkSkip"
+  | "runCheckStartedAt"
   | "lastActualRunFailed"
   | "failingCheck"
   | "runSummary"
 > &
   Pick<LinkedScheduledTask, "createdAt"> &
-  Partial<Pick<LinkedScheduledTask, "nextRunAt">>;
+  Partial<Pick<LinkedScheduledTask, "nextRunAt">> & {
+    /** A linked machine's last successful read. Only live tasks age between updates. */
+    readonly snapshotAt?: string | null;
+  };
 
 export function scheduledTaskHealth(task: HealthTask, nowMs: number) {
   const { schedule, runSummary } = task;
@@ -90,13 +94,16 @@ export function scheduledTaskHealth(task: HealthTask, nowMs: number) {
   const latest = runSummary?.outcomes[0] ?? (skipped ? "skipped" : task.lastRunStatus);
   const heartbeat =
     runSummary?.latestAt ?? (skipped ? skippedAt : task.lastRunAt) ?? task.createdAt;
-  const late =
+  const asOf = task.snapshotAt == null ? nowMs : Date.parse(task.snapshotAt);
+  const inProgress =
+    task.runCheckStartedAt != null || task.lastRunStatus === "running" || latest === "running";
+  const overdue =
     schedule.type === "fixed_time" && task.nextRunAt != null
       ? // The scheduler already accounts for the machine's time zone, weekdays and DST.
-        nowMs - Date.parse(task.nextRunAt) > LATE_GRACE_MS
+        asOf - Date.parse(task.nextRunAt) > LATE_GRACE_MS
       : schedule.type === "interval" &&
         heartbeat != null &&
-        nowMs - Date.parse(heartbeat) > 2 * schedule.everyMs + LATE_GRACE_MS;
+        asOf - Date.parse(heartbeat) > 2 * schedule.everyMs + LATE_GRACE_MS;
   const failed = runSummary?.outcomes.length
     ? latest === "failed"
     : !skipped && isFailingScheduledTask(task);
@@ -104,7 +111,7 @@ export function scheduledTaskHealth(task: HealthTask, nowMs: number) {
     ? "paused"
     : task.failingCheck != null || failed
       ? "down"
-      : late
+      : overdue && !inProgress
         ? "late"
         : "up";
   return {

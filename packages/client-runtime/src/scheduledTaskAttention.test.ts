@@ -188,6 +188,35 @@ describe("scheduledTaskHealth", () => {
     ).toBe("up");
   });
 
+  it.each([
+    { runCheckStartedAt: at, lastRunStatus: "succeeded" as const },
+    { runCheckStartedAt: null, lastRunStatus: "running" as const },
+  ])("does not mark an in-progress occurrence late: %o", (progress) => {
+    const active = { ...task, ...progress, nextRunAt: at };
+    const fixed = { ...active, schedule: { type: "fixed_time" as const, timeOfDay: "10:00" } };
+    expect(scheduledTaskHealth(fixed, now + 240_000).state).toBe("up");
+    expect(allScheduledTasksUp([active, fixed], now + 240_000)).toBe(true);
+  });
+
+  it("evaluates linked tasks at the last successful snapshot even if refreshes stop", () => {
+    const daily = {
+      ...task,
+      lastRunStatus: "succeeded" as const,
+      schedule: { type: "fixed_time" as const, timeOfDay: "10:00" },
+      nextRunAt: at,
+      snapshotAt: at,
+    };
+    const interval = {
+      ...task,
+      lastRunStatus: "succeeded" as const,
+      lastRunAt: at,
+      snapshotAt: at,
+    };
+    expect(allScheduledTasksUp([daily, interval], now + 240_000)).toBe(true);
+    const later = { ...daily, snapshotAt: "2026-12-01T10:02:00.000Z" };
+    expect(scheduledTaskHealth(later, now + 240_000).state).toBe("late");
+  });
+
   it("allows two intervals and one minute of grace, including before the first run", () => {
     const fresh = { ...task, createdAt: at, lastRunAt: null, lastRunStatus: "never" as const };
     expect(scheduledTaskHealth(fresh, now + 180_000).state).toBe("up");

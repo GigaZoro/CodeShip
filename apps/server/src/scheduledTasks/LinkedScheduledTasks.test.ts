@@ -27,6 +27,7 @@ const peerTask = {
   boundThreadId: null,
   schedule: { type: "interval", everyMs: 1_800_000 },
   nextRunAt: "2026-11-07T15:30:00.000Z",
+  checkingSince: "2026-11-07T15:30:00.000Z",
   lastRunStatus: "succeeded",
   runSummary: {
     latestAt: "2026-11-07T15:30:00.000Z",
@@ -113,6 +114,7 @@ it.effect("keeps a linked machine's tasks while it is offline, until its link is
               lastRunAt: "2026-11-07T15:00:00.000Z",
               lastNoWorkSkip: peerTask.lastSkipped,
               runSummary: peerTask.runSummary,
+              runCheckStartedAt: peerTask.checkingSince,
               shared: false,
             },
           ],

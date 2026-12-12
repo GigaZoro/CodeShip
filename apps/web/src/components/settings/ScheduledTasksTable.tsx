@@ -37,7 +37,7 @@ import { getFormattingLocale, t } from "~/i18n";
 import { useClientSettings } from "../../hooks/useSettings";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { useScheduledTaskFolderMenu } from "../../hooks/useScheduledTaskFolders";
 import {
   supportsScheduledTaskPlacement,
@@ -126,7 +126,7 @@ function ScheduledTaskProject({
 
 /** What every client knows about a shared task across the machines it can reach. */
 function useSharedTaskView(task: ScheduledTask) {
-  const nowMinute = useNowMinute();
+  const nowMs = useNowMinuteMs();
   const { environments } = useEnvironments();
   const failures = useSharedScheduledTaskFailures();
   const sharingIds = environments
@@ -171,7 +171,7 @@ function useSharedTaskView(task: ScheduledTask) {
     linkWarnings: oneMachineLinkWarnings(
       snapshots,
       order,
-      Date.parse(`${nowMinute}:00.000Z`),
+      nowMs,
       scheduledTaskMachineOrderWitness(storedOrder),
     ).map((warning) => describeOneMachineLinkWarning(warning, labelOf)),
     notSyncedIds: [...new Set(notSynced.map((failure) => failure.environmentId))],

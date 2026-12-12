@@ -187,6 +187,7 @@ const make = Effect.gen(function* () {
         projectTitle: titles.get(task.projectId) ?? null,
         schedule: task.schedule,
         nextRunAt: task.nextRunAt,
+        ...(task.checkingSince && { runCheckStartedAt: task.checkingSince }),
         lastRunStatus: task.lastRunStatus,
         ...(task.createdAt && { createdAt: task.createdAt }),
         ...(task.runSummary && { runSummary: task.runSummary }),

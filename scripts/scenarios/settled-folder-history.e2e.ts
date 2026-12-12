@@ -91,5 +91,18 @@ test(
     await manage.tap();
     await expect(screen.getByRole("option", "Latency")).toBeVisible();
     await expect(screen.getByRole("option", "New project")).not.toBeVisible();
+    // Another client moves a chat while this client has the folder menu open.
+    await runPromise(
+      Effect.gen(function* () {
+        const client = yield* rpcClient(T3_HOME, app.baseUrl ?? "");
+        yield* client["orchestration.dispatchCommand"]({
+          type: "thread.folder.set",
+          commandId: CommandId.make("refile-" + active.threadId),
+          threadId: ThreadId.make(active.threadId),
+          folder: "Publishing",
+        });
+      }).pipe(Effect.scoped),
+    );
+    await expect(screen.getByRole("option", "Publishing")).toBeVisible();
   },
 );

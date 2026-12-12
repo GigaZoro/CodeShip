@@ -899,6 +899,7 @@ export const LinkedScheduledTask = Schema.Struct({
   /** Null when that machine did not list the project. */
   projectTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.optional(IsoDateTime),
+  runCheckStartedAt: Schema.optional(IsoDateTime),
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,

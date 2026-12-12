@@ -246,12 +246,13 @@ is running, even when it found no work. It leaves the last successful run unchan
 - **Up** means the task is enabled and no problem has been detected.
 - **Late** means an interval task has gone more than two intervals plus one minute without a
   run or skip. Before the first run, the clock starts at creation. A fixed-time task is late
-  when its next scheduled time is more than one minute past due on its machine.
+  when its next scheduled time is more than one minute past due on its machine. A task
+  checking its run condition or already running stays out of Late.
 - **Down** means the latest occurrence failed or the run condition is repeatedly failing.
 - **Paused** means the task is switched off.
 
-Linked machines show their last reported history. Check when the machine last answered before
-acting on a late task. A folder whose tasks are all Up starts folded into a **processes normal**
+Linked machines show health and history as of their last successful update. Check that time
+before acting on a late task. A folder whose tasks are all Up starts folded into a **processes normal**
 summary. Select the summary to see the tasks.
 
 ### Group scheduled tasks
