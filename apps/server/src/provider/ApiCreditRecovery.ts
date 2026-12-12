@@ -254,7 +254,7 @@ export const layer = Layer.effect(
           ]);
           yield* balances.recordSuccess(instanceId);
           yield* balances.assertAvailable(instanceId);
-        }).pipe(Effect.provide(context), Effect.mapError(publicFailure(instanceId)));
+        }).pipe(Effect.scoped, Effect.provide(context), Effect.mapError(publicFailure(instanceId)));
       }),
     });
   }),

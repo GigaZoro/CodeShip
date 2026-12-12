@@ -597,6 +597,25 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           optionalFlags.some((flag) =>
             stderr.split(/\r?\n/).some((line) => line.trim() === `error: unknown option '${flag}'`),
           );
+        // Commit a charge or refusal before the receipt wakes any waiting turns.
+        const success =
+          exitCode === 0 &&
+          result !== null &&
+          typeof result === "object" &&
+          "is_error" in result &&
+          result.is_error === false;
+        if (!success)
+          yield* balances.value.recordFailure(modelSelection.instanceId, "claudeAgent", [
+            // Only the CLI's error text: the result's other fields carry the model's own output.
+            ...(result !== null && typeof result === "object" && "result" in result
+              ? [result.result]
+              : []),
+            ...(result !== null && typeof result === "object" && "errors" in result
+              ? [result.errors]
+              : []),
+            ...(result === undefined ? [normalizedStdout] : []),
+            stderr,
+          ]);
         yield* finish(
           rejectedFlag
             ? "not_sent"
@@ -611,26 +630,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
                 },
               })),
         );
-        if (
-          exitCode === 0 &&
-          result !== null &&
-          typeof result === "object" &&
-          "is_error" in result &&
-          result.is_error === false
-        )
-          yield* balances.value.recordSuccess(modelSelection.instanceId);
-        else
-          yield* balances.value.recordFailure(modelSelection.instanceId, "claudeAgent", [
-            // Only the CLI's error text: the result's other fields carry the model's own output.
-            ...(result !== null && typeof result === "object" && "result" in result
-              ? [result.result]
-              : []),
-            ...(result !== null && typeof result === "object" && "errors" in result
-              ? [result.errors]
-              : []),
-            ...(result === undefined ? [normalizedStdout] : []),
-            stderr,
-          ]);
+        if (success) yield* balances.value.recordSuccess(modelSelection.instanceId);
       }
       return {
         stdout: normalizedStdout,

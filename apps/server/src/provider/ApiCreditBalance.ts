@@ -9,12 +9,14 @@ import { refusalScopeCoversModel, shouldUseClaudeApiCredits } from "@t3tools/sha
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Digest from "effect/crypto/Digest";
@@ -209,7 +211,7 @@ export class ApiCreditBalance extends Context.Service<
       instanceId: ProviderInstanceId,
       source: AuxiliarySource,
       apiKey: string,
-    ) => Effect.Effect<FinishCheck, ApiCreditExhausted>;
+    ) => Effect.Effect<FinishCheck, ApiCreditExhausted, Scope.Scope>;
     /** Meters every configured account's spend this cycle and applies or lifts its grant stop. */
     readonly meter: Effect.Effect<ReadonlyMap<ProviderInstanceId, ServerProviderApiCredit>>;
     /** Every Claude launch, plan accounts included, so spend goes to the account that made it. */
@@ -230,12 +232,24 @@ export const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const launches = yield* makeClaudeLaunchJournal.pipe(Effect.orDie);
   const changes = yield* Effect.acquireRelease(PubSub.unbounded<void>(), PubSub.shutdown);
+  // A reservation survives a crash. Only the process that owns the exact receipt can
+  // distinguish a running request from one that ended without reporting its usage.
+  const active = new Map<
+    ProviderInstanceId,
+    {
+      readonly id: number;
+      readonly cycleEnd: string;
+      readonly done: Deferred.Deferred<void>;
+    }
+  >();
   const snapshot = Effect.fn("ApiCreditBalance.snapshot")(function* (
     instanceId: ProviderInstanceId,
   ): Effect.fn.Return<ServerProviderApiCredit | undefined> {
-    const rows = yield* sql<BalanceRow & { with_tokens: number }>`
+    const rows = yield* sql<BalanceRow & { with_tokens: number; pending_id: number | null }>`
         SELECT b.*, (SELECT COUNT(*) FROM api_credit_check_usage c
-          WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NOT NULL) AS with_tokens
+          WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NOT NULL) AS with_tokens,
+          (SELECT c.check_id FROM api_credit_check_usage c
+           WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NULL LIMIT 1) AS pending_id
         FROM api_credit_balances b WHERE b.instance_id = ${instanceId}`.pipe(Effect.orDie);
     const row = rows[0];
     if (row === undefined) return undefined;
@@ -253,6 +267,9 @@ export const make = Effect.gen(function* () {
       yield* PubSub.publish(changes, undefined);
       return yield* snapshot(instanceId);
     }
+    const unpriced =
+      row.unpriced_checks -
+      (row.pending_id !== null && active.get(instanceId)?.id === row.pending_id ? 1 : 0);
     const grantStopOnly = row.grant_stopped_at !== null && row.balance_state === "available";
     const charged = row.charge_stopped_at !== null;
     const confirmed =
@@ -273,7 +290,7 @@ export const make = Effect.gen(function* () {
       cycleStart: row.cycle_start,
       cycleEnd: row.cycle_end,
       balanceState:
-        row.grant_stopped_at === null && !charged && row.unpriced_checks === 0
+        row.grant_stopped_at === null && !charged && unpriced === 0
           ? row.balance_state
           : "exhausted",
       checkedAt: row.checked_at,
@@ -282,7 +299,7 @@ export const make = Effect.gen(function* () {
       spendUsd: row.check_spend_usd,
       estimatedRemainingUsd: null,
       spendSource: "metered",
-      unpricedUsage: row.unpriced_checks > 0,
+      unpricedUsage: unpriced > 0,
       meteringStartedAt: row.metering_started_at,
       ...(row.grant_stopped_at === null ? {} : { grantStopped: true as const }),
       ...(charged ? { chargeStopped: true as const } : {}),
@@ -291,10 +308,10 @@ export const make = Effect.gen(function* () {
         : { unattested: true as const }),
       ...(charged
         ? { stopKind: "charge_reported" as const }
-        : row.unpriced_checks > 0
+        : unpriced > 0
           ? {
               stopKind:
-                row.with_tokens < row.unpriced_checks
+                row.with_tokens < unpriced
                   ? ("missing_usage" as const)
                   : ("pricing_unavailable" as const),
             }
@@ -603,6 +620,21 @@ export const make = Effect.gen(function* () {
     return result as ReadonlyMap<ProviderInstanceId, ServerProviderApiCredit>;
   });
   const meter = meterLock.withPermit(meterUnlocked());
+  const checkAdmission = Effect.fn("ApiCreditBalance.checkAdmission")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    // A producer can be interrupted as history is read. Capture its completion
+    // signal first, so even a receipt abandoned during the read forces a recheck.
+    const receipt = active.get(instanceId);
+    yield* meterUnlocked();
+    const balance = yield* snapshot(instanceId);
+    if (balance === undefined || balance.balanceState === "exhausted")
+      return yield* new ApiCreditExhausted({
+        instanceId,
+        reason: balance?.reason ?? "API credit is not configured or is exhausted.",
+      });
+    return receipt?.cycleEnd === balance.cycleEnd ? receipt.done : undefined;
+  }, meterLock.withPermit);
   const disable = Effect.fn("ApiCreditBalance.disable")(function* (instanceId: ProviderInstanceId) {
     yield* settings
       .updateProviderInstance((current) => {
@@ -646,20 +678,22 @@ export const make = Effect.gen(function* () {
   for (const row of locked) yield* disable(ProviderInstanceId.make(row.instance_id));
   return ApiCreditBalance.of({
     configure,
-    snapshot,
+    snapshot: Effect.fn("ApiCreditBalance.readSnapshot")((instanceId) =>
+      meterLock.withPermit(snapshot(instanceId)),
+    ),
     prepareBilling,
     confirmBilling,
     billingConfirmed,
     meter,
     launches,
     assertAvailable: Effect.fn("ApiCreditBalance.assertAvailable")(function* (instanceId) {
-      yield* meter;
-      const balance = yield* snapshot(instanceId);
-      if (balance === undefined || balance.balanceState === "exhausted")
-        return yield* new ApiCreditExhausted({
-          instanceId,
-          reason: balance?.reason ?? "API credit is not configured or is exhausted.",
-        });
+      // Never wait under the meter lock. A charge report or a second receipt can
+      // change admission while we wait, so check the settled balance each time.
+      for (;;) {
+        const done = yield* checkAdmission(instanceId);
+        if (!done) return;
+        yield* Deferred.await(done);
+      }
     }),
     recordFailure: Effect.fn("ApiCreditBalance.recordFailure")(
       function* (instanceId, driver, error) {
@@ -696,24 +730,52 @@ export const make = Effect.gen(function* () {
     }),
     beginCheck: Effect.fn("ApiCreditBalance.beginCheck")(function* (instanceId, source, apiKey) {
       const balance = (yield* meterUnlocked()).get(instanceId);
-      const finish =
-        balance && !balance.grantStopped && !balance.chargeStopped && apiKey.trim()
-          ? yield* checks.reserve(
+      // Scope exit covers interruption, timeouts and defects. Only an explicit
+      // pre-dispatch rejection may discard the durable receipt without tokens.
+      const { slot, reservation, release } = yield* Effect.acquireRelease(
+        Effect.gen(function* () {
+          const reservation =
+            balance && !balance.grantStopped && !balance.chargeStopped && apiKey.trim()
+              ? yield* checks.reserve(
+                  instanceId,
+                  source,
+                  balance.cycleEnd,
+                  yield* billingBinding(instanceId, apiKey),
+                )
+              : undefined;
+          if (!reservation || !balance)
+            return yield* new ApiCreditExhausted({
               instanceId,
-              source,
-              balance.cycleEnd,
-              yield* billingBinding(instanceId, apiKey),
-            )
-          : undefined;
-      if (!finish)
-        return yield* new ApiCreditExhausted({
-          instanceId,
-          reason:
-            balance?.reason ??
-            (balance?.unattested
-              ? BILLING_CONFIRMATION_REQUIRED
-              : "API usage is pending or credit is unavailable."),
-        });
+              reason:
+                balance?.reason ??
+                (balance?.unattested
+                  ? BILLING_CONFIRMATION_REQUIRED
+                  : "API usage is pending or credit is unavailable."),
+            });
+          const slot = {
+            id: reservation.id,
+            cycleEnd: balance.cycleEnd,
+            done: yield* Deferred.make<void>(),
+          };
+          active.set(instanceId, slot);
+          const release = Effect.gen(function* () {
+            if (active.get(instanceId) === slot) active.delete(instanceId);
+            if (yield* Deferred.succeed(slot.done, undefined))
+              yield* PubSub.publish(changes, undefined);
+          });
+          return { slot, reservation, release };
+        }),
+        (receipt) => receipt.release,
+      );
+      const finish: FinishCheck = (usage) =>
+        meterLock
+          .withPermit(
+            Effect.gen(function* () {
+              if (active.get(instanceId) !== slot) return;
+              yield* reservation.finish(usage).pipe(Effect.ensuring(release));
+            }),
+          )
+          .pipe(Effect.uninterruptible);
       return finish;
     }, meterLock.withPermit),
     changes: Stream.fromPubSub(changes),

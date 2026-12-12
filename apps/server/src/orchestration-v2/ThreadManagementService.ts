@@ -92,6 +92,7 @@ import * as Stream from "effect/Stream";
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -1095,6 +1096,17 @@ const make = Effect.gen(function* () {
     command.demandSourceRunId !== undefined ||
     (command.createdBy === "agent" && command.creationSource !== "provider");
 
+  const isBackgroundRun = (
+    thread: Pick<OrchestrationV2AppThread, "delegatedFrom" | "lineage">,
+    run: OrchestrationV2Run,
+    message: OrchestrationV2ConversationMessage | undefined,
+  ) =>
+    thread.delegatedFrom !== undefined ||
+    thread.lineage?.relationshipToParent === "subagent" ||
+    run.delegatedTaskId !== undefined ||
+    message?.scheduledTaskId !== undefined ||
+    (message?.createdBy === "agent" && message.creationSource !== "provider");
+
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
       case "thread.metadata.update":
@@ -1146,12 +1158,7 @@ const make = Effect.gen(function* () {
               const message = projection.messages.find(
                 (candidate) => candidate.id === run.userMessageId,
               );
-              const background =
-                projection.thread.delegatedFrom !== undefined ||
-                projection.thread.lineage?.relationshipToParent === "subagent" ||
-                run.delegatedTaskId !== undefined ||
-                message?.scheduledTaskId !== undefined ||
-                (message?.createdBy === "agent" && message.creationSource !== "provider");
+              const background = isBackgroundRun(projection.thread, run, message);
               return assertProviderInstanceEnabled({
                 projectId: projection.thread.projectId,
                 commandId: command.commandId,
@@ -1165,6 +1172,48 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const selectAutoRoute = Effect.fn("ThreadManagementService.selectAutoRoute")(function* (
+    destination: AutoQuotaRouting.QuotaDestinationRequest,
+    threadId: ThreadId,
+    selection: ModelSelection,
+  ) {
+    const binding = selection.quotaBinding;
+    if (!quotaRouting)
+      return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+        commandId: destination.requestId,
+        detail: "Auto cannot verify funding without the quota router.",
+      });
+    const autoRoute = yield* quotaRouting.select(destination).pipe(
+      Effect.tapError((cause) =>
+        isQuotaRouteUnavailable(cause)
+          ? Effect.void
+          : Effect.logWarning("Auto routing could not read the destination state", cause),
+      ),
+      Effect.mapError(
+        (cause) =>
+          new Orchestrator.OrchestratorAutoRouteUnavailableError({
+            commandId: destination.requestId,
+            detail: isQuotaRouteUnavailable(cause)
+              ? cause.message
+              : "Auto could not verify the destination state. Try again.",
+          }),
+      ),
+    );
+    if (
+      binding &&
+      (autoRoute.entitlement === null ||
+        binding.driver !== autoRoute.driver ||
+        !modelSelectionsEqual(selection, autoRoute.selection) ||
+        AutoQuotaRouting.linkedQuotaProof(destination.projectId, threadId, autoRoute) !==
+          binding.proof)
+    )
+      return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+        commandId: destination.requestId,
+        detail: "The accepted linked Auto profile no longer has the same verified allowance.",
+      });
+    return binding ? { ...autoRoute, linkedBinding: binding } : autoRoute;
+  });
+
   /** A thread created with its first message starts that turn as a fresh thread's own would. */
   const routeCreatedThread = Effect.fn("ThreadManagementService.routeCreatedThread")(function* (
     routing: AccountRouting.AccountRouting["Service"],
@@ -1175,11 +1224,6 @@ const make = Effect.gen(function* () {
     if (message === undefined || command.importedNativeThread !== undefined) return command;
     if (command.modelSelection.quotaAwareAuto === true) {
       if (yield* hasReceipt(command.commandId)) return command;
-      if (!quotaRouting)
-        return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
-          commandId: command.commandId,
-          detail: "Auto cannot verify funding without the quota router.",
-        });
       const selection = command.modelSelection;
       const binding = selection.quotaBinding;
       const scheduled = message.scheduledTaskId !== undefined;
@@ -1216,34 +1260,7 @@ const make = Effect.gen(function* () {
           (!provider.supportedRuntimeModes?.length ||
             provider.supportedRuntimeModes.includes(command.runtimeMode)),
       };
-      const autoRoute = yield* quotaRouting.select(destination).pipe(
-        Effect.tapError((cause) =>
-          isQuotaRouteUnavailable(cause)
-            ? Effect.void
-            : Effect.logWarning("Auto routing could not read the destination state", cause),
-        ),
-        Effect.mapError(
-          (cause) =>
-            new Orchestrator.OrchestratorAutoRouteUnavailableError({
-              commandId: command.commandId,
-              detail: isQuotaRouteUnavailable(cause)
-                ? cause.message
-                : "Auto could not verify the destination state. Try again.",
-            }),
-        ),
-      );
-      if (
-        binding &&
-        (autoRoute.entitlement === null ||
-          binding.driver !== autoRoute.driver ||
-          !modelSelectionsEqual(selection, autoRoute.selection) ||
-          AutoQuotaRouting.linkedQuotaProof(command.projectId, command.threadId, autoRoute) !==
-            binding.proof)
-      )
-        return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
-          commandId: command.commandId,
-          detail: "The accepted linked Auto profile no longer has the same verified allowance.",
-        });
+      const autoRoute = yield* selectAutoRoute(destination, command.threadId, selection);
       return {
         ...command,
         modelSelection: { ...autoRoute.selection, quotaAwareAuto: true },
@@ -1256,7 +1273,7 @@ const make = Effect.gen(function* () {
           )
             ? { degradedReason: "no-dissimilar-provider-available" as const }
             : {}),
-          autoRoute: binding ? { ...autoRoute, linkedBinding: binding } : autoRoute,
+          autoRoute,
         },
       };
     }
@@ -1555,39 +1572,7 @@ const make = Effect.gen(function* () {
               "Auto could not verify funding for this conversation. Retry to select a funded account.",
           });
         }
-        if (!quotaRouting)
-          return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
-            commandId: command.commandId,
-            detail: "Auto cannot verify funding without the quota router.",
-          });
-        const autoRoute = yield* quotaRouting.select(destination).pipe(
-          Effect.tapError((cause) =>
-            isQuotaRouteUnavailable(cause)
-              ? Effect.void
-              : Effect.logWarning("Auto routing could not read the destination state", cause),
-          ),
-          Effect.mapError(
-            (cause) =>
-              new Orchestrator.OrchestratorAutoRouteUnavailableError({
-                commandId: command.commandId,
-                detail: isQuotaRouteUnavailable(cause)
-                  ? cause.message
-                  : "Auto could not verify the destination state. Try again.",
-              }),
-          ),
-        );
-        if (
-          binding &&
-          (autoRoute.entitlement === null ||
-            binding.driver !== autoRoute.driver ||
-            !modelSelectionsEqual(selection, autoRoute.selection) ||
-            AutoQuotaRouting.linkedQuotaProof(projectId, input.threadId, autoRoute) !==
-              binding.proof)
-        )
-          return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
-            commandId: command.commandId,
-            detail: "The accepted linked Auto profile no longer has the same verified allowance.",
-          });
+        const autoRoute = yield* selectAutoRoute(destination, input.threadId, selection);
         return {
           ...command,
           modelSelection: autoRoute.selection,
@@ -1601,7 +1586,7 @@ const make = Effect.gen(function* () {
           )
             ? { degradedReason: "no-dissimilar-provider-available" as const }
             : {}),
-          autoRoute: binding ? { ...autoRoute, linkedBinding: binding } : autoRoute,
+          autoRoute,
         };
       }
       const fresh =
@@ -1795,6 +1780,88 @@ const make = Effect.gen(function* () {
     }
     const run = dispatchRouted(sent, recorder, requestedAtMs);
     if (!quotaRouting) return yield* run;
+    if (sent.type === "queue.resume" || sent.type === "queued-run.start") {
+      if (yield* hasReceipt(sent.commandId)) return yield* run;
+      const { runs } = yield* orchestrator.getThreadRecords(sent.threadId, ["runs"], {
+        runStatuses: ["queued"],
+        ...(sent.type === "queued-run.start" ? { runIds: [sent.runId] } : {}),
+      });
+      if (!runs.some((queued) => queued.queueNeedsAutoRoute)) return yield* run;
+      const { thread, messages } = yield* orchestrator.getThreadRecords(
+        sent.threadId,
+        ["messages"],
+        {
+          messageRoles: ["user"],
+          messageIds: runs.map((queued) => queued.userMessageId),
+        },
+      );
+      const queued =
+        sent.type === "queued-run.start"
+          ? runs.find((candidate) => candidate.id === sent.runId)
+          : queuedRunsInDeliveryOrder({ runs, messages })[0];
+      if (!queued?.queueNeedsAutoRoute) return yield* run;
+      const message = messages.find((entry) => entry.id === queued.userMessageId);
+      const background = isBackgroundRun(thread, queued, message);
+      const requested = queued.modelSelection;
+      const binding = requested.quotaBinding;
+      return yield* quotaRouting.withAdmission(
+        Effect.gen(function* () {
+          const decision = yield* selectAutoRoute(
+            {
+              requestId: sent.commandId,
+              requestedAtMs,
+              projectId: thread.projectId,
+              requesterThreadId: thread.id,
+              runtimeMode: thread.runtimeMode,
+              background,
+              ...(thread.worktreePath ? { cwd: thread.worktreePath } : {}),
+              ...(requested.options ? { requiredOptions: requested.options } : {}),
+              ...(binding
+                ? {
+                    linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, requested),
+                    ...(binding.role ? { role: binding.role } : {}),
+                  }
+                : {}),
+              workClass:
+                binding || thread.delegatedFrom || queued.delegatedTaskId
+                  ? "delegated"
+                  : message?.scheduledTaskId
+                    ? "scheduled"
+                    : "interactive",
+              accepts: (provider, profile) =>
+                (!binding ||
+                  (provider.driver === binding.driver &&
+                    modelSelectionsEqual(requested, profile))) &&
+                (!provider.supportedRuntimeModes?.length ||
+                  provider.supportedRuntimeModes.includes(thread.runtimeMode)),
+            },
+            thread.id,
+            requested,
+          );
+          yield* assertProviderInstanceEnabled({
+            commandId: sent.commandId,
+            projectId: thread.projectId,
+            instanceId: decision.selection.instanceId,
+            background,
+          });
+          return yield* dispatchRouted(
+            {
+              ...sent,
+              queuedAutoRoute: {
+                runId: queued.id,
+                requested,
+                projectId: thread.projectId,
+                worktreePath: thread.worktreePath,
+                runtimeMode: thread.runtimeMode,
+                decision,
+              },
+            },
+            recorder,
+            requestedAtMs,
+          );
+        }),
+      );
+    }
     if (sent.type === "thread.metadata.update" && sent.continuation !== undefined)
       return yield* quotaRouting.withAdmission(run);
     if (

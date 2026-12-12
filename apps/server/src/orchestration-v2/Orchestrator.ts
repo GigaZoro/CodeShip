@@ -20,7 +20,7 @@ import {
 import { isReadOnlyGuestShare, pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
-import { hasVendorExclusions, type ModelSelection } from "@t3tools/contracts/modelSelection";
+import { hasVendorExclusions, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   DELEGATED_REVIEW_ROUND_LIMIT,
   idleCompactionOf,
@@ -984,6 +984,8 @@ function dispatchKeepsAuto(
 }
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
+// Resume must match the whole selection that Auto checked, including the linked allowance.
+const queuedSelectionsEqual = Schema.toEquivalence(ModelSelection);
 
 /** Unfinished runs (including queued) or open requests block moving a thread to another project. */
 export function threadHasUnfinishedWork(records: {
@@ -21700,12 +21702,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
+        const proof = command.queuedAutoRoute;
+        let routedRun: OrchestrationV2Run | undefined;
+        if (proof || nextRun?.queueNeedsAutoRoute) {
+          // Auto selected outside the dispatch lock. An edit, reorder, pin or workspace
+          // change must leave the message held for a fresh selection.
+          if (
+            !proof ||
+            !nextRun?.queueNeedsAutoRoute ||
+            proof.runId !== nextRun.id ||
+            !queuedSelectionsEqual(proof.requested, nextRun.modelSelection) ||
+            proof.projectId !== projection.thread.projectId ||
+            proof.runtimeMode !== projection.thread.runtimeMode ||
+            proof.worktreePath !== projection.thread.worktreePath ||
+            proof.decision.selection.quotaAwareAuto === true
+          )
+            return yield* new OrchestratorAutoRouteUnavailableError({
+              commandId: command.commandId,
+              detail:
+                "Auto needs a fresh account check. Resume again or edit the queued message to choose an account.",
+            });
+          const { queueNeedsAutoRoute: _needsRoute, ...run } = nextRun;
+          routedRun = {
+            ...run,
+            autoRoute: proof.decision,
+            modelSelection: proof.decision.selection,
+            providerInstanceId: proof.decision.selection.instanceId,
+          };
+        }
         if (
           usageLimitHoldsQueue(
             projection,
             nextRun === undefined
               ? projection.thread.providerInstanceId
-              : queuedRunModelSelection(projection, nextRun).instanceId,
+              : queuedRunModelSelection(projection, routedRun ?? nextRun).instanceId,
           )
         ) {
           return yield* new OrchestratorDispatchError({
@@ -21743,7 +21773,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ]
             : undefined;
         const latestFailure = latestExecutedRun(projection.runs);
-        for (const run of queued) {
+        for (const stored of queued) {
+          const run = routedRun?.id === stored.id ? routedRun : stored;
           const position = sendNowOrder?.findIndex((other) => other.id === run.id);
           const unheld = releaseQueueByUser(run, latestFailure, draining);
           yield* emit(

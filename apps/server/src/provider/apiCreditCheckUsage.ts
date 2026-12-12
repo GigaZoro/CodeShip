@@ -93,7 +93,7 @@ export const makeApiCreditCheckUsage = Effect.gen(function* () {
                 Effect.asVoid,
                 Effect.orDie,
               );
-      return finish;
+      return { id: row.check_id, finish };
     },
     sql.withTransaction,
     Effect.orDie,

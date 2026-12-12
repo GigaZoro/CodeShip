@@ -5275,6 +5275,15 @@ export type OrchestrationV2ServerCommand =
   | (QueueResumeCommand & {
       /** Server-only: an agent must not clear a repository-cap hold by resuming the queue. */
       readonly respectRepoCapHold?: true;
+      /** Server admission chose this route for one queued selection in this workspace. */
+      readonly queuedAutoRoute?: {
+        readonly runId: RunId;
+        readonly requested: ModelSelection;
+        readonly projectId: ProjectId;
+        readonly worktreePath: string | null;
+        readonly runtimeMode: RuntimeMode;
+        readonly decision: AutoRouteDecision;
+      };
     })
   | (RuntimeRequestRespondCommand & {
       /** Server-only: an agent, not the person, answered. */

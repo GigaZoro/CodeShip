@@ -13221,6 +13221,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         for (const mode of [
           "edit-with-auto",
           "edit-unverified-auto",
+          "resume-unverified-auto",
+          "send-unverified-auto",
           "edit-manual-pin-same-model",
         ] as const) {
           const threadId = ThreadId.make(`runtime-layer-queued-edit-${mode}`);
@@ -13280,7 +13282,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             modelSelection:
               mode === "edit-with-auto"
                 ? { ...modelSelection, quotaAwareAuto: true }
-                : mode === "edit-unverified-auto"
+                : mode === "edit-unverified-auto" ||
+                    mode === "resume-unverified-auto" ||
+                    mode === "send-unverified-auto"
                   ? { ...reroutedSelection, quotaAwareAuto: true }
                   : reroutedSelection,
           });
@@ -13310,6 +13314,63 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           yield* orchestrator.resumeQueuedRuns;
           const after = yield* orchestrator.getThreadProjection(threadId);
           const started = after.runs.find((run) => run.id === queued.id)!;
+          if (mode === "resume-unverified-auto" || mode === "send-unverified-auto") {
+            assert.isTrue(started.queueNeedsAutoRoute);
+            const retry = {
+              ...(mode === "resume-unverified-auto"
+                ? { type: "queue.resume" as const }
+                : { type: "queued-run.start" as const, runId: queued.id }),
+              commandId: CommandId.make(`${threadId}:resume`),
+              threadId,
+              queuedAutoRoute: {
+                runId: queued.id,
+                requested: reroutedSelection,
+                projectId: after.thread.projectId,
+                runtimeMode: after.thread.runtimeMode,
+                worktreePath: process.cwd(),
+                decision: autoDecision,
+              },
+            };
+            for (const [index, change] of [
+              {
+                requested: {
+                  ...reroutedSelection,
+                  quotaAwareAuto: true,
+                  quotaBinding: { driver: autoRoute.driver, proof: "0123456789abcdef" },
+                },
+              },
+              { requested: modelSelection },
+              { runId: active.id },
+              { worktreePath: "/another/workspace" },
+            ].entries()) {
+              const stale = yield* orchestrator
+                .dispatch({
+                  ...retry,
+                  commandId: CommandId.make(`${threadId}:stale:${index}`),
+                  queuedAutoRoute: { ...retry.queuedAutoRoute, ...change },
+                })
+                .pipe(Effect.result);
+              assert.equal(
+                stale._tag === "Failure" ? stale.failure._tag : stale._tag,
+                "OrchestratorAutoRouteUnavailableError",
+                "A stale Auto approval must leave the queued message held",
+              );
+            }
+            assert.isTrue(
+              (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (run) => run.id === queued.id,
+              )?.queueHeld,
+            );
+            yield* orchestrator.dispatch(retry);
+            const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.id === queued.id,
+            )!;
+            assert.equal(resumed.status, "starting");
+            assert.deepEqual(resumed.autoRoute, autoDecision);
+            assert.deepEqual(resumed.modelSelection, modelSelection);
+            assert.isUndefined(resumed.queueNeedsAutoRoute);
+            continue;
+          }
           if (mode === "edit-unverified-auto") {
             assert.equal(started.status, "queued");
             assert.isTrue(started.queueHeld);

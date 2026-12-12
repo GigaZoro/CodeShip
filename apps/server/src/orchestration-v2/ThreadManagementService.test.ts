@@ -1061,6 +1061,9 @@ it.effect(
     const codexWork = ProviderInstanceId.make("codex_work");
     const codexSpare = ProviderInstanceId.make("codex_spare");
     const ranOn = { instanceId: codexSpare, model: "test", quotaAwareAuto: true };
+    const queuedId = RunId.make("run:thread-management:needs-auto-route");
+    const requested = { instanceId: codexSpare, model: "edited" };
+    let funded = true;
     const destinations: Array<string | undefined> = [];
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     const layerTest = layerDispatchChokepointTest(
@@ -1074,11 +1077,26 @@ it.effect(
         started: true,
         modelSelection: { ...ranOn, instanceId: codexWork },
         latestRunModelSelection: ranOn,
+        runs: () => [
+          {
+            id: queuedId,
+            status: "queued",
+            queueHeld: true,
+            queueNeedsAutoRoute: true,
+            modelSelection: requested,
+          },
+        ],
         autoRouteOwnerRunId: RunId.make("run:thread-management:started"),
         quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
           withAdmission: (effect) => effect,
           select: (input) => {
             destinations.push(input.cwd);
+            if (!funded)
+              return Effect.fail(
+                new AutoQuotaRouting.QuotaRouteUnavailable({
+                  message: "Auto cannot verify funding for any available account.",
+                }),
+              );
             return Effect.succeed({
               version: 1,
               selection: { instanceId: codexWork, model: "test" },
@@ -1169,6 +1187,34 @@ it.effect(
       expect(dispatched[2]).toMatchObject({
         continuationAutoRoute: { selection: { instanceId: codexWork } },
       });
+      for (const type of ["queue.resume", "queued-run.start"] as const) {
+        const request = {
+          commandId: CommandId.make(`retry:${type}`),
+          threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        };
+        yield* threads.dispatch(
+          type === "queue.resume" ? { type, ...request } : { type, ...request, runId: queuedId },
+        );
+        expect(dispatched.at(-1)).toMatchObject({
+          type,
+          queuedAutoRoute: {
+            runId: queuedId,
+            requested,
+            decision: { selection: { instanceId: codexWork, model: "test" } },
+          },
+        });
+      }
+      expect(destinations).toHaveLength(4);
+      funded = false;
+      const rejected = yield* threads
+        .dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("retry:unfunded"),
+          threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        })
+        .pipe(Effect.flip);
+      expect(rejected._tag).toBe("OrchestratorAutoRouteUnavailableError");
+      expect(dispatched).toHaveLength(5);
     }).pipe(Effect.provide(layerTest));
   },
 );

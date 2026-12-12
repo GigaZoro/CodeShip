@@ -18,6 +18,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
@@ -301,7 +302,7 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
       const metered = (yield* balance.meter).get(instanceId);
       expect(metered?.spendUsd).toBe(0.25);
       expect(metered?.unpricedUsage).toBe(false);
-      yield* balance.beginCheck(instanceId, "text_generation", "test-only-key");
+      yield* balance.beginCheck(instanceId, "text_generation", "test-only-key").pipe(Effect.scoped);
       yield* balance.assertAvailable(instanceId).pipe(Effect.flip);
       expect((yield* balance.meter).get(instanceId)?.stopKind).toBe("missing_usage");
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
@@ -334,9 +335,14 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
               })
               .pipe(Effect.forkScoped);
             yield* probe.started;
+            expect((yield* balance.meter).get(instanceId)?.stopKind).toBeUndefined();
+            const waiting = yield* balance
+              .assertAvailable(instanceId)
+              .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
             const interrupted = yield* Fiber.interrupt(fiber).pipe(Effect.forkScoped);
             yield* probe.exited;
             yield* Fiber.join(interrupted);
+            expect((yield* Fiber.join(waiting))._tag).toBe("Failure");
           }),
       ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
       yield* balance.assertAvailable(instanceId).pipe(Effect.flip);
@@ -472,6 +478,25 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
             claudeConfig.apiKey,
             claudeConfig.apiCreditCycleEnd,
           );
+          if (planRefused && creditsEnabled) {
+            const finish = yield* balance.beginCheck(
+              instanceId,
+              "text_generation",
+              claudeConfig.apiKey,
+            );
+            const useCredit = yield* ApiCreditBalance.resolveClaudeUseApiCredits({
+              instanceId,
+              settings: decodeClaudeSettings(claudeConfig),
+              model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+              planRefused,
+              apiCreditBalance: Option.some(balance),
+              getProviderSnapshot: Effect.succeed(snapshot(instanceId, usageAllowed)),
+            });
+            expect(useCredit, "A live request cannot move another turn onto a refused plan").toBe(
+              true,
+            );
+            yield* finish("not_sent");
+          }
           const attempt = withFakeClaudeEnv(
             {
               claudeConfig: { ...claudeConfig, apiCreditsEnabled: creditsEnabled },

@@ -1,6 +1,8 @@
 import { assert, it } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
@@ -179,6 +181,85 @@ it.effect("keeps the grant stop through successful calls until the cap or cycle 
       }),
     );
   }),
+);
+
+it.effect.each([
+  { source: "text_generation", price: 0.125, allowed: true },
+  { source: "credit_check", price: 9, allowed: false },
+] as const)(
+  "waits for a live $source receipt and checks the settled cost before admission",
+  ({ source, price, allowed }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(layerWithSpend(Effect.succeed(0), undefined, () => Effect.succeed([price]))),
+      );
+      yield* balance.configure(grantInstance, grantConfig);
+      yield* confirmTestBilling(balance, grantInstance, "receipt-key", grantConfig.cycleEnd);
+      const finish = yield* balance.beginCheck(grantInstance, source, "receipt-key");
+      const live = (yield* balance.meter).get(grantInstance);
+      assert.equal(live?.balanceState, "available");
+      assert.isFalse(live?.unpricedUsage);
+      assert.isUndefined(live?.grantStopped);
+      assert.isUndefined(live?.stopKind);
+      const restarted = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+      assert.equal((yield* restarted.snapshot(grantInstance))?.stopKind, "missing_usage");
+      yield* balance.beginCheck(grantInstance, source, "receipt-key").pipe(Effect.flip);
+      const waiting = yield* balance
+        .assertAvailable(grantInstance)
+        .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+      yield* balance.meter;
+      assert.isUndefined(waiting.pollUnsafe(), "Do not spend against an unsettled receipt");
+      yield* finish([
+        {
+          model: "example",
+          totals: {
+            uncachedInputTokens: 1,
+            cachedInputTokens: 0,
+            cacheCreationTokens: 0,
+            outputTokens: 1,
+            reasoningTokens: 0,
+          },
+        },
+      ]);
+      assert.equal((yield* Fiber.join(waiting))._tag, allowed ? "Success" : "Failure");
+      const settled = (yield* balance.meter).get(grantInstance);
+      assert.equal(settled?.spendUsd, price);
+      assert.equal(settled?.stopKind, allowed ? undefined : "grant_reached");
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("rechecks an interrupted receipt when it is abandoned during the spend read", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+    const started = yield* Deferred.make<void>();
+    const reading = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const spend = Effect.gen(function* () {
+      if (yield* Deferred.isDone(started)) {
+        yield* Deferred.succeed(reading, undefined);
+        yield* Deferred.await(resume);
+      }
+      return 0;
+    });
+    const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerWithSpend(spend)));
+    yield* balance.configure(grantInstance, grantConfig);
+    yield* confirmTestBilling(balance, grantInstance, "receipt-key", grantConfig.cycleEnd);
+    const request = yield* Effect.gen(function* () {
+      yield* balance.beginCheck(grantInstance, "text_generation", "receipt-key");
+      yield* Deferred.succeed(started, undefined);
+      return yield* Effect.never;
+    }).pipe(Effect.scoped, Effect.forkScoped);
+    yield* Deferred.await(started);
+    const admission = yield* balance
+      .assertAvailable(grantInstance)
+      .pipe(Effect.exit, Effect.forkScoped);
+    yield* Deferred.await(reading);
+    yield* Fiber.interrupt(request);
+    yield* Deferred.succeed(resume, undefined);
+    assert.equal((yield* Fiber.join(admission))._tag, "Failure");
+    assert.equal((yield* balance.snapshot(grantInstance))?.stopKind, "missing_usage");
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect(
