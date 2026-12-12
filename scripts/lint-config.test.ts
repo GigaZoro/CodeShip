@@ -1,6 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - Exercise the installed lint CLI from both working directories.
 // @test-input ../vite.config.ts
 // @test-input ../apps/server/vite.config.ts
+// @test-input ../apps/server/src/ws.ts
+// @test-input ../apps/server/src/persistence/Migrations/055_OrchestrationV2.ts
 // @test-input ../oxlint-plugin-t3code/**/*.ts
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -13,26 +15,36 @@ import { localVitePlusCommand } from "./check-changed-command.ts";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
 
-it.each([".", "apps/server"])("loads the workspace lint plugin from %s", (directory) => {
-  using folder = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "lint-config-"));
-  const source = NodePath.join(NodeFS.realpathSync(folder.path), "probe.ts");
-  NodeFS.writeFileSync(source, "export const probe = process.platform;\n");
-  const [command, args] = localVitePlusCommand(["lint", "--format=json", source]);
-  const result = NodeChildProcess.spawnSync(command, args, {
-    cwd: NodePath.join(root, directory),
-    encoding: "utf8",
-    timeout: 45_000,
-  });
-  expect(result.error).toBeUndefined();
-  expect(result.status, result.stderr || result.stdout).toBe(1);
-  expect(result.stdout, result.stderr).toContain("no-global-process-runtime");
-  const report: { diagnostics: ReadonlyArray<{ code: string; filename: string }> } = JSON.parse(
-    result.stdout,
-  );
-  expect(
-    report.diagnostics.map(({ code, filename }) => [code, NodePath.basename(filename)]),
-  ).toEqual([["t3code(no-global-process-runtime)", "probe.ts"]]);
-});
+it.each([".", "apps/server"])(
+  "applies the workspace plugin and path overrides from %s",
+  (directory) => {
+    using folder = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "lint-config-"));
+    const source = NodePath.join(NodeFS.realpathSync(folder.path), "probe.ts");
+    NodeFS.writeFileSync(source, "export const probe = process.platform;\n");
+    // Only the probe should fail. The other files need root-relative rule exceptions.
+    const [command, args] = localVitePlusCommand([
+      "lint",
+      "--format=json",
+      source,
+      NodePath.join(root, "apps/server/src/ws.ts"),
+      NodePath.join(root, "apps/server/src/persistence/Migrations/055_OrchestrationV2.ts"),
+    ]);
+    const result = NodeChildProcess.spawnSync(command, args, {
+      cwd: NodePath.join(root, directory),
+      encoding: "utf8",
+      timeout: 45_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr || result.stdout).toBe(1);
+    expect(result.stdout, result.stderr).toContain("no-global-process-runtime");
+    const report: { diagnostics: ReadonlyArray<{ code: string; filename: string }> } = JSON.parse(
+      result.stdout,
+    );
+    expect(
+      report.diagnostics.map(({ code, filename }) => [code, NodePath.basename(filename)]),
+    ).toEqual([["t3code(no-global-process-runtime)", "probe.ts"]]);
+  },
+);
 
 it("runs the scripts tests in CI when the local lint plugin changes", () => {
   const { outputs } = decide(["oxlint-plugin-t3code/index.ts"], readWorkspace(), false);

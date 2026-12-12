@@ -97,11 +97,11 @@ const packExecutableTargets = packExecutableTarget
 // The root config's `projects` route repo-root runs to package configs,
 // including this one. Inheriting them would make this config a container.
 const { projects: _rootTestProjects, ...baseTestConfig } = baseConfig.test ?? {};
-// Workspace cache configuration is invalid on a package config.
-const { run: _rootRunConfig, ...basePackageConfig } = baseConfig;
 
+// Let Vite+ discover workspace lint and format rules at the root. Copying them
+// here would make path patterns relative to apps/server.
 export default mergeConfig(
-  { ...basePackageConfig, test: baseTestConfig },
+  { resolve: baseConfig.resolve, test: baseTestConfig },
   defineConfig({
     run: {
       tasks: {
