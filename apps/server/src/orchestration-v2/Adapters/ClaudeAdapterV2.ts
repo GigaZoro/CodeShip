@@ -7856,7 +7856,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
         yield* assertApiCredit(yield* resolveTurnUseApiCredits(input.modelSelection.model));
-        yield* verifyClaudeModelSelection(input.modelSelection).pipe(
+        yield* verifyClaudeModelSelection(input.modelSelection, yield* loadModelCatalog).pipe(
           Effect.mapError(
             (cause) =>
               new ProviderAdapter.ProviderAdapterOpenSessionError({
@@ -17752,9 +17752,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
             wakeQuery?: ClaudeLiveQueryContext,
           ) {
-            modelCatalog = yield* loadModelCatalog;
             yield* assertApiCredit(yield* resolveTurnUseApiCredits(turnInput.modelSelection.model));
-            yield* verifyClaudeModelSelection(turnInput.modelSelection).pipe(
+            modelCatalog = yield* loadModelCatalog;
+            yield* verifyClaudeModelSelection(turnInput.modelSelection, modelCatalog).pipe(
               Effect.mapError(
                 (cause) =>
                   new ProviderAdapter.ProviderAdapterTurnStartError({

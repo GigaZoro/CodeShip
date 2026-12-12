@@ -11532,6 +11532,87 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect.each(["openSession", "startTurn"] as const)(
+    "checks downloaded effort levels at %s",
+    (operation) =>
+      Effect.gen(function* () {
+        const catalog = yield* Ref.make(BUNDLED_CLAUDE_MODEL_CATALOG);
+        const harness = yield* makeWakeHarnessWithOptions({ modelCatalog: Ref.get(catalog) });
+        const model = "claude-opus-5-5";
+        const selection = (value: string) => ({
+          model,
+          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          options: [{ id: "effort", value }],
+        });
+        yield* Ref.set(catalog, {
+          models: BUNDLED_CLAUDE_MODEL_CATALOG.models.map((entry) =>
+            entry.model.slug !== model
+              ? entry
+              : {
+                  ...entry,
+                  model: {
+                    ...entry.model,
+                    capabilities: {
+                      ...entry.model.capabilities,
+                      optionDescriptors: [
+                        {
+                          id: "effort",
+                          label: "Reasoning",
+                          type: "select" as const,
+                          options: [{ id: "extreme", label: "Extreme", isDefault: true }],
+                        },
+                      ],
+                    },
+                  },
+                  runtime: { ...entry.runtime, effortMap: { extreme: "high" } },
+                },
+          ),
+        });
+        const now = yield* DateTime.now;
+        const request = (value: string) =>
+          operation === "openSession"
+            ? harness.adapter
+                .openSession({
+                  threadId: harness.threadId,
+                  providerSessionId: ProviderSessionId.make("catalog-session-" + value),
+                  modelSelection: selection(value),
+                  runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+                })
+                .pipe(Effect.asVoid)
+            : harness.runtime
+                .startTurn(
+                  makeClaudeTestTurnInput({
+                    threadId: harness.threadId,
+                    providerThread: harness.providerThread,
+                    now,
+                    attemptId: RunAttemptId.make("catalog-turn-" + value),
+                    text: "Check the manifest.",
+                    attachments: [],
+                    modelSelection: selection(value),
+                  }),
+                )
+                .pipe(Effect.asVoid);
+        const refused = yield* Effect.flip(request("invalid-level"));
+        assert.deepInclude(makeProviderFailure({ cause: refused }), {
+          code: "option_not_supported",
+          catalogAdvertised: false,
+        });
+        assert.lengthOf(harness.offeredMessages, 0);
+        yield* request("extreme");
+        if (operation === "startTurn") assert.equal(harness.getOpenedOptions()?.effort, "high");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("sends the model id Claude Code reported for the selected catalog model", () =>
     Effect.scoped(
       Effect.gen(function* () {

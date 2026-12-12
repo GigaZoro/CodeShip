@@ -413,7 +413,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
 
   it.effect("Neon ACP session that rejects xhigh or fails to apply it receives zero prompts", () =>
     Effect.gen(function* () {
-      for (const mode of ["rejected", "not_applied"] as const) {
+      for (const mode of ["rejected", "not_applied", "non_select"] as const) {
         const transcript: Array<TranscriptEntry> = [];
         const instanceId = ProviderInstanceId.make(`antigravity_${mode}`);
         const adapter = yield* makeAcpAdapterV2({
@@ -435,21 +435,29 @@ describe("AB#7416 pre-send model and effort verification", () => {
                       currentValue: "gemini-4-neon",
                       options: [{ value: "gemini-4-neon", name: "Neon" }],
                     },
-                    {
-                      id: "thought_level",
-                      name: "Thinking",
-                      category: "thought_level",
-                      type: "select",
-                      currentValue: "high",
-                      options: [
-                        { value: "high", name: "High" },
-                        { value: "xhigh", name: "Extra High" },
-                      ],
-                    },
+                    mode === "non_select"
+                      ? {
+                          id: "thought_level",
+                          name: "Thinking",
+                          category: "thought_level",
+                          type: "boolean",
+                          currentValue: false,
+                        }
+                      : {
+                          id: "thought_level",
+                          name: "Thinking",
+                          category: "thought_level",
+                          type: "select",
+                          currentValue: "high",
+                          options: [
+                            { value: "high", name: "High" },
+                            { value: "xhigh", name: "Extra High" },
+                          ],
+                        },
                   ],
                   onSetConfigOption: (configId, value, current) => {
                     if (configId === "thought_level" && value === "xhigh") {
-                      if (mode === "rejected") {
+                      if (mode !== "not_applied") {
                         return Effect.fail(
                           EffectAcpErrors.AcpRequestError.invalidParams(
                             "xhigh disabled on account",
@@ -488,7 +496,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
         }
         const failure = makeProviderFailure({ cause: exit.cause });
         assert.equal(failure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
-        assert.strictEqual(failure.catalogAdvertised, true);
+        assert.strictEqual(failure.catalogAdvertised, mode === "non_select" ? undefined : true);
         assert.isTrue(isConfirmedPreSendOptionOrModelRejection(exit.cause));
         assert.equal(transcript.filter((e) => e.method === "session/prompt").length, 0);
       }
@@ -1150,6 +1158,33 @@ describe("AB#7416 pre-send model and effort verification", () => {
         assert.equal(emptyOptsFailure.code, "prompt_not_sent");
         assert.equal(emptyOptsFailure.detail, "AcpCatalogUnavailableError");
         assert.isUndefined(emptyOptsFailure.catalogAdvertised);
+
+        const lateEmpty = yield* makeAcpAdapterV2({
+          instanceId: emptyOptsId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            modelOptionArrivesLate: true,
+            makeRuntime: () =>
+              Effect.succeed(makeFakeAcpRuntime({ transcript: [], initialOptions: [] })),
+          },
+        });
+        const missing = yield* Effect.flip(
+          lateEmpty.openSession({
+            threadId: ThreadId.make("thread-late-empty"),
+            providerSessionId: ProviderSessionId.make("ps-late-empty"),
+            modelSelection: {
+              instanceId: emptyOptsId,
+              model: "default",
+              options: [{ id: "thought_level", value: "xhigh" }],
+            },
+            runtimePolicy,
+          }),
+        );
+        const lateFailure = makeProviderFailure({ cause: missing });
+        assert.equal(lateFailure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
+        assert.isUndefined(lateFailure.catalogAdvertised);
 
         // 3. Non-empty witness catalog excluding requested model -> AcpModelSelectionError with modelScope
         const witnessId = ProviderInstanceId.make("acp_witness_catalog");
