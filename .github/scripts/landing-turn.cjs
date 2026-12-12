@@ -1992,6 +1992,14 @@ const SQLITE_CANTOPEN = 14;
 // Node exits on these without running `finally`.
 const STOP_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
 
+function reraiseStop(stopSignal) {
+  try {
+    process.kill(process.pid, stopSignal);
+  } catch {
+    process.exit(stopSignal === "SIGHUP" ? 129 : stopSignal === "SIGINT" ? 130 : 143);
+  }
+}
+
 function warnLanding(what, error) {
   const [reason] = String(error?.message ?? error).split("\n");
   process.stderr.write(`landing: could not ${what}: ${reason}\n`);
@@ -2921,11 +2929,7 @@ async function runInCheckoutSlot(slot, commit, run, { signal } = {}) {
       } finally {
         slot.release({ force: true });
       }
-      try {
-        process.kill(process.pid, stopSignal);
-      } catch {
-        process.exit(stopSignal === "SIGHUP" ? 129 : stopSignal === "SIGINT" ? 130 : 143);
-      }
+      reraiseStop(stopSignal);
     })();
   }
   const waitIfStopping = () => (stopping ? new Promise(() => {}) : Promise.resolve());
@@ -3305,11 +3309,7 @@ function acquireWorktreeLock({
   function onStopSignal(stopSignal) {
     release();
     if (process.listenerCount(stopSignal) === 0) {
-      try {
-        process.kill(process.pid, stopSignal);
-      } catch {
-        process.exit(stopSignal === "SIGHUP" ? 129 : stopSignal === "SIGINT" ? 130 : 143);
-      }
+      reraiseStop(stopSignal);
     }
   }
   for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStopSignal);
@@ -6148,11 +6148,7 @@ async function landRemote({
             await cleanupOnce();
           } finally {
             worktreeLock.release();
-            try {
-              process.kill(process.pid, stopSignal);
-            } catch {
-              process.exit(stopSignal === "SIGHUP" ? 129 : stopSignal === "SIGINT" ? 130 : 143);
-            }
+            reraiseStop(stopSignal);
           }
         })();
       }
@@ -6391,9 +6387,9 @@ function parseLandArgs(command, rest) {
 function relaunchLanding(cwd, args, env) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [__filename, ...args], { cwd, stdio: "inherit", env });
-    let stopped = false;
+    let forwardedSignal;
     const forward = (stopSignal) => {
-      stopped = true;
+      forwardedSignal ??= stopSignal;
       child.kill(stopSignal);
     };
     const stopForwarding = () => {
@@ -6402,11 +6398,13 @@ function relaunchLanding(cwd, args, env) {
     for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, forward);
     child.on("error", (error) => {
       stopForwarding();
+      if (forwardedSignal) return reraiseStop(forwardedSignal);
       reject(error);
     });
     child.on("exit", (status, signal) => {
       stopForwarding();
-      resolve({ status, signal, stopped });
+      if (forwardedSignal) return reraiseStop(forwardedSignal);
+      resolve({ status, signal });
     });
   });
 }
@@ -6546,7 +6544,7 @@ async function main(
           { ...process.env, [RECORD_ENV]: carry },
         );
         if (relaunch.status !== null && relaunch.status !== undefined) terminalOutcome?.("rebased");
-        if (relaunch.status === 0 || relaunch.signal || relaunch.stopped) staysForWork = false;
+        if (relaunch.status === 0 || relaunch.signal) staysForWork = false;
         return relaunch.status ?? 1;
       }
       terminalOutcome?.(result.status);

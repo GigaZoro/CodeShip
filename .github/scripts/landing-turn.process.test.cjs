@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawn } = require("node:child_process");
+const { once } = require("node:events");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
@@ -19,13 +20,83 @@ const {
 } = require("./landing-turn.cjs");
 const { probeProcess } = require("../../packages/shared/src/processProbe.ts");
 const { isWindowsHost } = require("../../packages/shared/src/testing/hostPlatform.ts");
-const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { setup, copyLanderScripts } = require("./landing-turn.repo.testkit.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
+const { holdProcessGroup, ownProcessGroup } = require("../../packages/shared/src/processGroup.ts");
 const {
   LANDING_UPDATES,
   logTransactions,
   landingTransaction,
 } = require("./landing-turn.records.testkit.cjs");
 const { signalServer, stderrOf, running } = require("./landing-turn.signals.testkit.cjs");
+
+test(
+  "the real CLI leaves a stopped direct or rebased check to the command runner",
+  POSIX_ONLY,
+  async () => {
+    const { root, git, clone, commit } = setup();
+    let group;
+    const signals = await signalServer(root, () => {
+      group.signal("SIGTERM");
+    });
+    try {
+      const seed = path.join(root, "seed");
+      copyLanderScripts(seed);
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "landing scripts");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+      const rebased = clone("rebased");
+      commit(rebased, "change.txt");
+      commit(seed, "advance.txt");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+      const direct = clone("direct");
+      commit(direct, "direct.txt");
+      const reports = path.join(root, "reports");
+      fs.writeFileSync(path.join(root, "t3"), '#!/bin/sh\ncat >> "$REPORTS"\n', { mode: 0o755 });
+      fs.writeFileSync(
+        path.join(root, "vp"),
+        '#!/bin/sh\nif [ "$1 $2" = "run check:changed" ]; then ' +
+          signals.command("checking") +
+          "; fi\n",
+        { mode: 0o755 },
+      );
+      for (const cwd of [direct, rebased]) {
+        fs.writeFileSync(reports, "");
+        const command = {
+          command: process.execPath,
+          args: [".github/scripts/landing-turn.cjs", "land", "--local"],
+          cwd,
+          env: { ...process.env, PATH: root + ":" + process.env.PATH, REPORTS: reports },
+        };
+        const held = holdProcessGroup(command, { fd: 3 });
+        const launch = held ?? command;
+        const child = spawn(launch.command, launch.args, {
+          cwd,
+          detached: true,
+          stdio: held ? ["ignore", "ignore", "ignore", "pipe"] : "ignore",
+          env: command.env,
+        });
+        group = ownProcessGroup(child, held ? 3 : undefined);
+        const deadline = setTimeout(() => group.signal("SIGKILL"), 60000);
+        try {
+          const [code, signal] = await once(child, "exit");
+          assert.deepEqual(
+            { code, signal, reports: fs.readFileSync(reports, "utf8") },
+            { code: null, signal: "SIGTERM", reports: "" },
+            path.basename(cwd),
+          );
+        } finally {
+          clearTimeout(deadline);
+          group.release();
+        }
+      }
+      assert.equal(git(rebased, "rev-parse", "HEAD~1"), git(seed, "rev-parse", "HEAD"));
+    } finally {
+      await signals.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 /** Writes the scripts `files` maps to their lines into `root`, beside forever.js; returns the command running check.js. */
 function writeScripts(root, files) {
