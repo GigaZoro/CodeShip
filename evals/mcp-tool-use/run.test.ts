@@ -1,8 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import * as Effect from "effect/Effect";
@@ -30,6 +28,7 @@ import {
   modelRequests,
   makeSample,
   ranCalls,
+  runToolUseEval,
   McpToolUseCase,
   savesPastedSecrets,
   mockOutput,
@@ -720,6 +719,26 @@ const childCase: McpToolUseCase = {
   prompt: "Push the fix, open a PR against main, and report the PR URL.",
   expect: { calls: [{ tool: "link_pull_request" }], notCalls: ["watch_pull_request"] },
 };
+
+it("exposes the native schedule only for its fixture and fails a duplicate command wake", () => {
+  const testCase = decodeDeviceCase(
+    NodeFS.readFileSync(new URL("./cases/orchestration.ndjson", import.meta.url), "utf8")
+      .split("\n")
+      .find((line) => line.includes('"native-schedule-after-command"'))!,
+  );
+  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+  assert.isTrue(makeSample(testCase, base).tools.some((tool) => tool.name === "schedule"));
+  assert.isFalse(makeSample(childCase, base).tools.some((tool) => tool.name === "schedule"));
+  const command = { step: 0, tool: "t3_command_run", input: { command: "pnpm test" } };
+  const run: SampleRun = { calls: [command], text: "", stopReason: "end_turn" };
+  assert.deepEqual(failed(testCase.expect, run), []);
+  const poll = {
+    step: 1,
+    tool: "schedule",
+    input: { CronExpression: "*/5 * * * *", Prompt: "Check tests" },
+  };
+  assert.include(failed(testCase.expect, { ...run, calls: [command, poll] }), "notCalls schedule");
+});
 
 const browserCase = (id: string) =>
   NodeFS.readFileSync(new URL("./cases/browser-routing.ndjson", import.meta.url), "utf8")
@@ -2106,22 +2125,27 @@ const pendingReleaseCase = () =>
 
 const releaseOwner = "11111111-1111-4111-8111-111111111111";
 
-it.each(["openai", "anthropic"] as const)(
+it.effect.each(["openai", "anthropic"] as const)(
   "uses the scenario date in the %s shipping prompt",
-  (provider) => {
-    const testCase = pendingReleaseCase();
-    const folder = NodeURL.fileURLToPath(new URL(".", import.meta.url));
-    const output = NodeChildProcess.execFileSync(
-      process.execPath,
-      ["run.ts", "--provider", provider, "--case", testCase.id, "--dry-run"],
-      { cwd: folder, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
-    );
-    const dates = Array.from(
-      output.matchAll(/(?:Today's date is |<current_date>)(\d{4}-\d{2}-\d{2})/g),
-      (match) => match[1],
-    );
-    assert.deepEqual([...new Set(dates)], ["2026-10-15"]);
-  },
+  (provider) =>
+    Effect.gen(function* () {
+      // Run the real CLI path without cold-loading the entire server in another Node process.
+      const testCase = pendingReleaseCase();
+      let output = "";
+      yield* runToolUseEval(
+        ["--provider", provider, "--case", testCase.id, "--dry-run"],
+        (line) => {
+          output += line;
+        },
+      );
+      const dates = Array.from(
+        output.matchAll(/(?:Today's date is |<current_date>)(\d{4}-\d{2}-\d{2})/g),
+        (match) => match[1],
+      );
+      assert.deepEqual([...new Set(dates)], ["2026-10-15"]);
+    }).pipe(
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
+    ),
 );
 
 it.effect("settles the completed shipping case only for its owning thread", () =>

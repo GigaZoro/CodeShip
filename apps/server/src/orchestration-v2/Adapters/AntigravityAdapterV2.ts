@@ -407,6 +407,7 @@ export function makeAntigravityAcpAdapterFlavor(
       // or cron is governed strictly by its bounded deadline plus one idle timeout.
       const waitForIdleStall = Effect.fn("AntigravityAdapterV2.waitForIdleStall")(function* (
         pendingTimer: Effect.Effect<number | undefined> | undefined,
+        deferIdleUntil: ((deadline: number) => void) | undefined,
       ) {
         while (true) {
           const gate = progressChanged;
@@ -418,9 +419,10 @@ export function makeAntigravityAcpAdapterFlavor(
           let silent = yield* silentFor(gate, idleTimeout);
           while (silent) {
             const deadline = pendingTimer === undefined ? undefined : yield* pendingTimer;
-            if (deadline === undefined) break;
+            if (deadline === undefined || progressEpoch !== epoch) break;
             const remainingMs = deadline + idleTimeoutMs - (yield* Clock.currentTimeMillis);
             if (remainingMs <= 0) break;
+            deferIdleUntil?.(deadline);
             yield* Effect.logInfo("orchestration-v2.antigravity-prompt-waiting-on-timer", {
               remainingMs,
             });
@@ -507,9 +509,18 @@ export function makeAntigravityAcpAdapterFlavor(
           }
           userCancelled = false;
           stallAborting = undefined;
+          const released = promptOptions?.released;
+          const superseded = () =>
+            (released !== undefined && Deferred.isDoneUnsafe(released)) ||
+            (activeSessionId !== undefined &&
+              promptOptions?.isCurrent?.(activeSessionId) === false);
           let accumulatedUsage: EffectAcpSchema.Usage | undefined;
           let priorAttemptMadeProgress = false;
           for (let attempt = 0; attempt <= ANTIGRAVITY_PROMPT_STALL_MAX_RETRIES; attempt += 1) {
+            if (attempt > 0) {
+              if (superseded()) return { stopReason: "cancelled" as const };
+              promptOptions?.deferIdleUntil?.(yield* Clock.currentTimeMillis);
+            }
             reads.reset();
             activeForegroundTools.clear();
             attemptMadeProgress = false;
@@ -528,15 +539,18 @@ export function makeAntigravityAcpAdapterFlavor(
                 : yield* watchAntigravityPromptLog(profileDirectory, activeSessionId, {
                     referenceTime: () => lastProgressAtMs,
                   });
+            // A retry must release the same serialization permit on supersession. Reusing
+            // the one-shot dispatch signal cannot acknowledge a different operation.
             const promptFiber = yield* runtime
-              .prompt(attemptPayload, attempt === 0 ? promptOptions : undefined)
+              .prompt(attemptPayload, promptOptions)
               .pipe(Effect.forkIn(scope));
             let answeredAtStall = false;
             // The log read below is async; anything that arrives during it resumes the wait.
             while (true) {
-              const watchdogFiber = yield* waitForIdleStall(promptLog?.pendingTimer).pipe(
-                Effect.forkIn(scope),
-              );
+              const idle = waitForIdleStall(promptLog?.pendingTimer, promptOptions?.deferIdleUntil);
+              const watchdogFiber = yield* (
+                released === undefined ? idle : Effect.raceFirst(idle, Deferred.await(released))
+              ).pipe(Effect.forkIn(scope));
               const outcome = yield* Effect.raceFirst(
                 Fiber.await(promptFiber).pipe(
                   Effect.map((exit) => ({ _tag: "prompt" as const, exit })),
@@ -562,8 +576,9 @@ export function makeAntigravityAcpAdapterFlavor(
                 };
               }
               const stallEpoch = progressEpoch;
-              answeredAtStall = promptLog !== undefined && (yield* promptLog.answered);
-              if (userCancelled) {
+              answeredAtStall =
+                !superseded() && promptLog !== undefined && (yield* promptLog.answered);
+              if (userCancelled || superseded()) {
                 const promptExit = yield* Fiber.await(promptFiber);
                 if (Exit.isFailure(promptExit)) {
                   return yield* Effect.failCause(promptExit.cause);
@@ -584,6 +599,7 @@ export function makeAntigravityAcpAdapterFlavor(
             if (answeredAtStall) {
               // Cancelling would wait on an agent that ignores it and fail the answered turn.
               retiredAfterAnswer = true;
+              yield* promptOptions?.onRetire ?? Effect.void;
               yield* Effect.logWarning("orchestration-v2.antigravity-prompt-stalled-after-answer", {
                 idleTimeoutMs,
                 attempt: attempt + 1,

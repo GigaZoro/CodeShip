@@ -133,6 +133,12 @@ export const AcpOutgoingQueued = Context.Reference<Deferred.Deferred<void> | und
   { defaultValue: () => undefined },
 );
 
+/** Final request authorization, evaluated in the same synchronous step as queue insertion. */
+export const AcpOutgoingAllowed = Context.Reference<(() => boolean) | undefined>(
+  "effect-acp/protocol/AcpOutgoingAllowed",
+  { defaultValue: () => undefined },
+);
+
 export interface AcpPatchedProtocol {
   readonly clientProtocol: RpcClient.Protocol["Service"];
   readonly serverProtocol: RpcServer.Protocol["Service"];
@@ -436,17 +442,25 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       if (options.testHooks?.onOutgoingWriteAdmitted !== undefined) {
         yield* options.testHooks.onOutgoingWriteAdmitted();
       }
-      yield* Queue.offer(outgoing, {
-        payload: encoded,
-        ...(acknowledgement === undefined ? {} : { acknowledgement }),
-      }).pipe(
-        Effect.mapError(
-          (cause) =>
+      const allowed = message._tag === "Request" ? yield* AcpOutgoingAllowed : undefined;
+      // The output queue is unbounded. No fiber may run between the last owner check
+      // and this offer, even when encoding or the write-admission hook suspended.
+      yield* Effect.suspend(() => {
+        if (allowed !== undefined && !allowed()) {
+          return Effect.fail(
             new AcpError.AcpTransportError({
-              detail: "Failed to queue an outgoing ACP message",
-              cause,
+              detail: "The outgoing ACP request no longer owns its target.",
+              cause: undefined,
             }),
-        ),
+          );
+        }
+        return Effect.succeed(
+          Queue.offerUnsafe(outgoing, {
+            payload: encoded,
+            ...(acknowledgement === undefined ? {} : { acknowledgement }),
+          }),
+        );
+      }).pipe(
         Effect.filterOrFail(
           (accepted) => accepted,
           () =>

@@ -1160,6 +1160,39 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
   );
 
   it.effect(
+    "revokes a prepared request before the final queue offer without closing the writer",
+    () =>
+      Effect.gen(function* () {
+        const { stdio, output } = yield* makeInMemoryStdio();
+        let allowed = true;
+        const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+          stdio,
+          serverRequestMethods: new Set(),
+          testHooks: {
+            onOutgoingWriteAdmitted: () =>
+              Effect.sync(() => {
+                allowed = false;
+              }),
+          },
+        });
+        const send = yield* transport.request("session/steer", { sessionId: "old" }).pipe(
+          Effect.provideService(AcpProtocol.AcpOutgoingAllowed, () => allowed),
+          Effect.forkScoped,
+        );
+        yield* TestClock.adjust("1 second");
+        yield* transport.notify("session/cancel", { sessionId: "live" });
+        const next = yield* Queue.take(output);
+        assert.deepEqual(yield* decodeSessionCancelNotification(next), {
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: "live" },
+        });
+        const exit = yield* Fiber.await(send);
+        assert.isTrue(Exit.isFailure(exit));
+      }),
+  );
+
+  it.effect(
     "atomically rejects an admitted response when the writer closes before queue offer",
     () =>
       Effect.gen(function* () {

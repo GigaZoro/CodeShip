@@ -53,7 +53,7 @@ describe("buildRuntimeInstructions", () => {
     );
     assert.include(
       instructions,
-      "For PR waits, no sleep, loops, gh --watch, Monitor or ScheduleWakeup.",
+      "For PR waits, no sleep, loops, gh --watch, Monitor, ScheduleWakeup or the native schedule tool.",
     );
     assert.include(instructions, "call unwatch_pull_request");
   });

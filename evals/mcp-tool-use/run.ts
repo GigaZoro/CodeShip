@@ -761,6 +761,17 @@ const t3ContextReport = (model: Model) => {
 
 const stringProperty = (description: string) => ({ type: "string", description });
 const NATIVE_SCHEMAS: Readonly<Record<string, Omit<ApiTool, "name">>> = {
+  schedule: {
+    description: "Run a prompt at times specified by a cron expression.",
+    input_schema: {
+      type: "object",
+      properties: {
+        CronExpression: stringProperty("When to run"),
+        Prompt: stringProperty("The prompt to run"),
+      },
+      required: ["CronExpression", "Prompt"],
+    },
+  },
   WebFetch: {
     description: "Fetches content from a URL and answers the prompt about it.",
     input_schema: {
@@ -1159,7 +1170,11 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
   return {
     testCase,
     base,
-    tools: [...base.nativeTools],
+    // Offer the ACP timer only in cases that explicitly simulate this native capability.
+    tools:
+      testCase.setup.mocks?.schedule !== undefined && !hasTool(base.nativeTools, "schedule")
+        ? [...base.nativeTools, { name: "schedule", ...NATIVE_SCHEMAS.schedule }]
+        : [...base.nativeTools],
     repo: testCase.setup.world?.repo ?? "acme/app",
     shell,
     shellUsage: emptyUsage(),
@@ -4114,8 +4129,12 @@ const decodeBaselineRow = Schema.decodeUnknownEffect(
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const string = { type: "string" } as const;
 
-const main = Effect.gen(function* () {
+export const runToolUseEval = Effect.fn("runToolUseEval")(function* (
+  args?: string[],
+  writeDryRun: (line: string) => void = (line) => process.stdout.write(line),
+) {
   const { values } = parseCommandLine({
+    ...(args === undefined ? {} : { args }),
     options: {
       model: string,
       provider: string,
@@ -4373,7 +4392,7 @@ const main = Effect.gen(function* () {
       const body = sample.base.codex
         ? codexRequest(sample, codexMessages(messages))
         : requestBody(sample, effort, messages);
-      process.stdout.write(`${yield* encodeJson(body)}\n`);
+      writeDryRun(`${yield* encodeJson(body)}\n`);
     }
     return;
   }
@@ -4518,7 +4537,7 @@ const main = Effect.gen(function* () {
 });
 
 if (import.meta.main) {
-  main.pipe(
+  runToolUseEval().pipe(
     Effect.provide(
       Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer, FetchHttpClient.layer),
     ),

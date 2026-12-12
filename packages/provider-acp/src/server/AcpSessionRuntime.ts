@@ -1150,6 +1150,14 @@ export class AcpSessionRuntime extends Context.Service<
       options?: {
         readonly dispatched?: Deferred.Deferred<void>;
         readonly released?: Deferred.Deferred<void>;
+        /** Revalidate the operation, turn and physical session after each admission wait. */
+        readonly isCurrent?: (sessionId: string) => boolean;
+        /** Claim before forking. Only the output queue completes the handoff signal. */
+        readonly onAdmit?: (queued: Deferred.Deferred<void>) => void;
+        /** A verified native wait or retry sets the earliest start of the idle interval. */
+        readonly deferIdleUntil?: (epochMillis: number) => void;
+        /** A retiring wrapper invalidates its generation before closing its process scope. */
+        readonly onRetire?: Effect.Effect<void>;
       },
     ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
     readonly cancel: Effect.Effect<void, EffectAcpErrors.AcpError>;
@@ -1222,7 +1230,7 @@ interface EnsureActiveAssistantSegmentResult {
 interface AcpActivePrompt {
   readonly fiber: Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
   readonly completed: Deferred.Deferred<void>;
-  /** Settles once the prompt is queued to the agent, or its call has ended without that. */
+  /** Only output queue acceptance settles this. A failed call leaves it pending. */
   readonly queued: Deferred.Deferred<void>;
 }
 
@@ -2970,6 +2978,14 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             promptDispatchSemaphore.withPermit(
               Effect.gen(function* () {
                 const started = yield* getStartedState;
+                const allowed = () => promptOptions?.isCurrent?.(started.sessionId) ?? true;
+                const retired = () =>
+                  new EffectAcpErrors.AcpTransportError({
+                    method: "session/prompt",
+                    detail: "The prompt no longer owns the active ACP session.",
+                    cause: undefined,
+                  });
+                if (!allowed()) return yield* retired();
                 yield* closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef });
                 yield* Ref.set(assistantUpdatesOpenRef, true);
                 const requestPayload = {
@@ -2978,14 +2994,17 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                 } satisfies EffectAcpSchema.PromptRequest;
                 const completed = yield* Deferred.make<void>();
                 const queued = yield* Deferred.make<void>();
+                // Check and claim synchronously. The fork can run before we publish dispatched.
+                if (!allowed()) return yield* retired();
+                promptOptions?.onAdmit?.(queued);
                 const fiber = yield* runLoggedRequest(
                   "session/prompt",
                   requestPayload,
                   acp.agent
                     .prompt(requestPayload)
                     .pipe(
+                      Effect.provideService(EffectAcpProtocol.AcpOutgoingAllowed, allowed),
                       Effect.provideService(EffectAcpProtocol.AcpOutgoingQueued, queued),
-                      Effect.ensuring(Deferred.succeed(queued, undefined)),
                     ),
                 ).pipe(Effect.forkIn(runtimeScope));
                 const active = { fiber, completed, queued } satisfies AcpActivePrompt;

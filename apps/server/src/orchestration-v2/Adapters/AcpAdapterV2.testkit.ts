@@ -16,6 +16,9 @@ import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/
 import type * as DateTime from "effect/DateTime";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
@@ -30,6 +33,45 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { ProviderReplayGate } from "@t3tools/provider-testing/replayGate";
 import { ACP_PROTOCOL, type AcpAdapterV2RuntimeInput } from "@t3tools/provider-acp/server/adapter";
+
+type RuntimePrompt = AcpSessionRuntime.AcpSessionRuntime["Service"]["prompt"];
+
+export function createContractMockPrompt(
+  respond: RuntimePrompt,
+  config?: { readonly holdDispatch: true },
+): RuntimePrompt {
+  // Match AcpSessionRuntime: release permits another prompt while the original
+  // caller keeps awaiting the real response. A wake with no prompt never enters.
+  const serialization = Semaphore.makeUnsafe(1);
+  return (payload, options) =>
+    serialization
+      .withPermit(
+        Effect.gen(function* () {
+          if (!config?.holdDispatch) {
+            const queued = yield* Deferred.make<void>();
+            options?.onAdmit?.(queued);
+            yield* Deferred.succeed(queued, undefined);
+            if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+          }
+          const response = yield* Effect.suspend(() => respond(payload, options)).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          if (options?.dispatched && !config?.holdDispatch) {
+            yield* Effect.yieldNow;
+            if (!(yield* Deferred.isDone(options.dispatched))) {
+              return yield* Effect.die("Mock ACP prompt did not signal dispatch on entry");
+            }
+          }
+          if (options?.released) {
+            yield* Effect.raceFirst(Fiber.await(response), Deferred.await(options.released));
+          } else {
+            yield* Fiber.await(response);
+          }
+          return response;
+        }),
+      )
+      .pipe(Effect.flatMap(Fiber.join));
+}
 
 export const AcpReplayTranscript = Schema.Struct({
   provider: ProviderDriverKind,

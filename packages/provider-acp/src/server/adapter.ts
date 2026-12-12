@@ -42,6 +42,7 @@ import {
 } from "@t3tools/contracts/providerPolicy";
 import type { ThreadTokenUsageSnapshot, TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
+import { timeoutAwakeOrElse } from "@t3tools/shared/AwakeTime";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -78,7 +79,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
-import type * as EffectAcpProtocol from "effect-acp/protocol";
+import * as EffectAcpProtocol from "effect-acp/protocol";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
@@ -1914,6 +1915,8 @@ interface ActiveAcpTurn {
   promptSentAt: number | null;
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
+  /** Only an admitted initial prompt may finish queuing during the early-cancel hold. */
+  drainInitialPrompt: boolean;
   promptUsage: EffectAcpSchema.Usage | undefined;
   backgroundFinalizeGeneration: number;
   /** `replyEndsWithUsageUpdate`: output arrived and its closing `usage_update` has not. */
@@ -1922,6 +1925,7 @@ interface ActiveAcpTurn {
   nativePromptId: string | undefined;
   /** Clock millis of the prompt's last progress, for `promptInactivityTimeout`. */
   lastProgressAt: number;
+  nativeWaitUntil: number;
   inactivityWatchdog: Fiber.Fiber<void> | undefined;
   // Set only on a native wake turn: whether the provider produced output for it.
   nativeWakeStarted: boolean | undefined;
@@ -2982,12 +2986,34 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const nextElicitationOrdinal = yield* Ref.make(0);
         const snapshot = yield* Ref.make(emptySnapshotState());
 
-        const awaitRuntimeTeardown = Effect.fnUntraced(function* () {
-          const state = yield* Ref.get(runtimeTeardownState);
-          if (state._tag === "InProgress") {
-            yield* Deferred.await(state.completed);
-          } else if (state._tag === "Failed") {
-            return yield* state.error;
+        // Never wait on a process while holding the transition permit. A waiter must
+        // recheck under the permit: a second teardown may have started as it woke up.
+        const withReadyRuntime = Effect.fn("AcpAdapterV2.withReadyRuntime")(function* <A, E, R>(
+          effect: Effect.Effect<A, E, R>,
+        ) {
+          while (true) {
+            const result = yield* runtimeTransitionPermit.withPermit(
+              Effect.gen(function* () {
+                const state = yield* Ref.get(runtimeTeardownState);
+                if (state._tag === "Failed") return yield* state.error;
+                if (state._tag === "InProgress") return state;
+                return { _tag: "Ready" as const, value: yield* effect };
+              }),
+            );
+            if (result._tag === "Ready") return result.value;
+            yield* Deferred.await(result.completed).pipe(
+              timeoutAwakeOrElse({
+                duration: ACP_STOP_CONFIRM_TIMEOUT_MS,
+                orElse: () =>
+                  Effect.fail(
+                    new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      detail:
+                        "The previous ACP process has not stopped. Its session is quarantined.",
+                    }),
+                  ),
+              }),
+            );
           }
         });
         const runRuntimeCallbackAtGeneration = <A, E, R>(
@@ -3495,6 +3521,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return;
             }
             context.lastProgressAt = yield* Clock.currentTimeMillis;
+            context.nativeWaitUntil = 0;
           });
         const closeAgentRequest = (agentRequests: Set<string>, requestId: string) =>
           Effect.suspend(() =>
@@ -10370,7 +10397,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if ((yield* Ref.get(activeTurn)) !== context) return "done" as const;
               if (yield* Deferred.isDone(context.promptWireSettled)) return "done" as const;
               const now = yield* Clock.currentTimeMillis;
-              if (context.lastProgressAt + timeoutMillis > now) return "rearm" as const;
+              if (Math.max(context.lastProgressAt, context.nativeWaitUntil) + timeoutMillis > now)
+                return "rearm" as const;
               if (yield* promptInactivityPaused(context)) {
                 context.lastProgressAt = now;
                 return "rearm" as const;
@@ -10436,7 +10464,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context.lastProgressAt = yield* Clock.currentTimeMillis;
           while (true) {
             const sliceStartedAt = yield* Clock.currentTimeMillis;
-            const remaining = context.lastProgressAt + timeoutMillis - sliceStartedAt;
+            const remaining =
+              Math.max(context.lastProgressAt, context.nativeWaitUntil) +
+              timeoutMillis -
+              sliceStartedAt;
             if (remaining > 0) {
               const slice = Math.min(remaining, ACP_PROMPT_INACTIVITY_SLICE_MILLIS);
               yield* Effect.sleep(Duration.millis(slice));
@@ -10676,6 +10707,72 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
         });
 
+        // Session IDs and turn IDs can be reused. Pin the physical runtime and turn object
+        // before preparation and check them again inside the final, synchronous write gate.
+        const promptOwner = (
+          context: ActiveAcpTurn,
+          generation: number,
+          allowInterrupted: () => boolean = () => false,
+        ) => {
+          const owner = runtime;
+          const ownsRuntime = () =>
+            runtime === owner &&
+            Ref.getUnsafe(runtimeCallbackGeneration) === generation &&
+            Ref.getUnsafe(runtimeTeardownState)._tag === "Idle";
+          const isCurrent = (sessionId = context.nativeThreadId) =>
+            ownsRuntime() &&
+            !Ref.getUnsafe(runtimeRestartRequired) &&
+            Ref.getUnsafe(activeTurn) === context &&
+            !context.finalized &&
+            (!context.interrupted || allowInterrupted()) &&
+            sessionId === context.nativeThreadId &&
+            Ref.getUnsafe(activeSessionId) === sessionId;
+          const onRetire = Effect.suspend(() =>
+            ownsRuntime() ? Ref.set(runtimeRestartRequired, true) : Effect.void,
+          );
+          return { owner, isCurrent, onRetire };
+        };
+
+        // Provider timers are bounded by the native parser. Only the current prompt can
+        // extend its own idle window. A wait is not evidence of a delivered prompt.
+        const promptLiveness = (
+          context: ActiveAcpTurn,
+          superseded: () => boolean,
+          ownsSession: (sessionId?: string) => boolean,
+        ) => {
+          const isCurrent = (sessionId?: string) => !superseded() && ownsSession(sessionId);
+          return {
+            isCurrent,
+            deferIdleUntil: (deadline: number) => {
+              if (isCurrent() && Number.isFinite(deadline)) context.nativeWaitUntil = deadline;
+            },
+          };
+        };
+
+        const steerTarget = (input: ProviderAdapter.ProviderAdapterV2SteerInput) => {
+          const context = Ref.getUnsafe(activeTurn);
+          const generation = Ref.getUnsafe(runtimeCallbackGeneration);
+          if (
+            context === null ||
+            context.providerTurnId !== input.providerTurnId ||
+            context.input.threadId !== input.threadId ||
+            context.input.runId !== input.runId ||
+            context.input.providerThread.id !== input.providerThread.id
+          )
+            return undefined;
+          const target = promptOwner(context, generation);
+          return target.isCurrent() ? { ...target, context, generation } : undefined;
+        };
+
+        const replacedSteerTarget = (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
+          new ProviderAdapter.ProviderAdapterSteerRunError({
+            driver,
+            providerThreadId: input.providerThread.id,
+            providerTurnId: input.providerTurnId,
+            requiresNewTurn: true,
+            cause: "The target ACP turn ended or its runtime retired before steering.",
+          });
+
         /** Follows a turn's `session/prompt`; a prompt-steer's prompt supersedes the one before. */
         const followPrompt = (
           context: ActiveAcpTurn,
@@ -10701,6 +10798,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           },
         ): Effect.Effect<void> => {
           const sequence = ++context.promptSequence;
+          context.nativeWaitUntil = 0;
           const superseded = () => context.promptSequence !== sequence;
           const rollbackOfferedAppContext = () => {
             if (
@@ -10975,9 +11073,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           );
         };
 
-        const startTurnUnlocked = Effect.fn("AcpAdapterV2.startTurn")(
+        const startTurn = Effect.fn("AcpAdapterV2.startTurn")(
           function* (requestedTurnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
-            yield* awaitRuntimeTeardown();
             const existing = yield* Ref.get(activeTurn);
             if (existing !== null) {
               return yield* new ProviderAdapter.ProviderAdapterProtocolError({
@@ -11250,11 +11347,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               outcomeResumed: false,
               promptSentAt: null,
               promptStarted,
+              drainInitialPrompt: false,
               promptUsage: undefined,
               backgroundFinalizeGeneration: 0,
               replyOpen: false,
               nativePromptId: undefined,
               lastProgressAt: 0,
+              nativeWaitUntil: 0,
               inactivityWatchdog: undefined,
               nativeWakeStarted: frames === null ? undefined : false,
             };
@@ -11403,7 +11502,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     requestedTurnInput.modelSelection.model,
                   );
             const promptGeneration = yield* Ref.get(runtimeCallbackGeneration);
+            let initialQueue: Deferred.Deferred<void> | undefined;
+            const { owner, isCurrent, onRetire } = promptOwner(
+              context,
+              promptGeneration,
+              () =>
+                context.drainInitialPrompt &&
+                initialQueue !== undefined &&
+                !Deferred.isDoneUnsafe(initialQueue),
+            );
             const promptOptions = {
+              onRetire,
+              onAdmit: (queued: Deferred.Deferred<void>) => {
+                initialQueue = queued;
+              },
               dispatched: context.promptDispatched,
               released: context.foregroundIdle,
             };
@@ -11435,7 +11547,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () =>
+                        owner.prompt(
+                          { prompt: promptParts!.prompt },
+                          {
+                            ...promptOptions,
+                            ...promptLiveness(context, superseded, isCurrent),
+                          },
+                        ),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
@@ -11454,7 +11573,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ).pipe(Effect.forkIn(sessionScope));
           },
           (effect, turnInput) =>
-            effect.pipe(
+            withReadyRuntime(effect).pipe(
               Effect.mapError((cause) =>
                 ProviderAdapter.isTurnStartError(cause)
                   ? cause
@@ -11473,176 +11592,181 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ),
         );
 
-        const startTurn = Effect.fn("AcpAdapterV2.startTurn.transition")(function* (
-          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
-        ) {
-          return yield* runtimeTransitionPermit.withPermit(startTurnUnlocked(turnInput));
-        });
-
         const steerWithPrompt = Effect.fn("AcpAdapterV2.steerWithPrompt")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
         ) {
-          const isNativeSlashCommand = turnInput.message.text.trimStart().startsWith("/");
-          const text = yield* providerMessageTextWithAttachmentPaths({
-            text: turnInput.message.text,
-            attachments: turnInput.message.attachments,
-            resolveAttachmentPath: host.resolveAttachmentPath,
-            resolveExtractedTextPath: host.resolveExtractedTextPath,
-          });
-          const attachmentBlocks = yield* promptAttachmentBlocks(
-            text,
-            turnInput.message.attachments,
-          );
-          const [dispatched, context, promptFiber] = yield* runtimeTransitionPermit.withPermit(
-            Effect.gen(function* () {
-              const context = yield* Ref.get(activeTurn);
-              if (
-                context === null ||
-                context.finalized ||
-                context.interrupted ||
-                context.providerTurnId !== turnInput.providerTurnId
-              ) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver,
-                  detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
-                });
-              }
-              if (yield* Ref.get(runtimeRestartRequired)) {
-                return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
-                  driver,
-                  providerThreadId: turnInput.providerThread.id,
-                  providerTurnId: turnInput.providerTurnId,
-                  requiresNewTurn: true,
-                  cause: `Provider runtime for turn ${turnInput.providerTurnId} is retired and must restart before sending another prompt.`,
-                });
-              }
-              const generation = yield* Ref.get(runtimeCallbackGeneration);
-              const checkPromptOutcome =
-                flavor.watchPromptOutcome === undefined
-                  ? undefined
-                  : yield* flavor.watchPromptOutcome(
-                      context.nativeThreadId,
-                      context.input.modelSelection.model,
-                    );
-              const dispatched = yield* Deferred.make<void, never>();
-              const steered = yield* runRuntimeCallbackAtGeneration(
-                generation,
-                Effect.gen(function* () {
-                  if (context.finalized || context.interrupted) return undefined;
-                  const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
-                    context.nativeThreadId,
-                  );
-                  const seenAppContext =
-                    context.appContextOffered ??
-                    (yield* Ref.get(deliveredAppContext)).get(context.nativeThreadId);
-                  const appContextEntries = unsentAcpAppContext(
-                    turnInput.appContext,
-                    seenAppContext,
-                    isNativeSlashCommand,
-                  );
-                  const appContextBefore = context.appContextOffered;
-                  const appContextOffered =
-                    appContextEntries.length === 0
-                      ? undefined
-                      : mergeAcpAppContext(seenAppContext, appContextEntries);
-                  const steerAppContext =
-                    appContextOffered === undefined
-                      ? undefined
-                      : {
-                          entries: appContextEntries,
-                          offered: appContextOffered,
-                          before: appContextBefore,
-                          compactionMarker,
-                          sequence: ++context.appContextSequence,
-                        };
-                  if (appContextOffered !== undefined) {
-                    context.appContextOffered = appContextOffered;
-                  }
-                  const steerPrompt: Array<EffectAcpSchema.ContentBlock> = [
-                    ...appContextEntries.map((entry) => ({
-                      type: "text" as const,
-                      text: formatAcpAppContextEntry(entry),
-                    })),
-                    { type: "text", text },
-                    ...attachmentBlocks,
-                  ];
-                  // The steer prompt carries the turn on, also past a prompt that already settled.
-                  const released = context.foregroundIdle;
-                  context.foregroundIdle = yield* Deferred.make<void>();
-                  if (yield* Deferred.isDone(context.promptWireSettled)) {
-                    context.promptWireSettled = yield* Deferred.make<void, never>();
-                  }
-                  context.promptSettled = false;
-                  context.promptSettledStatus = null;
-                  context.backgroundFinalizeGeneration += 1;
-                  context.promptSentAt = yield* Clock.currentTimeMillis;
-                  context.lastProgressAt = context.promptSentAt;
-                  const watchdog = context.inactivityWatchdog;
-                  context.inactivityWatchdog = undefined;
-                  if (watchdog !== undefined) {
-                    yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
-                  }
-                  if (promptInactivityTimeoutMillis !== undefined) {
-                    context.inactivityWatchdog = yield* watchPromptInactivity(
-                      context,
-                      generation,
-                      promptInactivityTimeoutMillis,
-                      checkPromptOutcome,
-                    ).pipe(Effect.forkIn(sessionScope));
-                  }
-                  const releasedForSteer = context.foregroundIdle;
-                  const promptFiber = yield* followPrompt(
-                    context,
-                    (superseded) =>
-                      sendPromptWhenIdle(
-                        context,
-                        () =>
-                          runtime.prompt(
-                            { prompt: steerPrompt },
-                            { dispatched, released: releasedForSteer },
-                          ),
-                        superseded,
-                      ),
-                    {
-                      generation,
-                      checkPromptOutcome,
-                      promptParts: null,
-                      appContext: steerAppContext,
-                      compactSession: undefined,
-                    },
-                  ).pipe(Effect.forkIn(sessionScope));
-                  yield* Deferred.succeed(released, undefined);
-                  return promptFiber;
-                }),
-              );
-              if (Option.isNone(steered) || steered.value === undefined) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver,
-                  detail: `Provider turn ${turnInput.providerTurnId} ended before it could be steered.`,
-                });
-              }
-              return [dispatched, context, steered.value] as const;
-            }),
-          );
-          // Race dispatch against turn completion and prompt-fiber exit so a runtime failure or
-          // closed scope before wire write can never deadlock the thread's effect worker.
-          const dispatchOutcome = yield* Effect.raceFirst(
-            Deferred.await(dispatched).pipe(Effect.as("dispatched" as const)),
-            Effect.raceFirst(Deferred.await(context.completed), Fiber.await(promptFiber)).pipe(
-              Effect.as("ended" as const),
-            ),
-          );
-          if (dispatchOutcome !== "dispatched" && !(yield* Deferred.isDone(dispatched))) {
-            return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
-              driver,
-              providerThreadId: turnInput.providerThread.id,
-              providerTurnId: turnInput.providerTurnId,
-              requiresNewTurn: true,
-              cause: `Provider turn ${turnInput.providerTurnId} ended before the steering prompt was dispatched.`,
+          const target = steerTarget(turnInput);
+          if (target === undefined) return yield* replacedSteerTarget(turnInput);
+          const { context, generation, owner, onRetire } = target;
+          let revoked = false;
+          let handoff: Deferred.Deferred<void> | undefined;
+          let producer: Fiber.Fiber<void> | undefined;
+          const revoke = () => {
+            revoked = true;
+            if (!handoff) producer?.interruptUnsafe();
+          };
+          const isCurrent = (sessionId?: string) => !revoked && target.isCurrent(sessionId);
+          return yield* Effect.gen(function* () {
+            const isNativeSlashCommand = turnInput.message.text.trimStart().startsWith("/");
+            const text = yield* providerMessageTextWithAttachmentPaths({
+              text: turnInput.message.text,
+              attachments: turnInput.message.attachments,
+              resolveAttachmentPath: host.resolveAttachmentPath,
+              resolveExtractedTextPath: host.resolveExtractedTextPath,
             });
-          }
-          // A wake run sent no prompt, so its inactivity watchdog waits for this one.
-          yield* Deferred.succeed(context.promptDispatched, undefined);
+            const attachmentBlocks = yield* promptAttachmentBlocks(
+              text,
+              turnInput.message.attachments,
+            );
+            const [dispatched, promptFiber] = yield* runtimeTransitionPermit.withPermit(
+              Effect.gen(function* () {
+                if (!isCurrent()) return yield* replacedSteerTarget(turnInput);
+                const checkPromptOutcome =
+                  flavor.watchPromptOutcome === undefined
+                    ? undefined
+                    : yield* flavor.watchPromptOutcome(
+                        context.nativeThreadId,
+                        context.input.modelSelection.model,
+                      );
+                const dispatched = yield* Deferred.make<void, never>();
+                const steered = yield* runRuntimeCallbackAtGeneration(
+                  generation,
+                  Effect.gen(function* () {
+                    if (!isCurrent()) return undefined;
+                    const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
+                      context.nativeThreadId,
+                    );
+                    const seenAppContext =
+                      context.appContextOffered ??
+                      (yield* Ref.get(deliveredAppContext)).get(context.nativeThreadId);
+                    const appContextEntries = unsentAcpAppContext(
+                      turnInput.appContext,
+                      seenAppContext,
+                      isNativeSlashCommand,
+                    );
+                    const appContextBefore = context.appContextOffered;
+                    const appContextOffered =
+                      appContextEntries.length === 0
+                        ? undefined
+                        : mergeAcpAppContext(seenAppContext, appContextEntries);
+                    const steerAppContext =
+                      appContextOffered === undefined
+                        ? undefined
+                        : {
+                            entries: appContextEntries,
+                            offered: appContextOffered,
+                            before: appContextBefore,
+                            compactionMarker,
+                            sequence: ++context.appContextSequence,
+                          };
+                    if (appContextOffered !== undefined) {
+                      context.appContextOffered = appContextOffered;
+                    }
+                    const steerPrompt: Array<EffectAcpSchema.ContentBlock> = [
+                      ...appContextEntries.map((entry) => ({
+                        type: "text" as const,
+                        text: formatAcpAppContextEntry(entry),
+                      })),
+                      { type: "text", text },
+                      ...attachmentBlocks,
+                    ];
+                    // The steer prompt carries the turn on, also past a prompt that already settled.
+                    const released = context.foregroundIdle;
+                    context.foregroundIdle = yield* Deferred.make<void>();
+                    if (yield* Deferred.isDone(context.promptWireSettled)) {
+                      context.promptWireSettled = yield* Deferred.make<void, never>();
+                    }
+                    context.promptSettled = false;
+                    context.promptSettledStatus = null;
+                    context.backgroundFinalizeGeneration += 1;
+                    context.promptSentAt = yield* Clock.currentTimeMillis;
+                    context.lastProgressAt = context.promptSentAt;
+                    const watchdog = context.inactivityWatchdog;
+                    context.inactivityWatchdog = undefined;
+                    if (watchdog !== undefined) {
+                      yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
+                    }
+                    if (promptInactivityTimeoutMillis !== undefined) {
+                      context.inactivityWatchdog = yield* watchPromptInactivity(
+                        context,
+                        generation,
+                        promptInactivityTimeoutMillis,
+                        checkPromptOutcome,
+                      ).pipe(Effect.forkIn(sessionScope));
+                    }
+                    const releasedForSteer = context.foregroundIdle;
+                    const promptFiber = yield* followPrompt(
+                      context,
+                      (superseded) =>
+                        sendPromptWhenIdle(
+                          context,
+                          () =>
+                            owner.prompt(
+                              { prompt: steerPrompt },
+                              {
+                                dispatched,
+                                released: releasedForSteer,
+                                ...promptLiveness(context, superseded, isCurrent),
+                                onRetire,
+                                onAdmit: (queued) => {
+                                  handoff = queued;
+                                },
+                              },
+                            ),
+                          superseded,
+                        ),
+                      {
+                        generation,
+                        checkPromptOutcome,
+                        promptParts: null,
+                        appContext: steerAppContext,
+                        compactSession: undefined,
+                      },
+                    ).pipe(Effect.forkIn(sessionScope));
+                    producer = promptFiber;
+                    yield* Deferred.succeed(released, undefined);
+                    return promptFiber;
+                  }),
+                );
+                if (Option.isNone(steered) || steered.value === undefined) {
+                  return yield* replacedSteerTarget(turnInput);
+                }
+                return [dispatched, steered.value] as const;
+              }),
+            );
+            // Race dispatch against turn completion and prompt-fiber exit so a runtime failure or
+            // closed scope before wire write can never deadlock the thread's effect worker.
+            const dispatchOutcome = yield* Effect.raceFirst(
+              Deferred.await(dispatched).pipe(
+                // Cancellation can address the producer before it enters the output queue.
+                Effect.andThen(() => (handoff ? Deferred.await(handoff) : Effect.void)),
+                Effect.as("dispatched" as const),
+              ),
+              Effect.raceFirst(Deferred.await(context.completed), Fiber.await(promptFiber)).pipe(
+                Effect.as("ended" as const),
+              ),
+            );
+            if (
+              dispatchOutcome !== "dispatched" &&
+              !(yield* Deferred.isDone(handoff ?? dispatched))
+            ) {
+              // The producer outlives this waiter. Revoke before reporting a proven non-send.
+              // Missing a dispatch signal alone does not exclude a write from the fork.
+              revoke();
+              return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
+                driver,
+                providerThreadId: turnInput.providerThread.id,
+                providerTurnId: turnInput.providerTurnId,
+                requiresNewTurn: handoff === undefined,
+                cause:
+                  handoff !== undefined
+                    ? "The steering prompt may already have been sent."
+                    : `Provider turn ${turnInput.providerTurnId} ended before the steering prompt was dispatched.`,
+              });
+            }
+            // A wake run sent no prompt, so its inactivity watchdog waits for this one.
+            yield* Deferred.succeed(context.promptDispatched, undefined);
+          }).pipe(Effect.onInterrupt(() => Effect.sync(revoke)));
         });
 
         yield* Effect.addFinalizer(() =>
@@ -11779,7 +11903,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ),
           ensureThread: Effect.fn("AcpAdapterV2.ensureThread")(
             function* (threadInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) {
-              return yield* runtimeTransitionPermit.withPermit(
+              return yield* withReadyRuntime(
                 Effect.gen(function* () {
                   if (threadInput.forceNewNativeThread) {
                     const currentTurn = yield* Ref.get(activeTurn);
@@ -11792,7 +11916,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         detail:
                           "Cannot replace ACP session while a turn or background work is active",
                       });
-                    yield* awaitRuntimeTeardown();
                     const previousItemIdentityVersion = itemIdentityVersion;
                     itemIdentityVersion = 2;
                     prepareTerminalEnvironment(yield* readMcpContext(threadInput.threadId));
@@ -11876,9 +11999,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   detail: "The native session history is unusable.",
                 });
               }
-              return yield* runtimeTransitionPermit.withPermit(
+              return yield* withReadyRuntime(
                 Effect.gen(function* () {
-                  yield* awaitRuntimeTeardown();
                   const sessionId = yield* nativeThreadId(driver, threadInput.providerThread);
                   const previousItemIdentityVersion = itemIdentityVersion;
                   useProviderThreadIdentity(threadInput.providerThread);
@@ -11960,17 +12082,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   providerThreadId: turnInput.providerThread.id,
                 });
               }
-              const context = yield* Ref.get(activeTurn);
-              if (
-                context === null ||
-                context.finalized ||
-                context.providerTurnId !== turnInput.providerTurnId
-              ) {
-                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver,
-                  detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
-                });
-              }
+              const target = steerTarget(turnInput);
+              if (target === undefined) return yield* replacedSteerTarget(turnInput);
+              const { context, owner, isCurrent } = target;
               // An agent that drops an early cancel drops an early steer too.
               const startHold = flavor.cancelAfterPromptStarts;
               if (startHold !== undefined) {
@@ -12003,14 +12117,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   : text.length > 0
                     ? `${appContextEntries.map(formatAcpAppContextEntry).join("\n")}\n\n${text}`
                     : appContextEntries.map(formatAcpAppContextEntry).join("\n");
+              if (!isCurrent()) return yield* replacedSteerTarget(turnInput);
               const appContextSequence =
                 appContextEntries.length === 0 ? 0 : ++context.appContextSequence;
-              const steerId = yield* steering.send(
-                runtime,
-                context.nativeThreadId,
-                steerText,
-                images,
-              );
+              const steerId = yield* steering
+                .send(owner, context.nativeThreadId, steerText, images)
+                .pipe(Effect.provideService(EffectAcpProtocol.AcpOutgoingAllowed, isCurrent));
               let steerConfirmed = true;
               if (steerId !== undefined) {
                 const injected = steerInjection(steerId);
@@ -12020,8 +12132,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 const outcome = yield* Effect.raceFirst(
                   Deferred.await(injected).pipe(Effect.as("injected" as const)),
                   Deferred.await(context.promptWireSettled).pipe(Effect.as("settled" as const)),
-                ).pipe(Effect.timeoutOption(STEER_DELIVERY_BOUND));
-                steerInjections.delete(steerId);
+                ).pipe(
+                  Effect.timeoutOption(STEER_DELIVERY_BOUND),
+                  Effect.ensuring(Effect.sync(() => steerInjections.delete(steerId))),
+                );
                 if (Option.contains(outcome, "settled") && !(yield* Deferred.isDone(injected))) {
                   return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                     driver,
@@ -12034,7 +12148,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (
                 steerConfirmed &&
                 appContextEntries.length > 0 &&
-                !context.interrupted &&
+                isCurrent() &&
                 (yield* Ref.get(compactionMarkers)).get(context.nativeThreadId) === compactionMarker
               ) {
                 context.appContextOffered = mergeAcpAppContext(
@@ -12093,8 +12207,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return yield* Effect.uninterruptibleMask((restore) =>
                 Effect.gen(function* () {
                   yield* restore(runtimeTransitionPermit.take(1));
-                  // Stop's caller times out on this call. The transition runs in its own fiber so
-                  // a stalled hard teardown keeps its state and permit without holding the caller.
+                  // Ownership transfers to the supervised transition. Release the permit
+                  // exactly once, including exceptions before the quarantine is installed.
+                  let holdsTransition = true;
+                  const releaseTransition = Effect.suspend(() => {
+                    if (!holdsTransition) return Effect.void;
+                    holdsTransition = false;
+                    return runtimeTransitionPermit.release(1);
+                  });
+                  const interruptTimedOut = () =>
+                    new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
+                      driver,
+                      providerThreadId: turnInput.providerThread.id,
+                      providerTurnId: turnInput.providerTurnId,
+                      timeoutMs: ACP_STOP_CONFIRM_TIMEOUT_MS,
+                    });
                   const transitionFiber = yield* Effect.gen(function* () {
                     const transition = yield* Effect.gen(function* () {
                       const interruptContext = yield* Ref.get(activeTurn);
@@ -12189,7 +12316,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                               providerTurnId: turnInput.providerTurnId,
                             },
                           );
-                          yield* Deferred.await(teardownState.completed);
+                          yield* releaseTransition;
+                          yield* restore(Deferred.await(teardownState.completed)).pipe(
+                            Effect.interruptible,
+                            timeoutAwakeOrElse({
+                              duration: ACP_STOP_CONFIRM_TIMEOUT_MS,
+                              orElse: () => Effect.fail(interruptTimedOut()),
+                            }),
+                          );
                           return undefined;
                         }
                       }
@@ -12244,9 +12378,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             yield* Deferred.fail(teardownBarrier, error).pipe(Effect.ignore);
                             return yield* error;
                           }
-                          const teardownExit = yield* runtime.terminateProcessGroup.pipe(
-                            Effect.exit,
-                          );
+                          const terminate = runtime.terminateProcessGroup;
+                          yield* releaseTransition;
+                          const teardownExit = yield* terminate.pipe(Effect.exit);
+                          const state = yield* Ref.get(runtimeTeardownState);
+                          if (state._tag !== "InProgress" || state.completed !== teardownBarrier)
+                            return;
                           if (Exit.isFailure(teardownExit)) {
                             const error = new ProviderAdapter.ProviderAdapterProtocolError({
                               driver,
@@ -12317,6 +12454,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       return error;
                     });
                     const runTransition = Effect.gen(function* () {
+                      // Kiro can drop a cancel that overtakes an already admitted prompt.
+                      // No steer or new attempt may acquire this permission.
+                      context.drainInitialPrompt =
+                        !hardRestart &&
+                        !settledSoftInterrupt &&
+                        flavor.cancelAfterPromptStarts !== undefined;
                       context.interrupted = true;
                       if (hardRestart || turnInput.requestRuntimeRestart === true) {
                         yield* quarantineStoppedRun();
@@ -12336,9 +12479,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             "ACP runtime does not expose its required process-group teardown; the session is poisoned",
                           ).pipe(Effect.flatMap(Effect.fail));
                         }
-                        const teardownExit = yield* runtime.terminateProcessGroup!.pipe(
-                          Effect.exit,
-                        );
+                        const terminate = runtime.terminateProcessGroup;
+                        yield* releaseTransition;
+                        const teardownExit = yield* terminate.pipe(Effect.exit);
+                        const state = yield* Ref.get(runtimeTeardownState);
+                        if (state._tag !== "InProgress" || state.completed !== teardownBarrier)
+                          return;
                         if (Exit.isFailure(teardownExit)) {
                           return yield* poisonTeardown(
                             "ACP runtime process-group teardown failed; the session is poisoned",
@@ -12350,9 +12496,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         yield* Deferred.succeed(teardownBarrier!, undefined).pipe(Effect.ignore);
                       } else {
                         // Settled soft interrupts have no prompt to cancel; cancel could kill background subagents.
-                        if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) {
-                          yield* runtime.cancel;
-                        }
+                        const cancel =
+                          !settledSoftInterrupt && (yield* promptStillRunsAfterHold(context));
+                        context.drainInitialPrompt = false;
+                        if (cancel) yield* runtime.cancel;
                         if (restartRuntime && flavor.restartRuntimeAfterInterrupt === true) {
                           yield* Ref.set(runtimeRestartRequired, true);
                         }
@@ -12372,13 +12519,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       }
                     });
                     if (!hardRestart) {
-                      return yield* restore(runTransition);
+                      return yield* restore(runTransition).pipe(
+                        Effect.ensuring(
+                          Effect.sync(() => {
+                            context.drainInitialPrompt = false;
+                          }),
+                        ),
+                      );
                     }
                     return yield* runTransition.pipe(
                       Effect.catchCause((cause) =>
                         Effect.gen(function* () {
                           const state = yield* Ref.get(runtimeTeardownState);
-                          if (state._tag === "InProgress") {
+                          if (state._tag === "InProgress" && state.completed === teardownBarrier) {
                             yield* poisonTeardown(
                               "ACP hard teardown failed unexpectedly; the session is poisoned",
                               Cause.squash(cause),
@@ -12389,10 +12542,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ),
                     );
                   }).pipe(
-                    Effect.ensuring(runtimeTransitionPermit.release(1)),
+                    Effect.ensuring(releaseTransition),
                     Effect.forkIn(sessionScope, { startImmediately: true, uninterruptible: true }),
                   );
-                  return yield* restore(Fiber.join(transitionFiber)).pipe(
+                  // A hard stop owns its termination independently of the caller. Only the
+                  // join has a deadline. Timing out never constitutes proof of process exit.
+                  const joining = Fiber.join(transitionFiber);
+                  if (
+                    flavor.terminateRuntimeProcessGroupOnInterrupt === true &&
+                    (turnInput.requestRuntimeRestart === true ||
+                      flavor.restartRuntimeOnEveryInterrupt === true)
+                  ) {
+                    return yield* restore(
+                      joining.pipe(
+                        timeoutAwakeOrElse({
+                          duration: ACP_STOP_CONFIRM_TIMEOUT_MS,
+                          orElse: () => Effect.fail(interruptTimedOut()),
+                        }),
+                      ),
+                    );
+                  }
+                  return yield* restore(joining).pipe(
                     Effect.onInterrupt(() =>
                       Fiber.interrupt(transitionFiber).pipe(Effect.forkDetach, Effect.asVoid),
                     ),
@@ -12419,7 +12589,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.gen(function* () {
                 yield* restore(runtimeTransitionPermit.take(1));
                 return yield* Effect.gen(function* () {
-                  yield* awaitRuntimeTeardown();
+                  // Hard retirement already invalidated every pending response.
+                  const state = yield* Ref.get(runtimeTeardownState);
+                  if (state._tag === "Failed") return yield* state.error;
+                  if (state._tag === "InProgress") {
+                    return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      detail: "The ACP runtime retired before this response was delivered.",
+                    });
+                  }
                   const generation = yield* Ref.get(runtimeCallbackGeneration);
                   const pending = (yield* Ref.get(pendingRuntimeRequests)).get(
                     String(requestInput.requestId),
@@ -12463,9 +12641,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ),
           readThreadSnapshot: Effect.fn("AcpAdapterV2.readThreadSnapshot")(
             function* (snapshotInput) {
-              return yield* runtimeTransitionPermit.withPermit(
+              return yield* withReadyRuntime(
                 Effect.gen(function* () {
-                  yield* awaitRuntimeTeardown();
                   useProviderThreadIdentity(snapshotInput.providerThread);
                   yield* restartRuntimeAfterTeardownIfRequired(
                     snapshotInput.providerThread.appThreadId,
@@ -12546,64 +12723,60 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ),
           ),
           rollbackThread: (rollbackInput) =>
-            runtimeTransitionPermit
-              .withPermit(
-                Effect.gen(function* () {
-                  const currentTurn = yield* Ref.get(activeTurn);
-                  if (currentTurn !== null) {
-                    return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+            withReadyRuntime(
+              Effect.gen(function* () {
+                const currentTurn = yield* Ref.get(activeTurn);
+                if (currentTurn !== null) {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver,
+                    detail: `Cannot roll back ACP provider thread ${rollbackInput.providerThread.id} while turn ${currentTurn.providerTurnId} is active`,
+                  });
+                }
+                itemIdentityVersion = 2;
+                prepareTerminalEnvironment(
+                  yield* readMcpContext(rollbackInput.providerThread.appThreadId),
+                );
+                const replacement = yield* startReplacementAcpRuntime(
+                  rollbackInput.providerThread.appThreadId,
+                  (candidate) =>
+                    commitReplacementSession(rollbackInput.providerThread.appThreadId, candidate),
+                ).pipe(Effect.retry({ times: 1 }));
+                const now = yield* DateTime.now;
+                return {
+                  providerThread: {
+                    ...rollbackInput.providerThread,
+                    nativeThreadRef: {
                       driver,
-                      detail: `Cannot roll back ACP provider thread ${rollbackInput.providerThread.id} while turn ${currentTurn.providerTurnId} is active`,
-                    });
-                  }
-                  yield* awaitRuntimeTeardown();
-                  itemIdentityVersion = 2;
-                  prepareTerminalEnvironment(
-                    yield* readMcpContext(rollbackInput.providerThread.appThreadId),
-                  );
-                  const replacement = yield* startReplacementAcpRuntime(
-                    rollbackInput.providerThread.appThreadId,
-                    (candidate) =>
-                      commitReplacementSession(rollbackInput.providerThread.appThreadId, candidate),
-                  ).pipe(Effect.retry({ times: 1 }));
-                  const now = yield* DateTime.now;
-                  return {
-                    providerThread: {
-                      ...rollbackInput.providerThread,
-                      nativeThreadRef: {
-                        driver,
-                        nativeId: replacement.sessionId,
-                        strength: "strong" as const,
-                      },
-                      nativeConversationHeadRef: null,
-                      nativeMetadata: {
-                        ...rollbackInput.providerThread.nativeMetadata,
-                        itemIdentityVersion: 2 as const,
-                      },
-                      status: "idle" as const,
-                      updatedAt: now,
+                      nativeId: replacement.sessionId,
+                      strength: "strong" as const,
                     },
-                    messages: [],
-                    runtimeRequests: [],
-                  };
-                }),
-              )
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterRollbackThreadError({
-                      driver,
-                      providerThreadId: rollbackInput.providerThread.id,
-                      checkpointId: rollbackInput.target.checkpointId,
-                      cause,
-                    }),
-                ),
+                    nativeConversationHeadRef: null,
+                    nativeMetadata: {
+                      ...rollbackInput.providerThread.nativeMetadata,
+                      itemIdentityVersion: 2 as const,
+                    },
+                    status: "idle" as const,
+                    updatedAt: now,
+                  },
+                  messages: [],
+                  runtimeRequests: [],
+                };
+              }),
+            ).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterRollbackThreadError({
+                    driver,
+                    providerThreadId: rollbackInput.providerThread.id,
+                    checkpointId: rollbackInput.target.checkpointId,
+                    cause,
+                  }),
               ),
+            ),
           forkThread: Effect.fn("AcpAdapterV2.forkThread")(
             function* (forkInput) {
-              return yield* runtimeTransitionPermit.withPermit(
+              return yield* withReadyRuntime(
                 Effect.gen(function* () {
-                  yield* awaitRuntimeTeardown();
                   useProviderThreadIdentity(forkInput.sourceProviderThread);
                   yield* restartRuntimeAfterTeardownIfRequired(
                     forkInput.sourceProviderThread.appThreadId,

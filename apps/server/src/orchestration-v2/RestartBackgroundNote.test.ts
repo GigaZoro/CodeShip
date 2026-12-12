@@ -27,6 +27,7 @@ import {
   lostBackgroundWorkRecord,
   pendingRestartCancelledBackgroundWork,
   promptBackgroundWorkNote,
+  promptNeverDelivered,
   restartCancelledBackgroundWorkNote,
   restartContinuationNote,
   restartDelegatedTasksNote,
@@ -59,6 +60,14 @@ const turnFor = (source: OrchestrationV2Run) => ({
   runAttemptId: source.activeAttemptId,
   providerThreadId: source.providerThreadId!,
   status: "completed" as const,
+});
+
+it("distinguishes a dropped prompt from a delivered turn of the same attempt", () => {
+  const current = run(2, claudeThread);
+  const dropped = { ...turnFor(current), promptDropped: true as const };
+  const earlier = turnFor(run(1, claudeThread));
+  assert.isTrue(promptNeverDelivered(current, [earlier, dropped]));
+  assert.isFalse(promptNeverDelivered(current, [dropped, turnFor(current)]));
 });
 
 const attemptFor = (source: OrchestrationV2Run) => ({

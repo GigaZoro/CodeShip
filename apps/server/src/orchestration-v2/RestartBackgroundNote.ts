@@ -632,12 +632,14 @@ export function restartRetryNotices(
   }
 }
 
-/** A provider turn records that the provider accepted the prompt; without one it never saw it. */
+/** Dropped turns reserve an attempt but do not acknowledge its prompt. */
 export function promptNeverDelivered(
   run: Pick<OrchestrationV2Run, "activeAttemptId">,
-  providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId">>,
+  providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "promptDropped">>,
 ): boolean {
-  return !providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId);
+  return !providerTurns.some(
+    (turn) => turn.runAttemptId === run.activeAttemptId && isDeliveredProviderTurn(turn),
+  );
 }
 
 /**
@@ -860,9 +862,7 @@ export function continuationFailedBeforePrompt(
   return (
     run.status === "failed" &&
     run.restartContinuationOfRunId !== undefined &&
-    !providerTurns.some(
-      (turn) => turn.runAttemptId === run.activeAttemptId && isDeliveredProviderTurn(turn),
-    )
+    promptNeverDelivered(run, providerTurns)
   );
 }
 

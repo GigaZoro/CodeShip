@@ -26,6 +26,7 @@ import {
 import { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
 import { AcpRegistryCatalog } from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import {
+  createContractMockPrompt,
   decodeAcpReplayTranscript,
   makeAcpReplayCompletenessAssertion,
   makeAcpReplayRuntime,
@@ -635,6 +636,15 @@ it.effect("detaches owned ACP processes on POSIX hosts but not on Windows", () =
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 
 const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
+  readonly steering?: Pick<
+    AcpAdapterV2Flavor,
+    | "steering"
+    | "steersWithPrompt"
+    | "cancelAfterPromptStarts"
+    | "terminateRuntimeProcessGroupOnInterrupt"
+  >;
+  readonly protocolEvents?: Queue.Queue<EffectAcpProtocol.AcpProtocolLogEvent>;
+  readonly terminate?: AcpSessionRuntime.AcpSessionRuntime["Service"]["terminateProcessGroup"];
   readonly environment: (runtimeOrdinal: number) => Readonly<Record<string, string>>;
   readonly runtimeMode?: "full-access" | "approval-required";
   readonly watchPromptOutcome?: AcpAdapterV2Flavor["watchPromptOutcome"];
@@ -654,6 +664,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
       driver: ACP_TEST_DRIVER,
       capabilities: AcpProviderCapabilitiesV2,
       promptInactivityTimeout: "15 minutes",
+      ...input.steering,
       ...(input.watchPromptOutcome === undefined
         ? {}
         : { watchPromptOutcome: input.watchPromptOutcome }),
@@ -662,11 +673,13 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
         childProcessSpawner,
         mockAgentPath: yield* bundledMockAgentPath,
         environment: input.environment,
+        ...(input.protocolEvents === undefined ? {} : { protocolEvents: input.protocolEvents }),
         wrapRuntime: (runtime) => {
           natives.push(runtime);
           return {
             ...runtime,
             prompt: input.wrapPrompt?.(runtime.prompt) ?? runtime.prompt,
+            ...(input.terminate === undefined ? {} : { terminateProcessGroup: input.terminate }),
             cancel:
               input.cancelled === undefined
                 ? runtime.cancel
@@ -709,6 +722,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
     runtime,
     natives,
     providerThread,
+    threadId,
     startTurn,
     /** A turn still running makes the next start fail, without waiting on time. */
     nextTurnRejected: (ordinal: number) =>
@@ -1190,7 +1204,7 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   notify = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   const send = (update: EffectAcpSchema.SessionUpdate) =>
                     notify({ sessionId: "mock-session-1", update });
@@ -1220,6 +1234,7 @@ describe("AcpAdapterV2", () => {
                   });
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             }),
           }),
         },
@@ -1307,12 +1322,12 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   sessionUpdateHandler = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: () => {
+              prompt: createContractMockPrompt(() => {
                 promptOrdinal += 1;
                 const usage = promptUsages[promptOrdinal - 1];
                 if (usage === undefined) return Effect.die("Unexpected prompt");
                 return Effect.succeed({ stopReason: "end_turn" as const, usage });
-              },
+              }),
             }),
           }),
         },
@@ -1438,10 +1453,10 @@ describe("AcpAdapterV2", () => {
             ),
             wrapRuntime: (runtime) => ({
               ...runtime,
-              prompt: (payload) => {
+              prompt: createContractMockPrompt((payload) => {
                 prompts.push(JSON.stringify(payload));
                 return Effect.succeed({ stopReason: "end_turn" as const });
-              },
+              }),
             }),
           }),
         },
@@ -1544,7 +1559,7 @@ describe("AcpAdapterV2", () => {
             wrapRuntime: (runtime, runtimeOrdinal) => ({
               ...runtime,
               cancel: Deferred.succeed(cancelled, undefined).pipe(Effect.asVoid),
-              prompt: (payload) =>
+              prompt: createContractMockPrompt((payload) =>
                 Effect.sync(() => {
                   promptRuntimes.push(runtimeOrdinal);
                   promptTexts.push(
@@ -1554,6 +1569,7 @@ describe("AcpAdapterV2", () => {
                   );
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             }),
           }),
         },
@@ -1703,7 +1719,7 @@ describe("AcpAdapterV2", () => {
             mockAgentPath: yield* bundledMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
-              prompt: (payload) =>
+              prompt: createContractMockPrompt((payload) =>
                 Effect.sync(() => {
                   promptTexts.push(
                     payload.prompt
@@ -1712,6 +1728,7 @@ describe("AcpAdapterV2", () => {
                   );
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             }),
           }),
         },
@@ -1966,6 +1983,286 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
+  it.effect(
+    "contract mock signals dispatch before work and releases the slot without inventing a reply",
+    () =>
+      Effect.gen(function* () {
+        const dispatched = yield* Deferred.make<void>();
+        const released = yield* Deferred.make<void>();
+        const started = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        const second = yield* Deferred.make<void>();
+        let calls = 0;
+        const prompt = createContractMockPrompt(() =>
+          Effect.gen(function* () {
+            if (++calls === 1) {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(finish);
+            }
+            return { stopReason: "end_turn" as const };
+          }),
+        );
+        const first = yield* prompt({ prompt: [] }, { dispatched, released }).pipe(
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(started);
+        assert.isTrue(yield* Deferred.isDone(dispatched));
+        const next = yield* prompt({ prompt: [] }, { dispatched: second }).pipe(Effect.forkScoped);
+        yield* TestClock.adjust("1 millis");
+        assert.isFalse(yield* Deferred.isDone(second));
+        yield* Deferred.succeed(released, undefined);
+        yield* Fiber.join(next);
+        assert.isTrue(yield* Deferred.isDone(second));
+        assert.isUndefined(first.pollUnsafe());
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(first);
+        const held = yield* Deferred.make<void>();
+        yield* createContractMockPrompt(() => Effect.succeed({ stopReason: "end_turn" }), {
+          holdDispatch: true,
+        })({ prompt: [] }, { dispatched: held });
+        assert.isFalse(yield* Deferred.isDone(held));
+      }),
+  );
+
+  it.effect.each(["interrupted", "stopped", "addressable", "live"] as const)(
+    "checks the transport after a queued prompt steer is %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+        const first = yield* Deferred.make<void>();
+        const waiting = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const finished = yield* Deferred.make<void>();
+        let calls = 0;
+        const { runtime, threadId, providerThread, startTurn } = yield* makePromptInactivityHarness(
+          {
+            environment: () => ({}),
+            protocolEvents,
+            steering: {
+              steersWithPrompt: () => true,
+              terminateRuntimeProcessGroupOnInterrupt: true,
+            },
+            // Keep the physical transport live to expose writes that escape logical retirement.
+            terminate: Effect.void,
+            wrapPrompt: (prompt) => (payload, options) =>
+              Effect.gen(function* () {
+                if (++calls === 1) {
+                  yield* Deferred.succeed(options!.dispatched!, undefined);
+                  yield* Deferred.succeed(first, undefined);
+                  return yield* Effect.never;
+                }
+                if (mode === "addressable") {
+                  // Cancel can target a producer forked before it enters the output queue.
+                  options!.onAdmit!(yield* Deferred.make<void>());
+                  yield* Deferred.succeed(options!.dispatched!, undefined);
+                }
+                // Hold the producer in the session scope, after its waiter can already be cancelled.
+                return yield* Deferred.succeed(waiting, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.andThen(prompt(payload, options)),
+                  Effect.ensuring(Deferred.succeed(finished, undefined)),
+                );
+              }),
+          },
+        );
+        yield* startTurn(1);
+        yield* Deferred.await(first);
+        const running = Option.getOrThrow(
+          yield* runtime.events.pipe(
+            Stream.filter((event) => event.type === "provider_turn.updated"),
+            Stream.runHead,
+          ),
+        );
+        if (running.type !== "provider_turn.updated") throw new Error("Expected a provider turn");
+        const providerTurnId = running.providerTurn.id;
+        const waiter = yield* runtime
+          .steerTurn({
+            threadId,
+            runId: RunId.make(`run:${threadId}:1`),
+            providerThread,
+            providerTurnId,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("held-steer"),
+              text: "queued steer",
+              attachments: [],
+            },
+          })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(waiting);
+        if (mode === "addressable") {
+          yield* TestClock.adjust("1 millis");
+          assert.isUndefined(
+            waiter.pollUnsafe(),
+            "cancellation addressability is not a queue handoff",
+          );
+        }
+        if (mode === "interrupted" || mode === "addressable") yield* Fiber.interrupt(waiter);
+        if (mode === "stopped") {
+          yield* runtime.interruptTurn({
+            providerThread,
+            providerTurnId,
+            requestRuntimeRestart: true,
+          });
+          const exit = yield* Fiber.await(waiter);
+          assert.isTrue(Exit.isFailure(exit));
+        }
+        yield* Deferred.succeed(release, undefined);
+        yield* Deferred.await(finished);
+        if (mode === "live") yield* Fiber.join(waiter);
+        const outgoing = Array.from(yield* Queue.takeAll(protocolEvents)).filter(
+          (event) =>
+            event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt",
+        );
+        assert.lengthOf(
+          outgoing,
+          mode === "live" ? 1 : 0,
+          "a revoked steer must never reach the transport",
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect.each(["active", "orphan"] as const)(
+    "bounds hard Stop without reusing a live %s runtime whose teardown stalls",
+    (target) =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const started = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        let attempts = 0;
+        const { runtime, providerThread, startTurn, terminals, natives } =
+          yield* makePromptInactivityHarness({
+            environment: () => ({}),
+            steering: { terminateRuntimeProcessGroupOnInterrupt: true },
+            terminate: Effect.gen(function* () {
+              attempts++;
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+            }).pipe(Effect.uninterruptible),
+            wrapPrompt: () => (_payload, options) =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(options!.dispatched!, undefined);
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(finish);
+                return { stopReason: "end_turn" as const };
+              }),
+          });
+        yield* startTurn(1);
+        yield* Deferred.await(started);
+        const running = Option.getOrThrow(
+          yield* runtime.events.pipe(
+            Stream.filter((event) => event.type === "provider_turn.updated"),
+            Stream.runHead,
+          ),
+        );
+        if (running.type !== "provider_turn.updated") throw new Error("Expected a provider turn");
+        const providerTurnId = running.providerTurn.id;
+        if (target === "orphan") {
+          yield* Deferred.succeed(finish, undefined);
+          yield* terminals(1);
+        }
+        yield* Effect.gen(function* () {
+          const stop = runtime.interruptTurn({
+            providerThread,
+            providerTurnId,
+            requestRuntimeRestart: true,
+          });
+          const first = yield* stop.pipe(Effect.forkScoped);
+          yield* Deferred.await(entered);
+          const second = yield* stop.pipe(Effect.forkScoped);
+          const next = yield* startTurn(2).pipe(Effect.forkScoped);
+          yield* TestClock.adjust("11 seconds");
+          assert.isDefined(first.pollUnsafe(), "Stop must return even if the process never exits");
+          assert.isDefined(second.pollUnsafe(), "a second Stop must not queue behind termination");
+          for (const fiber of [first, second]) {
+            const exit = yield* Fiber.await(fiber);
+            assert.isTrue(Exit.isFailure(exit));
+            if (Exit.isFailure(exit))
+              assert.propertyVal(
+                Cause.squash(exit.cause),
+                "_tag",
+                "ProviderAdapterInterruptTimeoutError",
+              );
+          }
+          assert.isFalse(next.pollUnsafe()?._tag === "Success");
+          assert.equal(attempts, 1);
+          assert.lengthOf(natives, 1);
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("rejects native steering when the turn ends during preparation", () =>
+    Effect.gen(function* () {
+      const finish = yield* Deferred.make<void>();
+      const started = yield* Deferred.make<void>();
+      let writes = 0;
+      let preparing = false;
+      const { runtime, threadId, providerThread, startTurn, terminals } =
+        yield* makePromptInactivityHarness({
+          environment: () => ({}),
+          steering: {
+            cancelAfterPromptStarts: {
+              isStart: () => false,
+              get bound() {
+                preparing = true;
+                return "1 second" as const;
+              },
+            },
+            steering: {
+              send: () =>
+                Effect.sync(() => {
+                  writes++;
+                  return undefined;
+                }),
+            },
+          },
+          wrapPrompt: () => (_payload, options) =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(options!.dispatched!, undefined);
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(finish);
+              return { stopReason: "end_turn" as const };
+            }),
+        });
+      yield* startTurn(1);
+      yield* Deferred.await(started);
+      const running = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "provider_turn.updated"),
+          Stream.runHead,
+        ),
+      );
+      if (running.type !== "provider_turn.updated") throw new Error("Expected a provider turn");
+      const waiter = yield* runtime
+        .steerTurn({
+          threadId,
+          runId: RunId.make(`run:${threadId}:1`),
+          providerThread,
+          providerTurnId: running.providerTurn.id,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("native-steer"),
+            text: "stale native steer",
+            attachments: [],
+          },
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust(Duration.millis(1));
+      assert.isTrue(preparing);
+      yield* Deferred.succeed(finish, undefined);
+      yield* terminals(1);
+      yield* TestClock.adjust("1 second");
+      const exit = yield* Fiber.await(waiter);
+      assert.equal(writes, 0);
+      assert.isTrue(Exit.isFailure(exit));
+      if (Exit.isFailure(exit))
+        assert.propertyVal(Cause.squash(exit.cause), "requiresNewTurn", true);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.live(
     "steerWithPrompt fails with requiresNewTurn instead of hanging when the steer prompt interrupts or fails before dispatch",
     () =>
@@ -1989,27 +2286,30 @@ describe("AcpAdapterV2", () => {
                 mockAgentPath: yield* bundledMockAgentPath,
                 wrapRuntime: (runtime) => ({
                   ...runtime,
-                  prompt: (_payload, promptOptions) =>
-                    Effect.gen(function* () {
-                      promptCalls += 1;
-                      if (promptCalls === 1) {
-                        if (promptOptions?.dispatched !== undefined) {
-                          yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  prompt: createContractMockPrompt(
+                    (_payload, promptOptions) =>
+                      Effect.gen(function* () {
+                        promptCalls += 1;
+                        if (promptCalls === 1) {
+                          if (promptOptions?.dispatched !== undefined) {
+                            yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                          }
+                          yield* Deferred.succeed(firstDispatched, undefined);
+                          yield* Deferred.await(firstGate);
+                          return { stopReason: "end_turn" as const };
                         }
-                        yield* Deferred.succeed(firstDispatched, undefined);
-                        yield* Deferred.await(firstGate);
-                        return { stopReason: "end_turn" as const };
-                      }
-                      if (mode === "interrupt") {
-                        return yield* Effect.interrupt;
-                      }
-                      return yield* new EffectAcpErrors.AcpTransportError({
-                        operation: "call-rpc",
-                        method: "session/prompt",
-                        detail: "Runtime closed before steer dispatch.",
-                        cause: undefined,
-                      });
-                    }),
+                        if (mode === "interrupt") {
+                          return yield* Effect.interrupt;
+                        }
+                        return yield* new EffectAcpErrors.AcpTransportError({
+                          operation: "call-rpc",
+                          method: "session/prompt",
+                          detail: "Runtime closed before steer dispatch.",
+                          cause: undefined,
+                        });
+                      }),
+                    { holdDispatch: true },
+                  ),
                 }),
               }),
             },
@@ -2102,11 +2402,12 @@ describe("AcpAdapterV2", () => {
             mockAgentPath: yield* bundledMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.succeed({
                   stopReason: "end_turn" as const,
                   usage: { inputTokens: 60, outputTokens: 15, totalTokens: 75 },
                 }),
+              ),
             }),
           }),
         },
@@ -2195,7 +2496,7 @@ describe("AcpAdapterV2", () => {
               ...runtime,
               // The response only leaves the agent after the turn has been
               // force stopped and finalized: teardown does not interrupt this fiber.
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Deferred.succeed(dispatched, undefined).pipe(
                   Effect.andThen(Deferred.await(gate)),
                   Effect.andThen(
@@ -2205,6 +2506,7 @@ describe("AcpAdapterV2", () => {
                     }),
                   ),
                 ),
+              ),
             }),
           }),
         },
@@ -2307,11 +2609,12 @@ describe("AcpAdapterV2", () => {
             mockAgentPath: yield* bundledMockAgentPath,
             wrapRuntime: (runtime) => ({
               ...runtime,
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.succeed({
                   stopReason: "end_turn" as const,
                   usage: { inputTokens: 60, outputTokens: 15, totalTokens: 75 },
                 }),
+              ),
             }),
           }),
         },
@@ -4060,7 +4363,7 @@ describe("AcpAdapterV2", () => {
                   Effect.sync(() => {
                     handler = next;
                   }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
-                prompt: () =>
+                prompt: createContractMockPrompt(() =>
                   Effect.gen(function* () {
                     assert.isDefined(handler);
                     const updates = [
@@ -4104,6 +4407,7 @@ describe("AcpAdapterV2", () => {
                       yield* handler!({ sessionId: "mock-session-1", update });
                     return { stopReason: "end_turn" as const };
                   }),
+                ),
               }),
             }),
           },
@@ -4190,7 +4494,7 @@ describe("AcpAdapterV2", () => {
                   Effect.sync(() => {
                     handler = next;
                   }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
-                prompt: () =>
+                prompt: createContractMockPrompt(() =>
                   Effect.gen(function* () {
                     assert.isDefined(handler);
                     const start = (id: string) =>
@@ -4222,6 +4526,7 @@ describe("AcpAdapterV2", () => {
                     }
                     return { stopReason: "end_turn" as const };
                   }),
+                ),
               }),
             }),
           },
@@ -4308,7 +4613,7 @@ describe("AcpAdapterV2", () => {
               Effect.sync(() => {
                 handler = next;
               }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
-            prompt: () =>
+            prompt: createContractMockPrompt(() =>
               Effect.gen(function* () {
                 assert.isDefined(handler);
                 for (const step of steps) {
@@ -4317,6 +4622,7 @@ describe("AcpAdapterV2", () => {
                 }
                 return { stopReason: "end_turn" as const };
               }),
+            ),
           }),
         }),
       },
@@ -4478,7 +4784,7 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   notify = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   ordinal++;
                   const send = (update: EffectAcpSchema.SessionUpdate) =>
@@ -4514,6 +4820,7 @@ describe("AcpAdapterV2", () => {
                   });
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             }),
           }),
         },
@@ -4853,7 +5160,7 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   handler = next;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   const updates = [
                     {
@@ -4903,6 +5210,7 @@ describe("AcpAdapterV2", () => {
                     yield* handler!({ sessionId: "mock-session-1", update });
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             }),
           }),
         },
@@ -4993,7 +5301,7 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   createTerminal = next;
                 }).pipe(Effect.andThen(runtime.handleCreateTerminal(next))),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   assert.isDefined(handler);
                   assert.isDefined(createTerminal);
@@ -5148,6 +5456,7 @@ describe("AcpAdapterV2", () => {
                     yield* handler!({ sessionId: "mock-session-1", update });
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             }),
           }),
         },
@@ -5320,7 +5629,7 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   handler = next;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   const updates = [
                     {
@@ -5351,6 +5660,7 @@ describe("AcpAdapterV2", () => {
                     errorMessage: "prompt failed",
                   });
                 }),
+              ),
             }),
           }),
         },
@@ -5436,7 +5746,7 @@ describe("AcpAdapterV2", () => {
                     sessionEvent = next as typeof sessionEvent;
                   }
                 }).pipe(Effect.andThen(runtime.handleExtNotification(method, payload, next))),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   assert.isDefined(handler);
                   assert.isDefined(sessionEvent);
@@ -5526,6 +5836,7 @@ describe("AcpAdapterV2", () => {
                   yield* chunk("all done.");
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             }),
           }),
         },
@@ -6496,15 +6807,9 @@ describe("AcpAdapterV2", () => {
             childProcessSpawner,
             mockAgentPath,
             protocolEvents,
-            wrapRuntime: (runtime, ordinal) => ({
-              ...runtime,
-              start: () =>
-                runtime.start().pipe(
-                  Effect.map((started) => ({
-                    ...started,
-                    sessionId: `mock-recovery-session-${ordinal}`,
-                  })),
-                ),
+            // The transport and the start response must identify the same physical session.
+            environment: (ordinal) => ({
+              T3_ACP_MOCK_SESSION_ID: `mock-recovery-session-${ordinal}`,
             }),
           }),
         },
@@ -8740,7 +9045,7 @@ describe("AcpAdapterV2", () => {
                       Effect.sync(() => {
                         firstSessionUpdate = handler;
                       }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-                    prompt: () => Deferred.await(firstPromptGate),
+                    prompt: createContractMockPrompt(() => Deferred.await(firstPromptGate)),
                   }
                 : {
                     ...runtime,
@@ -11954,11 +12259,11 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   sessionUpdateHandler = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: (payload) =>
+              prompt: (payload, promptOptions) =>
                 Effect.gen(function* () {
                   promptOrdinal += 1;
                   const currentPromptOrdinal = promptOrdinal;
-                  const result = yield* runtime.prompt(payload);
+                  const result = yield* runtime.prompt(payload, promptOptions);
                   if (currentPromptOrdinal === 2) {
                     yield* Deferred.succeed(userPromptStarted, undefined);
                     yield* Deferred.await(releaseUserPrompt);
@@ -12194,12 +12499,13 @@ describe("AcpAdapterV2", () => {
                   Effect.sync(() => {
                     sessionUpdateHandler = handler;
                   }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-                prompt: () =>
+                prompt: createContractMockPrompt(() =>
                   Effect.gen(function* () {
                     const gate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
                     yield* Queue.offer(promptCalls, gate);
                     return yield* Deferred.await(gate);
                   }),
+                ),
               }),
             }),
           },
@@ -12448,7 +12754,7 @@ describe("AcpAdapterV2", () => {
                   Effect.sync(() => {
                     sessionUpdateHandler = handler;
                   }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-                prompt: () => Deferred.await(promptGate),
+                prompt: createContractMockPrompt(() => Deferred.await(promptGate)),
               }),
             }),
           },
@@ -12693,13 +12999,14 @@ describe("AcpAdapterV2", () => {
                   Effect.sync(() => {
                     sessionUpdateHandler = handler;
                   }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-                prompt: () =>
+                prompt: createContractMockPrompt(() =>
                   Effect.gen(function* () {
                     const gate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
                     promptGates.push(gate);
                     yield* Queue.offer(promptStarted, undefined);
                     return yield* Deferred.await(gate);
                   }),
+                ),
               }),
             }),
           },
@@ -13050,7 +13357,7 @@ describe("AcpAdapterV2", () => {
           Effect.sync(() => {
             updates.push(handler);
           }).pipe(Effect.andThen(service.handleSessionUpdate(handler))),
-        prompt: ({ prompt }) =>
+        prompt: createContractMockPrompt(({ prompt }) =>
           Effect.gen(function* () {
             if (replyToPrompt) {
               sent.push(
@@ -13065,6 +13372,7 @@ describe("AcpAdapterV2", () => {
             yield* Queue.offer(prompts, gate);
             return yield* Deferred.await(gate);
           }),
+        ),
       }),
     });
     const instanceId = ProviderInstanceId.make("acp-test-wake");
@@ -13382,7 +13690,7 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   sessionUpdateHandler = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: () => Deferred.await(promptGate),
+              prompt: createContractMockPrompt(() => Deferred.await(promptGate)),
             }),
           }),
         },
@@ -13556,10 +13864,11 @@ describe("AcpAdapterV2", () => {
                         handler(Schema.decodeUnknownSync(schema)(payload));
                     }
                   }).pipe(Effect.andThen(runtime.handleExtNotification(method, schema, handler))),
-                prompt: () =>
+                prompt: createContractMockPrompt(() =>
                   Deferred.succeed(promptStarted, undefined).pipe(
                     Effect.andThen(Deferred.await(promptGate)),
                   ),
+                ),
               }),
             }),
           },
@@ -13809,10 +14118,11 @@ describe("AcpAdapterV2", () => {
                   taskCompleted = (payload) => handler(Schema.decodeUnknownSync(schema)(payload));
                 }
               }).pipe(Effect.andThen(runtime.handleExtNotification(method, schema, handler))),
-            prompt: () =>
+            prompt: createContractMockPrompt(() =>
               Deferred.succeed(promptStarted, undefined).pipe(
                 Effect.andThen(Deferred.await(promptGate)),
               ),
+            ),
           }),
         }),
       },
@@ -14011,10 +14321,11 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   sessionUpdateHandler = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Deferred.succeed(promptStarted, undefined).pipe(
                   Effect.andThen(Deferred.await(promptGate)),
                 ),
+              ),
             }),
           }),
         },
@@ -14517,10 +14828,11 @@ describe("AcpAdapterV2", () => {
                 Effect.sync(() => {
                   sessionUpdateHandler = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Deferred.succeed(promptStarted, undefined).pipe(
                   Effect.andThen(Deferred.await(promptGate)),
                 ),
+              ),
             }),
           }),
         },

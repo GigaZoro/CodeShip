@@ -56,7 +56,7 @@ import { normalizeAntigravitySessionUpdate } from "../../provider/acp/Antigravit
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
+import { createContractMockPrompt, makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
   ANTIGRAVITY_PINNED_SYSTEM_INSTRUCTIONS,
@@ -641,9 +641,9 @@ describe("AntigravityAdapterV2 workspace changes", () => {
             Effect.provideService(SecureRandom.SecureRandom, crypto),
             Effect.map((runtime): RuntimeService => ({
               ...runtime,
-              prompt: (request) =>
+              prompt: (request, promptOptions) =>
                 Deferred.succeed(promptReceived, request).pipe(
-                  Effect.andThen(runtime.prompt(request)),
+                  Effect.andThen(runtime.prompt(request, promptOptions)),
                 ),
               start: () =>
                 runtime.start().pipe(
@@ -823,7 +823,7 @@ describe("AntigravityAdapterV2 html_render pages", () => {
               // agy_acp_server 1.3/1.4 without a permission prompt: the call is
               // titled "Running <tool>" and completes with the step's summary
               // in place of the MCP result.
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   const send = (update: EffectAcpSchema.SessionUpdate) =>
                     sessionUpdate === undefined
@@ -932,6 +932,7 @@ describe("AntigravityAdapterV2 html_render pages", () => {
                   });
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             })),
           ),
         withProcess: (_stop, task) => task,
@@ -1113,7 +1114,7 @@ describe("AntigravityAdapterV2 html_render pages", () => {
                   Effect.sync(() => {
                     sessionUpdate = handler;
                   }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-                prompt: () =>
+                prompt: createContractMockPrompt(() =>
                   Effect.gen(function* () {
                     promptIndex += 1;
                     const send = (update: EffectAcpSchema.SessionUpdate) =>
@@ -1285,6 +1286,7 @@ describe("AntigravityAdapterV2 html_render pages", () => {
 
                     return { stopReason: "end_turn" as const };
                   }),
+                ),
               })),
             ),
           withProcess: (_stop, task) => task,
@@ -2936,7 +2938,7 @@ describe("AntigravityAdapterV2 subagent reads", () => {
                 }).pipe(Effect.andThen(runtime.handleReadTextFile(handler))),
               // agy_acp_server announces a subagent's client_view_file on the parent session,
               // never completes it, then fails every open call with the next step error.
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   if (sessionUpdate === undefined || readTextFile === undefined) {
                     return yield* Effect.die("the adapter must handle updates and reads");
@@ -2987,6 +2989,7 @@ describe("AntigravityAdapterV2 subagent reads", () => {
                   }
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             })),
           ),
         withProcess: (_stop, task) => task,
@@ -3288,9 +3291,9 @@ describe("AntigravityAdapterV2 session system prompt", () => {
               Effect.provideService(SecureRandom.SecureRandom, crypto),
               Effect.map((runtime): RuntimeService => ({
                 ...runtime,
-                prompt: (request) =>
+                prompt: (request, promptOptions) =>
                   Deferred.succeed(promptReceived, request).pipe(
-                    Effect.andThen(runtime.prompt(request)),
+                    Effect.andThen(runtime.prompt(request, promptOptions)),
                   ),
               })),
             ),
@@ -3410,7 +3413,7 @@ describe("AntigravityAdapterV2 update_steps checklist", () => {
                   sessionUpdate = handler;
                 }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
               // agy 1.5.15/1.5.16 report the checklist only as tool calls, never as ACP `plan`.
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   const send = (update: EffectAcpSchema.SessionUpdate) =>
                     sessionUpdate === undefined
@@ -3449,6 +3452,7 @@ describe("AntigravityAdapterV2 update_steps checklist", () => {
                   }
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             })),
           ),
         withProcess: (_stop, task) => task,
@@ -3933,7 +3937,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                       yield* Deferred.succeed(activeCancelGate, undefined).pipe(Effect.ignore);
                     }
                   }),
-                  prompt: () =>
+                  prompt: createContractMockPrompt(() =>
                     Effect.gen(function* () {
                       if (sessionUpdate === undefined) {
                         return yield* Effect.die("the adapter must handle session updates");
@@ -4038,6 +4042,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                               },
                       };
                     }),
+                  ),
                 })),
               ),
             ),
@@ -4330,7 +4335,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                 Effect.sync(() => {
                   sessionUpdate = handler;
                 }),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   innerPromptCalls += 1;
                   const database = new NodeSqlite.DatabaseSync(
@@ -4365,6 +4370,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                   }
                   return yield* Effect.never;
                 }),
+              ),
             } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"]),
         });
         const runtime = yield* retiredFlavor.makeRuntime({
@@ -4510,7 +4516,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
               cancel: Effect.sync(() => {
                 cancelCalls += 1;
               }),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   promptCalls += 1;
                   yield* Deferred.succeed(promptStarted, undefined).pipe(Effect.ignore);
@@ -4533,6 +4539,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                     usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
                   };
                 }),
+              ),
             })),
           ),
         withProcess: (_stop, task) => task,
@@ -4762,7 +4769,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                 Deferred.doneUnsafe(cancelled, Effect.void);
                 Deferred.doneUnsafe(milestone, Effect.void);
               }),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   promptCalls += 1;
                   if (promptCalls > 1) {
@@ -4786,6 +4793,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                   yield* sendText("TIMER-FIRED");
                   return { stopReason: "end_turn" as const };
                 }),
+              ),
             })),
           ),
         withProcess: (_stop, task) => task,
@@ -5031,7 +5039,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                 Deferred.doneUnsafe(cancelled, Effect.void);
                 Deferred.doneUnsafe(currentMilestone, Effect.void);
               }),
-              prompt: () =>
+              prompt: createContractMockPrompt(() =>
                 Effect.gen(function* () {
                   promptCalls += 1;
                   if (promptCalls > 1) {
@@ -5046,6 +5054,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                     ready,
                   });
                 }),
+              ),
             })),
           ),
         withProcess: (_stop, task) => task,
@@ -5505,7 +5514,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                   cancelCalls += 1;
                   Deferred.doneUnsafe(turn2Cancelled, Effect.void);
                 }),
-                prompt: () =>
+                prompt: createContractMockPrompt(() =>
                   Effect.gen(function* () {
                     promptCalls += 1;
                     if (promptCalls === 1) {
@@ -5568,6 +5577,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                     });
                     return { stopReason: "end_turn" as const };
                   }),
+                ),
               })),
             ),
           withProcess: (_stop, task) => task,
@@ -5704,7 +5714,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                 Effect.provideService(SecureRandom.SecureRandom, crypto),
                 Effect.map((runtime): RuntimeService => ({
                   ...runtime,
-                  prompt: (request) =>
+                  prompt: createContractMockPrompt((request) =>
                     Effect.sync(() => {
                       capturedPrompts.push(
                         request.prompt.map((block) =>
@@ -5718,6 +5728,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                         usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
                       };
                     }),
+                  ),
                 })),
               ),
             withProcess: (_stop, task) => task,
