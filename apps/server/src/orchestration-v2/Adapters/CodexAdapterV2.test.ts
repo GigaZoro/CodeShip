@@ -5246,7 +5246,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  it.effect("reports MCP servers starting only until the thread's turn opens", () =>
+  it.effect("opens one turn when turn/started races the reply clearing MCP startup", () =>
     Effect.gen(function* () {
       const nativeThreadId = "mcp-startup-phase-thread";
       const nativeTurnId = "mcp-startup-phase-turn";
@@ -5302,7 +5302,35 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       let runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime | undefined;
       // Turn start republishes the session record, so it must carry the phase until the turn opens.
       const reported = yield* Deferred.make<void>();
+      const opening = yield* Deferred.make<void>();
       let republished: OrchestrationV2ProviderSession | undefined;
+      const scheduler = yield* Scheduler.Scheduler;
+      let completing = false;
+      const overlap: Scheduler.Scheduler = {
+        executionMode: scheduler.executionMode,
+        makeDispatcher: () => scheduler.makeDispatcher(),
+        shouldYield: (fiber) => {
+          // Resume the reader inside the reply, then let the reply finish after the reader
+          // has selected the context for turn/completed but before it finalizes that context.
+          if (
+            republished !== undefined &&
+            runtime?.providerSession.startupPhase === undefined &&
+            Deferred.doneUnsafe(opening, Effect.void)
+          ) {
+            return !completing;
+          }
+          const span = fiber.cache.span;
+          if (
+            !completing &&
+            span?._tag === "Span" &&
+            span.name === "CodexAdapterV2.retryTerminalFailure"
+          ) {
+            completing = true;
+            return true;
+          }
+          return false;
+        },
+      };
       const harness = yield* makeCodexReplayHarness(
         transcript,
         (event) =>
@@ -5313,7 +5341,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         undefined,
         undefined,
         undefined,
-        undefined,
+        (method) => (method === "turn/started" ? Deferred.await(opening) : Effect.void),
         (entry) =>
           entry.label === "turn/start"
             ? Deferred.await(reported).pipe(
@@ -5324,18 +5352,33 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 ),
               )
             : Effect.void,
-      );
+      ).pipe(Effect.provideService(Scheduler.Scheduler, overlap), Effect.withTracerEnabled(true));
       runtime = harness.runtime;
-      yield* harness.runtime.startTurn(
-        makeCodexTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make("mcp-startup-phase-attempt"),
-          text: "use the tools",
-        }),
+      yield* harness.runtime
+        .startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("mcp-startup-phase-attempt"),
+            text: "use the tools",
+          }),
+        )
+        .pipe(Effect.provideService(Scheduler.Scheduler, overlap));
+      yield* harness.until(() => harness.handledNotifications.includes("turn/completed"));
+      yield* harness.until(
+        () =>
+          harness.terminalEvents().length > 0 ||
+          harness.events.filter(
+            (event) =>
+              event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+          ).length > 1,
       );
-      yield* harness.firstTerminal;
+      assert.isTrue(completing);
+      assert.deepEqual(
+        harness.terminalEvents().map((event) => event.status),
+        ["completed"],
+      );
       const updates = harness.events.flatMap((event) =>
         event.type === "provider_session.updated"
           ? [

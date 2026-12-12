@@ -9108,14 +9108,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   "Codex returned a turn belonging to an earlier run. Stop the existing turn before retrying this message.",
               });
             }
-            // A turn/started notification may have registered and completed this turn already.
-            if ((yield* Ref.get(pendingRootTurns)).get(threadId) !== pendingTurn) return;
-            yield* registerRootTurn({
-              ...pendingTurn,
-              nativeTurnId: started.turn.id,
-              startedAt: codexTimestamp(started.turn.startedAt),
-              waitForNativeStart: started.turn.startedAt === null,
-            });
+            // The reader can register and finish this turn before the reply resumes. Share
+            // its permit so neither path can replace the context turn/completed is finalizing.
+            yield* turnTerminalizationPermit.withPermits(1)(
+              Effect.gen(function* () {
+                if ((yield* Ref.get(pendingRootTurns)).get(threadId) !== pendingTurn) return;
+                yield* registerRootTurn({
+                  ...pendingTurn,
+                  nativeTurnId: started.turn.id,
+                  startedAt: codexTimestamp(started.turn.startedAt),
+                  waitForNativeStart: started.turn.startedAt === null,
+                });
+              }),
+            );
           },
           (effect, turnInput) =>
             effect.pipe(
