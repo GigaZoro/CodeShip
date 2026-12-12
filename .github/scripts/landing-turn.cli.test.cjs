@@ -254,6 +254,15 @@ test("a rebase that conflicts is aborted after the overlap listing, and a worktr
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
 
     // Stop a rebase by hand: the next landing must not start from it.
+    const outcomes = [];
+    assert.equal(
+      await main(["land", "--local"], {
+        cwd: lander,
+        terminalOutcome: (status) => outcomes.push(status),
+      }),
+      1,
+    );
+    assert.deepEqual(outcomes, ["conflict"]);
     git(lander, "fetch", "-q", "origin");
     spawnSync("git", ["-C", lander, "rebase", "origin/main"], { encoding: "utf8" });
     const stopped = await land({

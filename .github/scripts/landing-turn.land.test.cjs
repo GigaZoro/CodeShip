@@ -298,7 +298,7 @@ test("a lander with uncommitted files, failing checks or a conflict with main do
   }
 });
 
-test("the CLI continues with main's copy of the script after it rebases before the wait, and refuses an earlier copy's relaunch", () => {
+test("the CLI continues with main's copy of the script after it rebases before the wait, and refuses an earlier copy's relaunch", async () => {
   const { root, git, clone, commit } = setup();
   try {
     const seed = path.join(root, "seed");
@@ -333,6 +333,19 @@ test("the CLI continues with main's copy of the script after it rebases before t
     assert.deepEqual([earlier.status, earlier.stdout], [2, ""], earlier.stderr);
     assert.equal(git(lander, "rev-parse", "HEAD"), before);
 
+    const parent = clone("parent");
+    git(parent, "reset", "-q", "--hard", git(seed, "rev-parse", "HEAD~1"));
+    commit(parent, "parent.txt");
+    const outcomes = [];
+    const script = require(path.join(parent, ".github/scripts/landing-turn.cjs"));
+    assert.equal(
+      await script.main(["land", "--local"], {
+        cwd: parent,
+        terminalOutcome: (status) => outcomes.push(status),
+      }),
+      0,
+    );
+    assert.deepEqual(outcomes, ["rebased"]);
     const run = cli("land");
 
     assert.deepEqual(

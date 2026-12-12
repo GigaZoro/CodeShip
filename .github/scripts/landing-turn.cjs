@@ -6465,6 +6465,14 @@ async function main(
         ...(runRemote === undefined ? {} : { runRemote }),
       });
       if (remoteResult.status !== "remote-unavailable") {
+        // The remote lander reports its own terminal result. This host owns preflight and transport failures.
+        const reportedThere =
+          remoteResult.remote !== undefined && isValidRemoteLandingResult(remoteResult);
+        terminalOutcome?.(
+          reportedThere && remoteResult.status !== "conflict"
+            ? "remote-owned"
+            : remoteResult.status,
+        );
         console.log(JSON.stringify(remoteResult));
         return remoteResult.status === "landed" && remoteResult.releaseConfirmed !== false ? 0 : 1;
       }
