@@ -94,6 +94,37 @@ it("counts overflow once, requires a command marker, and retains daily totals af
   for (const sql of failureRetention) db.exec(sql);
   expect(db.prepare("SELECT count(*) n FROM failure_events").get()?.n).toBe(2);
 });
+
+it("replays each attempt once across the daily detail cap for its signature", () => {
+  using db = new NodeSqlite.DatabaseSync(":memory:");
+  install(db);
+  const write = db.prepare(
+    `INSERT INTO ${table} VALUES(?,'thread','run',?,'failed','error',json_object('failure',json_object('code',?)))`,
+  );
+  const day = "2026-12-06";
+  for (let i = 1; i <= 1001; i++) write.run(String(i), day, "first");
+  write.run("new-code", day, "second");
+  write.run("new-day", "2026-12-07", "first");
+
+  const check = () => {
+    const details = db.prepare("SELECT attempt_id FROM failure_events ORDER BY seq").all();
+    expect(details.map((row) => row.attempt_id)).toEqual([
+      ...Array.from({ length: 1000 }, (_, index) => `turn:${index + 1}`),
+      "turn:new-code",
+      "turn:new-day",
+    ]);
+    expect(db.prepare("SELECT attempt_id FROM failure_overflow").all()).toEqual([
+      { attempt_id: "turn:1001" },
+    ]);
+    expect(
+      db.prepare("SELECT sum(events) events, sum(overflow) overflow FROM failure_daily").get(),
+    ).toEqual({ events: 1003, overflow: 1 });
+  };
+  check();
+  db.exec(captureTurnItems(table, "1"));
+  check();
+});
+
 it("quarantines invalid reports by digest and accepts the next valid attempt", async () => {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "failure-ledger-"));
   try {
