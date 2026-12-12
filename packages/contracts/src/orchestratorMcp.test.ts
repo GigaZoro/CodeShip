@@ -8,6 +8,7 @@ import {
   OrchestratorMcpScheduledTask,
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
+  OrchestratorMcpThreadRun,
   OrchestratorMcpThreadWaitResult,
 } from "./orchestratorMcp.ts";
 
@@ -41,14 +42,27 @@ const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWai
 const decodeCapabilitiesResult = Schema.decodeUnknownSync(OrchestratorMcpCapabilitiesResult);
 
 describe("orchestrator MCP contracts", () => {
-  it("keeps a linked task result when the peer has a newer Auto receipt", () => {
-    const result = Schema.decodeSync(
-      OrchestratorMcpDelegateTaskResult.mapFields(({ taskId, autoRoute }) => ({
-        taskId,
-        autoRoute,
-      })),
-    )({ taskId: "delegate", autoRoute: { version: 2 } });
-    expect(result).toEqual({ taskId: "delegate" });
+  it("keeps linked results with a newer Auto receipt and advertises the current receipt", () => {
+    for (const { autoRoute } of [
+      OrchestratorMcpDelegateTaskResult.fields,
+      OrchestratorMcpThreadRun.fields,
+    ]) {
+      const result = Schema.Struct({ id: Schema.String, autoRoute });
+      const read = Schema.decodeUnknownSync(result);
+      expect(read({ id: "linked", autoRoute: { version: 2 } })).toStrictEqual({ id: "linked" });
+      const { schema } = Schema.toJsonSchemaDocument(Schema.toCodecJson(result));
+      expect(schema).toMatchObject({
+        properties: {
+          autoRoute: {
+            anyOf: expect.arrayContaining([
+              expect.objectContaining({
+                required: expect.arrayContaining(["version", "driver", "reason", "model"]),
+              }),
+            ]),
+          },
+        },
+      });
+    }
   });
 
   it("keeps a peer's reasoning role and search when a forwarded capabilities result is decoded", () => {

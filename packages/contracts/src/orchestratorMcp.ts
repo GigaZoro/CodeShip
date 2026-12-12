@@ -9,7 +9,6 @@ import {
   clampedPositiveInt,
   ContextTransferId,
   EnvironmentId,
-  ForwardCompatibleOptional,
   IsoDateTime,
   MessageId,
   NodeId,
@@ -429,6 +428,11 @@ const OrchestratorMcpAutoRoute = Schema.Struct({
   model: Schema.String,
 });
 
+// Advertise the receipt we send. Only drop unreadable evidence when decoding a peer's result.
+const optionalAutoRoute = Schema.optional(OrchestratorMcpAutoRoute).pipe(
+  Schema.catchDecoding(() => Effect.succeedNone),
+);
+
 /** Only publish dispatch evidence. The stored receipt also contains account identifiers and private model options. */
 export function mcpAutoRouteEvidence(decision: AutoRouteDecision | undefined) {
   return decision
@@ -442,7 +446,7 @@ export function mcpAutoRouteEvidence(decision: AutoRouteDecision | undefined) {
 }
 
 export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
-  autoRoute: ForwardCompatibleOptional(OrchestratorMcpAutoRoute),
+  autoRoute: optionalAutoRoute,
   taskId: NodeId,
   /** Null for a task that runs in a linked environment; see `remoteChild`. */
   childThreadId: Schema.NullOr(ThreadId),
@@ -898,7 +902,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
 export const OrchestratorMcpThreadRun = Schema.Struct({
-  autoRoute: ForwardCompatibleOptional(OrchestratorMcpAutoRoute),
+  autoRoute: optionalAutoRoute,
   runId: RunId,
   ordinal: PositiveInt,
   status: OrchestrationV2RunStatus,

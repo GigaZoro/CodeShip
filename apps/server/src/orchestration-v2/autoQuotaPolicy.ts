@@ -296,13 +296,18 @@ export function chooseAutoQuotaRoute(
       "independent_review",
     );
   }
-  let uncertain = routes.some((r) => r.facts.acceptedContributionsLost === null);
-  if (!uncertain) {
+  // Tier filtering and alias consolidation can later remove the candidate
+  // that prevented this comparison.
+  let workflowFailure: "accepted_workflow" | "prospective_workflow" | undefined;
+  if (routes.some((r) => r.facts.acceptedContributionsLost === null)) {
+    workflowFailure = "accepted_workflow";
+  } else {
     narrow(leastWorkflowLoss(routes, "prospectiveContributionsLost"), "workflow_headroom");
-    uncertain = routes.some((r) => r.facts.prospectiveContributionsLost === null);
+    if (routes.some((r) => r.facts.prospectiveContributionsLost === null))
+      workflowFailure = "prospective_workflow";
   }
   const expiry = new Map<AutoQuotaCandidate, number | null>();
-  if (!uncertain) {
+  if (!workflowFailure) {
     narrow(
       minimum(routes, (r) => Number(r.budgets?.some((w) => w.remaining < 1) ?? false)),
       "available_capacity",
@@ -311,7 +316,7 @@ export function chooseAutoQuotaRoute(
   if (prefersTier) {
     routes = minimum(routes, (r) => Number(!prefersTier(r)));
   }
-  if (!uncertain) {
+  if (!workflowFailure) {
     for (const route of routes) expiry.set(route, usefulAutoQuotaReset(route, time));
     narrow(
       minimum(routes, (r) => expiry.get(r) ?? Infinity),
@@ -322,18 +327,10 @@ export function chooseAutoQuotaRoute(
   const groups = Map.groupBy(routes, (r) =>
     JSON.stringify([r.entitlement.driver, r.entitlement.key]),
   );
-  const unique = [...groups.values()].map(rotatedAutoQuotaRoute);
-  let comparisonFailure: string | undefined;
-  if (unique.length > 1) {
-    routes = unique;
-    const comparable = uncertain
-      ? routes.some((r) => r.facts.acceptedContributionsLost === null)
-        ? "accepted_workflow"
-        : "prospective_workflow"
-      : balanced(routes, time);
-    if (typeof comparable === "string") comparisonFailure = comparable;
-    else narrow(comparable, "depletion_balance");
-  } else routes = unique;
+  routes = [...groups.values()].map(rotatedAutoQuotaRoute);
+  const comparison = routes.length > 1 ? (workflowFailure ?? balanced(routes, time)) : undefined;
+  const comparisonFailure = typeof comparison === "string" ? comparison : undefined;
+  if (Array.isArray(comparison)) narrow(comparison, "depletion_balance");
   const winner = rotatedAutoQuotaRoute(routes);
   if (routes.length > 1) {
     reason = "provider_rotation";

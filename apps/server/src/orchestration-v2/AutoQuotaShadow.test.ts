@@ -28,6 +28,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 import * as EventStore from "../persistence/OrchestrationEventStore.ts";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -457,20 +458,24 @@ it.effect("persists a verified winner even when another account has no funding p
     yield* runMigrations();
     const sql = yield* SqlClient.SqlClient;
     const projectId = ProjectId.make(sample.projectId);
-    const providers = ["included", "unknown"].map((funding) => ({
-      instanceId: ProviderInstanceId.make(funding),
+    const providers = ["first", "second", "unknown"].map((id) => ({
+      instanceId: ProviderInstanceId.make(id),
       driver: proposed.driver,
       enabled: true,
       installed: true,
       version: null,
       status: "ready" as const,
       checkedAt: proposed.decidedAt,
-      auth: { status: "authenticated" as const, fundingScope: "workspace" as const },
+      auth: {
+        status: "authenticated" as const,
+        fundingScope: "workspace" as const,
+        email: id + "@example.com",
+      },
       models: [{ slug: "main", name: "main", isCustom: false, capabilities: null }],
       skills: [],
       slashCommands: [],
     }));
-    const [winner, other] = providers.map((p) => p.instanceId);
+    const [first, second, other] = providers.map((p) => p.instanceId);
     const routing = AutoQuotaRouting.layer.pipe(
       Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
       Layer.provide(Layer.mock(ProviderInstanceRegistry)({ listInstances: Effect.succeed([]) })),
@@ -487,7 +492,8 @@ it.effect("persists a verified winner even when another account has no funding p
                 ProviderInstanceId,
                 ReadonlyMap<string, ServerProviderFunding>
               >([
-                [winner!, new Map([["main", "included"]])],
+                [first!, new Map([["main", "included"]])],
+                [second!, new Map([["main", "included"]])],
                 [other!, new Map([["main", "unknown"]])],
               ]),
               catalogEvidence: "unknown" as const,
@@ -503,6 +509,14 @@ it.effect("persists a verified winner even when another account has no funding p
         }),
       ),
     );
+    const spans: Tracer.Span[] = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        if (span.name === "AutoQuotaRouting.candidates") spans.push(span);
+        return span;
+      },
+    });
     yield* Effect.gen(function* () {
       const routes = yield* AutoQuotaRouting.AutoQuotaRouting;
       yield* routes.select({
@@ -512,7 +526,10 @@ it.effect("persists a verified winner even when another account has no funding p
         workClass: "interactive",
         accepts: () => true,
       });
-    }).pipe(Effect.provide(routing));
+    }).pipe(Effect.provide(routing), Effect.withTracer(tracer));
+    expect(spans.map((span) => span.attributes.get("auto.comparison_failure"))).toEqual([
+      "missing_arrivals",
+    ]);
     expect(
       yield* sql`SELECT funding_evidence, json_extract(exclusions_json, '$[0].reason') AS dropped
       FROM auto_quota_shadow`,

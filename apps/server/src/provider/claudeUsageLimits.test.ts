@@ -316,17 +316,9 @@ describe("claudeRateLimitEventToUpdate", () => {
     },
   );
 
-  // Five native Claude frames from one token-configured instance. Times and usage are anonymized.
+  // Anonymized setup-token frames. ProviderInstanceRegistry.test.ts exercises the
+  // fifth frame, which lacks top-level utilization, through a managed snapshot.
   const weeklyFrames = [
-    {
-      status: "allowed",
-      resetsAt: 1792760400,
-      rateLimitType: "seven_day",
-      overageStatus: "rejected",
-      overageDisabledReason: "org_level_disabled",
-      isUsingOverage: false,
-      unifiedWindows: { seven_day: { utilization: 0.41, resetsAt: 1792760400, status: "allowed" } },
-    },
     {
       status: "allowed_warning",
       resetsAt: 1792760400,

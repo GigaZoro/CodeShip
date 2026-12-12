@@ -45,6 +45,7 @@ import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 import * as Option from "effect/Option";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
@@ -53,6 +54,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { BUILT_IN_DRIVERS } from "./builtInDrivers.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
+import { claudeRateLimitEventToUpdate } from "./claudeUsageLimits.ts";
 import {
   answeringClaim,
   GRANTS_REACTIONS,
@@ -871,9 +873,53 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       const instance = yield* registry.getInstance(id);
       const snapshot = yield* instance!.snapshot.refresh;
       expect(snapshot.status).toBe("ready");
+      expect(snapshot.usageLimits?.unavailable?.reason).toBe("probeFailed");
+      // An anonymized native setup-token frame. The CLI omitted both tokenSource
+      // at initialization and top-level utilization in this weekly reading.
+      const weeklyFrame = {
+        status: "allowed",
+        resetsAt: 1792760400,
+        rateLimitType: "seven_day",
+        overageStatus: "rejected",
+        overageDisabledReason: "org_level_disabled",
+        isUsingOverage: false,
+        unifiedWindows: {
+          seven_day: { utilization: 0.41, resetsAt: 1792760400, status: "allowed" },
+        },
+      } as const;
+      const update = claudeRateLimitEventToUpdate(weeklyFrame, { overageIncluded: undefined });
+      const publish = yield* instance!.snapshot.bindUsageLimits;
+      yield* publish({ ...update!, checkedAt: snapshot.checkedAt });
+      const streamed = yield* instance!.snapshot.getSnapshot;
+      expect(streamed.usageLimits?.windows).toEqual([
+        expect.objectContaining({
+          id: "seven_day",
+          usedPercent: 41,
+          resetsAt: "2026-10-23T13:00:00.000Z",
+        }),
+      ]);
+      expect(streamed.usageLimits?.accountKey).toBeUndefined();
       expect(snapshot.auth.workspaceId).toBeUndefined();
       expect(snapshot.usageLimits?.accountKey).toBeUndefined();
       expect(snapshot.auth.profileId).toMatch(/^oauth-token:[0-9a-f]{16}$/);
+
+      // A snapshot left over from the browser login must fail the driver's
+      // identity check before it even asks the workspace to verify funding.
+      const spans: string[] = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          spans.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      const funding = yield* instance!.fundingForWorkspace!({
+        cwd: homePath,
+        model: "claude-sonnet-4-6",
+        provider: { ...streamed, auth: { ...streamed.auth, workspaceId: "browser-org" } },
+      }).pipe(Effect.withTracer(tracer));
+      expect(funding).toBe("unknown");
+      expect(spans).toContain("ClaudeDriver.fundingForWorkspace");
+      expect(spans).not.toContain("ClaudeProvider.workspaceFunding");
     }).pipe(Effect.provide(layerTest)),
   );
 
