@@ -737,6 +737,34 @@ describe("MessagesTimeline work rows", () => {
     },
   );
 
+  it("scrolls a tall expanded group internally and bounds inline tool arguments", async () => {
+    const query = "line\n".repeat(10000);
+    const entries = Array.from({ length: 4 }, (_, index) =>
+      work("bounded-" + index, {
+        label: "Example tool " + index,
+        toolTitle: "Example tool " + index,
+        tone: "tool",
+        itemType: "dynamic_tool",
+        toolLifecycleStatus: "completed",
+        toolData: { input: { query } },
+      }),
+    );
+    await using screen = await renderTimeline(entries);
+    await click(
+      screen.container.querySelector<HTMLElement>('[data-timeline-row-kind="work-toggle"] button')!,
+    );
+    const group = screen.getByRole("region", { name: "Tool calls" }).element();
+    const buttons = () => group.querySelectorAll<HTMLElement>('[role="button"]');
+    await vi.waitFor(() => expect(buttons()).toHaveLength(entries.length));
+    await act(() => {
+      for (const button of buttons()) button.click();
+    });
+    await vi.waitFor(() => {
+      expect(group.querySelector("pre")!.textContent!.length).toBeLessThan(32 * 1024);
+      expect(group.getBoundingClientRect().height).toBeLessThanOrEqual(window.innerHeight * 0.75);
+      expect(group.scrollHeight).toBeGreaterThan(group.clientHeight);
+    });
+  });
   it("keeps expanded tool output outside the row's toggle button", async () => {
     setup();
     await using screen = await renderTimeline([

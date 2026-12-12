@@ -4,6 +4,7 @@ import {
   resolveWorkEntryToolPresentation,
   toolGroupAction,
 } from "@t3tools/client-runtime/work-log/presentation";
+import { toolArgumentPreview } from "@t3tools/client-runtime/work-log/item-detail";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
@@ -116,7 +117,11 @@ export function buildToolCallExpandedBody(
           ? workEntry.toolData.input
           : undefined;
     if (input !== undefined) {
-      addBlock(resolve(msg("Tool input\n{input}"), { input: JSON.stringify(input, null, 2) }));
+      addBlock(
+        resolve(msg("Tool input\n{input}"), {
+          input: JSON.stringify(toolArgumentPreview(input), null, 2),
+        }),
+      );
     }
   }
   const command = workEntry.command?.trim();

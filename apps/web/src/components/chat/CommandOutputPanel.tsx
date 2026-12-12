@@ -178,7 +178,7 @@ function CommandCellHeader(props: {
 }) {
   const commandLine = props.command.split("\n", 1)[0];
   return (
-    <div className="sticky top-0 z-10 flex min-w-0 items-center gap-1.5 bg-background py-0.5">
+    <div className="sticky top-(--work-group-header-inset,0px) z-10 flex min-w-0 items-center gap-1.5 bg-background py-0.5">
       <Tooltip>
         <TooltipTrigger
           delay={500}
@@ -202,7 +202,7 @@ function CommandCellHeader(props: {
         ) : null}
       </Tooltip>
       {props.receipt ? (
-        <span className="shrink-0 font-sans tabular-nums text-muted-foreground">
+        <span className="min-w-0 max-w-1/3 truncate font-sans tabular-nums text-muted-foreground">
           {props.receipt}
         </span>
       ) : null}

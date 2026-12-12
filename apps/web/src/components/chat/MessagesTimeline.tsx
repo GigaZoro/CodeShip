@@ -108,6 +108,7 @@ import {
   timelineEntryRunId,
   resolveTimelineMinimapMarkerPercent,
   type MessagesTimelineRow,
+  timelineItemType,
   type TimelineLatestRun,
   nextStarredMessage,
   resolveStarJump,
@@ -1840,7 +1841,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
             </div>
           ) : null}
           <AudioPreviewUnmountContext value={onAudioUnmount}>
-            <TimelineRowContent row={item} />
+            <TimelineRowContent key={item.id} row={item} />
           </AudioPreviewUnmountContext>
         </div>
       </div>
@@ -1945,7 +1946,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 data={rows}
                 extraData={listExtraData}
                 keyExtractor={keyExtractor}
-                getItemType={getItemType}
+                getItemType={timelineItemType}
+                recycleItems
                 renderItem={renderItem}
                 estimatedItemSize={TIMELINE_ESTIMATED_ITEM_SIZE[interfaceDensity]}
                 initialScrollAtEnd={
@@ -2158,19 +2160,6 @@ function timelineRowSpanIndices(
 
 function keyExtractor(item: MessagesTimelineRow) {
   return item.id;
-}
-
-// LegendList estimates unmeasured rows from their type's average. Long messages of equal length
-// can differ in height by orders of magnitude, so each gets its own type to avoid nested-update loops.
-function getItemType(item: MessagesTimelineRow) {
-  if (item.kind !== "message") return item.kind;
-  if (isAutomaticServerContinuationMessage(item.message)) {
-    return "message:continuation";
-  }
-  const lengthBucket = Math.max(0, Math.floor(Math.log2(item.message.text.length / 1000)));
-  return lengthBucket < 2
-    ? `message:${item.message.role}:${lengthBucket}`
-    : `message:${item.message.id}`;
 }
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {

@@ -509,8 +509,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       viewedImage,
     );
   const expandedBody =
-    expanded && !isReasoning
-      ? plainOutput !== undefined
+    !expanded || isReasoning || (workEntry.projectedItem && plainOutput === undefined)
+      ? null
+      : plainOutput !== undefined
         ? plainOutput
         : buildToolCallExpandedBody(
             workEntry,
@@ -518,8 +519,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             previewText,
             viewedImage ? viewedImagePath : null,
             t,
-          )
-      : null;
+          );
   const plainOutputFetches =
     plainOutput !== undefined &&
     workEntry.projectedItem !== undefined &&

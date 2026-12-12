@@ -2,7 +2,10 @@ import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-titl
 import { msg, t, tn } from "@t3tools/shared/i18n";
 import * as DateTime from "effect/DateTime";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
-import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import {
+  isAutomaticServerContinuationMessage,
+  resolveUserMessagePresentation,
+} from "@t3tools/client-runtime/user-message";
 import { waitingOnTasksLabel } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isLiveSubagentTurnItem,
@@ -3307,6 +3310,22 @@ export function sameRowsInput(
     return false;
   }
   return Object.keys(left).length === Object.keys(right).length;
+}
+
+// LegendList uses a per-type height average. Keep line-heavy replies separate
+// from equally long single-line or folded Markdown to avoid repeated relayout.
+export function timelineItemType(item: MessagesTimelineRow) {
+  if (item.kind !== "message") return item.kind;
+  if (isAutomaticServerContinuationMessage(item.message)) return "message:continuation";
+  const { role, text } = item.message;
+  if (text.length < 2_000) return `message:${role}:short`;
+  if (text.length < 4_000) return `message:${role}:medium`;
+  const prefix = text.slice(0, 4096);
+  let breaks = 0;
+  for (let index = prefix.indexOf("\n"); index !== -1; index = prefix.indexOf("\n", index + 1)) {
+    if (++breaks === 64) return `message:${role}:multiline`;
+  }
+  return `message:${role}:long`;
 }
 
 /** When a row's content arrived, for the "new since your last visit" divider; NaN for live indicators. */
