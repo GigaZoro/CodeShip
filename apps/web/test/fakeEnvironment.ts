@@ -645,6 +645,7 @@ export function installFakeEnvironment(
     readonly providers?: ReadonlyArray<unknown>;
     /** Advertises Monitoring; a test answers its RPCs with `answerRpc`. */
     readonly monitoring?: boolean;
+    readonly threadFind?: boolean;
   },
 ): Disposable {
   threads = fixtures;
@@ -655,6 +656,7 @@ export function installFakeEnvironment(
       monitoringFixChats: options?.monitoring === true,
       monitoringFixChatHistory: options?.monitoring === true,
     }),
+    ...(options?.threadFind ? { threadFind: true } : {}),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
   pushServerConfigSnapshot();
