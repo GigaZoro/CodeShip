@@ -145,7 +145,11 @@ export function useBackgroundWorkDetails(input: DetailsInput) {
   const phase = selected ? taskPhase(selected) : t("This work is no longer pending.");
   const backgroundWorkDetails = (
     <>
-      <span ref={fallback} tabIndex={-1} className="sr-only focus:not-sr-only">
+      <span
+        ref={fallback}
+        tabIndex={-1}
+        className="sr-only focus:not-sr-only focus:absolute focus:z-10 focus:rounded-sm focus:bg-background focus:px-2 focus:outline-2 focus:outline-ring"
+      >
         {t("Background work")}
       </span>
       <Dialog

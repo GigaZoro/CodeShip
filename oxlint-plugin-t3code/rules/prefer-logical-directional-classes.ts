@@ -1,7 +1,7 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
 
 const physicalClass =
-  /(?:^|:)-?(?:(?:ml|mr|pl|pr|left|right)-(?:\d[\d./]*|px|auto|full|\[.+\]|\(.+\))|text-(?:left|right)|(?:border|rounded)-[lr](?:-.+)?)!?$/u;
+  /(?:^|:)-?(?:(?:ml|mr|pl|pr|left|right)-(?:\d[\d./]*|px|auto|full|\[.+\]|\(.+\))|text-(?:left|right)|(?:border-[lr]|rounded-[tb]?[lr])(?:-.+)?)!?$/u;
 
 export default defineRule({
   meta: {
