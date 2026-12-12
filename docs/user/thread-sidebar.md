@@ -438,14 +438,19 @@ the row's long-press menu.
 
 ### Nest child chats
 
-Turn on **Settings → General → Nest child chats**, or run **Nest child chats** from the command
-palette, to list forks and launched chats under the chat they came from. On mobile the switch is in
-**Settings → General → Child chats**. A parent starts folded and shows how many chats came straight
-from it; click its chevron, or press Right and Left on the focused row, to unfold and fold it. A
-folded parent still shows the open chat under it, and a child keeps its place under its parent when
-you reorder the list. Rows nest at most two levels deep. A child nests only when its parent is listed
-in the same section or folder, so a pinned child, or one in another folder, stays where it is.
-Unfolded parents stay unfolded until you reload. Mobile nests the same way; tap the count to unfold.
+On web and desktop, forks and launched chats start folded under their root chat by default.
+Click the agent count to see all descendants, then click a chat to open it. You can also press
+Right and Left on the focused root to unfold and fold it. The open chat stays visible when folded.
+
+The icons beside the total count working agents, failed agents, and idle agents with an open
+pull request. Local changes without an open pull request aren't counted. A red dot flags a
+failed descendant even when folded.
+Expand **Agent chats without a listed parent** to find active chats whose parent is elsewhere,
+for example pinned or settled. Folding a group never settles its chats.
+
+To list chats separately, turn off **Settings → General → Nest child chats** or run **Stop nesting
+child chats** from the command palette. On mobile, use **Settings → General → Child chats**
+and tap a parent's count to unfold its children.
 
 To see one chat's family alone, its first chat and every chat that came from it, choose **Show only
 this chat's family** from the row's context menu or the command palette on web and desktop. A

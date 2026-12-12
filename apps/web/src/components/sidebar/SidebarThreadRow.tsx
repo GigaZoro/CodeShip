@@ -1,3 +1,4 @@
+import type { AgentRollup } from "./sidebarChatFamilyFilter";
 import { IssueGlyph, issueStatePresentation } from "../issue/issuePresentation";
 import { ThreadDetailsIssueRows } from "../chat/ThreadDetailsIssueRows";
 import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
@@ -69,6 +70,8 @@ import {
 
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
+  ActivityIcon,
+  BotIcon,
   AlarmClockIcon,
   AlarmClockOffIcon,
   BellIcon,
@@ -999,7 +1002,7 @@ type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
   // "Nest child chats": the row's depth in its chat tree and the rows listed under it.
   nestDepth?: number | undefined;
-  nestedChildCount?: number | undefined;
+  agentRollup?: AgentRollup | undefined;
   nestedChildrenExpanded?: boolean | undefined;
   onToggleNestedChildren?: ((threadKey: string, open: boolean) => void) | undefined;
   // "folder" is a one-line row inside a sidebar folder;
@@ -1480,34 +1483,76 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const runningChildrenMenuOpen = runningChildrenMenuOpenRaw && showsRunningChildrenChip;
   const runningChildrenLabel =
     runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null;
-  const nestedChildCount = props.nestedChildCount ?? 0;
   const onToggleNestedChildren = props.onToggleNestedChildren;
   const nestingParent =
-    nestedChildCount > 0 && onToggleNestedChildren !== undefined
-      ? { expanded: props.nestedChildrenExpanded === true, childCount: nestedChildCount }
+    props.agentRollup && props.agentRollup.agents > 0 && onToggleNestedChildren
+      ? { ...props.agentRollup, expanded: props.nestedChildrenExpanded === true }
       : null;
   const childChatsLabel = nestingParent
-    ? tn(nestingParent.childCount, "{count} child chat", "{count} child chats")
+    ? [
+        tn(nestingParent.agents, "{count} agent", "{count} agents"),
+        nestingParent.working > 0 &&
+          tn(nestingParent.working, "{count} working", "{count} working"),
+        nestingParent.failed > 0 && t("{count} failed", { count: nestingParent.failed }),
+        nestingParent.idleUnmerged > 0 &&
+          tn(
+            nestingParent.idleUnmerged,
+            "{count} idle with unmerged work",
+            "{count} idle with unmerged work",
+          ),
+      ]
+        .filter(Boolean)
+        .join(" · ")
     : null;
   const nestingIndentClassName = NESTING_INDENT_CLASS_NAMES[props.nestDepth ?? 0];
   const childDisclosure = nestingParent ? (
-    <button
-      type="button"
-      data-sidebar-expander
-      aria-expanded={nestingParent.expanded}
-      aria-label={nestingParent.expanded ? t("Hide child chats") : t("Show child chats")}
-      onClick={(event) => {
-        event.stopPropagation();
-        onToggleNestedChildren?.(threadKey, !nestingParent.expanded);
-      }}
-      className="-ms-1 inline-flex h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center gap-0.5 rounded-sm px-0.5 text-muted-foreground text-xs tabular-nums outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    <SharedTooltipTrigger
+      label={<>{childChatsLabel}</>}
+      render={
+        <button
+          type="button"
+          data-sidebar-expander
+          aria-expanded={nestingParent.expanded}
+          aria-label={[
+            nestingParent.expanded ? t("Hide child chats") : t("Show child chats"),
+            childChatsLabel,
+          ].join(" · ")}
+          onClick={(event) => {
+            event.stopPropagation();
+            onToggleNestedChildren?.(threadKey, !nestingParent.expanded);
+          }}
+          className="-ms-1 inline-flex h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center gap-0.5 rounded-sm px-0.5 text-muted-foreground text-xs tabular-nums outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        />
+      }
     >
       <ChevronRightIcon
         aria-hidden
         className={cn("size-3.5", nestingParent.expanded && "rotate-90")}
       />
-      {nestingParent.childCount}
-    </button>
+      <BotIcon aria-hidden className="size-3.5" />
+      {nestingParent.agents}
+      {nestingParent.failed > 0 && (
+        <span
+          className="ms-1 inline-flex items-center gap-0.5 font-medium text-error-foreground"
+          data-row-marker="agent-failure"
+        >
+          <CircleAlertIcon aria-hidden className="size-3 fill-current stroke-sidebar" />
+          {nestingParent.failed}
+        </span>
+      )}
+      {nestingParent.working > 0 && (
+        <span className="ms-1 inline-flex items-center gap-0.5">
+          <ActivityIcon aria-hidden className="size-3" />
+          {nestingParent.working}
+        </span>
+      )}
+      {nestingParent.idleUnmerged > 0 && (
+        <span className="ms-1 inline-flex items-center gap-0.5">
+          <PullRequestGlyph.pullRequest aria-hidden className="size-3" />
+          {nestingParent.idleUnmerged}
+        </span>
+      )}
+    </SharedTooltipTrigger>
   ) : null;
   // The React Compiler caches render results on their inputs, so a clock read
   // here would stay frozen until `thread` changes and a queued-turn gate would

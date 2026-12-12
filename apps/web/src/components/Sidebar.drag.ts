@@ -122,11 +122,13 @@ export function createSidebarSortingStrategy(input: {
       snoozed: [],
       settled: [],
     };
+    const agentRows: SidebarListItem[] = [];
     let cardHeight = input.cardHeight;
     let slimHeight = input.slimHeight;
     let headerScale: number | undefined;
     for (const [index, item] of items.entries()) {
       if (item.kind === "marker") {
+        if (item.marker === "agents-header") agentRows.push(item);
         if (isShelfHeader(item)) {
           const height = rects[index]?.height;
           if (height) headerScale ??= height / 32;
@@ -136,7 +138,8 @@ export function createSidebarSortingStrategy(input: {
       if (item.section === "active" || item.section === "working")
         cardHeight ??= rects[index]?.height;
       else slimHeight ??= rects[index]?.height;
-      if (item.key !== active.key) groups[item.section].push(item);
+      if (item.section === "active" && agentRows.length > 0) agentRows.push(item);
+      else if (item.key !== active.key) groups[item.section].push(item);
     }
     const scale =
       slimHeight !== undefined ? slimHeight / 36 : (headerScale ?? (cardHeight ?? 82) / 82);
@@ -180,6 +183,7 @@ export function createSidebarSortingStrategy(input: {
     projected.push(...groups.pinned);
     marker("pinned-divider");
     section("active");
+    projected.push(...agentRows);
     if (items.some((item) => item.kind === "marker" && item.marker === "working-header")) {
       marker("working-header");
       projected.push(...groups.working);

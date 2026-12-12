@@ -579,6 +579,8 @@ describe("sidebar drag projection", () => {
       divider,
       thread("a1", "active"),
       thread("a2", "active"),
+      marker("agents-header"),
+      thread("child", "active"),
       marker("working-header"),
       thread("w", "working"),
       settledHeader,
@@ -588,6 +590,8 @@ describe("sidebar drag projection", () => {
     expect(preview(input, "p", "a1").get("a2")?.y).toBe(46);
     const byTime = preview({ ...input, activeOrder: ["a1", "a2", "p"] }, "p", "a1");
     expect(byTime.get("a2")?.y).toBe(-37);
+    expect(byTime.get(sidebarMarkerId("agents-header"))?.y).toBe(46);
+    expect(byTime.get("child")?.y).toBe(46);
     expect(byTime.get(sidebarMarkerId("working-header"))?.y).toBe(46);
     expect(byTime.get("w")?.y).toBe(46);
   });

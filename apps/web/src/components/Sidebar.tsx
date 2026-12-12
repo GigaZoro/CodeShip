@@ -54,15 +54,13 @@ import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import {
   SIDEBAR_CHAT_NESTING,
+  sidebarChatRows,
+  sidebarChatFamilies,
+  type SidebarChatRow,
   setSidebarChatFamilyFocus,
   useSidebarChatFamilyFocus,
 } from "./sidebar/sidebarChatFamilyFilter";
-import {
-  chatParentOpenStateAtom,
-  type NestedChatRow,
-  nestChatRows,
-  setChatParentOpen,
-} from "@t3tools/client-runtime/chat-nesting";
+import { chatParentOpenStateAtom, setChatParentOpen } from "@t3tools/client-runtime/chat-nesting";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
@@ -119,6 +117,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   AuthOrchestrationOperateScope,
+  threadFolderKeyOf,
   type ContextMenuSource,
   ProjectId,
   type ScopedThreadRef,
@@ -677,32 +676,37 @@ export function useSidebarThreads(input: {
   const nestChildChats = useClientSettings((s) => s.sidebarNestChildChats);
   const chatParentOpenState = useAtomValue(chatParentOpenStateAtom);
   // Working shelf rows can be copies of folder rows, so they keep their own tree.
-  const nestedRows = new Map<string, NestedChatRow<EnvironmentThreadShell>>();
-  const workingNestedRows = new Map<string, NestedChatRow<EnvironmentThreadShell>>();
+  const nestedRows = new Map<string, SidebarChatRow>();
+  const workingNestedRows = new Map<string, SidebarChatRow>();
+  const [unlistedExpanded, setUnlistedExpanded] = useState(false);
+  const unlisted: EnvironmentThreadShell[] = [];
   const nest = (
     list: readonly EnvironmentThreadShell[],
-    into: Map<string, NestedChatRow<EnvironmentThreadShell>> = nestedRows,
+    into = nestedRows,
+    groupUnlisted = false,
   ): readonly EnvironmentThreadShell[] => {
     if (!nestChildChats) return list;
-    const rows = nestChatRows(list, SIDEBAR_CHAT_NESTING, {
+    const result = sidebarChatRows(list, {
       openState: chatParentOpenState,
       revealKey: routeRowThreadKey,
+      groupUnlisted,
     });
-    for (const row of rows) into.set(row.key, row);
-    return rows.map((row) => row.thread);
+    for (const row of result.rows) into.set(row.key, row);
+    for (const thread of result.unlisted) unlisted.push(thread);
+    return result.rows.map((row) => row.thread);
   };
   // Every chat in display order with its family's root, so a folder caps whole families.
   const chatFamilies = (list: readonly EnvironmentThreadShell[]) => {
     if (!nestChildChats) return null;
-    const allOpen = new Map(list.map((thread) => [SIDEBAR_CHAT_NESTING.keyOf(thread), true]));
+    const families = sidebarChatFamilies(list, true);
+    for (const thread of families.unlisted) unlisted.push(thread);
     const rootOf = new Map<EnvironmentThreadShell, string>();
     let rootKey = "";
-    const rows = nestChatRows(list, SIDEBAR_CHAT_NESTING, { openState: allOpen });
-    for (const row of rows) {
+    for (const row of families.listed) {
       if (row.depth === 0) rootKey = row.key;
       rootOf.set(row.thread, rootKey);
     }
-    return { threads: rows.map((row) => row.thread), rootOf };
+    return { threads: families.listed.map((row) => row.thread), rootOf };
   };
   const [settledShelfExpanded, setSettledShelfExpanded] = useLocalStorage(
     SETTLED_SHELF_EXPANDED_KEY,
@@ -817,7 +821,18 @@ export function useSidebarThreads(input: {
     settled: allSettledThreads,
   });
   const activeThreads = userFolderSplit.active;
-  const listedActiveThreads = nest(activeThreads);
+  const flat = grouping.machines === null && grouping.projects === null;
+  // Keep the Working shelf as a shortcut when the family also lists a working child.
+  const activeList =
+    flat && nestChildChats && workingThreads.length > 0
+      ? [
+          ...activeThreads,
+          ...workingThreads.filter(
+            (thread) => threadFolderKeyOf(thread.folder) === null && chatParentRef(thread) !== null,
+          ),
+        ]
+      : activeThreads;
+  const listedActiveThreads = flat ? nest(activeList, nestedRows, true) : activeThreads;
   const settledThreads = userFolderSplit.settled;
   const settledFolderOptions = resolveThreadFolders(
     [],
@@ -887,8 +902,9 @@ export function useSidebarThreads(input: {
     }
     const target = targets?.folders?.get(key);
     const families = chatFamilies(threads);
+    const listed = families?.threads ?? threads;
     const preview = capSidebarFolderThreads(
-      families?.threads ?? threads,
+      listed,
       SIDEBAR_FOLDER_PREVIEW_COUNT,
       keepInFolderPreview,
       batch ? target : undefined,
@@ -899,7 +915,7 @@ export function useSidebarThreads(input: {
       key,
       expansionKeys,
       collapsed: false,
-      threads: nest(showingAll ? threads : preview.visible),
+      threads: nest(showingAll ? listed : preview.visible),
       hiddenThreads: EMPTY_THREADS,
       more:
         preview.overflow.length > 0 && !showingAll
@@ -911,7 +927,7 @@ export function useSidebarThreads(input: {
               shown: preview.visible.length,
             }
           : target !== undefined
-            ? { state: "less", count: 0, shown: threads.length }
+            ? { state: "less", count: 0, shown: listed.length }
             : null,
     };
   };
@@ -1029,10 +1045,16 @@ export function useSidebarThreads(input: {
     folders?.flatMap((folder) =>
       folder.kind === "machine" ? [folder, ...folder.projects] : [folder],
     ) ?? null;
+  const visibleUnlisted = unlistedExpanded
+    ? unlisted
+    : routeThreadOnly(unlisted, routeRowThreadKey);
+  const unlistedKeys = new Set(unlisted.map(threadShellKey));
   const allFolderList: readonly SidebarFolder[] = [...userFolders, ...(folderList ?? [])];
-  const folderThreadKeys = new Set(
-    allFolderList.flatMap((folder) => folder.threads.map(threadShellKey)),
-  );
+  const primaryRowKeys = new Set([
+    ...allFolderList.flatMap((folder) => folder.threads.map(threadShellKey)),
+    ...(flat ? listedActiveThreads.map(threadShellKey) : []),
+    ...visibleUnlisted.map(threadShellKey),
+  ]);
   // Project folders inside closed machine folders count too, so "all" means all.
   const allProjectFolders: readonly SidebarFolderState[] =
     folders?.flatMap((folder) =>
@@ -1040,13 +1062,14 @@ export function useSidebarThreads(input: {
     ) ?? [];
   // A working thread keeps its row in its folder; its Working shelf row is a copy.
   const workingCopyKeys = new Set(
-    visibleWorkingThreads.map(threadShellKey).filter((key) => folderThreadKeys.has(key)),
+    visibleWorkingThreads.map(threadShellKey).filter((key) => primaryRowKeys.has(key)),
   );
   const orderedThreads = [
     ...needsYouThreads,
     ...visiblePinnedThreads,
     ...userFolders.flatMap((folder) => folder.threads),
     ...(folderList === null ? listedActiveThreads : folderList.flatMap((folder) => folder.threads)),
+    ...visibleUnlisted,
     ...visibleWorkingThreads.filter((thread) => !workingCopyKeys.has(threadShellKey(thread))),
     ...visibleSnoozedThreads,
     ...renderedSettledThreads,
@@ -1063,7 +1086,9 @@ export function useSidebarThreads(input: {
   }
   const { topLevelKeys: topLevelDropKeys, ...dropOrders } = sidebarDropOrders(
     pinnedThreads,
-    activeThreads,
+    unlisted.length
+      ? activeThreads.filter((thread) => !unlistedKeys.has(threadShellKey(thread)))
+      : activeThreads,
     nestChildChats ? SIDEBAR_CHAT_NESTING : null,
     threadShellKey,
   );
@@ -1072,6 +1097,11 @@ export function useSidebarThreads(input: {
     // The lists the sidebar draws outside user folders; the partition's own lists hold every thread.
     activeThreads,
     listedActiveThreads,
+    unlisted,
+    visibleUnlisted,
+    unlistedKeys,
+    unlistedExpanded,
+    setUnlistedExpanded,
     chatFamilyFiltered,
     nestedRows,
     workingNestedRows,
@@ -2101,6 +2131,11 @@ export default function Sidebar({
     pinnedKeysById,
     activeKeysById,
     listedActiveThreads,
+    unlisted,
+    visibleUnlisted,
+    unlistedKeys,
+    unlistedExpanded,
+    setUnlistedExpanded,
     chatFamilyFiltered,
     nestedRows,
     workingNestedRows,
@@ -3271,9 +3306,18 @@ export default function Sidebar({
     const pinnedRows = rowsOf(visiblePinnedThreads, "pinned");
     items.push(...pinnedRows);
     items.push({ kind: "marker", marker: "pinned-divider" });
-    const activeRows = rowsOf(listedActiveThreads, "active");
+    const activeRows = rowsOf(
+      folders === null
+        ? listedActiveThreads
+        : listedActiveThreads.filter((thread) => !unlistedKeys.has(threadShellKey(thread))),
+      "active",
+    );
     items.push({ kind: "marker", marker: "active-placeholder" });
     items.push(...activeRows);
+    if (unlisted.length > 0) {
+      items.push({ kind: "marker", marker: "agents-header" });
+      items.push(...rowsOf(visibleUnlisted, "active"));
+    }
     if (workingThreads.length > 0) {
       items.push({ kind: "marker", marker: "working-header" });
       items.push(...rowsOf(visibleWorkingThreads, "working"));
@@ -3317,6 +3361,7 @@ export default function Sidebar({
     needsYouThreads.length + sidebarListItems.length + visibleDraftSessionCount > 0;
   const shelfExpansionKey = [
     pinnedShelfExpanded,
+    unlistedExpanded,
     workingShelfExpanded,
     snoozedShelfExpanded,
     settledShelfExpanded,
@@ -3330,9 +3375,16 @@ export default function Sidebar({
     previousShelfExpansionKeyRef.current = shelfExpansionKey;
     listMotionRef.current?.update(listMotionAnimate && shelvesUnchanged, listMotionSizeKey);
   });
+  const sortableItems =
+    workingCopyKeys.size === 0
+      ? sidebarListItems
+      : sidebarListItems.filter(
+          (item) =>
+            item.kind !== "thread" || item.section !== "working" || !workingCopyKeys.has(item.key),
+        );
   const resolveDropTarget = (activeKey: string, overId: string) =>
     resolveSidebarDropTarget(
-      sidebarListItems,
+      sortableItems,
       activeKey,
       overId,
       pinnedShelfExpanded ? undefined : pinnedKeys,
@@ -3347,7 +3399,7 @@ export default function Sidebar({
         : { ...current, targetSection: target?.section ?? null },
     );
   };
-  const sortableIds = sidebarListItems.map(sidebarListItemId);
+  const sortableIds = sortableItems.map(sidebarListItemId);
   // Keep non-drag orders constant to preserve sorting strategy and row identity during streaming.
   const { settledOrder: draggedSettledOrder, activeOrder: draggedActiveOrder } =
     dragState === null
@@ -3363,7 +3415,7 @@ export default function Sidebar({
         });
   const activeTimeOrdered = workingShelfEnabled || threadSort !== "default";
   const sidebarSortingStrategy = createSidebarSortingStrategy({
-    items: sidebarListItems,
+    items: sortableItems,
     enabled: !isContextDrag,
     boundaryLabelHeight: SIDEBAR_DRAG_LABEL_HEIGHT,
     settledOrder: draggedSettledOrder,
@@ -3406,7 +3458,7 @@ export default function Sidebar({
         );
       },
       {
-        items: sidebarListItems,
+        items: sortableItems,
         activationY: dragActivationY ?? null,
       },
     );
@@ -5178,12 +5230,16 @@ export default function Sidebar({
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
                       );
-                      const copy = folder === undefined && workingCopyKeys.has(threadKey);
+                      const copy =
+                        folder === undefined &&
+                        section === "working" &&
+                        workingCopyKeys.has(threadKey);
                       const needsYou = section === "needs-you";
                       const onWorkingShelf = folder === undefined && section === "working";
                       const nested = needsYou
                         ? undefined
                         : (onWorkingShelf ? workingNestedRows : nestedRows).get(threadKey);
+                      const unlistedChild = section === "active" && unlistedKeys.has(threadKey);
                       const nestedParentRow =
                         nested?.parentKey == null
                           ? undefined
@@ -5220,18 +5276,19 @@ export default function Sidebar({
                             renamingThreadKey === threadKey ||
                             !draggableThreadKeys.has(threadKey) ||
                             optimisticDrop !== null ||
+                            unlistedChild ||
                             (nested?.depth ?? 0) > 0
                           }
                           thread={thread}
                           variant={rowVariant}
                           inMachineFolder={inMachineFolder}
                           inProjectFolder={folder?.kind === "project"}
-                          nestDepth={nested?.depth}
-                          nestedChildCount={nested?.childCount}
+                          nestDepth={unlistedChild ? 1 : nested?.depth}
+                          agentRollup={nested?.rollup}
                           nestedChildrenExpanded={nested?.expanded}
                           onToggleNestedChildren={toggleNestedChildren}
                           navigationParent={
-                            nestedParentRow ??
+                            (unlistedChild ? "shelf:agents" : nestedParentRow) ??
                             folderRow ??
                             (section === "pinned" ||
                             section === "working" ||
@@ -5508,7 +5565,12 @@ export default function Sidebar({
                     for (const item of sidebarListItems) {
                       if (item.kind === "thread") {
                         // Folders draw active rows in their own place below.
-                        if (folders !== null && item.section === "active") continue;
+                        if (
+                          folders !== null &&
+                          item.section === "active" &&
+                          !unlistedKeys.has(item.key)
+                        )
+                          continue;
                         items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
                         continue;
                       }
@@ -5619,6 +5681,20 @@ export default function Sidebar({
                                     dragTargetSection !== "active"))
                               }
                               isDropTarget={dragTargetSection === "active"}
+                            />,
+                          );
+                          break;
+                        case "agents-header":
+                          items.push(
+                            <SidebarSectionHeader
+                              key="agents-header"
+                              marker="agents-header"
+                              label={t("Agent chats without a listed parent")}
+                              count={unlisted.length}
+                              toggle={{
+                                expanded: unlistedExpanded,
+                                onToggle: () => setUnlistedExpanded((value) => !value),
+                              }}
                             />,
                           );
                           break;

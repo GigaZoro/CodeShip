@@ -705,8 +705,7 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   sidebarWorkingShelfEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   sidebarFleetStripEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  // Opt-in: lists forks and launched chats under the chat they came from.
-  sidebarNestChildChats: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  sidebarNestChildChats: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // Shown after the built-in Ask the agent requests.
   customAgentActions: CustomAgentActions.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   sidebarProjectGroupingMode: SidebarProjectGroupingMode.pipe(

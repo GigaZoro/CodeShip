@@ -524,6 +524,12 @@ const catalog: MessageCatalog = {
   },
   "{count} identical hidden": "Приховано однакових: {count}",
   "{count} idle": "Простоюють: {count}",
+  "{count} idle with unmerged work": {
+    one: "{count} без активності з незлитими змінами",
+    few: "{count} без активності з незлитими змінами",
+    many: "{count} без активності з незлитими змінами",
+    other: "{count} без активності з незлитими змінами",
+  },
   "{count} images dropped": {
     one: "{count} зображення відкинуто",
     few: "{count} зображення відкинуто",
@@ -2873,6 +2879,7 @@ const catalog: MessageCatalog = {
   "Agent alerts": "Сповіщення агентів",
   "Agent browser access": "Доступ агентів до браузера",
   "Agent can do it": "Агент може це зробити",
+  "Agent chats without a listed parent": "Чати агентів без батьківського чату в списку",
   "agent credit removal": "видалення авторства агента",
   "agent credits": "кредити агента",
   "Agent device": "Пристрій агента",

@@ -148,7 +148,12 @@ export function SidebarNeedsYouLaterHeader(props: { count: number }) {
 }
 
 export function SidebarSectionHeader(props: {
-  marker: "pinned-header" | "working-header" | "snoozed-header" | "settled-header";
+  marker:
+    | "pinned-header"
+    | "agents-header"
+    | "working-header"
+    | "snoozed-header"
+    | "settled-header";
   label: string;
   /** A muted trailing count. */
   count: number;
@@ -170,7 +175,11 @@ export function SidebarSectionHeader(props: {
         expanded={props.toggle.expanded}
         tone={props.isDropTarget ? "accent" : props.dragging ? "emphasized" : "muted"}
         data-testid={`sidebar-${shelf}-shelf-toggle`}
-        accessory={<span className="font-normal tabular-nums">{props.count}</span>}
+        accessory={
+          <span className="font-normal tabular-nums">
+            {props.marker === "agents-header" ? `(${props.count})` : props.count}
+          </span>
+        }
       >
         {props.label}
       </CollapsibleSectionHeader>

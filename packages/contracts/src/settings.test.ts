@@ -907,3 +907,9 @@ describe("runLoopGuard settings", () => {
     ).toThrow();
   });
 });
+
+it("nests child chats by default and preserves a saved opt-out", () => {
+  expect(decodeClientSettings({}).sidebarNestChildChats).toBe(true);
+  expect(decodeClientSettings({ sidebarNestChildChats: false }).sidebarNestChildChats).toBe(false);
+  expect(decodeClientSettingsPatch({})).not.toHaveProperty("sidebarNestChildChats");
+});
