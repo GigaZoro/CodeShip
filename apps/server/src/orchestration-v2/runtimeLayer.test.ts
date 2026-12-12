@@ -53,7 +53,7 @@ import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import { AccountRouting, runLiftsScope } from "./AccountRouting.ts";
+import { AccountRouting, failoverLimitedLaunch, runLiftsScope } from "./AccountRouting.ts";
 import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
@@ -1763,6 +1763,233 @@ const attachRunningTurn = (threadId: ThreadId, run: OrchestrationV2Run) =>
 
     return { now, providerSession, providerThread, providerTurn, steerTurn };
   });
+
+const recoveryProviders = (now: DateTime.Utc) =>
+  [modelSelection.instanceId, alternateInstanceId].map((instanceId): ServerProvider => ({
+    instanceId,
+    driver,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: DateTime.formatIso(now),
+    models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  }));
+
+for (const scenario of [
+  "repo-cap",
+  "thread-limit",
+  "repo-cap-no-room",
+  "repo-cap-disabled",
+  "after-reset",
+  "cancel-before-reset",
+] as const) {
+  const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
+  const queueRouting = Layer.mock(AccountRouting)({
+    failoverLaunch: (input) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        return failoverLimitedLaunch({
+          ...input,
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            failoverLimitedThreads: true,
+            providerInstances: { [alternateInstanceId]: { driver } },
+          },
+          providers: recoveryProviders(now),
+          mcpSignInsNeeded: new Map(),
+          recordedLimits,
+          nowMs: DateTime.toEpochMillis(now),
+        });
+      }),
+  });
+
+  it.layer(layerTest.pipe(Layer.provide(queueRouting)))("queued account recovery", (it) => {
+    it.effect(`checks queued account availability at dispatch (${scenario})`, () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          autoResumeLimitedThreads: true,
+          failoverLimitedThreads: scenario !== "repo-cap-disabled",
+          providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
+        });
+        const threadId = ThreadId.make(`queue-recovery-${scenario}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          createdBy: "user",
+          creationSource: "web",
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Limited queue",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+
+        for (const index of [0, 1]) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:${index}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:${index}`),
+            text: `Prompt ${index}`,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            modelSelection,
+            dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
+          });
+        }
+        const [active, queued] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        assert.isDefined(active);
+        assert.isDefined(queued);
+        const now = yield* DateTime.now;
+        // Exhaustion happens after enqueue. The thread-local case precedes its global record.
+        const refusedAt = DateTime.formatIso(now);
+        if (scenario !== "thread-limit") {
+          recordedLimits.set(modelSelection.instanceId, [
+            { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })) },
+          ]);
+        }
+        if (scenario === "repo-cap-no-room") {
+          recordedLimits.set(alternateInstanceId, [{ refusedAt, resetAt: null }]);
+        }
+        if (scenario === "after-reset" || scenario === "cancel-before-reset") {
+          recordedLimits.set(alternateInstanceId, [
+            { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 5 })) },
+          ]);
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:end`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const waiting = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(waiting.runs.find((run) => run.id === queued.id)?.status, "queued");
+          if (scenario === "cancel-before-reset") {
+            yield* orchestrator.dispatch({
+              type: "queued-run.cancel",
+              threadId,
+              runId: queued.id,
+              commandId: CommandId.make(`${threadId}:cancel`),
+            });
+          }
+          yield* TestClock.adjust("5 minutes");
+        } else if (scenario !== "thread-limit") {
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:hold`),
+                type: "run.updated",
+                threadId,
+                runId: queued.id,
+                occurredAt: now,
+                payload: { ...queued, queueHeld: true, queueHeldByRepoCap: true },
+              },
+              {
+                id: EventId.make(`${threadId}:end`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "run.repo-cap-admit",
+            commandId: CommandId.make(`${threadId}:admit`),
+            threadId,
+            runId: queued.id,
+          });
+        } else {
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:error`),
+                type: "turn-item.updated",
+                threadId,
+                runId: active.id,
+                nodeId: active.rootNodeId!,
+                providerInstanceId: active.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${threadId}:error`),
+                  type: "error",
+                  threadId,
+                  runId: active.id,
+                  nodeId: active.rootNodeId!,
+                  providerThreadId: active.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  status: "failed",
+                  title: "Usage limit",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  failure: {
+                    class: "usage_limit",
+                    message: "Usage limit reached",
+                    code: "usage_limit",
+                    retryable: null,
+                  },
+                },
+              },
+              {
+                id: EventId.make(`${threadId}:failed`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                providerInstanceId: active.providerInstanceId,
+                occurredAt: now,
+                payload: { ...active, status: "failed", completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.resumeQueuedRuns;
+        }
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        const started = after.runs.find((run) => run.id === queued.id);
+        if (scenario === "cancel-before-reset") {
+          assert.equal(started?.status, "cancelled");
+          assert.deepEqual(after.thread.modelSelection, modelSelection);
+          return;
+        }
+        if (scenario === "repo-cap-no-room") {
+          assert.equal(started?.status, "queued");
+          assert.isTrue(started?.queueHeldByRepoCap);
+          return;
+        }
+        const expected =
+          scenario === "repo-cap-disabled" ? modelSelection.instanceId : alternateInstanceId;
+        assert.equal(started?.status, "starting");
+        assert.equal(started?.providerInstanceId, expected);
+        assert.notEqual(started?.queueHeldByRepoCap, true);
+        assert.deepEqual(after.thread.modelSelection, {
+          ...modelSelection,
+          instanceId: expected,
+        });
+      }),
+    );
+  });
+}
 
 it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
   const seedFailingRollbackThread = (name: string) =>
@@ -17864,23 +18091,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       const candidate = (yield* projections.getLimitRecoveryCandidates(sweep)).find(
         (row) => row.id === threadId,
       )!;
-      const providers = [modelSelection.instanceId, alternateInstanceId].map(
-        (instanceId): ServerProvider => ({
-          instanceId,
-          driver,
-          enabled: true,
-          installed: true,
-          version: null,
-          status: "ready",
-          auth: { status: "authenticated" },
-          checkedAt: DateTime.formatIso(now),
-          models: [
-            { slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null },
-          ],
-          slashCommands: [],
-          skills: [],
-        }),
-      );
+      const providers = recoveryProviders(now);
       const failover = limitFailoverCommand({
         mcpSignInsNeeded: new Map(),
         thread: candidate,

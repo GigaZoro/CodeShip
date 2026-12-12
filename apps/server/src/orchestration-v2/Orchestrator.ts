@@ -86,6 +86,7 @@ import {
 import {
   isProviderInstanceBackgroundAllowed,
   resolveProjectProviderInstanceEnabled,
+  usageLimitRecoveryChoice,
 } from "@t3tools/contracts/settings";
 import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
 import {
@@ -152,6 +153,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -164,6 +166,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { AccountRouting } from "./AccountRouting.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   isDrainingRef,
@@ -2470,6 +2473,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
+  const accountRouting = yield* Effect.serviceOption(AccountRouting);
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
@@ -3648,6 +3652,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly latestRunEnded?: boolean;
       readonly userStarted?: boolean;
       readonly admitRepoCapRun?: boolean;
+      readonly retryLimitedRunId?: RunId;
       readonly onUpdateDrainRefused?: () => void;
       readonly onAdmitted?: () => void;
     },
@@ -3685,6 +3690,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ? run.queueHeldByRepoCap === true
                     : run.queueHeld !== true),
               );
+        if (
+          options?.retryLimitedRunId !== undefined &&
+          storedQueuedRun?.id !== options.retryLimitedRunId
+        )
+          return;
         while (
           storedQueuedRun !== undefined &&
           isStalePullRequestWatchWake(projection, storedQueuedRun)
@@ -3779,17 +3789,60 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           return { ...run, modelSelection, providerInstanceId: modelSelection.instanceId };
         };
-        const nextRun = withQueuedModel(storedQueuedRun);
-        // A limited provider would fail and consume every waiting message.
+        const originalRun = withQueuedModel(storedQueuedRun);
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        const switching = usageLimitRecoveryChoice(settings) === "switch-and-resume";
+        if (options?.retryLimitedRunId !== undefined && !switching) return;
+        const nowForLimits = options?.userStarted === true ? undefined : yield* DateTime.now;
+        const threadLimited = usageLimitHoldsQueue(
+          projection,
+          originalRun.providerInstanceId,
+          nowForLimits,
+        );
+        let nextRun = originalRun;
+        // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
+        // Buffered notifications and linked seats belong to their original provider.
         if (
-          usageLimitHoldsQueue(
-            projection,
-            nextRun.providerInstanceId,
-            options?.userStarted === true ? undefined : yield* DateTime.now,
+          Option.isSome(accountRouting) &&
+          switching &&
+          storedMessage !== undefined &&
+          !isBufferedProviderNotification(storedMessage) &&
+          originalRun.autoRoute?.linkedBinding === undefined &&
+          !ServerSettings.isProviderInstanceDisabledForQueue(
+            settings,
+            projection.thread.projectId,
+            originalRun.providerInstanceId,
           )
         ) {
-          return;
+          const route = yield* accountRouting.value.failoverLaunch({
+            selection: originalRun.modelSelection,
+            projectId: projection.thread.projectId,
+            requesterThreadId: threadId,
+            scheduled: storedMessage.scheduledTaskId !== undefined,
+            discoverMcpSignIns: false,
+            queue: {
+              threadLimited,
+              runtimeMode: projection.thread.runtimeMode,
+              sameDriverOnly: projection.thread.reviewAssignment !== undefined,
+            },
+          });
+          // RepoCapWakeQueue owns its own retry and its slot. Ordinary queues have no such wake.
+          if (route.queueBlocked) return options?.admitRepoCapRun ? undefined : originalRun.id;
+          if (route.failover?.reason === "usageLimit") {
+            const { autoRoute: _superseded, ...run } = originalRun;
+            nextRun = {
+              ...run,
+              modelSelection: route.selection,
+              providerInstanceId: route.selection.instanceId,
+            };
+          }
         }
+        if (
+          nextRun === originalRun
+            ? threadLimited
+            : usageLimitHoldsQueue(projection, nextRun.providerInstanceId, nowForLimits)
+        )
+          return;
         // Waits without a hold: lowering the thread's mode starts the queue again. No wake waits
         // here: this server refuses runs and mode switches above its ceiling, so no session exists.
         if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
@@ -3813,7 +3866,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           failedRun.startedAt === null &&
           failedRun.workspacePreparation?.type === "worktree" &&
           projection.thread.worktreePath === null;
-        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         const instanceDisabledForProject = (instanceId: ProviderInstanceId) =>
           ServerSettings.isProviderInstanceDisabledForQueue(
             settings,
@@ -4632,6 +4684,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? FRESH_CONTEXT_DETACH_REASON
           : "Provider or model selection changed.";
         const queuedKeepAuto =
+          (queuedRun === nextRun &&
+            nextRun !== originalRun &&
+            threadIsAuto(projection.thread) &&
+            (originalRun.autoRoute !== undefined || followsCurrent)) ||
           queuedRun.autoRoute !== undefined ||
           (threadIsAuto(projection.thread) &&
             modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection));
@@ -4855,11 +4911,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  // The account can regain room without a thread event. Coalesce retries, then re-read the
+  // queue under its lock so a pause, cancellation or reordered message takes precedence.
+  const queuedLimitRetries = yield* FiberMap.make<RunId>();
+  const retryLimitedQueue = Effect.fn("Orchestrator.retryLimitedQueue")(
+    function* (threadId: ThreadId, runId: RunId) {
+      while (true) {
+        yield* Effect.sleep("5 minutes");
+        const blocked = yield* threadDispatch.withLock(
+          threadId,
+          startNextQueuedRunOnce(threadId, { retryLimitedRunId: runId }),
+        );
+        if (blocked !== runId) return;
+      }
+    },
+    (effect, threadId, runId) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Queued usage-limit retry failed", { threadId, runId, cause }),
+        ),
+        FiberMap.run(queuedLimitRetries, runId, { onlyIfMissing: true }),
+        Effect.asVoid,
+      ),
+  );
+
   // A provider failure hold leaves buffered wakes unheld, so a second pass starts the first one.
   const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
     startNextQueuedRunOnce(...args).pipe(
-      Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
+      Effect.filterOrElse(
+        (result) => result !== true,
+        () => startNextQueuedRunOnce(args[0]),
+      ),
+      Effect.flatMap((result) =>
+        typeof result === "string" ? retryLimitedQueue(args[0], result) : Effect.void,
       ),
     );
 

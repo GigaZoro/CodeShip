@@ -1131,6 +1131,12 @@ export type LaunchFailover =
   | { readonly reason: "mcpSignIn"; readonly mcpServers: ReadonlyArray<string> };
 
 interface LaunchInput {
+  /** Recheck a queued selection only for exhaustion, preserving its other launch choices. */
+  readonly queue?: {
+    readonly threadLimited: boolean;
+    readonly runtimeMode: RuntimeMode;
+    readonly sameDriverOnly: boolean;
+  };
   readonly selection: ModelSelection;
   readonly projectId: ProjectId;
   readonly scheduled?: boolean | undefined;
@@ -1139,6 +1145,8 @@ interface LaunchInput {
 }
 
 export interface LaunchRoute {
+  /** A known limit with no eligible destination must leave the message in the queue. */
+  readonly queueBlocked?: true;
   readonly selection: ModelSelection;
   /** Null when the launch stays on the account it named. */
   readonly failover: LaunchFailover | null;
@@ -1454,6 +1462,50 @@ function planFirstMove(
   return picked === undefined ? null : { selection: picked.selection, until: planWait.end };
 }
 
+function routeQueuedLaunch(
+  input: AccountRoutingContext & McpSignIns & LaunchInput,
+  queue: NonNullable<LaunchInput["queue"]>,
+): LaunchRoute {
+  const { selection } = input;
+  const current = input.providers.find((provider) => provider.instanceId === selection.instanceId);
+  if (
+    !current ||
+    !input.settings.failoverLimitedThreads ||
+    (!queue.threadLimited && accountLimitEnd(current, input, selection.model) === null)
+  ) {
+    return { selection, failover: null };
+  }
+  // A refusal on this thread can precede the account-wide projection. Never select it again.
+  const candidates = {
+    ...input,
+    background: true,
+    providers: input.providers.filter((provider) =>
+      supportsRuntimeMode(provider, queue.runtimeMode),
+    ),
+  };
+  const other = accountsWithRoom({
+    ...candidates,
+    driver: current.driver,
+    model: selection.model,
+    preferEarliestReset: input.scheduled === true,
+  }).find((account) => account.instanceId !== current.instanceId);
+  const cross =
+    queue.sameDriverOnly || (other && !other.onCredits)
+      ? undefined
+      : crossProviderRoutes(candidates, current.driver)[0];
+  if (cross && (!other || !cross.onCredits)) {
+    return {
+      selection: cross.selection,
+      failover: { reason: "usageLimit", crossProviderFrom: current.instanceId },
+    };
+  }
+  if (!other) return { selection, failover: null, queueBlocked: true };
+  return {
+    selection: { ...selection, instanceId: other.instanceId, model: other.model },
+    failover: { reason: "usageLimit" },
+  };
+}
+
 /**
  * A fresh launch whose provider has no plan usage left can use a configured or Auto alternative,
  * as `planFirstMove` orders them.
@@ -1463,6 +1515,7 @@ export function failoverLimitedLaunch(
 ): LaunchRoute {
   if (input.selection.quotaAwareAuto === true)
     return { selection: input.selection, failover: null };
+  if (input.queue) return routeQueuedLaunch(input, input.queue);
   const primary = routeNamedLaunch(input);
   const backgroundDisallowed =
     isBackgroundContext(input) &&
