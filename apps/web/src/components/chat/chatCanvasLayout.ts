@@ -21,6 +21,7 @@ export interface ChatCanvasPreview {
 const GAP = 12;
 export const DETAILS_CARD_CLEARANCE = 32;
 
+// All x coordinates (including the player’s left/right obstacle edges) run from inline start.
 export function resolveChatCanvasLayout({
   container,
   preview,
@@ -43,17 +44,17 @@ export function resolveChatCanvasLayout({
   findBar?: PreviewMiniPlayerObstacles["detailsCard"];
 }) {
   const centeredWidth = Math.max(0, Math.min(maxChatWidth, container.width - padding * 2));
-  const laneRight = detailsCard
+  const laneEndLimit = detailsCard
     ? detailsCard.left - DETAILS_CARD_CLEARANCE
     : container.width - padding;
-  const normalWidth = Math.max(0, Math.min(centeredWidth, laneRight - padding));
-  const canvasCenterLeft = (container.width - normalWidth) / 2;
-  const normalLeft = Math.max(padding, Math.min(canvasCenterLeft, laneRight - normalWidth));
+  const normalWidth = Math.max(0, Math.min(centeredWidth, laneEndLimit - padding));
+  const centerStart = (container.width - normalWidth) / 2;
+  const normalStart = Math.max(padding, Math.min(centerStart, laneEndLimit - normalWidth));
   let chat = {
-    left: normalLeft,
+    left: normalStart,
     width: normalWidth,
     insetStart: 0,
-    insetEnd: Math.max(0, container.width - normalLeft * 2 - normalWidth),
+    insetEnd: Math.max(0, container.width - normalStart * 2 - normalWidth),
   };
   let frame: PreviewMiniPlayerFrame | null = null;
   let overlapsChat = false;
@@ -110,11 +111,11 @@ export function resolveChatCanvasLayout({
       ),
     };
     const chatBeside = (player: PreviewMiniPlayerFrame) => {
-      const normalRight = normalLeft + normalWidth;
-      if (player.x >= normalRight + GAP) return chat;
+      const normalEnd = normalStart + normalWidth;
+      if (player.x >= normalEnd + GAP) return chat;
       const width = Math.min(maxChatWidth, player.x - GAP - padding);
       if (width < minChatWidth) return null;
-      const left = Math.min(normalLeft, player.x - GAP - width);
+      const left = Math.min(normalStart, player.x - GAP - width);
       return {
         left,
         width,
@@ -180,7 +181,7 @@ export function resolveChatCanvasLayout({
   );
   // A wider HTML preview stays centered on the chat column while that fits, and
   // clear of the details card and a mini player the chat column sits beside.
-  const laneEnd = frame ? Math.min(laneRight, frame.x - GAP) : laneRight;
+  const laneEnd = frame ? Math.min(laneEndLimit, frame.x - GAP) : laneEndLimit;
   const htmlPreviewWidth = overlapsChat ? 0 : Math.min(maxHtmlPreviewWidth, laneEnd - padding);
   const htmlPreview =
     htmlPreviewWidth > chat.width

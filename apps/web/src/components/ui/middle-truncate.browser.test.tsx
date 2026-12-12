@@ -67,3 +67,22 @@ describe("MiddleTruncate", () => {
     );
   });
 });
+
+it("isolates path direction and clips the inline end of a right-to-left title", async () => {
+  await using screen = await render(
+    <div dir="rtl" style={{ width: 107 }}>
+      <MiddleTruncate value="feature/long-path-to-main.ts" variant="cap-aligned" />
+      <MiddleTruncate value="דוגמה ארוכה מאוד לכותרת מקוצרת" tail={4} variant="cap-aligned" />
+    </div>,
+  );
+  const [path, title] = screen.container.querySelectorAll<HTMLElement>(
+    "[title] > span:first-child",
+  );
+  expect(getComputedStyle(path!).direction).toBe("ltr");
+  expect(getComputedStyle(title!).direction).toBe("rtl");
+  await expect.poll(() => title!.hasAttribute("data-overflow")).toBe(true);
+  expect(Number.parseFloat(getComputedStyle(title!.nextElementSibling!).translate)).toBeGreaterThan(
+    0,
+  );
+  expect(getComputedStyle(title!).overflowY).toBe("visible");
+});

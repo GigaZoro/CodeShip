@@ -33,4 +33,4 @@ export const NEEDS_YOU_FLOOR_VARIABLE = "--needs-you-floor";
 const NEEDS_YOU_HOST_CAP_CLASS = "max-h-[min(60%,max(40%,var(--needs-you-floor,0px)))]";
 
 /** The box's slot at the foot of the chat's details column. */
-export const NEEDS_YOU_DETAILS_SLOT_CLASS = `absolute right-3 bottom-3 z-20 flex w-(--thread-details-panel-width) flex-col gap-2 ${NEEDS_YOU_HOST_CAP_CLASS}`;
+export const NEEDS_YOU_DETAILS_SLOT_CLASS = `absolute end-3 bottom-3 z-20 flex w-(--thread-details-panel-width) flex-col gap-2 ${NEEDS_YOU_HOST_CAP_CLASS}`;

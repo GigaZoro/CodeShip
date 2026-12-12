@@ -1,6 +1,7 @@
 import { type ComponentProps, useLayoutEffect, useRef } from "react";
 
 import { observeResize } from "~/lib/observeResize";
+import { textDirection } from "~/textDirection";
 import { cn } from "~/lib/utils";
 
 export function MiddleTruncate({
@@ -20,22 +21,23 @@ export function MiddleTruncate({
   const split = raw && collapseSegments(raw);
   const headRef = useRef<HTMLSpanElement>(null);
   const head = split?.head;
+  const direction = props.dir ?? textDirection(value) ?? "auto";
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fits the head span's DOM text and refits it through a ResizeObserver
   useLayoutEffect(() => {
     const element = headRef.current;
     // A new head can keep the same box size, so refit here, not only on resize.
     if (!element || head === undefined) return;
-    scheduleFit(element);
-    return observeResize(element, () => scheduleFit(element));
-  }, [head]);
+    scheduleFit(element, direction);
+    return observeResize(element, () => scheduleFit(element, direction));
+  }, [head, direction]);
   return (
     <span
+      dir={direction}
       {...(showTitle ? { title: value } : {})}
       className={cn(
         "inline-flex min-w-0 max-w-full overflow-hidden whitespace-nowrap",
         variant === "cap-aligned" &&
-          // Padding keeps descenders inside the box, so the cut does not clip them.
-          "overflow-x-clip overflow-y-visible [&>span]:[text-box:trim-both_cap_alphabetic] [&>span]:-mb-1 [&>span]:pb-1 [&>span]:overflow-x-clip [&>span]:overflow-y-visible",
+          "overflow-x-clip overflow-y-visible [&>span]:text-cap-trim [&>span]:overflow-x-clip [&>span]:overflow-y-visible",
         className,
       )}
       {...props}
@@ -63,41 +65,51 @@ export function MiddleTruncate({
 // Fitting heads one by one forces a layout per row, since each read follows the previous
 // head's write. Heads queued in one commit or resize delivery fit together in a microtask,
 // still before paint: all reads, then all writes.
-const pendingFits = new Set<HTMLElement>();
+const pendingFits = new Map<HTMLElement, string>();
 
-function scheduleFit(head: HTMLElement) {
+function scheduleFit(head: HTMLElement, direction: string) {
   if (pendingFits.size === 0) queueMicrotask(fitPendingHeads);
-  pendingFits.add(head);
+  pendingFits.set(head, direction);
 }
 
 // An overflowing head is cut after its last whole character: clip the partial glyph
-// and slide the tail left over the slack. Neither changes layout, so the observed
+// and slide the tail back over the slack. Neither changes layout, so the observed
 // size stays the true available width.
 function fitPendingHeads() {
-  const heads = [...pendingFits].filter((head) => head.isConnected);
+  const heads = [...pendingFits.keys()].filter((head) => head.isConnected);
+  const directions = heads.map((head) => pendingFits.get(head));
   pendingFits.clear();
   const overflowing = heads.map(
     (head) => head.scrollWidth > head.clientWidth && head.firstChild instanceof Text,
   );
   heads.forEach((head, index) => head.toggleAttribute("data-overflow", overflowing[index]));
-  const slacks = heads.map((head, index) => (overflowing[index] ? measureSlack(head) : 0));
+  const fits = heads.map((head, index) => {
+    if (!overflowing[index]) return null;
+    const rtl =
+      (directions[index] === "auto" ? getComputedStyle(head).direction : directions[index]) ===
+      "rtl";
+    return { rtl, slack: measureSlack(head, rtl) };
+  });
   heads.forEach((head, index) => {
-    const slack = slacks[index]!;
-    head.style.clipPath = slack > 0 ? `inset(-0.25em ${slack}px -0.25em 0)` : "";
+    const { slack, rtl } = fits[index] ?? { slack: 0, rtl: false };
+    head.style.clipPath =
+      slack > 0 ? `inset(-0.5em ${rtl ? 0 : slack}px -0.5em ${rtl ? slack : 0}px)` : "";
     const tail = head.nextElementSibling;
-    if (tail instanceof HTMLElement) tail.style.translate = slack > 0 ? `-${slack}px 0` : "";
+    if (tail instanceof HTMLElement)
+      tail.style.translate = slack > 0 ? `${rtl ? slack : -slack}px 0` : "";
   });
 }
 
-function measureSlack(head: HTMLElement) {
+function measureSlack(head: HTMLElement, rtl: boolean) {
   const text = head.firstChild as Text;
   const range = document.createRange();
-  const left = head.getBoundingClientRect().left;
+  const box = head.getBoundingClientRect();
   const width = head.clientWidth;
   const widthTo = (end: number) => {
     range.setStart(text, 0);
     range.setEnd(text, end);
-    return range.getBoundingClientRect().right - left;
+    const bounds = range.getBoundingClientRect();
+    return rtl ? box.right - bounds.left : bounds.right - box.left;
   };
   let fits = 0;
   let over = text.length;

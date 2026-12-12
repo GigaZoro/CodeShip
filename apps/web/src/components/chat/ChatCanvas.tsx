@@ -130,20 +130,29 @@ export function ChatCanvas({
       const canvasBounds = element.getBoundingClientRect();
       const findBarBounds = findBar?.getBoundingClientRect();
       const styles = getComputedStyle(probe);
+      const rtl = styles.direction === "rtl";
       store.getState().setMeasurements(
         {
           findBar:
             detailsCardTopInset > 0
               ? {
-                  left: findBarBounds ? findBarBounds.left - canvasBounds.left : 0,
-                  right: findBarBounds ? findBarBounds.right - canvasBounds.left : 0,
+                  left: findBarBounds
+                    ? rtl
+                      ? canvasBounds.right - findBarBounds.right
+                      : findBarBounds.left - canvasBounds.left
+                    : 0,
+                  right: findBarBounds
+                    ? rtl
+                      ? canvasBounds.right - findBarBounds.left
+                      : findBarBounds.right - canvasBounds.left
+                    : 0,
                   bottom: findBarBounds ? findBarBounds.bottom - canvasBounds.top : 0,
                 }
               : null,
           width,
           narrowestWidth: transitionWidths?.narrowestWidth ?? width,
           height: element.clientHeight,
-          padding: Number.parseFloat(styles.paddingLeft),
+          padding: Number.parseFloat(styles.paddingInlineStart),
           maxChatWidth: Number.parseFloat(styles.width),
           maxHtmlPreviewWidth: Number.parseFloat(getComputedStyle(htmlPreviewProbe).width),
           minChatWidth: Number.parseFloat(styles.minWidth),
@@ -221,7 +230,7 @@ export function ChatCanvas({
         <div
           ref={widthProbeRef}
           aria-hidden
-          className="pointer-events-none invisible absolute h-0 w-(--chat-content-max-width) min-w-[40rem] box-content ps-3 sm:ps-12"
+          className="pointer-events-none invisible absolute h-0 w-(--chat-content-max-width) min-w-[40rem] box-content ps-(--chat-canvas-gutter)"
         />
         <div
           ref={htmlPreviewWidthProbeRef}
