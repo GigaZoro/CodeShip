@@ -44,6 +44,7 @@ const TEST_ONLY_DEPS = {
   "@t3tools/scripts": [
     "@t3tools/desktop",
     "@t3tools/mobile",
+    "@t3tools/oxlint-plugin-t3code",
     "@t3tools/web",
     "t3",
     "@t3tools/provider-cursor",

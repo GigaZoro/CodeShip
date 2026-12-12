@@ -259,7 +259,10 @@ export default defineConfig({
       "apps/mobile/uniwind-types.d.ts",
     ],
     plugins: ["eslint", "oxc", "react", "unicorn", "typescript"],
-    jsPlugins: ["./oxlint-plugin-t3code/index.ts", "@shadcn/lint"],
+    jsPlugins: [
+      NodeURL.fileURLToPath(new URL("./oxlint-plugin-t3code/index.ts", import.meta.url)),
+      "@shadcn/lint",
+    ],
     settings: {
       shadcn: { ui: "~/components/ui" },
     },
