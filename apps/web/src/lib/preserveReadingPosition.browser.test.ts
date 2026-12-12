@@ -32,4 +32,32 @@ describe("preserveReadingPosition", () => {
 
     await vi.waitFor(() => expect(Math.abs(markerTop() - before)).toBeLessThan(2));
   });
+
+  it("keeps the same line when a split resizes an off-center message lane", async () => {
+    const scroller = document.createElement("div");
+    scroller.style.cssText =
+      "width:600px;height:240px;overflow-y:auto;overflow-anchor:none;font:16px/20px serif;";
+    const lane = document.createElement("div");
+    lane.dataset.timelineRoot = "true";
+    lane.style.width = "40%";
+    lane.append("text that wraps in the narrow lane ".repeat(45));
+    const marker = document.createElement("p");
+    marker.textContent = "Marker";
+    lane.append(marker, "more text ".repeat(100));
+    const outside = document.createElement("div");
+    outside.style.cssText =
+      "position:absolute;inset-inline-start:45%;top:0;height:3000px;width:50%";
+    outside.textContent = "outside ".repeat(1200);
+    scroller.style.position = "relative";
+    scroller.append(lane, outside);
+    document.body.append(scroller);
+    onTestFinished(() => scroller.remove());
+    onTestFinished(preserveReadingPosition(scroller, () => true, "[data-timeline-root]"));
+    const top = () => marker.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    scroller.scrollTop += top() - 20;
+    scroller.dispatchEvent(new Event("scroll"));
+    const before = top();
+    scroller.style.width = "460px";
+    await vi.waitFor(() => expect(Math.abs(top() - before)).toBeLessThanOrEqual(2));
+  });
 });

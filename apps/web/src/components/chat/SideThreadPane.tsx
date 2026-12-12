@@ -204,7 +204,7 @@ export default function SideThreadPane(props: {
       data-testid="side-thread-pane"
       className="flex h-full min-h-0 flex-col"
     >
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border ps-3 pe-1 pointer-coarse:h-11 pointer-coarse:gap-3">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border ps-3 pe-1 pointer-coarse:h-11 pointer-coarse:gap-5 pointer-coarse:pe-3">
         <h2 className="min-w-0 flex-1 truncate text-xs font-medium" dir="auto">
           {title}
         </h2>
@@ -225,10 +225,11 @@ export default function SideThreadPane(props: {
                 <Button
                   variant="ghost"
                   size="xs"
+                  className="min-w-11 shrink"
                   aria-disabled={bringBackBlockedReason !== null || bringingBack || undefined}
                   onClick={() => void bringBack()}
                 >
-                  {t("Bring back")}
+                  <span className="truncate">{t("Bring back")}</span>
                 </Button>
               }
               label={
@@ -242,10 +243,11 @@ export default function SideThreadPane(props: {
                 <Button
                   variant="ghost"
                   size="xs"
+                  className="min-w-11 shrink"
                   aria-disabled={!canAddToChat || undefined}
                   onClick={addToChat}
                 >
-                  {t("Add to chat")}
+                  <span className="truncate">{t("Add to chat")}</span>
                 </Button>
               }
               label={

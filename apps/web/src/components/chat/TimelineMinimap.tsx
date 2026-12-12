@@ -73,6 +73,7 @@ export type TimelineMinimapPositionStore = ReturnType<typeof createTimelineMinim
 
 export function TimelineMinimap({
   threadDetailRef,
+  bottomInset = 0,
   hasPersistentGutter,
   hitStrip: { left: hitStripLeft, width: hitStripWidth },
   position,
@@ -84,6 +85,7 @@ export function TimelineMinimap({
   onSelect,
 }: {
   threadDetailRef: ScopedThreadRef | null;
+  bottomInset?: number;
   hasPersistentGutter: boolean;
   hitStrip: { left: number; width: number };
   position: TimelineMinimapPositionStore;
@@ -162,11 +164,12 @@ export function TimelineMinimap({
   return (
     <div
       className={cn(
-        "group/minimap pointer-events-none absolute bottom-0 left-0 top-[calc(-1*var(--chat-header-height,0px))] z-40 w-18",
+        "group/minimap pointer-events-none absolute start-0 top-0 z-20",
         hasPersistentGutter
           ? "opacity-100"
           : "hidden opacity-0 transition-opacity duration-150 hover:opacity-100 focus-within:opacity-100 [@media(pointer:fine)]:block",
       )}
+      style={{ width: hitStripLeft + hitStripWidth, bottom: bottomInset }}
       data-testid="timeline-minimap"
       data-persistent-gutter={hasPersistentGutter ? "true" : "false"}
       ref={wheelTargetRef}
@@ -174,7 +177,7 @@ export function TimelineMinimap({
       <div className="relative h-full w-full select-none">
         <div
           className={cn(
-            "absolute top-1/2 -translate-y-1/2",
+            "absolute top-1/2 max-h-[max(0px,calc(100%-4rem))] -translate-y-1/2",
             hitStripWidth > 0 && !passThrough ? "pointer-events-auto" : "pointer-events-none",
           )}
           onMouseDown={() => {
@@ -191,7 +194,7 @@ export function TimelineMinimap({
           }}
           style={{
             height: resolveTimelineMinimapHeightStyle(items.length),
-            left: hitStripLeft,
+            insetInlineStart: hitStripLeft,
             width: hitStripWidth,
           }}
         >
@@ -214,7 +217,7 @@ export function TimelineMinimap({
                   })
                 : t("Jump to message: {text}", { text: activeMessageLabel })
             }
-            className="absolute inset-y-0 left-0 w-full cursor-pointer bg-transparent before:absolute before:inset-x-0 before:-inset-y-1 before:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+            className="absolute inset-y-0 start-0 w-full cursor-pointer bg-transparent before:absolute before:inset-x-0 before:-inset-y-1 before:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
             onBlur={() => setActiveIndex(null)}
             onClick={(event) => {
               const nextIndex =
@@ -274,10 +277,10 @@ export function TimelineMinimap({
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "pointer-events-none absolute left-0 origin-left -translate-y-1/2 transition-transform duration-150",
+                    "pointer-events-none absolute start-0 origin-left rtl:origin-right -translate-y-1/2 transition-transform duration-150",
                     starred
                       ? "size-2 text-primary opacity-80 transition-[transform,opacity] data-[in-view=true]:opacity-100"
-                      : "h-0.5 w-6 rounded-full after:absolute after:inset-0 after:rounded-full after:bg-foreground/55 after:opacity-0 after:transition-opacity after:duration-150 data-[in-view=true]:after:opacity-100",
+                      : "h-0.5 w-6 max-w-full rounded-full after:absolute after:inset-0 after:rounded-full after:bg-foreground/55 after:opacity-0 after:transition-opacity after:duration-150 data-[in-view=true]:after:opacity-100",
                     starred
                       ? activeDistance === 0 && "scale-150"
                       : [
@@ -313,7 +316,7 @@ export function TimelineMinimap({
               // A dot, not a strip, so the mark reads by shape as well as by its accent colour.
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute left-[-3px] size-1.5 -translate-y-1/2 rounded-full bg-primary"
+                className="pointer-events-none absolute -start-[3px] size-1.5 -translate-y-1/2 rounded-full bg-primary"
                 data-minimap-unseen
                 style={{ top: `${unseenTopPercent}%` }}
               />
@@ -321,10 +324,10 @@ export function TimelineMinimap({
             {activeItem ? (
               // Display-only: it overlaps the message column, and the strip keeps tracking beneath it.
               <span
-                className="pointer-events-none absolute left-8 w-80 -translate-y-1/2"
+                className="pointer-events-none absolute start-8 w-[min(20rem,calc(100cqi-5rem))] -translate-y-1/2"
                 style={{ top: `${activeTopPercent}%` }}
               >
-                <span className="dropdown-glass block rounded-xl p-3 text-left text-popover-foreground shadow-xl shadow-black/25">
+                <span className="dropdown-glass block rounded-xl p-3 text-start text-popover-foreground shadow-xl shadow-black/25">
                   <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap text-sm font-medium leading-5">
                     {activeMessageLabel}
                   </span>
@@ -379,7 +382,7 @@ function TimelineMinimapNavigationButton({
         render={
           <span
             className={cn(
-              "absolute left-1 z-10 inline-flex -translate-x-1/2 opacity-0 transition-opacity duration-150 hover:opacity-100 focus-within:opacity-100",
+              "absolute start-1 z-10 inline-flex -translate-x-1/2 rtl:translate-x-1/2 opacity-0 transition-opacity duration-150 hover:opacity-100 focus-within:opacity-100",
               interactive ? "pointer-events-auto" : "pointer-events-none",
               previous ? "bottom-[calc(100%+6px)]" : "top-[calc(100%+6px)]",
             )}

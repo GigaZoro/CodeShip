@@ -46,7 +46,11 @@ export function ThreadDetailsCard({
   );
   // With its column closed, the card floats over the chat as it does where no column fits.
   const mode = placement && inlineOpen ? "inline" : "popover";
-  const height = placement?.height ?? Math.max(0, (canvas?.container.height ?? 0) - 52);
+  // With shift collision handling the positioner can report the full viewport as available.
+  const maxHeight =
+    mode === "inline" && placement
+      ? placement.height
+      : `max(0px, calc(min(var(--available-height, 100dvh), 100dvh - var(--anchor-height, 0px) - ${topInset}px) - 1rem))`;
   const measureDetailsCard = canvas?.measureDetailsCard;
   const cardWidth = preferredPlacement?.width;
   // The mode derives from canvas measurements, the preview frame and the
@@ -79,12 +83,8 @@ export function ThreadDetailsCard({
   }, [contentElement, cardWidth, measureDetailsCard, environmentId, threadId]);
   const card = (
     <div
-      className={cn(
-        "dropdown-glass isolate contain-paint grid max-h-full grid-rows-[minmax(0,1fr)] overflow-hidden rounded-2xl",
-        mode === "popover" &&
-          "max-h-[min(calc(100dvh-6.5rem),calc(var(--available-height,100dvh)-1rem))]",
-      )}
-      style={placement ? { maxHeight: height } : undefined}
+      className="dropdown-glass isolate contain-paint grid grid-rows-[minmax(0,1fr)] overflow-hidden rounded-2xl"
+      style={{ maxHeight }}
       onContextMenu={onContextMenu}
       data-thread-details-card
     >
@@ -125,7 +125,7 @@ export function ThreadDetailsCard({
             insetInlineEnd: placement.right,
             top: placement.y,
             width: placement.width,
-            maxHeight: height,
+            maxHeight,
           }}
           data-thread-details-panel="inline"
         >
