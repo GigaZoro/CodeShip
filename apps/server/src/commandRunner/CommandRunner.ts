@@ -3028,7 +3028,15 @@ const make = Effect.gen(function* () {
             Effect.logWarning("command-runner.checkout-save-failed", { taskId, cause }),
           ),
         );
-      const launched = yield* launch(row, commandEnv).pipe(
+      const launched = yield* launch(
+        row,
+        requiredOperation(row.command) === "landing"
+          ? {
+              ...commandEnv,
+              T3CODE_COMMAND_ATTEMPT: sha256Hex(taskId),
+            }
+          : commandEnv,
+      ).pipe(
         Effect.catchCause((cause) => {
           const error = Cause.squash(cause);
           return Effect.logWarning("command-runner.launch-failed", { taskId, cause }).pipe(

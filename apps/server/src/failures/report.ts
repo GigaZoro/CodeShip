@@ -92,7 +92,10 @@ export async function reportFailure(path: string, input: AsyncIterable<Uint8Arra
     }
     throw new Error(bytes > 32768 ? "Failure report exceeds 32 KiB." : "Invalid failure report.");
   }
-  const row = result.value;
+  writeReport(db, result.value);
+}
+
+export function writeReport(db: NodeSqlite.DatabaseSync, row: typeof Report.Type) {
   db.prepare(`INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,
     occurred_at,observed_at,facets,environment,evidence) VALUES(?,?,?,?,?,?,?,coalesce(?,strftime('%Y-%m-%dT%H:%M:%fZ','now')),?,?,?)
     ON CONFLICT(attempt_id) DO NOTHING`).run(

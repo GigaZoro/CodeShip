@@ -1,4 +1,6 @@
 import { printJson } from "../cli/thread.ts";
+import * as Clock from "effect/Clock";
+import { captureAudit } from "./captureCheck.ts";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import { Command, Flag, GlobalFlag } from "effect/cli";
@@ -15,6 +17,11 @@ class FailureReportError extends Schema.TaggedError<FailureReportError>()("Failu
 
 export const reportFailureCommand = Command.make("report-failure", {
   ...authLocationFlags,
+  audit: Flag.Boolean("audit").pipe(
+    Flag.withDescription(
+      "Test isolated capture paths and count recent missing failure receipts without changing local data.",
+    ),
+  ),
   summary: Flag.Boolean("summary").pipe(
     Flag.withDescription(
       "Print local daily event counts, distinct signatures, and overflow for seven calendar days.",
@@ -25,6 +32,15 @@ export const reportFailureCommand = Command.make("report-failure", {
   Command.withHandler(
     Effect.fn("cli.reportFailure")(function* (flags) {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel);
+      if (flags.audit) {
+        const now = yield* Clock.currentTimeMillis;
+        const result = yield* Effect.try({
+          try: () => captureAudit(config.dbPath, now),
+          catch: () =>
+            new FailureReportError({ detail: "Could not check the local failure ledger." }),
+        });
+        return yield* printJson(result);
+      }
       if (flags.summary) {
         const days = yield* Effect.try({
           try: () => dailyFailureVolume(config.dbPath),

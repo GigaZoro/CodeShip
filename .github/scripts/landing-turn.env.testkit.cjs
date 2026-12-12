@@ -11,6 +11,7 @@ for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete pro
 delete process.env.T3_LANDING_REMOTE_HOST;
 delete process.env.T3_LANDING_REMOTE_DIR;
 delete process.env.T3_LANDING_REMOTE_WORKER;
+delete process.env.T3CODE_COMMAND_ATTEMPT;
 
 // A landing keeps its checkouts in the user's cache folder; the tests' go to one of their own, gone with the process.
 const cache = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-cache-")));

@@ -8,12 +8,15 @@ function reportRequiredOutcome(
   send = spawnSync,
   { outcome, insideLanding = false } = {},
 ) {
-  if (exitCode === 0 || outcome === "conflict" || outcome === "rebased" || insideLanding) return;
+  if (exitCode === 0 || outcome === "rebased" || insideLanding) return;
+  const command = stage === "landing" && process.env.T3CODE_COMMAND_ATTEMPT;
+  const tracked = command && /^[0-9a-f]{64}$/.test(command);
+  if (outcome === "conflict" && !tracked) return;
   const report = {
-    attemptId: randomUUID(),
+    attemptId: tracked ? "landing:" + command : randomUUID(),
     producer: "codeship_gate",
     stage,
-    class: "required_operation_failed",
+    class: outcome === "conflict" ? "cancelled" : "required_operation_failed",
     code: "exit_" + exitCode,
     occurredAt: new Date().toISOString(),
   };

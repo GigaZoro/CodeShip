@@ -153,3 +153,40 @@ it("advances past malformed historical events, keeps opaque source identities an
   db.exec("DELETE FROM failure_events");
   expect(receiptPage(db, 5)).toMatchObject({ head: 5, receipts: [] });
 });
+
+it("tests five production capture paths without writing a drill to the monitored database", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openLedger();
+  db.exec(
+    "ALTER TABLE command_runs ADD COLUMN command TEXT; CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status)",
+  );
+  const report = checkCapture(db, Date.parse(at));
+  expect(report.drills).toEqual({
+    session: true,
+    required: true,
+    schedule: true,
+    stall: true,
+    gate: true,
+  });
+  expect(report.coverage).toEqual({ expected: 0, observed: 0 });
+  expect(db.prepare("SELECT count(*) n FROM failure_events").get()?.n).toBe(0);
+});
+
+it("independently finds failed producers even when a ledger trigger is missing", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openLedger();
+  db.exec(`ALTER TABLE command_runs ADD COLUMN command TEXT; CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status);
+    INSERT INTO command_runs VALUES('task','chat','running',NULL,'${at}','repository_gate','vp run check:changed');
+    UPDATE command_runs SET status='exited',exit_code=1;
+    DROP TRIGGER failure_turn_0;
+    INSERT INTO orchestration_v2_projection_turn_items VALUES('private','private',NULL,'${at}','failed','error','{}');
+    INSERT INTO scheduled_task_runs VALUES('schedule','private','${at}','running','${at}',NULL,NULL);
+    UPDATE scheduled_task_runs SET outcome='failed';
+    INSERT INTO orchestration_v2_projection_subagents VALUES('private','private','other','${at}','failed');
+    INSERT INTO command_runs VALUES('other','chat','exited',1,'${at}',NULL,'vp test run exploratory');
+    INSERT INTO command_runs VALUES('unreported','chat','exited',1,'${at}',NULL,'node .github/scripts/landing-turn.cjs land');`);
+  const report = checkCapture(db, Date.parse(at) + 600000);
+  expect(report.coverage).toEqual({ expected: 5, observed: 2 });
+  expect(JSON.stringify(report)).not.toMatch(/chat|private|exploratory/);
+  expect(report.drills.session).toBe(false);
+});

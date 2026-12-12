@@ -408,3 +408,28 @@ test("a landing lists other worktrees with unmerged work on the same files, and 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a watched landing links its receipt to the command without promoting a rebase conflict", () => {
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const recorded = [];
+  const send = (_cmd, _args, opts) => {
+    recorded.push(JSON.parse(opts.input));
+    return { status: 0 };
+  };
+  const command = "b".repeat(64);
+  try {
+    process.env.T3CODE_COMMAND_ATTEMPT = command;
+    reportRequiredOutcome("landing", 1, send, { outcome: "conflict" });
+    reportRequiredOutcome("landing", 1, send, { outcome: "rebased" });
+    reportRequiredOutcome("landing", 1, send, { outcome: "check-failed" });
+  } finally {
+    delete process.env.T3CODE_COMMAND_ATTEMPT;
+  }
+  assert.deepEqual(
+    recorded.map((r) => [r.attemptId, r.class]),
+    [
+      ["landing:" + command, "cancelled"],
+      ["landing:" + command, "required_operation_failed"],
+    ],
+  );
+});
