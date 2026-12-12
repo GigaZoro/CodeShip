@@ -1132,6 +1132,8 @@ export const OrchestrationV2Run = Schema.Struct({
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
   queueHeldByFailure: Schema.optional(RunId),
+  /** An idle queue awaiting account capacity needs admission again after restart. */
+  queueWaitingForQuota: Schema.optional(Schema.Boolean),
   /** A manual release survives quota retries and restarts until a new attempt or failure. */
   queueReleasedForFailure: Schema.optional(
     Schema.Struct({ runId: RunId, completedAtMs: Schema.NullOr(NonNegativeInt) }),

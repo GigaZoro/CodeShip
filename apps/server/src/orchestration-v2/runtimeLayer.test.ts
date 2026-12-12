@@ -1801,6 +1801,10 @@ for (const scenario of [
   "send-now-after-failure",
   "stop-then-send-now",
   "restart-disabled",
+  "restart-validation",
+  "restart-no-item",
+  "restart-other-account",
+  "restart-interrupted",
   "stale-destination",
   "restart-after-failure",
   "null-reset-six-hours",
@@ -2019,51 +2023,68 @@ for (const scenario of [
             runId: queued.id,
           });
         } else {
-          const failedAccount = staleDestination ? alternateInstanceId : active.providerInstanceId;
+          const restartDuringWait =
+            scenario.startsWith("restart-") && !manualRelease && scenario !== "restart-disabled";
+          if (restartDuringWait)
+            recordedLimits.set(alternateInstanceId, [
+              { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 8 })) },
+            ]);
+          const failedAccount =
+            staleDestination || scenario === "restart-other-account"
+              ? alternateInstanceId
+              : active.providerInstanceId;
           const later = DateTime.add(now, { seconds: 1 });
           if (staleDestination) yield* TestClock.adjust("2 seconds");
           const failureClass =
-            scenario.startsWith("provider-failure") || manualRelease
-              ? "provider_error"
-              : "usage_limit";
+            scenario === "restart-validation"
+              ? "validation_error"
+              : scenario === "restart-other-account"
+                ? "provider_error"
+                : scenario.startsWith("provider-failure") || manualRelease
+                  ? "provider_error"
+                  : "usage_limit";
           const resetAt = scenario.startsWith("null-reset")
             ? null
             : DateTime.formatIso(DateTime.add(now, { hours: 1 }));
           yield* eventSink.write({
             events: [
-              {
-                id: EventId.make(`${threadId}:error`),
-                type: "turn-item.updated",
-                threadId,
-                runId: active.id,
-                nodeId: active.rootNodeId!,
-                providerInstanceId: failedAccount,
-                occurredAt: now,
-                payload: {
-                  id: TurnItemId.make(`${threadId}:error`),
-                  type: "error",
-                  threadId,
-                  runId: active.id,
-                  nodeId: active.rootNodeId!,
-                  providerThreadId: active.providerThreadId,
-                  providerTurnId: null,
-                  nativeItemRef: null,
-                  parentItemId: null,
-                  ordinal: 2,
-                  status: "failed",
-                  title: "Usage limit",
-                  startedAt: now,
-                  completedAt: now,
-                  updatedAt: now,
-                  failure: {
-                    class: failureClass,
-                    resetAt,
-                    message: "Usage limit reached",
-                    code: failureClass,
-                    retryable: null,
-                  },
-                },
-              },
+              ...(scenario === "restart-no-item" || scenario === "restart-interrupted"
+                ? []
+                : [
+                    {
+                      id: EventId.make(`${threadId}:error`),
+                      type: "turn-item.updated",
+                      threadId,
+                      runId: active.id,
+                      nodeId: active.rootNodeId!,
+                      providerInstanceId: failedAccount,
+                      occurredAt: now,
+                      payload: {
+                        id: TurnItemId.make(`${threadId}:error`),
+                        type: "error",
+                        threadId,
+                        runId: active.id,
+                        nodeId: active.rootNodeId!,
+                        providerThreadId: active.providerThreadId,
+                        providerTurnId: null,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: 2,
+                        status: "failed",
+                        title: "Usage limit",
+                        startedAt: now,
+                        completedAt: now,
+                        updatedAt: now,
+                        failure: {
+                          class: failureClass,
+                          resetAt,
+                          message: "Usage limit reached",
+                          code: failureClass,
+                          retryable: null,
+                        },
+                      },
+                    } as const,
+                  ]),
               {
                 id: EventId.make(`${threadId}:failed`),
                 type: "run.updated",
@@ -2075,7 +2096,7 @@ for (const scenario of [
                   ...active,
                   providerInstanceId: failedAccount,
                   modelSelection: { ...active.modelSelection, instanceId: failedAccount },
-                  status: "failed",
+                  status: scenario === "restart-interrupted" ? "interrupted" : "failed",
                   startedAt: now,
                   completedAt: now,
                 },
@@ -2100,6 +2121,24 @@ for (const scenario of [
                 : []),
             ],
           });
+          if (restartDuringWait) {
+            if (scenario === "restart-interrupted")
+              yield* orchestrator.dispatch({
+                type: "queue.resume",
+                commandId: CommandId.make(`${threadId}:resume`),
+                threadId,
+              });
+            yield* orchestrator.resumeQueuedRuns;
+            const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+            yield* recovery.reconcile("startup");
+            yield* orchestrator.resumeQueuedRuns;
+            yield* TestClock.adjust("15 minutes");
+            const view = yield* orchestrator.getThreadProjection(threadId);
+            const started = view.runs.find((run) => run.id === queued.id);
+            assert.equal(started?.status, "starting");
+            assert.equal(started?.providerInstanceId, alternateInstanceId);
+            return;
+          }
           if (staleDestination) {
             yield* orchestrator.resumeQueuedRuns;
             const view = yield* orchestrator.getThreadProjection(threadId);

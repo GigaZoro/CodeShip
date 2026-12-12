@@ -259,7 +259,11 @@ the one the restart kept from it. Server and provider messages (wakes, notificat
 scheduled occurrences) do not revive it, nor does anything after a Stop, a switch to another
 provider, or a skip of a stale scheduled occurrence. A revived run that was still preparing
 its workspace queues a `workspace.prepare` effect, which runs the original preparation again.
-Queued runs never started, so recovery holds them and continues the run they wait
+An idle queue waiting for account capacity carries `queueWaitingForQuota` on the
+waiting prompt. When no turn was cut and no continuation takes priority, startup
+checks the current queue head again. Existing manual holds stay in place.
+
+For queued messages behind interrupted work, recovery holds them and continues the run they wait
 behind. With the preference on, the hold is marked `queueHeldByRestart`: nobody chose it,
 so the thread's next completed run releases it like an agent's held message, and the
 queue follows the continuation. Nothing is released while a resume that can still run is

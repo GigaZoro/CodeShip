@@ -1668,6 +1668,7 @@ function threadMovedOnFrom(run: OrchestrationV2Run, runs: ReadonlyArray<Orchestr
  */
 function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): OrchestrationV2Run {
   const {
+    queueWaitingForQuota: _quota,
     queueHeldByFailure: _byFailure,
     queueReleasedForFailure: release,
     queueHeldByRestart: _byRestart,
@@ -3694,8 +3695,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly onAdmitted?: () => void;
     },
   ) {
-    // Repo-cap admission owns its backoff. Every other quota wait needs a thread retry.
-    const quotaWait = options?.admitRepoCapRun ? undefined : ("quota-blocked" as const);
     let selectedRunId: RunId | undefined = options?.queuedRunId;
     return yield* Effect.scoped(
       Effect.gen(function* () {
@@ -3823,6 +3822,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           return { ...run, modelSelection, providerInstanceId: modelSelection.instanceId };
         };
+        // Record the wait once, before arming its in-memory timer. Repo-cap admission
+        // already persists its own wait and retries it independently.
+        const pending = storedQueuedRun;
+        const quotaWait = Effect.gen(function* () {
+          if (options?.admitRepoCapRun) return;
+          if (!pending.queueWaitingForQuota) {
+            yield* writeSystemEvents([
+              {
+                type: "run.updated",
+                threadId,
+                runId: pending.id,
+                providerInstanceId: pending.providerInstanceId,
+                occurredAt: yield* DateTime.now,
+                payload: { ...pending, queueWaitingForQuota: true },
+              },
+            ]);
+          }
+          return "quota-blocked" as const;
+        });
         const originalRun = withQueuedModel(storedQueuedRun);
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         const switching = usageLimitRecoveryChoice(settings) === "switch-and-resume";
@@ -3995,7 +4013,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )
         )
           // A zero-work refusal can age out of recovery without a thread event.
-          return quotaWait;
+          return switching ? yield* quotaWait : undefined;
         let nextRun = originalRun;
         // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
         // Buffered notifications and linked seats belong to their original provider.
@@ -4023,7 +4041,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             },
           });
           // RepoCapWakeQueue owns its own retry and its slot. Ordinary queues have no such wake.
-          if (route.queueBlocked) return quotaWait;
+          if (route.queueBlocked) return yield* quotaWait;
           if (route.failover?.reason === "usageLimit") {
             const { autoRoute: _superseded, ...run } = originalRun;
             nextRun = {
@@ -4039,7 +4057,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A fresh route accounts for later successes and model-specific limits. An old
         // error on the destination thread cannot tell whether that account recovered.
         if (!wake && nextRun === originalRun && threadLimited)
-          return switching ? quotaWait : undefined;
+          return switching ? yield* quotaWait : undefined;
         const queuedRun = wake ?? nextRun;
         selectedRunId = queuedRun.id;
         const queuedMessage = projection.messages.find(
@@ -4564,8 +4582,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ))
             ? "explicit-queue"
             : "automatic-queue";
-        const { queueHeldByUpdateDrain: _byDrain, ...queuedRunBase } =
-          queuedRun.queueHeldByRepoCap === true ? withQueueHold(queuedRun, false) : queuedRun;
+        const {
+          queueWaitingForQuota: _quota,
+          queueHeldByUpdateDrain: _byDrain,
+          ...queuedRunBase
+        } = queuedRun.queueHeldByRepoCap === true ? withQueueHold(queuedRun, false) : queuedRun;
         const startingRun: OrchestrationV2Run = {
           ...queuedRunBase,
           ...guestRunRestriction(projection, queuedMessage),
@@ -5262,7 +5283,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
     threadId: ThreadId,
     completedRunId: RunId,
-    recoverQuotaWait = false,
   ) {
     const held = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (held.length === 0) return;
@@ -5271,33 +5291,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ["runs", "messages", "turnItems"],
       {
         messageIds: held.map((run) => run.userMessageId),
-        turnItemTypes: recoverQuotaWait
-          ? ["run_interrupt_request", "error"]
-          : ["run_interrupt_request"],
+        turnItemTypes: ["run_interrupt_request"],
         turnItemRunIds: [completedRunId],
       },
     );
     // Only the newest run completing shows the thread moved past the hold; a late or
     // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
-    const latest = latestExecutedRun(projection.runs);
     if (
-      latest?.id !== completedRunId ||
-      projection.turnItems.some((item) => item.type === "run_interrupt_request") ||
+      latestExecutedRun(projection.runs)?.id !== completedRunId ||
+      projection.turnItems.length > 0 ||
       worktreeSetupPending(projection)
     )
       return;
-    // Only switch-and-resume creates an automatic account wait. An explicit
-    // release still stands if the person turned switching off while waiting.
-    if (recoverQuotaWait) {
-      const restartHeld = held.filter((run) => run.queueHeldByRestart === true);
-      if (restartHeld.length === 0) return;
-      if (!restartHeld.some((run) => releasedForFailure(run, latest))) {
-        if (latestRootProviderFailure(latest, projection.turnItems)?.class !== "usage_limit")
-          return;
-        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-        if (usageLimitRecoveryChoice(settings) !== "switch-and-resume") return;
-      }
-    }
     // A restart's resume goes first; what the restart held waits until it has run. A resume whose
     // run a later one superseded will stand down, so it holds nothing.
     const resumeSources = projection.runs.filter(
@@ -5335,8 +5340,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const released = held.filter(
       (run) =>
         run.queueHeldByRestart === true ||
-        (!recoverQuotaWait &&
-          (unattended.has(run.userMessageId) || queuedDuringRestartCut(run, cutRuns))),
+        unattended.has(run.userMessageId) ||
+        queuedDuringRestartCut(run, cutRuns),
     );
     if (released.length === 0) return;
     yield* writeSystemEvents(
@@ -5547,13 +5552,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 !restartLeavesThreadAsIs(thread, yield* DateTime.now))
             )
               yield* releaseUnattendedHolds(threadId, latest.id);
-            // Boot can interrupt an idle quota wait. Restore only restart-owned holds;
-            // normal admission rechecks the failed turn, manual release and continuation.
-            else if (
-              latest?.status === "failed" &&
-              !restartLeavesThreadAsIs(thread, yield* DateTime.now)
-            )
-              yield* releaseUnattendedHolds(threadId, latest.id, true);
             if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
             yield* startNextQueuedRun(threadId);
             return true;
