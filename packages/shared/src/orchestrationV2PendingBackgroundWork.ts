@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { RunId, TurnItemId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2PendingBackgroundTask,
@@ -40,14 +40,6 @@ export function isExecutionTurnItemType(type: OrchestrationV2TurnItem["type"]): 
   return EXECUTION_TURN_ITEM_TYPES.has(type);
 }
 
-const TERMINAL_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
-  "cancelled",
-  "completed",
-  "failed",
-  "interrupted",
-  "rolled_back",
-]);
-
 // waiting is completed work awaiting checkpoints; exclude rolled_back entirely because provider threads are not run-tied.
 const SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "cancelled",
@@ -56,8 +48,6 @@ const SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES = new Set<OrchestrationV2Run["sta
   "interrupted",
   "waiting",
 ]);
-
-void TERMINAL_RUN_STATUSES;
 
 export type PendingBackgroundWorkTask = OrchestrationV2PendingBackgroundTask;
 
@@ -282,9 +272,11 @@ type PendingBackgroundWorkPullRequest = Pick<
 type PendingBackgroundWorkProviderThread = Pick<
   OrchestrationV2ProviderThread,
   "id" | "pendingBackgroundTasks"
-> & { readonly providerInstanceId?: OrchestrationV2ProviderThread["providerInstanceId"] };
+> &
+  Partial<Pick<OrchestrationV2ProviderThread, "providerInstanceId" | "appThreadId">>;
 
 type PendingBackgroundWorkTurnItem = {
+  readonly threadId?: ThreadId;
   readonly id: OrchestrationV2TurnItem["id"] | string;
   readonly type: OrchestrationV2TurnItem["type"];
   readonly status: OrchestrationV2TurnItem["status"];
@@ -298,7 +290,7 @@ type PendingBackgroundWorkTurnItem = {
   readonly input?: unknown;
   readonly monitor?: boolean | undefined;
   readonly prompt?: string | undefined;
-  readonly childThreadId?: ThreadId | null;
+  readonly childThreadId?: ThreadId | null | undefined;
   readonly remoteChild?:
     | Pick<OrchestrationV2RemoteTaskChild, "environmentId" | "threadId" | "label">
     | undefined;
@@ -348,7 +340,11 @@ function pendingTaskFromTurnItem(
   item: PendingBackgroundWorkTurnItem,
 ): PendingBackgroundWorkTask {
   const description = descriptionFromTurnItem(item);
-  const named = { taskId, ...(description === undefined ? {} : { description }) };
+  const named = {
+    taskId,
+    ...backgroundItemIdentity(item),
+    ...(description === undefined ? {} : { description }),
+  };
   switch (item.type) {
     case "subagent":
       // The chat waits on a `t3_command_run` command; CodeShip runs it, not a subagent.
@@ -357,7 +353,6 @@ function pendingTaskFromTurnItem(
           ...named,
           kind: "command",
           awaited: true,
-          ...(item.startedAt == null ? {} : { startedAt: item.startedAt }),
         };
       return {
         ...named,
@@ -389,6 +384,82 @@ function nativeTaskIdFromTurnItem(item: PendingBackgroundWorkTurnItem): string {
     return nativeId;
   }
   return String(item.id);
+}
+
+function backgroundItemIdentity(item: PendingBackgroundWorkTurnItem) {
+  return {
+    itemId: TurnItemId.make(item.id),
+    ...(item.threadId === undefined ? {} : { sourceThreadId: item.threadId }),
+    ...(item.runId == null ? {} : { runId: RunId.make(item.runId) }),
+    ...(item.startedAt == null ? {} : { startedAt: item.startedAt }),
+  };
+}
+
+function childKey(task: Pick<PendingBackgroundWorkTurnItem, "remoteChild" | "childThreadId">) {
+  const remote = task.remoteChild;
+  return remote
+    ? JSON.stringify([remote.environmentId, remote.threadId])
+    : task.childThreadId == null
+      ? undefined
+      : JSON.stringify([null, task.childThreadId]);
+}
+
+export function backgroundWorkTaskKey(task: PendingBackgroundWorkTask) {
+  return JSON.stringify([
+    task.kind,
+    task.sourceThreadId,
+    task.runId,
+    task.itemId,
+    task.itemId === undefined ? (task.nativeItemId ?? task.taskId) : undefined,
+    task.kind === "subagent" ? childKey(task) : undefined,
+  ]);
+}
+
+function matchesTaskKind(task: PendingBackgroundWorkTask, item: PendingBackgroundWorkTurnItem) {
+  switch (task.kind) {
+    case "command":
+      return (
+        (item.type === "command_execution" && !item.monitor) ||
+        (item.type === "subagent" && item.command !== undefined)
+      );
+    case "monitor":
+      return item.type === "command_execution" && item.monitor === true;
+    case "subagent":
+      return (
+        item.type === "subagent" &&
+        item.command === undefined &&
+        (childKey(task) === undefined || childKey(task) === childKey(item))
+      );
+    case "background_task":
+      // Older provider rosters predate the distinction between generic tools and agents.
+      return item.type === "dynamic_tool" || (item.type === "subagent" && !item.command);
+  }
+}
+
+/** Search one environment's projection. A stale explicit reference must never fall through
+ * to an unrelated native ID, which a provider can reuse in a different run or thread. */
+export function resolvePendingBackgroundItem<Item extends PendingBackgroundWorkTurnItem>(
+  task: PendingBackgroundWorkTask,
+  items: ReadonlyArray<Item>,
+  ownerThreadId: ThreadId | undefined,
+): Item | undefined {
+  if (isPullRequestWatchTask(task)) return undefined;
+  const source = task.sourceThreadId ?? ownerThreadId;
+  let match: Item | undefined;
+  for (const item of items) {
+    if (source !== undefined && item.threadId !== source) continue;
+    if (task.runId !== undefined && item.runId !== task.runId) continue;
+    const sameId =
+      task.itemId !== undefined
+        ? item.id === task.itemId
+        : task.nativeItemId !== undefined
+          ? item.nativeItemRef?.nativeId === task.nativeItemId
+          : nativeTaskIdFromTurnItem(item) === task.taskId;
+    if (!sameId || !matchesTaskKind(task, item)) continue;
+    if (match !== undefined) return undefined;
+    match = item;
+  }
+  return match;
 }
 
 /** Items Stop ends, without the pending list's settled-run gate. */
@@ -440,7 +511,9 @@ export function derivePendingBackgroundWork(input: {
     return [];
   }
 
-  const byTaskId = new Map<string, PendingBackgroundWorkTask>();
+  const pending = new Map<string, PendingBackgroundWorkTask>();
+  const items = pendingBackgroundTurnItems(input);
+  const represented = new Set<PendingBackgroundWorkTurnItem>();
 
   const providerThreads =
     input.activeProviderThreadId === undefined || input.activeProviderThreadId === null
@@ -449,38 +522,45 @@ export function derivePendingBackgroundWork(input: {
 
   for (const providerThread of providerThreads) {
     for (const task of providerThread.pendingBackgroundTasks ?? []) {
-      if (task.taskId.length === 0 || byTaskId.has(task.taskId)) {
-        continue;
-      }
+      if (!task.taskId) continue;
+      const item = resolvePendingBackgroundItem(
+        task,
+        items,
+        providerThread.appThreadId ?? undefined,
+      );
+      if (item && represented.has(item)) continue;
+      if (item) represented.add(item);
       const { description: rawDescription, ...named } = task;
       const description = rawDescription?.trim();
-      byTaskId.set(task.taskId, {
+      const enriched = {
+        ...(item ? backgroundItemIdentity(item) : {}),
         ...named,
         ...(task.kind === "subagent"
           ? { providerInstanceId: providerThread.providerInstanceId }
           : {}),
-        ...(description === undefined || description.length === 0 ? {} : { description }),
-      });
+        ...(description ? { description } : {}),
+      };
+      const key = backgroundWorkTaskKey(enriched);
+      if (!pending.has(key)) pending.set(key, enriched);
     }
   }
 
-  for (const item of pendingBackgroundTurnItems(input)) {
-    const taskId = nativeTaskIdFromTurnItem(item);
-    if (byTaskId.has(taskId)) {
-      continue;
-    }
-
-    byTaskId.set(taskId, pendingTaskFromTurnItem(taskId, item));
+  for (const item of items) {
+    if (represented.has(item)) continue;
+    const task = pendingTaskFromTurnItem(nativeTaskIdFromTurnItem(item), item);
+    pending.set(backgroundWorkTaskKey(task), task);
   }
 
-  for (const task of pullRequestWatchTasks(input.pullRequests)) byTaskId.set(task.taskId, task);
+  for (const task of pullRequestWatchTasks(input.pullRequests))
+    pending.set(backgroundWorkTaskKey(task), task);
 
   // Follow-up tasks can share a child thread; the pending list counts agents, not messages.
-  const childThreadIds = new Set<ThreadId>();
-  return Array.from(byTaskId.values()).filter((task) => {
-    if (task.kind !== "subagent" || task.childThreadId == null) return true;
-    if (childThreadIds.has(task.childThreadId)) return false;
-    childThreadIds.add(task.childThreadId);
+  const children = new Set<string>();
+  return Array.from(pending.values()).filter((task) => {
+    const key = task.kind === "subagent" ? childKey(task) : undefined;
+    if (key === undefined) return true;
+    if (children.has(key)) return false;
+    children.add(key);
     return true;
   });
 }

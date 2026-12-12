@@ -1,116 +1,240 @@
 import { t } from "~/i18n";
-import type {
-  EnvironmentId,
-  OrchestrationV2PendingBackgroundTask,
-  ThreadId,
-} from "@t3tools/contracts";
-import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-
-import { useState } from "react";
-
-import { Button, InlineButton } from "../ui/button";
+import { AuthOrchestrationReadScope, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import {
+  backgroundWorkKindLabel,
+  type PendingBackgroundWorkItem,
+  type PendingBackgroundWorkPresentation,
+} from "@t3tools/client-runtime/state/thread-execution";
+import { isPullRequestWatchTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { formatLiveDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { use, useRef, useState, useSyncExternalStore } from "react";
+import { getDocumentActivity, subscribeDocumentActivity } from "~/lib/documentActivity";
+import { tickTextContent } from "~/lib/tickTextContent";
+import { useEnvironmentScope } from "~/state/session";
+import { Button } from "../ui/button";
+import {
+  ControlledOpenContext,
   Dialog,
   DialogHeader,
   DialogPanel,
   DialogPopup,
   DialogTitle,
-  DialogTrigger,
 } from "../ui/dialog";
 import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
 import { ShellCommandBlock } from "./ShellCommandBlock";
 
-export function BackgroundWorkDetails(props: {
+export function LiveDurationText({
+  environmentId,
+  startedAt,
+}: {
   readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
-  readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
-  readonly turnItems: ThreadStructure["turnItems"];
-  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly startedAt: number;
 }) {
-  const kindLabel = (kind: string) => {
-    switch (kind) {
-      case "subagent":
-        return t("subagent");
-      case "command":
-        return t("command");
-      case "monitor":
-        return t("monitor");
-      case "background_task":
-        return t("background task");
-      default:
-        return kind.replaceAll("_", " ");
-    }
-  };
-  const [open, setOpen] = useState(false);
-  const streamsOutput = useCommandOutputStreaming(props.environmentId);
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger render={<InlineButton />}>{t("Details")}</DialogTrigger>
-      <DialogPopup>
-        <DialogHeader>
-          <DialogTitle>{t("Background work")}</DialogTitle>
-        </DialogHeader>
-        <DialogPanel>
-          <div className="space-y-5">
-            {props.tasks.map((task) => {
-              const item = props.turnItems.findLast((candidate) =>
-                task.itemId === undefined
-                  ? (candidate.nativeItemRef?.nativeId || candidate.id) === task.taskId
-                  : candidate.id === task.itemId,
-              );
-              const command =
-                task.command ?? (item?.type === "command_execution" ? item.input : undefined);
-              const description = task.description?.trim();
-              const title =
-                description && description !== command?.trim()
-                  ? description
-                  : command
-                    ? t("Command")
-                    : kindLabel(task.kind);
-              const itemId =
-                task.itemId ?? (item?.type === "command_execution" ? item.id : undefined);
-              const childThreadId = task.kind === "subagent" ? task.childThreadId : undefined;
-              return (
-                <section key={task.taskId} className="space-y-2 text-sm">
-                  <div className="flex items-baseline justify-between gap-3">
-                    <h3 className="font-medium">{title}</h3>
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      {backgroundWorkHoldsCompletion([task]) ? t("Waiting") : t("Running")}
-                    </span>
-                  </div>
-                  {command ? (
-                    <div className="rounded-md border border-border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap break-words">
-                      <ShellCommandBlock command={command} />
-                    </div>
-                  ) : null}
-                  {itemId && streamsOutput && item?.status === "running" ? (
-                    <div className="font-mono text-xs whitespace-pre-wrap break-words">
-                      <CommandOutputPanel
-                        environmentId={props.environmentId}
-                        threadId={task.sourceThreadId ?? item?.threadId ?? props.threadId}
-                        itemId={itemId}
-                      />
-                    </div>
-                  ) : null}
-                  {childThreadId ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        setOpen(false);
-                        props.onOpenThread(childThreadId);
-                      }}
-                    >
-                      {t("Open subagent")}
-                    </Button>
-                  ) : null}
-                </section>
-              );
-            })}
-          </div>
-        </DialogPanel>
-      </DialogPopup>
-    </Dialog>
+  const ref = tickTextContent(
+    (now) => formatLiveDuration(toServerClock(environmentId, now) - startedAt, t),
+    true,
   );
+  return <span ref={ref} className="shrink-0 tabular-nums" />;
+}
+
+function SelectedCommand({
+  row,
+  environmentId,
+}: {
+  readonly row: PendingBackgroundWorkItem;
+  readonly environmentId: EnvironmentId;
+}) {
+  const open = use(ControlledOpenContext);
+  const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const { visible } = useSyncExternalStore(subscribeDocumentActivity, getDocumentActivity);
+  const streamsOutput = useCommandOutputStreaming(environmentId);
+  if (!canRead) return <p>{t("Command details unavailable")}</p>;
+  const item = row.item;
+  const runner = item?.type === "subagent" ? item.command : undefined;
+  const command =
+    runner?.command ?? (item?.type === "command_execution" ? item.input : row.task.command);
+  return (
+    <>
+      {command ? (
+        <details className="space-y-2">
+          <summary className="cursor-pointer">{t("Command details")}</summary>
+          <div className="rounded-md border border-border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap wrap-anywhere">
+            <ShellCommandBlock command={command} />
+          </div>
+          {runner ? (
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+              <dt>{t("Working folder")}</dt>
+              <dd className="font-mono wrap-anywhere">{runner.cwd}</dd>
+              <dt>{t("Time limit")}</dt>
+              <dd>{t("{count}m", { count: runner.timeoutMinutes })}</dd>
+            </dl>
+          ) : null}
+        </details>
+      ) : (
+        <p>{t("Command details unavailable")}</p>
+      )}
+      {item?.type === "command_execution" && item.status === "running" && streamsOutput ? (
+        open && visible ? (
+          <div className="font-mono text-xs whitespace-pre-wrap wrap-anywhere">
+            <CommandOutputPanel
+              environmentId={environmentId}
+              threadId={item.threadId}
+              itemId={item.id}
+            />
+          </div>
+        ) : null
+      ) : (
+        <p className="text-xs text-muted-foreground">{t("Live output unavailable")}</p>
+      )}
+    </>
+  );
+}
+
+function taskLabel(row: PendingBackgroundWorkItem) {
+  const { item, task } = row;
+  const command =
+    item?.type === "subagent"
+      ? item.command?.command
+      : item?.type === "command_execution"
+        ? item.input
+        : task.command;
+  return !task.description || task.description.trim() === command?.trim()
+    ? backgroundWorkKindLabel(row.kind)
+    : row.label;
+}
+
+function taskPhase(row: PendingBackgroundWorkItem) {
+  if (isPullRequestWatchTask(row.task)) return t("Watching pull request");
+  switch (row.item?.status) {
+    case "pending":
+      return t("Queued");
+    case "running":
+      return t("Running");
+    case "waiting":
+      return t("Waiting");
+    default:
+      return t("Status unavailable");
+  }
+}
+
+interface DetailsInput {
+  readonly environmentId: EnvironmentId;
+  readonly ownerKey: string;
+  readonly background: PendingBackgroundWorkPresentation | null;
+  readonly runIsLive: boolean;
+  readonly onOpenThread: (threadId: ThreadId, environmentId: EnvironmentId) => void;
+}
+
+export function useBackgroundWorkDetails(input: DetailsInput) {
+  const [selection, setSelection] = useState<{ ownerKey: string; key: string } | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const fallback = useRef<HTMLSpanElement>(null);
+  const { background, ownerKey, environmentId, onOpenThread, runIsLive } = input;
+  const rows = background?.items ?? [];
+  const selected = rows.find((row) => row.key === selection?.key);
+  const open = selection?.ownerKey === ownerKey;
+  if (selection && !open) setSelection(null);
+  const select = (key: string) => setSelection({ ownerKey, key });
+  const show = () => {
+    const initial = rows.find((row) => row.held) ?? rows[0];
+    if (initial) select(initial.key);
+  };
+  const child = selected?.childThreadId;
+  const multiple = rows.length > 1;
+  const phase = selected ? taskPhase(selected) : t("This work is no longer pending.");
+  const backgroundWorkDetails = (
+    <>
+      <span ref={fallback} tabIndex={-1} className="sr-only focus:not-sr-only">
+        {t("Background work")}
+      </span>
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) setSelection(null);
+        }}
+      >
+        <DialogPopup finalFocus={() => trigger.current ?? fallback.current}>
+          <DialogHeader>
+            <DialogTitle>{t("Background work")}</DialogTitle>
+          </DialogHeader>
+          <DialogPanel>
+            <div className="space-y-3 text-sm">
+              {multiple || (!selected && rows.length > 0) ? (
+                <ul className="space-y-1 pointer-coarse:space-y-3">
+                  {rows.map((row, index) => (
+                    <li key={row.key} className="flex items-center justify-between gap-2">
+                      <div className="grid min-w-0">
+                        <Button
+                          size="sm"
+                          variant={row === selected ? "secondary" : "ghost"}
+                          aria-pressed={row === selected}
+                          onClick={() => select(row.key)}
+                        >
+                          <span className="truncate">
+                            {index + 1}. {taskLabel(row)}
+                          </span>
+                        </Button>
+                      </div>
+                      {row.startedAtMs === null ? null : (
+                        <LiveDurationText
+                          environmentId={environmentId}
+                          startedAt={row.startedAtMs}
+                        />
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {selected ? (
+                <h3 className="font-medium wrap-anywhere">{taskLabel(selected)}</h3>
+              ) : null}
+              <div className="flex items-center gap-2">
+                <span role="status">{phase}</span>
+                {selected && !multiple && selected.startedAtMs !== null ? (
+                  <LiveDurationText
+                    environmentId={environmentId}
+                    startedAt={selected.startedAtMs}
+                  />
+                ) : null}
+              </div>
+              {selected?.item?.type === "subagent" && selected.item.progress ? (
+                <p className="whitespace-pre-wrap wrap-anywhere">{selected.item.progress}</p>
+              ) : null}
+              {selected && background?.waiting && selected.held ? (
+                <p>{t("The chat is waiting for this work to finish.")}</p>
+              ) : null}
+              {selected &&
+              (selected.kind === "command" || selected.kind === "monitor") &&
+              !isPullRequestWatchTask(selected.task) ? (
+                <SelectedCommand key={selected.key} row={selected} environmentId={environmentId} />
+              ) : null}
+              {child ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setSelection(null);
+                    onOpenThread(child, selected?.remote?.environmentId ?? environmentId);
+                  }}
+                >
+                  {t("Open subagent")}
+                </Button>
+              ) : null}
+              {rows.length ? (
+                <p className="text-xs text-muted-foreground">
+                  {runIsLive
+                    ? t("Stop in the composer stops the active turn.")
+                    : multiple
+                      ? t("Stop all stops all background work in this chat.")
+                      : t("Stop stops the background work in this chat.")}
+                </p>
+              ) : null}
+            </div>
+          </DialogPanel>
+        </DialogPopup>
+      </Dialog>
+    </>
+  );
+  return { backgroundWorkDetails, detailsTrigger: trigger, showDetails: show };
 }

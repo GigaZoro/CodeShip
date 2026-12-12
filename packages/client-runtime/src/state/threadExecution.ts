@@ -24,6 +24,7 @@ import {
   type OrchestrationV2NotificationSource,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderGoal,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ProviderSession,
   type ProviderOptionDescriptor,
   type ServerProvider,
@@ -38,6 +39,8 @@ import {
 } from "@t3tools/contracts";
 import {
   backgroundTaskHoldsCompletion,
+  backgroundWorkTaskKey,
+  resolvePendingBackgroundItem,
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -55,12 +58,19 @@ import * as DateTime from "effect/DateTime";
 
 import {
   threadRuntimeIsActive,
+  type EnvironmentThreadShell,
   type ThreadRunSummary,
   type ThreadRuntimeSummary,
   type ThreadStructure,
   type ThreadStructureRuntime,
   type ThreadStructureTurnItem,
 } from "./models.ts";
+import { scopedThreadKey } from "../environment/scoped.ts";
+import {
+  pendingTaskSubagent,
+  resolveSubagentStopTarget,
+  type SubagentStopTarget,
+} from "./subagentRuntime.ts";
 import { commandDisplayText } from "../work-log/commandLabel.ts";
 import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 
@@ -774,7 +784,20 @@ export function presentRunStop(
   };
 }
 
+interface BackgroundWorkContext {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly turnItems: ThreadStructure["turnItems"];
+  readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+  readonly runIsLive?: boolean;
+}
+
 export interface PendingBackgroundWorkItem {
+  readonly key: string;
+  readonly task: OrchestrationV2PendingBackgroundTask;
+  readonly item: ThreadStructureTurnItem | undefined;
+  readonly held: boolean;
+  readonly stopTarget: SubagentStopTarget | null;
   readonly taskId: string;
   readonly kind: BackgroundWorkKind;
   readonly label: string;
@@ -794,7 +817,7 @@ export interface PendingBackgroundWorkPresentation {
 
 function joinWithAnd(parts: ReadonlyArray<string>, resolve: typeof t): string {
   if (parts.length <= 1) return parts.join("");
-  return resolve("{head} and {last}", {
+  return resolve(msg("{head} and {last}"), {
     head: parts.slice(0, -1).join(", "),
     last: parts.at(-1) ?? "",
   });
@@ -820,13 +843,73 @@ export function isBackgroundWorkStopPending(
   return request.retryAt === null || tasks.some((task) => request.taskIds.includes(task.taskId));
 }
 
+export interface ThreadFooterRowModel {
+  readonly childThreadInputs: ReadonlyArray<EnvironmentThreadShell>;
+  readonly background: PendingBackgroundWorkPresentation | null;
+}
+
+export function deriveThreadFooterRowModel(
+  input: BackgroundWorkContext & {
+    readonly childThreadInputs: ReadonlyArray<EnvironmentThreadShell>;
+    readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
+    readonly slottedApprovalChildKeys?: ReadonlySet<string> | undefined;
+  },
+  resolve: typeof t = t,
+): ThreadFooterRowModel {
+  const { childThreadInputs, slottedApprovalChildKeys } = input;
+  return {
+    childThreadInputs: slottedApprovalChildKeys?.size
+      ? childThreadInputs.filter(
+          (child) =>
+            !child.hasPendingApprovals ||
+            child.hasPendingUserInput ||
+            !slottedApprovalChildKeys.has(
+              scopedThreadKey({ environmentId: child.environmentId, threadId: child.id }),
+            ),
+        )
+      : childThreadInputs,
+    background: presentPendingBackgroundWork(input.tasks, resolve, input),
+  };
+}
+
+function backgroundSubagent(
+  task: OrchestrationV2PendingBackgroundTask,
+  item: ThreadStructureTurnItem | undefined,
+  context: BackgroundWorkContext | undefined,
+) {
+  if (!context || task.kind !== "subagent") return undefined;
+  const source = task.sourceThreadId ?? context.threadId;
+  const records = context.subagents.filter(
+    (record) =>
+      record.threadId === source &&
+      (task.runId === undefined || record.runId === task.runId) &&
+      !record.command,
+  );
+  if (item?.type === "subagent") return records.find((record) => record.id === item.subagentId);
+  if (task.remoteChild || task.itemId || task.nativeItemId) return undefined;
+  return pendingTaskSubagent(
+    task,
+    records.filter((record) => !record.remoteChild),
+  );
+}
+
 export function presentPendingBackgroundWork(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   resolve: typeof t = t,
+  context?: BackgroundWorkContext,
 ): PendingBackgroundWorkPresentation | null {
   if (tasks.length === 0) return null;
   const items = tasks
     .map((task): PendingBackgroundWorkItem => {
+      const item =
+        context && resolvePendingBackgroundItem(task, context.turnItems, context.threadId);
+      const subagent = item?.type === "subagent" ? item : undefined;
+      const record = backgroundSubagent(task, item, context);
+      const remote =
+        task.kind === "subagent"
+          ? (task.remoteChild ?? subagent?.remoteChild ?? record?.remoteChild)
+          : undefined;
+      const startedAt = item?.startedAt ?? task.startedAt;
       const description = task.description?.trim();
       const label =
         description === undefined
@@ -837,15 +920,31 @@ export function presentPendingBackgroundWork(
               ? commandDisplayText(description)
               : description;
       return {
+        key: JSON.stringify([
+          context?.environmentId,
+          context?.threadId,
+          backgroundWorkTaskKey(task),
+        ]),
+        task,
+        item,
+        held: backgroundTaskHoldsCompletion(task),
+        stopTarget: record ? resolveSubagentStopTarget(record) : null,
         taskId: task.taskId,
         kind: task.kind,
         label:
           label === undefined || label.length === 0
             ? resolve(BACKGROUND_WORK_KINDS[task.kind].singular)
             : label,
-        childThreadId: task.kind === "subagent" ? task.childThreadId : undefined,
-        remote: task.kind === "subagent" ? task.remoteChild : undefined,
-        startedAtMs: task.startedAt === undefined ? null : DateTime.toEpochMillis(task.startedAt),
+        childThreadId:
+          task.kind === "subagent"
+            ? (remote?.threadId ??
+              task.childThreadId ??
+              subagent?.childThreadId ??
+              record?.childThreadId ??
+              undefined)
+            : undefined,
+        remote,
+        startedAtMs: startedAt == null ? null : DateTime.toEpochMillis(startedAt),
       };
     })
     // `map` returned a new array; Hermes has no `toSorted`.
@@ -853,20 +952,19 @@ export function presentPendingBackgroundWork(
       (left, right) =>
         BACKGROUND_WORK_KINDS[left.kind].order - BACKGROUND_WORK_KINDS[right.kind].order,
     );
-  const heldTaskIds = new Set(
-    tasks.filter((task) => backgroundTaskHoldsCompletion(task)).map((task) => task.taskId),
-  );
-  const waiting = heldTaskIds.size > 0;
-  // The title names what the run waits on; work it left running stays in the list.
-  const titled = waiting ? items.filter((item) => heldTaskIds.has(item.taskId)) : items;
+  const waiting = !context?.runIsLive && items.some((item) => item.held);
+  const titled = waiting ? items.filter((item) => item.held) : items;
+  if (context && !waiting && items.some((row) => row.item?.status !== "running")) {
+    return { title: resolve(msg("Background work")), items, waiting };
+  }
   const [only] = titled;
   if (titled.length === 1 && only !== undefined) {
     const kindLabels = BACKGROUND_WORK_KINDS[only.kind];
     const named = only.label !== resolve(kindLabels.singular);
     const title = named
       ? waiting
-        ? resolve("Waiting · {label}", { label: only.label })
-        : resolve("Running · {label}", { label: only.label })
+        ? resolve(msg("Waiting · {label}"), { label: only.label })
+        : resolve(msg("Running · {label}"), { label: only.label })
       : resolve(waiting ? kindLabels.waitingOnOne : kindLabels.runningOne);
     return { title, items, waiting };
   }
@@ -876,8 +974,8 @@ export function presentPendingBackgroundWork(
   const joined = joinWithAnd(groups, resolve);
   return {
     title: waiting
-      ? resolve("Waiting on {groups}", { groups: joined })
-      : resolve("Running {groups}", { groups: joined }),
+      ? resolve(msg("Waiting on {groups}"), { groups: joined })
+      : resolve(msg("Running {groups}"), { groups: joined }),
     items,
     waiting,
   };
