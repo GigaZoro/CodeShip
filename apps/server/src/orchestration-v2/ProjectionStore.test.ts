@@ -66,6 +66,7 @@ import {
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { identifyFailureCause } from "../failures/causeKey.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -522,6 +523,57 @@ it("an automatic settle holds only while every parent result it names still matc
   assert.isTrue(holds({ ...candidate, parentDone: true }, {}));
   assert.isFalse(holds(undefined, { parentResultKey: "task:a" }));
 });
+
+it.effect("calls freezeTurnIdentities for each uncoded error on a reused turn item", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = yield* addRolledBackRecoveryCandidate("retry-cause");
+    const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+    const now = yield* DateTime.now;
+    const messages = ["Cannot open private fixture", "Failed to decode private fixture"];
+    for (const [index, message] of messages.entries()) {
+      yield* store.apply({
+        id: EventId.make("event:retry-cause:" + index),
+        type: "turn-item.updated",
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId ?? undefined,
+        driver,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("item:retry-cause"),
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 2,
+          status: "failed",
+          title: "Provider error",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "error",
+          failure: { class: "provider_error", message, code: null, retryable: null },
+          retry: { attempt: index + 1, maxAttempts: null, retryDelayMs: null },
+        },
+      });
+    }
+    const rows =
+      yield* sql`SELECT * FROM failure_events WHERE json_extract(evidence,'$.turnItemId')='item:retry-cause' ORDER BY seq`;
+    assert.deepEqual(
+      rows.map((row) => row.masked_template),
+      messages.map(
+        (message) =>
+          identifyFailureCause({ component: "codeship", operation: "error", message })?.key,
+      ),
+    );
+    assert.notInclude(encodeUnknownJsonString(rows), "private fixture");
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect("routes full projection reads to readers and retains uncommitted writer state", () =>
   Effect.gen(function* () {

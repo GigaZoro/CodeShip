@@ -5,6 +5,12 @@ import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "@effect/vitest";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import { freezeTurnIdentities } from "./turnIdentity.ts";
+import { identifyFailureCause } from "./causeKey.ts";
+import failureTurnIdentity from "../persistence/CodeShipMigrations/086_FailureTurnIdentity.ts";
 import { recoverySchema } from "./recovery.ts";
 import { failureSchema } from "./ledger.ts";
 import { receiptPage } from "./receipts.ts";
@@ -98,55 +104,159 @@ it("adopts only verified effort mismatches and never exports local diagnostic va
   expect(() => receiptPage(db, -1)).toThrow();
 });
 
-it("keeps the original quoted refusal across retries, recovery and removal of the projection", () => {
-  using db = openLedger();
-  db.exec(
-    "INSERT INTO orchestration_v2_projection_runs VALUES('run','codex','private-account','{}','t','running',NULL,'2026-12-02T10:00:00.000Z')",
-  );
-  const record = db.prepare(
-    `INSERT INTO orchestration_v2_projection_turn_items VALUES('same','t','run',?,'running','error',?)
-     ON CONFLICT(turn_item_id) DO UPDATE SET payload_json=excluded.payload_json`,
-  );
-  const failure = (attempt: number, catalogAdvertised: boolean) =>
-    JSON.stringify({
-      retry: { attempt },
-      failure: {
-        class: "provider_error",
-        code: "option_not_supported",
-        message: 'The model "gpt-6.2-astra" does not support "reasoningEffort=ultra".',
-        catalogAdvertised,
-      },
-    });
-  record.run(at, failure(1, true));
-  const first = receiptPage(db, 0).receipts[0];
-  expect(first).toMatchObject({
-    kind: "contract",
-    cause: NodeCrypto.createHash("sha256")
-      .update(
-        JSON.stringify([
-          "fpv1",
-          "delegation",
-          "delegate_task",
-          "effort",
-          "effort_catalog_mismatch",
-        ]),
-      )
-      .digest("hex"),
+function withLedgerFile<E>(
+  run: (db: NodeSqlite.DatabaseSync) => Effect.Effect<void, E, SqlClient.SqlClient>,
+) {
+  return Effect.gen(function* () {
+    using dir = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "failure-receipts-"));
+    const filename = NodePath.join(dir.path, "test.sqlite");
+    using db = openLedger(filename);
+    yield* run(db).pipe(Effect.provide(NodeSqliteClient.layer({ filename })));
   });
-  record.run(at, failure(2, false));
-  db.exec("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
-  const { receipts } = receiptPage(db, 0);
-  expect(receipts[0]).toEqual(first);
-  expect(receipts[1]?.cause).not.toEqual(first?.cause);
-  expect(receipts[2]).toMatchObject({ kind: "heal", cause: receipts[1]?.cause });
-  db.exec("DELETE FROM orchestration_v2_projection_turn_items");
-  expect(receiptPage(db, 0).receipts).toEqual(receipts);
-  expect(JSON.stringify(db.prepare("SELECT * FROM failure_events").all())).not.toMatch(
-    /astra|ultra/,
-  );
-  db.exec("DELETE FROM failure_events WHERE class!='heal'");
-  expect(receiptPage(db, 0).receipts).toEqual([receipts[2]]);
-});
+}
+
+it.effect(
+  "keeps the original quoted refusal across retries, recovery and removal of the projection",
+  () =>
+    withLedgerFile((db) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const freeze = (attempt: number) => freezeTurnIdentities(sql, { item: "same", attempt });
+        db.exec(
+          "INSERT INTO orchestration_v2_projection_runs VALUES('run','codex','private-account','{}','t','running',NULL,'2026-12-02T10:00:00.000Z')",
+        );
+        const record = db.prepare(
+          `INSERT INTO orchestration_v2_projection_turn_items VALUES('same','t','run',?,'running','error',?)
+     ON CONFLICT(turn_item_id) DO UPDATE SET payload_json=excluded.payload_json`,
+        );
+        const failure = (attempt: number, catalogAdvertised: boolean) =>
+          JSON.stringify({
+            retry: { attempt },
+            failure: {
+              class: "provider_error",
+              code: "option_not_supported",
+              message: 'The model "gpt-6.2-astra" does not support "reasoningEffort=ultra".',
+              catalogAdvertised,
+            },
+          });
+        record.run(at, failure(1, true));
+        yield* freeze(1);
+        const first = receiptPage(db, 0).receipts[0];
+        expect(first).toMatchObject({
+          kind: "contract",
+          cause: NodeCrypto.createHash("sha256")
+            .update(
+              JSON.stringify([
+                "fpv1",
+                "delegation",
+                "delegate_task",
+                "effort",
+                "effort_catalog_mismatch",
+              ]),
+            )
+            .digest("hex"),
+        });
+        record.run(at, failure(2, false));
+        yield* freeze(2);
+        db.exec("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
+        const { receipts } = receiptPage(db, 0);
+        expect(receipts[0]).toEqual(first);
+        expect(receipts[1]?.cause).not.toEqual(first?.cause);
+        expect(receipts[2]).toMatchObject({ kind: "heal", cause: receipts[1]?.cause });
+        db.exec("DELETE FROM orchestration_v2_projection_turn_items");
+        expect(receiptPage(db, 0).receipts).toEqual(receipts);
+        expect(JSON.stringify(db.prepare("SELECT * FROM failure_events").all())).not.toMatch(
+          /astra|ultra/,
+        );
+        db.exec("DELETE FROM failure_events WHERE class!='heal'");
+        expect(receiptPage(db, 0).receipts).toEqual([receipts[2]]);
+      }),
+    ),
+);
+
+it.effect(
+  "failureTurnIdentity trusts only the original attempt and timestamp and restores a retained recovery",
+  () =>
+    withLedgerFile((db) =>
+      Effect.gen(function* () {
+        db.exec(
+          "INSERT INTO orchestration_v2_projection_runs VALUES('run','codex','a','{}','t','running',NULL,'2026-12-02T10:00:00.000Z')",
+        );
+        const insert =
+          db.prepare(`INSERT INTO orchestration_v2_projection_turn_items VALUES(?,'t','run',?,'running','error',?)
+    ON CONFLICT(turn_item_id) DO UPDATE SET payload_json=excluded.payload_json`);
+        const key = (message: string) =>
+          identifyFailureCause({ component: "codeship", operation: "error", message })?.key;
+        for (const [item, message, attempt] of [
+          ["retry", "overwritten attempt", 1],
+          ["retry", "second attempt", 2],
+          ["stale", "wrong timestamp", undefined],
+          ["match", "correct timestamp", undefined],
+        ] as const) {
+          insert.run(item, at, JSON.stringify({ failure: { message }, retry: { attempt } }));
+        }
+        db.exec(`UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-02T10:10:00.000Z' WHERE turn_item_id='stale';
+    UPDATE orchestration_v2_projection_turn_items SET status='completed' WHERE turn_item_id='retry';
+    UPDATE failure_events SET masked_template='[masked]',facets=json_remove(facets,'$.catalogVerdict')`);
+        yield* failureTurnIdentity.step(undefined);
+        const templates = db
+          .prepare("SELECT masked_template FROM failure_events ORDER BY seq")
+          .all()
+          .map((row) => row.masked_template);
+        expect(templates.slice(0, 4)).toEqual([
+          "[masked]",
+          key("second attempt"),
+          "[masked]",
+          key("correct timestamp"),
+        ]);
+        const before = receiptPage(db, 0).receipts.at(-1);
+        expect(before).toMatchObject({ kind: "heal", cause: key("second attempt")?.slice(5) });
+        db.exec("DELETE FROM failure_events WHERE class!='heal'");
+        expect(receiptPage(db, 0).receipts).toEqual([before]);
+      }),
+    ),
+);
+
+it.effect("freezes the same effort refusal formats as the shared classifier", () =>
+  withLedgerFile((db) =>
+    Effect.gen(function* () {
+      db.exec(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('run','codex','a','{}','t','running',NULL,'2026-12-02T10:00:00.000Z')",
+      );
+      const insert = db.prepare(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES(?,'t','run',?,'failed','error',?)",
+      );
+      const messages = [
+        'The model "gpt 5" does not support "reasoningEffort=high".',
+        'The model "gpt-5" does not support "reasoningEffort=hi.gh".',
+        'model "gpt-5" does not support reasoning_effort=high',
+        'The model "gpt-5" does not support "reasoningEffort=high".',
+        "does not support reasoningEffort=ultra",
+      ];
+      for (const [n, message] of messages.entries())
+        insert.run(
+          String(n),
+          at,
+          JSON.stringify({
+            failure: { code: "option_not_supported", catalogAdvertised: true, message },
+          }),
+        );
+      yield* freezeTurnIdentities(yield* SqlClient.SqlClient, {
+        after: 0,
+        through: messages.length,
+      });
+      const receipts = receiptPage(db, 0).receipts;
+      expect(receipts.map((row) => row.kind)).toEqual([
+        "runtime",
+        "runtime",
+        "contract",
+        "contract",
+        "contract",
+      ]);
+      expect(new Set(receipts.slice(2).map((row) => row.cause)).size).toBe(1);
+    }),
+  ),
+);
 
 it("uses the original cause of a heal and keeps an opaque unclassifiable event from blocking the page", () => {
   using db = openLedger();

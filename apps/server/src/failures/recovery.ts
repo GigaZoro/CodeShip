@@ -4,8 +4,7 @@ function recordHeal(source: string, copyTemplate = false) {
     ${source} ON CONFLICT(attempt_id) DO NOTHING`;
 }
 
-export const recoverySchema = [
-  `CREATE TRIGGER failure_retry_recovered AFTER UPDATE OF status ON orchestration_v2_projection_turn_items
+export const retryRecoveryTrigger = `CREATE TRIGGER failure_retry_recovered AFTER UPDATE OF status ON orchestration_v2_projection_turn_items
     WHEN NEW.type='error' AND NEW.status='completed' AND OLD.status<>'completed'
     AND CASE WHEN json_valid(NEW.payload_json) THEN json_type(NEW.payload_json,'$.retry.attempt')='integer' END
     BEGIN ${recordHeal(
@@ -14,7 +13,10 @@ export const recoverySchema = [
       code,NEW.updated_at,facets,environment,evidence,masked_template FROM failure_events
       WHERE attempt_id='turn-retry:'||json_array(NEW.turn_item_id,json_extract(NEW.payload_json,'$.retry.attempt'))`,
       true,
-    )}; END`,
+    )}; END`;
+
+export const recoverySchema = [
+  retryRecoveryTrigger,
   `CREATE TRIGGER failure_schedule_recovered AFTER UPDATE OF outcome ON scheduled_task_runs
     WHEN NEW.outcome='succeeded' AND OLD.outcome<>'succeeded' AND NEW.failover_from IS NOT NULL
     BEGIN ${recordHeal(`SELECT 'heal:schedule:'||NEW.run_id,NULL,'codeship','scheduled_final',

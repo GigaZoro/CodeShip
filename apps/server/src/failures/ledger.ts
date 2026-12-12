@@ -19,16 +19,8 @@ export function captureTurnItems(source: string, range: string, live = false) {
     ? `json_object('codeshipSha',ctx.codeship_sha,'agentConfigSha',ctx.agent_config_sha,
     'providerCliVersions',(SELECT json_group_object(instance_id,version) FROM failure_provider_versions))`
     : "'{}'";
-  // A retry can replace this item before the first receipt is read. Keep only the driver's
-  // fixed refusal shape and the typed catalog verdict. No diagnostic text goes into the ledger.
-  const message = "json_extract(i.payload_json,'$.failure.message')";
-  const refusal = `CASE WHEN json_valid(i.payload_json) THEN
-    json_extract(i.payload_json,'$.failure.code')='option_not_supported'
-    AND length(${message}) <= 220
-    AND ${message} GLOB 'The model "?*" does not support "reasoningEffort=?*".'
-    AND length(${message})-length(replace(${message},'"',''))=4
-    AND ${message} NOT GLOB '*[^a-zA-Z0-9._ ="-]*' END`;
-  return `INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,occurred_at,evidence,facets,environment,masked_template)
+  // The projection transaction classifies messages in freezeTurnIdentities. The trigger never copies diagnostic text.
+  return `INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,occurred_at,evidence,facets,environment)
     SELECT ${turnAttemptSql},
       CASE WHEN (${retry}) > 1 THEN 'turn-retry:'||json_array(i.turn_item_id,(${retry})-1) END,
       'codeship', i.type,
@@ -45,8 +37,7 @@ export function captureTurnItems(source: string, range: string, live = false) {
         'catalogVerdict', CASE WHEN json_valid(i.payload_json) THEN
           CASE json_type(i.payload_json,'$.failure.catalogAdvertised')
             WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' END END,
-        'accountAlias',r.provider_instance_id,'machineAlias',${live ? "ctx.machine_alias" : "NULL"}), ${environment},
-      CASE WHEN ${refusal} THEN 'The model "<MODEL>" does not support "reasoningEffort=<EFFORT>".' ELSE '[masked]' END
+        'accountAlias',r.provider_instance_id,'machineAlias',${live ? "ctx.machine_alias" : "NULL"}), ${environment}
     FROM ${source} i LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
     ${live ? "CROSS JOIN failure_runtime ctx" : ""}
     WHERE (${range}) AND (${failedTurnSql}) ON CONFLICT(attempt_id) DO NOTHING`;
