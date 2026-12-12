@@ -362,13 +362,14 @@ describe("readMedia", () => {
         webContents: { id: 1, session: { fetch } },
       } as unknown as Electron.BrowserWindow;
       const read = (url: string, senderId: number) =>
-        readMedia
-          .handler(url, { sender: { id: senderId } })
-          .pipe(
-            Effect.provide(
-              Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(main) }),
-            ),
-          );
+        readMedia.handler(url, { sender: { id: senderId } }).pipe(
+          Effect.provide(
+            Layer.mock(ElectronWindow.ElectronWindow)({
+              hasTitleBarOverlay: () => false,
+              main: Effect.succeedSome(main),
+            }),
+          ),
+        );
 
       assert.strictEqual(yield* read("https://example.com/a.png", 2), null);
       assert.strictEqual(yield* read("file:///etc/passwd", 1), null);
@@ -400,6 +401,7 @@ describe("pickProjectFavicon", () => {
     Layer.mergeAll(
       Layer.mock(ElectronDialog.ElectronDialog)({ pickFiles }),
       Layer.mock(ElectronWindow.ElectronWindow)({
+        hasTitleBarOverlay: () => false,
         focusedMainOrFirst: Effect.succeedNone,
       }),
       DesktopAppSettings.layerTest(settings),
@@ -496,7 +498,10 @@ describe("syncHtmlFullscreen", () => {
         if (event === "leave-full-screen") leaveListeners.push(listener);
       },
     } as unknown as Electron.BrowserWindow;
-    const layer = Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(window) });
+    const layer = Layer.mock(ElectronWindow.ElectronWindow)({
+      hasTitleBarOverlay: () => false,
+      main: Effect.succeedSome(window),
+    });
     return { window, setFullScreen, finishExit, layer };
   };
   const fromMainRenderer = { sender: { id: 1 } };

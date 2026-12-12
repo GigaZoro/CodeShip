@@ -53,7 +53,7 @@ import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import { SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
+import { SNAP_SHOT_EVENT_CHANNEL, WINDOW_FULLSCREEN_STATE_CHANNEL } from "../ipc/channels.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import {
@@ -334,14 +334,13 @@ function layerTest(input: {
     reveal: (window) => Effect.sync(() => input.onReveal?.(window)),
     sendAll: () => Effect.void,
     destroyAll: input.destroyAll ?? Effect.void,
+    hasTitleBarOverlay: (window) =>
+      input.appearanceWindows?.find((entry) => entry.window === window)?.titleBarOverlay ??
+      (window === input.window && input.platform !== undefined && input.platform !== "darwin"),
     syncAllAppearance: (sync) =>
       input.appearanceWindows === undefined
-        ? sync(input.window, { titleBarOverlay: true })
-        : Effect.forEach(
-            input.appearanceWindows,
-            ({ window, titleBarOverlay }) => sync(window, { titleBarOverlay }),
-            { discard: true },
-          ),
+        ? sync(input.window)
+        : Effect.forEach(input.appearanceWindows, ({ window }) => sync(window), { discard: true }),
   } satisfies ElectronWindow.ElectronWindow["Service"]);
 
   return DesktopWindow.layer.pipe(
@@ -466,8 +465,8 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
       reveal: (window) => Ref.update(revealedWindows, (windows) => [...windows, window]),
       sendAll: () => Effect.void,
       destroyAll: Effect.void,
-      syncAllAppearance: (sync) =>
-        fallbackWindow ? sync(fallbackWindow, { titleBarOverlay: true }) : Effect.void,
+      hasTitleBarOverlay: () => false,
+      syncAllAppearance: (sync) => (fallbackWindow ? sync(fallbackWindow) : Effect.void),
     } satisfies ElectronWindow.ElectronWindow["Service"];
 
     const layer = DesktopWindow.layer.pipe(
@@ -1356,6 +1355,42 @@ describe("DesktopWindow", () => {
               `window shows nothing after renderer crash ${crash}`,
             );
           }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.each(["win32", "linux"] as const)(
+    "syncs the %s overlay after zoom, theme changes, load and fullscreen",
+    (platform) =>
+      Effect.gen(function* () {
+        const fake = makeFakeBrowserWindow();
+        const layer = layerTest({
+          window: fake.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+          platform,
+        });
+        yield* Effect.gen(function* () {
+          const desktop = yield* DesktopWindow.DesktopWindow;
+          yield* desktop.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          const overlay = vi.mocked(fake.window.setTitleBarOverlay);
+          overlay.mockClear();
+          yield* desktop.zoomMain("in");
+          yield* desktop.syncAppearance;
+          fake.webContentsListeners.get("did-finish-load")?.();
+          fake.windowListeners.get("enter-full-screen")?.();
+          fake.windowListeners.get("leave-full-screen")?.();
+          assert.deepEqual(
+            overlay.mock.calls.map(([options]) => options.height),
+            [44, 44, 44, 44],
+          );
+          assert.deepEqual(
+            fake.send.mock.calls.filter(([channel]) => channel === WINDOW_FULLSCREEN_STATE_CHANNEL),
+            [
+              [WINDOW_FULLSCREEN_STATE_CHANNEL, true],
+              [WINDOW_FULLSCREEN_STATE_CHANNEL, false],
+            ],
+          );
         }).pipe(Effect.provide(layer));
       }),
   );

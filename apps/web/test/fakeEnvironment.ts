@@ -939,6 +939,7 @@ export function installFakeEnvironment(
     readonly holdThreadSync?: boolean;
     /** Delivered immediately when the app subscribes to VCS status. */
     readonly vcsSnapshot?: VcsStatusStreamEvent;
+    readonly threadFind?: boolean;
   },
 ): Disposable {
   threads = fixtures;
@@ -951,6 +952,7 @@ export function installFakeEnvironment(
       monitoringFixChats: options?.monitoring === true,
       monitoringFixChatHistory: options?.monitoring === true,
     }),
+    ...(options?.threadFind ? { threadFind: true } : {}),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
     // The client holds a socket snapshot back until the sync ends, but shows an HTTP one at once.
     threadSnapshotPagination: !holdThreadSync,
