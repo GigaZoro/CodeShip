@@ -56,6 +56,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AccountRouting, runLiftsScope } from "./AccountRouting.ts";
 import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -443,17 +444,21 @@ const makeRuntimeTestLayer = (database = SqlitePersistence.layerMemory) =>
   );
 
 const layerTest = makeRuntimeTestLayer();
+const beforeLineage = Layer.effectDiscard(runMigrations({ toCodeShipMigrationInclusive: 87 })).pipe(
+  Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
+);
+const layerBeforeLineage = makeRuntimeTestLayer(beforeLineage);
 const layerBeforeSteerTargetMigration = makeRuntimeTestLayer(
   Layer.effectDiscard(
     Effect.gen(function* () {
-      // Only the replay view needs its pre-38 behavior. Today's event sink needs the full schema.
+      // Restore only the pre-38 view. The event sink needs the failure ledger from 84–86.
       const sql = yield* SqlClient.SqlClient;
       yield* sql`DROP VIEW usage_stop_replay`;
       yield* sql`DROP INDEX usage_stop_commanded_steer_idx`;
       yield* createUsageStopReplay(sql, sql.literal("0"));
       yield* sql`DELETE FROM codeship_migrations WHERE migration_id = 38 AND name = 'UsageStopSteerTargets'`;
     }),
-  ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+  ).pipe(Layer.provideMerge(beforeLineage)),
 );
 
 /** Lets a held automatic start go, as the memory admission queue does once there is room. */
@@ -17718,6 +17723,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "restart-expired",
     "overlapped",
     "held-expired",
+    "replay-legacy",
     "replay-held",
     "replay-agent",
     "replay-user",
@@ -17937,7 +17943,7 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         const projection = yield* orchestrator.getThreadProjection(threadId);
         const run = projection.runs.find((row) => row.userMessageId === command.messageId)!;
         const attempt = projection.attempts.find((row) => row.id === run.activeAttemptId)!;
-        const missed = scenario.startsWith("replay-missed");
+        const missed = scenario.startsWith("replay-missed") || scenario === "replay-legacy";
         const lostAck = scenario === "replay-lost-ack";
         const failedTurn = scenario === "replay-missed-failed";
         if (!held) {
@@ -18082,6 +18088,14 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
             },
           ],
         });
+        const checkSteerIndex = Effect.gen(function* () {
+          const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN
+            SELECT classification, COUNT(*) FROM usage_stop_replay GROUP BY classification`;
+          assert.match(
+            plan.map((row) => row.detail).join("\n"),
+            /SEARCH steer USING (?:COVERING )?INDEX usage_stop_commanded_steer_idx \(<expr>=\? AND <expr>=\?\)/,
+          );
+        });
         if (lostAck) {
           const [oldReplay] =
             yield* sql`SELECT classification FROM usage_stop_replay WHERE source_key = ${evidenceKey(source.id)}`;
@@ -18117,28 +18131,60 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           assert.deepEqual(yield* runMigrations({ toCodeShipMigrationInclusive: 38 }), [
             [38, "UsageStopSteerTargets"],
           ]);
-          const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN
-            SELECT classification, COUNT(*) FROM usage_stop_replay GROUP BY classification`;
-          assert.match(
-            plan.map((row) => row.detail).join("\n"),
-            /SEARCH steer USING (?:COVERING )?INDEX usage_stop_commanded_steer_idx \(<expr>=\? AND <expr>=\?\)/,
-          );
+          yield* checkSteerIndex;
         }
-        assert.deepEqual(
-          yield* sql`SELECT classification, decisions, attributable_lost_tokens
+        const checkReplay = Effect.gen(function* () {
+          assert.deepEqual(
+            yield* sql`SELECT classification, decisions, attributable_lost_tokens
           FROM usage_stop_replay WHERE source_key = ${evidenceKey(source.id)}`,
-          [
-            {
-              classification: failedTurn
-                ? "failed_attempt"
-                : held || missed
-                  ? "recovered"
-                  : "unknown",
-              decisions: 1,
-              attributable_lost_tokens: null,
-            },
-          ],
+            [
+              {
+                classification: failedTurn
+                  ? "failed_attempt"
+                  : held || missed
+                    ? "recovered"
+                    : "unknown",
+                decisions: 1,
+                attributable_lost_tokens: null,
+              },
+            ],
+          );
+        });
+        yield* checkReplay;
+        const upgrade = Effect.gen(function* () {
+          assert.deepEqual(yield* runMigrations({ toCodeShipMigrationInclusive: 88 }), [
+            [88, "UsageStopLineage"],
+          ]);
+          yield* checkSteerIndex;
+        });
+        if (lostAck || scenario === "replay-missed-disabled") yield* upgrade;
+        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        yield* maintenance.pruneEventStore();
+        yield* TestClock.adjust("2 days");
+        yield* maintenance.pruneEventStore();
+        assert.isEmpty(
+          yield* sql`SELECT 1 FROM usage_stop_decisions d
+          JOIN orchestration_events e ON e.sequence = d.attempt_sequence`,
         );
+        if (scenario === "replay-legacy") {
+          yield* upgrade;
+          assert.deepEqual(yield* sql`SELECT classification FROM usage_stop_replay`, [
+            { classification: "unknown" },
+          ]);
+        } else {
+          yield* checkReplay;
+        }
+        if (held) {
+          yield* orchestrator.dispatch({
+            type: "thread.delete",
+            threadId,
+            commandId: CommandId.make("delete:replay"),
+          });
+          yield* maintenance.purgeDeletedThread(threadId);
+          assert.deepEqual(yield* sql`SELECT classification FROM usage_stop_replay`, [
+            { classification: "unknown" },
+          ]);
+        }
         return;
       }
       if (scenario === "superseded" || scenario === "bound-superseded") {
@@ -18336,7 +18382,11 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       Effect.provide(
         scenario.startsWith("replay-")
           ? Layer.fresh(
-              scenario === "replay-lost-ack" ? layerBeforeSteerTargetMigration : layerTest,
+              scenario === "replay-lost-ack"
+                ? layerBeforeSteerTargetMigration
+                : scenario === "replay-missed-disabled" || scenario === "replay-legacy"
+                  ? layerBeforeLineage
+                  : layerTest,
             )
           : Layer.empty,
       ),
@@ -19592,6 +19642,10 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           (row) => String(row.userMessageId) === "recovery:changed-request",
         )!;
         yield* settle(changed, "completed");
+        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        yield* maintenance.pruneEventStore();
+        yield* TestClock.adjust("2 days");
+        yield* maintenance.pruneEventStore();
         yield* replay("failed_attempt");
         yield* settle(continuation, "completed");
         yield* replay("recovered");
