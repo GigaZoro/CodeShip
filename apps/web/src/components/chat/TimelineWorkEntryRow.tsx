@@ -388,12 +388,12 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         }
       >
         {!warning ? (
-          <p className="ms-7 whitespace-pre-wrap break-words py-1 text-sm leading-relaxed text-foreground/80">
+          <p className="ms-(--chat-rail-indent) whitespace-pre-wrap break-words py-1 text-sm leading-relaxed text-foreground/80">
             {failureItem.failure.message}
           </p>
         ) : null}
         {verificationUrl !== undefined ? (
-          <div className="ms-7 pb-1">
+          <div className="ms-(--chat-rail-indent) pb-1">
             <Button
               size="xs"
               variant="outline"
@@ -405,7 +405,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           </div>
         ) : null}
         {retryRunId !== null && onRetryWorkspacePreparation ? (
-          <div className="ms-7 pb-1">
+          <div className="ms-(--chat-rail-indent) pb-1">
             <Button
               type="button"
               size="xs"
@@ -657,8 +657,6 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       }
       trailing={
         <>
-          {/* First, so revealing it takes label space instead of moving the controls. Notices
-              skip it, so hovering never changes what fits or moves Sign in. */}
           {noticeMessage === null ? (
             <TimelineRowTimestamp
               createdAt={workEntry.createdAt}
@@ -717,16 +715,16 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               {receiptText}
             </span>
           ) : null}
-          {canExpandProjectedItem ? (
-            <span className="flex size-4 shrink-0 items-center justify-center" aria-hidden>
+          <span className="flex size-4 shrink-0 items-center justify-center" aria-hidden>
+            {canExpandProjectedItem ? (
               <ChevronRightIcon
                 className={cn(
                   "size-3 shrink-0 text-icon-muted opacity-70 transition-transform duration-200",
-                  expanded && "rotate-90",
+                  expanded ? "rotate-90" : "rtl:rotate-180",
                 )}
               />
-            </span>
-          ) : null}
+            ) : null}
+          </span>
         </>
       }
     >
@@ -734,7 +732,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         <p
           aria-live="polite"
           data-failure-summary={workEntry.id}
-          className="ms-7 truncate pb-0.5 text-xs leading-relaxed text-muted-foreground empty:hidden"
+          className="ms-(--chat-rail-indent) truncate pb-0.5 text-xs leading-relaxed text-muted-foreground empty:hidden"
         >
           {!expanded ? failureSummary : null}
         </p>
@@ -822,7 +820,7 @@ function QuestionAnswerHistory({
   }));
   const urls = useAssetUrls(activeThreadEnvironmentId, resources);
   return (
-    <div className="ms-7 mt-2 space-y-2" onClick={stopRowToggle}>
+    <div className="ms-(--chat-rail-indent) mt-2 space-y-2" onClick={stopRowToggle}>
       {[
         ...new Set([
           ...Object.keys(answer.questionTextById ?? {}),

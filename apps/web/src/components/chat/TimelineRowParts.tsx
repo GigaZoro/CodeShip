@@ -22,14 +22,14 @@ export function TimelineRowTimestamp({
   className?: string;
   alwaysVisible?: boolean;
 }) {
-  return (
+  const timestamp = (
     <SharedTooltipTrigger
       render={
         <span
           className={cn(
-            "pointer-events-none absolute me-1 shrink-0 whitespace-nowrap rounded-md text-muted-foreground text-xs tabular-nums opacity-0 group-hover/timeline-row:pointer-events-auto group-hover/timeline-row:static group-hover/timeline-row:opacity-100 group-focus-within/timeline-row:pointer-events-auto group-focus-within/timeline-row:static group-focus-within/timeline-row:opacity-100",
-            alwaysVisible && "pointer-events-auto static opacity-100",
-            className,
+            "me-1 shrink-0 whitespace-nowrap text-muted-foreground text-xs tabular-nums",
+            !alwaysVisible &&
+              "pointer-events-none absolute end-0 top-1/2 -translate-y-1/2 bg-background ps-1 opacity-0 before:absolute before:inset-y-0 before:end-full before:w-4 before:bg-linear-to-r before:from-transparent before:to-background rtl:before:bg-linear-to-l group-hover/timeline-row:pointer-events-auto group-hover/timeline-row:opacity-100 group-focus-within/timeline-row:pointer-events-auto group-focus-within/timeline-row:opacity-100",
           )}
         />
       }
@@ -37,6 +37,12 @@ export function TimelineRowTimestamp({
     >
       {formatDayAwareTimestamp(createdAt, timestampFormat, undefined, undefined, t)}
     </SharedTooltipTrigger>
+  );
+  // The zero-width anchor follows the label, before any trailing controls.
+  return alwaysVisible ? (
+    timestamp
+  ) : (
+    <span className={cn("relative w-0 shrink-0 self-center", className)}>{timestamp}</span>
   );
 }
 

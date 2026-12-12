@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
+import "~/index.css";
 import { render } from "../../../test/render";
 import { AnchoredToastProvider } from "../ui/toast";
 import { MessageCopyButton } from "./MessageCopyButton";
@@ -18,6 +19,8 @@ it("explains a denied clipboard write and lets the same message be copied again"
   using _console = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
   const copy = screen.getByRole("button", { name: "Copy message" });
+  const { width, height } = copy.element().getBoundingClientRect();
+  expect(width).toBe(height);
   await copy.click();
 
   await expect.element(page.getByText("Failed to copy text to the clipboard.")).toBeVisible();

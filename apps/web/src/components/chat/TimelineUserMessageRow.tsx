@@ -1207,7 +1207,7 @@ function RevertUserMessageButton({
         render={
           <Button
             type="button"
-            size="xs"
+            size="icon-xs"
             variant="ghost"
             aria-disabled={blocked}
             onClick={() => {
