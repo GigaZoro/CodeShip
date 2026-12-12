@@ -19,7 +19,7 @@ export const reportFailureCommand = Command.make("report-failure", {
   ...authLocationFlags,
   audit: Flag.Boolean("audit").pipe(
     Flag.withDescription(
-      "Test isolated capture paths and count recent missing failure receipts without changing local data.",
+      "Test isolated capture paths and count recent missing failure receipts without changing the app database.",
     ),
   ),
   summary: Flag.Boolean("summary").pipe(
@@ -31,7 +31,9 @@ export const reportFailureCommand = Command.make("report-failure", {
   Command.withDescription("Record a local failure from a JSON report on stdin (32 KiB maximum)."),
   Command.withHandler(
     Effect.fn("cli.reportFailure")(function* (flags) {
-      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel);
+      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+        quietLogs: true,
+      });
       if (flags.audit) {
         const now = yield* Clock.currentTimeMillis;
         const result = yield* Effect.try({

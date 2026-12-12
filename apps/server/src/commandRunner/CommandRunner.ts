@@ -1,4 +1,4 @@
-import { requiredOperation } from "../failures/requiredOperation.ts";
+import { landingAttemptRef, requiredOperation } from "../failures/requiredOperation.ts";
 // @effect-diagnostics nodeBuiltinImport:off - A command outlives the server, so it starts detached and unreferenced, outside every Effect scope.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
@@ -3033,7 +3033,7 @@ const make = Effect.gen(function* () {
         requiredOperation(row.command) === "landing"
           ? {
               ...commandEnv,
-              T3CODE_COMMAND_ATTEMPT: sha256Hex(taskId),
+              T3CODE_COMMAND_ATTEMPT: landingAttemptRef(taskId),
             }
           : commandEnv,
       ).pipe(

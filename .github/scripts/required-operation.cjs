@@ -13,7 +13,9 @@ function reportRequiredOutcome(
   const tracked = command && /^[0-9a-f]{64}$/.test(command);
   if (outcome === "conflict" && !tracked) return;
   const report = {
-    attemptId: tracked ? "landing:" + command : randomUUID(),
+    attemptId: tracked
+      ? (outcome === "conflict" ? "landing-conflict:" : "landing:") + command
+      : randomUUID(),
     producer: "codeship_gate",
     stage,
     class: outcome === "conflict" ? "cancelled" : "required_operation_failed",

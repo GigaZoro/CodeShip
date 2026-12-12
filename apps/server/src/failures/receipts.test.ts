@@ -1,13 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Exercise the same native SQLite reader as the command.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
 import { expect, it } from "@effect/vitest";
 import { recoverySchema } from "./recovery.ts";
 import { failureSchema } from "./ledger.ts";
 import { receiptPage } from "./receipts.ts";
 
-function openLedger() {
-  const db = new NodeSqlite.DatabaseSync(":memory:");
+function openLedger(filename = ":memory:") {
+  const db = new NodeSqlite.DatabaseSync(filename);
   db.exec(`CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id,run_id,updated_at,status,type,payload_json);
     CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,provider,provider_instance_id,payload_json,thread_id,status,completed_at,requested_at);
     CREATE TABLE scheduled_task_runs(run_id,thread_id,started_at,outcome,completed_at,failover_from,failover_reason);
@@ -17,6 +20,39 @@ function openLedger() {
 }
 
 const at = "2026-12-02T10:00:00.000Z";
+it("reads the page, dead letters and head from one snapshot during a concurrent commit", () => {
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "receipt-snapshot-"));
+  try {
+    const filename = NodePath.join(root, "ledger.sqlite");
+    using writer = openLedger(filename);
+    writer.exec("PRAGMA journal_mode=WAL");
+    using reader = new NodeSqlite.DatabaseSync(filename, { readOnly: true });
+    let injected = false;
+    const prepare = reader.prepare.bind(reader);
+    reader.prepare = (sql) => {
+      if (!injected && sql.includes("failure_deadletter")) {
+        injected = true;
+        writer.exec(`BEGIN;
+          INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at) VALUES('concurrent','codeship_gate','landing','required_operation_failed','exit_1','${at}');
+          INSERT INTO failure_deadletter VALUES('digest','invalid_report','${at}');
+          COMMIT`);
+      }
+      return prepare(sql);
+    };
+    const first = receiptPage(reader, 0);
+    expect(injected).toBe(true);
+    expect(first).toMatchObject({ head: 0, deadLetters: 0, receipts: [] });
+    expect(receiptPage(reader, first.head)).toMatchObject({
+      head: 1,
+      deadLetters: 1,
+      receipts: [{ seq: 1 }],
+    });
+    expect(reader.isTransaction).toBe(false);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("adopts only verified effort mismatches and never exports local diagnostic values", () => {
   using db = openLedger();
   db.exec(
@@ -154,12 +190,58 @@ it("advances past malformed historical events, keeps opaque source identities an
   expect(receiptPage(db, 5)).toMatchObject({ head: 5, receipts: [] });
 });
 
+function openAuditLedger() {
+  const db = openLedger();
+  db.exec(
+    `ALTER TABLE command_runs ADD COLUMN command TEXT;
+    ALTER TABLE command_runs ADD COLUMN started_at TEXT DEFAULT '${at}';
+    CREATE TABLE codeship_migrations(name,created_at);
+    INSERT INTO codeship_migrations VALUES('FailureLedger','2026-12-02 09:00:00');
+    CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status)`,
+  );
+  return db;
+}
+
+it("counts the real failed subagent turn once and detects a missing projection in a different thread", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const now = Date.parse(at) + 600000;
+  db.exec(`INSERT INTO orchestration_v2_projection_subagents VALUES('node:delegated-task:cmd','chat','run','${at}','failed');
+    INSERT INTO orchestration_v2_projection_turn_items VALUES('turn-item:delegated-task:cmd','chat','run','${at}','failed','subagent',
+      '{"subagentId":"node:delegated-task:cmd","retry":{"attempt":2}}')`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
+  db.exec(
+    `INSERT INTO orchestration_v2_projection_subagents VALUES('node:delegated-task:cmd','other',NULL,'${at}','failed')`,
+  );
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 2, observed: 1 });
+});
+
+it("recognizes a watched landing receipt and detects a missing admission trigger", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const now = Date.parse(at) + 600000;
+  const ref = NodeCrypto.createHash("sha256").update("node:delegated-task:cmd").digest("hex");
+  db.exec(`INSERT INTO command_runs VALUES('node:delegated-task:cmd','chat','exited',1,'${at}','landing',NULL,'node .github/scripts/landing-turn.cjs land','${at}');
+    INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at) VALUES('landing:${ref}','codeship_gate','landing','required_operation_failed','exit_1','${at}')`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
+  db.exec(`INSERT INTO command_runs VALUES
+    ('deadline','chat','running',NULL,'${at}','landing',NULL,'node .github/scripts/landing-turn.cjs land','${at}'),
+    ('lost','chat','running',NULL,'${at}','landing','no-pid','node .github/scripts/landing-turn.cjs land','${at}'),
+    ('before','chat','exited',1,'${at}',NULL,NULL,'node .github/scripts/landing-turn.cjs land','2026-12-02T08:30:00.000Z');
+    UPDATE command_runs SET status='timed_out' WHERE task_id='deadline';
+    UPDATE command_runs SET status='lost' WHERE task_id='lost'`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 2, observed: 2 });
+  db.exec(
+    "UPDATE failure_events SET attempt_id=replace(attempt_id,'landing:', 'landing-conflict:'),class='cancelled' WHERE stage='landing' AND producer='codeship_gate'",
+  );
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 2, observed: 2 });
+  db.exec("DROP TRIGGER failure_event_admission");
+  expect(Object.values(checkCapture(db, now).drills)).toContain(false);
+});
+
 it("tests five production capture paths without writing a drill to the monitored database", async () => {
   const { checkCapture } = await import("./captureCheck.ts");
-  using db = openLedger();
-  db.exec(
-    "ALTER TABLE command_runs ADD COLUMN command TEXT; CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status)",
-  );
+  using db = openAuditLedger();
   const report = checkCapture(db, Date.parse(at));
   expect(report.drills).toEqual({
     session: true,
@@ -174,17 +256,16 @@ it("tests five production capture paths without writing a drill to the monitored
 
 it("independently finds failed producers even when a ledger trigger is missing", async () => {
   const { checkCapture } = await import("./captureCheck.ts");
-  using db = openLedger();
-  db.exec(`ALTER TABLE command_runs ADD COLUMN command TEXT; CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status);
-    INSERT INTO command_runs VALUES('task','chat','running',NULL,'${at}','repository_gate','vp run check:changed');
+  using db = openAuditLedger();
+  db.exec(`INSERT INTO command_runs VALUES('task','chat','running',NULL,'${at}','repository_gate',NULL,'vp run check:changed','${at}');
     UPDATE command_runs SET status='exited',exit_code=1;
     DROP TRIGGER failure_turn_0;
     INSERT INTO orchestration_v2_projection_turn_items VALUES('private','private',NULL,'${at}','failed','error','{}');
     INSERT INTO scheduled_task_runs VALUES('schedule','private','${at}','running','${at}',NULL,NULL);
     UPDATE scheduled_task_runs SET outcome='failed';
-    INSERT INTO orchestration_v2_projection_subagents VALUES('private','private','other','${at}','failed');
-    INSERT INTO command_runs VALUES('other','chat','exited',1,'${at}',NULL,'vp test run exploratory');
-    INSERT INTO command_runs VALUES('unreported','chat','exited',1,'${at}',NULL,'node .github/scripts/landing-turn.cjs land');`);
+    INSERT INTO orchestration_v2_projection_subagents VALUES('node:delegated-task:missing','private',NULL,'${at}','failed');
+    INSERT INTO command_runs VALUES('other','chat','exited',1,'${at}',NULL,NULL,'vp test run exploratory','${at}');
+    INSERT INTO command_runs VALUES('unreported','chat','exited',1,'${at}',NULL,NULL,'node .github/scripts/landing-turn.cjs land','${at}');`);
   const report = checkCapture(db, Date.parse(at) + 600000);
   expect(report.coverage).toEqual({ expected: 5, observed: 2 });
   expect(JSON.stringify(report)).not.toMatch(/chat|private|exploratory/);

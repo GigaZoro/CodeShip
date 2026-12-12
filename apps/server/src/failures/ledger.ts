@@ -1,21 +1,26 @@
 // SQL shared by the live projection triggers and the resumable historical reader.
 const now = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const turnTable = "orchestration_v2_projection_turn_items";
-const failed = `i.type='error' OR (i.status = 'failed' AND i.type <> 'command_execution')
+export const failedTurnSql = `i.type='error' OR (i.status = 'failed' AND i.type <> 'command_execution')
   OR (i.type = 'dynamic_tool' AND i.status = 'completed' AND
     CASE WHEN json_valid(i.payload_json) THEN json_type(i.payload_json,'$.output.isError') END = 'true')`;
 
-export function captureTurnItems(source: string, range: string, live = false) {
-  // Providers update the same native error item as its retry number advances and when it recovers.
-  const retry = `CASE WHEN i.type='error' AND json_valid(i.payload_json)
+// Providers update the same native error item as its retry number advances and when it recovers.
+const retry = `CASE WHEN i.type='error' AND json_valid(i.payload_json)
     THEN json_extract(i.payload_json,'$.retry.attempt') END`;
+export const turnAttemptSql = `CASE WHEN (${retry}) >= 1 THEN 'turn-retry:'||json_array(i.turn_item_id,${retry})
+        ELSE 'turn:'||i.turn_item_id END`;
+export const scheduleAttemptSql = (row: "NEW" | "s") =>
+  `'schedule:'||${row}.run_id||':'||${row}.started_at`;
+export const commandAttemptSql = (row: "NEW" | "c") => `'command:'||${row}.task_id`;
+
+export function captureTurnItems(source: string, range: string, live = false) {
   const environment = live
     ? `json_object('codeshipSha',ctx.codeship_sha,'agentConfigSha',ctx.agent_config_sha,
     'providerCliVersions',(SELECT json_group_object(instance_id,version) FROM failure_provider_versions))`
     : "'{}'";
   return `INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,occurred_at,evidence,facets,environment)
-    SELECT CASE WHEN (${retry}) >= 1 THEN 'turn-retry:'||json_array(i.turn_item_id,${retry})
-        ELSE 'turn:'||i.turn_item_id END,
+    SELECT ${turnAttemptSql},
       CASE WHEN (${retry}) > 1 THEN 'turn-retry:'||json_array(i.turn_item_id,(${retry})-1) END,
       'codeship', i.type,
       CASE WHEN i.type = 'dynamic_tool' AND json_valid(i.payload_json)
@@ -31,7 +36,7 @@ export function captureTurnItems(source: string, range: string, live = false) {
         'accountAlias',r.provider_instance_id,'machineAlias',${live ? "ctx.machine_alias" : "NULL"}), ${environment}
     FROM ${source} i LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
     ${live ? "CROSS JOIN failure_runtime ctx" : ""}
-    WHERE (${range}) AND (${failed}) ON CONFLICT(attempt_id) DO NOTHING`;
+    WHERE (${range}) AND (${failedTurnSql}) ON CONFLICT(attempt_id) DO NOTHING`;
 }
 
 export const failureSchema = [
@@ -77,14 +82,14 @@ export const failureSchema = [
       (NEW.status='exited' AND NEW.exit_code<>0 AND NEW.required_operation<>'landing'))
     BEGIN
       INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
-      VALUES('command:'||NEW.task_id,'codeship',NEW.required_operation,'required_operation_failed',
+      VALUES(${commandAttemptSql("NEW")},'codeship',NEW.required_operation,'required_operation_failed',
         NEW.status,coalesce(NEW.ended_at,${now}),json_object('threadId',NEW.thread_id,'taskId',NEW.task_id))
       ON CONFLICT(attempt_id) DO NOTHING;
     END`,
   `CREATE TRIGGER failure_schedule_terminal AFTER UPDATE OF outcome ON scheduled_task_runs
     WHEN NEW.outcome='failed' AND OLD.outcome<>'failed' BEGIN
       INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
-      VALUES('schedule:'||NEW.run_id||':'||NEW.started_at,'codeship','scheduled_final','required_operation_failed',
+      VALUES(${scheduleAttemptSql("NEW")},'codeship','scheduled_final','required_operation_failed',
         'scheduled_run_failed',coalesce(NEW.completed_at,${now}),json_object('runId',NEW.run_id,'threadId',NEW.thread_id))
       ON CONFLICT(attempt_id) DO NOTHING;
     END`,

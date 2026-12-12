@@ -62,6 +62,16 @@ function category(row: LocalRow) {
 /** Only opaque identifiers and fixed vocabulary cross the boundary. The caller owns the ack. */
 export function receiptPage(db: NodeSqlite.DatabaseSync, after: number) {
   if (!Number.isSafeInteger(after) || after < 0) throw new RangeError("Invalid failure cursor");
+  // A newer head with an older empty page would acknowledge a concurrent insert as already pruned.
+  db.exec("SAVEPOINT receipt_page");
+  try {
+    return readReceiptPage(db, after);
+  } finally {
+    db.exec("RELEASE receipt_page");
+  }
+}
+
+function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
   const machine = db
     .prepare("SELECT machine_alias FROM failure_runtime WHERE id=1")
     .get()?.machine_alias;

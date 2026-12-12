@@ -1908,16 +1908,21 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       }),
   );
 
-  it.effect(
-    "starts a Windows command from a hidden wrapper, with the host environment under its agent's in Unicode, each name once, writing no value and reading none to start",
-    () =>
+  it.effect.each([
+    ["Write-Output started", false],
+    ["node .github/scripts/landing-turn.cjs land", true],
+  ] as const)(
+    "starts a Windows command from a hidden wrapper with each environment name once and only a landing reference for the lander (%s)",
+    ([command, landing]) =>
       Effect.gen(function* () {
-        const chat = yield* liveChat("command-windows-environment");
+        const chat = yield* liveChat(
+          landing ? "command-windows-landing" : "command-windows-environment",
+        );
         const processRunner = yield* ProcessRunner.ProcessRunner;
         const launcher = yield* Deferred.make<ProcessRunner.ProcessRunInput>();
         const refused = yield* withServer((runner) =>
           runner
-            .run(callerOf(chat.threadId), keyed({ command: "Write-Output started" }))
+            .run(callerOf(chat.threadId), keyed({ command }))
             .pipe(Effect.tap(() => nextWake(chat.threadId))),
         ).pipe(
           Effect.provide(
@@ -1959,6 +1964,11 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           [
             "HOST_ONLY=kept",
             "PATH=C:\\agent",
+            ...(landing
+              ? [
+                  `T3CODE_COMMAND_ATTEMPT=${NodeCrypto.createHash("sha256").update(refused.taskId).digest("hex")}`,
+                ]
+              : []),
             `T3CODE_THREAD_ID=${chat.threadId}`,
             "agent_setting=from settings",
           ],

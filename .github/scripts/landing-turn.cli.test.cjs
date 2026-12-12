@@ -428,7 +428,7 @@ test("a watched landing links its receipt to the command without promoting a reb
   assert.deepEqual(
     recorded.map((r) => [r.attemptId, r.class]),
     [
-      ["landing:" + command, "cancelled"],
+      ["landing-conflict:" + command, "cancelled"],
       ["landing:" + command, "required_operation_failed"],
     ],
   );
