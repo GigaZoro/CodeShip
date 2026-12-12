@@ -184,9 +184,6 @@ const STATUS_LABEL: Record<ThreadGuestMessageStatus, Message> = {
   dismissed: msg("Not sent"),
 };
 
-/** Same column as the owner's timeline, so both views wrap text at the same width. */
-const LANE = "chat-content-lane px-4";
-
 type GuestAccess = "checking" | "session" | "name" | "none";
 
 export function GuestPage() {
@@ -225,7 +222,7 @@ export function GuestPage() {
   }, []);
 
   return (
-    <div className="flex h-dvh flex-col bg-background text-foreground">
+    <div data-chat-canvas className="flex h-dvh flex-col bg-background text-foreground">
       {access === "checking" ? (
         <Notice title={t("Connecting...")} />
       ) : access === "name" && credential !== null ? (
@@ -451,8 +448,15 @@ function GuestThread({
           }}
         >
           {({ scrollToEnd }) => (
-            <div className={cn(LANE, "shrink-0 pb-4")}>
-              <GuestComposer shareId={shareId} model={model} access={access} onSent={scrollToEnd} />
+            <div className="chat-composer-lane shrink-0 pb-4">
+              <div className="chat-content-lane">
+                <GuestComposer
+                  shareId={shareId}
+                  model={model}
+                  access={access}
+                  onSent={scrollToEnd}
+                />
+              </div>
             </div>
           )}
         </ReadOnlyThreadTimeline>
