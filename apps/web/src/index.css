@@ -160,6 +160,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --scroll-edge-shadow-color: rgb(0 0 0 / 8%);
   --scroll-edge-shadow-line: color-mix(in srgb, var(--contrast-foreground) 8%, transparent);
   --chat-content-max-width: 46rem;
+  --chat-rail-start: 2rem;
+  --chat-rail-indent: var(--chat-rail-start);
   --html-preview-max-width: var(--chat-content-max-width);
   --thread-details-panel-width: 17.5rem;
   /* The prompt on phones: iOS zooms into any input under 16px on focus. */

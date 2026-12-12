@@ -4,10 +4,47 @@ import type { LucideIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 
+type DividerTone = "neutral" | "danger" | "accent";
+
+export function TimelineDivider({
+  children,
+  tone,
+}: {
+  children: ReactNode;
+  tone?: DividerTone | undefined;
+}) {
+  const line = (
+    <span
+      aria-hidden
+      className={cn(
+        "h-px flex-1",
+        tone === "accent"
+          ? "bg-primary/40"
+          : tone === "danger"
+            ? "bg-destructive/30"
+            : "bg-border/70",
+      )}
+    />
+  );
+  return (
+    <span
+      className={cn(
+        "flex w-full min-w-0 items-center gap-2 py-2 text-xs text-muted-foreground",
+        tone === "danger" && "text-destructive-foreground",
+        tone === "accent" && "text-primary",
+      )}
+    >
+      {line}
+      {children}
+      {line}
+    </span>
+  );
+}
+
 export function TimelineSystemDivider(props: {
-  readonly label: string;
+  readonly label: ReactNode;
   readonly detail?: ReactNode | null;
-  readonly tone?: "neutral" | "danger" | "accent";
+  readonly tone?: DividerTone;
   readonly icon?: LucideIcon;
   readonly showDetailSeparator?: boolean;
   readonly wrapDetail?: boolean;
@@ -19,18 +56,18 @@ export function TimelineSystemDivider(props: {
     <>
       <span
         className={cn(
-          "inline-flex items-baseline gap-1.5 align-baseline font-medium",
+          "inline-flex min-w-0 items-center gap-1.5 align-middle font-medium",
           props.wrapDetail && "shrink-0 whitespace-nowrap",
         )}
       >
-        {Icon ? <Icon className="size-3 shrink-0 self-center" /> : null}
+        {Icon ? <Icon aria-hidden className="size-3 shrink-0" /> : null}
         {props.label}
       </span>
       {props.detail ? (
         <span
           className={cn(
             "min-w-0 opacity-70",
-            props.wrapDetail ? "ml-1.5 wrap-anywhere" : "inline-flex items-center",
+            props.wrapDetail ? "ms-1.5 wrap-anywhere" : "inline-flex items-center",
             typeof props.detail === "string" &&
               (props.wrapDetail ? "whitespace-pre-wrap" : "max-w-80 truncate"),
           )}
@@ -43,17 +80,7 @@ export function TimelineSystemDivider(props: {
   );
 
   return (
-    <div
-      className={cn(
-        "flex min-w-0 items-center gap-2 py-2 text-2xs text-muted-foreground",
-        props.tone === "danger" && "text-destructive-foreground",
-        props.tone === "accent" && "text-primary",
-      )}
-    >
-      <span
-        aria-hidden="true"
-        className={cn("h-px flex-1", props.tone === "accent" ? "bg-primary/40" : "bg-border/70")}
-      />
+    <TimelineDivider tone={props.tone}>
       {props.onAction ? (
         <SharedTooltipTrigger
           render={
@@ -81,10 +108,6 @@ export function TimelineSystemDivider(props: {
           {content}
         </span>
       )}
-      <span
-        aria-hidden="true"
-        className={cn("h-px flex-1", props.tone === "accent" ? "bg-primary/40" : "bg-border/70")}
-      />
-    </div>
+    </TimelineDivider>
   );
 }

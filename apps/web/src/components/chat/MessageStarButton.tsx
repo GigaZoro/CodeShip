@@ -58,7 +58,7 @@ export function MessageStarAction({
         render={
           <Button
             type="button"
-            size={unstarOnly ? "icon-xs" : "xs"}
+            size="icon-xs"
             variant="ghost-muted"
             aria-label={unstarOnly ? t("Unstar {label}", { label: unstarLabel }) : label}
             aria-pressed={unstarOnly ? undefined : starred}
