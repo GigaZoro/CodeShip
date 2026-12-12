@@ -1591,6 +1591,7 @@ const catalog: MessageCatalog = {
   "{group} pages": "Сторінки: {group}",
   "{group}: {count} environments with no links, {range}":
     "{group}: середовищ без зв’язків: {count}, {range}",
+  "{head} and {last}": "{head} і {last}",
   "{head}, and {last}": "{head} і {last}",
   "{hidden} hidden": "Приховано: {hidden}",
   "{hiddenCount} more. Keep typing to narrow the list.":
@@ -3327,8 +3328,6 @@ const catalog: MessageCatalog = {
     other: "Архівовано {count} чату",
   },
   "Archived {name}": "{name} архівовано",
-  "Archived {time}. Unarchive it to send messages.":
-    "Архівовано {time}. Розархівуйте, щоб надсилати повідомлення.",
   "Archived thread": "Архівований чат",
   "Archived thread action failed": "Не вдалася дія з архівним чатом",
   "Archived thread options": "Параметри архівного чату",
@@ -4935,6 +4934,8 @@ const catalog: MessageCatalog = {
   command: "команда",
   Command: "Команда",
   "Command approval": "Схвалення команди",
+  "Command details": "Відомості про команду",
+  "Command details unavailable": "Відомості про команду недоступні",
   "Command is required.": "Команда обов’язкова.",
   "Command palette": "Палітра команд",
   "Command Palette...": "Палітра команд...",
@@ -6485,6 +6486,7 @@ const catalog: MessageCatalog = {
   Creation: "Створення",
   "Credential rejected": "Облікові дані відхилено",
   Credentials: "Облікові дані",
+  Credits: "Кредити",
   Critical: "Критичний рівень",
   "critical level": "критичний рівень",
   cron: "cron",
@@ -9925,6 +9927,7 @@ const catalog: MessageCatalog = {
     "Оновлення Live Activity потребують T3 Connect, щоб ретранслятор міг доставляти оновлення на цей пристрій.",
   "Live native counters for the server, providers, terminals, desktop processes, and the monitor itself.":
     "Живі нативні лічильники для сервера, провайдерів, терміналів, процесів застосунку та самого монітора.",
+  "Live output unavailable": "Поточний вивід недоступний",
   "Live preview": "Живий попередній перегляд",
   "Live process counters come from the desktop app’s native resource monitor. They are unavailable for this environment. Available trace data is still shown.":
     "Поточні показники процесів надходять із нативного монітора ресурсів настільного застосунку. Вони недоступні для цього середовища. Наявні дані трасування й далі відображаються.",
@@ -10822,6 +10825,7 @@ const catalog: MessageCatalog = {
   Next: "Далі",
   "Next · {number} of {total}": "Далі · {number} із {total}",
   "Next {day}": "Наступне: {day}",
+  "Next approval": "Наступний запит на схвалення",
   "Next chapter": "Наступний розділ",
   "next expires in {duration}": "наступний спливає через {duration}",
   "Next file": "Наступний файл",
@@ -12520,6 +12524,7 @@ const catalog: MessageCatalog = {
     "Перегляд працює до {size}. Збережіть файл, щоб відкрити його в іншому застосунку.",
   Previous: "Назад",
   "Previous agents": "Попередні агенти",
+  "Previous approval": "Попередній запит на схвалення",
   "Previous chapter": "Попередній розділ",
   "Previous file": "Попередній файл",
   "Previous match": "Попередній збіг",
@@ -14325,7 +14330,8 @@ const catalog: MessageCatalog = {
   "Run WSL only": "Запускати лише WSL",
   running: "виконується",
   Running: "Виконується",
-  "Running · {task}": "Виконується · {task}",
+  "Running · {label}": "Виконується · {label}",
+  "Running {groups}": "Виконується · {groups}",
   "Running {hook}...": "Виконується {hook}...",
   "Running {program}": "Виконується {program}",
   "Running a background task": "Виконується фонове завдання",
@@ -15267,7 +15273,6 @@ const catalog: MessageCatalog = {
   "Show full error": "Показати повну помилку",
   "Show full message": "Показати повне повідомлення",
   "Show full script": "Показати весь скрипт",
-  "Show full title: {title}": "Показати повну назву: {title}",
   "Show HTML source": "Показати вихідний HTML",
   "Show identical": "Показати однакові",
   "Show in": "Показувати у",
@@ -15341,7 +15346,6 @@ const catalog: MessageCatalog = {
   "Show threads": "Показати чати",
   "Show threads from every environment": "Показати чати з усіх середовищ",
   "Show threads from every project": "Показати чати з усіх проєктів",
-  "Show title details": "Показати деталі назви",
   "Show when the summary line is open": "Показувати, коли рядок підсумку відкрито",
   "Show where {label} is used": "Показати, де використовується {label}",
   "Show whitespace changes": "Показати зміни пробілів",
@@ -15956,6 +15960,7 @@ const catalog: MessageCatalog = {
   "Status colors": "Кольори статусів",
   "Status only": "Лише стан",
   "status pending": "стан очікує",
+  "Status unavailable": "Стан недоступний",
   "Status unknown": "Стан невідомий",
   "Stays signed in for a year with no renewals. Suits accounts that run scheduled tasks. Requires Pro, Max, Ultra, Team or Enterprise. Sessions on this account cannot use Remote Control or claude.ai connectors; MCP servers configured on this machine still work.":
     "Вхід діє протягом року без поновлень. Підходить для облікових записів, що виконують заплановані завдання. Потрібен план Pro, Max, Ultra, Team або Enterprise. Сеанси цього облікового запису не можуть використовувати Remote Control чи конектори claude.ai; налаштовані на цьому комп’ютері MCP-сервери й далі працюють.",
@@ -16004,6 +16009,8 @@ const catalog: MessageCatalog = {
   "Stop agent?": "Зупинити агента?",
   "Stop all": "Зупинити все",
   "Stop all devices": "Зупинити всі пристрої",
+  "Stop all stops all background work in this chat.":
+    "Кнопка «Зупинити все» зупиняє всю фонову роботу в цьому чаті.",
   "stop and send": "зупинити й надіслати",
   "Stop and send": "Зупинити й надіслати",
   "Stop and send message": "Зупинити й надіслати повідомлення",
@@ -16011,6 +16018,8 @@ const catalog: MessageCatalog = {
   "Stop entire workflow": "Зупинити весь робочий процес",
   "Stop forwarding": "Припинити переспрямування",
   "Stop forwarding localhost:{port}": "Припинити переспрямування localhost:{port}",
+  "Stop in the composer stops the active turn.":
+    "Кнопка «Зупинити» в полі повідомлення зупиняє поточний хід.",
   "Stop it and archive": "Зупинити його і архівувати",
   "Stop it and settle": "Зупинити його і завершити",
   "Stop localhost:{port}": "Зупинити localhost:{port}",
@@ -16023,6 +16032,8 @@ const catalog: MessageCatalog = {
   "Stop Speaking": "Зупинити озвучування",
   "Stop spinners, pulses, and shimmer from repeating. Always on while your system reduces motion.":
     "Зупиняє повторення спінерів, пульсацій і мерехтіння. Завжди увімкнено, поки система зменшує рух.",
+  "Stop stops the background work in this chat.":
+    "Кнопка «Зупинити» зупиняє фонову роботу в цьому чаті.",
   "Stop subagent": "Зупинити субагента",
   "Stop subagent {threadTitle}": "Зупинити субагента {threadTitle}",
   "Stop t3 on {server}, then relaunch with `{command}` using the same subcommand and options. This does not update an installed t3 command.":
@@ -16810,6 +16821,7 @@ const catalog: MessageCatalog = {
     "Чат повернеться до стану перед цим повідомленням, а саме повідомлення повернеться в поле повідомлення, щоб ви могли його змінити. Файли можуть залишитися такими, як зараз, або повернутися до стану перед цим повідомленням. Повернення також скасує зміни, які ви внесли в них самі відтоді.",
   "The chat goes back to before this response, and your message is sent again. Your files can stay as they are now, or go back to how they were before this response. Going back also undoes any changes you made to them yourself since then.":
     "Чат повернеться до стану перед цією відповіддю, і ваше повідомлення буде надіслано знову. Файли можуть залишитися такими, як зараз, або повернутися до стану перед цією відповіддю. Повернення також скасує зміни, які ви внесли в них самі відтоді.",
+  "The chat is waiting for this work to finish.": "Чат очікує на завершення цієї роботи.",
   "The chat isn't ready to accept input right now.": "Чат зараз не готовий приймати введення.",
   "The chat sat idle while delegates or background commands ran.":
     "Чат простоював, поки працювали делегати чи фонові команди.",
@@ -18384,6 +18396,7 @@ const catalog: MessageCatalog = {
     "У цьому документі Word немає основного тексту, доступного для читання.",
   "This Word document has too much section markup.":
     "У цьому документі Word забагато розмітки розділів.",
+  "This work is no longer pending.": "Ця робота вже не очікує на виконання.",
   "This workbook contains duplicate stylesheet blocks.":
     "Ця книга містить дублікати блоків таблиці стилів.",
   "This workbook contains excessive XML nesting.": "У цій книзі забагато рівнів вкладеності XML.",
@@ -20449,7 +20462,7 @@ const catalog: MessageCatalog = {
   },
   waiting: "очікування",
   Waiting: "Очікування",
-  "Waiting · {task}": "Очікування · {task}",
+  "Waiting · {label}": "Очікування · {label}",
   "Waiting for {count} chats to finish": {
     one: "Очікування завершення {count} чату",
     few: "Очікування завершення {count} чатів",
@@ -20474,6 +20487,7 @@ const catalog: MessageCatalog = {
   "Waiting for approval on the host": "Очікування схвалення на хості",
   "Waiting for approval…": "Очікування схвалення…",
   "waiting for background work": "очікує фонові завдання",
+  "Waiting for background work": "Очікування завершення фонової роботи",
   "Waiting for background work…": "Очікування фонових завдань…",
   "Waiting for collector health.": "Очікування стану збирача.",
   "Waiting for connection…": "Очікування з’єднання…",
@@ -20519,6 +20533,7 @@ const catalog: MessageCatalog = {
     many: "Очікування аналізу {count} чатів",
     other: "Очікування аналізу {count} чату",
   },
+  "Waiting on {groups}": "Очікування · {groups}",
   "Waiting on {machine} · offline": "Очікує {machine} · офлайн",
   "Waiting on a background task": "Очікування фонового завдання",
   "Waiting on a command": "Очікування команди",
@@ -20568,6 +20583,7 @@ const catalog: MessageCatalog = {
     other: "Стеження за {count} пул-реквестом",
   },
   "Watching a pull request": "Увімкнення стеження за пул-реквестом",
+  "Watching pull request": "Відстеження PR",
   "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts":
     "Відстежується: агент прокинеться, коли завершаться перевірки, хтось прокоментує або виникне конфлікт гілки",
   "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop.":
@@ -20733,6 +20749,7 @@ const catalog: MessageCatalog = {
   "Workflows breadcrumb": "Навігаційний шлях робочих процесів",
   working: "у роботі",
   Working: "Виконується",
+  "Working folder": "Робоча папка",
   "Working for {duration}": "Триває {duration}",
   "Working for {timer}": "Робота: {timer}",
   "working section": "розділ «У роботі»",

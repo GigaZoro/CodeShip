@@ -1,3 +1,4 @@
+import type { AutoChosenModel } from "./ProviderModelPicker";
 import { t } from "~/i18n";
 import { isAutoModePickSelected } from "@t3tools/shared/serverSettings";
 import type { ChatComposerProps } from "./ChatComposer";
@@ -75,7 +76,7 @@ export function ComposerControlsBar(props: {
   /** What picking Auto stores here; null where the chat cannot switch to Auto. */
   autoPick: ModelSelection | null;
   /** The model Auto chose for the chat's current or next turn; null before its first choice. */
-  autoChosen: Pick<ModelSelection, "instanceId" | "model"> | null;
+  autoChosen: AutoChosenModel | null;
   onProviderModelSelect: ChatComposerProps["onProviderModelSelect"];
   activeThreadModelSelection: ChatComposerProps["activeThreadModelSelection"];
   selectedModelForPickerWithCustomFallback: string;
@@ -285,7 +286,7 @@ function RunChipSegment({ segment }: { segment: ComposerRunChipSegment }) {
       data-run-chip-segment={segment.kind}
       className={cn(
         "flex min-w-0 shrink items-center gap-1",
-        segment.risky ? "font-medium text-warning-foreground" : "text-muted-foreground",
+        segment.risky ? "font-medium text-calm-attention" : "text-muted-foreground",
       )}
     >
       <span aria-hidden="true" className="shrink-0 text-muted-foreground">

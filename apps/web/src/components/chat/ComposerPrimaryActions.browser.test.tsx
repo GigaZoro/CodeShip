@@ -2,6 +2,7 @@ import "~/index.css";
 
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 
 vi.mock("~/hooks/useSettings", () => ({
@@ -34,6 +35,27 @@ function setup() {
     onSubmitMessage: vi.fn(),
   } satisfies ComponentProps<typeof ComposerPrimaryActions>;
 }
+
+it("keeps Send and Stop the same size on a narrow phone", async () => {
+  const previous = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(375, 740);
+  await using _reset = {
+    [Symbol.asyncDispose]: () => page.viewport(previous.width, previous.height),
+  };
+  const props = setup();
+  await using screen = await render(<ComposerPrimaryActions {...props} />);
+  const stop = screen.getByRole("button", { name: "Stop agent" });
+  const height = stop.element().clientHeight;
+  await userEvent.tab();
+  await expect.element(stop).toHaveFocus();
+  expect(getComputedStyle(stop.element()).boxShadow).not.toBe("none");
+  await screen.rerender(
+    <ComposerPrimaryActions {...props} isRunning={false} canInterrupt={false} hasSendableContent />,
+  );
+  expect(screen.getByRole("button", { name: "Submit message" }).element().clientHeight).toBe(
+    height,
+  );
+});
 
 it.each(["resume", "draft", "question"] as const)(
   "keeps repeat Stop clicks from reaching the action that replaces it (%s)",

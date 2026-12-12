@@ -1,3 +1,4 @@
+import "~/index.css";
 import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -64,7 +65,7 @@ it("reads a mostly Hebrew question set right to left", async () => {
   await expect.element(text("מסך אחד בכל פעם")).toHaveStyle({ direction: "rtl" });
   await expect
     .element(screen.getByRole("button", { name: /React Server/ }))
-    .toHaveStyle({ direction: "rtl" });
+    .toHaveStyle({ direction: "rtl", textAlign: "start" });
   await expect.element(text("Keep it on React 18")).toHaveStyle({ direction: "ltr" });
 
   await screen.getByTitle("Hide the question and its options").click();

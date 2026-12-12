@@ -109,7 +109,7 @@ export function SnapShotCopyButton({
                   ),
               );
             }}
-            size="xs"
+            size="icon-xs"
             variant="ghost-muted"
           />
         }

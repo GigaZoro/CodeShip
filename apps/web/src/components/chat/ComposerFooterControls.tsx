@@ -6,7 +6,7 @@ import { type ComponentProps, memo } from "react";
 
 import { ComposerPrimaryActions } from "./ComposerPrimaryActions";
 import { resolveModelPickerSelectedModel } from "./ModelPickerContent";
-import { ProviderModelPicker } from "./ProviderModelPicker";
+import { type AutoChosenModel, ProviderModelPicker } from "./ProviderModelPicker";
 import type { resolveRuntimeModeOption } from "./runtimeModeConfig";
 
 export type RuntimeModeOption = ReturnType<typeof resolveRuntimeModeOption>;
@@ -119,7 +119,7 @@ export function ComposerModelPicker({
   /** What picking Auto stores here; null where the chat cannot switch to Auto. */
   readonly autoPick: ModelSelection | null;
   /** The model Auto chose for the chat's current or next turn; null before its first choice. */
-  readonly autoChosen: Pick<ModelSelection, "instanceId" | "model"> | null;
+  readonly autoChosen: AutoChosenModel | null;
   readonly onProviderModelSelect: (
     instanceId: ProviderInstanceId,
     model: string,

@@ -115,7 +115,11 @@ interface ThreadDetailsPanelProps extends Pick<
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptSaveResult>;
   usage: ThreadDetailsUsageInput;
   /** The model and reasoning effort the thread runs on, as the composer labels them. */
-  model: { readonly label: string; readonly effortLabel: string | null };
+  model: {
+    readonly label: string;
+    readonly effortLabel: string | null;
+    readonly autoRoute?: string | null;
+  };
   /** The thread as the chat shows it; null on a draft. */
   threadShell: ComponentProps<typeof ThreadAgentStatusPanel>["shell"];
   /** Sends a request to the thread's agent; null hides the actions, as on a draft or before the thread has started. */
@@ -378,6 +382,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               shell={props.threadShell}
               workspaceRoot={props.gitCwd ?? undefined}
               modelLabel={props.model.label}
+              autoRoute={props.model.autoRoute ?? null}
               effortLabel={props.model.effortLabel}
             />
           ) : null}
@@ -441,7 +446,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               }}
             >
               <SlidersHorizontalIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-              <span className={cn("ml-0.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+              <span className={cn("ms-0.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
                 {t("Choose what to show")}
               </span>
             </ThreadDetailsControl>

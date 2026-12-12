@@ -90,7 +90,7 @@ export function ComposerRunPermissions(props: {
               onFocus={() => setPreviewMode(option.mode)}
               onBlur={() => setPreviewMode(null)}
               className={cn(
-                "flex h-6 flex-1 cursor-pointer items-center justify-center text-muted-foreground outline-none first:rounded-l-md last:rounded-r-md hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-disabled:cursor-not-allowed aria-disabled:opacity-40",
+                "flex h-6 flex-1 cursor-pointer items-center justify-center text-muted-foreground outline-none first:rounded-s-md last:rounded-e-md hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-disabled:cursor-not-allowed aria-disabled:opacity-40",
                 checked ? "bg-input/72 text-foreground" : "hover:bg-accent",
               )}
             >

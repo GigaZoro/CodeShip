@@ -23,6 +23,8 @@ import noUntranslatedText from "./rules/no-untranslated-text.ts";
 import requireFormattingLocale from "./rules/require-formatting-locale.ts";
 import noUntranslatedCopy from "./rules/no-untranslated-copy.ts";
 import requireRegisteredListScroll from "./rules/require-registered-list-scroll.ts";
+import noIconOnlyTextButtonSize from "./rules/no-icon-only-text-button-size.ts";
+import preferLogicalDirectionalClasses from "./rules/prefer-logical-directional-classes.ts";
 import noOutsetStateIndicators from "./rules/no-outset-state-indicators.ts";
 import noPlatformEarlyReturnInTests from "./rules/no-platform-early-return-in-tests.ts";
 import noPollingLoopInTests from "./rules/no-polling-loop-in-tests.ts";
@@ -81,6 +83,8 @@ export default definePlugin({
     "require-formatting-locale": requireFormattingLocale,
     "no-untranslated-copy": noUntranslatedCopy,
     "require-registered-list-scroll": requireRegisteredListScroll,
+    "no-icon-only-text-button-size": noIconOnlyTextButtonSize,
+    "prefer-logical-directional-classes": preferLogicalDirectionalClasses,
     "no-outset-state-indicators": noOutsetStateIndicators,
     "no-platform-early-return-in-tests": noPlatformEarlyReturnInTests,
     "no-polling-loop-in-tests": noPollingLoopInTests,
