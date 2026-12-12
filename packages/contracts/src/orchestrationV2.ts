@@ -1690,7 +1690,7 @@ const PendingBackgroundTaskFields = {
    * `t3_command_run` command, or an awaited native command/monitor.
    */
   awaited: Schema.optional(Schema.Literal(true)),
-  /** Shown as elapsed time; only a `t3_command_run` command's record knows it. */
+  /** Absent when the work is queued or its start is unknown. */
   startedAt: Schema.optional(Schema.DateTimeUtc),
 };
 
@@ -1712,10 +1712,8 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
     Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("background_task") }),
   ],
   (kind) => Schema.Struct({ ...PendingBackgroundTaskFields, kind }),
-  ({ taskId, description, parentTaskId }) => ({
-    taskId,
-    ...(description === undefined ? {} : { description }),
-    ...(parentTaskId === undefined ? {} : { parentTaskId }),
+  ({ command: _command, kind: _kind, ...fields }) => ({
+    ...fields,
     kind: "background_task",
   }),
 );

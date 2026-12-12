@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   creditGrantLeftText,
+  apiCreditCheckDescription,
   describeRetryOutcome,
   describeUsageHold,
   heldAccountsForDriver,
@@ -13,6 +14,10 @@ const codex = ProviderDriverKind.make("codex");
 const provider = (instanceId: string, driver = codex) =>
   ({ instanceId: ProviderInstanceId.make(instanceId), driver }) as ServerProvider;
 const formatTime = (isoDate: string) => `at ${isoDate}`;
+
+it("resolves the recovery credit check description with the caller's translator", () => {
+  expect(apiCreditCheckDescription(() => "translated")).toBe("translated");
+});
 
 describe("heldAccountsForDriver", () => {
   it("keeps holds of the driver's listed accounts only", () => {
