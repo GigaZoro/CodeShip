@@ -339,10 +339,10 @@ the agent gets the message once, as you wrote it. An agent that sent nothing at 
 awaited is stopped first, so the retry starts a new one. If it fails again three times before the
 agent gets anything done, the thread stays failed for you to look at.
 
-A turn that stops because Claude, Codex or Kimi reports that it is overloaded (Claude's error 529)
-resumes on its own too. The first try comes after two to three minutes. Each time the provider is
-still overloaded, the next wait is longer, up to about an hour and a half, for roughly four to seven
-hours in all. After that the thread stays failed. Press **Resume** to try sooner.
+If Claude, Codex or Kimi reports an overloaded API, T3.CodeShip waits two to three minutes
+before trying again. Once the provider has received your request, T3.CodeShip automatically
+resumes it at most once after an overload or a lost connection. If that attempt also stops,
+press **Resume** to continue. You can also press **Resume** to try sooner.
 
 Press **Stop** to keep a waiting thread from resuming. Turn both off with
 **Retry threads after network errors** in **Settings → Threads → Recovery**.

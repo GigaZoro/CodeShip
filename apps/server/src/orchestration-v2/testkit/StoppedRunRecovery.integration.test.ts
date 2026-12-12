@@ -85,25 +85,20 @@ describe("recovery of a run its provider's API stopped", () => {
       status: 529,
       text: "API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment.",
       resume: "overload-resume",
-      // Each delay grows by up to half, so the threads one outage stopped do not return together.
-      delays: [
-        { atLeast: 2 * MINUTE_MS, atMost: 3 * MINUTE_MS },
-        { atLeast: 5 * MINUTE_MS, atMost: 7.5 * MINUTE_MS },
-      ],
+      firstDelay: { atLeast: 2 * MINUTE_MS, atMost: 3 * MINUTE_MS },
+      nextDelay: 7.5 * MINUTE_MS,
     },
     {
       name: "a lost connection",
       status: null,
       text: "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
       resume: "network-resume",
-      delays: [
-        { atLeast: 0, atMost: 0 },
-        { atLeast: MINUTE_MS, atMost: MINUTE_MS },
-      ],
+      firstDelay: { atLeast: 0, atMost: 0 },
+      nextDelay: MINUTE_MS,
     },
   ])(
-    "resumes after $name, and waits longer when the resumed run only retried until it stopped",
-    ({ status, text, resume, delays }) =>
+    "resumes once after $name, then waits for the user to resume",
+    ({ status, text, resume, firstDelay, nextDelay }) =>
       Effect.gen(function* () {
         const recorded = yield* readProviderReplayTranscript(
           new URL("./fixtures/claude_result_is_error/claude_transcript.ndjson", import.meta.url),
@@ -195,23 +190,6 @@ describe("recovery of a run its provider's API stopped", () => {
               ),
               Stream.runHead,
             );
-          const resumes = Effect.fnUntraced(function* (attempt: 1 | 2) {
-            const { atLeast, atMost } = delays[attempt - 1]!;
-            const stopped = (yield* runs).at(-1)!;
-            assert.equal(stopped.status, "failed");
-            if (atLeast > 0) {
-              yield* sweep;
-              yield* TestClock.adjust(atLeast - 1);
-              yield* sweep;
-              assert.lengthOf(yield* runs, attempt, "resumed before its delay");
-            }
-            yield* TestClock.adjust(atMost - Math.max(atLeast - 1, 0));
-            yield* sweep;
-            const resumed = yield* runs;
-            assert.lengthOf(resumed, attempt + 1, "not resumed after its delay");
-            assert.equal(resumed.at(-1)?.userMessageId, `${resume}:${attempt}:${stopped.id}`);
-          });
-
           yield* orchestrator.dispatch({
             type: "thread.create",
             commandId: CommandId.make("create"),
@@ -238,13 +216,42 @@ describe("recovery of a run its provider's API stopped", () => {
             creationSource: "web",
           });
           yield* runEnds(1);
-          yield* resumes(1);
+          const stopped = (yield* runs)[0]!;
+          assert.equal(stopped.status, "failed");
+          if (firstDelay.atLeast > 0) {
+            yield* sweep;
+            yield* TestClock.adjust(firstDelay.atLeast - 1);
+            yield* sweep;
+            assert.lengthOf(yield* runs, 1, "resumed before its delay");
+          }
+          yield* TestClock.adjust(firstDelay.atMost - Math.max(firstDelay.atLeast - 1, 0));
+          yield* sweep;
+          const resumed = yield* runs;
+          assert.lengthOf(resumed, 2);
+          assert.equal(resumed[1]!.userMessageId, `${resume}:1:${stopped.id}`);
 
           yield* Effect.promise(() => replayGate.waitForReached(SECOND_STOP));
           yield* TestClock.adjust(CLI_RETRIES_MS);
           replayGate.release(SECOND_STOP);
           yield* runEnds(2);
-          yield* resumes(2);
+          yield* sweep;
+          yield* TestClock.adjust(nextDelay);
+          yield* sweep;
+          const capped = yield* runs;
+          assert.lengthOf(capped, 2, "a second automatic resume exceeded the demand cap");
+          assert.equal(capped[1]!.status, "failed");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("manual-resume"),
+            threadId,
+            messageId: MessageId.make("message:manual-resume"),
+            manualContinuationOfRunId: capped[1]!.id,
+            text: "",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
 
           yield* runEnds(3);
           assert.deepEqual(
