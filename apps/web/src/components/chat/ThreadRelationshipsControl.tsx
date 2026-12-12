@@ -191,7 +191,12 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
       {props.label ? (
         <ThreadDetailsControl aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           <BotIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
-          <span className={cn(THREAD_DETAILS_PANEL_LABEL_CLASS, "min-w-0 flex-1 truncate")}>
+          <span
+            className={cn(
+              THREAD_DETAILS_PANEL_LABEL_CLASS,
+              "min-w-0 flex-1 text-ellipsis whitespace-nowrap",
+            )}
+          >
             {props.label}
           </span>
           {failedCount > 0 ? (
