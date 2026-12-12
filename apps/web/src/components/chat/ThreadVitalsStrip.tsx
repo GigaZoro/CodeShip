@@ -53,9 +53,9 @@ export function ThreadVitalsStrip(props: {
     if (vital.kind === "branch") return 2;
     return 1;
   };
-  const firstTier = Math.min(...vitals.map(tier));
+  const ranked = vitals.toSorted((a, b) => tier(a) - tier(b));
   const visibleAt = (level: number) =>
-    level === firstTier
+    level === 0
       ? "inline-flex"
       : level === 1
         ? "hidden @xl/chat-header:inline-flex"
@@ -68,13 +68,12 @@ export function ThreadVitalsStrip(props: {
       className="hidden min-w-0 max-w-[55%] shrink overflow-hidden @md/chat-header:inline-flex [-webkit-app-region:no-drag]"
     >
       <span className="sr-only">{t("Thread details:")} </span>
-      {vitals.map((vital, index) => (
-        <span key={vital.kind} className={`${visibleAt(tier(vital))} min-w-0 items-center gap-1.5`}>
-          {index > 0 ? (
-            <span aria-hidden className={visibleAt(Math.min(...vitals.slice(0, index).map(tier)))}>
-              ·
-            </span>
-          ) : null}
+      {ranked.map((vital, index) => (
+        <span
+          key={vital.kind}
+          className={`${visibleAt(index === 0 ? 0 : tier(vital))} ${tier(vital) === 0 ? "shrink-0" : "min-w-0 overflow-hidden"} items-center gap-1.5`}
+        >
+          {index > 0 ? <span aria-hidden>·</span> : null}
           <VitalSegment vital={vital} />
         </span>
       ))}

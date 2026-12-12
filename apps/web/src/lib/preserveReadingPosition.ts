@@ -4,6 +4,7 @@ import { observeResize } from "./observeResize";
 export function preserveReadingPosition(
   scroller: HTMLElement,
   enabled: () => boolean = () => true,
+  laneSelector?: string,
 ): () => void {
   // Seeded by the observer's first report or an earlier scroll, never read here: that would force
   // a layout mid-commit. A resize before either is not corrected.
@@ -11,11 +12,18 @@ export function preserveReadingPosition(
   let anchor: { range: Range; top: number } | null = null;
   let frame: number | null = null;
 
+  const lane = () => (laneSelector ? scroller.querySelector<HTMLElement>(laneSelector) : scroller);
   const capture = () => {
-    width ??= scroller.clientWidth;
-    if (frame !== null || scroller.clientWidth !== width) return;
+    if (frame !== null) return;
+    if (!enabled() || scroller.scrollTop === 0) {
+      anchor = null;
+      return;
+    }
+    const column = lane();
+    if (!column) return;
+    width ??= column.clientWidth;
+    if (column.clientWidth !== width) return;
     anchor = null;
-    if (!enabled() || scroller.scrollTop === 0) return;
     const box = scroller.getBoundingClientRect();
     const selection =
       scroller.isContentEditable && document.activeElement === scroller
@@ -34,7 +42,8 @@ export function preserveReadingPosition(
       }
     }
     // A point near the top captures text rather than the paragraph's bounding box.
-    const x = box.left + box.width / 2;
+    const bounds = column === scroller ? box : column.getBoundingClientRect();
+    const x = (Math.max(bounds.left, box.left) + Math.min(bounds.right, box.right)) / 2;
     // The first point can land in paragraph spacing. Look only within the first few lines.
     for (let inset = Math.min(24, box.height / 2); inset < Math.min(64, box.height); inset += 8) {
       const y = box.top + inset;
@@ -50,7 +59,8 @@ export function preserveReadingPosition(
       range.collapse(true);
       if (
         !scroller.contains(range.startContainer) ||
-        range.startContainer.nodeType !== Node.TEXT_NODE
+        range.startContainer.nodeType !== Node.TEXT_NODE ||
+        (laneSelector && !range.startContainer.parentElement?.closest(laneSelector))
       )
         continue;
       const top = range.getBoundingClientRect().top - box.top;
@@ -73,7 +83,8 @@ export function preserveReadingPosition(
     if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
   };
   const stop = observeResize(scroller, () => {
-    const nextWidth = scroller.clientWidth;
+    const nextWidth = lane()?.clientWidth;
+    if (nextWidth === undefined) return;
     if (width === null) width = nextWidth;
     if (nextWidth === width) {
       capture();
@@ -101,7 +112,7 @@ export function preserveReadingPosition(
     // Scrolling wins over a pending resize correction; the next frame captures the reader's new place.
     frame = requestAnimationFrame(() => {
       frame = null;
-      width = scroller.clientWidth;
+      width = lane()?.clientWidth ?? null;
       capture();
     });
   };

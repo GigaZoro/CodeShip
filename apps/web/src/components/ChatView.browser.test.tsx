@@ -941,6 +941,7 @@ it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel"
 });
 
 it("selecting a side-chat tab focuses that side chat's composer", async () => {
+  using _style = applyStylesheet();
   const parent = threadWithHistory("focus-parent", 1);
   // The shell loaded by the file's first test stays; a family read serves side chats added later.
   const sideChat = (name: string) => ({

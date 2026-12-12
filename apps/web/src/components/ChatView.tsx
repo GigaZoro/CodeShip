@@ -156,7 +156,6 @@ import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread
 import { resolveTerminalSessionLabel } from "@t3tools/shared/terminalLabelsCopy";
 import { useAtomValue } from "@effect/atom-react";
 import {
-  type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type SetStateAction,
   use,
@@ -2187,18 +2186,19 @@ export default function ChatView(props: ChatViewProps) {
   const threadPanelInlineOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(state, activeThreadRef, "inline", draftId !== null),
   );
-  // Selects only the mode, so canvas resizes rerender the chat view only when the
-  // card switches presentation.
-  const threadPanelPresentation = useStore(
+  // Subscribe only to the layout values used outside the canvas.
+  const { detailsCardMode: threadPanelPresentation, previewInset } = useStore(
     chatCanvasStore,
-    (state) =>
-      resolveChatCanvasModel({
+    useShallow((state) => {
+      const model = resolveChatCanvasModel({
         measurements: selectCanvasMeasurements(state, rightPanelOpen),
         detailsCardMeasurement: state.detailsCardMeasurement,
         threadRef: activeThreadRef,
         preview: canvasPreview,
         detailsCardInlineOpen: threadPanelInlineOpen,
-      }).detailsCardMode,
+      });
+      return { detailsCardMode: model.detailsCardMode, previewInset: model.previewInset };
+    }),
   );
   const threadPanelOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(state, activeThreadRef, threadPanelPresentation, draftId !== null),
@@ -2361,6 +2361,7 @@ export default function ChatView(props: ChatViewProps) {
   } = useTimelineFollow({
     legendListRef,
     composerTimelineInset,
+    previewInset,
     routeThreadKey,
     activeThreadKey,
     isServerThread,
@@ -3879,11 +3880,6 @@ export default function ChatView(props: ChatViewProps) {
         )}
         data-chat-column-maximized-away={rightPanelMaximized ? "true" : "false"}
         data-chat-column
-        style={
-          {
-            "--chat-header-height": embedded ? "0px" : "var(--workspace-topbar-height)",
-          } as CSSProperties
-        }
         inert={rightPanelMaximized}
         onMouseUp={preventMiddleClickPasteOutsideEditable}
       >
@@ -4092,7 +4088,7 @@ export default function ChatView(props: ChatViewProps) {
                   anchorMessageId={timelineAnchorMessageId}
                   onAnchorReady={onTimelineAnchorReadyStable}
                   onAnchorSizeChanged={onTimelineAnchorSizeChangedStable}
-                  contentInsetEndAdjustment={composerTimelineInset}
+                  contentInsetEndAdjustment={Math.max(composerTimelineInset, previewInset)}
                   liveFollowEnabled={timelineLiveFollowEnabled}
                   onIsAtEndChange={onIsAtEndChangeStable}
                   onViewportAttach={attachTimelineViewport}
@@ -4110,7 +4106,7 @@ export default function ChatView(props: ChatViewProps) {
 
               {showScrollToBottom && !isThreadFindActive && (
                 <ScrollToEndButton
-                  bottom={scrollToEndClearance + 4}
+                  bottom={Math.max(scrollToEndClearance, previewInset) + 4}
                   attention={scrollToEndAttention}
                   summary={scrollToEndSummary}
                   onScrollToEnd={() => scrollToEnd(true)}
