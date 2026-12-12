@@ -14,7 +14,8 @@ export interface LaunchRefusal {
 }
 
 // The providers word a refused option as "model <slug> does not support <option>=<value>".
-const REFUSED_OPTION = /(?:model\s+(\S+)\s+)?does not support\s+([A-Za-z][\w.-]*)=([^\s,;]+)/i;
+const REFUSED_OPTION =
+  /(?:model\s+["']?([^\s"']+)["']?\s+)?does not support\s+["']?([A-Za-z][\w.-]*)=([^\s,;"']+)/i;
 
 /** The refused option a failed child's text names, or undefined for any other failure. */
 export function parseLaunchRefusal(text: string | null | undefined): LaunchRefusal | undefined {

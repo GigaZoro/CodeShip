@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { ProviderOptionSelectionError } from "@t3tools/provider-core/server/failure";
 
 import {
   formatKnownIncident,
@@ -23,6 +24,24 @@ const INCIDENTS = [
 ];
 
 describe("delegated launch refusal", () => {
+  it("recognizes the quoted option error emitted by the provider driver", () => {
+    const error = new ProviderOptionSelectionError({
+      model: "gpt-6.2-astra",
+      optionId: "reasoningEffort",
+      value: "ultra",
+      reason: "unsupported_value",
+    });
+    expect(parseLaunchRefusal(error.message)).toEqual({
+      model: error.model,
+      option: error.optionId,
+      value: error.value,
+    });
+    expect(parseLaunchRefusal("Turn failed: " + error.message)).toEqual({
+      model: error.model,
+      option: error.optionId,
+      value: error.value,
+    });
+  });
   it("reads the refused option and value from the provider's text", () => {
     expect(parseLaunchRefusal(`Turn failed: ${REFUSAL}.`)).toEqual({
       model: "gpt-6.2-astra",

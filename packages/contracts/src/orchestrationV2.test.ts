@@ -18,6 +18,7 @@ import {
   OrchestrationV2DispatchCommandError,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderFailure,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
@@ -31,6 +32,22 @@ import {
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
+
+it("preserves catalog evidence across a failure round trip and leaves older refusals unknown", () => {
+  const wire = Schema.fromJsonString(OrchestrationV2ProviderFailure);
+  const encode = Schema.encodeSync(wire);
+  const decode = Schema.decodeUnknownSync(wire);
+  const failure = {
+    class: "provider_error",
+    message: "Unsupported option",
+    code: "option_not_supported",
+    retryable: false,
+  } as const;
+  for (const proof of [{}, { catalogAdvertised: true }, { catalogAdvertised: false }]) {
+    const record = { ...failure, ...proof };
+    expect(decode(encode(record))).toEqual(record);
+  }
+});
 
 const decodeOrchestrationV2TurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
 const encodeOrchestrationV2TurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);

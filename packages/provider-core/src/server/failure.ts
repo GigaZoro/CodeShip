@@ -82,6 +82,7 @@ export class ProviderOptionSelectionError extends Schema.TaggedError<ProviderOpt
     optionId: Schema.String,
     value: Schema.String,
     reason: Schema.Literals(["missing_option", "unsupported_value", "rejected", "not_applied"]),
+    catalogAdvertised: Schema.optionalKey(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -287,7 +288,9 @@ function curatedCauseMessages(cause: unknown): {
             category: categoryMessage(),
           };
         case "ProviderOptionSelectionError": {
+          const advertised = (cause as Record<string, unknown>).catalogAdvertised;
           const failure = makeProviderFailure({
+            ...(typeof advertised === "boolean" ? { catalogAdvertised: advertised } : {}),
             message: stringField(cause, "message"),
             class: "provider_error",
             code: OPTION_NOT_SUPPORTED_FAILURE_CODE,
@@ -621,6 +624,7 @@ const decodeVerificationUrl = Schema.decodeUnknownOption(GoogleAccountVerificati
 
 export function makeProviderFailure(input: {
   readonly cause?: unknown;
+  readonly catalogAdvertised?: boolean;
   readonly message?: string | undefined;
   readonly code?: string | null | undefined;
   readonly class?: OrchestrationV2ProviderFailureClass;
@@ -665,6 +669,9 @@ export function makeProviderFailure(input: {
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
     retryable: requestTooLarge ? false : (input.retryable ?? null),
+    ...(input.catalogAdvertised === undefined || code !== OPTION_NOT_SUPPORTED_FAILURE_CODE
+      ? {}
+      : { catalogAdvertised: input.catalogAdvertised }),
     ...(input.modelScope === undefined ? {} : { modelScope: input.modelScope }),
     ...(detail === undefined ? {} : { detail }),
     ...(input.class === "usage_limit" &&

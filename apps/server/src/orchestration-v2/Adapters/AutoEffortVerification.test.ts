@@ -894,6 +894,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
           throw new Error("expected invalid Codex effort to fail");
         }
         assert.isTrue(isConfirmedPreSendOptionOrModelRejection(badExit.cause));
+        assert.isUndefined(makeProviderFailure({ cause: badExit.cause }).catalogAdvertised);
 
         // Effort-free selection remains eligible
         assert.isUndefined(
@@ -983,6 +984,22 @@ describe("AB#7416 pre-send model and effort verification", () => {
           OPTION_NOT_SUPPORTED_FAILURE_CODE,
         );
         assert.isTrue(isConfirmedPreSendOptionOrModelRejection(lunaUltraExit.cause));
+        assert.strictEqual(
+          makeProviderFailure({ cause: lunaUltraExit.cause }).catalogAdvertised,
+          false,
+        );
+        assert.strictEqual(
+          makeProviderFailure({
+            cause: new ProviderOptionSelectionError({
+              model: "gpt-6-luna",
+              optionId: "reasoningEffort",
+              value: "ultra",
+              reason: "unsupported_value",
+              catalogAdvertised: true,
+            }),
+          }).catalogAdvertised,
+          true,
+        );
 
         const nonReasoningExit = yield* Effect.exit(
           verifyCodexModelSelection(
