@@ -58,7 +58,7 @@ const toolkit = Toolkit.make(
   }),
 );
 
-/** One `probe` call to a linked peer at a remote address, answered by `http`. */
+/** A client that probes linked peers with the supplied transport. */
 const probeThrough = Effect.fn(function* (
   http: HttpClient.HttpClient,
   serverVersion = "0.0.0-test",
@@ -71,10 +71,10 @@ const probeThrough = Effect.fn(function* (
         Layer.mergeAll(
           Layer.succeed(HttpClient.HttpClient, http),
           Layer.mock(PeerLinks.PeerLinks)({
-            resolve: () =>
+            resolve: (environmentId) =>
               Effect.succeed({
                 link: {
-                  environmentId: box.environmentId,
+                  environmentId,
                   label: box.label,
                   urls: ["https://peer.example"],
                   access: "auto",
@@ -83,7 +83,10 @@ const probeThrough = Effect.fn(function* (
                   lastReachedAt: null,
                   lastError: null,
                 },
-                url: "https://peer.example",
+                url:
+                  environmentId === box.environmentId
+                    ? "https://peer.example"
+                    : "https://other.example",
                 token: "fixture",
                 serverVersion,
                 capabilities: box.capabilities,
@@ -98,13 +101,14 @@ const probeThrough = Effect.fn(function* (
       ),
     ),
   );
-  return Context.get(context, PeerMcpClient.PeerMcpClient).call({
-    environmentId: box.environmentId,
-    tool: "probe",
-    arguments: {},
-    limits: { runtimeMode: "approval-required", interactionMode: "plan" },
-    success: Result,
-  });
+  return (environmentId = box.environmentId) =>
+    Context.get(context, PeerMcpClient.PeerMcpClient).call({
+      environmentId,
+      tool: "probe",
+      arguments: {},
+      limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+      success: Result,
+    });
 });
 
 const probeResult = JSON.stringify({
@@ -193,7 +197,7 @@ it.effect.each([
       }),
     );
     const call = yield* probeThrough(http, version ?? packageJson.version, unreadableVersions);
-    const failure = yield* Effect.flip(call);
+    const failure = yield* Effect.flip(call());
     expect(failure).toMatchObject({ code, executed });
     expect(failure.message).not.toContain("Update both environments");
     if (code === "version_mismatch") {
@@ -248,7 +252,7 @@ it.effect.each([
         }),
       );
       const probe = yield* probeThrough(http, packageJson.version, recorded);
-      const failure = yield* Effect.flip(probe);
+      const failure = yield* Effect.flip(probe());
       expect(failure).toMatchObject({ code, message });
       if (code === "version_mismatch") expect(failure.executed).toBe("no");
       expect(recorded).toEqual([]);
@@ -695,7 +699,7 @@ const fakePeerClient = Effect.fn("fakePeerClient")(function* (properties: Record
         request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "{}",
       ) as { readonly method: string; readonly params?: { readonly arguments?: unknown } };
       const sessionId = request.headers["mcp-session-id"];
-      requests.push(`${body.method} ${sessionId ?? "-"}`);
+      requests.push(`${request.method === "DELETE" ? "DELETE" : body.method} ${sessionId ?? "-"}`);
       const answer = (status: number, json?: unknown, headers: Record<string, string> = {}) =>
         HttpClientResponse.fromWeb(
           request,
@@ -707,6 +711,10 @@ const fakePeerClient = Effect.fn("fakePeerClient")(function* (properties: Record
         return answer(200, undefined, { "mcp-session-id": `session-${started}` });
       }
       if (sessionId === undefined || !live.has(sessionId)) return answer(404);
+      if (request.method === "DELETE") {
+        live.delete(sessionId);
+        return answer(200);
+      }
       if (body.method === "notifications/initialized") return answer(202);
       if (body.method === "tools/list") {
         if (listError !== undefined) {
@@ -859,6 +867,125 @@ it.effect("times out a peer that stops partway through its answer and aborts the
     );
     expect(stall.signal?.aborted).toBe(true);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "ends a peer session on each machine even when their original IDs match and one restarts",
+  () =>
+    Effect.gen(function* () {
+      const closed: string[] = [];
+      let restarted = false;
+      const http = HttpClient.make((request, url) =>
+        Effect.sync(() => {
+          const session = request.headers["mcp-session-id"];
+          const respond = (response: Response) => HttpClientResponse.fromWeb(request, response);
+          if (request.method === "DELETE") {
+            closed.push(`${url.hostname} ${session}`);
+            return respond(new Response(null, { status: 204 }));
+          }
+          if (!session)
+            return respond(
+              new Response("", { headers: { "mcp-session-id": restarted ? "new" : "same" } }),
+            );
+          if (restarted && session === "same") return respond(new Response("", { status: 404 }));
+          return respond(new Response(probeResult));
+        }),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const probe = yield* probeThrough(http);
+          yield* probe();
+          yield* probe(EnvironmentId.make("other"));
+          restarted = true;
+          yield* probe();
+        }),
+      );
+      expect(closed.sort()).toEqual(["other.example same", "peer.example new"]);
+    }),
+);
+
+it.effect("closes a session even when the handshake response stalls after its headers", () =>
+  Effect.gen(function* () {
+    const closed: string[] = [];
+    const reading = yield* Deferred.make<void>();
+    const http = HttpClient.make((request) =>
+      Effect.gen(function* () {
+        if (request.method === "DELETE") {
+          closed.push(request.headers["mcp-session-id"] ?? "missing");
+          return HttpClientResponse.fromWeb(request, new Response(null, { status: 204 }));
+        }
+        yield* Deferred.succeed(reading, undefined);
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(new ReadableStream<Uint8Array>(), {
+            headers: { "mcp-session-id": "partial" },
+          }),
+        );
+      }),
+    );
+    const task = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const probe = yield* probeThrough(http);
+        return yield* Effect.flip(probe());
+      }),
+    ).pipe(Effect.forkChild);
+    yield* Deferred.await(reading);
+    yield* TestClock.adjust("10 seconds");
+    expect(yield* Fiber.join(task)).toMatchObject({ code: "no_answer", executed: "no" });
+    expect(closed).toEqual(["partial"]);
+  }),
+);
+
+it.effect("bounds peer session cleanup after a failed handshake without changing the refusal", () =>
+  Effect.gen(function* () {
+    const closing = yield* Deferred.make<string>();
+    const http = HttpClient.make((request) =>
+      Effect.gen(function* () {
+        const id = request.headers["mcp-session-id"];
+        if (request.method === "DELETE") {
+          yield* Deferred.succeed(closing, id ?? "missing");
+          return yield* Effect.never;
+        }
+        return HttpClientResponse.fromWeb(
+          request,
+          id === undefined
+            ? new Response("", { headers: { "mcp-session-id": "unfinished" } })
+            : new Response("", { status: 503 }),
+        );
+      }),
+    );
+    const task = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const probe = yield* probeThrough(http);
+        return yield* Effect.flip(probe());
+      }),
+    ).pipe(Effect.forkChild);
+    expect(yield* Deferred.await(closing)).toBe("unfinished");
+    yield* TestClock.adjust("2 seconds");
+    expect(yield* Fiber.join(task)).toMatchObject({ code: "no_answer", executed: "no" });
+  }),
+);
+
+it.effect("reuses a peer session until the client closes it once on scope exit", () =>
+  Effect.gen(function* () {
+    const requests = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const peer = yield* fakePeerClient({ value: {} });
+        yield* peer.call({ value: 1 });
+        yield* peer.call({ value: 2 });
+        expect(peer.requests.filter((method) => method.startsWith("DELETE"))).toEqual([]);
+        return peer.requests;
+      }),
+    );
+    expect(requests).toEqual([
+      "initialize -",
+      "notifications/initialized session-1",
+      "tools/list session-1",
+      "tools/call session-1",
+      "tools/call session-1",
+      "DELETE session-1",
+    ]);
+  }),
 );
 
 it.effect("renews a session the peer lost once, checks the call again in it, and reuses it", () =>
@@ -1049,6 +1176,10 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
     const http = HttpClient.make((request) =>
       Effect.sync(() => {
         const index = sessionHeaders.length;
+        if (request.method === "DELETE") {
+          expect(request.headers["mcp-session-id"]).toBe("renewed");
+          return HttpClientResponse.fromWeb(request, new Response(null, { status: 204 }));
+        }
         sessionHeaders.push(request.headers["mcp-session-id"]);
         const status = statuses[index];
         if (status === undefined) throw new Error("Unexpected retry");
@@ -1177,7 +1308,7 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
     const probe = yield* probeThrough(http);
 
     for (const requestsBeforeStall of [1, 2]) {
-      const stalled = yield* probe.pipe(Effect.flip, Effect.forkScoped);
+      const stalled = yield* probe().pipe(Effect.flip, Effect.forkScoped);
       yield* Queue.takeN(arrived, requestsBeforeStall);
       yield* TestClock.adjust(Duration.seconds(10));
       expect(yield* Fiber.join(stalled)).toMatchObject({
@@ -1187,7 +1318,7 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
       });
     }
 
-    const waiting = yield* Effect.forkScoped(probe);
+    const waiting = yield* Effect.forkScoped(probe());
     yield* Queue.takeN(arrived, 3);
     yield* TestClock.adjust(Duration.minutes(1));
     yield* Deferred.succeed(answer, undefined);

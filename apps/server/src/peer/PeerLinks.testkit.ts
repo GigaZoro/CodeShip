@@ -255,7 +255,9 @@ export const layerLinkingEnvironment = <E = never>(
     E | Layer.Error<typeof Sqlite.layerMemory>
   > = Sqlite.layerMemory,
 ) =>
-  PeerMcpClient.layer.pipe(
+  // Session cleanup rechecks the descriptor even when the test has already stopped the peer.
+  // Finalizers capture the clock at layer construction. Keep ordinary call timing unchanged.
+  Layer.effectContext(Layer.build(PeerMcpClient.layer).pipe(retryProbesAtOnce)).pipe(
     Layer.provideMerge(PeerLinks.layer),
     Layer.provideMerge(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
     Layer.provideMerge(database),
@@ -297,7 +299,13 @@ export const retryProbesAtOnce = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     const clock = yield* Clock.Clock;
     return yield* effect.pipe(
       Effect.provideService(Clock.Clock, {
-        ...clock,
+        // The live clock has prototype methods, which object spread would discard.
+        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+        currentTimeMillis: clock.currentTimeMillis,
+        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+        currentTimeNanos: clock.currentTimeNanos,
+        monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+        monotonicTimeNanos: clock.monotonicTimeNanos,
         sleep: (duration) =>
           Duration.equals(duration, PeerLinks.PROBE_RETRY_DELAY)
             ? Effect.void

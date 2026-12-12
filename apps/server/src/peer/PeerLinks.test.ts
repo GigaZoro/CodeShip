@@ -723,31 +723,36 @@ it.effect("never sends a link's token to an address that stops answering as that
           ),
         ),
       );
-      const a = yield* makeA(laptop);
-      const pairing = yield* b.auth.issuePairingCredential();
-      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
-      yield* probe(a);
-      expect((yield* Ref.get(b.bearers)).length).toBeGreaterThan(0);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const a = yield* makeA(laptop);
+          const pairing = yield* b.auth.issuePairingCredential();
+          yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+          yield* probe(a);
+          expect((yield* Ref.get(b.bearers)).length).toBeGreaterThan(0);
 
-      // The address now answers as another environment, as a reused LAN address would.
-      yield* Ref.set(b.descriptor, descriptorOf("environment-impostor", "Impostor"));
-      yield* Ref.set(b.bearers, []);
-      const failed = yield* probe(a).pipe(Effect.flip);
-      expect(failed.message).toBe(
-        `Box did not answer: ${b.url} answered as another environment, Impostor.`,
+          // The address now answers as another environment, as a reused LAN address would.
+          yield* Ref.set(b.descriptor, descriptorOf("environment-impostor", "Impostor"));
+          yield* Ref.set(b.bearers, []);
+          const failed = yield* probe(a).pipe(Effect.flip);
+          expect(failed.message).toBe(
+            `Box did not answer: ${b.url} answered as another environment, Impostor.`,
+          );
+          expect(yield* Ref.get(b.bearers)).toEqual([]);
+          expect((yield* a.links.list).map((link) => link.status)).toEqual(["unreachable"]);
+
+          // An address that answers an error instead keeps that failure as the cause.
+          yield* Ref.set(b.descriptor, box);
+          yield* Ref.set(unavailable, true);
+          const refused = yield* a.links
+            .resolve(box.environmentId)
+            .pipe(Effect.flip, retryProbesAtOnce);
+          const notT3 = `${b.url} answered, but did not return a valid T3.CodeShip environment descriptor.`;
+          expect(refused.message).toBe(`Box did not answer: ${notT3}`);
+          expect(refused.cause).toMatchObject([{ reason: "not_a_t3_environment", message: notT3 }]);
+        }),
       );
-      expect(yield* Ref.get(b.bearers)).toEqual([]);
-      expect((yield* a.links.list).map((link) => link.status)).toEqual(["unreachable"]);
-
-      // An address that answers an error instead keeps that failure as the cause.
-      yield* Ref.set(b.descriptor, box);
-      yield* Ref.set(unavailable, true);
-      const refused = yield* a.links
-        .resolve(box.environmentId)
-        .pipe(Effect.flip, retryProbesAtOnce);
-      const notT3 = `${b.url} answered, but did not return a valid T3.CodeShip environment descriptor.`;
-      expect(refused.message).toBe(`Box did not answer: ${notT3}`);
-      expect(refused.cause).toMatchObject([{ reason: "not_a_t3_environment", message: notT3 }]);
+      // The peer is still listening when the client closes. Even its cleanup must verify identity.
       expect(yield* Ref.get(b.bearers)).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

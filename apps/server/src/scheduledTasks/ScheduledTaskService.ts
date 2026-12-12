@@ -6079,9 +6079,12 @@ export const layer = Layer.effect(
     const sharedActivity: ScheduledTaskService["Service"]["sharedActivity"] = Effect.fn(
       "ScheduledTaskService.sharedActivity",
     )(function* (id) {
+      // Capture a running check first. Its skip is committed before the check leaves runChecks,
+      // and the next interval starts when that skip finishes.
+      const checkStartedAt = (yield* Ref.get(runChecks)).get(id)?.startedAt ?? null;
       const rows = yield* sql<{ lastRunAt: string | null; lastSkippedAt: string | null }>`
         SELECT t.last_run_at AS lastRunAt,
-          (SELECT started_at FROM scheduled_task_runs r
+          (SELECT completed_at FROM scheduled_task_runs r
             WHERE r.task_id = t.task_id AND r.skip_reason = 'no_work'
             ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1) AS lastSkippedAt
         FROM scheduled_tasks t JOIN scheduled_task_shared sh USING (task_id)
@@ -6091,7 +6094,7 @@ export const layer = Layer.effect(
           taskError("Could not check shared task activity.", { taskId: id, cause }),
         ),
       );
-      return { activity: rows[0] ?? null };
+      return { activity: rows[0] === undefined ? null : { ...rows[0], checkStartedAt } };
     });
 
     const sharedCopies: ScheduledTaskService["Service"]["sharedCopies"] = Effect.fn(

@@ -1,5 +1,5 @@
 import { AuthMcpClientAccess, AuthStandardClientScopes } from "@t3tools/contracts/auth";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpSharedTaskActivityResult } from "@t3tools/contracts/orchestratorMcp";
 import {
   LINKED_ENVIRONMENTS_SETTINGS_PATH,
@@ -399,18 +399,22 @@ const environmentListCommand = Command.make("list", { ...authLocationFlags, json
   ),
 );
 
+// Leave room in the writer's 15-second CLI budget for startup and session cleanup. The reply
+// contains only three timestamps, so even the full JSON envelope fits comfortably.
+const TASK_ACTIVITY_TIMEOUT = "8 seconds";
+const TASK_ACTIVITY_MAX_BYTES = 8192;
+
 // A cached list can be several minutes old. A deadline needs a fresh response from the peer,
 // and a peer that did not answer is different from one that answered with no matching task.
 const readTaskActivity = Effect.fn("environment.readTaskActivity")(function* (
-  scheduledTaskId: string,
-  peers: ReadonlyArray<string>,
+  scheduledTaskId: ScheduledTaskId,
+  peers: ReadonlyArray<EnvironmentId>,
 ) {
   const client = yield* PeerMcpClient.PeerMcpClient;
   return yield* Effect.forEach(
     [...new Set(peers)],
-    (id) =>
+    (environmentId) =>
       Effect.gen(function* () {
-        const environmentId = EnvironmentId.make(id);
         const unavailable = { environmentId, status: "unavailable" };
         const result = yield* client
           .call({
@@ -420,10 +424,10 @@ const readTaskActivity = Effect.fn("environment.readTaskActivity")(function* (
             arguments: { scheduledTaskId },
             limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
             success: OrchestratorMcpSharedTaskActivityResult,
-            maxResultBytes: 8192,
+            maxResultBytes: TASK_ACTIVITY_MAX_BYTES,
           })
           .pipe(
-            Effect.timeoutOption("8 seconds"),
+            Effect.timeoutOption(TASK_ACTIVITY_TIMEOUT),
             Effect.orElseSucceed(() => Option.none()),
           );
         if (Option.isNone(result)) return unavailable;
@@ -434,6 +438,7 @@ const readTaskActivity = Effect.fn("environment.readTaskActivity")(function* (
           status: "ok",
           lastRunAt: activity.lastRunAt,
           lastSkippedAt: activity.lastSkippedAt,
+          checkStartedAt: activity.checkStartedAt,
         };
       }),
     { concurrency: 4 },
@@ -442,14 +447,18 @@ const readTaskActivity = Effect.fn("environment.readTaskActivity")(function* (
 
 const environmentTaskStatusCommand = Command.make("task-status", {
   ...authLocationFlags,
-  task: Argument.String("task-id").pipe(Argument.withDescription("The shared scheduled task ID.")),
+  task: Argument.String("task-id").pipe(
+    Argument.withSchema(ScheduledTaskId),
+    Argument.withDescription("The shared scheduled task ID."),
+  ),
   peers: Flag.String("peer").pipe(
+    Flag.withSchema(EnvironmentId),
     Flag.withDescription("Linked environment ID to query. Repeat for more."),
     Flag.atLeast(1),
   ),
 }).pipe(
   Command.withDescription(
-    "Read the latest run and skip times of one shared task on each named machine as JSON.",
+    "Read the latest run, completed skip and current check times of a shared task as JSON.",
   ),
   Command.withHandler((flags) =>
     runWithPeerLinks(
@@ -468,6 +477,7 @@ const environmentTaskStatusCommand = Command.make("task-status", {
               ),
             ),
             Effect.flatMap((rows) => Console.log(JSON.stringify(rows))),
+            Effect.provideService(References.MinimumLogLevel, "Error"),
           );
         }),
       { quietLogs: true },

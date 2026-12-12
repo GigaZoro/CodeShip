@@ -203,7 +203,9 @@ machine order. Any reader may call the tool, so only a peer link whose own envir
 it asks for is recorded; otherwise anyone could add a machine that a task may then exclude.
 
 The peer-only `t3_shared_task_activity` lookup reads one shared task by ID.
-It returns the latest run and no-work skip timestamps. Private and missing tasks
+It returns the latest run start, the latest no-work skip completion and the start
+of a check in progress. The scheduler measures intervals from check completion.
+Private and missing tasks
 give the same empty answer. If the peer lacks this lookup, the CLI reports
 it as unavailable and never requests the task list.
 

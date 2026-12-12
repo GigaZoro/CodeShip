@@ -1691,6 +1691,7 @@ export const OrchestratorMcpSharedTaskActivityResult = Schema.Struct({
     Schema.Struct({
       lastRunAt: Schema.NullOr(IsoDateTime),
       lastSkippedAt: Schema.NullOr(IsoDateTime),
+      checkStartedAt: Schema.NullOr(IsoDateTime),
     }),
   ),
 });

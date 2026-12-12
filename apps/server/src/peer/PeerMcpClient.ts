@@ -66,6 +66,8 @@ export const FORWARDED_WAIT_CHUNK_MS = 50_000;
  */
 const PEER_REQUEST_OVERHEAD_MS = 25_000;
 const PEER_REQUEST_DEADLINE = Duration.millis(FORWARDED_WAIT_CHUNK_MS + PEER_REQUEST_OVERHEAD_MS);
+// Shutdown gets one budget across all peers, even if a link vanished after the call.
+const CLOSE_SESSIONS_TIMEOUT = Duration.seconds(2);
 
 interface PeerRequestOptions {
   /** Tool-specific budget when the receiving handler can legitimately outlast the default. */
@@ -378,12 +380,55 @@ const make = Effect.gen(function* () {
   >(new Map());
 
   const scopedHttp = HttpClient.withScope(httpClient);
+  // A concurrent handshake can replace the cached session. Keep ownership separate, and never
+  // keep a bearer or send one to an address that may have changed hands since the last call.
+  const owned = new Map<EnvironmentId, Set<string>>();
+  const closeSession = Effect.fnUntraced(function* (
+    { url, token }: PeerLinks.ResolvedPeerLink,
+    sessionId: string,
+  ) {
+    const response = yield* scopedHttp.del(`${url}/mcp`, {
+      headers: {
+        authorization: `Bearer ${token}`,
+        "mcp-session-id": sessionId,
+        "mcp-protocol-version": PROTOCOL_VERSION,
+        [McpInvocationContext.MODE_LIMIT_HEADER]: `${READ_ONLY_PEER_LIMITS.runtimeMode}/${READ_ONLY_PEER_LIMITS.interactionMode}`,
+      },
+    });
+    if (response.status !== 404 && (response.status < 200 || response.status >= 300))
+      yield* Effect.logWarning("The peer refused MCP session cleanup", { status: response.status });
+  });
+  yield* Effect.addFinalizer(() =>
+    Effect.forEach(
+      owned,
+      ([environmentId, ids]) =>
+        links.resolve(environmentId).pipe(
+          Effect.flatMap((peer) =>
+            Effect.forEach(
+              ids,
+              (id) =>
+                closeSession(peer, id).pipe(
+                  Effect.scoped,
+                  Effect.catch(() => Effect.logWarning("Could not close the peer MCP session")),
+                ),
+              { concurrency: 4, discard: true },
+            ),
+          ),
+          Effect.catch(() => Effect.logWarning("Peer unavailable during MCP session cleanup")),
+        ),
+      { concurrency: 4, discard: true },
+    ).pipe(
+      Effect.interruptible,
+      Effect.timeout(CLOSE_SESSIONS_TIMEOUT),
+      Effect.catch(() => Effect.logWarning("Peer MCP session cleanup timed out")),
+    ),
+  );
   const post = (
     url: string,
     token: string,
     body: unknown,
     headers: Record<string, string>,
-    options?: PeerRequestOptions,
+    options?: PeerRequestOptions & { readonly initializing?: EnvironmentId },
   ) => {
     const request = HttpClientRequest.post(`${url}/mcp`).pipe(
       HttpClientRequest.setHeaders({
@@ -394,8 +439,17 @@ const make = Effect.gen(function* () {
       HttpClientRequest.setBody(HttpBody.text(JSON.stringify(body), "application/json")),
     );
     return scopedHttp.execute(request).pipe(
-      Effect.flatMap((response) =>
-        Effect.all({
+      Effect.flatMap((response) => {
+        // A peer allocates its session before sending the body. A stalled body or a failed
+        // notification must not keep that session alive after the client exits.
+        const environmentId = options?.initializing;
+        const sessionId = response.headers["mcp-session-id"];
+        if (environmentId !== undefined && response.status === 200 && sessionId !== undefined) {
+          const ids = owned.get(environmentId) ?? new Set<string>();
+          ids.add(sessionId);
+          owned.set(environmentId, ids);
+        }
+        return Effect.all({
           body:
             response.status === 200
               ? readBody(response, options?.maxResultBytes)
@@ -408,8 +462,8 @@ const make = Effect.gen(function* () {
             body,
             offline,
           })),
-        ),
-      ),
+        );
+      }),
       Effect.scoped,
       Effect.timeoutOrElse({
         duration: options?.deadline ?? PEER_REQUEST_DEADLINE,
@@ -446,10 +500,7 @@ const make = Effect.gen(function* () {
     );
 
   const openSession = Effect.fn("PeerMcpClient.openSession")(
-    function* (
-      { link, url, token }: Pick<Peer, "link" | "url" | "token">,
-      callHeaders: Record<string, string>,
-    ) {
+    function* ({ link, url, token, callHeaders }: Peer) {
       const initialized = yield* post(
         url,
         token,
@@ -464,6 +515,7 @@ const make = Effect.gen(function* () {
           },
         },
         callHeaders,
+        { initializing: link.environmentId },
       );
       const sessionId = initialized.headers["mcp-session-id"];
       if (initialized.status === 403) {
@@ -529,7 +581,7 @@ const make = Effect.gen(function* () {
   });
 
   const startSession = Effect.fnUntraced(function* (peer: Peer) {
-    const sessionId = yield* openSession(peer, peer.callHeaders);
+    const sessionId = yield* openSession(peer);
     // The initialized session outlives a request, including a long wait or cancellation.
     yield* Ref.update(sessions, (current) => new Map(current).set(peer.key, sessionId));
     return sessionId;
@@ -577,6 +629,7 @@ const make = Effect.gen(function* () {
     );
     let sent = yield* attempt;
     if (sent.response.status === 404) {
+      owned.get(peer.environmentId)?.delete(sent.sessionId);
       yield* startSession(peer);
       sent = yield* attempt;
     }
@@ -676,7 +729,13 @@ const make = Effect.gen(function* () {
     peer: Peer,
     input: PeerCallInput<Schema.Decoder<unknown>>,
   ) {
-    if (Object.values(input.arguments).every((value) => value === undefined)) {
+    // This one-minute read has exactly one required argument in every version that serves it.
+    // Older peers refuse the tool itself. Other calls still check the peer's advertised inputs.
+    const fixedActivityRead =
+      input.tool === "t3_shared_task_activity" &&
+      Object.keys(input.arguments).length === 1 &&
+      typeof input.arguments.scheduledTaskId === "string";
+    if (fixedActivityRead || Object.values(input.arguments).every((value) => value === undefined)) {
       return { sessionId: yield* currentSession(peer), toolArguments: input.arguments };
     }
     const ignorable = new Set(input.ignorableArguments);

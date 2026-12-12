@@ -249,15 +249,16 @@ it.effect("only shared task activity crosses a peer link, including normal skips
       );
       const at = "2026-09-09T11:58:00.000Z";
       const skipped = "2026-09-09T11:59:00.000Z";
+      const completed = "2026-09-09T11:59:45.000Z";
       expect(yield* service.sharedActivity(task.id)).toEqual({
-        activity: { lastRunAt: null, lastSkippedAt: null },
+        activity: { lastRunAt: null, lastSkippedAt: null, checkStartedAt: null },
       });
       yield* sql`UPDATE scheduled_tasks SET last_run_at=${at} WHERE task_id=${task.id}`;
       yield* sql`INSERT INTO scheduled_task_runs
         (run_id,task_id,trigger,scheduled_for,started_at,completed_at,outcome,skip_reason)
-        VALUES ('skip',${task.id},'scheduled',${skipped},${skipped},${skipped},'skipped','no_work')`;
+        VALUES ('skip',${task.id},'scheduled',${skipped},${skipped},${completed},'skipped','no_work')`;
       expect(yield* service.sharedActivity(task.id)).toEqual({
-        activity: { lastRunAt: at, lastSkippedAt: skipped },
+        activity: { lastRunAt: at, lastSkippedAt: completed, checkStartedAt: null },
       });
       yield* service.upsert(upsertInput({ shared: null }), ScheduledTaskService.CHANGED_IN_APP);
       expect(yield* service.sharedActivity(task.id)).toEqual({ activity: null });
@@ -1286,6 +1287,54 @@ const watchTicks = (
       settled: Queue.take(changes),
     };
   });
+
+it.effect("reports a shared check in progress until its skip is recorded at completion", () =>
+  Effect.gen(function* () {
+    const activated = yield* Deferred.make<void>();
+    const entered = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    yield* withService(
+      (service) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { task } = yield* service.upsert(
+              upsertInput({
+                projectId: repoProject.id,
+                runCondition: { command: "node ~/check.mjs", timeoutSeconds: 120 },
+              }),
+              ScheduledTaskService.CHANGED_IN_APP,
+            );
+            const { tick, settled } = yield* watchTicks(service, activated);
+            yield* tick(Date.parse(task.nextRunAt!));
+            yield* Deferred.await(entered);
+            const checking = (yield* service.list()).tasks[0]!.runCheckStartedAt;
+            expect(checking).toBeTruthy();
+            expect(yield* service.sharedActivity(task.id)).toEqual({
+              activity: { lastRunAt: null, lastSkippedAt: null, checkStartedAt: checking },
+            });
+            const done = Date.parse(checking!) + 45_000;
+            yield* TestClock.setTime(done);
+            yield* Deferred.succeed(finish, undefined);
+            yield* settled;
+            expect(yield* service.sharedActivity(task.id)).toEqual({
+              activity: { lastRunAt: null, lastSkippedAt: iso(done), checkStartedAt: null },
+            });
+          }),
+        ),
+      [repoProject],
+      {
+        activation: Deferred.await(activated),
+        runConditionCheck: Layer.mock(RunConditionCheck.RunConditionCheck)({
+          run: () =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(finish)),
+              Effect.as({ outcome: "skip", failure: null, exitCode: 10, detail: null } as const),
+            ),
+        }),
+      },
+    );
+  }),
+);
 
 // The task is due one hour after NOW. A list of answers is given out in turn, the last one
 // repeating. Peers record claims as a real copy would: one gives its own claim away only

@@ -1,11 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - CLI integration exercises the filesystem boundary.
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import {
-  OrchestratorMcpFailure,
-  OrchestratorMcpSharedTaskActivityInput,
-  OrchestratorMcpSharedTaskActivityResult,
-} from "@t3tools/contracts/orchestratorMcp";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { Toolkit } from "effect/ai";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { PEER_LINK_AGENTS_ONLY_NOTE } from "@t3tools/contracts/peerLink";
 import * as NodePath from "node:path";
@@ -21,14 +17,16 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
-import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
-import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 
 import * as DateTime from "effect/DateTime";
 
@@ -171,18 +169,7 @@ it.effect(
           settingsPath,
           JSON.stringify({ linkedEnvironmentsEnabled: true }),
         );
-        const toolkit = Toolkit.make(
-          Tool.make("t3_shared_task_activity", {
-            description: "Return one shared task's activity.",
-            parameters: OrchestratorMcpSharedTaskActivityInput,
-            success: OrchestratorMcpSharedTaskActivityResult,
-            failure: OrchestratorMcpFailure,
-            dependencies: [
-              McpInvocationContext.McpInvocationContext,
-              ThreadManagement.ThreadManagementService,
-            ],
-          }).annotate(McpSchema.EnabledWhen, McpInvocationContext.visibleToPeerLinks),
-        );
+        const toolkit = Toolkit.make(OrchestratorToolkit.tools.t3_shared_task_activity);
         const inputs: unknown[] = [];
         const stamp = "2026-12-12T06:38:32.510Z";
         const handlers = McpToolAccess.toLayer(toolkit, {
@@ -199,7 +186,11 @@ it.effect(
             return Effect.succeed({
               activity:
                 input.scheduledTaskId === "shared-task"
-                  ? { lastRunAt: null, lastSkippedAt: stamp }
+                  ? {
+                      lastRunAt: null,
+                      lastSkippedAt: stamp,
+                      checkStartedAt: "2026-12-12T06:39:34.000Z",
+                    }
                   : null,
             });
           }),
@@ -207,7 +198,10 @@ it.effect(
         const http = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
         const peer = yield* servePeer(
           descriptorOf("peer-one", "Peer"),
-          McpHttpServer.toolkitRegistration(toolkit, handlers),
+          McpHttpServer.toolkitRegistration(toolkit, handlers).pipe(
+            Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+            Layer.provide(Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({})),
+          ),
         ).pipe(Effect.provideContext(http));
         const code = yield* peer.auth.issuePairingCredential({
           access: "auto",
@@ -224,32 +218,56 @@ it.effect(
           "--base-dir",
           baseDir,
         ]);
+        const send = yield* FetchHttpClient.Fetch;
+        const requests: string[] = [];
+        const countRequests: typeof fetch = async (input, init) => {
+          const response = await send(input, init);
+          if (new URL(input instanceof Request ? input.url : input).pathname === "/mcp") {
+            if (init?.method === "DELETE") requests.push(`DELETE ${response.status}`);
+            else if (init?.body instanceof Uint8Array) {
+              const rpc: { method: string } = JSON.parse(new TextDecoder().decode(init.body));
+              requests.push(rpc.method);
+            }
+          }
+          return response;
+        };
+        const runCheck = (task: string, peerId = "peer-one") =>
+          runCli([
+            "environment",
+            "task-status",
+            task,
+            "--peer",
+            peerId,
+            "--peer",
+            "unlinked",
+            "--base-dir",
+            baseDir,
+          ]).pipe(Effect.provideService(FetchHttpClient.Fetch, countRequests));
         const check = (task: string) =>
           Effect.gen(function* () {
             const start = (yield* TestConsole.logLines).length;
-            yield* runCli([
-              "environment",
-              "task-status",
-              task,
-              "--peer",
-              "peer-one",
-              "--peer",
-              "unlinked",
-              "--base-dir",
-              baseDir,
-            ]);
+            yield* runCheck(task);
             const lines = (yield* TestConsole.logLines).slice(start);
             expect(lines).toHaveLength(1);
-            return JSON.parse(String(lines[0]));
+            const result: unknown = JSON.parse(String(lines[0]));
+            return result;
           });
         expect(yield* check("shared-task")).toEqual([
-          { environmentId: "peer-one", status: "ok", lastRunAt: null, lastSkippedAt: stamp },
+          {
+            environmentId: "peer-one",
+            status: "ok",
+            lastRunAt: null,
+            lastSkippedAt: stamp,
+            checkStartedAt: "2026-12-12T06:39:34.000Z",
+          },
           { environmentId: "unlinked", status: "unavailable" },
         ]);
         expect(yield* check("missing")).toEqual([
           { environmentId: "peer-one", status: "missing" },
           { environmentId: "unlinked", status: "unavailable" },
         ]);
+        const oneCheck = ["initialize", "notifications/initialized", "tools/call", "DELETE 204"];
+        expect(requests).toEqual([...oneCheck, ...oneCheck]);
         expect(yield* check("refused")).toEqual([
           { environmentId: "peer-one", status: "unavailable" },
           { environmentId: "unlinked", status: "unavailable" },
@@ -259,6 +277,18 @@ it.effect(
           { scheduledTaskId: "missing" },
           { scheduledTaskId: "refused" },
         ]);
+        expect(requests.slice(2 * oneCheck.length)).toEqual(oneCheck);
+        expect(yield* runCheck(" ").pipe(Effect.flip)).toMatchObject({ _tag: "ShowHelp" });
+        expect(yield* runCheck("shared-task", " ").pipe(Effect.flip)).toMatchObject({
+          _tag: "ShowHelp",
+        });
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({ linkedEnvironmentsEnabled: false }),
+        );
+        const disabled = yield* runCheck("shared-task").pipe(Effect.flip);
+        expect(disabled).toMatchObject({ _tag: "EnvironmentLinkUsageError" });
+        expect(requests).toHaveLength(3 * oneCheck.length);
       }),
     ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
