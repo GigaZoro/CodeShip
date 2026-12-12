@@ -830,7 +830,8 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("isolates the Claude setup token from the browser account sharing its folder", () =>
+  // The CLI runs in a child process. Both temporary folders need real time to retry removal.
+  it.live("isolates the Claude setup token from the browser account sharing its folder", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
