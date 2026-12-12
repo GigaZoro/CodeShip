@@ -13,7 +13,7 @@ function install(db: NodeSqlite.DatabaseSync) {
   db.exec(`CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id,run_id,updated_at,status,type,payload_json);
     CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,provider,provider_instance_id,payload_json);
     CREATE TABLE scheduled_task_runs(run_id,thread_id,started_at,outcome,completed_at);
-    CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation);`);
+    CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation,lost_reason);`);
   for (const statement of failureSchema) db.exec(statement);
 }
 const table = "orchestration_v2_projection_turn_items";
@@ -53,10 +53,31 @@ it("links repeated native attempts on one item and deduplicates its recovery", (
   expect(rows[1]?.retry_of).toBe(rows[0]?.attempt_id);
 });
 
+it("records interrupted landings once and leaves normal exits to the landing CLI", () => {
+  using db = new NodeSqlite.DatabaseSync(":memory:");
+  install(db);
+  db.exec(`INSERT INTO command_runs(task_id,thread_id,status,required_operation) VALUES
+    ('deadline','t','running','landing'),('worker','t','running','landing'),
+    ('unstarted','t','running','landing'),('cli','t','running','landing'),
+    ('cancel','t','running','landing');
+    UPDATE command_runs SET status='timed_out' WHERE task_id='deadline';
+    UPDATE command_runs SET status='lost',lost_reason='rebooted' WHERE task_id='worker';
+    UPDATE command_runs SET status='lost',lost_reason='no-pid' WHERE task_id='unstarted';
+    UPDATE command_runs SET status='exited',exit_code=1 WHERE task_id='cli';
+    UPDATE command_runs SET status='stopped' WHERE task_id='cancel';
+    UPDATE command_runs SET status=status;`);
+  expect(db.prepare("SELECT attempt_id,stage,code FROM failure_events ORDER BY seq").all()).toEqual(
+    [
+      { attempt_id: "command:deadline", stage: "landing", code: "timed_out" },
+      { attempt_id: "command:worker", stage: "landing", code: "lost" },
+    ],
+  );
+});
+
 it("counts overflow once, requires a command marker, and retains daily totals after raw expiry", () => {
   using db = new NodeSqlite.DatabaseSync(":memory:");
   install(db);
-  db.exec(`INSERT INTO command_runs VALUES('task','thread','running',NULL,NULL,'repository_gate'),('red','thread','running',NULL,NULL,NULL);
+  db.exec(`INSERT INTO command_runs VALUES('task','thread','running',NULL,NULL,'repository_gate',NULL),('red','thread','running',NULL,NULL,NULL,NULL);
     UPDATE command_runs SET status='exited',exit_code=1;
     INSERT INTO scheduled_task_runs VALUES('run','thread','2020','running',NULL);
     UPDATE scheduled_task_runs SET outcome='failed';

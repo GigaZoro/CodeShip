@@ -15,7 +15,7 @@ const {
   testing: { acquire, acquireCheckoutSlot, refreshRebasedDependencies, release, tryAcquire },
   verifyPush,
 } = require("./landing-turn.cjs");
-const { ELSEWHERE, ZERO } = require("./landing-turn.env.testkit.cjs");
+const { ELSEWHERE, POSIX_ONLY, ZERO } = require("./landing-turn.env.testkit.cjs");
 const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
 const {
   LANDING_UPDATES,
@@ -297,6 +297,71 @@ test("a lander with uncommitted files, failing checks or a conflict with main do
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "the real CLI skips a conflict and reports exactly one failed check with or without a rebase",
+  POSIX_ONLY,
+  () => {
+    const { root, git, clone, commit } = setup();
+    try {
+      const seed = path.join(root, "seed");
+      copyLanderScripts(seed);
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "landing scripts");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+      const conflict = clone("conflict");
+      const rebased = clone("rebased");
+      commit(conflict, "base.txt");
+      commit(rebased, "change.txt");
+      fs.writeFileSync(path.join(seed, "base.txt"), "moved\n");
+      git(seed, "commit", "-qam", "move main");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+      const direct = clone("direct");
+      commit(direct, "direct.txt");
+      const reports = path.join(root, "reports");
+      fs.writeFileSync(
+        path.join(root, "t3"),
+        '#!/bin/sh\n[ "$1" = report-failure ] || exit 2\ncat >> "$REPORTS"\necho >> "$REPORTS"\n',
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(path.join(root, "vp"), '#!/bin/sh\n[ "$1 $2" != "run check:changed" ]\n', {
+        mode: 0o755,
+      });
+      for (const cwd of [conflict, direct, rebased]) {
+        fs.writeFileSync(reports, "");
+        const run = spawnSync(
+          process.execPath,
+          [".github/scripts/landing-turn.cjs", "land", "--local"],
+          {
+            cwd,
+            encoding: "utf8",
+            timeout: 60000,
+            env: { ...process.env, PATH: root + ":" + process.env.PATH, REPORTS: reports },
+          },
+        );
+        assert.equal(run.status, 1, run.stderr);
+        assert.equal(
+          JSON.parse(run.stdout.trim().split("\n").at(-1)).status,
+          cwd === conflict ? "conflict" : "check-failed",
+          run.stderr,
+        );
+        const rows = fs
+          .readFileSync(reports, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line));
+        assert.deepEqual(
+          rows.map((row) => [row.stage, row.code]),
+          cwd === conflict ? [] : [["landing", "exit_1"]],
+          path.basename(cwd),
+        );
+      }
+      assert.equal(git(rebased, "rev-parse", "HEAD~1"), git(seed, "rev-parse", "HEAD"));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 test("the CLI continues with main's copy of the script after it rebases before the wait, and refuses an earlier copy's relaunch", async () => {
   const { root, git, clone, commit } = setup();

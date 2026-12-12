@@ -69,9 +69,12 @@ export const failureSchema = [
       AND signature=json_array(NEW.producer,NEW.stage,NEW.class,NEW.code) AND overflow>0);
     SELECT RAISE(IGNORE) WHERE changes()>0;
   END`,
+  // The CLI reports a landing's normal exit, but an interrupted process may never run its reporter.
   `CREATE TRIGGER failure_required_command AFTER UPDATE OF status,exit_code ON command_runs
-    WHEN NEW.required_operation IS NOT NULL AND (NEW.status IN ('lost','timed_out') OR
-      (NEW.status='exited' AND NEW.exit_code<>0))
+    WHEN NEW.required_operation IS NOT NULL AND (
+      NEW.status='timed_out' OR
+      (NEW.status='lost' AND (NEW.required_operation<>'landing' OR NEW.lost_reason IS NOT 'no-pid')) OR
+      (NEW.status='exited' AND NEW.exit_code<>0 AND NEW.required_operation<>'landing'))
     BEGIN
       INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
       VALUES('command:'||NEW.task_id,'codeship',NEW.required_operation,'required_operation_failed',

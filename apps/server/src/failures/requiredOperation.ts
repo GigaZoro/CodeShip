@@ -1,8 +1,7 @@
-import { isLandingOrCheckRun } from "../peer/ThreadIntent.ts";
+import { isLandingOrCheckRun, isLandingRun } from "../peer/ThreadIntent.ts";
 
 export function requiredOperation(command: string) {
-  // The lander owns its terminal receipt across rebase and pre-push.
-  if (/\blanding-turn\.cjs["']?\s+land(?:-rebased)?(?=[\s;&|]|$)/i.test(command)) return null;
+  if (isLandingRun(command)) return "landing";
   const marker =
     /^\s*(?:env\s+)?T3_REQUIRED_OPERATION=(migration|packaging|delivery|ci|post_sync|scheduled_final)(?=\s)/.exec(
       command,

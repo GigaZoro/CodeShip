@@ -11,7 +11,7 @@ function openLedger() {
   db.exec(`CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id,run_id,updated_at,status,type,payload_json);
     CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,provider,provider_instance_id,payload_json,thread_id,status,completed_at,requested_at);
     CREATE TABLE scheduled_task_runs(run_id,thread_id,started_at,outcome,completed_at,failover_from,failover_reason);
-    CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation);`);
+    CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation,lost_reason);`);
   for (const statement of [...failureSchema, ...recoverySchema]) db.exec(statement);
   return db;
 }

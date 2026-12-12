@@ -9,10 +9,21 @@ it("requires a terminal repository gate or an explicit marker", () => {
   expect(requiredOperation("vp test run broken.test.ts")).toBeNull();
   expect(requiredOperation("echo 'T3_REQUIRED_OPERATION=delivery'")).toBeNull();
   expect(requiredOperation("T3_REQUIRED_OPERATION=migration node migrate.mjs")).toBe("migration");
-  expect(requiredOperation("node .github/scripts/landing-turn.cjs land")).toBeNull();
-  expect(
-    requiredOperation("node .github/scripts/landing-turn.cjs land-rebased --head sha"),
-  ).toBeNull();
+  expect(requiredOperation("node .github/scripts/landing-turn.cjs land")).toBe("landing");
+  expect(requiredOperation("node .github/scripts/landing-turn.cjs land-rebased --head sha")).toBe(
+    "landing",
+  );
+  expect(requiredOperation('pnpm exec node "path with spaces/landing-turn.cjs" land --local')).toBe(
+    "landing",
+  );
+  expect(requiredOperation("node .github/scripts/landing-turn.cjs push sha")).toBe(
+    "repository_gate",
+  );
+  expect(requiredOperation('vp run check:changed; echo "landing-turn.cjs land"')).toBe(
+    "repository_gate",
+  );
+  expect(requiredOperation('echo "node landing-turn.cjs land"')).toBeNull();
+  expect(requiredOperation("cat landing-turn.cjs land")).toBeNull();
   expect(requiredOperation("vp run check:changed")).toBe("repository_gate");
 });
 
