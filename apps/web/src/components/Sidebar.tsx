@@ -690,6 +690,7 @@ export function useSidebarThreads(input: {
       openState: chatParentOpenState,
       revealKey: routeRowThreadKey,
       groupUnlisted,
+      unlandedRuns,
     });
     for (const row of result.rows) into.set(row.key, row);
     for (const thread of result.unlisted) unlisted.push(thread);
@@ -784,6 +785,16 @@ export function useSidebarThreads(input: {
     snoozedThreads,
     settledThreads: allSettledThreads,
   } = partition;
+  const operatorBlockers = useOperatorBlockers(partition.needsYouNowThreads);
+  const unlandedRuns = new Map<string, string>();
+  for (const repair of operatorBlockers.repairs) {
+    if (repair.reason === "unlanded") {
+      unlandedRuns.set(
+        scopedThreadKey(scopeThreadRef(repair.environmentId, repair.threadId)),
+        repair.runId,
+      );
+    }
+  }
   const selectedFolder = input.settledFolder;
   const settledScopes = olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys);
   const olderSettledShelf = useOlderSettledShelf(
@@ -1094,6 +1105,7 @@ export function useSidebarThreads(input: {
   );
   return {
     ...partition,
+    operatorBlockers,
     // The lists the sidebar draws outside user folders; the partition's own lists hold every thread.
     activeThreads,
     listedActiveThreads,
@@ -2078,6 +2090,7 @@ export default function Sidebar({
   });
   const {
     workingShelfEnabled,
+    operatorBlockers,
     needsYouThreads,
     needsYouNowThreads,
     needsYouLaterThreads,
@@ -2196,7 +2209,6 @@ export default function Sidebar({
   // blocked line counts the box's rows now.
   const whileAway =
     awaySummary !== null && awaySummary.finished + awaySummary.recovered > 0 ? awaySummary : null;
-  const operatorBlockers = useOperatorBlockers(needsYouNowThreads);
   const repairGroups = collectAutomationRepairs(threads, operatorBlockers.repairs, nowMs);
   const needsYouBoxShown =
     repairGroups.length > 0 ||

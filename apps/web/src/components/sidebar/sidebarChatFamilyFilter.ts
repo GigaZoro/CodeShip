@@ -142,6 +142,7 @@ export function sidebarChatRows(
     readonly openState: ChatParentOpenState;
     readonly revealKey: string | null;
     readonly groupUnlisted: boolean;
+    readonly unlandedRuns?: ReadonlyMap<string, string>;
   },
 ) {
   const { listed: families, unlisted } = sidebarChatFamilies(threads, options.groupUnlisted);
@@ -166,9 +167,12 @@ export function sidebarChatRows(
         else if (
           (status === "ready" ||
             (status === "waiting" && child.thread.runtime?.status === "idle")) &&
-          visibleThreadPullRequests(child.thread.pullRequests).some(
-            (link) => link.snapshot?.state === "open",
-          )
+          ((child.thread.worktreePath &&
+            child.thread.latestRun?.status === "completed" &&
+            options.unlandedRuns?.get(child.key) === child.thread.latestRun.runId) ||
+            visibleThreadPullRequests(child.thread.pullRequests).some(
+              (link) => link.snapshot?.state === "open",
+            ))
         )
           rollup.idleUnmerged++;
         if (expanded || child.key === options.revealKey) {

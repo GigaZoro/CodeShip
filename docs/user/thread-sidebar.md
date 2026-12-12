@@ -442,9 +442,9 @@ On web and desktop, forks and launched chats start folded under their root chat 
 Click the agent count to see all descendants, then click a chat to open it. You can also press
 Right and Left on the focused root to unfold and fold it. The open chat stays visible when folded.
 
-The icons beside the total count working agents, failed agents, and idle agents with an open
-pull request. Local changes without an open pull request aren't counted. A red dot flags a
-failed descendant even when folded.
+The icons beside the total count working agents, failed agents, and idle agents with unmerged
+work. An idle agent counts once if it has an open pull request or Chat Doctor found local
+changes for its current run. A red dot flags a failed descendant even when folded.
 Expand **Agent chats without a listed parent** to find active chats whose parent is elsewhere,
 for example pinned or settled. Folding a group never settles its chats.
 

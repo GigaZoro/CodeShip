@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
@@ -69,6 +69,35 @@ describe("sidebarChatRows", () => {
     ];
     expect(reachable.map(key).sort()).toEqual(children.map(key).sort());
     expect(list(undefined, key(children[0]!)).rows.map((row) => row.thread)).toContain(children[0]);
+  });
+
+  it("counts only current checkout observations on the same machine and clears them after a clean pass", () => {
+    const root = chat("root");
+    const child = {
+      ...chat("child", "root"),
+      worktreePath: "/checkout",
+      latestRun: {
+        runId: RunId.make("current"),
+        status: "completed" as const,
+        requestedAt: base.updatedAt,
+        startedAt: base.updatedAt,
+        completedAt: base.updatedAt,
+        assistantMessageId: null,
+      },
+    };
+    const count = (unlandedRuns: ReadonlyMap<string, string>) =>
+      sidebarChatRows([root, child], {
+        openState: new Map(),
+        revealKey: null,
+        groupUnlisted: true,
+        unlandedRuns,
+      }).rows[0]?.rollup?.idleUnmerged;
+    expect(count(new Map([[key(child), "current"]]))).toBe(1);
+    expect(count(new Map([[key(child), "previous"]]))).toBe(0);
+    expect(
+      count(new Map([[key({ ...child, environmentId: EnvironmentId.make("remote") }), "current"]])),
+    ).toBe(0);
+    expect(count(new Map())).toBe(0);
   });
 
   it("counts failed descendants, working agents and idle open PRs without inferring work from checkout paths", () => {
