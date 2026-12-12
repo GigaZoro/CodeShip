@@ -5,6 +5,7 @@ import {
   MessageId,
   ProjectId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import {
@@ -114,17 +115,13 @@ const makeLayerTest = (customAdapter: ProviderAdapter.ProviderAdapterV2["Service
 
 const seedLiveParent = (name: string) => seedLiveParentThread({ name, driver, modelSelection });
 
-const createIdleThread = Effect.fn("test.updateDrainBarrier.createIdleThread")(function* (
-  name: string,
-) {
-  const orchestrator = yield* Orchestrator.OrchestratorV2;
-  const threadId = ThreadId.make(`thread:${name}`);
-  yield* orchestrator.dispatch({
+const threadCreateCommand = (name: string) =>
+  ({
     type: "thread.create",
     createdBy: "user",
     creationSource: "web",
     commandId: CommandId.make(`command:create:${name}`),
-    threadId,
+    threadId: ThreadId.make(`thread:${name}`),
     projectId: ProjectId.make(`project:${name}`),
     title: name,
     modelSelection,
@@ -132,8 +129,15 @@ const createIdleThread = Effect.fn("test.updateDrainBarrier.createIdleThread")(f
     interactionMode: "default",
     branch: null,
     worktreePath: null,
-  });
-  return threadId;
+  }) as const;
+
+const createIdleThread = Effect.fn("test.updateDrainBarrier.createIdleThread")(function* (
+  name: string,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const command = threadCreateCommand(name);
+  yield* orchestrator.dispatch(command);
+  return command.threadId;
 });
 
 const waitForRunStarting = Effect.fn("test.updateDrainBarrier.waitForRunStarting")(function* (
@@ -226,6 +230,34 @@ it.effect("starts a person's message during an automatic update's drain but hold
     const [agentRun] = (yield* orchestrator.getThreadProjection(agentThreadId)).runs;
     assert.equal(agentRun?.status, "queued");
     assert.equal(agentRun?.queueHeldByUpdateDrain, true);
+
+    for (const [name, createdBy, creationSource, scheduledTaskId, expected] of [
+      ["web", "user", "web", undefined, "preparing"],
+      ["mobile", "user", "mobile", undefined, "preparing"],
+      ["scheduled", "user", "web", ScheduledTaskId.make("daily"), "queued"],
+      ["agent", "agent", "mcp", undefined, "queued"],
+    ] as const) {
+      const command = threadCreateCommand(`first-message-${name}`);
+      const { storedEvents } = yield* orchestrator.dispatch({
+        ...command,
+        createdBy,
+        creationSource,
+        initialMessage: {
+          messageId: MessageId.make(`message:${command.threadId}`),
+          text: "Prepare my workspace",
+          attachments: [],
+          scheduledTaskId,
+          workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
+        },
+      });
+      // A later queue wake can mask a hold that the launch already reported to the client.
+      const created = storedEvents
+        .map(({ event }) => event)
+        .find((event) => event.type === "run.created");
+      assert.equal(created?.payload.status, expected, name);
+      const [run] = (yield* orchestrator.getThreadProjection(command.threadId)).runs;
+      assert.equal(run?.status, expected, name);
+    }
     yield* releaseDrain(lease);
   }).pipe(Effect.provide(makeLayerTest())),
 );

@@ -1607,6 +1607,10 @@ const drainStartedBy = (
 // by its author when it starts.
 const commandStartedBy = (command: OrchestrationV2ServerCommand): StartedBy => {
   switch (command.type) {
+    case "thread.create": {
+      const message = threadCreateInitialMessage(command);
+      return message === undefined ? "automatic" : drainStartedBy(message);
+    }
     case "message.dispatch":
       return drainStartedBy(command);
     case "prepared-run.retry":
