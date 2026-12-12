@@ -13,6 +13,7 @@ import {
   ScheduledTaskError,
   ScheduledTaskId,
   ThreadId,
+  type LinkedScheduledTaskMachine,
   type ScheduledTask,
 } from "@t3tools/contracts";
 import {
@@ -87,6 +88,7 @@ const state = vi.hoisted(() => ({
   checked: false,
   describes: false,
   tasks: [] as ScheduledTask[],
+  linked: [] as LinkedScheduledTaskMachine[],
   secondary: false,
   third: false,
   runs: vi.fn(),
@@ -134,6 +136,7 @@ function setup() {
   state.tasksLoaded = true;
   state.remove.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
   state.tasks = [task];
+  state.linked = [];
   state.secondary = false;
   state.third = false;
   state.runs.mockClear();
@@ -175,6 +178,7 @@ function environment() {
             capabilities: {
               oneTimeSchedules: true,
               scheduledTaskGroups: true,
+              linkedScheduledTasks: state.linked.length > 0,
               threadFolders: true,
               ...(state.describes ? { scheduledTaskDescriptions: true } : {}),
             },
@@ -228,6 +232,8 @@ vi.mock(import("../../state/server"), async (original) => {
         run: state.read,
       },
       scheduledTaskRuns: state.runs as never,
+      linkedScheduledTasksLive: () =>
+        Atom.make(() => AsyncResult.success({ machines: state.linked })),
       scheduledTasksLive: (({ environmentId }: { environmentId: string }) =>
         taskList(environmentId)) as never,
       upsertScheduledTask: {
@@ -624,6 +630,40 @@ describe("ScheduledTasksSettings", () => {
     await userEvent.keyboard(" ");
     await expect.element(screen.getByText("Review issues")).toBeVisible();
     expect(state.runs).not.toHaveBeenCalled();
+  });
+
+  it("judges an offline linked task at the last successful read, even after a later failed check", async () => {
+    setup();
+    state.tasks = [];
+    state.linked = [
+      {
+        environmentId: secondaryId,
+        label: "Secondary",
+        seenAt: "2026-01-05T09:58:00.000Z",
+        checkedAt: "2026-01-05T10:05:00.000Z",
+        error: "Connection lost",
+        tasks: [
+          {
+            id: ScheduledTaskId.make("remote-check"),
+            title: "Remote check",
+            prompt: "Check backups",
+            enabled: true,
+            projectId,
+            shared: false,
+            projectTitle: null,
+            lastRunStatus: "never",
+            lastRunAt: null,
+            schedule: { type: "fixed_time", timeOfDay: "10:00" },
+            createdAt: "2026-01-01T10:00:00.000Z",
+            nextRunAt: "2026-01-05T10:00:00.000Z",
+          },
+        ],
+      },
+    ];
+    await using screen = await renderSettings();
+    await expect.element(screen.getByText("Remote check")).toBeVisible();
+    await expect.element(screen.getByText("Up", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Late", { exact: true })).not.toBeInTheDocument();
   });
 
   it("lists 20 tasks from three machines as one table with the failing ones first", async () => {

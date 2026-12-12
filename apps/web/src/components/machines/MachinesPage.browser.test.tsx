@@ -1,5 +1,15 @@
 import { RegistryContext } from "@effect/atom-react";
-import { EnvironmentId, type HostResourcesSnapshot } from "@t3tools/contracts";
+import {
+  combineManualSteps,
+  type ManualStepsView,
+} from "@t3tools/client-runtime/state/manualSteps";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type HostResourcesSnapshot,
+  type ManualStep,
+} from "@t3tools/contracts";
 import type { LimitPresentations } from "@t3tools/shared/usageLimits";
 import { AtomRegistry } from "effect/reactivity";
 import type { ReactNode } from "react";
@@ -19,7 +29,7 @@ const state = vi.hoisted(() => ({
   snapshots: new Map<string, HostResourcesSnapshot>(),
   presentations: new Map() as LimitPresentations,
   threadCounts: new Map<string, { working: number; needsYou: number } | null>(),
-  manualGroups: [] as ReadonlyArray<{ machine: string; steps: unknown[]; detected: unknown[] }>,
+  manualView: { status: "loading" } as ManualStepsView,
 }));
 
 vi.mock("../../state/server", async (importOriginal) => {
@@ -58,10 +68,23 @@ vi.mock("./machineThreadCounts", async () => {
 });
 vi.mock("../../state/manualSteps", () => ({
   useManualSteps: () => ({
-    state: { view: { status: "listed", groups: state.manualGroups, classes: [] } },
+    state: { view: state.manualView, refreshing: false },
     refresh: () => {},
   }),
 }));
+
+const checkedAt = "2026-12-12T10:00:00.000Z";
+function step(machine: string, threadId: string): ManualStep {
+  return {
+    threadId,
+    title: threadId,
+    step: threadId,
+    kind: "hands-on",
+    machine,
+    updatedAt: checkedAt,
+    url: `https://thread.page/app/threads/${threadId}`,
+  };
+}
 
 function machine(label: string, overrides: Partial<SidebarMachine> = {}): SidebarMachine {
   return {
@@ -107,7 +130,9 @@ async function seed() {
     ["server", { working: 5, needsYou: 1 }],
     ["laptop", { working: 1, needsYou: 0 }],
   ]);
-  state.manualGroups = [{ machine: "desk", steps: [{}, {}, {}], detected: [] }];
+  state.manualView = combineManualSteps([
+    { status: "listed", checkedAt, steps: ["a", "b", "c"].map((id) => step("desk", id)) },
+  ]);
 }
 
 function atoms() {
@@ -263,6 +288,23 @@ function manualCell(screen: Awaited<ReturnType<typeof render>>, row: RegExp) {
   return screen.getByRole("row", { name: row }).getByRole("cell").nth(4);
 }
 
+it("keeps a token refusal in the Manual column while another machine lists steps", async () => {
+  await seed();
+  state.manualView = combineManualSteps([
+    { status: "listed", checkedAt, steps: [step("desk", "a"), step("desk", "b")] },
+    {
+      status: "failed",
+      reason: "token-rejected",
+      machine: "Server",
+      environmentId: EnvironmentId.make("server"),
+    },
+  ]);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+  await expect.element(manualCell(screen, /Desk/)).toHaveTextContent("2");
+  await expect.element(manualCell(screen, /Server/)).toHaveTextContent("1");
+});
+
 it("counts manual steps by the machine's own name, however the steps spell it", async () => {
   await page.viewport(1440, 900);
   // Two machines named Desk are told apart by an address in their label, not in their name.
@@ -271,10 +313,30 @@ it("counts manual steps by the machine's own name, however the steps spell it", 
     machine("Desk (host-b)", { name: "Desk" }),
     machine("Build-01"),
   ];
-  state.manualGroups = [
-    { machine: "Desk", steps: [{}, {}], detected: [{}] },
-    { machine: "build_01", steps: [{}], detected: [] },
-  ];
+  state.manualView = combineManualSteps(
+    [
+      {
+        status: "listed",
+        checkedAt,
+        steps: [step("Desk", "a"), step("Desk", "b"), step("build_01", "c")],
+      },
+    ],
+    [
+      {
+        status: "listed",
+        environmentId: EnvironmentId.make("desk"),
+        steps: [
+          {
+            id: "login",
+            machine: "Desk",
+            kind: "signed-out",
+            instanceId: ProviderInstanceId.make("codex"),
+            driver: ProviderDriverKind.make("codex"),
+          },
+        ],
+      },
+    ],
+  );
   using store = atoms();
   await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
 
