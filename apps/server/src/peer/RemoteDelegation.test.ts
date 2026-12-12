@@ -2270,6 +2270,7 @@ it.effect.each([
       >([]);
       const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
       const a = yield* makeLaptop(database, offers);
+      yield* a.remote.start();
       yield* linkTo(a.links, b, "full-access");
       yield* seedParent(a, ProjectId.make("project:laptop"), parent);
 
@@ -2297,6 +2298,26 @@ it.effect.each([
       expect(replay.structuredContent).toEqual(result.structuredContent);
       expect(yield* Ref.get(thread.launchCalls)).toBe(1);
       expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(1);
+
+      const { taskId, remoteChild } = result.structuredContent as {
+        taskId: NodeId;
+        remoteChild: { threadId: ThreadId };
+      };
+      yield* Ref.set(thread.reply, "All green.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      expect(yield* taskResult(a, taskId)).toMatchObject({ status: "completed" });
+      const sent = yield* a.call("t3_thread_send", {
+        environmentId: box.environmentId,
+        threadId: remoteChild.threadId,
+        message: "Run the suite again.",
+      });
+      expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
+      const followUpId = (sent.structuredContent as { taskId: NodeId }).taskId;
+      const status = yield* a.call("task_status", { taskId: followUpId });
+      expect(status.structuredContent).toMatchObject({
+        options: "options" in started ? started.options : [],
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
