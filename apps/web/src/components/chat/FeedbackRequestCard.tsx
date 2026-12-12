@@ -148,7 +148,7 @@ function PendingFeedbackRequest(props: {
       ) : null}
       <FeedbackPreview preview={feedbackCardPreview(props.item, includeConversation)} />
       {error !== null ? (
-        <p role="alert" className="text-xs text-destructive">
+        <p role="alert" className="text-xs text-calm-alarm">
           {error}
         </p>
       ) : !canAnswer ? (

@@ -738,6 +738,9 @@ describe("calm status colors", () => {
       const surfaces = {
         canvas,
         sidebar,
+        surface: opaque(colors.surface, canvas),
+        raised: opaque(colors.surfaceRaised, canvas),
+        warning: opaque(colors.warningSurface, canvas),
         sidebarRowHover: opaque(colors.sidebarRowHover, sidebar),
         sidebarRowActive: opaque(colors.sidebarRowActive, sidebar),
         sidebarRowSelected: opaque(colors.sidebarRowSelected, sidebar),

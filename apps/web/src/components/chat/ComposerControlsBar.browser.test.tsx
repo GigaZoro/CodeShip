@@ -173,6 +173,21 @@ function Controls({
   );
 }
 
+it("keeps credit use on the Auto button and the route in its menu", async () => {
+  const description = "Auto selected Claude · opus · Uses authorized credits";
+  await using screen = await render(
+    <Controls
+      selectedModelSelection={startedAuto}
+      autoChosen={{ instanceId, model: "opus", description, onCredits: true }}
+    />,
+  );
+  const trigger = screen.getByRole("button", { name: /Auto, Claude opus/ });
+  expect(trigger.element().textContent).toBe("Auto · opus · Credits");
+  expect(trigger.element().getAttribute("aria-label")).toContain("Credits");
+  await trigger.click();
+  await expect.element(page.getByText(description)).toBeVisible();
+});
+
 it("names the model a started Auto chat runs, without effort, and only where Auto runs", async () => {
   await using screen = await render(
     <Controls selectedModelSelection={startedAuto} autoChosen={{ instanceId, model: "opus" }} />,

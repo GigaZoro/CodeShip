@@ -294,7 +294,7 @@ import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { useInheritedDefaultModelSelection } from "../state/inheritedDefaultModel";
-import { threadEnvironment } from "../state/threads";
+import { childThreadApprovalsAtom, threadEnvironment } from "../state/threads";
 import {
   resolveProvidersForCwd,
   resolveSkillProvidersForProject,
@@ -1401,6 +1401,13 @@ export default function ChatView(props: ChatViewProps) {
       : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS,
     gitCwd,
   );
+  const autoRoute = autoReceipt
+    ? {
+        ...autoReceipt.selection,
+        description: describeAutoRoute(autoReceipt, providerStatuses),
+        onCredits: autoReceipt.onCredits === true,
+      }
+    : null;
   const composerModelSelectionApplies = draftModelSelectionApplies(
     { modelSelectionExplicit: composerModelSelectionExplicit },
     threadHasStarted(activeThread),
@@ -2664,7 +2671,12 @@ export default function ChatView(props: ChatViewProps) {
     closeRightPanelSurface,
   });
   const pullRequestSurfaceAvailable = supportsPullRequests && pullRequestPanelTarget !== null;
+  const childApprovals = useAtomValue(childThreadApprovalsAtom(activeThreadRef));
+  const slottedApprovalChildKeys = new Set(
+    childApprovals.map(({ thread }) => scopedThreadKey(thread)),
+  );
   const {
+    backgroundWorkDetails,
     acknowledgeActiveThreadWoke,
     activeBranchMismatchKey,
     attentionNow,
@@ -2682,6 +2694,7 @@ export default function ChatView(props: ChatViewProps) {
     threadPin,
     shortcuts: threadLifecycleShortcuts,
   } = useThreadLifecycle({
+    slottedApprovalChildKeys,
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3888,15 +3901,15 @@ export default function ChatView(props: ChatViewProps) {
             ref={attachChatHeader}
             data-chat-header
             className={cn(
-              "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
+              "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-inline-start] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
               isElectron
                 ? cn(
                     "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center px-3 sm:px-5",
                     reserveTitleBarControlInset &&
                       !inlineRightPanelOwnsTitleBar &&
-                      "wco:pr-(--workspace-native-controls-inset)",
+                      "ltr:wco:pe-(--workspace-native-controls-inset) rtl:wco:ps-(--workspace-native-controls-inset)",
                   )
-                : "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center pl-(--workspace-gutter-start) pr-(--workspace-gutter-end)",
+                : "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center ps-(--workspace-gutter-start) pe-(--workspace-gutter-end)",
               COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
             )}
           >
@@ -3908,7 +3921,7 @@ export default function ChatView(props: ChatViewProps) {
             {isElectron && rightPanelControlsAtRoot ? (
               <span
                 aria-hidden
-                className="pointer-events-none fixed top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] me-px h-[var(--workspace-topbar-height)] w-(--titlebar-controls-width) [-webkit-app-region:no-drag]"
+                className="pointer-events-none fixed top-[var(--workspace-controls-top)] end-(--workspace-controls-end) me-px h-[var(--workspace-topbar-height)] w-(--titlebar-controls-width) [-webkit-app-region:no-drag]"
               />
             ) : null}
             {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
@@ -3966,6 +3979,7 @@ export default function ChatView(props: ChatViewProps) {
             onDragLeave={workspaceFileDropHandlers.onDragLeave}
             onDrop={workspaceFileDropHandlers.onDrop}
           >
+            {backgroundWorkDetails}
             <ThreadFind onClose={focusComposerStable} />
             {isWorkspaceFileDragActive ? <WorkspaceFileDropOverlay /> : null}
             <ChatBannerLane
@@ -4164,12 +4178,7 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    <ChildThreadApprovals threadRef={activeThreadRef} />
-                    {autoReceipt ? (
-                      <p className="px-3 pb-1 text-xs text-muted-foreground">
-                        {describeAutoRoute(autoReceipt, providerStatuses)}
-                      </p>
-                    ) : null}
+                    <ChildThreadApprovals key={routeThreadKey} approvals={childApprovals} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
@@ -4226,7 +4235,7 @@ export default function ChatView(props: ChatViewProps) {
                                 supportsQuotaAwareAuto={
                                   serverConfig?.environment.capabilities.quotaAwareAuto === true
                                 }
-                                autoChosenSelection={autoReceipt?.selection ?? null}
+                                autoChosenSelection={autoRoute}
                                 supportsAttachmentUploads={supportsAttachmentUploads}
                                 supportsQuestionAttachments={supportsQuestionAttachments}
                                 maxFileAttachmentBytes={maxFileAttachmentBytes}
@@ -4560,6 +4569,7 @@ export default function ChatView(props: ChatViewProps) {
                   model={{
                     label: providerSubagentModelLabel,
                     effortLabel: providerSubagentEffortLabel,
+                    autoRoute: autoRoute?.description ?? null,
                   }}
                   threadShell={serverThread}
                   usage={{
@@ -4612,7 +4622,7 @@ export default function ChatView(props: ChatViewProps) {
           maximized={rightPanelMaximized}
           layoutControls={
             rightPanelOpen ? (
-              <div className="mr-px flex items-center gap-1">
+              <div className="me-px flex items-center gap-1">
                 <RightPanelMaximizeControl
                   maximized={rightPanelMaximized}
                   onToggle={toggleRightPanelMaximizedStable}

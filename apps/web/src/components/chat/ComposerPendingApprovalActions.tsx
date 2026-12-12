@@ -101,6 +101,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
         const button =
           presentation === "inline" ? (
             <InlineButton
+              touchTarget="padded"
               key={option.decision}
               {...buttonProps}
               tone={option.decision === "accept" ? "default" : "muted"}
@@ -138,7 +139,11 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
             disabled={disabled || isResponding || !canRespond}
             render={
               presentation === "inline" ? (
-                <InlineButton tone="muted" aria-label={t("More approval options")} />
+                <InlineButton
+                  touchTarget="padded"
+                  tone="muted"
+                  aria-label={t("More approval options")}
+                />
               ) : (
                 <Button size="icon-xs" variant="outline" aria-label={t("More approval options")} />
               )

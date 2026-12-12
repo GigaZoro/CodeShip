@@ -76,6 +76,7 @@ export function ThreadAgentStatusPanel(props: {
   readonly shell: AgentStatusShell | null;
   readonly workspaceRoot: string | undefined;
   readonly modelLabel: string;
+  readonly autoRoute?: string | null;
   readonly effortLabel: string | null;
 }) {
   const threadRef = scopeThreadRef(props.environmentId, props.threadId);
@@ -162,7 +163,7 @@ export function ThreadAgentStatusPanel(props: {
           <span
             aria-hidden
             className={cn(
-              "size-2 shrink-0 rounded-full",
+              "chat-status-dot size-2 shrink-0 rounded-full",
               stalled ? "bg-warning-foreground" : STATUS_PRESENTATION[status.kind].dotClassName,
             )}
           />
@@ -180,6 +181,9 @@ export function ThreadAgentStatusPanel(props: {
             </span>
           )}
         </div>
+        {props.autoRoute ? (
+          <p className="ps-4 text-xs wrap-anywhere text-muted-foreground">{props.autoRoute}</p>
+        ) : null}
         {activity === null ? null : activity.command ? (
           <Tooltip>
             {/* The row fits a few words of the command; the tooltip shows all of it. */}

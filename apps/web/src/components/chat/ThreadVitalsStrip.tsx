@@ -112,7 +112,7 @@ function VitalSegment({ vital }: { vital: ThreadVital }) {
         <span
           className={
             vital.attention
-              ? "flex shrink-0 items-center gap-1 tabular-nums text-warning-foreground"
+              ? "flex shrink-0 items-center gap-1 tabular-nums text-calm-attention"
               : "shrink-0 tabular-nums"
           }
         >

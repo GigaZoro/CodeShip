@@ -90,7 +90,7 @@ export function SubagentRowDetail(props: {
     <span
       id={props.id}
       className={cn(
-        "flex min-w-0 text-left text-2xs font-normal leading-4",
+        "flex min-w-0 text-start text-2xs font-normal leading-4",
         props.status === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
       )}
     >

@@ -643,6 +643,17 @@ export default defineConfig({
         rules: { "t3code/no-outset-state-indicators": "error" },
       },
       {
+        files: [
+          "apps/web/src/components/chat/**/*.{ts,tsx}",
+          "apps/web/src/components/{ChatView,WorkspaceBreadcrumb,guest/GuestPage}.tsx",
+        ],
+        excludeFiles: ["**/*.{test,spec,bench}.{ts,tsx}"],
+        rules: {
+          "t3code/no-icon-only-text-button-size": "error",
+          "t3code/prefer-logical-directional-classes": "error",
+        },
+      },
+      {
         files: ["apps/web/src/**"],
         rules: { "t3code/max-settings-description-length": "error" },
       },

@@ -141,7 +141,8 @@ export function usageLimitRecoveryBannerItem(
       variant: "warning",
       icon: <GaugeIcon />,
       title: resolve(msg("API credit exhausted")),
-      description: apiCreditCheckDescription(),
+      group: "environment",
+      description: apiCreditCheckDescription(resolve),
       actions: props.onRetryAccount ? (
         <RetryAccountButton
           apiCredit
@@ -171,16 +172,20 @@ export function usageLimitRecoveryBannerItem(
       variant: "warning",
       group: "environment",
       icon: <OpenAI aria-hidden="true" />,
-      title: t("ChatGPT's app limit stopped this account"),
-      description: t(
-        "The plan still has room, and no ChatGPT setting lifts this limit. Try again, or sign the account in with Codex's own login. CodeShip tries it again by itself every hour.",
+      title: resolve(msg("ChatGPT's app limit stopped this account")),
+      description: resolve(
+        msg(
+          "The plan still has room, and no ChatGPT setting lifts this limit. Try again, or sign the account in with Codex's own login. CodeShip tries it again by itself every hour.",
+        ),
       ),
       actions: (
         <>
           {props.onRetryAccount ? (
             <RetryAccountButton
               onRetry={props.onRetryAccount}
-              formatTime={(isoDate) => formatUpcomingTimestamp(isoDate, timestampFormat)}
+              formatTime={(isoDate) =>
+                formatUpcomingTimestamp(isoDate, timestampFormat, undefined, undefined, resolve)
+              }
               resumes={resumesUpcoming && !limitRecoveryOwnsSnooze(props)}
             />
           ) : null}
@@ -227,7 +232,7 @@ export function usageLimitRecoveryBannerItem(
 }
 
 function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: RecoveryProps) {
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<"resume" | "snooze" | null>(null);
 
   const scheduled =
     recovery?.runId === runId && recovery.resetAt === resetAt && recovery.autoResume;
@@ -237,7 +242,7 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
   const snoozed =
     limitRecoveryOwnsSnooze({ runId, resetAt, recovery, snoozedUntil }) && !resetPassed;
   async function toggle(action: "resume" | "snooze") {
-    if (resetAt === null) return;
+    if (resetAt === null || pending !== null) return;
     if (action === "snooze" && !snoozed && Date.parse(resetAt) <= Date.now()) {
       toastManager.add({
         type: "error",
@@ -248,7 +253,7 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
       deadlineStore(Date.parse(resetAt)).refresh();
       return;
     }
-    setPending(true);
+    setPending(action);
     try {
       await onChange({
         runId,
@@ -265,13 +270,17 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
         description: thrownErrorMessage(cause, t) ?? t(msg("An error occurred.")),
       });
     }
-    setPending(false);
+    setPending(null);
   }
   // Inline errors would widen the actions column and crush the title.
   return (
-    <span className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1">
-      <InlineButton touchTarget="padded" disabled={pending} onClick={() => void toggle("resume")}>
-        {pending
+    <span className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 pointer-coarse:gap-y-5">
+      <InlineButton
+        touchTarget="overlay"
+        disabled={pending !== null}
+        onClick={() => void toggle("resume")}
+      >
+        {pending === "resume"
           ? t("Saving...")
           : scheduled
             ? t("Cancel auto-resume")
@@ -280,11 +289,11 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
               : t("Resume at reset")}
       </InlineButton>
       <InlineButton
-        touchTarget="padded"
-        disabled={pending || (!snoozed && resetPassed)}
+        touchTarget="overlay"
+        disabled={pending !== null || (!snoozed && resetPassed)}
         onClick={() => void toggle("snooze")}
       >
-        {pending ? t("Saving...") : snoozed ? t("Wake now") : t("Snooze until reset")}
+        {pending === "snooze" ? t("Saving...") : snoozed ? t("Wake now") : t("Snooze until reset")}
       </InlineButton>
     </span>
   );

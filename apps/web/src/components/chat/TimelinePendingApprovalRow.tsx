@@ -95,7 +95,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           {canRespond ? (
             <>
-              <span className="inline-flex items-center gap-1 text-warning">
+              <span className="inline-flex items-center gap-1 text-calm-attention">
                 <ShieldIcon aria-hidden className="size-3 shrink-0" />
                 {t("Waiting for approval")}
               </span>
@@ -123,7 +123,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
             </>
           ) : (
             <>
-              <span className="text-warning">
+              <span className="text-calm-attention">
                 {t("The agent's process has ended, so this request can't be answered.")}
               </span>
               {onStopRun ? (
@@ -131,7 +131,11 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
                   <span aria-hidden className="text-muted-foreground">
                     ·
                   </span>
-                  <InlineButton disabled={!canOperateThread} onClick={onStopRun}>
+                  <InlineButton
+                    touchTarget="padded"
+                    disabled={!canOperateThread}
+                    onClick={onStopRun}
+                  >
                     {t("Stop agent")}
                   </InlineButton>
                 </>
@@ -140,7 +144,10 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
           )}
           {approval.fullAccessOverride ? (
             <Popover>
-              <PopoverTrigger openOnHover render={<InlineButton tone="muted" />}>
+              <PopoverTrigger
+                openOnHover
+                render={<InlineButton touchTarget="padded" tone="muted" />}
+              >
                 {t(FULL_ACCESS_OVERRIDE_QUESTION)}
               </PopoverTrigger>
               <PopoverPopup

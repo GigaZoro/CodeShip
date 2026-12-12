@@ -62,7 +62,7 @@ function RecentThreadRow(props: {
     <li>
       <button
         type="button"
-        className="flex w-full min-w-0 items-center gap-3 rounded-md px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="flex w-full min-w-0 items-center gap-3 rounded-md px-2 py-1.5 text-start text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         onClick={() => {
           void navigate({
             to: "/$environmentId/$threadId",
@@ -81,7 +81,7 @@ function RecentThreadRow(props: {
             <ThreadRowStatusContent status={status} iconClassName="size-3" />
           </span>
         )}
-        <span className="w-16 shrink-0 whitespace-nowrap text-right text-muted-foreground text-xs tabular-nums">
+        <span className="w-16 shrink-0 whitespace-nowrap text-end text-muted-foreground text-xs tabular-nums">
           {formatRelativeTimeLabel(
             new Date(threadLastSendAt(thread)).toISOString(),
             Date.parse(`${nowMinute}:00.000Z`),

@@ -144,6 +144,7 @@ function Root({
         className,
       )}
       data-slot="composer-banner"
+      data-notice-scope=""
       data-composer-banner-width={width}
       variant={variant}
       {...props}
@@ -276,7 +277,10 @@ function Body({ className, ...props }: ComponentProps<"div">) {
 
 function Dot({ className, ...props }: ComponentProps<"span">) {
   return (
-    <span className={cn("size-1.5 flex-none rounded-full bg-current", className)} {...props} />
+    <span
+      className={cn("chat-status-dot size-1.5 flex-none rounded-full bg-current", className)}
+      {...props}
+    />
   );
 }
 
