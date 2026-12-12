@@ -13,6 +13,7 @@ import { PreviewError } from "./previewFailure";
 
 // Word limits, measured against the @betteroffice/docx engine, which lays out in its own worker.
 export const WORD_LIMITS = {
+  xmlDepth: 64,
   /** document.xml read and kept, about 700 pages of prose; the engine opens it in about 1 s. */
   bodyBytes: 4 * 1024 * 1024,
   bodyElements: 50_000,
@@ -85,7 +86,7 @@ function wordSections() {
   parser.on("opentag", (tag) => {
     names.push(tag.local);
     namespaceScopes.push(tag.ns);
-    if (names.length > 64) throw new PreviewError({ code: "word-xml-nesting" });
+    if (names.length > WORD_LIMITS.xmlDepth) throw new PreviewError({ code: "word-xml-nesting" });
     const body = names.length === 3 && names[1] === "body";
     if (
       tag.local === "sectPr" &&
@@ -148,6 +149,8 @@ function wordSections() {
   };
 }
 
+type WordBatch = { xml: string; content: string; section: string };
+
 // Keep whole body elements so every prefix and render batch is valid Word XML.
 // Individual tables/paragraphs are bounded too: one giant element must not
 // bypass the budget between yields on the main thread.
@@ -195,7 +198,7 @@ function wordDocuments(
       batchTags++;
       if (tags > WORD_LIMITS.bodyTags || elementTags > WORD_LIMITS.elementTags) throw limit;
     }
-    if (names.length > 64) throw limit;
+    if (names.length > WORD_LIMITS.xmlDepth) throw limit;
   });
   parser.on("closetag", (tag) => {
     if (prefix && tag.local === "p") paragraphText.pop();
@@ -224,22 +227,25 @@ function wordDocuments(
   if (!prefix) throw new PreviewError({ code: "word-no-body" });
   if (boundary > batchStart || batches.length === 0)
     batches.push({ content: xml.slice(batchStart, boundary), end: boundary });
-  const documents: string[] = [];
+  const documents: WordBatch[] = [];
   let length = 0;
   let markup = 0;
   for (const batch of batches) {
-    const section = sections.find((section) => section.body || section.end >= batch.end);
-    const document = prefix + batch.content + (section?.xml ?? "") + suffix;
+    const section = sections.find((section) => section.body || section.end >= batch.end)?.xml ?? "";
     length += batch.content.length;
     markup += batch.content.match(/<(?![!?/])/g)?.length ?? 0;
     if (length > WORD_LIMITS.bodyBytes || markup > WORD_LIMITS.bodyTags) {
       truncated = true;
       break;
     }
-    documents.push(document);
+    documents.push({
+      xml: prefix + batch.content + section + suffix,
+      content: batch.content,
+      section,
+    });
   }
   if (documents.length === 0) throw new PreviewError({ code: "word-section-markup" });
-  return { documents, truncated };
+  return { prefix, documents, suffix, truncated };
 }
 
 function boundedWorksheet(
@@ -841,7 +847,8 @@ function wordXmlCost(xml: string, roles: Set<string> | undefined) {
   const pictures: { start: number; end: number }[] = [];
   let picture: { start: number; depth: number } | null = null;
   parser.on("opentag", (tag) => {
-    if (++depth > 64) throw new PreviewError({ code: "word-limited-xml-nesting" });
+    if (++depth > WORD_LIMITS.xmlDepth)
+      throw new PreviewError({ code: "word-limited-xml-nesting" });
     markup++;
     const attr = (name: string) =>
       Object.values(tag.attributes).find((a) => a.local === name)?.value ?? "";
@@ -974,10 +981,10 @@ async function wordExpansion(
   parts: ReturnType<typeof wordPartTypes>,
   mediaSizes: Map<string, number>,
   auxiliaryCosts: Map<string, { bytes: number; markup: number }>,
-  documents: string[],
+  documents: WordBatch[],
 ) {
   type Cost = { bytes: number; markup: number; media: number; images: Set<string> };
-  const empty = (): Cost => ({ bytes: 0, markup: 0, media: 0, images: new Set() });
+  const encoder = new TextEncoder();
   const nodes = new Map<string, { xml: string; path: string }>();
   const optional = new Set<string>();
   const noteParts = new Map<string, string>();
@@ -1020,12 +1027,21 @@ async function wordExpansion(
   const memo = new Map<string, Cost>();
   let expandedXmlBytes = 0;
   const scan = (xml: string, path: string, chain: Set<string>, pages = 1, expand = true): Cost => {
-    const cost = empty();
+    const cost: Cost = {
+      bytes: encoder.encode(xml).length,
+      markup: 0,
+      media: 0,
+      images: new Set(),
+    };
     const refs = new Map<string, number>();
     const headers = new Set<string>();
     const parser = xmlParser();
     const add = (key: string) => refs.set(key, (refs.get(key) ?? 0) + 1);
+    let depth = 0;
     parser.on("opentag", (tag) => {
+      if (++depth > WORD_LIMITS.xmlDepth)
+        throw new PreviewError({ code: "word-limited-xml-nesting" });
+      cost.markup++;
       const attr = (name: string) =>
         Object.values(tag.attributes).find((a) => a.local === name)?.value ?? "";
       const note = /^(footnote|endnote|comment)Reference$/.exec(tag.local)?.[1];
@@ -1041,6 +1057,9 @@ async function wordExpansion(
         cost.media += mediaSizes.get(target) ?? OFFICE_PREVIEW_MAX_BYTES + 1;
         cost.images.add(target);
       }
+    });
+    parser.on("closetag", () => {
+      depth--;
     });
     parser.write(xml).close();
     for (const header of headers) refs.set(header, pages);
@@ -1060,10 +1079,7 @@ async function wordExpansion(
           cost.bytes = Infinity;
           break;
         }
-        const own = wordXmlCost(node.xml, undefined);
         expanded = scan(node.xml, node.path, new Set([...chain, key]));
-        expanded.bytes += own.bytes;
-        expanded.markup += own.markup;
         memo.set(key, expanded);
       }
       cost.bytes += expanded.bytes * copies;
@@ -1073,7 +1089,7 @@ async function wordExpansion(
     }
     return cost;
   };
-  const costs = new Map<string, Cost>();
+  const costs = new Map<WordBatch, Cost>();
   let bytes = 0;
   let markup = 0;
   let media = 0;
@@ -1089,14 +1105,13 @@ async function wordExpansion(
   for (const document of documents) {
     const pages = Math.max(
       1,
-      document.match(
+      document.xml.match(
         stylePageBreaks ? /<(?:\w+:)?p\b/g : /<(?:\w+:)?(?:br|pageBreakBefore|sectPr)\b/g,
       )?.length ?? 0,
     );
-    const expanded = scan(document, "word/document.xml", new Set(), pages);
-    const body = wordXmlCost(document, undefined);
-    bytes += body.bytes + expanded.bytes;
-    markup += body.markup + expanded.markup;
+    const expanded = scan(document.xml, "word/document.xml", new Set(), pages);
+    bytes += expanded.bytes;
+    markup += expanded.markup;
     media += expanded.media;
     costs.set(document, expanded);
   }
@@ -1114,7 +1129,7 @@ async function wordExpansion(
   for (const path of omitted) archive.remove(path);
   if (truncated)
     for (const document of documents)
-      costs.set(document, scan(document, "word/document.xml", new Set(), 1, false));
+      costs.set(document, scan(document.xml, "word/document.xml", new Set(), 1, false));
   // Remove relationships too: related XML is parsed even when not rendered.
   for (const [owner, refs] of parts.relationships) {
     const ids = new Set([...refs].filter(([, path]) => omitted.has(path)).map(([id]) => id));
@@ -1253,7 +1268,7 @@ export async function boundedArchive(input: Extract<OfficeWorkerRequest, { type:
     if (document) {
       sections!.write(decoder?.decode() ?? "");
       word = wordDocuments(officeXml(content), wordInputTruncated, sections!.finish());
-      archive.file(entry.name, word.documents[0]!);
+      archive.file(entry.name, word.documents[0]!.xml);
     } else if (input.kind === "docx" && !media) {
       let xml = officeXml(content);
       if (entry.name === "[Content_Types].xml" || entry.name.endsWith(".rels"))
@@ -1304,30 +1319,26 @@ export async function boundedArchive(input: Extract<OfficeWorkerRequest, { type:
     // The worker engine parses shared parts once, rather than once per legacy render batch.
     let bytes = auxiliary.bytes;
     let markup = auxiliary.markup;
-    const documents: string[] = [];
+    const documents: WordBatch[] = [];
     for (const document of word.documents) {
-      const rawCost = wordXmlCost(document, undefined);
-      const extra = expansion.costs.get(document)!;
-      const cost = { bytes: rawCost.bytes + extra.bytes, markup: rawCost.markup + extra.markup };
-      const images = extra.media;
-      const batchImages = new Set(extra.images);
+      const cost = expansion.costs.get(document)!;
       if (
         bytes + cost.bytes > WORD_LIMITS.expandedBytes ||
         markup + cost.markup > WORD_LIMITS.expandedMarkup ||
-        mediaBytes + images > OFFICE_PREVIEW_MAX_BYTES
+        mediaBytes + cost.media > OFFICE_PREVIEW_MAX_BYTES
       )
         break;
       bytes += cost.bytes;
       markup += cost.markup;
-      mediaBytes += images;
-      for (const path of batchImages) usedImages.add(path);
+      mediaBytes += cost.media;
+      for (const path of cost.images) usedImages.add(path);
       documents.push(document);
     }
     if (documents.length === 0) throw new PreviewError({ code: "word-limited-expanded-markup" });
     word.truncated ||= wordInputTruncated || documents.length < word.documents.length;
     word.documents = documents;
     for (const path of mediaSizes.keys()) if (!usedImages.has(path)) archive.remove(path);
-    archive.file("word/document.xml", documents[0]!);
+    archive.file("word/document.xml", documents[0]!.xml);
   }
   const workbook = input.kind === "xlsx" ? await boundWorkbook(archive) : undefined;
   return { archive, word, workbook };
@@ -1360,7 +1371,13 @@ export async function prepareOffice(
       .file("word/_rels/document.xml.rels")
       ?.async("string");
     if (relationshipXml) relationships.write(relationshipXml).close();
-    let xml = joinWordBatches(result.word.documents);
+    // Each batch carries its section for standalone layout. Only the last kept one ends the body.
+    const { prefix, documents, suffix } = result.word;
+    let xml =
+      prefix +
+      documents.map(({ content }) => content).join("") +
+      documents.at(-1)!.section +
+      suffix;
     const removed: { start: number; end: number }[] = [];
     const parser = xmlParser();
     let start = -1;
@@ -1393,38 +1410,4 @@ export async function prepareOffice(
       themeFonts: result.workbook.themeFonts,
     },
   };
-}
-
-function joinWordBatches(documents: string[]) {
-  let prefix = "";
-  let suffix = "";
-  let section = "";
-  const bodies: string[] = [];
-  for (const xml of documents) {
-    const parser = xmlParser();
-    let depth = 0;
-    let start = 0;
-    let end = 0;
-    let sectionStart = 0;
-    parser.on("opentag", (tag) => {
-      depth++;
-      if (depth === 2 && tag.local === "body") {
-        start = parser.position;
-        if (!prefix) prefix = xml.slice(0, start);
-      }
-      if (depth === 3 && tag.local === "sectPr")
-        sectionStart = xml.lastIndexOf("<", parser.position - 1);
-    });
-    parser.on("closetag", (tag) => {
-      if (depth === 2 && tag.local === "body") {
-        end = xml.lastIndexOf("<", parser.position - 1);
-        suffix = xml.slice(end);
-      }
-      depth--;
-    });
-    parser.write(xml).close();
-    bodies.push(xml.slice(start, sectionStart || end));
-    section = sectionStart ? xml.slice(sectionStart, end) : "";
-  }
-  return prefix + bodies.join("") + section + suffix;
 }

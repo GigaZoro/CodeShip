@@ -1,5 +1,6 @@
 import JSZip from "jszip";
-import { describe, expect, it } from "vite-plus/test";
+import { SaxesParser } from "saxes";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { prepareOffice } from "./officeArchive";
 
@@ -75,21 +76,29 @@ describe("Word preview limits", () => {
       (_, style) =>
         `<w:style w:type="paragraph" w:styleId="S${style}">${style % 10 ? `<w:basedOn w:val="S${style - 1}"/>` : ""}<w:pPr><w:spacing w:after="${style}"/></w:pPr><w:rPr><w:sz w:val="22"/></w:rPr></w:style>`,
     ).join("")}</w:styles>`;
-    const result = await prepared(
-      await wordFile(
-        Array.from({ length: 6_000 }, (_, index) =>
-          paragraph(
-            `Item ${index}`,
-            `<w:pPr><w:pStyle w:val="S${index % 1_500}"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${(index % 60) + 1}"/></w:numPr></w:pPr>`,
-          ),
-        ).join(""),
-        { styles, numbering },
-      ),
+    const bytes = await wordFile(
+      Array.from({ length: 6_000 }, (_, index) =>
+        paragraph(
+          `Item ${index}`,
+          `<w:pPr><w:pStyle w:val="S${index % 1_500}"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${(index % 60) + 1}"/></w:numPr></w:pPr>`,
+        ),
+      ).join(""),
+      { styles, numbering },
     );
+    using writes = vi.spyOn(SaxesParser.prototype, "write");
+    const result = await prepared(bytes);
     expect(result.truncated).toBe(false);
     expect(await result.part("word/numbering.xml")).toBe(numbering);
     expect(await result.part("word/styles.xml")).toBe(styles);
-    expect(await result.part("word/document.xml")).toContain("Item 5999");
+    const document = await result.part("word/document.xml");
+    expect(document).toContain("Item 5999");
+    expect(document?.match(/<w:sectPr\b/g)).toHaveLength(1);
+    // Bound XML work independently of runner load. This ASCII fixture uses uncompressed ZIP entries.
+    const parsed = writes.mock.calls.reduce(
+      (total, [chunk]) => total + (typeof chunk === "string" ? chunk.length : 0),
+      0,
+    );
+    expect(parsed).toBeLessThan(4 * bytes.byteLength);
   });
 
   it("keeps the lists of a document with picture bullets, with their text bullets", async () => {
