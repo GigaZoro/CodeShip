@@ -1,5 +1,7 @@
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
@@ -26,6 +28,8 @@ import * as SourceControlProvider from "@t3tools/source-control-core/server/Sour
 const DEFAULT_TIMEOUT_MS = 30_000;
 /** Azure DevOps's Entra resource ID, matching `azext_devops`'s `get_token_from_az_login`. */
 const AZURE_DEVOPS_RESOURCE_ID = "499b84ac-1321-427f-aa17-267ca6975798";
+/** Cap multi-tenant verification probes; larger tenant lists stay inconclusive rather than spawning unboundedly. */
+const MAX_TENANT_AUTH_PROBES = 8;
 
 /**
  * Each az run starts Python, about a second of CPU, and reads the token cache every az command on
@@ -476,19 +480,94 @@ export function scopeAzureCliArgs(
 const isGenericAzDevOpsLoginPrompt = (stderr: string): boolean =>
   stderr.toLowerCase().includes("az devops login");
 
-const DEFINITE_AZURE_AUTH_FAILURE =
+const TRANSIENT_AZURE_ERROR =
+  /\b(?:connectionerror|proxyerror|connecttimeout|readtimeout|connecttimeouterror|readtimeouterror|sslerror|chunkedencodingerror|maxretryerror|nameresolutionerror|newconnectionerror|remotedisconnected|gaierror|timeouterror|azureconnectionerror|servicerequesterror|status_nonetwork|status_transienterror|status_serviceunavailable|server_temporarily_unavailable|temporarily_unavailable|server_error|econnrefused|econnreset|econnaborted|etimedout|enetunreach|ehostunreach|eai_again|aadsts(?:90033|50000|50196|90024|90038|900382|900384))\b|requests\.exceptions\.timeout|\b(?:500|502|503|504|429)\s+(?:server|client)\s+error\b|\bhttp\s*(?:status:?\s*)?(?:500|502|503|504|429)\b|\b(?:bad gateway|service unavailable|gateway timeout|too many requests|internal server error|transient error)\b|max retries exceeded with url|failed to establish a new connection|failed to resolve|temporary failure in name resolution|nodename nor servname provided|name or service not known|no address associated with hostname|getaddrinfo failed|unable to connect to proxy|connection (?:refused|reset|aborted|broken|error|timed out)|read timed out|connect timed out|network is unreachable|network is unavailable|host is unreachable|no route to host|no network|no internet|remote end closed connection/i;
+
+const POSITIVE_AZURE_AUTH_FAILURE =
   /\baadsts\d+\b|\b(?:invalid_grant|interaction_required|login_required|consent_required|invalid_client|unauthorized_client|invalid_tenant|bad_token|token_expired)\b|please run ['`"]?az login['`"]?|interactive authentication is needed|does not exist in msal token cache|can't find token from msal cache|no subscription found/i;
 
-const TRANSIENT_AZURE_TOKEN_REFRESH_FAILURE =
-  /\b(?:connectionerror|proxyerror|connecttimeout|readtimeout|connecttimeouterror|readtimeouterror|sslerror|chunkedencodingerror|maxretryerror|nameresolutionerror|newconnectionerror|remotedisconnected|gaierror|timeouterror|azureconnectionerror|servicerequesterror|status_nonetwork|status_transienterror|status_serviceunavailable|server_temporarily_unavailable|temporarily_unavailable|econnrefused|econnreset|econnaborted|etimedout|enetunreach|ehostunreach|eai_again)\b|requests\.exceptions\.timeout|max retries exceeded with url|failed to establish a new connection|failed to resolve|temporary failure in name resolution|nodename nor servname provided|name or service not known|no address associated with hostname|getaddrinfo failed|unable to connect to proxy|connection (?:refused|reset|aborted|broken|error|timed out)|read timed out|connect timed out|network is unreachable|network is unavailable|host is unreachable|no route to host|no network|no internet|remote end closed connection|502 bad gateway|503 service unavailable|504 gateway timeout/i;
+const POSITIVE_AZURE_ORG_AUTH_REJECTION =
+  /\b(?:unauthorized|forbidden|tf400813)\b|\b(?:401|403)\s+client\s+error\b|\bhttp\s*(?:status:?\s*)?(?:401|403)\b|\bstatus(?:\s+code)?:?\s*(?:401|403)\b/i;
 
 /**
- * `azext_devops` catches `BaseException` around MSAL token refresh and emits its generic login
- * prompt even when a signed-in user is merely offline; distinguish transport errors from real
- * sign-out or revoked-token rejections.
+ * `azext_devops` catches `BaseException` around MSAL refresh and org validation and falls back to
+ * its generic login prompt. Require positive auth evidence before classifying as signed out so
+ * offline windows, gateway 5xxs, Entra outages, and inconclusive probes stay transient.
  */
-const isTransientAzureTokenRefreshFailure = (stderr: string): boolean =>
-  !DEFINITE_AZURE_AUTH_FAILURE.test(stderr) && TRANSIENT_AZURE_TOKEN_REFRESH_FAILURE.test(stderr);
+const isPositiveTokenAuthFailure = (stderr: string): boolean =>
+  !TRANSIENT_AZURE_ERROR.test(stderr) && POSITIVE_AZURE_AUTH_FAILURE.test(stderr);
+
+const isPositiveOrgAuthRejection = (stderr: string): boolean =>
+  !TRANSIENT_AZURE_ERROR.test(stderr) &&
+  (POSITIVE_AZURE_ORG_AUTH_REJECTION.test(stderr) || POSITIVE_AZURE_AUTH_FAILURE.test(stderr));
+
+const RawAzureAccountListSchema = Schema.Array(
+  Schema.Struct({
+    tenantId: Schema.optional(Schema.NullOr(Schema.String)),
+    isDefault: Schema.optional(Schema.NullOr(Schema.Boolean)),
+    cloudName: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+const decodeAzureAccountList = Schema.decodeUnknownResult(
+  Schema.fromJsonString(RawAzureAccountListSchema),
+);
+
+function normalizeOrganizationUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("@")) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "https:" || url.search || url.hash) return null;
+    return url.href.replace(/\/+$/u, "");
+  } catch {
+    return null;
+  }
+}
+
+function organizationFromArgs(args: ReadonlyArray<string>): string | null {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "--organization" || arg === "--org") {
+      const value = args[index + 1];
+      return value === undefined ? null : normalizeOrganizationUrl(value);
+    }
+    const match = /^(?:--organization|--org)=(.+)$/u.exec(arg);
+    if (match?.[1]) return normalizeOrganizationUrl(match[1]);
+  }
+  return null;
+}
+
+/** Unique active-cloud tenant probes in `azext_devops` order: default (`null`) first, then explicit tenant IDs. */
+function orderedActiveCloudTenantProbes(
+  accounts: Schema.Schema.Type<typeof RawAzureAccountListSchema>,
+): ReadonlyArray<string | null> {
+  const activeCloud = accounts.find((account) => account.isDefault === true)?.cloudName ?? null;
+  const scoped =
+    activeCloud === null
+      ? accounts
+      : accounts.filter((account) => !account.cloudName || account.cloudName === activeCloud);
+  let defaultTenant: string | null = null;
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const account of scoped) {
+    const tenantId = account.tenantId?.trim();
+    if (!tenantId || /^@|[\p{Cc}\s]/u.test(tenantId)) continue;
+    if (account.isDefault === true && defaultTenant === null) defaultTenant = tenantId;
+    if (!seen.has(tenantId)) {
+      seen.add(tenantId);
+      ordered.push(tenantId);
+    }
+  }
+  if (defaultTenant !== null) {
+    // Check default tenant without `--tenant` so managed-identity/Cloud Shell logins work too.
+    return [null, ...ordered.filter((tenant) => tenant !== defaultTenant)];
+  }
+  return ordered.length === 0 ? [null] : ordered;
+}
+
+type GenericLoginVerification =
+  | { readonly kind: "unauthenticated" }
+  | { readonly kind: "transient"; readonly cause?: VcsError };
 
 const classifyAzFailure = (stderr: string): VcsProcessExitFailureKind | null => {
   const normalized = stderr.toLowerCase();
@@ -549,70 +628,249 @@ export const make = Effect.gen(function* () {
   const { process } = yield* SourceControlHost.SourceControlHost;
   const invocation = yield* azureCliInvocation();
 
-  const isOfflineTokenRefresh = (cwd: string, timeoutMs: number): Effect.Effect<boolean> =>
+  const runAzProbe = (
+    operation: string,
+    cwd: string,
+    probeArgs: ReadonlyArray<string>,
+    timeoutMs: number,
+  ) =>
+    process.run({
+      operation,
+      command: invocation.command,
+      args: [...invocation.args, ...probeArgs],
+      concurrency: AZ_PROCESS_CONCURRENCY,
+      cwd,
+      ...(invocation.env === undefined ? {} : { env: invocation.env }),
+      allowNonZeroExit: true,
+      timeoutMs,
+      maxOutputBytes: 64 * 1024,
+    });
+
+  const resolveCheckoutRemoteUrl = (cwd: string, timeoutMs: number): Effect.Effect<string | null> =>
     process
       .run({
-        operation: "AzureDevOpsCli.verifyTokenRefresh",
-        command: invocation.command,
-        args: [
-          ...invocation.args,
+        operation: "AzureDevOpsCli.resolveScope",
+        command: "git",
+        args: ["remote", "-v"],
+        cwd,
+        env: {
+          GIT_DIR: undefined,
+          GIT_WORK_TREE: undefined,
+          GIT_COMMON_DIR: undefined,
+          GIT_INDEX_FILE: undefined,
+          GIT_OBJECT_DIRECTORY: undefined,
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+        },
+        timeoutMs,
+        maxOutputBytes: 64 * 1024,
+        allowNonZeroExit: true,
+      })
+      .pipe(
+        Effect.map((remotes) =>
+          remotes.exitCode === 0 && !remotes.stdoutTruncated && !remotes.stdoutInvalidUtf8
+            ? primaryRemoteUrl(remotes.stdout)
+            : null,
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+
+  const pendingVerifications = new Map<
+    string,
+    Deferred.Deferred<GenericLoginVerification | null>
+  >();
+
+  const probeGenericLoginPrompt = Effect.fn("AzureDevOpsCli.verifyGenericLoginPrompt")(function* (
+    cwd: string,
+    organization: string | null,
+    timeoutMs: number,
+  ): Effect.fn.Return<GenericLoginVerification> {
+    const listed = yield* Effect.result(
+      runAzProbe(
+        "AzureDevOpsCli.verifyAccounts",
+        cwd,
+        [
           "account",
-          "get-access-token",
-          "--resource",
-          AZURE_DEVOPS_RESOURCE_ID,
+          "list",
+          "--all",
+          "--query",
+          "[].{tenantId:tenantId,isDefault:isDefault,cloudName:cloudName}",
+          "--only-show-errors",
+          "--output",
+          "json",
+        ],
+        timeoutMs,
+      ),
+    );
+    if (Result.isFailure(listed)) {
+      return { kind: "transient", cause: listed.failure };
+    }
+    if (listed.success.exitCode !== 0) {
+      return isPositiveTokenAuthFailure(listed.success.stderr)
+        ? { kind: "unauthenticated" }
+        : { kind: "transient" };
+    }
+    if (listed.success.stdoutTruncated || listed.success.stdoutInvalidUtf8) {
+      return { kind: "transient" };
+    }
+    const decoded = decodeAzureAccountList(listed.success.stdout.trim());
+    if (!Result.isSuccess(decoded)) {
+      return { kind: "transient" };
+    }
+    if (decoded.success.length === 0) {
+      return { kind: "unauthenticated" };
+    }
+
+    const tenantProbes = orderedActiveCloudTenantProbes(decoded.success);
+    if (tenantProbes.length > MAX_TENANT_AUTH_PROBES) {
+      return { kind: "transient" };
+    }
+    const validTenants: Array<string | null> = [];
+    for (const tenantId of tenantProbes) {
+      const probed = yield* Effect.result(
+        runAzProbe(
+          "AzureDevOpsCli.verifyTokenRefresh",
+          cwd,
+          [
+            "account",
+            "get-access-token",
+            "--resource",
+            AZURE_DEVOPS_RESOURCE_ID,
+            ...(tenantId === null ? [] : [`--tenant=${tenantId}`]),
+            "--only-show-errors",
+            "--output",
+            "none",
+          ],
+          timeoutMs,
+        ),
+      );
+      if (Result.isFailure(probed)) {
+        return { kind: "transient", cause: probed.failure };
+      }
+      if (probed.success.exitCode === 0) {
+        validTenants.push(tenantId);
+        continue;
+      }
+      if (!isPositiveTokenAuthFailure(probed.success.stderr)) {
+        return { kind: "transient" };
+      }
+    }
+
+    if (validTenants.length === 0) {
+      return { kind: "unauthenticated" };
+    }
+
+    // At least one tenant holds a valid token; verify whether the organization is reachable and
+    // positively rejecting auth (multi-tenant `validate_token_for_instance` fails offline too).
+    if (organization === null) {
+      return { kind: "transient" };
+    }
+    const defaultTenantValid = validTenants.includes(null);
+    const hasNonDefaultValidTenant = validTenants.some((tenantId) => tenantId !== null);
+    const orgProbe = yield* Effect.result(
+      runAzProbe(
+        "AzureDevOpsCli.verifyOrganizationAuth",
+        cwd,
+        [
+          "rest",
+          "--method",
+          "get",
+          "--url",
+          `${organization}/_apis/projects?%24top=1&api-version=7.1`,
+          ...(defaultTenantValid
+            ? ["--resource", AZURE_DEVOPS_RESOURCE_ID]
+            : ["--skip-authorization-header"]),
+          "--headers",
+          "X-TFS-FedAuthRedirect=Suppress",
           "--only-show-errors",
           "--output",
           "none",
         ],
-        concurrency: AZ_PROCESS_CONCURRENCY,
-        cwd,
-        ...(invocation.env === undefined ? {} : { env: invocation.env }),
-        allowNonZeroExit: true,
         timeoutMs,
-        maxOutputBytes: 64 * 1024,
-      })
-      .pipe(
-        Effect.map(
-          (result) => result.exitCode !== 0 && isTransientAzureTokenRefreshFailure(result.stderr),
+      ),
+    );
+    if (Result.isFailure(orgProbe)) {
+      return { kind: "transient", cause: orgProbe.failure };
+    }
+    if (orgProbe.success.exitCode === 0 || !isPositiveOrgAuthRejection(orgProbe.success.stderr)) {
+      return { kind: "transient" };
+    }
+    if (!hasNonDefaultValidTenant) {
+      return { kind: "unauthenticated" };
+    }
+
+    // `az rest` only attaches the default tenant's token; confirm whether `az devops` still
+    // rejects every active-cloud tenant against the now-verified reachable organization.
+    const devopsProbe = yield* Effect.result(
+      runAzProbe(
+        "AzureDevOpsCli.verifyOrganizationTenants",
+        cwd,
+        [
+          "devops",
+          "project",
+          "list",
+          "--organization",
+          organization,
+          "--top",
+          "1",
+          "--detect",
+          "false",
+          "--only-show-errors",
+          "--output",
+          "none",
+        ],
+        timeoutMs,
+      ),
+    );
+    if (Result.isFailure(devopsProbe)) {
+      return { kind: "transient", cause: devopsProbe.failure };
+    }
+    if (devopsProbe.success.exitCode === 0) {
+      return { kind: "transient" };
+    }
+    return isGenericAzDevOpsLoginPrompt(devopsProbe.success.stderr) ||
+      isPositiveOrgAuthRejection(devopsProbe.success.stderr)
+      ? { kind: "unauthenticated" }
+      : { kind: "transient" };
+  });
+
+  const verifyGenericLoginPrompt = (
+    cwd: string,
+    organization: string | null,
+    timeoutMs: number,
+  ): Effect.Effect<GenericLoginVerification> =>
+    Effect.suspend(() => {
+      const key = organization?.toLowerCase() ?? "";
+      const existing = pendingVerifications.get(key);
+      if (existing !== undefined) {
+        return Deferred.await(existing).pipe(
+          Effect.filterOrElse(
+            (result): result is GenericLoginVerification => result !== null,
+            () => verifyGenericLoginPrompt(cwd, organization, timeoutMs),
+          ),
+        );
+      }
+      const pending = Deferred.makeUnsafe<GenericLoginVerification | null>();
+      pendingVerifications.set(key, pending);
+      return probeGenericLoginPrompt(cwd, organization, timeoutMs).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (pendingVerifications.get(key) === pending) pendingVerifications.delete(key);
+            Deferred.doneUnsafe(pending, Exit.succeed(Exit.isSuccess(exit) ? exit.value : null));
+          }),
         ),
-        Effect.catch((error) => Effect.succeed(error._tag === "VcsProcessTimeoutError")),
       );
+    });
 
   const execute: AzureDevOpsCli["Service"]["execute"] = Effect.fn("AzureDevOpsCli.execute")(
     function* (input) {
       let args = input.args;
       const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+      let resolvedRemoteUrl: string | null = input.remoteUrl ?? null;
       if (detectsScope(args)) {
         // Windows az running in WSL cannot inspect the server's Linux checkout.
-        const remoteUrl =
-          input.remoteUrl ??
-          (yield* process
-            .run({
-              operation: "AzureDevOpsCli.resolveScope",
-              command: "git",
-              args: ["remote", "-v"],
-              cwd: input.cwd,
-              env: {
-                GIT_DIR: undefined,
-                GIT_WORK_TREE: undefined,
-                GIT_COMMON_DIR: undefined,
-                GIT_INDEX_FILE: undefined,
-                GIT_OBJECT_DIRECTORY: undefined,
-                GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
-              },
-              timeoutMs,
-              maxOutputBytes: 64 * 1024,
-              allowNonZeroExit: true,
-            })
-            .pipe(
-              Effect.map((remotes) =>
-                remotes.exitCode === 0 && !remotes.stdoutTruncated && !remotes.stdoutInvalidUtf8
-                  ? primaryRemoteUrl(remotes.stdout)
-                  : null,
-              ),
-              Effect.orElseSucceed(() => null),
-            ));
-        if (remoteUrl !== null) args = scopeAzureCliArgs(args, remoteUrl);
+        resolvedRemoteUrl =
+          resolvedRemoteUrl ?? (yield* resolveCheckoutRemoteUrl(input.cwd, timeoutMs));
+        if (resolvedRemoteUrl !== null) args = scopeAzureCliArgs(args, resolvedRemoteUrl);
       }
       const context = {
         operation: "execute" as const,
@@ -645,24 +903,37 @@ export const make = Effect.gen(function* () {
               error._tag === "VcsProcessExitError" &&
               error.failureKind === "authentication" &&
               sawGenericLoginPrompt &&
-              args[0] !== "account"
+              args[0] !== "account" &&
+              args[0] !== "rest"
             ) {
-              return isOfflineTokenRefresh(input.cwd, timeoutMs).pipe(
-                Effect.flatMap((offline) =>
-                  Effect.fail(
-                    offline
-                      ? new AzureDevOpsCommandFailedError({
-                          ...context,
-                          cause: new VcsProcessExitError({
-                            ...error,
-                            failureKind: "command-failed",
-                            detail: "Azure CLI could not refresh its access token while offline.",
-                          }),
-                        })
-                      : AzureDevOpsCommandFailedError.fromVcsError(context, error),
-                  ),
-                ),
-              );
+              return Effect.gen(function* () {
+                const organizationFromArg = organizationFromArgs(args);
+                const remoteUrl =
+                  organizationFromArg !== null
+                    ? null
+                    : (resolvedRemoteUrl ??
+                      (yield* resolveCheckoutRemoteUrl(input.cwd, timeoutMs)));
+                const organization =
+                  organizationFromArg ??
+                  (remoteUrl === null
+                    ? null
+                    : normalizeOrganizationUrl(scopeFromRemoteUrl(remoteUrl)?.organization ?? ""));
+                const verdict = yield* verifyGenericLoginPrompt(input.cwd, organization, timeoutMs);
+                if (verdict.kind === "transient") {
+                  return yield* new AzureDevOpsCommandFailedError({
+                    ...context,
+                    cause:
+                      verdict.cause ??
+                      new VcsProcessExitError({
+                        ...error,
+                        failureKind: "command-failed",
+                        detail:
+                          "Azure CLI could not verify authentication while offline or unreachable.",
+                      }),
+                  });
+                }
+                return yield* AzureDevOpsCommandFailedError.fromVcsError(context, error);
+              });
             }
             return Effect.fail(AzureDevOpsCommandFailedError.fromVcsError(context, error));
           }),

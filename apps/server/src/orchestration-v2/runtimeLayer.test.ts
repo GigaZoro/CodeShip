@@ -6786,7 +6786,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   // regression: AB#11416 — offline MSAL token refresh emitted azext_devops's generic login prompt and dropped active ADO PR watches
-  it.effect.each(["offline", "signed-out", "revoked"] as const)(
+  it.effect.each([
+    "offline",
+    "multi-tenant-offline",
+    "multi-tenant-org-offline",
+    "gateway-outage",
+    "signed-out",
+    "revoked",
+    "org-rejected",
+  ] as const)(
     "preserves Azure DevOps PR watches across offline token refresh and stops when truly unauthenticated (%s)",
     (mode) =>
       Effect.gen(function* () {
@@ -6854,12 +6862,26 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         let prShowCalls = 0;
         const genericLoginPrompt =
           "Before you can run Azure DevOps commands, you need to run the login command(az login if using AAD/MSA identity else az devops login if using PAT token) to setup credentials.  Please see https://aka.ms/azure-devops-cli-auth for more information.";
-        const probeStderr =
-          mode === "offline"
-            ? "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='login.microsoftonline.com', port=443): Max retries exceeded with url: /tenant/oauth2/v2.0/token (Caused by NameResolutionError(\"Failed to resolve 'login.microsoftonline.com' ([Errno 8] nodename nor servname provided, or not known)\"))"
-            : mode === "signed-out"
-              ? "Please run 'az login' to setup account.\n"
-              : "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n";
+        const isTransientMode =
+          mode === "offline" ||
+          mode === "multi-tenant-offline" ||
+          mode === "multi-tenant-org-offline" ||
+          mode === "gateway-outage";
+        const isMultiTenantMode =
+          mode === "multi-tenant-offline" ||
+          mode === "multi-tenant-org-offline" ||
+          mode === "org-rejected";
+        const accountsJson =
+          mode === "signed-out"
+            ? "[]"
+            : JSON.stringify(
+                isMultiTenantMode
+                  ? [
+                      { tenantId: "tenant-1", isDefault: true, cloudName: "AzureCloud" },
+                      { tenantId: "tenant-2", isDefault: false, cloudName: "AzureCloud" },
+                    ]
+                  : [{ tenantId: "tenant-1", isDefault: true, cloudName: "AzureCloud" }],
+              );
         const okOutput = (stdout: string) =>
           Effect.succeed({
             stdout,
@@ -6890,8 +6912,51 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 "origin\thttps://dev.azure.com/DiamondDogTrade/SimpleTrading/_git/PolyBot (fetch)\n",
               );
             }
+            if (input.args[0] === "account" && input.args[1] === "list") {
+              return okOutput(accountsJson);
+            }
             if (input.args[0] === "account" && input.args[1] === "get-access-token") {
-              return failOutput(probeStderr);
+              const isSecondaryTenant = input.args.includes("--tenant=tenant-2");
+              if (mode === "offline") {
+                return failOutput(
+                  "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='login.microsoftonline.com', port=443): Max retries exceeded with url: /tenant/oauth2/v2.0/token (Caused by NameResolutionError(\"Failed to resolve 'login.microsoftonline.com' ([Errno 8] nodename nor servname provided, or not known)\"))",
+                );
+              }
+              if (mode === "gateway-outage") {
+                return failOutput(
+                  "503 Server Error: Service Unavailable for url: https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
+                );
+              }
+              if (mode === "multi-tenant-offline") {
+                return isSecondaryTenant
+                  ? failOutput("NameResolutionError: Failed to resolve 'login.microsoftonline.com'")
+                  : okOutput("");
+              }
+              if (mode === "multi-tenant-org-offline") {
+                return okOutput("");
+              }
+              if (mode === "org-rejected") {
+                return isSecondaryTenant
+                  ? failOutput(
+                      "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n",
+                    )
+                  : okOutput("");
+              }
+              return failOutput(
+                mode === "signed-out"
+                  ? "Please run 'az login' to setup account.\n"
+                  : "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n",
+              );
+            }
+            if (input.args[0] === "rest") {
+              if (mode === "org-rejected") {
+                return failOutput(
+                  'Unauthorized({"message":"TF400813: The user is not authorized to access this resource."})',
+                );
+              }
+              return failOutput(
+                "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='dev.azure.com', port=443): Max retries exceeded",
+              );
             }
             if (failing) {
               return failOutput(genericLoginPrompt);
@@ -7038,7 +7103,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         }
 
         const thread = yield* orchestrator.getThreadShell(threadId);
-        if (mode !== "offline") {
+        if (!isTransientMode) {
           assert.isUndefined(thread?.pullRequests?.[0]?.watch);
           const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
           const stopped = messages.filter((message) => message.notification !== undefined);

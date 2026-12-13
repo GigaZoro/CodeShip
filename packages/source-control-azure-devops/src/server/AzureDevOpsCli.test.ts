@@ -1,6 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, afterEach, describe, expect, vi } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
@@ -8,25 +10,19 @@ import * as Schema from "effect/Schema";
 import { ChildProcessSpawner } from "effect/process";
 import {
   VcsProcessExitError,
+  VcsProcessOutputReadError,
   VcsProcessSpawnError,
   VcsProcessTimeoutError,
 } from "@t3tools/contracts/vcs";
 
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import { processOutput } from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { AzureCliInstallLocation, type AzureCliInstall } from "./azureCliLauncher.ts";
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import { primaryRemoteUrl, scopeAzureCliArgs } from "./AzureDevOpsCli.ts";
-
-const processOutput = (stdout: string): SourceControlHost.SourceControlProcessOutput => ({
-  exitCode: ChildProcessSpawner.ExitCode(0),
-  stdout,
-  stderr: "",
-  stdoutTruncated: false,
-  stderrTruncated: false,
-});
 
 const mockRun = vi.fn<SourceControlHost.SourceControlHost["Service"]["process"]["run"]>();
 
@@ -410,6 +406,18 @@ describe("AzureDevOpsCli.layer", () => {
 
   const genericLoginPrompt =
     "Before you can run Azure DevOps commands, you need to run the login command(az login if using AAD/MSA identity else az devops login if using PAT token) to setup credentials.  Please see https://aka.ms/azure-devops-cli-auth for more information.";
+  const singleTenantAccounts = processOutput(
+    JSON.stringify([{ tenantId: "tenant-1", isDefault: true, cloudName: "AzureCloud" }]),
+  );
+  const multiTenantAccounts = processOutput(
+    JSON.stringify([
+      { tenantId: "tenant-1", isDefault: true, cloudName: "AzureCloud" },
+      { tenantId: "tenant-2", isDefault: false, cloudName: "AzureCloud" },
+    ]),
+  );
+  const failedOutput = (stderr: string) =>
+    processOutput("", { exitCode: ChildProcessSpawner.ExitCode(1), stderr });
+  const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 
   const failAzExit = (
     input: SourceControlHost.SourceControlProcessInput,
@@ -432,78 +440,68 @@ describe("AzureDevOpsCli.layer", () => {
   it.effect.each([
     {
       name: "DNS resolution failure",
-      probe: () =>
-        Effect.succeed({
-          exitCode: ChildProcessSpawner.ExitCode(1),
-          stdout: "",
-          stderr:
-            "The command failed with an unexpected error. Here is the traceback:\n" +
-            "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='login.microsoftonline.com', port=443): " +
-            "Max retries exceeded with url: /tenant/oauth2/v2.0/token (Caused by NameResolutionError(" +
-            "\"HTTPSConnection(host='login.microsoftonline.com', port=443): Failed to resolve 'login.microsoftonline.com' " +
-            '([Errno 8] nodename nor servname provided, or not known)"))',
-          stdoutTruncated: false,
-          stderrTruncated: false,
-        }),
+      stderr:
+        "The command failed with an unexpected error. Here is the traceback:\n" +
+        "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='login.microsoftonline.com', port=443): " +
+        "Max retries exceeded with url: /tenant/oauth2/v2.0/token (Caused by NameResolutionError(" +
+        "\"HTTPSConnection(host='login.microsoftonline.com', port=443): Failed to resolve 'login.microsoftonline.com' " +
+        '([Errno 8] nodename nor servname provided, or not known)"))',
     },
     {
       name: "proxy connection refused",
-      probe: () =>
-        Effect.succeed({
-          exitCode: ChildProcessSpawner.ExitCode(1),
-          stdout: "",
-          stderr:
-            "requests.exceptions.ProxyError: HTTPSConnectionPool(host='login.microsoftonline.com', port=443): " +
-            "Max retries exceeded with url: /tenant/v2.0/.well-known/openid-configuration " +
-            "(Caused by ProxyError('Unable to connect to proxy', NewConnectionError('[Errno 61] Connection refused')))",
-          stdoutTruncated: false,
-          stderrTruncated: false,
-        }),
+      stderr:
+        "requests.exceptions.ProxyError: HTTPSConnectionPool(host='login.microsoftonline.com', port=443): " +
+        "Max retries exceeded with url: /tenant/v2.0/.well-known/openid-configuration " +
+        "(Caused by ProxyError('Unable to connect to proxy', NewConnectionError('[Errno 61] Connection refused')))",
     },
     {
       name: "Windows DNS lookup failure",
-      probe: () =>
-        Effect.succeed({
-          exitCode: ChildProcessSpawner.ExitCode(1),
-          stdout: "",
-          stderr:
-            "NewConnectionError: Failed to establish a new connection: [Errno 11001] getaddrinfo failed",
-          stdoutTruncated: false,
-          stderrTruncated: false,
-        }),
+      stderr:
+        "NewConnectionError: Failed to establish a new connection: [Errno 11001] getaddrinfo failed",
     },
     {
       name: "Windows WAM broker offline status",
-      probe: () =>
-        Effect.succeed({
-          exitCode: ChildProcessSpawner.ExitCode(1),
-          stdout: "",
-          stderr:
-            "ERROR: No network available. Status: ResponseStatus.Status_NoNetwork, Error code: 0, Tag: 12345\n" +
-            "Run the command below to authenticate interactively; additional arguments may be added as needed:\n" +
-            "az logout\naz login",
-          stdoutTruncated: false,
-          stderrTruncated: false,
-        }),
+      stderr:
+        "ERROR: No network available. Status: ResponseStatus.Status_NoNetwork, Error code: 0, Tag: 12345\n" +
+        "Run the command below to authenticate interactively; additional arguments may be added as needed:\n" +
+        "az logout\naz login",
     },
     {
-      name: "token refresh probe timeout",
-      probe: (input: SourceControlHost.SourceControlProcessInput) =>
-        Effect.fail(
-          new VcsProcessTimeoutError({
-            operation: input.operation,
-            command: input.command,
-            cwd: input.cwd,
-            argumentCount: input.args.length,
-            timeoutMs: 30_000,
-          }),
-        ),
+      name: "Requests 502 Bad Gateway",
+      stderr:
+        "502 Server Error: Bad Gateway for url: https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
     },
-  ])("treats an offline MSAL token refresh ($name) as a transient command failure", ({ probe }) =>
+    {
+      name: "Requests 503 Service Unavailable",
+      stderr:
+        "503 Server Error: Service Unavailable for url: https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
+    },
+    {
+      name: "Requests 504 Gateway Timeout",
+      stderr:
+        "504 Server Error: Gateway Timeout for url: https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
+    },
+    {
+      name: "Requests 429 Too Many Requests",
+      stderr:
+        "429 Client Error: Too Many Requests for url: https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
+    },
+    {
+      name: "Entra transient outage AADSTS90033",
+      stderr:
+        "ERROR: AADSTS90033: A transient error has occurred. Please try again.\n" +
+        "Run the command below to authenticate interactively:\naz logout\naz login",
+    },
+    {
+      name: "inconclusive stderr without positive auth evidence",
+      stderr: "ERROR: Unexpected internal failure while loading SSL certificates.",
+    },
+  ])("treats transient or inconclusive token refresh ($name) as command failure", ({ stderr }) =>
     Effect.gen(function* () {
       mockRun
         .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
-        .mockImplementationOnce((input) => probe(input));
+        .mockReturnValueOnce(Effect.succeed(singleTenantAccounts))
+        .mockReturnValueOnce(Effect.succeed(failedOutput(stderr)));
 
       const az = yield* AzureDevOpsCli.AzureDevOpsCli;
       const error = yield* az
@@ -511,8 +509,18 @@ describe("AzureDevOpsCli.layer", () => {
         .pipe(Effect.flip);
 
       assert.instanceOf(error, AzureDevOpsCli.AzureDevOpsCommandFailedError);
-      assert.strictEqual(mockRun.mock.calls.length, 2);
-      const probeCall = mockRun.mock.calls[1]?.[0];
+      assert.strictEqual(mockRun.mock.calls.length, 3);
+      assert.deepStrictEqual(mockRun.mock.calls[1]?.[0].args, [
+        "account",
+        "list",
+        "--all",
+        "--query",
+        "[].{tenantId:tenantId,isDefault:isDefault,cloudName:cloudName}",
+        "--only-show-errors",
+        "--output",
+        "json",
+      ]);
+      const probeCall = mockRun.mock.calls[2]?.[0];
       assert.deepStrictEqual(probeCall?.args, [
         "account",
         "get-access-token",
@@ -524,7 +532,6 @@ describe("AzureDevOpsCli.layer", () => {
       ]);
       assert.strictEqual(probeCall?.allowNonZeroExit, true);
       assert.deepStrictEqual(probeCall?.concurrency, AzureDevOpsCli.AZ_PROCESS_CONCURRENCY);
-      const isVcsProcessExitError = Schema.is(VcsProcessExitError);
       assert.isTrue(isVcsProcessExitError(error.cause));
       if (isVcsProcessExitError(error.cause)) {
         assert.strictEqual(error.cause.failureKind, "command-failed");
@@ -534,64 +541,365 @@ describe("AzureDevOpsCli.layer", () => {
 
   it.effect.each([
     {
-      name: "genuinely signed out",
-      exitCode: 1,
-      stderr: "Please run 'az login' to setup account.\n",
+      name: "timeout during token probe",
+      phase: "token" as const,
+      makeError: (input: SourceControlHost.SourceControlProcessInput) =>
+        new VcsProcessTimeoutError({
+          operation: input.operation,
+          command: input.command,
+          cwd: input.cwd,
+          argumentCount: input.args.length,
+          timeoutMs: 30_000,
+        }),
     },
     {
-      name: "expired refresh token (AADSTS700082 / invalid_grant)",
-      exitCode: 1,
-      stderr:
-        "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n" +
-        "Run the command below to authenticate interactively:\naz logout\naz login\n",
+      name: "output read failure during token probe",
+      phase: "token" as const,
+      makeError: (input: SourceControlHost.SourceControlProcessInput) =>
+        new VcsProcessOutputReadError({
+          operation: input.operation,
+          command: input.command,
+          cwd: input.cwd,
+          argumentCount: input.args.length,
+          stream: "stderr",
+          cause: new Error("stream broken"),
+        }),
     },
     {
-      name: "MFA / conditional access required",
-      exitCode: 1,
-      stderr:
-        "ERROR: AADSTS50076: Due to a configuration change made by your administrator, you must use multi-factor authentication (interaction_required).\n",
+      name: "output read failure during account list probe",
+      phase: "accounts" as const,
+      makeError: (input: SourceControlHost.SourceControlProcessInput) =>
+        new VcsProcessOutputReadError({
+          operation: input.operation,
+          command: input.command,
+          cwd: input.cwd,
+          argumentCount: input.args.length,
+          stream: "stdout",
+          cause: new Error("stream broken"),
+        }),
     },
-    {
-      name: "user missing from MSAL cache",
-      exitCode: 1,
-      stderr: "User 'alice@example.com' does not exist in MSAL token cache. Run `az login`.\n",
-    },
-    {
-      name: "empty MSAL cache",
-      exitCode: 1,
-      stderr:
-        "ERROR: Can't find token from MSAL cache.\nTo re-authenticate, please run:\naz login\n",
-    },
-    {
-      name: "valid default-tenant token while azext_devops still refuses org auth",
-      exitCode: 0,
-      stderr: "",
-    },
-  ])("keeps authentication classification when token probe shows $name", ({ exitCode, stderr }) =>
+  ])("preserves typed probe failures ($name) as command failure causes", ({ phase, makeError }) =>
     Effect.gen(function* () {
-      mockRun
-        .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
-        .mockReturnValueOnce(
-          Effect.succeed({
-            exitCode: ChildProcessSpawner.ExitCode(exitCode),
-            stdout: "",
-            stderr,
-            stdoutTruncated: false,
-            stderrTruncated: false,
-          }),
-        );
+      let probeError: VcsProcessTimeoutError | VcsProcessOutputReadError | undefined;
+      mockRun.mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt));
+      if (phase === "accounts") {
+        mockRun.mockImplementationOnce((input) => {
+          probeError = makeError(input);
+          return Effect.fail(probeError);
+        });
+      } else {
+        mockRun
+          .mockReturnValueOnce(Effect.succeed(singleTenantAccounts))
+          .mockImplementationOnce((input) => {
+            probeError = makeError(input);
+            return Effect.fail(probeError);
+          });
+      }
 
       const az = yield* AzureDevOpsCli.AzureDevOpsCli;
       const error = yield* az
         .execute({ cwd: "/repo", args: ["repos", "pr", "show", "--id", "115"] })
         .pipe(Effect.flip);
 
-      assert.instanceOf(error, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
-      assert.strictEqual(mockRun.mock.calls.length, 2);
+      assert.instanceOf(error, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+      assert.strictEqual(error.cause, probeError);
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("does not probe token refresh for az account commands or direct 401 failures", () =>
+  it.effect(
+    "probes non-default tenants and organization reachability before calling multi-tenant failures unauthenticated",
+    () =>
+      Effect.gen(function* () {
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        const orgArgs = [
+          "repos",
+          "pr",
+          "show",
+          "--id",
+          "115",
+          "--organization",
+          "https://dev.azure.com/acme",
+        ];
+
+        // Default tenant cached valid, org tenant offline during refresh -> transient.
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput("NameResolutionError: Failed to resolve 'login.microsoftonline.com'"),
+            ),
+          );
+        const secondTenantOffline = yield* az
+          .execute({ cwd: "/repo", args: orgArgs })
+          .pipe(Effect.flip);
+        assert.instanceOf(secondTenantOffline, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+        assert.include(mockRun.mock.calls[3]?.[0].args ?? [], "--tenant=tenant-2");
+
+        // Both tenants cached valid, org probe offline -> transient.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput(
+                "503 Server Error: Service Unavailable for url: https://dev.azure.com/acme/_apis/projects",
+              ),
+            ),
+          );
+        const orgOffline = yield* az.execute({ cwd: "/repo", args: orgArgs }).pipe(Effect.flip);
+        assert.instanceOf(orgOffline, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+        assert.deepStrictEqual(mockRun.mock.calls[4]?.[0].args, [
+          "rest",
+          "--method",
+          "get",
+          "--url",
+          "https://dev.azure.com/acme/_apis/projects?%24top=1&api-version=7.1",
+          "--resource",
+          "499b84ac-1321-427f-aa17-267ca6975798",
+          "--headers",
+          "X-TFS-FedAuthRedirect=Suppress",
+          "--only-show-errors",
+          "--output",
+          "none",
+        ]);
+
+        // Both tenants cached valid, org probe recovers (exit 0) -> transient, not signed out.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+        const orgRecovered = yield* az.execute({ cwd: "/repo", args: orgArgs }).pipe(Effect.flip);
+        assert.instanceOf(orgRecovered, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+
+        // Both tenants cached valid, reachable org rejects default tenant (401) while `az devops`
+        // succeeds via non-default tenant (brief blip cleared) -> transient, not signed out.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput(
+                'Unauthorized({"message":"TF400813: The user is not authorized to access this resource."})',
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+        const orgNonDefaultRecovered = yield* az
+          .execute({ cwd: "/repo", args: orgArgs })
+          .pipe(Effect.flip);
+        assert.instanceOf(orgNonDefaultRecovered, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+        assert.deepStrictEqual(mockRun.mock.calls[5]?.[0].args, [
+          "devops",
+          "project",
+          "list",
+          "--organization",
+          "https://dev.azure.com/acme",
+          "--top",
+          "1",
+          "--detect",
+          "false",
+          "--only-show-errors",
+          "--output",
+          "none",
+        ]);
+
+        // Both tenants cached valid, reachable org rejects default tenant AND `az devops` still
+        // rejects every tenant -> authentication error.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput(
+                'Unauthorized({"message":"TF400813: The user is not authorized to access this resource."})',
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(failedOutput(genericLoginPrompt)));
+        const orgRejected = yield* az.execute({ cwd: "/repo", args: orgArgs }).pipe(Effect.flip);
+        assert.instanceOf(orgRejected, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
+
+        // Default tenant valid, non-default tenant revoked, reachable org rejects default tenant ->
+        // authentication error without needing a second devops probe.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput("ERROR: AADSTS700082: The refresh token has expired (invalid_grant)."),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput(
+                "ERROR: 401 Client Error: Unauthorized for url: https://dev.azure.com/acme/_apis/projects",
+              ),
+            ),
+          );
+        const defaultOnlyRejected = yield* az
+          .execute({ cwd: "/repo", args: orgArgs })
+          .pipe(Effect.flip);
+        assert.instanceOf(defaultOnlyRejected, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
+        assert.strictEqual(mockRun.mock.calls.length, 5);
+
+        // Default tenant revoked, non-default tenant valid, org unreachable -> checks org without
+        // default-tenant auth header and stays transient.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput("ERROR: AADSTS700082: The refresh token has expired (invalid_grant)."),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput(
+                "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='dev.azure.com', port=443): Max retries exceeded",
+              ),
+            ),
+          );
+        const nonDefaultOrgOffline = yield* az
+          .execute({ cwd: "/repo", args: orgArgs })
+          .pipe(Effect.flip);
+        assert.instanceOf(nonDefaultOrgOffline, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+        assert.include(mockRun.mock.calls[4]?.[0].args ?? [], "--skip-authorization-header");
+
+        // Valid token with no organization URL available stays inconclusive -> transient.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(singleTenantAccounts))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+        const noOrgUrl = yield* az
+          .execute({ cwd: "/repo", args: ["repos", "pr", "show", "--id", "115"] })
+          .pipe(Effect.flip);
+        assert.instanceOf(noOrgUrl, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each([
+    {
+      name: "genuinely signed out (empty account list)",
+      accounts: processOutput("[]"),
+      tokenStderr: null,
+    },
+    {
+      name: "signed-out token probe",
+      accounts: singleTenantAccounts,
+      tokenStderr: "Please run 'az login' to setup account.\n",
+    },
+    {
+      name: "expired refresh token (AADSTS700082 / invalid_grant)",
+      accounts: singleTenantAccounts,
+      tokenStderr:
+        "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n" +
+        "Run the command below to authenticate interactively:\naz logout\naz login\n",
+    },
+    {
+      name: "MFA / conditional access required",
+      accounts: singleTenantAccounts,
+      tokenStderr:
+        "ERROR: AADSTS50076: Due to a configuration change made by your administrator, you must use multi-factor authentication (interaction_required).\n",
+    },
+    {
+      name: "user missing from MSAL cache",
+      accounts: singleTenantAccounts,
+      tokenStderr: "User 'alice@example.com' does not exist in MSAL token cache. Run `az login`.\n",
+    },
+    {
+      name: "empty MSAL cache",
+      accounts: singleTenantAccounts,
+      tokenStderr:
+        "ERROR: Can't find token from MSAL cache.\nTo re-authenticate, please run:\naz login\n",
+    },
+  ])(
+    "keeps authentication classification when verification positively confirms $name",
+    ({ accounts, tokenStderr }) =>
+      Effect.gen(function* () {
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(accounts));
+        if (tokenStderr !== null) {
+          mockRun.mockReturnValueOnce(Effect.succeed(failedOutput(tokenStderr)));
+        }
+
+        const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+        const error = yield* az
+          .execute({ cwd: "/repo", args: ["repos", "pr", "show", "--id", "115"] })
+          .pipe(Effect.flip);
+
+        assert.instanceOf(error, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
+        assert.strictEqual(mockRun.mock.calls.length, tokenStderr === null ? 2 : 3);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("shares one concurrent verification across simultaneous failing reads", () =>
+    Effect.gen(function* () {
+      const probeStarted = yield* Deferred.make<void>();
+      const releaseProbe = yield* Deferred.make<void>();
+      let accountListCalls = 0;
+      let tokenProbeCalls = 0;
+      mockRun.mockImplementation((input) => {
+        if (input.args[0] === "account" && input.args[1] === "list") {
+          accountListCalls += 1;
+          return Deferred.succeed(probeStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseProbe)),
+            Effect.as(singleTenantAccounts),
+          );
+        }
+        if (input.args[0] === "account" && input.args[1] === "get-access-token") {
+          tokenProbeCalls += 1;
+          return Effect.succeed(
+            failedOutput("NameResolutionError: Failed to resolve 'login.microsoftonline.com'"),
+          );
+        }
+        return failAzExit(input, genericLoginPrompt);
+      });
+
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const args = [
+        "repos",
+        "pr",
+        "show",
+        "--id",
+        "115",
+        "--organization",
+        "https://dev.azure.com/acme",
+      ];
+      const first = yield* Effect.forkChild(az.execute({ cwd: "/repo", args }).pipe(Effect.flip));
+      yield* Deferred.await(probeStarted);
+      const second = yield* Effect.forkChild(az.execute({ cwd: "/repo", args }).pipe(Effect.flip));
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(releaseProbe, undefined);
+
+      const [firstError, secondError] = yield* Effect.all([Fiber.join(first), Fiber.join(second)]);
+      assert.instanceOf(firstError, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+      assert.instanceOf(secondError, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+      assert.strictEqual(accountListCalls, 1);
+      assert.strictEqual(tokenProbeCalls, 1);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("does not probe token refresh for az account, az rest, or direct 401 failures", () =>
     Effect.gen(function* () {
       mockRun.mockImplementationOnce((input) =>
         failAzExit(input, "Please run 'az login' to setup account.\n"),
@@ -603,6 +911,13 @@ describe("AzureDevOpsCli.layer", () => {
       assert.instanceOf(accountError, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
       assert.strictEqual(mockRun.mock.calls.length, 1);
 
+      mockRun.mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt));
+      const restError = yield* az
+        .execute({ cwd: "/repo", args: ["rest", "--url", "https://dev.azure.com/acme/_apis"] })
+        .pipe(Effect.flip);
+      assert.instanceOf(restError, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
+      assert.strictEqual(mockRun.mock.calls.length, 2);
+
       mockRun.mockImplementationOnce((input) =>
         failAzExit(input, "HTTP 401 Unauthorized\n", "authentication"),
       );
@@ -610,7 +925,7 @@ describe("AzureDevOpsCli.layer", () => {
         .execute({ cwd: "/repo", args: ["repos", "pr", "show", "--id", "115"] })
         .pipe(Effect.flip);
       assert.instanceOf(unauthorizedError, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
-      assert.strictEqual(mockRun.mock.calls.length, 2);
+      assert.strictEqual(mockRun.mock.calls.length, 3);
     }).pipe(Effect.provide(layer)),
   );
 });
