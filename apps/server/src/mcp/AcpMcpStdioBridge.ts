@@ -7,7 +7,11 @@ import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { discardResponseBody, responsePayloads } from "@t3tools/shared/mcpResponsePayloads";
+import {
+  decodeWebMcpExchange,
+  discardResponseBody,
+  responsePayloads,
+} from "@t3tools/shared/mcpResponsePayloads";
 
 /** ACP mandates stdio MCP support; HTTP/SSE support varies. */
 
@@ -52,6 +56,7 @@ export interface AcpMcpStdioBridgeOptions {
   readonly input: NodeJS.ReadableStream;
   readonly output: { write(chunk: string): unknown };
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
+  readonly maxResponseBytes?: number | undefined;
 }
 
 function asEnvelope(value: unknown): JsonRpcEnvelope | null {
@@ -78,6 +83,7 @@ export interface McpToolSessionOptions {
   readonly authorization: string;
   readonly clientName: string;
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
+  readonly maxResponseBytes?: number | undefined;
 }
 
 export interface McpToolSession {
@@ -107,9 +113,9 @@ export const mcpToolSession = (
     ...(protocolVersion === null ? {} : { "mcp-protocol-version": protocolVersion }),
   });
 
-  const send = Effect.fn("AcpMcpStdioBridge.send")(function* (
+  const post = Effect.fnUntraced(function* (
     message: unknown,
-  ): Effect.fn.Return<ReadonlyArray<unknown>, AcpMcpBridgeError> {
+  ): Effect.fn.Return<Response, AcpMcpBridgeError> {
     const response = yield* Effect.tryPromise({
       try: (signal) =>
         fetchImplementation(options.endpoint, {
@@ -127,17 +133,26 @@ export const mcpToolSession = (
         message: `T3.CodeShip MCP endpoint responded with HTTP ${response.status}.`,
       });
     }
-    const payloads: Array<unknown> = [];
-    yield* Stream.runForEach(responsePayloads(response, bridgeError), (payload) => {
-      protocolVersion = protocolVersionOf(payload) ?? protocolVersion;
-      const envelope = asEnvelope(payload);
-      if (envelope?.id !== undefined && typeof envelope.method === "string") {
-        return send(replyToServerRequest(envelope)).pipe(Effect.asVoid);
-      }
-      payloads.push(payload);
-      return Effect.void;
-    });
-    return payloads;
+    return response;
+  });
+
+  const handleIncoming = (payload: unknown): Effect.Effect<void, AcpMcpBridgeError> => {
+    protocolVersion = protocolVersionOf(payload) ?? protocolVersion;
+    const envelope = asEnvelope(payload);
+    if (envelope?.id !== undefined && typeof envelope.method === "string") {
+      return send(replyToServerRequest(envelope));
+    }
+    return Effect.void;
+  };
+
+  const send = Effect.fn("AcpMcpStdioBridge.send")(function* (
+    message: unknown,
+  ): Effect.fn.Return<void, AcpMcpBridgeError> {
+    const response = yield* post(message);
+    yield* Stream.runForEach(
+      responsePayloads(response, bridgeError, { maxTotalBytes: options.maxResponseBytes }),
+      handleIncoming,
+    );
   });
 
   const request = Effect.fn("AcpMcpStdioBridge.request")(function* (
@@ -145,12 +160,16 @@ export const mcpToolSession = (
     params: unknown,
   ): Effect.fn.Return<JsonRpcEnvelope, AcpMcpBridgeError> {
     const id = `t3-cli-${nextId++}`;
-    const responses = yield* send({ jsonrpc: "2.0", id, method, params });
-    const envelope = asEnvelope(responses.find((entry) => asEnvelope(entry)?.id === id));
-    if (envelope === null || envelope.error !== undefined) {
-      const rpcError = Option.getOrUndefined(decodeRpcError(envelope?.error));
+    const response = yield* post({ jsonrpc: "2.0", id, method, params });
+    const envelope = yield* decodeWebMcpExchange(response, {
+      requestId: id,
+      maxTotalBytes: options.maxResponseBytes,
+      onMessage: handleIncoming,
+    }).pipe(Effect.mapError(bridgeError));
+    if (envelope.error !== undefined) {
+      const rpcError = Option.getOrUndefined(decodeRpcError(envelope.error));
       return yield* new AcpMcpBridgeError({
-        message: `T3.CodeShip MCP ${method} failed${envelope?.error === undefined ? "." : `: ${JSON.stringify(envelope.error)}`}`,
+        message: `T3.CodeShip MCP ${method} failed: ${JSON.stringify(envelope.error)}`,
         ...(rpcError === undefined ? {} : { rpcError }),
       });
     }
@@ -265,7 +284,21 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           }
           return yield* discardResponseBody(response);
         }
-        yield* Stream.runForEach(responsePayloads(response, bridgeError), handleServerPayload);
+        const isResponse =
+          envelope.id !== undefined && ("result" in envelope || "error" in envelope);
+        if (!isResponse && (typeof envelope.id === "string" || typeof envelope.id === "number")) {
+          yield* decodeWebMcpExchange(response, {
+            requestId: envelope.id,
+            maxTotalBytes: options.maxResponseBytes,
+            drainAfterMatch: true,
+            onMessage: handleServerPayload,
+          }).pipe(Effect.mapError(bridgeError), Effect.asVoid);
+        } else {
+          yield* Stream.runForEach(
+            responsePayloads(response, bridgeError, { maxTotalBytes: options.maxResponseBytes }),
+            handleServerPayload,
+          );
+        }
       },
       (effect, _line, envelope) =>
         effect.pipe(

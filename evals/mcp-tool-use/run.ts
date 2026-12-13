@@ -47,6 +47,7 @@ import * as Schedule from "effect/Schedule";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Sse from "effect/encoding/Sse";
 import { Tool } from "effect/ai";
 import * as McpSchema from "effect/ai/McpSchema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
@@ -3688,11 +3689,15 @@ const callCodex = Effect.fn("evaluateMcpToolUse.callCodex")(function* (
     config.proxy,
     true,
   );
-  const completed = raw
-    .split("\n")
-    .filter((line) => line.startsWith("data: ") && line.slice(6).trim() !== "[DONE]")
-    .map((line) => JSON.parse(line.slice(6)) as Record<string, unknown>)
-    .find((event) => event.type === "response.completed");
+  let completed: Record<string, unknown> | undefined;
+  const parser = Sse.makeParser((event) => {
+    if (event._tag !== "Event" || completed !== undefined) return;
+    const payload = event.data.trim();
+    if (payload.length === 0 || payload === "[DONE]") return;
+    const parsed = JSON.parse(payload) as Record<string, unknown>;
+    if (parsed.type === "response.completed") completed = parsed;
+  });
+  parser.feed(raw);
   if (!completed)
     return yield* Effect.die(new Error("Responses stream ended without response.completed."));
   const response = yield* decodeCodexResponse(completed.response);

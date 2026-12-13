@@ -22,6 +22,10 @@
     "./server/modelCapabilities": {
       "types": "./src/server/modelCapabilities.ts",
       "import": "./src/server/modelCapabilities.ts"
+    },
+    "./server/mcpExtensionSource": {
+      "types": "./src/server/mcpExtensionSource.ts",
+      "import": "./src/server/mcpExtensionSource.ts"
     }
   },
   "scripts": {

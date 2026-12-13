@@ -15,12 +15,16 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaParser from "effect/SchemaParser";
-import * as Stream from "effect/Stream";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import type * as HttpClientResponse from "effect/http/HttpClientResponse";
+import {
+  DEFAULT_MAX_MCP_RESPONSE_BYTES,
+  decodeHttpClientMcpExchange,
+  type JsonRpcResponseEnvelope,
+  type McpResponseDecodeError,
+} from "@t3tools/shared/mcpResponsePayloads";
 
 import { unknownArguments } from "../mcp/advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -314,71 +318,23 @@ const answerTooLarge = (maxResultBytes: number) =>
     message: `The linked environment's answer is larger than the ${maxResultBytes} bytes this call takes.`,
   });
 
-/** The body as text, read no further than `maxResultBytes` allows when it is set. */
-const readBody = (response: HttpClientResponse.HttpClientResponse, maxResultBytes?: number) => {
-  if (maxResultBytes === undefined) return response.text;
-  const maxBodyBytes = maxResultBytes * ANSWER_BYTES_PER_RESULT_BYTE;
-  return Stream.runFoldEffect(
-    response.stream,
-    (): { readonly chunks: Array<Uint8Array>; size: number } => ({ chunks: [], size: 0 }),
-    (read, chunk) => {
-      read.size += chunk.byteLength;
-      if (read.size > maxBodyBytes) return Effect.fail(answerTooLarge(maxResultBytes));
-      read.chunks.push(chunk);
-      return Effect.succeed(read);
-    },
-  ).pipe(Effect.map(({ chunks }) => Buffer.concat(chunks).toString("utf8")));
-};
-
-const isEventStream = (contentType: string | undefined) =>
-  (contentType ?? "").split(";", 1)[0]!.trim().toLowerCase() === "text/event-stream";
-
-const sseEventPayloads = (text: string): ReadonlyArray<string> => {
-  const payloads: Array<string> = [];
-  let dataLines: Array<string> = [];
-  const flush = () => {
-    if (dataLines.length === 0) return;
-    payloads.push(dataLines.join("\n"));
-    dataLines = [];
-  };
-  for (const line of text.split(/\r\n|\r|\n/u)) {
-    if (line.length === 0) {
-      flush();
-    } else if (line.startsWith("data:")) {
-      const value = line.slice("data:".length);
-      dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
-    }
-  }
-  flush();
-  return payloads;
-};
-
-const isJsonRpcResponseFor = (value: unknown, requestId: number) =>
-  Predicate.isReadonlyObject(value) &&
-  value.jsonrpc === "2.0" &&
-  value.id === requestId &&
-  !("method" in value) &&
-  "result" in value !== "error" in value;
-
-/** SSE may carry server notices alongside the response. */
-const responsePayload = (
-  contentType: string | undefined,
-  text: string,
-  requestId: number,
+const mapDecodeError = (
+  error: McpResponseDecodeError,
   executed: Execution,
-): Effect.Effect<unknown, OrchestratorMcpFailure> => {
-  const sse = isEventStream(contentType);
-  const payloads = sse ? sseEventPayloads(text) : [text];
-  let malformed = payloads.length === 0;
-  for (const payload of payloads) {
-    const parsed = decodeJson(payload);
-    if (Option.isNone(parsed)) {
-      malformed = true;
-    } else if (isJsonRpcResponseFor(parsed.value, requestId)) {
-      return Effect.succeed(parsed.value);
-    }
+  maxResultBytes?: number,
+): OrchestratorMcpFailure => {
+  switch (error.reason) {
+    case "response_too_large":
+    case "event_too_large":
+      return answerTooLarge(maxResultBytes ?? error.maxBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES);
+    case "truncated_sse_event":
+    case "malformed_json":
+      return framingFailure(executed);
+    case "missing_response":
+      return envelopeFailure(executed);
+    case "stream_error":
+      return noAnswer(executed, "The linked environment stopped answering.");
   }
-  return Effect.fail(malformed ? framingFailure(executed) : envelopeFailure(executed));
 };
 
 const make = Effect.gen(function* () {
@@ -448,7 +404,10 @@ const make = Effect.gen(function* () {
     token: string,
     body: unknown,
     headers: Record<string, string>,
-    options?: PeerRequestOptions & { readonly initializing?: EnvironmentId },
+    options?: PeerRequestOptions & {
+      readonly initializing?: EnvironmentId;
+      readonly requestId?: number;
+    },
   ) => {
     const request = HttpClientRequest.post(`${url}/mcp`).pipe(
       HttpClientRequest.setHeaders({
@@ -469,17 +428,30 @@ const make = Effect.gen(function* () {
           ids.add(sessionId);
           owned.set(environmentId, ids);
         }
+        const maxTotalBytes =
+          options?.maxResultBytes === undefined
+            ? undefined
+            : options.maxResultBytes * ANSWER_BYTES_PER_RESULT_BYTE;
+        const readPayload: Effect.Effect<
+          Result.Result<JsonRpcResponseEnvelope, McpResponseDecodeError> | undefined,
+          HttpClientError.HttpClientError
+        > =
+          response.status !== 200
+            ? Effect.undefined
+            : options?.requestId === undefined
+              ? response.text.pipe(Effect.as(undefined))
+              : decodeHttpClientMcpExchange(response, {
+                  requestId: options.requestId,
+                  maxTotalBytes,
+                }).pipe(Effect.result);
         return Effect.all({
-          body:
-            response.status === 200
-              ? readBody(response, options?.maxResultBytes)
-              : Effect.succeed(""),
+          payload: readPayload,
           offline: isPeerRelayFailure(response),
         }).pipe(
-          Effect.map(({ body, offline }) => ({
+          Effect.map(({ payload, offline }) => ({
             status: response.status,
             headers: response.headers,
-            body,
+            payload,
             offline,
           })),
         );
@@ -632,7 +604,7 @@ const make = Effect.gen(function* () {
           "mcp-session-id": sessionId,
           "mcp-protocol-version": PROTOCOL_VERSION,
         },
-        options,
+        { ...options, requestId: JSON_RPC_REQUEST_ID },
       ).pipe(
         Effect.catchTags({
           HttpClientError: () =>
@@ -683,17 +655,17 @@ const make = Effect.gen(function* () {
 
   const decodeResponse = <A>(
     response: {
-      readonly headers: Readonly<Record<string, string | undefined>>;
-      readonly body: string;
+      readonly payload: Result.Result<JsonRpcResponseEnvelope, McpResponseDecodeError> | undefined;
     },
     decode: (input: unknown) => Effect.Effect<A, Schema.SchemaError>,
     executed: Execution,
+    maxResultBytes?: number,
   ) =>
-    responsePayload(
-      response.headers["content-type"],
-      response.body,
-      JSON_RPC_REQUEST_ID,
-      executed,
+    (response.payload === undefined
+      ? Effect.fail(envelopeFailure(executed))
+      : Effect.fromResult(response.payload).pipe(
+          Effect.mapError((error) => mapDecodeError(error, executed, maxResultBytes)),
+        )
     ).pipe(
       Effect.flatMap((payload) =>
         decode(payload).pipe(Effect.mapError(() => envelopeFailure(executed))),
@@ -837,7 +809,12 @@ const make = Effect.gen(function* () {
       "unknown",
       input,
     );
-    const body = yield* decodeResponse(response, decodeToolCallResponse, "unknown");
+    const body = yield* decodeResponse(
+      response,
+      decodeToolCallResponse,
+      "unknown",
+      input.maxResultBytes,
+    );
     if (
       body.error?.code === INVALID_PARAMS &&
       body.error.message === `Tool '${input.tool}' not found`

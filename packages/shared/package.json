@@ -500,6 +500,10 @@
       "types": "./src/testing/symlinks.ts",
       "import": "./src/testing/symlinks.ts"
     },
+    "./testing/mcpSseConformance": {
+      "types": "./src/testing/mcpSseConformance.ts",
+      "import": "./src/testing/mcpSseConformance.ts"
+    },
     "./databaseMigrationLog": {
       "types": "./src/databaseMigrationLog.ts",
       "import": "./src/databaseMigrationLog.ts"

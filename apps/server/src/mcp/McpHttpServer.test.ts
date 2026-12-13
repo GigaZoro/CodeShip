@@ -17,6 +17,11 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
+import {
+  decodeHttpClientMcpExchange,
+  decodeMcpResponseStream,
+  fromHttpClientResponse,
+} from "@t3tools/shared/mcpResponsePayloads";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -2076,14 +2081,7 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
             ),
           });
           // tool_search answers as a stream, its result after the list_changed notice.
-          const text = yield* response.text;
-          const messages = text.startsWith("data:")
-            ? text
-                .split("\n")
-                .filter((line) => line.startsWith("data:"))
-                .map((line) => JSON.parse(line.slice(5)) as { readonly id?: number })
-            : [JSON.parse(text) as { readonly id?: number }];
-          return messages.find((message) => message.id === 2) as {
+          return (yield* decodeHttpClientMcpExchange(response, { requestId: 2 })) as {
             readonly result?: {
               readonly tools?: ReadonlyArray<{ readonly name: string }>;
               readonly structuredContent?: { readonly tools?: ReadonlyArray<{ name: string }> };
@@ -2530,20 +2528,11 @@ it.effect(
                   ),
                 })
                 .pipe(
-                  Effect.flatMap((response) => response.text),
                   // tool_search answers over SSE, after its list_changed notification.
-                  Effect.map((text) =>
-                    text
-                      .split("\n")
-                      .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
-                      .map(
-                        (line) =>
-                          JSON.parse(line.replace(/^data: /u, "")) as {
-                            id?: number;
-                            method?: string;
-                          },
-                      ),
+                  Effect.flatMap((response) =>
+                    Stream.runCollect(decodeMcpResponseStream(fromHttpClientResponse(response))),
                   ),
+                  Effect.map((all) => Array.from(all) as Array<{ id?: number; method?: string }>),
                 );
             const rpc = (method: string, params: object) =>
               messages(method, params).pipe(

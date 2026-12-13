@@ -334,6 +334,7 @@ export default defineConfig({
         "error",
         { paths: [...RESTRICTED_IMPORT_PATHS, RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS] },
       ],
+      "t3code/no-adhoc-sse-or-mcp-framing": "error",
       "t3code/no-canonical-key-comparison": "error",
       "t3code/no-global-process-runtime": "error",
       "t3code/no-inline-schema-compile": "error",
@@ -454,6 +455,18 @@ export default defineConfig({
           "t3code/no-global-process-runtime": "off",
           "t3code/namespace-node-imports": "off",
         },
+      },
+      {
+        // Canonical shared MCP SSE decoder, TanStack Source's id-only cursor frames (which
+        // effect/encoding/Sse drops without recording), provider-pi's standalone extension
+        // template (covered by the differential conformance suite), and the rule's own files.
+        files: [
+          "packages/shared/src/mcpResponsePayloads.ts",
+          "packages/source-control-tanstack-source/src/server/tanStackSourceEvents.ts",
+          "packages/provider-pi/src/server/mcpExtensionSource.ts",
+          "oxlint-plugin-t3code/rules/no-adhoc-sse-or-mcp-framing{,.test}.ts",
+        ],
+        rules: { "t3code/no-adhoc-sse-or-mcp-framing": "off" },
       },
       {
         files: ["apps/server/src/mcp/McpHttpServer.ts"],

@@ -9,6 +9,11 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
+import * as NodeURL from "node:url";
+import {
+  decodeWebMcpExchangePromise,
+  type McpResponseDecodeOptions,
+} from "@t3tools/shared/mcpResponsePayloads";
 
 import {
   CHAOS_INSTANCE_ID,
@@ -55,13 +60,20 @@ function argument(name: string): string {
 }
 
 /** Reads one JSON-RPC response from a streamable-HTTP MCP reply, plain JSON or SSE. */
-function mcpResponseBody(contentType: string, text: string): string | undefined {
-  if (!contentType.includes("text/event-stream")) return text.trim() || undefined;
-  return text
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith("data:"))
-    .map((line) => line.slice(5).trim())
-    .find((data) => data.length > 0);
+export async function readFakeProviderMcpResponse(
+  response: Response,
+  requestId: number | string | undefined,
+  options?: McpResponseDecodeOptions,
+): Promise<JsonRpcMessage | undefined> {
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`MCP answered ${response.status}: ${body.slice(0, 400)}`);
+  }
+  if (requestId === undefined) {
+    await response.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+  return decodeWebMcpExchangePromise(response, { requestId, ...options });
 }
 
 /**
@@ -137,9 +149,7 @@ function runAgent(): void {
       signal: AbortSignal.timeout(method === "tools/call" ? TOOL_CALL_TIMEOUT_MS : MCP_TIMEOUT_MS),
     });
     session.mcpSessionId = response.headers.get("mcp-session-id") ?? session.mcpSessionId;
-    const body = mcpResponseBody(response.headers.get("content-type") ?? "", await response.text());
-    if (!response.ok) throw new Error(`MCP ${method} answered ${response.status}: ${body}`);
-    return body === undefined ? undefined : (JSON.parse(body) as JsonRpcMessage);
+    return readFakeProviderMcpResponse(response, id);
   };
 
   const listTools = async (sessionId: string, session: Session) => {
@@ -356,4 +366,7 @@ function runAgent(): void {
   });
 }
 
-runAgent();
+const isEntrypoint =
+  process.argv[1] !== undefined &&
+  NodePath.resolve(process.argv[1]) === NodePath.resolve(NodeURL.fileURLToPath(import.meta.url));
+if (isEntrypoint) runAgent();
