@@ -12,6 +12,7 @@ import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
 import {
   decodeWebMcpExchangePromise,
+  readBoundedResponseSnippet,
   type McpResponseDecodeOptions,
 } from "@t3tools/shared/mcpResponsePayloads";
 
@@ -66,7 +67,7 @@ export async function readFakeProviderMcpResponse(
   options?: McpResponseDecodeOptions,
 ): Promise<JsonRpcMessage | undefined> {
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
+    const body = await readBoundedResponseSnippet(response);
     throw new Error(`MCP answered ${response.status}: ${body.slice(0, 400)}`);
   }
   if (requestId === undefined) {

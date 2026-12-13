@@ -518,6 +518,67 @@ describe("AcpMcpStdioBridge", () => {
     }),
   );
 
+  it.effect(
+    "drops foreign and duplicate JSON-RPC responses and emits exactly one terminal reply",
+    () =>
+      Effect.gen(function* () {
+        const sseBody =
+          'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"step":1}}\n\n' +
+          'data: {"jsonrpc":"2.0","id":999,"result":{"foreign":true}}\n\n' +
+          'data: {"jsonrpc":"2.0","id":7,"result":{"answer":"first"}}\n\n' +
+          'data: {"jsonrpc":"2.0","id":7,"result":{"answer":"duplicate"}}\n\n';
+        const { input, written, bridge } = makeHarness(
+          () => new Response(sseBody, { headers: { "content-type": "text/event-stream" } }),
+        );
+        const fiber = yield* Effect.forkChild(bridge);
+        input.end('{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n');
+        yield* Fiber.join(fiber);
+
+        expect(written.map((line) => JSON.parse(line))).toEqual([
+          { jsonrpc: "2.0", method: "notifications/progress", params: { step: 1 } },
+          { jsonrpc: "2.0", id: 7, result: { answer: "first" } },
+        ]);
+      }),
+  );
+
+  it.effect.each(["single-chunk", "separate-chunks"])(
+    "does not emit a second error reply when malformed JSON trails a committed answer (%s)",
+    (delivery) =>
+      Effect.gen(function* () {
+        const firstChunk = new TextEncoder().encode(
+          'data: {"jsonrpc":"2.0","id":7,"result":{"answer":"ok"}}\n\n',
+        );
+        const brokenTail = new TextEncoder().encode("data: {broken-json\n\n");
+        let cancelled = 0;
+        const body =
+          delivery === "single-chunk"
+            ? new Uint8Array([...firstChunk, ...brokenTail])
+            : new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(firstChunk);
+                  controller.enqueue(brokenTail);
+                  controller.close();
+                },
+                cancel() {
+                  cancelled += 1;
+                },
+              });
+        const { input, written, bridge } = makeHarness(
+          () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+        );
+        const fiber = yield* Effect.forkChild(bridge);
+        input.end('{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n');
+        yield* Fiber.join(fiber);
+
+        expect(written.map((line) => JSON.parse(line))).toEqual([
+          { jsonrpc: "2.0", id: 7, result: { answer: "ok" } },
+        ]);
+        if (delivery === "separate-chunks") {
+          expect(cancelled).toBe(1);
+        }
+      }),
+  );
+
   it.effect("aborts the pending fetch when the stdio bridge is interrupted", () =>
     Effect.gen(function* () {
       const started = yield* Deferred.make<AbortSignal | undefined>();

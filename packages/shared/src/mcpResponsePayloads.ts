@@ -1,23 +1,27 @@
 // Raw JSON-RPC payloads are decoded at the wire boundary before caller-specific schemas run.
 // @effect-diagnostics globalJsonInEffect:off
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Pull from "effect/Pull";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Sse from "effect/encoding/Sse";
 import type * as HttpClientError from "effect/http/HttpClientError";
-import type * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 const BOM = "\uFEFF";
 const LF = 10;
 const CR = 13;
+const SPACE = 32;
 const COLON = 58;
 
-/** Default per-event SSE buffer cap (>= 10 MiB to preserve multi-megabyte MCP tool results). */
+/** Default per-event SSE data cap in UTF-8 bytes (>= 10 MiB to preserve multi-megabyte MCP tool results). */
 const DEFAULT_MAX_SSE_EVENT_SIZE = 10 * 1024 * 1024;
 
 /** Default outer byte cap across the entire HTTP response stream so notification floods fail fast. */
 export const DEFAULT_MAX_MCP_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+const DEFAULT_ERROR_SNIPPET_BYTES = 4_096;
 
 export const McpResponseDecodeFailureReason = Schema.Literals([
   "truncated_sse_event",
@@ -79,7 +83,6 @@ export interface McpResponseDecodeOptions {
 export interface McpExchangeDecodeOptions<E = never> extends McpResponseDecodeOptions {
   readonly requestId: JsonRpcRequestId;
   readonly onMessage?: ((message: unknown) => Effect.Effect<void, E>) | undefined;
-  readonly drainAfterMatch?: boolean | undefined;
 }
 
 export interface McpByteResponse<E = unknown> {
@@ -107,6 +110,37 @@ function isMatchingJsonRpcResponse(
   );
 }
 
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function findLineSliceEnd(chunk: Uint8Array, offset: number): number {
+  for (let index = offset; index < chunk.byteLength; index += 1) {
+    const byte = chunk[index]!;
+    if (byte === LF || byte === CR) return index + 1;
+  }
+  return chunk.byteLength;
+}
+
 // Interrupting a read cannot settle the promise parked on read(), so the reader is cancelled
 // from a finalizer instead; that settles the read and closes the body.
 const scopedReader = (body: ReadableStream<Uint8Array>) =>
@@ -123,6 +157,80 @@ const scopedReader = (body: ReadableStream<Uint8Array>) =>
 
 export const discardResponseBody = (response: Response): Effect.Effect<void> =>
   Effect.promise(() => response.body?.cancel().catch(() => undefined) ?? Promise.resolve());
+
+const discardHttpClientResponseBody = (
+  response: HttpClientResponse.HttpClientResponse,
+): Effect.Effect<void> =>
+  Option.match(HttpClientResponse.toWeb(response), {
+    onSome: discardResponseBody,
+    onNone: () => Effect.scoped(Stream.toPull(response.stream).pipe(Effect.asVoid, Effect.ignore)),
+  });
+
+/**
+ * Drains an ignored `HttpClientResponse` body without buffering it in memory while still honoring
+ * stalled-body timeouts and enforcing a total byte ceiling.
+ */
+export const drainBoundedHttpClientResponseBody = Effect.fnUntraced(function* (
+  response: HttpClientResponse.HttpClientResponse,
+  maxTotalBytes: number = DEFAULT_MAX_MCP_RESPONSE_BYTES,
+): Effect.fn.Return<void, HttpClientError.HttpClientError | McpResponseDecodeError> {
+  const web = HttpClientResponse.toWeb(response);
+  if (Option.isSome(web) && web.value.body === null) return;
+  let totalBytes = 0;
+  yield* Effect.scoped(
+    Effect.gen(function* () {
+      const pull = yield* Stream.toPull(response.stream);
+      while (true) {
+        const next = yield* pull.pipe(
+          Pull.catchDone(() => Effect.undefined),
+          Effect.catchIf(
+            (error) => error.reason._tag === "EmptyBodyError",
+            () => Effect.undefined,
+          ),
+        );
+        if (next === undefined) return;
+        for (const chunk of next) {
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxTotalBytes) {
+            return yield* new McpResponseDecodeError({
+              reason: "response_too_large",
+              retryable: false,
+              maxBytes: maxTotalBytes,
+            });
+          }
+        }
+      }
+    }),
+  );
+});
+
+/** Reads at most `maxBytes` of a Web `Response` for error diagnostics, then cancels the stream. */
+export async function readBoundedResponseSnippet(
+  response: Response,
+  maxBytes: number = DEFAULT_ERROR_SNIPPET_BYTES,
+): Promise<string> {
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = "";
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = maxBytes - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      totalBytes += slice.byteLength;
+      text += decoder.decode(slice, { stream: true });
+    }
+    return text + decoder.decode();
+  } catch {
+    return text;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
 
 async function* readerBytes(
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -168,6 +276,7 @@ export function fromHttpClientResponse(
     status: response.status,
     contentType: response.headers["content-type"],
     stream: response.stream,
+    discard: discardHttpClientResponseBody(response),
   };
 }
 
@@ -189,6 +298,11 @@ const parseJsonPayload = (data: string): Effect.Effect<unknown, McpResponseDecod
       new McpResponseDecodeError({ reason: "malformed_json", retryable: true, cause }),
   });
 
+type SseStepResult =
+  | { readonly _tag: "Event"; readonly data: string; readonly nextOffset: number }
+  | { readonly _tag: "Done" }
+  | { readonly _tag: "Error"; readonly error: McpResponseDecodeError };
+
 function createSseByteProcessor(options?: McpResponseDecodeOptions) {
   const maxEventSize = options?.maxEventSize ?? DEFAULT_MAX_SSE_EVENT_SIZE;
   const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES;
@@ -196,119 +310,231 @@ function createSseByteProcessor(options?: McpResponseDecodeOptions) {
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
   let totalBytes = 0;
-  let queued: Array<string> = [];
-  let oversizedEvent = false;
+  let discardLfByte = false;
+  let emittedData: string | undefined;
 
   // Mirrors Sse.makeParser line/block boundaries to detect uncommitted bytes on EOF without
-  // synthesizing a trailing blank line (WHATWG SSE discards uncommitted EOF data).
-  let isFirstChunk = true;
-  let discardLf = false;
+  // synthesizing a trailing blank line, and counts exact UTF-8 bytes of `event.data`
+  // independently of chunk boundaries, SSE field syntax, and trailing newlines.
+  let isFirstText = true;
+  let discardLfText = false;
   let lineHasChars = false;
   let lineStartsWithColon = false;
   let blockHasEventField = false;
+  let lineKind: "start" | "data_after_colon" | "data" | "other" = "start";
+  let linePrefix = "";
+  let pendingDataBytes = 0;
+  let pendingHighSurrogate = false;
+  let eventDataBytes = 0;
+  let hasDataLine = false;
 
-  const trackUncommitted = (chunk: string) => {
-    if (chunk.length === 0) return;
-    let text = chunk;
-    if (isFirstChunk && text.startsWith(BOM)) {
-      text = text.slice(BOM.length);
-    }
-    isFirstChunk = false;
-    for (let index = 0; index < text.length; index += 1) {
+  const eventTooLarge = () =>
+    new McpResponseDecodeError({
+      reason: "event_too_large",
+      retryable: false,
+      maxBytes: maxEventSize,
+    });
+
+  const responseTooLarge = () =>
+    new McpResponseDecodeError({
+      reason: "response_too_large",
+      retryable: false,
+      maxBytes: maxTotalBytes,
+    });
+
+  const checkProjectedEventSize = (): boolean =>
+    (hasDataLine ? eventDataBytes + 1 : 0) + pendingDataBytes > maxEventSize;
+
+  const addDataSliceBytes = (text: string, start: number, end: number): boolean => {
+    for (let index = start; index < end; index += 1) {
       const code = text.charCodeAt(index);
-      if (discardLf) {
-        discardLf = false;
-        if (code === LF) continue;
+      if (pendingHighSurrogate) {
+        pendingHighSurrogate = false;
+        if (code >= 0xdc00 && code <= 0xdfff) {
+          pendingDataBytes += 1;
+          continue;
+        }
       }
-      if (code === CR || code === LF) {
-        if (code === CR) discardLf = true;
-        if (lineHasChars) {
-          if (!lineStartsWithColon) blockHasEventField = true;
-          lineHasChars = false;
-          lineStartsWithColon = false;
-        } else {
-          blockHasEventField = false;
-        }
+      if (code < 0x80) {
+        pendingDataBytes += 1;
+      } else if (code < 0x800) {
+        pendingDataBytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        pendingHighSurrogate = true;
+        pendingDataBytes += 3;
       } else {
-        if (!lineHasChars) {
-          lineStartsWithColon = code === COLON;
-        }
-        lineHasChars = true;
+        pendingDataBytes += 3;
       }
     }
+    return checkProjectedEventSize();
   };
 
-  // Sse.makeParser checks maxEventSize only after the chunk loop, so a complete event inside one
-  // chunk clears `data` before that check; enforce the cap on dispatched events as well.
+  const trackAndCheck = (chunk: string): boolean => {
+    if (chunk.length === 0) return false;
+    let text = chunk;
+    if (isFirstText && text.startsWith(BOM)) {
+      text = text.slice(BOM.length);
+    }
+    isFirstText = false;
+
+    let index = 0;
+    const length = text.length;
+    while (index < length) {
+      const code = text.charCodeAt(index);
+      if (discardLfText) {
+        discardLfText = false;
+        if (code === LF) {
+          index += 1;
+          continue;
+        }
+      }
+      if (code === CR || code === LF) {
+        if (code === CR) discardLfText = true;
+        if (lineHasChars) {
+          if (!lineStartsWithColon) {
+            blockHasEventField = true;
+            if (lineKind === "data" || lineKind === "data_after_colon") {
+              eventDataBytes = (hasDataLine ? eventDataBytes + 1 : 0) + pendingDataBytes;
+              hasDataLine = true;
+              if (eventDataBytes > maxEventSize) return true;
+            } else if (lineKind === "start" && linePrefix === "data") {
+              eventDataBytes = hasDataLine ? eventDataBytes + 1 : 0;
+              hasDataLine = true;
+              if (eventDataBytes > maxEventSize) return true;
+            }
+          }
+          lineHasChars = false;
+          lineStartsWithColon = false;
+          lineKind = "start";
+          linePrefix = "";
+          pendingDataBytes = 0;
+          pendingHighSurrogate = false;
+        } else {
+          blockHasEventField = false;
+          eventDataBytes = 0;
+          hasDataLine = false;
+        }
+        index += 1;
+        continue;
+      }
+
+      if (!lineHasChars) {
+        lineStartsWithColon = code === COLON;
+        lineHasChars = true;
+      }
+
+      let runEnd = index;
+      while (runEnd < length) {
+        const current = text.charCodeAt(runEnd);
+        if (current === CR || current === LF) break;
+        runEnd += 1;
+      }
+
+      if (!lineStartsWithColon) {
+        let cursor = index;
+        if (lineKind === "start") {
+          const needed = 5 - linePrefix.length;
+          const take = Math.min(needed, runEnd - cursor);
+          linePrefix += text.slice(cursor, cursor + take);
+          cursor += take;
+          if (linePrefix.length === 5) {
+            lineKind = linePrefix === "data:" ? "data_after_colon" : "other";
+          }
+        }
+        if (lineKind === "data_after_colon" && cursor < runEnd) {
+          if (text.charCodeAt(cursor) === SPACE) {
+            cursor += 1;
+          }
+          lineKind = "data";
+        }
+        if (lineKind === "data" && cursor < runEnd) {
+          if (addDataSliceBytes(text, cursor, runEnd)) return true;
+        }
+      }
+
+      index = runEnd;
+    }
+    return false;
+  };
+
+  // Outer maxTotalBytes and exact UTF-8 eventDataBytes enforce both limits independently of
+  // chunking; Sse.makeParser's built-in cap counts UTF-16 syntax + trailing newline.
   const parser = Sse.makeParser(
     (event) => {
       if (event._tag !== "Event") return;
-      if (event.data.length > maxEventSize) {
-        oversizedEvent = true;
-        parser.reset();
-        return;
-      }
       if (event.data.length > 0) {
-        queued.push(event.data);
+        emittedData = event.data;
       }
     },
-    { maxEventSize },
+    { maxEventSize: Number.POSITIVE_INFINITY },
   );
 
-  const push = (chunk: Uint8Array): Effect.Effect<ReadonlyArray<string>, McpResponseDecodeError> =>
-    Effect.suspend(() => {
-      totalBytes += chunk.byteLength;
-      if (totalBytes > maxTotalBytes) {
-        return Effect.fail(
-          new McpResponseDecodeError({
-            reason: "response_too_large",
-            retryable: false,
-            maxBytes: maxTotalBytes,
-          }),
-        );
+  // Processes at most one SSE line ending per slice so events dispatch in wire order before
+  // trailing oversized/malformed bytes in the same chunk are inspected.
+  const step = (chunk: Uint8Array, startOffset: number): SseStepResult => {
+    let offset = startOffset;
+    while (offset < chunk.byteLength) {
+      const remaining = maxTotalBytes - totalBytes;
+      if (remaining <= 0) {
+        return { _tag: "Error", error: responseTooLarge() };
       }
-      if (chunk.byteLength === 0) return Effect.succeed([]);
-      const text = decoder.decode(chunk, { stream: true });
-      if (text.length === 0) return Effect.succeed([]);
-      trackUncommitted(text);
-      const error = parser.feed(text);
-      if (oversizedEvent || error !== undefined) {
-        return Effect.fail(
-          new McpResponseDecodeError({
-            reason: "event_too_large",
-            retryable: false,
-            maxBytes: maxEventSize,
-            ...(error === undefined ? {} : { cause: error }),
-          }),
-        );
+
+      let sliceEnd: number;
+      if (discardLfByte) {
+        discardLfByte = false;
+        sliceEnd = chunk[offset] === LF ? offset + 1 : findLineSliceEnd(chunk, offset);
+      } else {
+        sliceEnd = findLineSliceEnd(chunk, offset);
       }
-      if (queued.length === 0) return Effect.succeed([]);
-      const emitted = queued;
-      queued = [];
-      return Effect.succeed(emitted);
-    });
+
+      if (sliceEnd - offset > remaining) {
+        sliceEnd = offset + remaining;
+      }
+
+      const slice = chunk.subarray(offset, sliceEnd);
+      totalBytes += slice.byteLength;
+      offset = sliceEnd;
+      if (slice[slice.byteLength - 1] === CR) {
+        discardLfByte = true;
+      }
+
+      const text = decoder.decode(slice, { stream: true });
+      if (text.length === 0) continue;
+
+      if (trackAndCheck(text)) {
+        parser.reset();
+        return { _tag: "Error", error: eventTooLarge() };
+      }
+
+      parser.feed(text);
+
+      if (emittedData !== undefined) {
+        const data = emittedData;
+        emittedData = undefined;
+        if (utf8ByteLength(data) > maxEventSize) {
+          parser.reset();
+          return { _tag: "Error", error: eventTooLarge() };
+        }
+        return { _tag: "Event", data, nextOffset: offset };
+      }
+    }
+    return { _tag: "Done" };
+  };
 
   const finish = (): Effect.Effect<boolean, McpResponseDecodeError> =>
     Effect.suspend(() => {
       const tail = decoder.decode();
       if (tail.length > 0) {
-        trackUncommitted(tail);
-        const error = parser.feed(tail);
-        if (error !== undefined) {
-          return Effect.fail(
-            new McpResponseDecodeError({
-              reason: "event_too_large",
-              retryable: false,
-              maxBytes: maxEventSize,
-              cause: error,
-            }),
-          );
+        if (trackAndCheck(tail)) {
+          parser.reset();
+          return Effect.fail(eventTooLarge());
         }
+        parser.feed(tail);
       }
       return Effect.succeed(lineHasChars || blockHasEventField);
     });
 
-  return { push, finish };
+  return { step, finish };
 }
 
 // Untraced: bounded byte-stream framing helper covered by the caller's span.
@@ -360,8 +586,15 @@ export function decodeMcpResponseStream<E = unknown>(
     return Stream.suspend(() => {
       const processor = createSseByteProcessor(options);
       return byteStream.pipe(
-        Stream.mapEffect(processor.push),
-        Stream.flattenIterable,
+        Stream.flatMap((chunk) =>
+          Stream.unfold(0, (offset) => {
+            if (offset >= chunk.byteLength) return Effect.undefined;
+            const result = processor.step(chunk, offset);
+            if (result._tag === "Error") return Effect.fail(result.error);
+            if (result._tag === "Done") return Effect.undefined;
+            return Effect.succeed([result.data, result.nextOffset] as const);
+          }),
+        ),
         Stream.mapEffect(parseJsonPayload),
         Stream.concat(
           Stream.fromEffect(processor.finish()).pipe(Stream.flatMap(() => Stream.empty)),
@@ -408,7 +641,6 @@ const decodeMcpExchange = Effect.fnUntraced(function* <E = never>(
     });
   }
   const byteStream = mapStreamError(response.stream);
-  const drainAfterMatch = options.drainAfterMatch === true;
 
   if (!isEventStreamContentType(response.contentType)) {
     const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES;
@@ -420,17 +652,14 @@ const decodeMcpExchange = Effect.fnUntraced(function* <E = never>(
       });
     }
     const payload = yield* parseJsonPayload(text);
-    let matched: JsonRpcResponseEnvelope | undefined;
     for (const entry of Array.isArray(payload) ? payload : [payload]) {
       if (options.onMessage !== undefined) {
         yield* options.onMessage(entry);
       }
-      if (matched === undefined && isMatchingJsonRpcResponse(entry, options.requestId)) {
-        matched = entry;
-        if (!drainAfterMatch) return matched;
+      if (isMatchingJsonRpcResponse(entry, options.requestId)) {
+        return entry;
       }
     }
-    if (matched !== undefined) return matched;
     return yield* new McpResponseDecodeError({
       reason: "missing_response",
       retryable: true,
@@ -447,16 +676,20 @@ const decodeMcpExchange = Effect.fnUntraced(function* <E = never>(
         const next = yield* pull.pipe(Pull.catchDone(() => Effect.undefined));
         if (next === undefined) break;
         for (const chunk of next) {
-          const events = yield* processor.push(chunk);
-          for (const data of events) {
-            const payload = yield* parseJsonPayload(data);
+          let offset = 0;
+          while (offset < chunk.byteLength) {
+            const result = processor.step(chunk, offset);
+            if (result._tag === "Error") return yield* result.error;
+            if (result._tag === "Done") break;
+            offset = result.nextOffset;
+            const payload = yield* parseJsonPayload(result.data);
             for (const entry of Array.isArray(payload) ? payload : [payload]) {
               if (options.onMessage !== undefined) {
                 yield* options.onMessage(entry);
               }
-              if (matched === undefined && isMatchingJsonRpcResponse(entry, options.requestId)) {
+              if (isMatchingJsonRpcResponse(entry, options.requestId)) {
                 matched = entry;
-                if (!drainAfterMatch) return;
+                return;
               }
             }
           }

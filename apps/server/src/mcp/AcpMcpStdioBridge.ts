@@ -243,6 +243,13 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       }
     });
 
+    const forwardServerInitiatedMessage = (entry: unknown): Effect.Effect<void> => {
+      // Forward live notifications and server-initiated requests; correlate JSON-RPC responses
+      // separately so foreign or duplicate response envelopes never leak onto stdout.
+      if (typeof asEnvelope(entry)?.method !== "string") return Effect.void;
+      return writeMessage(entry);
+    };
+
     const respondWithError = (
       requestId: unknown,
       message: string,
@@ -256,8 +263,15 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
 
     const forward: (line: string, envelope: JsonRpcEnvelope) => Effect.Effect<void> = Effect.fn(
       "AcpMcpStdioBridge.forward",
-    )(
-      function* (line: string, envelope: JsonRpcEnvelope) {
+    )(function* (line: string, envelope: JsonRpcEnvelope) {
+      const isResponse = envelope.id !== undefined && ("result" in envelope || "error" in envelope);
+      const clientRequestId =
+        !isResponse && (typeof envelope.id === "string" || typeof envelope.id === "number")
+          ? envelope.id
+          : undefined;
+      let terminalReplyWritten = false;
+
+      yield* Effect.gen(function* () {
         const response = yield* Effect.tryPromise({
           try: (signal) =>
             fetchImplementation(options.endpoint, {
@@ -276,42 +290,42 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         });
         sessionId = response.headers.get("mcp-session-id") ?? sessionId;
         if (!response.ok) {
-          if (envelope.id !== undefined) {
+          if (clientRequestId !== undefined) {
+            terminalReplyWritten = true;
             yield* respondWithError(
-              envelope.id,
+              clientRequestId,
               `T3.CodeShip MCP endpoint responded with HTTP ${response.status}.`,
             );
           }
           return yield* discardResponseBody(response);
         }
-        const isResponse =
-          envelope.id !== undefined && ("result" in envelope || "error" in envelope);
-        if (!isResponse && (typeof envelope.id === "string" || typeof envelope.id === "number")) {
-          yield* decodeWebMcpExchange(response, {
-            requestId: envelope.id,
+        if (clientRequestId !== undefined) {
+          const reply = yield* decodeWebMcpExchange(response, {
+            requestId: clientRequestId,
             maxTotalBytes: options.maxResponseBytes,
-            drainAfterMatch: true,
-            onMessage: handleServerPayload,
-          }).pipe(Effect.mapError(bridgeError), Effect.asVoid);
+            onMessage: forwardServerInitiatedMessage,
+          }).pipe(Effect.mapError(bridgeError));
+          protocolVersion = protocolVersionOf(reply) ?? protocolVersion;
+          terminalReplyWritten = true;
+          yield* writeMessage(reply);
         } else {
           yield* Stream.runForEach(
             responsePayloads(response, bridgeError, { maxTotalBytes: options.maxResponseBytes }),
             handleServerPayload,
           );
         }
-      },
-      (effect, _line, envelope) =>
-        effect.pipe(
-          Effect.catchCause((cause) => {
-            if (envelope.id === undefined) return Effect.void;
-            const error = Cause.squash(cause);
-            return respondWithError(
-              envelope.id,
-              `T3.CodeShip MCP bridge request failed: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }),
-        ),
-    );
+      }).pipe(
+        Effect.catchCause((cause) => {
+          if (terminalReplyWritten || clientRequestId === undefined) return Effect.void;
+          terminalReplyWritten = true;
+          const error = Cause.squash(cause);
+          return respondWithError(
+            clientRequestId,
+            `T3.CodeShip MCP bridge request failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }),
+      );
+    });
 
     // Order only session establishment; SSE responses must bypass it to avoid deadlock. Calls remain concurrent after initialization.
     let sessionBarrier: Effect.Effect<void> = Effect.void;

@@ -14,7 +14,8 @@ export type ConformanceFaultCategory =
   | "truncated_sse_event"
   | "malformed_json"
   | "missing_response"
-  | "too_large";
+  | "too_large"
+  | "stream_error";
 
 export type ConformanceReportedFault = ConformanceFaultCategory | "framing_error";
 
@@ -49,6 +50,27 @@ export interface McpSseConformanceCase {
       };
 }
 
+export type ChunkDeliveryMode =
+  | "single-chunk"
+  | "split-before-final-newline"
+  | "two-chunks"
+  | "one-byte";
+
+export interface McpSseEventSizeBoundaryCase {
+  readonly name: string;
+  readonly delivery: ChunkDeliveryMode;
+  readonly build: (requestId: string | number) => {
+    readonly contentType: string;
+    readonly maxEventSize: number;
+    readonly maxTotalBytes: number;
+    readonly bodyString: string;
+    readonly response: Response;
+  };
+  readonly expected:
+    | { readonly kind: "ok"; readonly payload: ConformancePayload }
+    | { readonly kind: "error"; readonly category: "too_large"; readonly retryable: false };
+}
+
 function makeToolCallResponseJson(requestId: string | number, payload: ConformancePayload): string {
   return JSON.stringify({
     jsonrpc: "2.0",
@@ -81,7 +103,7 @@ function categoryFromDecodeReason(
     case "event_too_large":
       return "too_large";
     case "stream_error":
-      return "malformed_json";
+      return "stream_error";
   }
 }
 
@@ -106,6 +128,30 @@ export function outcomeFromThrownDecodeError(cause: unknown): ConformanceOutcome
   throw new Error(`Expected a typed MCP decode error, received: ${String(cause)}`);
 }
 
+function chunksStreamResponse(
+  chunks: ReadonlyArray<Uint8Array>,
+  contentType: string,
+): ConformanceResponseBuild {
+  let index = 0;
+  let pulled = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (index >= chunks.length) {
+        controller.close();
+        return;
+      }
+      pulled += 1;
+      controller.enqueue(chunks[index]!);
+      index += 1;
+    },
+  });
+  return {
+    response: new Response(body, { status: 200, headers: { "content-type": contentType } }),
+    chunksPulled: () => pulled,
+    totalChunks: chunks.length,
+  };
+}
+
 function oneByteStreamResponse(text: string, contentType: string): ConformanceResponseBuild {
   const bytes = new TextEncoder().encode(text);
   let offset = 0;
@@ -128,28 +174,30 @@ function oneByteStreamResponse(text: string, contentType: string): ConformanceRe
   };
 }
 
-function floodStreamResponse(
-  chunks: ReadonlyArray<Uint8Array>,
+function singleChunkResponse(text: string, contentType: string): ConformanceResponseBuild {
+  return chunksStreamResponse([new TextEncoder().encode(text)], contentType);
+}
+
+function responseForDelivery(
+  text: string,
   contentType: string,
-): ConformanceResponseBuild {
-  let index = 0;
-  let pulled = 0;
-  const body = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (index >= chunks.length) {
-        controller.close();
-        return;
-      }
-      pulled += 1;
-      controller.enqueue(chunks[index]!);
-      index += 1;
-    },
-  });
-  return {
-    response: new Response(body, { status: 200, headers: { "content-type": contentType } }),
-    chunksPulled: () => pulled,
-    totalChunks: chunks.length,
-  };
+  delivery: ChunkDeliveryMode,
+  splitByteOffset?: number,
+): Response {
+  const bytes = new TextEncoder().encode(text);
+  if (delivery === "single-chunk") {
+    return singleChunkResponse(text, contentType).response;
+  }
+  if (delivery === "one-byte") {
+    return oneByteStreamResponse(text, contentType).response;
+  }
+  if (delivery === "split-before-final-newline") {
+    const cut = Math.max(0, bytes.byteLength - 1);
+    return chunksStreamResponse([bytes.subarray(0, cut), bytes.subarray(cut)], contentType)
+      .response;
+  }
+  const cut = splitByteOffset ?? Math.floor(bytes.byteLength / 2);
+  return chunksStreamResponse([bytes.subarray(0, cut), bytes.subarray(cut)], contentType).response;
 }
 
 const FLOOD_NOTIFICATION_COUNT = 250;
@@ -288,9 +336,56 @@ export const MCP_SSE_CONFORMANCE_CASES: ReadonlyArray<McpSseConformanceCase> = [
       return buildFloodBodyString(requestId);
     },
     buildResponse(requestId) {
-      return floodStreamResponse(buildFloodChunks(requestId), this.contentType);
+      return chunksStreamResponse(buildFloodChunks(requestId), this.contentType);
     },
     expected: { kind: "error", category: "too_large", retryable: false, failFast: true },
+  },
+  {
+    name: "same-chunk trailing notification exceeding maxTotalBytes does not invalidate a committed answer",
+    contentType: "text/event-stream",
+    maxTotalBytes: 512,
+    buildBodyString(requestId) {
+      const answer = makeToolCallResponseJson(requestId, { text: "same-chunk-cap", count: 12 });
+      const oversizedNotice = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: { pad: "x".repeat(2_048) },
+      });
+      return `data: ${answer}\n\ndata: ${oversizedNotice}\n\n`;
+    },
+    buildResponse(requestId) {
+      return singleChunkResponse(this.buildBodyString(requestId), this.contentType);
+    },
+    expected: { kind: "ok", payload: { text: "same-chunk-cap", count: 12 } },
+  },
+  {
+    name: "same-chunk trailing malformed JSON does not invalidate a committed answer",
+    contentType: "text/event-stream",
+    buildBodyString(requestId) {
+      const answer = makeToolCallResponseJson(requestId, {
+        text: "same-chunk-malformed-tail",
+        count: 13,
+      });
+      return `data: ${answer}\n\ndata: {broken-tail\n\n`;
+    },
+    buildResponse(requestId) {
+      return singleChunkResponse(this.buildBodyString(requestId), this.contentType);
+    },
+    expected: { kind: "ok", payload: { text: "same-chunk-malformed-tail", count: 13 } },
+  },
+  {
+    name: "same-chunk foreign and duplicate responses resolve to the first matching answer only",
+    contentType: "text/event-stream",
+    buildBodyString(requestId) {
+      const foreign = makeToolCallResponseJson(999_999, { text: "foreign", count: 0 });
+      const first = makeToolCallResponseJson(requestId, { text: "first-only", count: 14 });
+      const duplicate = makeToolCallResponseJson(requestId, { text: "duplicate", count: 99 });
+      return `data: ${foreign}\n\ndata: ${first}\n\ndata: ${duplicate}\n\n`;
+    },
+    buildResponse(requestId) {
+      return singleChunkResponse(this.buildBodyString(requestId), this.contentType);
+    },
+    expected: { kind: "ok", payload: { text: "first-only", count: 14 } },
   },
   {
     name: "unterminated EOF with matching response and no trailing newline returns retryable truncation fault",
@@ -373,11 +468,122 @@ export const MCP_SSE_CONFORMANCE_CASES: ReadonlyArray<McpSseConformanceCase> = [
   },
 ];
 
+const BOUNDARY_DELIVERIES: ReadonlyArray<ChunkDeliveryMode> = [
+  "single-chunk",
+  "split-before-final-newline",
+  "one-byte",
+];
+
+export const MCP_SSE_EVENT_SIZE_BOUNDARY_CASES: ReadonlyArray<McpSseEventSizeBoundaryCase> = [
+  ...BOUNDARY_DELIVERIES.map((delivery): McpSseEventSizeBoundaryCase => ({
+    name: `accepts ASCII event at exact UTF-8 maxEventSize boundary (${delivery})`,
+    delivery,
+    build(requestId) {
+      const payload: ConformancePayload = { text: "exact-ascii", count: 1 };
+      const json = makeToolCallResponseJson(requestId, payload);
+      const exactBytes = new TextEncoder().encode(json).byteLength;
+      const bodyString = `data: ${json}\n\n`;
+      return {
+        contentType: "text/event-stream",
+        maxEventSize: exactBytes,
+        maxTotalBytes: 64 * 1024,
+        bodyString,
+        response: responseForDelivery(bodyString, "text/event-stream", delivery),
+      };
+    },
+    expected: { kind: "ok", payload: { text: "exact-ascii", count: 1 } },
+  })),
+  ...BOUNDARY_DELIVERIES.map((delivery): McpSseEventSizeBoundaryCase => ({
+    name: `rejects ASCII event 1 byte above UTF-8 maxEventSize boundary (${delivery})`,
+    delivery,
+    build(requestId) {
+      const payload: ConformancePayload = { text: "over-by-one", count: 2 };
+      const json = makeToolCallResponseJson(requestId, payload);
+      const exactBytes = new TextEncoder().encode(json).byteLength;
+      const bodyString = `data: ${json}\n\n`;
+      return {
+        contentType: "text/event-stream",
+        maxEventSize: exactBytes - 1,
+        maxTotalBytes: 64 * 1024,
+        bodyString,
+        response: responseForDelivery(bodyString, "text/event-stream", delivery),
+      };
+    },
+    expected: { kind: "error", category: "too_large", retryable: false },
+  })),
+  ...BOUNDARY_DELIVERIES.map((delivery): McpSseEventSizeBoundaryCase => ({
+    name: `accepts multibyte UTF-8 event at exact maxEventSize boundary (${delivery})`,
+    delivery,
+    build(requestId) {
+      const payload: ConformancePayload = { text: "café 😀 日本語", count: 3 };
+      const json = makeToolCallResponseJson(requestId, payload);
+      const exactBytes = new TextEncoder().encode(json).byteLength;
+      const bodyString = `data: ${json}\n\n`;
+      return {
+        contentType: "text/event-stream",
+        maxEventSize: exactBytes,
+        maxTotalBytes: 64 * 1024,
+        bodyString,
+        response: responseForDelivery(bodyString, "text/event-stream", delivery),
+      };
+    },
+    expected: { kind: "ok", payload: { text: "café 😀 日本語", count: 3 } },
+  })),
+  ...BOUNDARY_DELIVERIES.map((delivery): McpSseEventSizeBoundaryCase => ({
+    name: `rejects multibyte UTF-8 event whose UTF-8 bytes exceed maxEventSize despite shorter UTF-16 length (${delivery})`,
+    delivery,
+    build(requestId) {
+      const payload: ConformancePayload = { text: "😀".repeat(12) + "日本語".repeat(8), count: 4 };
+      const json = makeToolCallResponseJson(requestId, payload);
+      const exactBytes = new TextEncoder().encode(json).byteLength;
+      // Strictly above UTF-16 code-unit length and strictly below UTF-8 byte length.
+      const maxEventSize = json.length + Math.floor((exactBytes - json.length) / 2);
+      const bodyString = `data: ${json}\n\n`;
+      return {
+        contentType: "text/event-stream",
+        maxEventSize,
+        maxTotalBytes: 64 * 1024,
+        bodyString,
+        response: responseForDelivery(bodyString, "text/event-stream", delivery),
+      };
+    },
+    expected: { kind: "error", category: "too_large", retryable: false },
+  })),
+  ...(["single-chunk", "two-chunks", "one-byte"] as const).map(
+    (delivery): McpSseEventSizeBoundaryCase => ({
+      name: `trailing event exceeding maxEventSize does not invalidate committed answer (${delivery})`,
+      delivery,
+      build(requestId) {
+        const payload: ConformancePayload = { text: "committed-first", count: 5 };
+        const json = makeToolCallResponseJson(requestId, payload);
+        const exactBytes = new TextEncoder().encode(json).byteLength;
+        const firstFrame = `data: ${json}\n\n`;
+        const oversizedNotice = JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: { pad: "z".repeat(exactBytes * 3) },
+        });
+        const bodyString = `${firstFrame}data: ${oversizedNotice}\n\n`;
+        const splitByteOffset = new TextEncoder().encode(firstFrame).byteLength;
+        return {
+          contentType: "text/event-stream",
+          maxEventSize: exactBytes,
+          maxTotalBytes: 64 * 1024,
+          bodyString,
+          response: responseForDelivery(bodyString, "text/event-stream", delivery, splitByteOffset),
+        };
+      },
+      expected: { kind: "ok", payload: { text: "committed-first", count: 5 } },
+    }),
+  ),
+];
+
 export function assertConformanceOutcome(
-  testCase: McpSseConformanceCase,
+  testCase: Pick<McpSseConformanceCase, "expected">,
   outcome: ConformanceOutcome,
   options?: {
     readonly allowCollapsedFramingFault?: boolean;
+    readonly expectedRetryableOverride?: boolean;
     readonly chunksPulled?: number;
     readonly totalChunks?: number;
   },
@@ -388,7 +594,8 @@ export function assertConformanceOutcome(
   }
   expect(outcome.kind).toBe("error");
   if (outcome.kind !== "error") return;
-  expect(outcome.retryable).toBe(testCase.expected.retryable);
+  const expectedRetryable = options?.expectedRetryableOverride ?? testCase.expected.retryable;
+  expect(outcome.retryable).toBe(expectedRetryable);
   if (
     options?.allowCollapsedFramingFault &&
     outcome.category === "framing_error" &&

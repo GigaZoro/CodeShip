@@ -1,8 +1,12 @@
+import { describe, expect, it } from "@effect/vitest";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import { describe, expect, it } from "vite-plus/test";
+import * as Effect from "effect/Effect";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import {
   classifyPeerFailure,
+  isPeerRelayFailure,
   mayHaveStartedPeerLaunch,
   peerFailureLogContext,
 } from "./PeerFailure.ts";
@@ -89,4 +93,72 @@ it("distinguishes a handshake failure from a lost reply using explicit execution
   expect(
     classifyPeerFailure({ code: "peer_offline", executed: "unknown" }).postDispatchOutcomeUnknown,
   ).toBe(true);
+});
+
+describe("isPeerRelayFailure", () => {
+  const request = HttpClientRequest.post("https://peer.example/mcp");
+  const makeResponse = (body: string, status: number, contentType: string) =>
+    HttpClientResponse.fromWeb(
+      request,
+      new Response(body, { status, headers: { "content-type": contentType } }),
+    );
+  const sseErrorOpen = 'data: {"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"';
+  const sseErrorClose = '"}}';
+  const crAtBoundaryPad = "x".repeat(1024 - sseErrorOpen.length - sseErrorClose.length - 1);
+
+  it.effect.each([
+    {
+      label: "plain JSON 500 JSON-RPC error",
+      body: '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}',
+      status: 500,
+      contentType: "application/json",
+      expected: false,
+    },
+    {
+      label: "LF-terminated SSE 500 JSON-RPC error under 1024 bytes",
+      body: 'data: {"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}\n\n',
+      status: 500,
+      contentType: "text/event-stream",
+      expected: false,
+    },
+    {
+      label: "CRLF-terminated SSE 500 JSON-RPC error under 1024 bytes",
+      body: 'data: {"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}\r\n\r\n',
+      status: 500,
+      contentType: "text/event-stream",
+      expected: false,
+    },
+    {
+      label: "bounded-prefix SSE 500 JSON-RPC error exceeding 1024 bytes",
+      body: `${sseErrorOpen}${"x".repeat(1500)}${sseErrorClose}\n\n`,
+      status: 500,
+      contentType: "text/event-stream",
+      expected: false,
+    },
+    {
+      label: "bounded-prefix SSE 500 JSON-RPC error cut immediately after CR at 1024 bytes",
+      body: `${sseErrorOpen}${crAtBoundaryPad}${sseErrorClose}\r\n\r\n`,
+      status: 500,
+      contentType: "text/event-stream",
+      expected: false,
+    },
+    {
+      label: "unterminated SSE 500 body under 1024 bytes",
+      body: 'data: {"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}',
+      status: 500,
+      contentType: "text/event-stream",
+      expected: true,
+    },
+    {
+      label: "HTML 502 gateway error page",
+      body: "<html><body>502 Bad Gateway</body></html>",
+      status: 502,
+      contentType: "text/html",
+      expected: true,
+    },
+  ])("classifies $label as relay failure = $expected", ({ body, status, contentType, expected }) =>
+    Effect.gen(function* () {
+      expect(yield* isPeerRelayFailure(makeResponse(body, status, contentType))).toBe(expected);
+    }),
+  );
 });

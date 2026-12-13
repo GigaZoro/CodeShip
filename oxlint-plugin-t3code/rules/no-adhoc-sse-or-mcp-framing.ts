@@ -18,14 +18,35 @@ const FUNCTION_TYPES = new Set([
 ]);
 
 const NEWLINE_REGEX_PATTERN = /\\r|\\n/u;
+const BLANK_LINE_SPLIT_REGEX_PATTERN = /(?:\\r\??\\n|\\n){2}|(?:\\r){2}/u;
 const DATA_URI_REGEX_HINT = /[,;]|image|video|audio|text\/|application\/|base64/iu;
+const URI_RECEIVER_NAME_PATTERN = /(?:url|uri|src|href|image|img|icon|avatar)/iu;
+const URI_SCHEME_PREFIXES = [
+  "http:",
+  "https:",
+  "http://",
+  "https://",
+  "blob:",
+  "file:",
+  "mailto:",
+  "data:image/",
+  "data:text/",
+  "data:application/",
+  "data:audio/",
+  "data:video/",
+];
+const SSE_MARKER_PREFIXES = new Set(["event:", "id:", "retry:", ":"]);
 const EVENT_STREAM_REGEX_PATTERN = /text\\\/event-stream/iu;
 const EMBEDDED_EVENT_STREAM_PATTERN = /text\/event-stream/iu;
 const EMBEDDED_SSE_DATA_PATTERN =
   /(?:startsWith\s*\(\s*["']data: ?["']|field\s*===\s*["']data["'])/u;
 const EMBEDDED_LINE_PARSE_PATTERN = /(?:\.split\s*\(|charCodeAt\s*\(|splitLines)/u;
 
-function staticStringValue(node: unknown): Option.Option<string> {
+type ConstBinding =
+  | { readonly kind: "string"; readonly value: string }
+  | { readonly kind: "regex"; readonly value: string };
+
+function literalStringValue(node: unknown): Option.Option<string> {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return Option.none();
   const expr = unwrapped.value;
@@ -38,7 +59,7 @@ function staticStringValue(node: unknown): Option.Option<string> {
   return Option.none();
 }
 
-function regexPatternValue(node: unknown): Option.Option<string> {
+function literalRegexPatternValue(node: unknown): Option.Option<string> {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return Option.none();
   const expr = unwrapped.value;
@@ -48,13 +69,57 @@ function regexPatternValue(node: unknown): Option.Option<string> {
   return Option.none();
 }
 
-function isNewlineSeparatorArg(node: unknown): boolean {
-  const str = staticStringValue(node);
-  if (Option.isSome(str)) {
-    return str.value.includes("\n") || str.value.includes("\r");
+function resolveStringValue(
+  node: unknown,
+  constBindings: ReadonlyMap<string, ConstBinding | null>,
+): Option.Option<string> {
+  const literal = literalStringValue(node);
+  if (Option.isSome(literal)) return literal;
+  const unwrapped = unwrapExpression(node);
+  if (Option.isSome(unwrapped) && unwrapped.value.type === "Identifier") {
+    const binding = constBindings.get(unwrapped.value.name);
+    if (binding !== undefined && binding !== null && binding.kind === "string") {
+      return Option.some(binding.value);
+    }
   }
-  const regex = regexPatternValue(node);
-  return Option.isSome(regex) && NEWLINE_REGEX_PATTERN.test(regex.value);
+  return Option.none();
+}
+
+function resolveRegexPatternValue(
+  node: unknown,
+  constBindings: ReadonlyMap<string, ConstBinding | null>,
+): Option.Option<string> {
+  const literal = literalRegexPatternValue(node);
+  if (Option.isSome(literal)) return literal;
+  const unwrapped = unwrapExpression(node);
+  if (Option.isSome(unwrapped) && unwrapped.value.type === "Identifier") {
+    const binding = constBindings.get(unwrapped.value.name);
+    if (binding !== undefined && binding !== null && binding.kind === "regex") {
+      return Option.some(binding.value);
+    }
+  }
+  return Option.none();
+}
+
+function isNewlineSeparatorArg(
+  node: unknown,
+  constBindings: ReadonlyMap<string, ConstBinding | null>,
+): { readonly isNewline: boolean; readonly isBlankLine: boolean } {
+  const str = resolveStringValue(node, constBindings);
+  if (Option.isSome(str)) {
+    const isNewline = str.value.includes("\n") || str.value.includes("\r");
+    const isBlankLine =
+      str.value.includes("\n\n") || str.value.includes("\r\n\r\n") || str.value.includes("\r\r");
+    return { isNewline, isBlankLine };
+  }
+  const regex = resolveRegexPatternValue(node, constBindings);
+  if (Option.isSome(regex) && NEWLINE_REGEX_PATTERN.test(regex.value)) {
+    return {
+      isNewline: true,
+      isBlankLine: BLANK_LINE_SPLIT_REGEX_PATTERN.test(regex.value),
+    };
+  }
+  return { isNewline: false, isBlankLine: false };
 }
 
 function isSseDataPrefixString(value: string): boolean {
@@ -69,12 +134,19 @@ function isEventStreamString(value: string): boolean {
   return value.toLowerCase() === "text/event-stream";
 }
 
-function enclosingFunctions(node: ESTree.Node): ReadonlyArray<ESTree.Node> {
+function nonCallbackEnclosingFunctions(node: ESTree.Node): ReadonlyArray<ESTree.Node> {
   const owners: Array<ESTree.Node> = [];
   let current = node.parent;
   while (current !== null && current !== undefined) {
     if (FUNCTION_TYPES.has(current.type)) {
-      owners.push(current);
+      const isInlineCallback =
+        (current.type === "ArrowFunctionExpression" ||
+          (current.type === "FunctionExpression" && current.id === null)) &&
+        current.parent?.type === "CallExpression" &&
+        current.parent.arguments.includes(current as ESTree.Expression);
+      if (!isInlineCallback) {
+        owners.push(current);
+      }
     }
     current = current.parent;
   }
@@ -82,16 +154,17 @@ function enclosingFunctions(node: ESTree.Node): ReadonlyArray<ESTree.Node> {
 }
 
 /**
- * Returns true if `candidate` shares a nearby enclosing function scope with `anchor`
- * (same function, immediate parent function for callbacks like `.split("\n").filter(l => ...)`,
- * or both at module top level).
+ * Returns true if `candidate` shares a nearby non-callback execution scope with `anchor`
+ * (same function, nested helper inside it, or both executing at module top level — including
+ * inline array/stream callbacks such as `text.split("\n").filter(line => ...)`).
  */
 function isScopeAdjacent(anchor: ESTree.Node, candidate: ESTree.Node): boolean {
-  const anchorFns = enclosingFunctions(anchor);
-  const candidateFns = enclosingFunctions(candidate);
+  const anchorFns = nonCallbackEnclosingFunctions(anchor);
+  const candidateFns = nonCallbackEnclosingFunctions(candidate);
   if (anchorFns.length === 0 && candidateFns.length === 0) return true;
-  const anchorNearby = new Set(anchorFns.slice(0, 3));
-  return candidateFns.slice(0, 3).some((fn) => anchorNearby.has(fn));
+  if (anchorFns.length === 0 || candidateFns.length === 0) return false;
+  const anchorNearby = new Set(anchorFns.slice(0, 2));
+  return candidateFns.slice(0, 2).some((fn) => anchorNearby.has(fn));
 }
 
 function isMemberNamed(
@@ -104,15 +177,21 @@ function isMemberNamed(
   return Option.isSome(prop) && prop.value === name;
 }
 
-function isSseFieldComparison(node: ESTree.BinaryExpression): Option.Option<string> {
-  if (node.operator !== "===" && node.operator !== "==") return Option.none();
-  const left = staticStringValue(node.left);
-  const right = staticStringValue(node.right);
-  const value = Option.isSome(left) ? left.value : Option.isSome(right) ? right.value : undefined;
-  if (value === "data" || value === "event" || value === "id" || value === "retry") {
-    return Option.some(value);
+function receiverIdentifierName(node: ESTree.CallExpression): string | undefined {
+  const callee = unwrapExpression(node.callee);
+  if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return undefined;
+  const obj = unwrapExpression(callee.value.object);
+  if (Option.isNone(obj)) return undefined;
+  if (obj.value.type === "Identifier") return obj.value.name;
+  if (obj.value.type === "MemberExpression" && obj.value.property.type === "Identifier") {
+    return obj.value.property.name;
   }
-  return Option.none();
+  return undefined;
+}
+
+interface SseDataCheckCandidate {
+  readonly node: ESTree.CallExpression;
+  readonly ambiguousDataPrefix: boolean;
 }
 
 export default defineRule({
@@ -128,20 +207,53 @@ export default defineRule({
 
     let hasCanonicalSseImport = false;
     let mentionsEventStreamLiteral = false;
-    const newlineSplitters: Array<ESTree.Node> = [];
-    const sseDataChecks: Array<ESTree.Node> = [];
-    const eventStreamTypeChecks: Array<ESTree.Node> = [];
-    const colonIndexChecks: Array<ESTree.Node> = [];
-    const fieldNameChecks: Array<{ readonly node: ESTree.Node; readonly field: string }> = [];
+    const constBindings = new Map<string, ConstBinding | null>();
+    const newlineSplitters: Array<{ readonly node: ESTree.Node; readonly blankLine: boolean }> = [];
+    const callExpressions: Array<ESTree.CallExpression> = [];
+    const binaryExpressions: Array<ESTree.BinaryExpression> = [];
     const embeddedSseTemplates: Array<ESTree.Node> = [];
+    const dataUriEvidenceNodes: Array<ESTree.Node> = [];
+    const ssePayloadEvidenceNodes: Array<ESTree.Node> = [];
+
+    const recordConstBinding = (name: string, value: ConstBinding | null) => {
+      if (constBindings.has(name)) {
+        constBindings.set(name, null);
+        return;
+      }
+      constBindings.set(name, value);
+    };
 
     return {
       ImportDeclaration(node) {
         if (node.importKind === "type") return;
-        const source = staticStringValue(node.source);
+        const source = literalStringValue(node.source);
         if (Option.isSome(source) && CANONICAL_SSE_MODULES.has(source.value)) {
           hasCanonicalSseImport = true;
         }
+      },
+
+      VariableDeclarator(node) {
+        if (node.id.type !== "Identifier") return;
+        const parent = node.parent;
+        if (parent?.type !== "VariableDeclaration" || parent.kind !== "const") {
+          recordConstBinding(node.id.name, null);
+          return;
+        }
+        if (node.init === null || node.init === undefined) {
+          recordConstBinding(node.id.name, null);
+          return;
+        }
+        const str = literalStringValue(node.init);
+        if (Option.isSome(str)) {
+          recordConstBinding(node.id.name, { kind: "string", value: str.value });
+          return;
+        }
+        const regex = literalRegexPatternValue(node.init);
+        if (Option.isSome(regex)) {
+          recordConstBinding(node.id.name, { kind: "regex", value: regex.value });
+          return;
+        }
+        recordConstBinding(node.id.name, null);
       },
 
       Literal(node) {
@@ -168,6 +280,17 @@ export default defineRule({
         }
       },
 
+      NewExpression(node) {
+        const callee = unwrapExpression(node.callee);
+        if (
+          Option.isSome(callee) &&
+          callee.value.type === "Identifier" &&
+          callee.value.name === "URL"
+        ) {
+          dataUriEvidenceNodes.push(node);
+        }
+      },
+
       MemberExpression(node) {
         if (isMemberNamed(sourceCode, node, "splitLines")) {
           const obj = unwrapExpression(node.object);
@@ -176,7 +299,7 @@ export default defineRule({
             obj.value.type === "Identifier" &&
             obj.value.name === "Stream"
           ) {
-            newlineSplitters.push(node);
+            newlineSplitters.push({ node, blankLine: false });
           }
         }
       },
@@ -188,114 +311,175 @@ export default defineRule({
           node.operator === "==" ||
           node.operator === "!="
         ) {
-          const left = staticStringValue(node.left);
-          const right = staticStringValue(node.right);
+          binaryExpressions.push(node);
+        }
+      },
+
+      CallExpression(node) {
+        callExpressions.push(node);
+      },
+
+      "Program:exit"() {
+        const sseDataChecks: Array<SseDataCheckCandidate> = [];
+        const eventStreamTypeChecks: Array<ESTree.Node> = [];
+        const colonIndexChecks: Array<ESTree.Node> = [];
+        const fieldNameChecks: Array<{ readonly node: ESTree.Node; readonly field: string }> = [];
+
+        for (const node of binaryExpressions) {
+          const left = resolveStringValue(node.left, constBindings);
+          const right = resolveStringValue(node.right, constBindings);
           if (
             (Option.isSome(left) && isEventStreamString(left.value)) ||
             (Option.isSome(right) && isEventStreamString(right.value))
           ) {
             eventStreamTypeChecks.push(node);
           }
-        }
-        const field = isSseFieldComparison(node);
-        if (Option.isSome(field)) {
-          fieldNameChecks.push({ node, field: field.value });
-        }
-      },
-
-      CallExpression(node) {
-        const callee = unwrapExpression(node.callee);
-        if (Option.isNone(callee)) return;
-
-        if (callee.value.type === "Identifier" && callee.value.name === "createInterface") {
-          newlineSplitters.push(node);
-          return;
+          if (node.operator === "===" || node.operator === "==") {
+            const value = Option.isSome(left)
+              ? left.value
+              : Option.isSome(right)
+                ? right.value
+                : undefined;
+            if (value === "data" || value === "event" || value === "id" || value === "retry") {
+              fieldNameChecks.push({ node, field: value });
+            }
+          }
         }
 
-        if (callee.value.type === "MemberExpression") {
-          const method = resolvePropertyName(sourceCode, callee.value.property);
-          if (Option.isNone(method)) return;
-          const firstArg = node.arguments[0];
+        for (const node of callExpressions) {
+          const callee = unwrapExpression(node.callee);
+          if (Option.isNone(callee)) continue;
 
-          if (method.value === "createInterface") {
-            newlineSplitters.push(node);
-            return;
+          if (callee.value.type === "Identifier" && callee.value.name === "createInterface") {
+            newlineSplitters.push({ node, blankLine: false });
+            continue;
           }
 
-          if (
-            method.value === "split" &&
-            firstArg !== undefined &&
-            isNewlineSeparatorArg(firstArg)
-          ) {
-            newlineSplitters.push(node);
-            return;
+          if (callee.value.type !== "MemberExpression") continue;
+          const method = resolvePropertyName(sourceCode, callee.value.property);
+          if (Option.isNone(method)) continue;
+          const firstArg = node.arguments[0];
+
+          if (method.value === "parse") {
+            const obj = unwrapExpression(callee.value.object);
+            if (
+              Option.isSome(obj) &&
+              obj.value.type === "Identifier" &&
+              obj.value.name === "JSON"
+            ) {
+              ssePayloadEvidenceNodes.push(node);
+            }
+            continue;
+          }
+
+          if (method.value === "slice" || method.value === "substring") {
+            if (
+              firstArg !== undefined &&
+              firstArg.type === "Literal" &&
+              (firstArg.value === 5 || firstArg.value === 6)
+            ) {
+              ssePayloadEvidenceNodes.push(node);
+            }
+            continue;
+          }
+
+          if (method.value === "createInterface") {
+            newlineSplitters.push({ node, blankLine: false });
+            continue;
+          }
+
+          if (method.value === "split" && firstArg !== undefined) {
+            const newlineInfo = isNewlineSeparatorArg(firstArg, constBindings);
+            if (newlineInfo.isNewline) {
+              newlineSplitters.push({ node, blankLine: newlineInfo.isBlankLine });
+              if (newlineInfo.isBlankLine) ssePayloadEvidenceNodes.push(node);
+            }
+            continue;
           }
 
           if (method.value === "startsWith" && firstArg !== undefined) {
-            const arg = staticStringValue(firstArg);
+            const arg = resolveStringValue(firstArg, constBindings);
             if (Option.isSome(arg)) {
               if (isSseDataPrefixString(arg.value)) {
-                sseDataChecks.push(node);
-                return;
+                sseDataChecks.push({ node, ambiguousDataPrefix: arg.value === "data:" });
+                continue;
               }
               if (isEventStreamString(arg.value)) {
                 eventStreamTypeChecks.push(node);
-                return;
+                continue;
+              }
+              if (SSE_MARKER_PREFIXES.has(arg.value)) {
+                ssePayloadEvidenceNodes.push(node);
+                continue;
+              }
+              const lowered = arg.value.toLowerCase();
+              if (URI_SCHEME_PREFIXES.some((prefix) => lowered.startsWith(prefix))) {
+                dataUriEvidenceNodes.push(node);
               }
             }
+            continue;
           }
 
           if (
             (method.value === "includes" || method.value === "indexOf") &&
             firstArg !== undefined
           ) {
-            const arg = staticStringValue(firstArg);
+            const arg = resolveStringValue(firstArg, constBindings);
             if (Option.isSome(arg)) {
               if (isEventStreamString(arg.value)) {
                 eventStreamTypeChecks.push(node);
-                return;
+                continue;
               }
               if (method.value === "indexOf" && arg.value === ":") {
                 colonIndexChecks.push(node);
-                return;
+                continue;
+              }
+              const lowered = arg.value.toLowerCase();
+              if (lowered.includes("base64") || lowered === ";base64,") {
+                dataUriEvidenceNodes.push(node);
               }
             }
+            continue;
           }
 
-          if (
-            (method.value === "test" || method.value === "exec") &&
-            callee.value.object.type === "Literal"
-          ) {
-            const pattern = regexPatternValue(callee.value.object);
+          if (method.value === "test" || method.value === "exec") {
+            const pattern = resolveRegexPatternValue(callee.value.object, constBindings);
             if (Option.isSome(pattern)) {
               if (isSseDataLineRegex(pattern.value)) {
-                sseDataChecks.push(node);
-                return;
+                sseDataChecks.push({ node, ambiguousDataPrefix: false });
+                continue;
+              }
+              if (DATA_URI_REGEX_HINT.test(pattern.value)) {
+                dataUriEvidenceNodes.push(node);
+                continue;
               }
               if (EVENT_STREAM_REGEX_PATTERN.test(pattern.value)) {
                 eventStreamTypeChecks.push(node);
-                return;
+                continue;
               }
             }
+            continue;
           }
 
           if ((method.value === "replace" || method.value === "match") && firstArg !== undefined) {
-            const pattern = regexPatternValue(firstArg);
+            const pattern = resolveRegexPatternValue(firstArg, constBindings);
             if (Option.isSome(pattern)) {
               if (isSseDataLineRegex(pattern.value)) {
-                sseDataChecks.push(node);
-                return;
+                sseDataChecks.push({ node, ambiguousDataPrefix: false });
+                continue;
+              }
+              if (DATA_URI_REGEX_HINT.test(pattern.value)) {
+                dataUriEvidenceNodes.push(node);
+                continue;
               }
               if (EVENT_STREAM_REGEX_PATTERN.test(pattern.value)) {
                 eventStreamTypeChecks.push(node);
-                return;
+                continue;
               }
             }
           }
         }
-      },
 
-      "Program:exit"() {
         const reported = new Set<ESTree.Node>();
         const reportOnce = (node: ESTree.Node) => {
           if (reported.has(node)) return;
@@ -311,16 +495,31 @@ export default defineRule({
 
         for (const check of sseDataChecks) {
           const adjacentSplitter = newlineSplitters.some((splitter) =>
-            isScopeAdjacent(check, splitter),
+            isScopeAdjacent(check.node, splitter.node),
           );
-          if (adjacentSplitter || hasEventStreamCheck) {
-            reportOnce(check);
+          if (!adjacentSplitter && !hasEventStreamCheck) continue;
+
+          if (check.ambiguousDataPrefix && !hasEventStreamCheck && !mentionsEventStreamLiteral) {
+            const hasStrongSseEvidence = ssePayloadEvidenceNodes.some((evidence) =>
+              isScopeAdjacent(check.node, evidence),
+            );
+            if (!hasStrongSseEvidence) {
+              const receiverName = receiverIdentifierName(check.node);
+              const looksLikeUriReceiver =
+                receiverName !== undefined && URI_RECEIVER_NAME_PATTERN.test(receiverName);
+              const hasUriEvidence =
+                looksLikeUriReceiver ||
+                dataUriEvidenceNodes.some((evidence) => isScopeAdjacent(check.node, evidence));
+              if (hasUriEvidence) continue;
+            }
           }
+
+          reportOnce(check.node);
         }
 
         for (const typeCheck of eventStreamTypeChecks) {
           const adjacentSplitter = newlineSplitters.some((splitter) =>
-            isScopeAdjacent(typeCheck, splitter),
+            isScopeAdjacent(typeCheck, splitter.node),
           );
           if (!hasCanonicalSseImport || adjacentSplitter) {
             reportOnce(typeCheck);

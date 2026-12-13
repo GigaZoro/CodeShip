@@ -162,16 +162,17 @@ export const isPeerRelayFailure = (
     Stream.runLast,
     Effect.map(
       Option.exists((prefix) => {
-        const text = prefix.toString("utf8").trim();
-        if (text.length === 0) return false;
+        const rawText = prefix.toString("utf8");
+        const trimmed = rawText.trim();
+        if (trimmed.length === 0) return false;
         const frames: Array<string> = [];
-        if (text.startsWith("{")) {
-          frames.push(text);
+        if (trimmed.startsWith("{")) {
+          frames.push(trimmed);
         } else {
           const parser = Sse.makeParser((event) => {
             if (event._tag === "Event" && event.data.length > 0) frames.push(event.data);
           });
-          parser.feed(text);
+          parser.feed(rawText);
           // This sniffer slices 5xx bodies at EDGE_BODY_PREFIX_BYTES, so a long error frame may
           // be cut mid-event; flush only that synthetic prefix cut to inspect its opening token.
           if (prefix.length === EDGE_BODY_PREFIX_BYTES) {

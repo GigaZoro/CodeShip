@@ -13,9 +13,11 @@ import {
   assertConformanceOutcome,
   extractConformancePayloadFromResult,
   MCP_SSE_CONFORMANCE_CASES,
+  MCP_SSE_EVENT_SIZE_BOUNDARY_CASES,
   outcomeFromThrownDecodeError,
   type ConformanceOutcome,
   type McpSseConformanceCase,
+  type McpSseEventSizeBoundaryCase,
 } from "@t3tools/shared/testing/mcpSseConformance";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -170,10 +172,13 @@ function runPeerMcpClientCase(testCase: McpSseConformanceCase) {
                 failure.code === "orchestration_error" &&
                 failure.message.includes("larger than")
               ) {
+                // PeerMcpClient intentionally translates oversized replies to `orchestration_error`
+                // (`retryableInWorkflow: true`, `delegatedRelaunch: "never"` in PeerFailure.ts).
+                expect(policy.delegatedRelaunch).toBe("never");
                 return {
                   kind: "error" as const,
                   category: "too_large" as const,
-                  retryable: false,
+                  retryable: policy.retryableInWorkflow,
                 };
               }
               throw new Error(`Unexpected PeerMcpClient failure: ${JSON.stringify(failure)}`);
@@ -182,6 +187,9 @@ function runPeerMcpClientCase(testCase: McpSseConformanceCase) {
         );
       assertConformanceOutcome(testCase, outcome, {
         allowCollapsedFramingFault: true,
+        ...(testCase.expected.kind === "error" && testCase.expected.category === "too_large"
+          ? { expectedRetryableOverride: true }
+          : {}),
         ...(chunksPulled === undefined ? {} : { chunksPulled: chunksPulled() }),
         ...(totalChunks === undefined ? {} : { totalChunks }),
       });
@@ -269,16 +277,24 @@ function runAcpStdioBridgeCase(testCase: McpSseConformanceCase) {
           readonly error?: { readonly code: number; readonly message: string };
         },
     );
-    const answer = messages.find(
-      (msg) =>
-        msg.id === requestId && msg.method === undefined && ("result" in msg || "error" in msg),
+    // Verify the complete stdout sequence: every non-terminal message must be a server-initiated
+    // request or notification (no foreign JSON-RPC response envelopes), and there must be exactly
+    // one terminal JSON-RPC reply for `requestId` as the final message.
+    const terminalReplies = messages.filter(
+      (msg) => msg.method === undefined && ("result" in msg || "error" in msg),
     );
-    expect(answer).toBeDefined();
+    expect(terminalReplies).toHaveLength(1);
+    const answer = terminalReplies[0]!;
+    expect(answer.id).toBe(requestId);
+    expect(messages.at(-1)).toEqual(answer);
+    for (const prefixMessage of messages.slice(0, -1)) {
+      expect(typeof prefixMessage.method).toBe("string");
+    }
     let outcome: ConformanceOutcome;
-    if (answer?.result !== undefined) {
+    if (answer.result !== undefined) {
       outcome = { kind: "ok", payload: extractConformancePayloadFromResult(answer.result) };
     } else {
-      const text = answer?.error?.message ?? "";
+      const text = answer.error?.message ?? "";
       if (text.includes("uncommitted event")) {
         outcome = { kind: "error", category: "truncated_sse_event", retryable: true };
       } else if (text.includes("malformed JSON")) {
@@ -404,6 +420,54 @@ async function runFakeProviderAgentCase(testCase: McpSseConformanceCase) {
   });
 }
 
+async function runPiParseSseOrJsonBoundaryCase(testCase: McpSseEventSizeBoundaryCase) {
+  const requestId = 1;
+  const built = testCase.build(requestId);
+  let outcome: ConformanceOutcome;
+  try {
+    const parsed = piExtension.parseSseOrJson(built.bodyString, built.contentType, requestId, {
+      maxEventSize: built.maxEventSize,
+      maxTotalBytes: built.maxTotalBytes,
+    });
+    outcome = { kind: "ok", payload: extractConformancePayloadFromResult(parsed.result) };
+  } catch (error) {
+    outcome = outcomeFromThrownDecodeError(error);
+  }
+  assertConformanceOutcome(testCase, outcome);
+}
+
+async function runPiStreamingBoundaryCase(testCase: McpSseEventSizeBoundaryCase) {
+  const requestId = 1;
+  const built = testCase.build(requestId);
+  let outcome: ConformanceOutcome;
+  try {
+    const parsed = await piExtension.readMcpResponse(built.response, requestId, {
+      maxEventSize: built.maxEventSize,
+      maxTotalBytes: built.maxTotalBytes,
+    });
+    outcome = { kind: "ok", payload: extractConformancePayloadFromResult(parsed.result) };
+  } catch (error) {
+    outcome = outcomeFromThrownDecodeError(error);
+  }
+  assertConformanceOutcome(testCase, outcome);
+}
+
+async function runFakeProviderBoundaryCase(testCase: McpSseEventSizeBoundaryCase) {
+  const requestId = 3;
+  const built = testCase.build(requestId);
+  let outcome: ConformanceOutcome;
+  try {
+    const parsed = await readFakeProviderMcpResponse(built.response, requestId, {
+      maxEventSize: built.maxEventSize,
+      maxTotalBytes: built.maxTotalBytes,
+    });
+    outcome = { kind: "ok", payload: extractConformancePayloadFromResult(parsed?.result) };
+  } catch (error) {
+    outcome = outcomeFromThrownDecodeError(error);
+  }
+  assertConformanceOutcome(testCase, outcome);
+}
+
 describe("WHATWG/MCP SSE differential conformance across all consumers", () => {
   it.effect.each(MCP_SSE_CONFORMANCE_CASES)("PeerMcpClient: $name", (testCase) =>
     runPeerMcpClientCase(testCase),
@@ -432,6 +496,20 @@ describe("WHATWG/MCP SSE differential conformance across all consumers", () => {
 
   it.each(MCP_SSE_CONFORMANCE_CASES)("fakeProviderAgent: $name", (testCase) =>
     runFakeProviderAgentCase(testCase),
+  );
+
+  it.each(MCP_SSE_EVENT_SIZE_BOUNDARY_CASES)(
+    "provider-pi parseSseOrJson boundary: $name",
+    (testCase) => runPiParseSseOrJsonBoundaryCase(testCase),
+  );
+
+  it.each(MCP_SSE_EVENT_SIZE_BOUNDARY_CASES)(
+    "provider-pi readMcpResponse boundary: $name",
+    (testCase) => runPiStreamingBoundaryCase(testCase),
+  );
+
+  it.each(MCP_SSE_EVENT_SIZE_BOUNDARY_CASES)("fakeProviderAgent boundary: $name", (testCase) =>
+    runFakeProviderBoundaryCase(testCase),
   );
 
   it("matches effect/encoding/Sse single leading U+0020 space stripping byte-for-byte in provider-pi", () => {

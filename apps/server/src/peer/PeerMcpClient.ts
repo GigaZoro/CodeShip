@@ -22,6 +22,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import {
   DEFAULT_MAX_MCP_RESPONSE_BYTES,
   decodeHttpClientMcpExchange,
+  drainBoundedHttpClientResponseBody,
   type JsonRpcResponseEnvelope,
   type McpResponseDecodeError,
 } from "@t3tools/shared/mcpResponsePayloads";
@@ -439,7 +440,21 @@ const make = Effect.gen(function* () {
           response.status !== 200
             ? Effect.undefined
             : options?.requestId === undefined
-              ? response.text.pipe(Effect.as(undefined))
+              ? drainBoundedHttpClientResponseBody(response).pipe(
+                  Effect.catchTags({
+                    McpResponseDecodeError: (cause) =>
+                      Effect.fail(
+                        new HttpClientError.HttpClientError({
+                          reason: new HttpClientError.DecodeError({
+                            request,
+                            response,
+                            cause,
+                          }),
+                        }),
+                      ),
+                  }),
+                  Effect.as(undefined),
+                )
               : decodeHttpClientMcpExchange(response, {
                   requestId: options.requestId,
                   maxTotalBytes,
