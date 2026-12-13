@@ -8,6 +8,7 @@ import {
   AuthAccessReadScope,
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
+  AuthOrchestrationReadScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
   allowsPreviewTunnel,
@@ -63,7 +64,8 @@ import {
   SettlementRequestsSection,
 } from "./LinkedEnvironmentsSettings";
 import { reviewsSettlementRequests } from "@t3tools/client-runtime/link-request";
-import { usePeerLinkHosts } from "~/state/peerLinks";
+import { peerLinkEnvironment, usePeerLinkHosts } from "~/state/peerLinks";
+import { LinkRequestCard } from "../chat/LinkRequestCard";
 import { LoadBalancingSettings } from "./LoadBalancingSettings";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
 import { Input } from "../ui/input";
@@ -1928,6 +1930,18 @@ function ConnectionsSettingsContent({
           }
         />
       ))}
+      {peerLinkHosts
+        .filter(
+          (environment) =>
+            environment.serverConfig?.environment.capabilities.peerLinkRequests === true,
+        )
+        .map((environment) => (
+          <PendingLinkRequestsSettings
+            key={environment.environmentId}
+            environmentId={environment.environmentId}
+            label={peerLinkHosts.length > 1 ? environment.label : null}
+          />
+        ))}
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       {environments
         .filter(
@@ -1947,5 +1961,35 @@ function ConnectionsSettingsContent({
         <GuestLinksSetting />
       </SettingsSection>
     </SettingsPageContainer>
+  );
+}
+
+function PendingLinkRequestsSettings(props: {
+  readonly environmentId: EnvironmentId;
+  readonly label: string | null;
+}) {
+  const canRead = useEnvironmentScope(props.environmentId, AuthOrchestrationReadScope);
+  const requests = useEnvironmentQuery(
+    canRead
+      ? peerLinkEnvironment.listRequests({ environmentId: props.environmentId, input: {} })
+      : null,
+  );
+  if (!requests.data?.length) return null;
+  return (
+    <SettingsSection title={t("Pending link requests")}>
+      <div className="flex flex-col gap-2">
+        {props.label === null ? null : (
+          <p className="text-sm text-muted-foreground">{props.label}</p>
+        )}
+        {requests.data.map((item) => (
+          <LinkRequestCard
+            key={item.id}
+            environmentId={props.environmentId}
+            visibility="local"
+            item={item}
+          />
+        ))}
+      </div>
+    </SettingsSection>
   );
 }

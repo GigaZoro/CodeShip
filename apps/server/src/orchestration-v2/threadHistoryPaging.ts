@@ -544,7 +544,7 @@ function pendingRequestIdsOf(
   );
 }
 
-// Clients build the answer panel of an open question or approval from its row,
+// Clients build the answer panel of an open request from its row,
 // and a run that kept working pushes that row out of the newest turns.
 function isRetainedDependency(
   item: OrchestrationV2TurnItem,
@@ -552,6 +552,7 @@ function isRetainedDependency(
 ): boolean {
   return (
     item.type === "run_interrupt_request" ||
+    (item.type === "link_request" && item.linkStatus === "pending") ||
     ((item.type === "user_input_request" || item.type === "approval_request") &&
       pendingRequestIds.has(String(item.requestId)))
   );
@@ -681,6 +682,12 @@ export function buildBoundedThreadProjection(input: {
   }
   const controlProjection = {
     ...input.projection,
+    turnItems: input.projection.turnItems.filter(
+      (item) =>
+        item.type !== "link_request" ||
+        item.linkStatus !== "pending" ||
+        !input.projection.runs.some((run) => run.id === item.runId && run.status === "rolled_back"),
+    ),
     plans: input.projection.plans.filter(
       (plan) => plan.status === "active" || plan.id === latestTodoList?.id,
     ),

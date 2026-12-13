@@ -94,6 +94,63 @@ export function deriveWorkspaceMutationId(
 type TurnItem = OrchestrationV2ThreadProjection["turnItems"][number];
 type VisibleTurnItem = OrchestrationV2ThreadProjection["visibleTurnItems"][number];
 
+const isWaitingLinkCard = (item: TurnItem) =>
+  item.type === "link_request" && item.linkStatus === "pending";
+
+/** Present retained cards after the visible history without changing its paging positions. */
+export function createPendingLinkRequestRows() {
+  let previousItems: ReadonlyArray<TurnItem> = [];
+  let pending: ReadonlyArray<TurnItem> = [];
+  const recoveredRows = new WeakMap<TurnItem, VisibleTurnItem>();
+  return (
+    rows: ReadonlyArray<VisibleTurnItem>,
+    items: ReadonlyArray<TurnItem>,
+    runs: OrchestrationV2ThreadProjection["runs"],
+  ): ReadonlyArray<VisibleTurnItem> => {
+    if (previousItems !== items) {
+      const changed = getProjectionArrayReplacementIndex(previousItems, items);
+      if (
+        changed === undefined ||
+        isWaitingLinkCard(previousItems[changed]!) ||
+        isWaitingLinkCard(items[changed]!)
+      ) {
+        pending = items.filter(isWaitingLinkCard);
+      }
+      previousItems = items;
+    }
+    if (pending.length === 0) return rows;
+    const visible = new Set(
+      rows.flatMap((row) =>
+        row.visibility === "local" && row.item.type === "link_request" ? [row.sourceItemId] : [],
+      ),
+    );
+    const missing = pending.filter(
+      (item) =>
+        !visible.has(item.id) &&
+        !runs.some((run) => run.id === item.runId && run.status === "rolled_back"),
+    );
+    if (missing.length === 0) return rows;
+    const nextPosition = (rows.at(-1)?.position ?? -1) + 1;
+    return [
+      ...rows,
+      ...missing.map((item, index) => {
+        const position = nextPosition + index;
+        const previous = recoveredRows.get(item);
+        if (previous?.position === position) return previous;
+        const row = {
+          position,
+          visibility: "local" as const,
+          sourceThreadId: item.threadId,
+          sourceItemId: item.id,
+          item,
+        };
+        recoveredRows.set(item, row);
+        return row;
+      }),
+    ];
+  };
+}
+
 // Items are stripped once each: unchanged items keep their identity across
 // structure changes, which the incremental timeline relies on.
 const structureTurnItems = new WeakMap<TurnItem, ThreadStructureTurnItem>();
@@ -375,13 +432,18 @@ export function createEnvironmentThreadDetailAtoms<E>(
   // Presentation only: the projection keeps every row for other readers.
   const visibleTurnItemsAtomFamily = Atom.family((key: string) => {
     const projectQuestionHistory = createQuestionHistoryProjector();
+    const projectPendingLinkRows = createPendingLinkRequestRows();
     let previousRows: OrchestrationV2ThreadProjection["visibleTurnItems"] | null = null;
     let previousNotice: UsageLimitNoticeRows | null = null;
     let previous = EMPTY_VISIBLE_TURN_ITEMS;
     return Atom.make((get): OrchestrationV2ThreadProjection["visibleTurnItems"] => {
       const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       if (projection === null) return EMPTY_VISIBLE_TURN_ITEMS;
-      const rows = projectQuestionHistory(projection);
+      const rows = projectPendingLinkRows(
+        projectQuestionHistory(projection),
+        projection.turnItems,
+        projection.runs,
+      );
       const notice = get(usageLimitNoticeRowsAtomFamily(key));
       if (rows !== previousRows || notice !== previousNotice) {
         previousRows = rows;

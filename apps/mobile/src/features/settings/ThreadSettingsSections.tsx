@@ -18,6 +18,8 @@ import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { Menu } from "../../components/ui/Menu";
 import {
   type AgentFeedbackMode,
+  AuthAccessReadScope,
+  AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   isManagedSettingPath,
   type ServerSettingsPatch,
@@ -25,7 +27,10 @@ import {
 import { offersSidebarMachineGrouping } from "@t3tools/contracts/settings";
 import { ListChoiceRow as SettingsChoiceRow } from "../../components/ui/ListChoiceRow";
 import { useThreadListV2ShelfPreferences } from "../threads/use-thread-list-v2-shelf-preferences";
-import { useEnvironmentsWithScope } from "../../state/session";
+import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
+import { peerLinkEnvironment } from "../../state/peerLinks";
+import { useEnvironmentQuery } from "../../state/query";
+import { PendingLinkRequest } from "../threads/LinkRequestCard";
 import { AutoSettleDaysField } from "./components/AutoSettleDaysField";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
@@ -694,16 +699,50 @@ export function SettingsLabsRouteScreen() {
 }
 
 function LinkedEnvironmentsSettingsSection() {
+  const { environments } = useEnvironments();
   return (
-    <MachineBetaSection
-      title={msg("Linked environments")}
-      icon="link"
-      capability="peerLinks"
-      setting="linkedEnvironmentsEnabled"
-      description={msg(
-        "Let agents on a machine work on your other machines, and theirs on it. Turn it on for each machine. While off, nothing new starts over a link; running tasks finish.",
-      )}
-    />
+    <>
+      <MachineBetaSection
+        title={msg("Linked environments")}
+        icon="link"
+        capability="peerLinks"
+        setting="linkedEnvironmentsEnabled"
+        description={msg(
+          "Let agents on a machine work on your other machines, and theirs on it. Turn it on for each machine. While off, nothing new starts over a link; running tasks finish.",
+        )}
+      />
+      {environments
+        .filter(
+          (environment) =>
+            environment.connection.phase === "connected" &&
+            environment.serverConfig?.settings.linkedEnvironmentsEnabled === true &&
+            environment.serverConfig?.environment.capabilities.peerLinkRequests === true,
+        )
+        .map((environment) => (
+          <PendingLinkRequestsSettings key={environment.environmentId} environment={environment} />
+        ))}
+    </>
+  );
+}
+
+function PendingLinkRequestsSettings(props: {
+  readonly environment: ReturnType<typeof useEnvironments>["environments"][number];
+}) {
+  const { environmentId, label } = props.environment;
+  const canReadAccess = useEnvironmentScope(environmentId, AuthAccessReadScope);
+  const canReadThread = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const requests = useEnvironmentQuery(
+    canReadAccess && canReadThread
+      ? peerLinkEnvironment.listRequests({ environmentId, input: {} })
+      : null,
+  );
+  if (!requests.data?.length) return null;
+  return (
+    <SettingsSection title={t("Pending link requests")} footer={label}>
+      {requests.data.map((item) => (
+        <PendingLinkRequest key={item.id} environmentId={environmentId} item={item} />
+      ))}
+    </SettingsSection>
   );
 }
 

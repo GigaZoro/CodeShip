@@ -50,6 +50,11 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     tag: WS_METHODS.peerLinksNames,
     staleTimeMs: 10_000,
   });
+  const listRequests = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:peer-links:list-requests",
+    tag: WS_METHODS.peerLinksListRequests,
+    refreshIntervalMs: 10_000,
+  });
   const refreshLinks = (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) =>
     Effect.sync(() => {
       registry.refresh(list({ environmentId, input: {} }));
@@ -111,6 +116,7 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
         Effect.sync(() => registry.refresh(settlements({ environmentId, input: {} }))),
     }),
     list,
+    listRequests,
     names,
     /**
      * Rereads `environmentId`'s link names when they lack one of `wanted`, however fresh they
@@ -175,7 +181,12 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) =>
           JSON.stringify([environmentId, input.threadId, input.turnItemId]),
       },
-      onSuccess: ({ environmentId }, registry) => refreshLinks(registry, environmentId),
+      onSuccess: ({ environmentId }, registry) =>
+        refreshLinks(registry, environmentId).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => registry.refresh(listRequests({ environmentId, input: {} }))),
+          ),
+        ),
     }),
   };
 }

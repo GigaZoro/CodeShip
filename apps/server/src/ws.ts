@@ -17,6 +17,7 @@ import {
   type AuthAccessStreamEvent,
   type AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   authScopeResponse,
   AuthTerminalOperateScope,
@@ -3079,6 +3080,8 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.peerLinksList]: (_input) =>
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
+        [WS_METHODS.peerLinksListRequests]: () =>
+          authorizeEffect(AuthOrchestrationReadScope, peerLinkRequests.listPending),
         [WS_METHODS.peerLinksNames]: (_input) =>
           peerLinks.names.pipe(Effect.map((links) => ({ links }))),
         [WS_METHODS.listSettlementRequests]: () => settlements.list(currentSession),

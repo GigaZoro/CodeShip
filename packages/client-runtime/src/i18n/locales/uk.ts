@@ -12287,6 +12287,7 @@ const catalog: MessageCatalog = {
   "Peak Mem": "Пік пам’яті",
   pending: "очікує",
   Pending: "Очікує",
+  "Pending link requests": "Запити на зв’язування, що очікують відповіді",
   "Pending MagicDNS endpoint": "Очікувана адреса MagicDNS",
   "Pending review · Tap to edit": "Рев’ю в очікуванні · Торкніться, щоб змінити",
   "Pending. Sent when you submit the review": "Очікує. Буде надіслано, коли ви подасте рев’ю",

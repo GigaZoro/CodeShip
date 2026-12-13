@@ -705,6 +705,24 @@ it.effect("routes full projection reads to readers and retains uncommitted write
   }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(layerReaderDatabase)))),
 );
 
+it.effect("the Settings link-request list scans only the waiting-link index", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const { statements, tracer } = traceSqlStatements();
+    yield* store.listPendingLinkRequests.pipe(Effect.withTracer(tracer));
+    const query = statements.find((statement) => statement.includes("item.type = 'link_request'"));
+    assert.isDefined(query);
+    const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
+    assert.isTrue(
+      plan.some(({ detail }) =>
+        detail.includes("orchestration_v2_projection_turn_items_waiting_link_idx"),
+      ),
+      plan.map(({ detail }) => detail).join(", "),
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("record reads restrict provider histories to delivery identities", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -5919,13 +5937,19 @@ it.effect("SQL snapshot windows keep cards for requests still pending", () =>
     const plan = (yield* sql.unsafe<{ readonly detail: string }>(
       `EXPLAIN QUERY PLAN ${query}`,
     )).map((row) => row.detail);
+    const requestJoin = plan.filter((detail) => /^SEARCH (request|item) /.test(detail));
     assert.include(
-      plan[0],
+      requestJoin[0],
       "SEARCH request USING INDEX orchestration_v2_projection_runtime_requests_thread_status_idx",
     );
     assert.include(
-      plan[1],
+      requestJoin[1],
       "SEARCH item USING INDEX orchestration_v2_projection_turn_items_node_ordinal_idx",
+    );
+    assert.isTrue(
+      plan.some((detail) =>
+        detail.includes("orchestration_v2_projection_turn_items_waiting_link_idx"),
+      ),
     );
     const bounded = buildBoundedThreadProjection({
       projection: snapshot.projection,

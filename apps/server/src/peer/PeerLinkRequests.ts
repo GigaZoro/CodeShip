@@ -41,6 +41,7 @@ import * as Option from "effect/Option";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinkBack from "./PeerLinkBack.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -87,6 +88,7 @@ export class PeerLinkRequests extends Context.Service<
       scope: McpInvocationContext.McpInvocationScope,
       input: OrchestratorMcpEnvironmentLinkInput,
     ) => Effect.Effect<OrchestratorMcpEnvironmentLinkResult, OrchestratorMcpFailure>;
+    readonly listPending: Effect.Effect<ReadonlyArray<LinkRequestItem>, PeerLinkRequestError>;
     /**
      * Answers a pending card and tells the agent. Linking uses the pairing
      * code once; a link the other environment refuses closes the card as
@@ -103,6 +105,7 @@ export class PeerLinkRequests extends Context.Service<
 
 const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
   const peerLinks = yield* PeerLinks.PeerLinks;
   const peerLinkBack = yield* PeerLinkBack.PeerLinkBack;
   const random = yield* SecureRandom.SecureRandom;
@@ -111,6 +114,7 @@ const make = Effect.gen(function* () {
     threadManagement
       .getThreadRecords(threadId, ["turnItems"], {
         turnItemTypes: ["link_request"],
+        excludeRewoundTurnItems: true,
         messageRoles: [],
       })
       .pipe(
@@ -305,9 +309,7 @@ const make = Effect.gen(function* () {
             : { requestedAccess: input.requestedAccess }),
         },
         { linkStatus: "pending" },
-        CommandId.make(
-          `command:mcp:${encodeURIComponent(scope.requestNamespace)}:link-pending:${encodeURIComponent(key)}`,
-        ),
+        CommandId.make(`command:mcp:${turnItemId}:pending`),
       ).pipe(
         Effect.mapError(
           (error) =>
@@ -317,7 +319,15 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-      return pendingResult(turnItemId);
+      const card = yield* readCard(threadId, turnItemId).pipe(Effect.mapError(unreadable));
+      if (card === undefined || card.nodeId === null || card.runId === null) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message:
+            "The link request card could not be shown in this thread. If the user still wants the link, use a new clientRequestId.",
+        });
+      }
+      return resultOf(card);
     },
     Effect.withSpan("PeerLinkRequests.request"),
   );
@@ -450,7 +460,13 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return PeerLinkRequests.of({ request, answer });
+  return PeerLinkRequests.of({
+    request,
+    answer,
+    listPending: projections.listPendingLinkRequests.pipe(
+      Effect.mapError((cause) => new PeerLinkRequestError({ reason: "load_failed", cause })),
+    ),
+  });
 });
 
 /**

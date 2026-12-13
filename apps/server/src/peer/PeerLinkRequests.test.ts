@@ -50,6 +50,8 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
+import { buildBoundedThreadStreamSnapshot } from "../orchestration-v2/ThreadStream.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -66,6 +68,7 @@ import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinkBack from "./PeerLinkBack.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import { SettlementRequests } from "./SettlementRequests.ts";
 import {
   descriptorOf,
   layerLinkingEnvironment,
@@ -180,7 +183,7 @@ const makeLaptopWith = (
       ),
     );
     const layerThreads = ThreadManagement.layer.pipe(
-      Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+      Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
       Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
     );
     const linkAsked = yield* Ref.make<ReadonlyArray<PeerLinkCreateInput>>([]);
@@ -207,7 +210,13 @@ const makeLaptopWith = (
         accept: () => Effect.die("unused"),
       }),
     );
-    const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
+    const layerHere = Layer.merge(
+      McpHttpServer.layerOrchestratorToolkit,
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(SettlementRequests)({})),
+      ),
+    ).pipe(
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       Layer.provideMerge(PeerLinkRequests.layer),
       Layer.provide(layerLinkBack),
@@ -248,11 +257,12 @@ const makeLaptopWith = (
       requests: Context.get(here, PeerLinkRequests.PeerLinkRequests),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       sink: Context.get(here, EventSink.EventSinkV2),
+      receipts: Context.get(here, CommandReceiptStore.CommandReceiptStoreV2),
       projections: Context.get(here, ProjectionStore.ProjectionStoreV2),
       sql: Context.get(database, SqlClient.SqlClient),
-      call: (args: Record<string, unknown>, callScope = scope) =>
+      call: (args: Record<string, unknown>, callScope = scope, name = "t3_environment_link") =>
         server
-          .callTool({ name: "t3_environment_link", arguments: args })
+          .callTool({ name, arguments: args })
           .pipe(
             Effect.provideService(McpInvocationContext.McpInvocationContext, callScope),
             Effect.provideService(McpSchema.McpServerClient, mcpClient),
@@ -677,6 +687,123 @@ it.effect("the agent asks without waiting, and the user links the box after its 
   ),
 );
 
+it.effect("three requests after unlink survive later tool activity and a bounded reconnect", () =>
+  withBoth((a, b) =>
+    Effect.gen(function* () {
+      yield* seedThread(a);
+      yield* linkTo(a.links, b);
+      const unlinked = yield* a.call(
+        { environmentId: box.environmentId },
+        undefined,
+        "t3_environment_unlink",
+      );
+      expect(unlinked.isError).toBe(false);
+      expect(Option.isNone(yield* a.links.get(box.environmentId))).toBe(true);
+
+      const hints = ["Box", "Desktop", "Laptop"];
+      for (const hint of hints) {
+        const result = yield* a.call({
+          hint,
+          clientRequestId: hint,
+          requestedAccess: "full-access",
+        });
+        expect(result.structuredContent).toMatchObject({ status: "pending" });
+      }
+
+      const now = yield* DateTime.now;
+      const { turnItems } = yield* a.orchestrator.getThreadProjection(threadId);
+      const last = turnItems.at(-1)!;
+      yield* a.sink.write({
+        commandId: CommandId.make("command:later-tool-results"),
+        events: Array.from({ length: 4 }, (_, index) => {
+          const id = `later-tool-${index}`;
+          return {
+            id: EventId.make(`event:${id}`),
+            type: "turn-item.updated" as const,
+            threadId,
+            runId,
+            nodeId: rootNode,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(id),
+              type: "dynamic_tool" as const,
+              threadId,
+              runId,
+              nodeId: rootNode,
+              providerThreadId: last.providerThreadId ?? null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: last.ordinal + index + 1,
+              status: "completed" as const,
+              title: null,
+              toolName: "later_tool",
+              input: {},
+              output: {},
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          };
+        }),
+      });
+      yield* endRun(a);
+      const snapshot = buildBoundedThreadStreamSnapshot(
+        yield* a.orchestrator.getThreadSnapshotWindow(threadId, { rowLimit: 2 }),
+      );
+      const retained = snapshot.projection.turnItems.flatMap((item) =>
+        item.type === "link_request" && item.linkStatus === "pending" ? [item] : [],
+      );
+      expect(retained.map((item) => item.hint)).toEqual(hints);
+      expect((yield* a.requests.listPending).map((item) => item.id)).toEqual(
+        retained.map((item) => item.id),
+      );
+      const listed = yield* a.call({ action: "list" }, undefined, "t3_pending_request");
+      expect(listed.structuredContent).toEqual({
+        requestIds: [],
+        linkRequests: retained.map(({ id }) => ({ turnItemId: id, status: "pending" })),
+      });
+      yield* a.requests.answer(
+        { threadId, turnItemId: retained[0]!.id, answer: { type: "decline" } },
+        OWNER,
+      );
+      expect((yield* a.requests.listPending).map((item) => item.hint)).toEqual(hints.slice(1));
+
+      const rewound = (yield* a.orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.id === runId,
+      )!;
+      yield* a.sink.write({
+        commandId: CommandId.make("command:rewind-fixture"),
+        events: [
+          {
+            id: EventId.make("event:rewind-fixture"),
+            type: "run.updated",
+            threadId,
+            runId,
+            occurredAt: now,
+            payload: { ...rewound, status: "rolled_back" },
+          },
+        ],
+      });
+      expect(yield* a.requests.listPending).toEqual([]);
+      expect((yield* a.orchestrator.getThreadShell(threadId))?.pendingRuntimeRequest).toBeNull();
+      expect(
+        (yield* a.call({ action: "list" }, undefined, "t3_pending_request")).structuredContent,
+      ).toEqual({ requestIds: [] });
+      expect(
+        buildBoundedThreadStreamSnapshot(
+          yield* a.orchestrator.getThreadSnapshotWindow(threadId, { rowLimit: 2 }),
+        ).projection.turnItems.some((item) => item.type === "link_request"),
+      ).toBe(false);
+      expect(
+        (yield* a.requests
+          .answer({ threadId, turnItemId: retained[1]!.id, answer: { type: "decline" } }, OWNER)
+          .pipe(Effect.flip)).reason,
+      ).toBe("not_found");
+    }),
+  ),
+);
+
 it.effect("a retry of a pending request returns pending and shows no second card", () =>
   withBoth((a, b) =>
     Effect.gen(function* () {
@@ -688,6 +815,33 @@ it.effect("a retry of a pending request returns pending and shows no second card
         (item) => item.type === "link_request",
       );
       expect(cards).toHaveLength(1);
+    }),
+  ),
+);
+
+it.effect("a command receipt without a visible card returns a tool error", () =>
+  withBoth((a) =>
+    Effect.gen(function* () {
+      yield* seedThread(a);
+      const key = "receipt-without-card";
+      const id = `turn-item:link-request:${encodeURIComponent(threadId)}:${encodeURIComponent(scope.requestNamespace)}:${key}`;
+      const inserted = yield* a.receipts.insertIfAbsent({
+        commandId: CommandId.make(`command:mcp:${id}:pending`),
+        threadId,
+        commandType: "link_request.record",
+        acceptedAt: yield* DateTime.now,
+        resultSequence: 0,
+        status: "accepted",
+        error: null,
+      });
+      expect(inserted).toBe(true);
+      const result = yield* a.call({ hint: "Box", clientRequestId: key });
+      expect(result.isError).toBe(true);
+      expect(errorOf(result)).toMatchObject({
+        code: "orchestration_error",
+        message: expect.stringContaining("card could not be shown"),
+      });
+      expect(yield* a.requests.listPending).toEqual([]);
     }),
   ),
 );

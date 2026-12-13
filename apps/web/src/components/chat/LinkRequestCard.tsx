@@ -109,7 +109,12 @@ function PendingLinkRequest(props: {
   const canAnswer = useAtomValue(
     peerLinkEnvironment.answerRequest.permissionAtom(props.environmentId),
   );
-  const target = linkRequestTargetName(item, t);
+  const namedTarget =
+    item.url === undefined
+      ? picksMachine(item)
+        ? item.hint?.trim()
+        : undefined
+      : linkRequestTargetName(item, t);
 
   const decline = async () => {
     const input = linkRequestAnswerInput(item, { type: "decline" });
@@ -135,9 +140,9 @@ function PendingLinkRequest(props: {
     >
       <div className="flex min-w-0 flex-col gap-1">
         <p className="text-sm font-medium text-foreground">
-          {item.url === undefined
+          {!namedTarget
             ? t("Link a machine to this environment")
-            : t("Link {target} to this environment", { target })}
+            : t("Link {target} to this environment", { target: namedTarget })}
         </p>
         {item.reason.trim() ? <p className="text-sm text-muted-foreground">{item.reason}</p> : null}
       </div>

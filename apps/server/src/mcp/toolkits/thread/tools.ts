@@ -8,6 +8,7 @@ import {
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
+  TurnItemId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -181,7 +182,7 @@ const question = Schema.Struct({
 const PendingRequestTool = Tool.make("t3_pending_request", {
   ...commandTool,
   description:
-    "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one with `answers`; this cannot approve a permission request.",
+    "List open questions and machine link cards (default: this thread). Read or respond to a question by `requestId`. Only the user answers link cards. Permission approvals cannot be listed or answered here.",
   parameters: Schema.Struct({
     action: Schema.Literals(["list", "read", "respond"]),
     environmentId: OrchestratorMcpEnvironmentTarget,
@@ -190,7 +191,12 @@ const PendingRequestTool = Tool.make("t3_pending_request", {
     answers: Schema.optional(ProviderUserInputAnswers),
   }),
   success: Schema.Union([
-    Schema.Struct({ requestIds: Schema.Array(RuntimeRequestId) }),
+    Schema.Struct({
+      requestIds: Schema.Array(RuntimeRequestId),
+      linkRequests: Schema.optionalKey(
+        Schema.Array(Schema.Struct({ turnItemId: TurnItemId, status: Schema.Literal("pending") })),
+      ),
+    }),
     Schema.Struct({ requestId: RuntimeRequestId, questions: Schema.Array(question) }),
     OrchestrationV2DispatchCommandResult,
   ]),

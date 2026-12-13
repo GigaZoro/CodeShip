@@ -376,6 +376,41 @@ describe("threadHistoryMerge", () => {
     },
   );
 
+  it("restores a retained link card with its live answer when loading older history", () => {
+    const older = row(0);
+    const recent = row(5);
+    const asked = {
+      id: older.sourceItemId,
+      threadId: older.sourceThreadId,
+      ordinal: older.item.ordinal,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      type: "link_request",
+      status: "waiting",
+      linkStatus: "pending",
+      title: null,
+      reason: "",
+      startedAt: NOW,
+      completedAt: null,
+      updatedAt: NOW,
+    } as const;
+    const answered = {
+      ...asked,
+      status: "cancelled",
+      linkStatus: "declined",
+      completedAt: NOW,
+    } as const;
+    const history = mergeOlderHistoryIntoProjection(
+      { ...v2Projection, turnItems: [answered, recent.item], visibleTurnItems: [recent] },
+      [{ ...older, item: asked }],
+    );
+    expect(history.visibleTurnItems.map((entry) => entry.item)).toEqual([answered, recent.item]);
+  });
+
   it("keeps a history-page interrupt result visible when its request was retained at cold open", () => {
     const runId = "run-interrupt-cold" as never;
     const nodeId = "node-interrupt-cold" as never;

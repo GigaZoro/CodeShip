@@ -1,4 +1,5 @@
 import { injectHtmlRenderBootstrap } from "@t3tools/shared/htmlRender";
+import { createPendingLinkRequestRows } from "@t3tools/client-runtime/state/threads";
 import { HtmlRenderDocument } from "../files/BrowserDocumentFrame";
 import { AudioPreview } from "../files/AudioPreview";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
@@ -15,6 +16,7 @@ import {
   TurnItemId,
   ScheduledTaskId,
   ThreadId,
+  type OrchestrationV2TurnItem,
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
 import { type LegendListRef } from "@legendapp/list/react";
@@ -261,6 +263,41 @@ const TASK_ID = ScheduledTaskId.make("task-1");
 const AUTOMATION_PROMPT = "Triage the inbox\n\nLabel every new issue and close duplicates.";
 
 describe("MessagesTimeline work rows", () => {
+  it("shows each pending machine link after its turn leaves the history window", async () => {
+    setup();
+    const now = DateTime.makeUnsafe(CREATED_AT);
+    const threadId = ThreadId.make("thread:machine-links");
+    const targets = ["Studio Mac", "Build PC", "Home server"];
+    const cards: OrchestrationV2TurnItem[] = targets.map((hint, ordinal) => ({
+      id: TurnItemId.make(`turn-item:link-request:${ordinal}`),
+      threadId,
+      runId: RunId.make("run:machine-links"),
+      nodeId: NodeId.make("node:machine-links"),
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "waiting",
+      title: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      type: "link_request",
+      linkStatus: "pending",
+      hint,
+      reason: "",
+    }));
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: createPendingLinkRequestRows()([], cards, []),
+      optimisticMessages: [],
+    });
+    await using screen = await renderTimeline(entries);
+    for (const target of targets) {
+      await expect.element(screen.getByText(`Link ${target} to this environment`)).toBeVisible();
+    }
+  });
+
   it("keeps a tall HTML preview in place when its last accordion opens at the bottom", async () => {
     const props = baseProps();
     const html = injectHtmlRenderBootstrap(`<div style="height:1400px">Earlier preview content</div>

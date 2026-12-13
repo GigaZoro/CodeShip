@@ -15185,6 +15185,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       if (
         existing === undefined &&
+        (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The thread is closed and cannot show a link request.",
+        });
+      }
+      if (
+        existing === undefined &&
         (!isActiveRun(run) || (yield* stopReachedRun(command, command.threadId, run.id)))
       ) {
         return yield* new OrchestratorDispatchError({

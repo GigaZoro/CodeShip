@@ -483,11 +483,25 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         if (input.action === "list") {
-          const { projection } = yield* readThread(input.threadId, ["runtimeRequests"]);
+          const { projection } = yield* readThread(
+            input.threadId,
+            ["runtimeRequests", "turnItems"],
+            {
+              turnItemTypes: ["link_request"],
+              turnItemStatuses: ["waiting"],
+              excludeRewoundTurnItems: true,
+            },
+          );
+          const linkRequests = projection.turnItems.flatMap((item) =>
+            item.type === "link_request" && item.linkStatus === "pending"
+              ? [{ turnItemId: item.id, status: item.linkStatus }]
+              : [],
+          );
           return {
             requestIds: projection.runtimeRequests
               .filter((request) => request.kind === "user_input" && request.status === "pending")
               .map((request) => request.id),
+            ...(linkRequests.length === 0 ? {} : { linkRequests }),
           };
         }
         const requestId = yield* required(input.requestId, "requestId");

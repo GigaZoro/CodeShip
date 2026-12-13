@@ -109,7 +109,7 @@ export function LinkRequestCard(props: {
   );
 }
 
-function PendingLinkRequest(props: {
+export function PendingLinkRequest(props: {
   readonly environmentId: EnvironmentId;
   readonly item: LinkRequestItem;
 }) {
@@ -125,7 +125,12 @@ function PendingLinkRequest(props: {
   const canAnswer = useAtomValue(
     peerLinkEnvironment.answerRequest.permissionAtom(props.environmentId),
   );
-  const target = linkRequestTargetName(item);
+  const namedTarget =
+    item.url === undefined
+      ? picksMachine(item)
+        ? item.hint?.trim()
+        : undefined
+      : linkRequestTargetName(item);
 
   const decline = async () => {
     const input = linkRequestAnswerInput(item, { type: "decline" });
@@ -144,9 +149,9 @@ function PendingLinkRequest(props: {
     <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
       <View className="gap-1">
         <Text className="font-t3-bold text-base text-foreground">
-          {picksMachine(item)
+          {!namedTarget
             ? t("Link a machine to this environment")
-            : t("Link {target} to this environment", { target })}
+            : t("Link {target} to this environment", { target: namedTarget })}
         </Text>
         {item.reason.trim() ? (
           <Text className="font-sans text-sm leading-5 text-foreground-muted">{item.reason}</Text>

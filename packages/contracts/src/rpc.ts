@@ -1,5 +1,6 @@
 import { ApiCreditUsageRow } from "./apiCreditUsage.ts";
 import {
+  OrchestrationV2LinkRequest,
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -1006,6 +1007,12 @@ const WsPeerLinksListRpc = Rpc.make(WS_METHODS.peerLinksList, {
   payload: Schema.Struct({}),
   success: Schema.Struct({ links: Schema.Array(PeerLinkSummary) }),
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+const WsPeerLinksListRequestsRpc = Rpc.make(WS_METHODS.peerLinksListRequests, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(OrchestrationV2LinkRequest),
+  error: Schema.Union([PeerLinkRequestError, EnvironmentAuthorizationError]),
 });
 
 /** The unexpired links' names, readable with thread read access. */
@@ -2812,6 +2819,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsManualStepsReviewAgainRpc,
   WsManualStepsStartChatRpc,
   WsPeerLinksListRpc,
+  WsPeerLinksListRequestsRpc,
   WsPeerLinksNamesRpc,
   ListSettlementRequestsRpc,
   DecideSettlementRequestRpc,

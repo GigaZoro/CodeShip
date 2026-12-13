@@ -64,6 +64,8 @@ vi.mock("../../state/session", () => ({
 vi.mock("../../state/server", () => ({ serverEnvironment: { updateSettings: {} } }));
 vi.mock("../../state/agentSessions", () => ({ agentSessionSync: {} }));
 vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
+vi.mock("../../state/peerLinks", () => ({ peerLinkEnvironment: {} }));
+vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => mocks.updateSettings,
 }));
@@ -71,6 +73,7 @@ vi.mock("../threads/thread-settings-options", () => ({
   RUNTIME_MODE_CHOICES: [],
   withManagedRuntimeModeLimits: (choices: readonly unknown[]) => choices,
 }));
+vi.mock("../threads/LinkRequestCard", () => ({ PendingLinkRequest: () => null }));
 vi.mock("../../components/ui/ScreenScrollView", () => ({ ScreenScrollView: Children }));
 vi.mock("../../components/ui/AppText", () => ({
   AppText: Children,

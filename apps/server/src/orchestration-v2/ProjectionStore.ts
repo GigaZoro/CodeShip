@@ -144,6 +144,7 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 import type * as Statement from "effect/sql/Statement";
 
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
@@ -590,6 +591,7 @@ const PROMPT_NARROWING_BLOCKING_FILTERS = [
   "turnItemNodeIds",
   "turnItemRequestIds",
   "turnItemStatuses",
+  "excludeRewoundTurnItems",
 ] as const satisfies ReadonlyArray<keyof ProjectionRecordFilter>;
 
 export interface ProjectionRecordFilter {
@@ -630,6 +632,7 @@ export interface ProjectionRecordFilter {
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
+  readonly excludeRewoundTurnItems?: boolean;
   readonly omitSettledLeafNodes?: boolean;
   /**
    * Skips ended subagents whose completion was acknowledged, delivered or disposed, unless their
@@ -1409,6 +1412,10 @@ export interface ProjectionStoreV2Shape {
       readonly projection: OrchestrationV2ThreadProjection;
     },
     ProjectionStoreV2Error
+  >;
+  readonly listPendingLinkRequests: Effect.Effect<
+    ReadonlyArray<Extract<OrchestrationV2TurnItem, { readonly type: "link_request" }>>,
+    SqlError | Schema.SchemaError
   >;
 }
 
@@ -2681,9 +2688,12 @@ function secretRequestAsPendingInput(
 const waitsOnUser = (
   item: OrchestrationV2TurnItem,
   liveRunIds: ReadonlySet<RunId>,
+  rewoundRunIds: ReadonlySet<RunId>,
   latestUserAuthoredMessageAt: DateTime.Utc | null,
 ) =>
-  (item.type === "link_request" && linkCardStillAsks(item, latestUserAuthoredMessageAt)) ||
+  (item.type === "link_request" &&
+    (item.runId === null || !rewoundRunIds.has(item.runId)) &&
+    linkCardStillAsks(item, latestUserAuthoredMessageAt)) ||
   (item.type === "secret_request" && item.runId !== null && liveRunIds.has(item.runId));
 
 const linkCardStillAsks = (
@@ -2720,6 +2730,9 @@ export function threadShellFromProjection(
     runs.filter(isActivityRunForShell).toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
     null;
   const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
+  const rewoundRunIds = new Set(
+    runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
+  );
   let pendingRuntimeRequest = pendingRuntimeRequestSummary(
     projection.runtimeRequests
       .filter((request) => request.status === "pending")
@@ -2743,7 +2756,8 @@ export function threadShellFromProjection(
       projection.turnItems
         .filter(
           (item) =>
-            item.status === "waiting" && waitsOnUser(item, liveRunIds, latestUserAuthoredMessageAt),
+            item.status === "waiting" &&
+            waitsOnUser(item, liveRunIds, rewoundRunIds, latestUserAuthoredMessageAt),
         )
         .toSorted(
           (left, right) =>
@@ -4868,11 +4882,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               `;
     });
 
+    const notRewound = (runId: Statement.Fragment) => sql`NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runs AS owning_run
+      WHERE owning_run.run_id = ${runId} AND owning_run.status = 'rolled_back'
+    )`;
+
     const turnItemMatch = (threadId: ThreadId, filter: ProjectionRecordFilter | undefined) => sql`
       ${threadColumn(filter?.turnItemNodeIds)} = ${threadId}
         ${filter?.turnItemRequestIds === undefined ? sql`` : sql`AND json_extract(payload_json, '$.requestId') IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemRequestIds)}))`}
         ${filter?.turnItemTypes === undefined ? sql`` : sql`AND type IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemTypes)}))`}
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
+        ${filter?.excludeRewoundTurnItems === true ? sql`AND ${notRewound(sql`orchestration_v2_projection_turn_items.run_id`)}` : sql``}
         ${filter?.turnItemRunId === undefined ? sql`` : sql`AND run_id = ${filter.turnItemRunId}`}
         ${filter?.turnItemNodeIds === undefined ? sql`` : sql`AND node_id IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemNodeIds)}))`}
         ${filter?.turnItemRunIds === undefined ? sql`` : sql`AND (run_id IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemRunIds.filter((id): id is RunId => id !== null))})) OR (${filter.turnItemRunIds.includes(null) ? 1 : 0} = 1 AND run_id IS NULL))`}
@@ -10785,6 +10805,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
                 WHERE request.thread_id = ${threadId} AND request.status = 'pending'
                   AND item.thread_id = ${threadId}
+                UNION ALL
+                SELECT ${sql.literal(turnItemPayloadSql("item"))} AS payload_json
+                FROM orchestration_v2_projection_turn_items AS item
+                  INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+                WHERE item.thread_id = ${threadId}
+                  AND item.type = 'link_request' AND item.status = 'waiting'
+                  AND ${notRewound(sql`item.run_id`)}
               `,
             )).filter((item) => !retainedIds.has(item.id));
             const windowProjection =
@@ -11090,6 +11117,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
                 WHERE link.thread_id = t.thread_id
                   AND link.type = 'link_request' AND link.status = 'waiting'
+                  AND ${notRewound(sql`link.run_id`)}
                 ORDER BY link.updated_at DESC, link.turn_item_id DESC
                 LIMIT 1
               ) AS pending_link_request_payload_json,
@@ -11586,6 +11614,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
                 WHERE link.thread_id = t.thread_id
                   AND link.type = 'link_request' AND link.status = 'waiting'
+                  AND ${notRewound(sql`link.run_id`)}
                   -- linkCardStillAsks: once the user writes after the card, it stops asking.
                   AND NOT EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_messages message
@@ -13259,6 +13288,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             OR t.thread_id IN (
               SELECT link_request.thread_id FROM orchestration_v2_projection_turn_items link_request
               WHERE link_request.type = 'link_request' AND link_request.status = 'waiting'
+                AND ${notRewound(sql`link_request.run_id`)}
             )
             OR t.thread_id IN (
               SELECT provider_thread.thread_id
@@ -13705,6 +13735,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),
+      listPendingLinkRequests: readOnReader(() =>
+        sql<PayloadRow>`
+          SELECT ${sql.literal(turnItemPayloadSql("item"))} AS payload_json
+          FROM orchestration_v2_projection_turn_items AS item
+            INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+          CROSS JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = item.thread_id
+          WHERE item.type = 'link_request' AND item.status = 'waiting'
+            AND thread.deleted_at IS NULL
+            AND json_extract(thread.payload_json, '$.archivedAt') IS NULL
+            AND ${notRewound(sql`item.run_id`)}
+          ORDER BY item.thread_id, item.ordinal, item.turn_item_id
+        `.pipe(
+          Effect.flatMap((rows) =>
+            Effect.forEach(rows, (row) => decodeTurnItemPayload(row.payload_json)),
+          ),
+          Effect.map((items) =>
+            items
+              .filter((item) => item.type === "link_request")
+              .filter((item) => item.linkStatus === "pending"),
+          ),
+        ),
+      )(),
       getTimelinePage: readOnReader(getTimelinePage),
       getThreadHistoryPage: readOnReader(getThreadHistoryPage),
       searchThread: readOnReader(searchThread),

@@ -99,6 +99,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.manualStepsStartChat]: "manualSteps",
   [WS_METHODS.serverReclaimDatabaseSpace]: "server",
   [WS_METHODS.peerLinksList]: "peerLinks",
+  [WS_METHODS.peerLinksListRequests]: "peerLinks",
   [WS_METHODS.peerLinksNames]: "peerLinks",
   [WS_METHODS.peerLinksLink]: "peerLinks",
   [WS_METHODS.peerLinksUnlink]: "peerLinks",

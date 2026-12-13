@@ -303,10 +303,24 @@ describe("timelineVisibleTurnItemsAtom", () => {
   const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
 
   it("holds through streamed assistant text while the message reads its own text", () => {
+    const pending = {
+      ...assistant,
+      id: TurnItemId.make("item-pending-link"),
+      nodeId: NodeId.make("node-pending-link"),
+      type: "link_request",
+      status: "waiting",
+      linkStatus: "pending",
+      reason: "",
+      hint: "Build machine",
+    } as const;
+    const withPendingLink = (item: OrchestrationV2TurnItem, updatedAt = v2Now) => ({
+      ...withItem(item, updatedAt),
+      turnItems: [pending, item],
+    });
     const stateAtom = Atom.make(
       AsyncResult.success({
         ...EMPTY_ENVIRONMENT_THREAD_STATE,
-        data: Option.some<OrchestrationV2ThreadProjection>(withItem(assistant)),
+        data: Option.some<OrchestrationV2ThreadProjection>(withPendingLink(assistant)),
       }),
     );
     const details = createEnvironmentThreadDetailAtoms(() => stateAtom);
@@ -320,10 +334,11 @@ describe("timelineVisibleTurnItemsAtom", () => {
         stateAtom,
         AsyncResult.success({
           ...EMPTY_ENVIRONMENT_THREAD_STATE,
-          data: Option.some(withItem(item, later)),
+          data: Option.some(withPendingLink(item, later)),
         }),
       );
     const first = registry.get(timelineAtom);
+    expect(first.map((row) => row.sourceItemId)).toEqual([assistant.id, pending.id]);
 
     push({ ...assistant, text: "Hello", updatedAt: later });
     expect(registry.get(timelineAtom)).toBe(first);
