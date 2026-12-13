@@ -803,10 +803,23 @@ it.live("retains unknown ignored build files without relinking installed depende
       "warning: There are too many unreachable loose objects; run 'git prune' to remove them.\n",
     );
     expect(yield* releaseHold(request, project)).toBeNull();
+    // Exact 4 MiB boundary is accepted; 4 MiB + 1 byte is held.
+    yield* fs.writeFile(gcLog, new Uint8Array(4 * 1024 * 1024));
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* fs.writeFile(gcLog, new Uint8Array(4 * 1024 * 1024 + 1));
+    expect(yield* releaseHold(request, project)).toBe("worktree metadata exceeds inspection limit");
     yield* fs.remove(gcLog);
     yield* fs.makeDirectory(gcLog);
     expect(yield* releaseHold(request, project)).toBe("worktree metadata exceeds inspection limit");
     yield* fs.remove(gcLog, { recursive: true });
+    for (const activeGcEntry of ["gc.log.lock", "gc.pid"] as const) {
+      const entryPath = path.join(admin, activeGcEntry);
+      yield* fs.writeFileString(entryPath, "12345\n");
+      expect(yield* releaseHold(request, project)).toBe(
+        `worktree metadata ${activeGcEntry} requires its owner`,
+      );
+      yield* fs.remove(entryPath);
+    }
     const fetchHead = path.join(admin, "FETCH_HEAD");
     yield* fs.writeFileString(fetchHead, `${"b".repeat(40)}\t\tbranch 'missing' of origin\n`);
     expect(yield* releaseHold(request, project)).toBe("FETCH_HEAD references 1 missing Git object");
@@ -1079,4 +1092,46 @@ it.live(
         db.close();
       }
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)("holds a symlinked gc.log in the worktree admin directory", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const temp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-gc-link-" }));
+    const project = path.join(temp, "repo");
+    const checkout = path.join(temp, "checkout");
+    const stateDir = path.join(temp, "state");
+    yield* fs.makeDirectory(project);
+    const run = (cwd: string, args: string[]) => git.execute({ operation: "test", cwd, args });
+    yield* run(project, ["init", "-b", "main"]);
+    yield* run(project, [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "init",
+    ]);
+    yield* run(project, ["worktree", "add", "-b", "feature", checkout]);
+    const admin = (yield* run(checkout, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+    yield* queueWorktreeRelease({
+      stateDir,
+      threadId: "thread",
+      runId: "finished",
+      worktreePath: checkout,
+      durableRef: "refs/heads/main",
+    });
+    const request = yield* readQueuedRequest(checkout);
+    const target = path.join(temp, "outside-gc.log");
+    yield* fs.writeFileString(target, "warning\n");
+    const gcLog = path.join(admin, "gc.log");
+    yield* Effect.promise(() => NodeFSP.symlink(target, gcLog));
+    expect(yield* releaseHold(request, project)).toBe("worktree metadata exceeds inspection limit");
+    yield* fs.remove(gcLog);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );

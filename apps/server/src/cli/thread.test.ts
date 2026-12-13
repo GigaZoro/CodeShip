@@ -7,6 +7,7 @@ import { assert, it } from "@effect/vitest";
 import { AuthSessionId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -29,7 +30,13 @@ import {
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
 import { initRepoWithCommit, layerTest, makeTmpDir } from "../vcs/GitVcsDriverCore.testkit.ts";
-import { setupProofName } from "../../../../scripts/lib/worktree-setup-proof.ts";
+import {
+  sealSetupMarkers,
+  sealSetupTrees,
+  setupFileStamp,
+  setupProofName,
+  writeSetupProof,
+} from "../../../../scripts/lib/worktree-setup-proof.ts";
 import {
   WORKTREE_RELEASE_EXIT_CODES,
   WorktreeReleaseHeldError,
@@ -321,11 +328,14 @@ const releaseCliFixture = Effect.gen(function* () {
     (database) => Effect.sync(() => database.close()),
   );
   db.exec(`
+    CREATE TABLE projection_projects (
+      project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);
     CREATE TABLE orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
     CREATE TABLE orchestration_v2_projection_runs (
       thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT);
   `);
+  db.prepare("INSERT INTO projection_projects VALUES('project', ?, NULL)").run(repo);
   const bind = (
     id: string,
     spelling: string,
@@ -343,6 +353,7 @@ const releaseCliFixture = Effect.gen(function* () {
       relationshipToParent: parentId === null ? null : "subagent",
     };
     const runId = options?.runId ?? id + "-run";
+    const status = options?.status === undefined ? "completed" : options.status;
     db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?, 'project', ?, NULL)").run(
       id,
       JSON.stringify({
@@ -350,13 +361,13 @@ const releaseCliFixture = Effect.gen(function* () {
         lineage,
         archivedAt: archived ? "2026-01-01T00:00:00Z" : null,
         worktreePath: spelling,
-        ...(options?.status !== undefined ? { status: options.status, latestRunId: runId } : {}),
+        ...(status !== null ? { status, latestRunId: runId } : {}),
       }),
     );
     db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?, ?, 1, ?)").run(
       id,
       runId,
-      options?.status ?? null,
+      status,
     );
   };
   const release = (id: string, spelling: string, ...flags: string[]) =>
@@ -518,7 +529,7 @@ it.live(
       assert.include(wrongPath.message, "worktree_path_mismatch");
       assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
 
-      for (const endedStatus of ["failed", "cancelled", "interrupted"] as const) {
+      for (const endedStatus of ["failed", "cancelled", "interrupted", "rolled_back"] as const) {
         db.prepare(
           "UPDATE orchestration_v2_projection_runs SET status = ? WHERE thread_id = 'owner'",
         ).run(endedStatus);
@@ -721,6 +732,329 @@ it.live(
         heldJson.holds.map((entry) => entry.code),
         ["stale_setup_proof"],
       );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree counts distinct unpreserved tips rather than traversed commits for local and FETCH_HEAD history",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { repo, checkout, dbPath, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+      const admin = (yield* gitOutput(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+
+      // Advance the checkout branch by 5 commits ahead of durableRef -> 1 unpreserved tip, not 5.
+      for (let i = 1; i <= 5; i++) {
+        yield* git(checkout, [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "commit",
+          "--allow-empty",
+          "-m",
+          `local-commit-${i}`,
+        ]);
+      }
+      // Clear reflogs so only HEAD is recorded as a single local tip 5 commits ahead.
+      yield* fs.remove(path.join(admin, "logs"), { recursive: true, force: true });
+
+      // Create a side branch 5 commits ahead of durableRef and record only its tip in FETCH_HEAD.
+      yield* git(repo, ["checkout", "-b", "side-five"]);
+      for (let i = 1; i <= 5; i++) {
+        yield* git(repo, [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "commit",
+          "--allow-empty",
+          "-m",
+          `side-commit-${i}`,
+        ]);
+      }
+      const sideTip = (yield* gitOutput(repo, ["rev-parse", "HEAD"])).trim();
+      yield* fs.writeFileString(
+        path.join(admin, "FETCH_HEAD"),
+        `${sideTip}\t\tbranch 'side-five' of origin\n`,
+      );
+
+      const refused = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(refused, WorktreeReleaseRefusedError);
+      assert.deepStrictEqual(
+        refused.holds.map((hold) => ({ code: hold.code, count: hold.count })),
+        [
+          { code: "commits_outside_durable_ref", count: 1 },
+          { code: "fetch_head_outside_durable_ref", count: 1 },
+        ],
+      );
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree refuses missing/deleted projects, missing/unknown run statuses, and converts inspection failures to structured refusal JSON",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { checkout, db, dbPath, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+      const admin = (yield* gitOutput(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+
+      // Deleted project fails closed at queue time.
+      db.prepare("UPDATE projection_projects SET deleted_at = '2026-01-01T00:00:00Z'").run();
+      const deletedProject = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(deletedProject, WorktreeReleaseRefusedError);
+      assert.include(
+        deletedProject.holds.map((hold) => hold.code),
+        "project_unavailable",
+      );
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      // Missing project row fails closed at queue time.
+      db.prepare("DELETE FROM projection_projects").run();
+      const missingProject = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(missingProject, WorktreeReleaseRefusedError);
+      assert.include(
+        missingProject.holds.map((hold) => hold.code),
+        "project_unavailable",
+      );
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      // Restore project; test NULL and unrecognized authoritative run status.
+      const repoRoot = (yield* gitOutput(checkout, ["worktree", "list", "--porcelain"]))
+        .split(/\r?\n/)[0]!
+        .slice("worktree ".length);
+      db.prepare("INSERT INTO projection_projects VALUES('project', ?, NULL)").run(repoRoot);
+      for (const badStatus of [null, "mystery_status"] as const) {
+        db.prepare(
+          "UPDATE orchestration_v2_projection_runs SET status = ? WHERE thread_id = 'owner'",
+        ).run(badStatus);
+        const unknownStatus = yield* Effect.flip(release("owner", checkout));
+        assert.instanceOf(unknownStatus, WorktreeReleaseRefusedError);
+        assert.include(
+          unknownStatus.holds.map((hold) => hold.code),
+          "run_status_unknown",
+        );
+        assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+      }
+      db.prepare(
+        "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE thread_id = 'owner'",
+      ).run();
+
+      // Missing admin gitdir backpointer + mismatched branch -> structured refusal + JSON with both holds.
+      yield* git(checkout, ["switch", "-c", "other-branch"]);
+      const gitdirPath = path.join(admin, "gitdir");
+      const savedGitdir = yield* fs.readFileString(gitdirPath);
+      yield* fs.remove(gitdirPath);
+      try {
+        const missingBackpointer = yield* Effect.flip(release("owner", checkout, "--json"));
+        assert.instanceOf(missingBackpointer, WorktreeReleaseRefusedError);
+        const codes = new Set(missingBackpointer.holds.map((hold) => hold.code));
+        assert.isTrue(codes.has("branch_mismatch"));
+        assert.isTrue(codes.has("registration_mismatch"));
+        const lines = yield* TestConsole.logLines;
+        const parsed = JSON.parse(String(lines.at(-1))) as {
+          readonly status: string;
+          readonly queued: boolean;
+          readonly holds: ReadonlyArray<{ readonly code: string }>;
+        };
+        assert.strictEqual(parsed.status, "refused");
+        assert.strictEqual(parsed.queued, false);
+        assert.include(
+          parsed.holds.map((hold) => hold.code),
+          "registration_mismatch",
+        );
+        assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+      } finally {
+        yield* fs.writeFileString(gitdirPath, savedGitdir);
+      }
+
+      // Corrupt Git index + mismatched branch -> structured refusal + JSON with both holds.
+      const indexPath = path.join(admin, "index");
+      const savedIndex = yield* fs.readFile(indexPath);
+      yield* fs.writeFileString(indexPath, "not-a-valid-git-index");
+      try {
+        const badIndex = yield* Effect.flip(release("owner", checkout, "--json"));
+        assert.instanceOf(badIndex, WorktreeReleaseRefusedError);
+        const codes = new Set(badIndex.holds.map((hold) => hold.code));
+        assert.isTrue(codes.has("branch_mismatch"));
+        assert.isTrue(codes.has("index_uninspectable"));
+        const lines = yield* TestConsole.logLines;
+        const parsed = JSON.parse(String(lines.at(-1))) as {
+          readonly status: string;
+          readonly holds: ReadonlyArray<{ readonly code: string }>;
+        };
+        assert.strictEqual(parsed.status, "refused");
+        assert.include(
+          parsed.holds.map((hold) => hold.code),
+          "index_uninspectable",
+        );
+        assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+      } finally {
+        yield* fs.writeFile(indexPath, savedIndex);
+      }
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree sanitizes setup-proof and setup-output failures and holds in-place proofs even with empty status",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { temp, repo, checkout, dbPath, bind, release, durableRef } = yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+      yield* fs.writeFileString(path.join(repo, ".gitignore"), "node_modules/\n.t3/\n");
+      yield* git(repo, ["add", ".gitignore"]);
+      yield* git(repo, [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "ignore setup",
+      ]);
+      yield* git(checkout, ["reset", "--hard", durableRef]);
+
+      const admin = (yield* gitOutput(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+      const proofFile = path.join(admin, setupProofName);
+
+      // 1. Malformed JSON proof must not leak raw JSON tokens or host paths into CLI or SQLite.
+      const secretFragment = "SUPER_SECRET_JSON_FRAGMENT_TOKEN";
+      yield* fs.writeFileString(proofFile, `{invalid:${secretFragment}`, { mode: 0o600 });
+      const malformed = yield* Effect.flip(release("owner", checkout, "--json"));
+      assert.instanceOf(malformed, WorktreeReleaseHeldError);
+      assert.strictEqual(malformed[Runtime.errorExitCode], WORKTREE_RELEASE_EXIT_CODES.QUEUED_HELD);
+      assert.include(malformed.message, "malformed setup proof");
+      assert.notInclude(malformed.message, secretFragment);
+      assert.notInclude(malformed.message, temp);
+      const malformedRow = yield* getWorkspaceInDatabase(dbPath, checkout);
+      assert.include(malformedRow?.holdReason ?? "", "malformed setup proof");
+      assert.notInclude(malformedRow?.holdReason ?? "", secretFragment);
+      assert.notInclude(malformedRow?.holdReason ?? "", temp);
+      const malformedJson = String((yield* TestConsole.logLines).at(-1));
+      assert.notInclude(malformedJson, secretFragment);
+      assert.notInclude(malformedJson, temp);
+      yield* fs.remove(proofFile);
+
+      // 2. Valid in-place proof with completely empty git status -> exit 2 without --save-ignored,
+      // matching sweep semantics, and exit 0 with --save-ignored.
+      const realRepo = yield* fs.realPath(repo);
+      const gitPointerStat = yield* Effect.promise(() =>
+        NodeFSP.lstat(path.join(checkout, ".git"), { bigint: true }),
+      );
+      const head = (yield* gitOutput(checkout, ["rev-parse", "HEAD"])).trim();
+      const marker = "1a2b3c4d-1234-4567-8910-1a2b3c4d5e6f\n";
+      yield* Effect.promise(() =>
+        writeSetupProof(admin, path.join(admin, "setup-proof.tmp"), {
+          root: realRepo,
+          checkout: setupFileStamp(gitPointerStat),
+          head,
+          marker,
+          inPlace: true,
+          modules: { node_modules: "0".repeat(64) },
+          links: [],
+        }),
+      );
+      const inPlaceHeld = yield* Effect.flip(release("owner", checkout, "--json"));
+      assert.instanceOf(inPlaceHeld, WorktreeReleaseHeldError);
+      assert.strictEqual(
+        inPlaceHeld[Runtime.errorExitCode],
+        WORKTREE_RELEASE_EXIT_CODES.QUEUED_HELD,
+      );
+      assert.deepStrictEqual(
+        inPlaceHeld.holds.map((hold) => hold.code),
+        ["setup_in_place_requires_save_ignored"],
+      );
+      const inPlaceRow = yield* getWorkspaceInDatabase(dbPath, checkout);
+      assert.strictEqual(inPlaceRow?.releaseStage, "queued");
+      assert.include(inPlaceRow?.holdReason ?? "", "installed in place");
+
+      // Passing --save-ignored accepts the in-place proof cleanly (exit 0, holdReason cleared).
+      yield* release("owner", checkout, "--save-ignored");
+      const savedRow = yield* getWorkspaceInDatabase(dbPath, checkout);
+      assert.strictEqual(savedRow?.releaseStage, "queued");
+      assert.isNull(savedRow?.holdReason);
+      yield* fs.remove(proofFile);
+
+      // 3. Valid sealed proof whose .t3 directory is later deleted -> inspectSetupProof throws ENOENT;
+      // CLI must report safe setup_output_unverified (exit 2) without leaking host paths.
+      yield* fs.makeDirectory(path.join(checkout, "node_modules"), { recursive: true });
+      yield* fs.writeFileString(path.join(checkout, "node_modules", "pkg.js"), "export {};\n");
+      yield* fs.makeDirectory(path.join(checkout, ".t3"), { recursive: true });
+      yield* fs.writeFileString(path.join(checkout, ".t3", "setup-done"), marker);
+      const sealed = yield* Effect.promise((signal) =>
+        sealSetupTrees(checkout, ["node_modules"], signal),
+      );
+      const markerMetadataV1 = yield* Effect.promise((signal) =>
+        sealSetupMarkers(checkout, "setup-done", signal),
+      );
+      yield* Effect.promise(() =>
+        writeSetupProof(admin, path.join(admin, "setup-proof.tmp"), {
+          root: realRepo,
+          checkout: setupFileStamp(gitPointerStat),
+          head,
+          marker,
+          ...sealed,
+          ...(markerMetadataV1 ? { markerMetadataV1 } : {}),
+          links: [],
+        }),
+      );
+      yield* fs.remove(path.join(checkout, ".t3"), { recursive: true });
+      const setupCaptureFailed = yield* Effect.flip(release("owner", checkout, "--json"));
+      assert.instanceOf(setupCaptureFailed, WorktreeReleaseHeldError);
+      assert.strictEqual(
+        setupCaptureFailed[Runtime.errorExitCode],
+        WORKTREE_RELEASE_EXIT_CODES.QUEUED_HELD,
+      );
+      assert.deepStrictEqual(
+        setupCaptureFailed.holds.map((hold) => hold.code),
+        ["setup_output_unverified"],
+      );
+      assert.include(setupCaptureFailed.message, "filesystem error ENOENT");
+      assert.notInclude(setupCaptureFailed.message, temp);
+      const captureRow = yield* getWorkspaceInDatabase(dbPath, checkout);
+      assert.include(captureRow?.holdReason ?? "", "filesystem error ENOENT");
+      assert.notInclude(captureRow?.holdReason ?? "", temp);
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "release-worktree sanitizes unreadable setup proof permissions without leaking host paths",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { temp, checkout, dbPath, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+      const admin = (yield* gitOutput(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+      const proofFile = path.join(admin, setupProofName);
+      yield* fs.writeFileString(proofFile, "{}", { mode: 0o600 });
+      yield* Effect.promise(() => NodeFSP.chmod(proofFile, 0o000));
+      try {
+        const unreadable = yield* Effect.flip(release("owner", checkout, "--json"));
+        assert.instanceOf(unreadable, WorktreeReleaseHeldError);
+        assert.strictEqual(
+          unreadable[Runtime.errorExitCode],
+          WORKTREE_RELEASE_EXIT_CODES.QUEUED_HELD,
+        );
+        assert.deepStrictEqual(
+          unreadable.holds.map((hold) => hold.code),
+          ["stale_setup_proof"],
+        );
+        assert.include(unreadable.message, "filesystem error EACCES");
+        assert.notInclude(unreadable.message, temp);
+        const row = yield* getWorkspaceInDatabase(dbPath, checkout);
+        assert.include(row?.holdReason ?? "", "filesystem error EACCES");
+        assert.notInclude(row?.holdReason ?? "", temp);
+      } finally {
+        yield* Effect.promise(() => NodeFSP.chmod(proofFile, 0o600)).pipe(Effect.ignore);
+      }
     }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 

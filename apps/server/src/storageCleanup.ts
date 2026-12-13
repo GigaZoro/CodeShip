@@ -1566,36 +1566,46 @@ const make = Effect.gen(function* () {
     return ok ? null : withdrawn;
   });
 
-  const isTerminalRunStatus = (status: OrchestrationV2ThreadShell["status"]) =>
-    status === "completed" ||
-    status === "failed" ||
-    status === "cancelled" ||
-    status === "interrupted" ||
-    status === "rolled_back";
+  const ACTIVE_RUN_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+  const ENDED_INCOMPLETE_RUN_STATUSES = new Set([
+    "failed",
+    "cancelled",
+    "interrupted",
+    "rolled_back",
+  ]);
+  const isTerminalRunStatus = (status: string) =>
+    status === "completed" || ENDED_INCOMPLETE_RUN_STATUSES.has(status);
 
   const uncompletableApprovedRun = (
     owner: OrchestrationV2ThreadShell,
     approved: ReleaseRequest["runId"],
-  ): string | null => {
+  ) => {
     if (
       owner.latestRunId !== null &&
       owner.latestRunId !== approved &&
       owner.latestRunCompletedAt != null &&
+      owner.activeRunId === null &&
       owner.activityRunStatus == null &&
+      !owner.queueHeld &&
       isTerminalRunStatus(owner.status) &&
       (owner.latestUserMessageAt === null ||
         !DateTime.isGreaterThan(owner.latestUserMessageAt, owner.latestRunCompletedAt))
     ) {
-      return `withdrew release request superseded by finished run ${owner.latestRunId}`;
+      return {
+        kind: "superseded" as const,
+        reason: `withdrew release request superseded by finished run ${owner.latestRunId}`,
+      };
     }
     if (
       owner.latestRunId === approved &&
       owner.activeRunId === null &&
       owner.activityRunStatus == null &&
-      owner.status !== "completed" &&
-      isTerminalRunStatus(owner.status)
+      ENDED_INCOMPLETE_RUN_STATUSES.has(owner.status)
     ) {
-      return `withdrew release request because run ${approved} ended with status ${owner.status}`;
+      return {
+        kind: "ended_incomplete" as const,
+        reason: `withdrew release request because run ${approved} ended with status ${owner.status}`,
+      };
     }
     return null;
   };
@@ -2517,8 +2527,61 @@ const make = Effect.gen(function* () {
                 approved.threadId,
                 Effect.gen(function* () {
                   const current = yield* projections.getThreadShell(approved.threadId);
-                  const reason = current && uncompletableApprovedRun(current, approved.runId);
-                  if (!reason) return "run activity changed during inspection";
+                  const candidate = current && uncompletableApprovedRun(current, approved.runId);
+                  if (!candidate) return "run activity changed during inspection";
+                  // Presented shells omit held queued runs and silent runs, so verify the
+                  // approved run's authoritative status and ordinal before withdrawing.
+                  const runRows = yield* sql<{
+                    runId: string;
+                    ordinal: number;
+                    status: string;
+                  }>`
+                    SELECT run_id AS "runId", ordinal, status
+                    FROM orchestration_v2_projection_runs
+                    WHERE thread_id = ${approved.threadId}
+                      AND (
+                        run_id = ${approved.runId}
+                        OR run_id = ${current.latestRunId}
+                        OR status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
+                      )
+                  `.pipe(NodeSqliteClient.readOnly);
+                  const approvedRow = runRows.find((row) => row.runId === approved.runId);
+                  const latestRow =
+                    current.latestRunId === null
+                      ? undefined
+                      : runRows.find((row) => row.runId === current.latestRunId);
+                  const hasActiveRun = runRows.some((row) => ACTIVE_RUN_STATUSES.has(row.status));
+                  let reason: string;
+                  if (approvedRow !== undefined) {
+                    if (ACTIVE_RUN_STATUSES.has(approvedRow.status)) {
+                      return "requested run is still active";
+                    }
+                    if (ENDED_INCOMPLETE_RUN_STATUSES.has(approvedRow.status)) {
+                      reason = `withdrew release request because run ${approved.runId} ended with status ${approvedRow.status}`;
+                    } else if (candidate.kind === "superseded") {
+                      if (
+                        hasActiveRun ||
+                        latestRow === undefined ||
+                        latestRow.ordinal <= approvedRow.ordinal ||
+                        !isTerminalRunStatus(latestRow.status)
+                      ) {
+                        return "requested run has unfinished work or was superseded";
+                      }
+                      reason = candidate.reason;
+                    } else {
+                      return "run activity changed during inspection";
+                    }
+                  } else {
+                    if (
+                      hasActiveRun ||
+                      (candidate.kind === "superseded" &&
+                        latestRow !== undefined &&
+                        !isTerminalRunStatus(latestRow.status))
+                    ) {
+                      return "requested run has unfinished work or was superseded";
+                    }
+                    reason = candidate.reason;
+                  }
                   const hold = yield* withdrawRelease(release);
                   if (hold !== null) return hold;
                   yield* Effect.logInfo(sentence(reason), { threadId: release.request.threadId });

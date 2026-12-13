@@ -4103,6 +4103,7 @@ it.live("releases the bound family only after every member settles and delivers"
         "Parent has not received this delegate's result",
       );
       yield* recordParentRead;
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'failed' WHERE run_id = ${childRunId}`;
       fixture.setThreads([owner, { ...child, status: "failed" as const }]);
       expect((yield* fixture.service.runNow).entries[0]).toMatchObject({
         outcome: "kept",
@@ -4111,6 +4112,7 @@ it.live("releases the bound family only after every member settles and delivers"
       expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
         null,
       );
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = ${childRunId}`;
       yield* fixture.ownershipStore.queueRelease({ request });
       for (const changed of [
         { ...child, latestRunId: RunId.make("another-run"), latestUserMessageAt: at(0) },
@@ -4119,6 +4121,9 @@ it.live("releases the bound family only after every member settles and delivers"
         fixture.setThreads([owner, changed]);
         expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
       }
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+        VALUES ('another-run', ${child.id}, 2, 'codex', 'completed', ${DateTime.formatIso(at(-DAY_MS))}, ${DateTime.formatIso(at(-DAY_MS))}, '{}')`;
       fixture.setThreads([owner, { ...child, latestRunId: RunId.make("another-run") }]);
       expect((yield* fixture.service.runNow).entries[0]).toMatchObject({
         outcome: "kept",
@@ -4128,6 +4133,7 @@ it.live("releases the bound family only after every member settles and delivers"
         null,
       );
       expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'another-run'`;
       yield* fixture.ownershipStore.queueRelease({ request });
       fixture.setThreads([
         owner,
@@ -10366,18 +10372,20 @@ it.live("removes a released worktree whose admin folder contains a regular gc.lo
   ),
 );
 
-it.live.each(["failed", "cancelled", "interrupted"] as const)(
+it.live.each(["failed", "cancelled", "interrupted", "rolled_back"] as const)(
   "withdraws a release request for a %s run so ordinary cleanup removes an inactive checkout, while holding an active run",
   (endedStatus) =>
     runCleanupTest(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
+        const sql = yield* SqlClient.SqlClient;
         const fixture = yield* cleanupFixture(
           {
             ...DEFAULT_SERVER_SETTINGS.storageCleanup,
             worktreeAfterDays: 7,
           },
           true,
+          sql,
         );
         const runId = RunId.make(`run-${endedStatus}`);
         const baseOwner = shell({
@@ -10389,6 +10397,9 @@ it.live.each(["failed", "cancelled", "interrupted"] as const)(
           latestRunStartedAt: at(-10 * DAY_MS),
           latestRunCompletedAt: at(-10 * DAY_MS),
         });
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${runId}, ${baseOwner.id}, 1, 'codex', 'running', ${DateTime.formatIso(at(-10 * DAY_MS))}, NULL, '{}')`;
         fixture.setThreads([
           {
             ...baseOwner,
@@ -10414,6 +10425,9 @@ it.live.each(["failed", "cancelled", "interrupted"] as const)(
         );
 
         // Once the approved run ends without completing, the sweep withdraws the dead request.
+        yield* sql`UPDATE orchestration_v2_projection_runs
+          SET status = ${endedStatus}, completed_at = ${DateTime.formatIso(at(-10 * DAY_MS))}
+          WHERE run_id = ${runId}`;
         fixture.setThreads([
           {
             ...baseOwner,
@@ -10439,6 +10453,90 @@ it.live.each(["failed", "cancelled", "interrupted"] as const)(
         expect(ordinarySweep.counts.removed).toBe(1);
         expect(ordinarySweep.entries[0]?.outcome).toBe("removed");
         expect(yield* fs.exists(fixture.worktree)).toBe(false);
-      }),
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+it.live(
+  "does not withdraw an approved queued run excluded from the presented shell, and withdraws it only if it ends incomplete",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const earlierRunId = RunId.make("run-earlier-completed");
+        const approvedQueuedRunId = RunId.make("run-approved-queued");
+        const completedAt = DateTime.formatIso(at(-DAY_MS));
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: earlierRunId,
+          latestRunCompletedAt: at(-DAY_MS),
+          activeRunId: null,
+          activityRunStatus: null,
+          queueHeld: true,
+        });
+        // Real projection rows: run A (ordinal 1, completed) + held queued run B (ordinal 2, queued).
+        // presentedShellRunId omits held queued run B, so shell.latestRunId stays run A.
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES
+            (${earlierRunId}, ${owner.id}, 1, 'codex', 'completed', ${completedAt}, ${completedAt}, '{}'),
+            (${approvedQueuedRunId}, ${owner.id}, 2, 'codex', 'queued', ${completedAt}, NULL, '{"queueHeld":true}')`;
+        fixture.setThreads([owner]);
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: approvedQueuedRunId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+
+        // Case 1: Shell reports queueHeld: true -> release for queued run B must remain queued.
+        const heldSweep = yield* fixture.service.runNow;
+        expect(heldSweep.entries[0]?.outcome).toBe("kept");
+        expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+          "queued",
+        );
+
+        // Case 2: Even if shell reports queueHeld: false while presenting older run A (e.g. silent run B),
+        // the under-lock SQLite check sees run B is active / has higher ordinal and refuses withdrawal.
+        fixture.setThreads([{ ...owner, queueHeld: false }]);
+        const activeRowSweep = yield* fixture.service.runNow;
+        expect(activeRowSweep.entries[0]?.outcome).toBe("kept");
+        expect(activeRowSweep.entries[0]?.reason).toBe("Requested run is still active");
+        expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+          "queued",
+        );
+
+        yield* sql`UPDATE orchestration_v2_projection_runs
+          SET status = 'completed', completed_at = ${completedAt}
+          WHERE run_id = ${approvedQueuedRunId}`;
+        const silentCompletedSweep = yield* fixture.service.runNow;
+        expect(silentCompletedSweep.entries[0]?.outcome).toBe("kept");
+        expect(silentCompletedSweep.entries[0]?.reason).toBe(
+          "Requested run has unfinished work or was superseded",
+        );
+        expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+          "queued",
+        );
+
+        // Case 3: Once run B ends cancelled while shell still presents older run A, withdrawal uses run B's status.
+        yield* sql`UPDATE orchestration_v2_projection_runs
+          SET status = 'cancelled', completed_at = ${completedAt}
+          WHERE run_id = ${approvedQueuedRunId}`;
+        const cancelledSweep = yield* fixture.service.runNow;
+        expect(cancelledSweep.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: `Withdrew release request because run ${approvedQueuedRunId} ended with status cancelled`,
+        });
+        expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+          null,
+        );
+        expect(yield* fs.exists(fixture.worktree)).toBe(true);
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
 );

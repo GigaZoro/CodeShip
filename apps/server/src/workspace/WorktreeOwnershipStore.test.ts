@@ -928,3 +928,85 @@ it.live(
       assert.strictEqual(cliVariant !== null, folds);
     }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
 );
+
+it.effect(
+  "persists and clears holdReason on active rows and preserves quarantine holdReason through both SQLite queue paths",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const temp = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-own-hold-reason-" }),
+      );
+      const wtStore = NodePath.join(temp, "wt-store");
+      const wtCli = NodePath.join(temp, "wt-cli");
+      const dbPath = NodePath.join(temp, "state.sqlite");
+      yield* fs.makeDirectory(wtStore, { recursive: true });
+      yield* fs.makeDirectory(wtCli, { recursive: true });
+      yield* Effect.sync(() => {
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        db.close();
+      });
+
+      const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "epoch-hold" });
+      const reqStore = makeRequest({ worktreePath: wtStore });
+      const reqCli = makeRequest({ worktreePath: wtCli });
+      const cliJson = yield* encodeRequest(reqCli);
+
+      // 1. Both paths persist an explicit holdReason and clear it when re-queued with null.
+      const storeHeld = yield* store.queueRelease({
+        request: reqStore,
+        holdReason: "Stale setup proof",
+      });
+      assert.strictEqual(storeHeld.holdReason, "Stale setup proof");
+      const storeCleared = yield* store.queueRelease({
+        request: reqStore,
+        holdReason: null,
+      });
+      assert.isNull(storeCleared.holdReason);
+
+      yield* queueReleaseInDatabase(dbPath, reqCli, cliJson, "Stale setup proof");
+      assert.strictEqual(
+        (yield* getWorkspaceInDatabase(dbPath, wtCli))?.holdReason,
+        "Stale setup proof",
+      );
+      yield* queueReleaseInDatabase(dbPath, reqCli, cliJson, null);
+      assert.isNull((yield* getWorkspaceInDatabase(dbPath, wtCli))?.holdReason);
+
+      // 2. Quarantined rows preserve their existing quarantine holdReason even when re-queued.
+      const claimed = yield* store.claimRelease({
+        worktreePath: wtStore,
+        stage: "releasing",
+        expectedRequestJson: storeCleared.requestJson ?? undefined,
+      });
+      assert.isTrue(claimed.claimed);
+      assert.isTrue(
+        yield* store.quarantineRelease({
+          worktreePath: wtStore,
+          holdReason: "Quarantined mid-removal",
+          expectedRequestJson: storeCleared.requestJson ?? undefined,
+        }),
+      );
+      const storeWhileQuarantined = yield* store.queueRelease({
+        request: reqStore,
+        holdReason: "CLI attempted overwrite",
+      });
+      assert.strictEqual(storeWhileQuarantined.state, "quarantined");
+      assert.strictEqual(storeWhileQuarantined.holdReason, "Quarantined mid-removal");
+
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath: wtCli,
+        state: "quarantined",
+        releaseStage: "releasing",
+        holdReason: "Quarantined in standalone DB",
+      });
+      yield* queueReleaseInDatabase(dbPath, reqCli, cliJson, "CLI attempted overwrite");
+      const cliAfterQuarantinedQueue = yield* getWorkspaceInDatabase(dbPath, wtCli);
+      assert.strictEqual(cliAfterQuarantinedQueue?.state, "quarantined");
+      assert.strictEqual(cliAfterQuarantinedQueue?.holdReason, "Quarantined in standalone DB");
+      yield* queueReleaseInDatabase(dbPath, reqCli, cliJson, null);
+      assert.strictEqual(
+        (yield* getWorkspaceInDatabase(dbPath, wtCli))?.holdReason,
+        "Quarantined in standalone DB",
+      );
+    }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
+);
