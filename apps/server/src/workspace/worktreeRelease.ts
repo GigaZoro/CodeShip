@@ -397,15 +397,19 @@ export const usesReleasePath = Effect.fnUntraced(function* (root: string, candid
   return real !== null && (key(real) === key(root) || inside(root, real));
 });
 
-/** Whether another thread's saved checkout is the release root, inside it, or contains it. */
-export const overlapsReleasePath = Effect.fnUntraced(function* (root: string, stored: string) {
+const overlapsResolvedPath = Effect.fnUntraced(function* (root: string, canonical: string | null) {
   const { key, inside } = yield* releasePathRelations;
-  const canonical = yield* observedCheckoutPath(NodePath.resolve(stored));
   return (
     canonical !== null &&
     (key(canonical) === key(root) || inside(root, canonical) || inside(canonical, root))
   );
 });
+
+/** Whether another thread's saved checkout is the release root, inside it, or contains it. */
+export const overlapsReleasePath = (root: string, stored: string) =>
+  observedCheckoutPath(NodePath.resolve(stored)).pipe(
+    Effect.flatMap((canonical) => overlapsResolvedPath(root, canonical)),
+  );
 
 // Git may store a symlinked ancestor. A symlink at the checkout itself is never an owner binding.
 export const sameReleaseCheckout = (stored: string, canonical: string) => {
@@ -1491,8 +1495,13 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
           return releaseSchemaState(db);
         });
         if (schema !== "complete") return schema;
-        const presentedRun = db.prepare(PRESENTED_RUN_SQL);
-        const otherActiveRun = db.prepare(OTHER_ACTIVE_RUN_SQL);
+        // Preparing can fail too (INDEXED BY on a changed index), so it stays inside read().
+        const presentedRun = yield* read("prepare presented run query", () =>
+          db.prepare(PRESENTED_RUN_SQL),
+        );
+        const otherActiveRun = yield* read("prepare active run query", () =>
+          db.prepare(OTHER_ACTIVE_RUN_SQL),
+        );
         const readThreadRunSummary = (targetThreadId: string) =>
           read("read thread runs", () => {
             const presented = presentedRun.get(targetThreadId) as
@@ -1566,11 +1575,12 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
                 };
               }
               if (storedPath === cwd) return { storedPath, aliasIssue: null, overlaps: false };
-              if ((yield* observedCheckoutPath(storedPath)) !== cwd)
+              const canonical = yield* observedCheckoutPath(NodePath.resolve(storedPath));
+              if (canonical !== cwd)
                 return {
                   storedPath: null,
                   aliasIssue: null,
-                  overlaps: yield* overlapsReleasePath(cwd, storedPath),
+                  overlaps: yield* overlapsResolvedPath(cwd, canonical),
                 };
               if ((yield* releaseReceiptPath(storedPath)) !== cwd) {
                 return {
@@ -1689,11 +1699,13 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
             payloadJson: row.payloadJson,
             runRequestedAt: row.runRequestedAt as string | null,
           }));
-        const parentQuery = db.prepare(`
-          SELECT thread_id AS threadId, payload_json AS payloadJson,
-            json_extract(payload_json, '$.lineage') AS lineage
-          FROM orchestration_v2_projection_threads WHERE thread_id = ? AND deleted_at IS NULL
-        `);
+        const parentQuery = yield* read("prepare parent thread query", () =>
+          db.prepare(`
+            SELECT thread_id AS threadId, payload_json AS payloadJson,
+              json_extract(payload_json, '$.lineage') AS lineage
+            FROM orchestration_v2_projection_threads WHERE thread_id = ? AND deleted_at IS NULL
+          `),
+        );
         const ancestors = yield* subagentAncestors(group, (parentId) =>
           read("read parent thread", () => {
             const parent = parentQuery.get(parentId) as

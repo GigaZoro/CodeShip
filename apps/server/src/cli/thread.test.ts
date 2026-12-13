@@ -1231,6 +1231,28 @@ it.live(
     }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
+it.live(
+  "release-worktree refuses with JSON when SQLite cannot plan a lookup on a same-named partial status index",
+  () =>
+    Effect.gen(function* () {
+      const { temp, checkout, db, dbPath, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      db.exec(`
+        DROP INDEX orchestration_v2_projection_runs_thread_status_idx;
+        CREATE INDEX orchestration_v2_projection_runs_thread_status_idx
+          ON orchestration_v2_projection_runs (thread_id, status) WHERE status = 'running';
+      `);
+      const linesBefore = (yield* TestConsole.logLines).length;
+
+      const codes = yield* refusalCodes(release("owner", checkout, "--json"));
+
+      assert.include(codes, "server_database_unreadable");
+      const document = yield* onlyStdoutDocument(temp, linesBefore);
+      assert.strictEqual((document as { readonly status: string }).status, "refused");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
 it.live.runIf(isWindowsHost)(
   "release-worktree refuses Windows NTFS alternate data streams in preflight",
   () =>
