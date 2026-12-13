@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
+const os = require("node:os");
 const { spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -20,7 +21,8 @@ const {
 } = require("./remote-landing-cleanup.cjs");
 const { GIT_OUTPUT_MAX_BYTES, GIT_CALL_LIMITS } = require("./git-history.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
-const { checkoutFixture } = require("./landing-turn.repo.testkit.cjs");
+const { checkoutFixture, setup } = require("./landing-turn.repo.testkit.cjs");
+const { land, main } = require("./landing-turn.cjs");
 
 const DEAD_PID = "99999999";
 
@@ -795,7 +797,7 @@ test(
       fs.mkdirSync(tmpBase, { recursive: true });
       const nowMs = fs.statSync(tmpBase).mtimeMs;
       // A parked branch holding someone's unmerged commit, and a lookalike run folder that claims it as a rebase.
-      const forged = ({ mode, staged }) => {
+      const forged = ({ mode, staged, pidLink = false, checkout = false, rebasedDir = false }) => {
         const branch = `remote-land-${randomUUID()}`;
         const tmpRef = `refs/tmp/${branch}`;
         const runDir = path.join(tmpBase, `t3-${branch}`);
@@ -803,29 +805,82 @@ test(
         git(dir, "update-ref", `refs/heads/${branch}`, parked);
         if (staged) git(dir, "update-ref", tmpRef, first);
         fs.mkdirSync(runDir);
-        fs.chmodSync(runDir, mode);
-        fs.writeFileSync(path.join(runDir, "pid"), `${DEAD_PID}\n`);
+        if (pidLink) fs.symlinkSync(tmpBase, path.join(runDir, "pid"));
+        else fs.writeFileSync(path.join(runDir, "pid"), `${DEAD_PID}\n`);
         fs.writeFileSync(path.join(runDir, "out.log"), "");
         writeRunMeta({ remoteDir: dir, runDir, branch, tmpRef, tip: first });
-        fs.writeFileSync(path.join(runDir, "rebased"), parked);
+        // A folder at the checkout path that git never registered.
+        if (checkout) fs.mkdirSync(path.join(runDir, branch));
+        if (rebasedDir) fs.mkdirSync(path.join(runDir, "rebased"));
+        else fs.writeFileSync(path.join(runDir, "rebased"), parked);
+        fs.chmodSync(runDir, mode);
         return { branch, parked };
       };
       const worldWritable = forged({ mode: 0o777, staged: true });
       const uncorroborated = forged({ mode: 0o700, staged: false });
+      // Another account's folder is never read: a pid that is not a file must not fail the sweep.
+      const hostile = forged({ mode: 0o777, staged: true, pidLink: true });
+      const unregistered = forged({ mode: 0o700, staged: false, checkout: true, rebasedDir: true });
+      const warnings = [];
 
-      sweepRemoteLandings({
+      const code = sweepRemoteLandings({
         remoteDir: dir,
         tmpDirs: [tmpBase],
         now: () => nowMs + 3 * 24 * 60 * 60 * 1000,
         sweepOldLogs: true,
-        warn: () => {},
+        warn: (line) => warnings.push(line),
       });
 
-      for (const run of [worldWritable, uncorroborated]) {
+      assert.equal(code, EXIT_OK, warnings.join("\n"));
+      for (const run of [worldWritable, uncorroborated, hostile, unregistered]) {
         assert.equal(git(dir, "rev-parse", `refs/heads/${run.branch}`), run.parked);
+      }
+      // Only this account's own long-kept runs are reported, each for the commit it did not record.
+      assert.deepEqual(
+        warnings.map((line) => line.includes(`a commit the run did not record`)).sort(),
+        [true, true],
+      );
+      for (const run of [uncorroborated, unregistered]) {
+        assert.ok(
+          warnings.some((line) => line.includes(run.parked)),
+          warnings.join("\n"),
+        );
       }
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   },
 );
+
+test("AB#9100: a relaunched land-rebased worker records the head it was handed, so cleanup owns it when the check fails", async (t) => {
+  const { root, git, clone, commit } = setup();
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-remote-land-record-"));
+  try {
+    const dir = clone("lander");
+    commit(dir, "mine.txt");
+    const mover = clone("mover");
+    commit(mover, "mover.txt");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    const rebased = await land({ cwd: dir, remote: "origin", check: () => assert.fail("checked") });
+    assert.equal(rebased.status, "rebased");
+    assert.equal(fs.existsSync(path.join(runDir, "rebased")), false);
+
+    // As an older lander's relaunch: the worker environment arrives only with land-rebased.
+    process.env.T3_LANDING_REMOTE_WORKER = "1";
+    process.env.T3_LANDING_REMOTE_RUN_DIR = runDir;
+    t.mock.method(console, "log", () => {});
+    t.mock.method(console, "error", () => {});
+    const code = await main(["land-rebased", "--base", rebased.base, "--head", rebased.head], {
+      cwd: dir,
+      check: () => false,
+    });
+
+    assert.notEqual(code, 0);
+    assert.equal(fs.readFileSync(path.join(runDir, "rebased"), "utf8"), rebased.head);
+  } finally {
+    delete process.env.T3_LANDING_REMOTE_WORKER;
+    delete process.env.T3_LANDING_REMOTE_RUN_DIR;
+    fs.rmSync(runDir, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

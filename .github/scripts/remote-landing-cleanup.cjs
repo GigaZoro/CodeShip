@@ -158,8 +158,11 @@ function recordRebasedHead(runDir, head) {
 }
 
 function readRebasedHead(runDir) {
-  const raw = readFile(path.join(runDir, "rebased"));
-  if (raw === null) return null;
+  const file = path.join(runDir, "rebased");
+  const info = stat(file);
+  if (!info) return null;
+  if (!info.isFile()) return false;
+  const raw = fs.readFileSync(file, "utf8");
   return OBJECT_ID.test(raw) ? raw : false;
 }
 
@@ -454,15 +457,17 @@ function cleanRun(ctx, runDir, { branch: requested, tmpRef, tip, removeRunDir } 
   )
     return EXIT_PRESERVED;
   if (name === ctx.selfRunName) return EXIT_PRESERVED;
-  const state = runState(runDir, ctx.now);
-  if (state.live && (!ctx.direct || (!ctx.finishing && state.wrapper))) return EXIT_PRESERVED;
+  // Ownership comes before any read inside the folder: another account's files must not fail or steer the sweep.
   const dirInfo = stat(runDir);
   if (dirInfo && (!dirInfo.isDirectory() || !ownedRunDir(dirInfo))) return EXIT_PRESERVED;
+  const state = runState(runDir, ctx.now);
+  if (state.live && (!ctx.direct || (!ctx.finishing && state.wrapper))) return EXIT_PRESERVED;
   const meta = readRunMeta(runDir, ctx.common, branch);
   if (meta === false || (tip && meta?.tip && tip !== meta.tip)) return EXIT_PRESERVED;
 
   const wt = path.join(runDir, branch);
-  const known = ctx.registrations.byPath.has(wt) || stat(wt);
+  const registered = ctx.registrations.byPath.has(wt);
+  const known = registered || stat(wt);
   const old = ctx.registrations.byPath.has(legacyWt) || stat(legacyWt);
   if ((old && (known || meta)) || (legacy && legacy.branch !== branch)) return EXIT_PRESERVED;
   const partial = ctx.registrations.partial.get(branch);
@@ -470,8 +475,8 @@ function cleanRun(ctx, runDir, { branch: requested, tmpRef, tip, removeRunDir } 
   const tmp = ctx.refs.get(`refs/tmp/${branch}`);
   const expected = tip ?? meta?.tip ?? tmp;
   if (head === null || tmp === null || (tmp && expected !== tmp)) return EXIT_PRESERVED;
-  // A run's own checkout or staging ref must back the record, so a folder alone never authorizes a delete.
-  const rebased = (tip || meta?.tip) && (tmp || known) ? readRebasedHead(runDir) : null;
+  // Git itself must back the record with the run's registered checkout or staging ref; a folder alone never authorizes a delete.
+  const rebased = (tip || meta?.tip) && (tmp || registered) ? readRebasedHead(runDir) : null;
   // A sweep reports a run of this clone it keeps past the log window, so a person reclaims it.
   const keepForPerson = (why) => {
     if (!ctx.direct && state.old) {
