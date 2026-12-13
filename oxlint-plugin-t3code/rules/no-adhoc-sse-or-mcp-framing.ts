@@ -8,7 +8,7 @@ import {
 } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { resolvePropertyName, unwrapExpression } from "../utils.ts";
+import { unwrapExpression } from "../utils.ts";
 
 const CANONICAL_SSE_MODULES = new Set([
   "effect/encoding/Sse",
@@ -70,17 +70,48 @@ function literalStringValue(node: unknown): Option.Option<string> {
   return Option.none();
 }
 
-function literalNumberValue(node: unknown): Option.Option<number> {
+function literalNumberValue(
+  sourceCode: SourceCode,
+  node: unknown,
+  seen: Set<Variable>,
+): Option.Option<number> {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return Option.none();
   const expr = unwrapped.value;
   if (expr.type === "Literal" && typeof expr.value === "number") {
     return Option.some(expr.value);
   }
+  if (
+    expr.type === "MemberExpression" &&
+    Option.contains(resolveMemberName(sourceCode, expr, seen), "length")
+  ) {
+    return Option.map(resolveStringValue(sourceCode, expr.object, seen), (value) => value.length);
+  }
   return Option.none();
 }
 
-function literalRegexPatternValue(sourceCode: SourceCode, node: unknown): Option.Option<string> {
+function isGlobalRegExpCallee(sourceCode: SourceCode, callee: unknown): boolean {
+  const unwrapped = unwrapExpression(callee);
+  if (Option.isNone(unwrapped) || unwrapped.value.type !== "Identifier") return false;
+  if (unwrapped.value.name !== "RegExp") return false;
+  const variable = resolveVariableReference(sourceCode, unwrapped.value);
+  return variable === undefined || variable.defs.every(isTypeOnlyDefinition);
+}
+
+function normalizeRegExpPattern(pattern: string): Option.Option<string> {
+  if (pattern.length > 1024) return Option.none();
+  try {
+    return Option.some(new RegExp(pattern).source);
+  } catch {
+    return Option.none();
+  }
+}
+
+function literalRegexPatternValue(
+  sourceCode: SourceCode,
+  node: unknown,
+  seen: Set<Variable>,
+): Option.Option<string> {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return Option.none();
   const expr = unwrapped.value;
@@ -88,14 +119,14 @@ function literalRegexPatternValue(sourceCode: SourceCode, node: unknown): Option
     return Option.some(expr.regex.pattern);
   }
   if (
-    expr.type === "NewExpression" &&
+    (expr.type === "NewExpression" || expr.type === "CallExpression") &&
     expr.arguments.length >= 1 &&
-    Option.exists(
-      unwrapExpression(expr.callee),
-      (callee) => callee.type === "Identifier" && callee.name === "RegExp",
-    )
+    isGlobalRegExpCallee(sourceCode, expr.callee)
   ) {
-    return resolveStringValue(sourceCode, expr.arguments[0]);
+    const patternArg = expr.arguments[0];
+    const str = resolveStringValue(sourceCode, patternArg, seen);
+    if (Option.isSome(str)) return normalizeRegExpPattern(str.value);
+    return resolveRegexPatternValue(sourceCode, patternArg, seen);
   }
   return Option.none();
 }
@@ -163,18 +194,45 @@ function resolveConstInit(
   return resolveConstInit(sourceCode, def.node.init, seen, depth + 1);
 }
 
-function resolveStringValue(sourceCode: SourceCode, node: unknown): Option.Option<string> {
-  return Option.flatMap(resolveConstInit(sourceCode, node), literalStringValue);
+function resolveStringValue(
+  sourceCode: SourceCode,
+  node: unknown,
+  seen = new Set<Variable>(),
+): Option.Option<string> {
+  return Option.flatMap(resolveConstInit(sourceCode, node, seen), literalStringValue);
 }
 
-function resolveNumberValue(sourceCode: SourceCode, node: unknown): Option.Option<number> {
-  return Option.flatMap(resolveConstInit(sourceCode, node), literalNumberValue);
-}
-
-function resolveRegexPatternValue(sourceCode: SourceCode, node: unknown): Option.Option<string> {
-  return Option.flatMap(resolveConstInit(sourceCode, node), (expr) =>
-    literalRegexPatternValue(sourceCode, expr),
+function resolveNumberValue(
+  sourceCode: SourceCode,
+  node: unknown,
+  seen = new Set<Variable>(),
+): Option.Option<number> {
+  return Option.flatMap(resolveConstInit(sourceCode, node, seen), (expr) =>
+    literalNumberValue(sourceCode, expr, seen),
   );
+}
+
+function resolveRegexPatternValue(
+  sourceCode: SourceCode,
+  node: unknown,
+  seen = new Set<Variable>(),
+): Option.Option<string> {
+  return Option.flatMap(resolveConstInit(sourceCode, node, seen), (expr) =>
+    literalRegexPatternValue(sourceCode, expr, seen),
+  );
+}
+
+function resolveMemberName(
+  sourceCode: SourceCode,
+  member: ESTree.MemberExpression,
+  seen = new Set<Variable>(),
+): Option.Option<string> {
+  if (!member.computed) {
+    return member.property.type === "Identifier"
+      ? Option.some(member.property.name)
+      : Option.none();
+  }
+  return resolveStringValue(sourceCode, member.property, seen);
 }
 
 function isNewlineSeparatorArg(
@@ -266,7 +324,7 @@ function isMemberNamed(
   name: string,
 ): node is ESTree.MemberExpression {
   if (node.type !== "MemberExpression") return false;
-  const prop = resolvePropertyName(sourceCode, node.property);
+  const prop = resolveMemberName(sourceCode, node);
   return Option.isSome(prop) && prop.value === name;
 }
 
@@ -347,7 +405,7 @@ function extractZeroSlicePrefix(
   const call = unwrapped.value;
   const callee = unwrapExpression(call.callee);
   if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return Option.none();
-  const method = resolvePropertyName(sourceCode, callee.value.property);
+  const method = resolveMemberName(sourceCode, callee.value);
   if (
     Option.isNone(method) ||
     (method.value !== "slice" && method.value !== "substring" && method.value !== "substr")
@@ -379,7 +437,7 @@ export default defineRule({
     const { sourceCode } = context;
 
     let hasCanonicalSseImport = false;
-    let mentionsEventStreamLiteral = false;
+    const eventStreamLiteralNodes: Array<ESTree.Node> = [];
     const newlineSplitters: Array<{ readonly node: ESTree.Node; readonly blankLine: boolean }> = [];
     const callExpressions: Array<ESTree.CallExpression> = [];
     const binaryExpressions: Array<ESTree.BinaryExpression> = [];
@@ -401,14 +459,14 @@ export default defineRule({
           typeof node.value === "string" &&
           node.value.toLowerCase().includes("text/event-stream")
         ) {
-          mentionsEventStreamLiteral = true;
+          eventStreamLiteralNodes.push(node);
         }
       },
 
       TemplateLiteral(node) {
         const raw = node.quasis.map((quasi) => quasi.value.raw).join("");
         if (raw.toLowerCase().includes("text/event-stream")) {
-          mentionsEventStreamLiteral = true;
+          eventStreamLiteralNodes.push(node);
         }
         if (
           raw.length > 100 &&
@@ -516,7 +574,7 @@ export default defineRule({
           }
 
           if (callee.value.type !== "MemberExpression") continue;
-          const method = resolvePropertyName(sourceCode, callee.value.property);
+          const method = resolveMemberName(sourceCode, callee.value);
           if (Option.isNone(method)) continue;
           const firstArg = node.arguments[0];
 
@@ -533,11 +591,8 @@ export default defineRule({
           }
 
           if (method.value === "slice" || method.value === "substring") {
-            if (
-              firstArg !== undefined &&
-              firstArg.type === "Literal" &&
-              (firstArg.value === 5 || firstArg.value === 6)
-            ) {
+            const start = resolveNumberValue(sourceCode, firstArg);
+            if (Option.isSome(start) && (start.value === 5 || start.value === 6)) {
               ssePayloadEvidenceNodes.push(node);
             }
             continue;
@@ -644,15 +699,23 @@ export default defineRule({
           reportOnce(template);
         }
 
-        const hasEventStreamCheck = eventStreamTypeChecks.length > 0;
-
         for (const check of sseDataChecks) {
           const adjacentSplitter = newlineSplitters.some((splitter) =>
             isScopeAdjacent(check.node, splitter.node),
           );
-          if (!adjacentSplitter && !hasEventStreamCheck) continue;
+          const adjacentEventStreamCheck = eventStreamTypeChecks.some((typeCheck) =>
+            isScopeAdjacent(check.node, typeCheck),
+          );
+          if (!adjacentSplitter && !adjacentEventStreamCheck) continue;
 
-          if (check.ambiguousDataPrefix && !hasEventStreamCheck && !mentionsEventStreamLiteral) {
+          const adjacentEventStreamLiteral = eventStreamLiteralNodes.some((literal) =>
+            isScopeAdjacent(check.node, literal),
+          );
+          if (
+            check.ambiguousDataPrefix &&
+            !adjacentEventStreamCheck &&
+            !adjacentEventStreamLiteral
+          ) {
             const hasStrongSseEvidence = ssePayloadEvidenceNodes.some((evidence) =>
               isScopeAdjacent(check.node, evidence),
             );
@@ -679,16 +742,19 @@ export default defineRule({
           }
         }
 
-        if (mentionsEventStreamLiteral && newlineSplitters.length > 0) {
+        if (eventStreamLiteralNodes.length > 0 && newlineSplitters.length > 0) {
           const dataFieldChecks = fieldNameChecks.filter((entry) => entry.field === "data");
           for (const dataCheck of dataFieldChecks) {
+            const hasAdjacentSplitter = newlineSplitters.some((splitter) =>
+              isScopeAdjacent(dataCheck.node, splitter.node),
+            );
             const hasAdjacentColon = colonIndexChecks.some((colon) =>
               isScopeAdjacent(dataCheck.node, colon),
             );
             const hasAdjacentOtherField = fieldNameChecks.some(
               (other) => other.field !== "data" && isScopeAdjacent(dataCheck.node, other.node),
             );
-            if (hasAdjacentColon && hasAdjacentOtherField) {
+            if (hasAdjacentSplitter && hasAdjacentColon && hasAdjacentOtherField) {
               reportOnce(dataCheck.node);
             }
           }

@@ -15,6 +15,7 @@ import {
   MCP_SSE_CONFORMANCE_CASES,
   MCP_SSE_EVENT_SIZE_BOUNDARY_CASES,
   outcomeFromThrownDecodeError,
+  resolveConformanceMaxTotalBytes,
   type ConformanceOutcome,
   type McpSseConformanceCase,
   type McpSseEventSizeBoundaryCase,
@@ -152,8 +153,9 @@ function runPeerMcpClientCase(testCase: McpSseConformanceCase) {
         ),
       );
       const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      const maxTotalBytes = resolveConformanceMaxTotalBytes(testCase, 1);
       const maxResultBytes =
-        testCase.maxTotalBytes === undefined ? undefined : Math.floor(testCase.maxTotalBytes / 4);
+        maxTotalBytes === undefined ? undefined : Math.floor(maxTotalBytes / 4);
       const outcome: ConformanceOutcome = yield* client
         .call({
           environmentId,
@@ -220,7 +222,7 @@ function runAcpToolSessionCase(testCase: McpSseConformanceCase) {
         endpoint: "http://127.0.0.1:1/mcp",
         authorization: "Bearer conformance-test",
         clientName: "conformance-client",
-        maxResponseBytes: testCase.maxTotalBytes,
+        maxResponseBytes: resolveConformanceMaxTotalBytes(testCase, "t3-cli-1"),
         fetchImplementation: async (_url, init) => {
           if (init?.method === "DELETE") return new Response(null, { status: 204 });
           const message = JSON.parse(String(init?.body ?? "{}")) as {
@@ -275,7 +277,7 @@ function runAcpStdioBridgeCase(testCase: McpSseConformanceCase) {
             written.push(chunk);
           },
         },
-        maxResponseBytes: testCase.maxTotalBytes,
+        maxResponseBytes: resolveConformanceMaxTotalBytes(testCase, requestId),
         fetchImplementation: async () => built.response,
       }),
     );
@@ -336,7 +338,7 @@ function runMcpOverAcpBridgeCase(testCase: McpSseConformanceCase) {
       endpoint: "http://127.0.0.1:1/mcp",
       authorization: "Bearer conformance-test",
       allocateConnectionId: Effect.succeed("conn-1"),
-      maxResponseBytes: testCase.maxTotalBytes,
+      maxResponseBytes: resolveConformanceMaxTotalBytes(testCase, 2),
       fetchImplementation: async (_url, init) => {
         if (init?.method === "DELETE") return new Response(null, { status: 204 });
         const message = JSON.parse(String(init?.body ?? "{}")) as {
@@ -378,6 +380,7 @@ function runMcpOverAcpBridgeCase(testCase: McpSseConformanceCase) {
 
 async function runPiParseSseOrJsonCase(testCase: McpSseConformanceCase) {
   const requestId = 1;
+  const maxTotalBytes = resolveConformanceMaxTotalBytes(testCase, requestId);
   let outcome: ConformanceOutcome;
   try {
     const parsed = piExtension.parseSseOrJson(
@@ -385,7 +388,7 @@ async function runPiParseSseOrJsonCase(testCase: McpSseConformanceCase) {
       testCase.contentType,
       requestId,
       {
-        ...(testCase.maxTotalBytes === undefined ? {} : { maxTotalBytes: testCase.maxTotalBytes }),
+        ...(maxTotalBytes === undefined ? {} : { maxTotalBytes }),
         ...(testCase.maxEventSize === undefined ? {} : { maxEventSize: testCase.maxEventSize }),
       },
     );
@@ -398,11 +401,12 @@ async function runPiParseSseOrJsonCase(testCase: McpSseConformanceCase) {
 
 async function runPiStreamingReadCase(testCase: McpSseConformanceCase) {
   const requestId = 1;
+  const maxTotalBytes = resolveConformanceMaxTotalBytes(testCase, requestId);
   const built = testCase.buildResponse(requestId);
   let outcome: ConformanceOutcome;
   try {
     const parsed = await piExtension.readMcpResponse(built.response, requestId, {
-      ...(testCase.maxTotalBytes === undefined ? {} : { maxTotalBytes: testCase.maxTotalBytes }),
+      ...(maxTotalBytes === undefined ? {} : { maxTotalBytes }),
       ...(testCase.maxEventSize === undefined ? {} : { maxEventSize: testCase.maxEventSize }),
     });
     outcome = { kind: "ok", payload: extractConformancePayloadFromResult(parsed.result) };
@@ -417,11 +421,12 @@ async function runPiStreamingReadCase(testCase: McpSseConformanceCase) {
 
 async function runFakeProviderAgentCase(testCase: McpSseConformanceCase) {
   const requestId = 3;
+  const maxTotalBytes = resolveConformanceMaxTotalBytes(testCase, requestId);
   const built = testCase.buildResponse(requestId);
   let outcome: ConformanceOutcome;
   try {
     const parsed = await readFakeProviderMcpResponse(built.response, requestId, {
-      maxTotalBytes: testCase.maxTotalBytes,
+      maxTotalBytes,
       maxEventSize: testCase.maxEventSize,
     });
     outcome = { kind: "ok", payload: extractConformancePayloadFromResult(parsed?.result) };

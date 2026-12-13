@@ -22,6 +22,7 @@ import {
   MCP_SSE_CONFORMANCE_CASES,
   MCP_SSE_EVENT_SIZE_BOUNDARY_CASES,
   outcomeFromThrownDecodeError,
+  resolveConformanceMaxTotalBytes,
   type ConformanceOutcome,
 } from "./testing/mcpSseConformance.ts";
 
@@ -221,7 +222,7 @@ describe("MCP SSE exchange differential conformance (shared adapters)", () => {
       const built = testCase.buildResponse(requestId);
       const outcome: ConformanceOutcome = yield* decodeWebMcpExchange(built.response, {
         requestId,
-        maxTotalBytes: testCase.maxTotalBytes,
+        maxTotalBytes: resolveConformanceMaxTotalBytes(testCase, requestId),
         maxEventSize: testCase.maxEventSize,
       }).pipe(
         Effect.match({
@@ -248,7 +249,7 @@ describe("MCP SSE exchange differential conformance (shared adapters)", () => {
         const httpResponse = HttpClientResponse.fromWeb(dummyRequest, built.response);
         const outcome: ConformanceOutcome = yield* decodeHttpClientMcpExchange(httpResponse, {
           requestId,
-          maxTotalBytes: testCase.maxTotalBytes,
+          maxTotalBytes: resolveConformanceMaxTotalBytes(testCase, requestId),
           maxEventSize: testCase.maxEventSize,
         }).pipe(
           Effect.match({

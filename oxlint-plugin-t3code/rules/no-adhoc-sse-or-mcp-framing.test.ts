@@ -262,7 +262,7 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
-    "reports equivalent prefix checks using indexOf('data:') === 0 or slice(0, 5) === 'data:'",
+    "reports equivalent prefix checks using indexOf('data:') === 0",
     `
       export function parseIndexOf(body: string) {
         return body
@@ -270,6 +270,12 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
           .filter((line) => line.indexOf("data:") === 0)
           .map((line) => JSON.parse(line.slice(5)));
       }
+    `,
+  );
+
+  rule.invalid(
+    "reports equivalent prefix checks using slice(0, 5) !== 'data:'",
+    `
       export function parseSlicePrefix(body: string) {
         const out: Array<unknown> = [];
         for (const line of body.split("\\n")) {
@@ -277,6 +283,127 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
           out.push(JSON.parse(line.slice(5)));
         }
         return out;
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports computed prefix length slice(0, PREFIX.length) === PREFIX",
+    `
+      const PREFIX = "data:";
+      export function parseComputedPrefixLength(body: string) {
+        return body
+          .split("\\n")
+          .filter((line) => line.slice(0, PREFIX.length) === PREFIX)
+          .map((line) => JSON.parse(line.slice(PREFIX.length)));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "resolves computed split method when merged with a TypeScript type alias",
+    `
+      const KEY = "split";
+      type KEY = typeof KEY;
+      export function parseComputedSplit(s: string, _tag?: KEY) {
+        return s[KEY]("\\n").filter((x) => x.startsWith("data: "));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "resolves computed startsWith method when merged with a TypeScript type alias",
+    `
+      const KEY = "startsWith";
+      type KEY = typeof KEY;
+      export function parseComputedStartsWith(s: string, _tag?: KEY) {
+        return s.split("\\n").filter((x) => x[KEY]("data: "));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "resolves computed indexOf method when merged with a TypeScript type alias",
+    `
+      const KEY = "indexOf";
+      type KEY = typeof KEY;
+      export function parseComputedIndexOf(s: string, _tag?: KEY) {
+        return s.split("\\n").filter((x) => x[KEY]("data:") === 0);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "resolves computed slice method when merged with a TypeScript type alias",
+    `
+      const KEY = "slice";
+      type KEY = typeof KEY;
+      export function parseComputedSlice(s: string, _tag?: KEY) {
+        return s.split("\\n").filter((x) => x[KEY](0, 5) === "data:");
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports new RegExp with cooked newline characters equivalent to /\\r?\\n/",
+    `
+      export function parseRegExpNewline(body: string) {
+        return body.split(new RegExp("\\r?\\n")).filter((line) => line.startsWith("data: "));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports RegExp() call without new using cooked newline characters",
+    `
+      export function parseRegExpCallNewline(body: string) {
+        return body.split(RegExp("\\r?\\n")).filter((line) => line.startsWith("data: "));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports new RegExp('text/event-stream') outside canonical SSE modules",
+    `
+      export function isEventStream(contentType: string) {
+        return new RegExp("text/event-stream", "i").test(contentType);
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows canonical Sse.decode helper alongside unrelated sibling checking url.indexOf('data:') === 0",
+    `
+      import * as Stream from "effect/Stream";
+      import * as Sse from "effect/encoding/Sse";
+      export function decodeResponse(contentType: string, stream: Stream.Stream<Uint8Array>) {
+        if (contentType.includes("text/event-stream")) {
+          return stream.pipe(Stream.decodeText(), Stream.pipeThroughChannel(Sse.decode()));
+        }
+        return stream;
+      }
+      export function isDataUrl(url: string) {
+        return url.indexOf("data:") === 0;
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows canonical Sse.decode helper alongside unrelated class static block checking url.indexOf('data:') === 0",
+    `
+      import * as Stream from "effect/Stream";
+      import * as Sse from "effect/encoding/Sse";
+      export function decodeResponse(contentType: string, stream: Stream.Stream<Uint8Array>) {
+        if (contentType.includes("text/event-stream")) {
+          return stream.pipe(Stream.decodeText(), Stream.pipeThroughChannel(Sse.decode()));
+        }
+        return stream;
+      }
+      export class UrlChecks {
+        static {
+          const sample = "data:image/png;base64,AAAA";
+          void (sample.indexOf("data:") === 0);
+        }
       }
     `,
   );

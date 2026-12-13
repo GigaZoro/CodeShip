@@ -36,7 +36,7 @@ export interface ConformanceResponseBuild {
 export interface McpSseConformanceCase {
   readonly name: string;
   readonly contentType: string;
-  readonly maxTotalBytes?: number;
+  readonly maxTotalBytes?: number | ((requestId: string | number) => number);
   readonly maxEventSize?: number;
   readonly buildResponse: (requestId: string | number) => ConformanceResponseBuild;
   readonly buildBodyString: (requestId: string | number) => string;
@@ -48,6 +48,15 @@ export interface McpSseConformanceCase {
         readonly retryable: boolean;
         readonly failFast?: boolean;
       };
+}
+
+export function resolveConformanceMaxTotalBytes(
+  testCase: Pick<McpSseConformanceCase, "maxTotalBytes">,
+  requestId: string | number,
+): number | undefined {
+  return typeof testCase.maxTotalBytes === "function"
+    ? testCase.maxTotalBytes(requestId)
+    : testCase.maxTotalBytes;
 }
 
 export type ChunkDeliveryMode =
@@ -226,6 +235,19 @@ function buildFloodBodyString(requestId: string | number): string {
     .join("");
 }
 
+const BOM_BOUNDARY_PAYLOAD: ConformancePayload = { text: "b", count: 0 };
+
+/**
+ * Pads a plain JSON-RPC response with trailing spaces to an exact multiple of 4 UTF-8 bytes so
+ * PeerMcpClient's `maxResultBytes * 4` cap and direct `maxTotalBytes` caps agree to the exact byte.
+ */
+function buildExactFourByteAlignedJson(requestId: string | number): string {
+  const raw = makeToolCallResponseJson(requestId, BOM_BOUNDARY_PAYLOAD);
+  const rawBytes = new TextEncoder().encode(raw).byteLength;
+  const pad = (4 - (rawBytes % 4)) % 4;
+  return `${raw}${" ".repeat(pad)}`;
+}
+
 export const MCP_SSE_CONFORMANCE_CASES: ReadonlyArray<McpSseConformanceCase> = [
   {
     name: "1-byte UTF-8, BOM, and CRLF splits across multi-line data events",
@@ -351,13 +373,25 @@ export const MCP_SSE_CONFORMANCE_CASES: ReadonlyArray<McpSseConformanceCase> = [
     expected: { kind: "error", category: "malformed_json", retryable: true },
   },
   {
-    name: "UTF-8 BOM wire bytes count toward maxTotalBytes on plain JSON response",
+    name: "plain JSON response at exact maxTotalBytes boundary succeeds (BOM-free control)",
     contentType: "application/json; charset=utf-8",
-    maxTotalBytes:
-      new TextEncoder().encode(makeToolCallResponseJson(1, { text: "json-bom-cap", count: 10 }))
-        .byteLength + 1,
+    maxTotalBytes: (requestId) =>
+      new TextEncoder().encode(buildExactFourByteAlignedJson(requestId)).byteLength,
     buildBodyString(requestId) {
-      return `\uFEFF${makeToolCallResponseJson(requestId, { text: "json-bom-cap", count: 10 })}`;
+      return buildExactFourByteAlignedJson(requestId);
+    },
+    buildResponse(requestId) {
+      return oneByteStreamResponse(this.buildBodyString(requestId), this.contentType);
+    },
+    expected: { kind: "ok", payload: BOM_BOUNDARY_PAYLOAD },
+  },
+  {
+    name: "UTF-8 BOM wire bytes push exact-boundary plain JSON response over maxTotalBytes",
+    contentType: "application/json; charset=utf-8",
+    maxTotalBytes: (requestId) =>
+      new TextEncoder().encode(buildExactFourByteAlignedJson(requestId)).byteLength,
+    buildBodyString(requestId) {
+      return `\uFEFF${buildExactFourByteAlignedJson(requestId)}`;
     },
     buildResponse(requestId) {
       return oneByteStreamResponse(this.buildBodyString(requestId), this.contentType);
