@@ -335,13 +335,16 @@ Use the list to coordinate overlapping changes, especially when two branches are
 Once a host is selected, it pushes `HEAD` to a unique staging ref under `refs/heads/landing-staging/`,
 runs `landing-turn.cjs land --local` (with `--finalize` forwarded and `T3_LANDING_REMOTE_HOST` / `T3_LANDING_REMOTE_DIR` cleared
 so remote git config can never recurse) in a temporary remote git worktree without touching the remote host's main checkout,
-always removes both the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
+cleans up the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
 The remote landing runs detached under `nohup`, with its output and exit code in a run folder (`$TMPDIR/t3-remote-land-<id>`) on the host, so a dropped SSH session does not end it:
 the lander reconnects with backoff and resumes the output from the bytes it already has, and a stopped lander stops the remote run.
-Later launches on the host sweep run folders older than two days, in case a lander never came back for one.
+Later landings on the host clean up abandoned remote worktrees and their temporary refs, preserving active, locked or unrecognized checkouts.
+Logs left behind after a disconnect remain available for two days.
 Once remote execution has started, a remote check failure, conflict, or lost connection never falls back to local landing so two landers cannot race on the same change.
 When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, it reports `remote-disconnected`: the outcome is unknown.
-The remote run rebases before it pushes, so land again only if `git cherry origin/main HEAD` still lists a commit with `+`.
+If the run exits without reporting a result (`remote-failed`), inspect its output for the cause.
+In either case, confirm the remote run has stopped and fetch `origin/main` before retrying.
+The remote run rebases before it pushes, so retry with `land --local` only if `git cherry origin/main HEAD` still lists a commit with `+` and the problem is specific to the host.
 
 ## Desktop artifacts
 

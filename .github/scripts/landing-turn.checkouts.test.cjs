@@ -626,6 +626,13 @@ test("SQLITE_BUSY/win32 SQLITE_CANTOPEN, boot host & process start parsing, mach
   assert.equal(landingCheckout("/cache/t3-landing-checkouts/not-hex-folder!!/0"), false);
   assert.equal(landingCheckout("/cache/t3-landing-checkouts/0123456789abcdef/feature"), false);
   assert.equal(landingCheckout(`/tmp/t3-landing-${randomUUID()}`), true);
+  const remoteId = randomUUID();
+  assert.equal(landingCheckout(`/tmp/t3-remote-land-${remoteId}/remote-land-${remoteId}`), true);
+  assert.equal(landingCheckout(`/tmp/t3-remote-land-${remoteId}/worktree`), true);
+  assert.equal(landingCheckout("/tmp/t3-remote-land-aB3_xZ/worktree"), true);
+  assert.equal(landingCheckout(`/tmp/t3-remote-land-${remoteId}/other`), false);
+  assert.equal(landingCheckout(`/tmp/t3-remote-land-${remoteId}/remote-land-other`), false);
+  assert.equal(landingCheckout("/tmp/not-remote-land/worktree"), false);
   assert.equal(landingCheckout("/home/user/worktrees/my-branch"), false);
 });
 

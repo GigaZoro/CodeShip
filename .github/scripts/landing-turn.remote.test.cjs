@@ -372,9 +372,12 @@ test("AB#7668: remote check-failed, conflict, remote error, and mid-run SSH disc
       exitCode: 255,
     });
     assert.ok(stderrLines.join("").includes("disconnected after remote landing started"));
+    assert.match(stderrLines.join(""), /git cherry origin\/main HEAD/);
+    assert.match(stderrLines.join(""), /land --local/);
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
     // 4. Remote exit 1 without JSON (e.g. uncaught rebase error on remote).
+    stderrLines.length = 0;
     const remoteErrCode = await main(["land", "--remote", "linux-box"], {
       ...baseOpts,
       runRemote: async () => ({ code: 1, stdout: "" }),
@@ -385,6 +388,9 @@ test("AB#7668: remote check-failed, conflict, remote error, and mid-run SSH disc
       remote: "linux-box",
       exitCode: 1,
     });
+    assert.match(stderrLines.join(""), /without a landing result/);
+    assert.match(stderrLines.join(""), /git cherry origin\/main HEAD/);
+    assert.match(stderrLines.join(""), /land --local/);
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
     // Local landing was NEVER invoked in any of the 4 cases, and main never moved.
@@ -448,6 +454,17 @@ test(
       // Seed origin with the real landing scripts so the remote temp worktree runs them.
       const seed = clone("seed-scripts");
       copyLanderScripts(seed);
+      // The original remote failure crossed the change from a merge driver to fragments.
+      const attributes = fs.readFileSync(path.join(seed, ".gitattributes"), "utf8");
+      fs.appendFileSync(
+        path.join(seed, ".gitattributes"),
+        "\ndocs/release-notes.md merge=release-notes\n",
+      );
+      fs.mkdirSync(path.join(seed, "docs"), { recursive: true });
+      fs.writeFileSync(
+        path.join(seed, "docs/release-notes.md"),
+        "## 2026-11-30 — Earlier\n\n- Earlier change.\n",
+      );
       git(seed, "add", ".");
       git(seed, "commit", "-qm", "add landing scripts");
       git(seed, "push", "-q", "origin", "HEAD:main");
@@ -479,8 +496,16 @@ test(
       // Create local branch and advance origin/main so remote landing rebases + relaunches land-rebased.
       const local = clone("local-caller");
       git(local, "switch", "-q", "-c", "cs/e2e-remote");
+      const note = "docs/release-notes.d/2026-12-01-remote.md";
+      fs.mkdirSync(path.dirname(path.join(local, note)), { recursive: true });
+      fs.writeFileSync(path.join(local, note), "## 2026-12-01 — Remote\n\n- Remote change.\n");
+      assert.match(
+        git(local, "check-attr", "merge", "docs/release-notes.md"),
+        /merge: release-notes$/,
+      );
       commit(local, "e2e-feature.txt");
       const mover = clone("mover-e2e");
+      fs.writeFileSync(path.join(mover, ".gitattributes"), attributes);
       commit(mover, "moved-e2e.txt");
       git(mover, "push", "-q", "origin", "HEAD:main");
 
@@ -537,6 +562,11 @@ test(
       assert.equal(output.remote, "sim-linux");
       assert.equal(git(origin, "rev-parse", "main"), output.commit);
       assert.equal(git(local, "rev-parse", "HEAD"), output.commit);
+      assert.match(
+        git(local, "check-attr", "merge", "docs/release-notes.md"),
+        /merge: unspecified$/,
+      );
+      assert.match(git(origin, "show", `main:${note}`), /Remote change/);
       assert.equal(fs.readFileSync(finalizeMarker, "utf8"), `it's ok:${output.commit}`);
 
       // Origin has no leftover staging or lease refs.
@@ -547,7 +577,7 @@ test(
       assert.equal(git(remoteCheckout, "rev-parse", "HEAD"), remoteHeadBefore);
       assert.equal(fs.readFileSync(remoteDirty, "utf8"), "remote uncommitted\n");
       assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
-      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");
+      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-*"), "");
       const worktreeCount = git(remoteCheckout, "worktree", "list", "--porcelain")
         .split("\n")
         .filter(
