@@ -129,6 +129,19 @@ import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryServic
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as AzureDevOpsDriver from "@t3tools/source-control-azure-devops/server/driver";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import * as KeyValueStore from "effect/persistence/KeyValueStore";
+import { ChildProcessSpawner } from "effect/process";
+import * as ProcessRunner from "../processRunner.ts";
+import * as PullRequestFilesViewed from "../persistence/PullRequestFilesViewed.ts";
+import * as PullRequestProviderRegistry from "../pullRequest/PullRequestProviderRegistry.ts";
+import * as PullRequestReadCache from "../pullRequest/PullRequestReadCache.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import { PULL_REQUEST_WATCH_WAKE_LIMIT } from "./pullRequestWatch.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -6766,6 +6779,293 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           host: "github.com",
           repository: "pingdotgg/t3code",
           number: 8,
+          watching: false,
+        });
+        yield* worker.drain();
+      }),
+  );
+
+  // regression: AB#11416 — offline MSAL token refresh emitted azext_devops's generic login prompt and dropped active ADO PR watches
+  it.effect.each(["offline", "signed-out", "revoked"] as const)(
+    "preserves Azure DevOps PR watches across offline token refresh and stops when truly unauthenticated (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make(`runtime-pull-request-watch-ado-auth-${mode}`);
+        const projectId = ProjectId.make(`pr-watch-ado-auth-project-${mode}`);
+        const repository = "diamonddogtrade/simpletrading/_git/polybot";
+        const prUrl =
+          "https://dev.azure.com/DiamondDogTrade/SimpleTrading/_git/PolyBot/pullrequest/115";
+        const azureProject: OrchestrationProjectShell = {
+          id: projectId,
+          title: "PolyBot",
+          workspaceRoot: "/workspace/polybot",
+          repositoryIdentity: {
+            canonicalKey: `dev.azure.com/${repository}`,
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://dev.azure.com/DiamondDogTrade/SimpleTrading/_git/PolyBot",
+            },
+            provider: SourceControlProviderKind.make("azure-devops"),
+            displayName: "SimpleTrading/PolyBot",
+            owner: "DiamondDogTrade/SimpleTrading",
+            name: "PolyBot",
+          },
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: "2026-10-01T00:00:00.000Z",
+          updatedAt: "2026-10-01T00:00:00.000Z",
+        };
+        yield* seedProject({
+          projectId,
+          title: azureProject.title,
+          workspaceRoot: azureProject.workspaceRoot,
+          defaultModelSelection: null,
+          createdAt: azureProject.createdAt,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`pr-watch-ado-auth-create-${mode}`),
+          threadId,
+          projectId,
+          title: `ADO watch ${mode}`,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`pr-watch-ado-auth-start-${mode}`),
+          threadId,
+          host: "dev.azure.com",
+          repository,
+          number: 115,
+          watching: true,
+          link: { url: prUrl, source: "agent" },
+        });
+
+        let failing = false;
+        let passed = false;
+        let prShowCalls = 0;
+        const genericLoginPrompt =
+          "Before you can run Azure DevOps commands, you need to run the login command(az login if using AAD/MSA identity else az devops login if using PAT token) to setup credentials.  Please see https://aka.ms/azure-devops-cli-auth for more information.";
+        const probeStderr =
+          mode === "offline"
+            ? "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='login.microsoftonline.com', port=443): Max retries exceeded with url: /tenant/oauth2/v2.0/token (Caused by NameResolutionError(\"Failed to resolve 'login.microsoftonline.com' ([Errno 8] nodename nor servname provided, or not known)\"))"
+            : mode === "signed-out"
+              ? "Please run 'az login' to setup account.\n"
+              : "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n";
+        const okOutput = (stdout: string) =>
+          Effect.succeed({
+            stdout,
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(0),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          });
+        const failOutput = (stderr: string) =>
+          Effect.succeed({
+            stdout: "",
+            stderr,
+            code: ChildProcessSpawner.ExitCode(1),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          });
+
+        const runner = ProcessRunner.ProcessRunner.of({
+          run: (input) => {
+            if (input.command === "git") {
+              return okOutput(
+                "origin\thttps://dev.azure.com/DiamondDogTrade/SimpleTrading/_git/PolyBot (fetch)\n",
+              );
+            }
+            if (input.args[0] === "account" && input.args[1] === "get-access-token") {
+              return failOutput(probeStderr);
+            }
+            if (failing) {
+              return failOutput(genericLoginPrompt);
+            }
+            if (input.args[0] === "repos" && input.args[1] === "pr" && input.args[2] === "show") {
+              prShowCalls += 1;
+              return okOutput(
+                JSON.stringify({
+                  pullRequestId: 115,
+                  title: "PolyBot PR #115",
+                  status: "active",
+                  sourceRefName: "refs/heads/feat/offline",
+                  targetRefName: "refs/heads/main",
+                  creationDate: "2026-10-01T00:00:00Z",
+                  lastMergeSourceCommit: { commitId: "a".repeat(40) },
+                  repository: { name: "PolyBot", project: { name: "SimpleTrading" } },
+                  url: "https://dev.azure.com/DiamondDogTrade/_apis/git/repositories/PolyBot/pullRequests/115",
+                }),
+              );
+            }
+            if (input.args[0] === "repos" && input.args[1] === "pr" && input.args[2] === "policy") {
+              return okOutput(
+                JSON.stringify([
+                  {
+                    status: passed ? "approved" : "running",
+                    configuration: {
+                      url: "https://dev.azure.com/DiamondDogTrade/SimpleTrading/_apis/policy/configurations/1",
+                      isBlocking: true,
+                      type: { id: "0609b952-1397-4640-95ec-e00a01b2c241" },
+                      settings: { displayName: "CI" },
+                    },
+                  },
+                ]),
+              );
+            }
+            if (input.args.includes("pullRequestIterations")) {
+              return okOutput(
+                JSON.stringify({
+                  value: [
+                    {
+                      id: 1,
+                      sourceRefCommit: { commitId: "a".repeat(40) },
+                      commonRefCommit: { commitId: "b".repeat(40) },
+                    },
+                  ],
+                }),
+              );
+            }
+            if (input.args.includes("pullRequestIterationChanges")) {
+              return okOutput(JSON.stringify({ changeEntries: [] }));
+            }
+            if (input.args.includes("pullRequestLabels")) {
+              return okOutput(JSON.stringify({ count: 0, value: [] }));
+            }
+            if (input.args.includes("pullRequestThreads")) {
+              return okOutput(JSON.stringify({ value: [] }));
+            }
+            return okOutput("{}");
+          },
+        });
+
+        const vcsProcess = yield* VcsProcess.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(ProcessRunner.ProcessRunner, runner),
+              Layer.succeed(HostProcess.Platform, "linux"),
+            ),
+          ),
+        );
+        const azure = yield* AzureDevOpsDriver.driver.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              TestSourceControlHost.layer({ process: { run: vcsProcess.run } }),
+              SourceControlRateLimit.layer,
+              FeatureFlags.layerTest(),
+              FetchHttpClient.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.succeed(HostProcess.Platform, "linux"),
+            ),
+          ),
+        );
+        const pullRequestService = yield* Effect.flatMap(
+          Layer.build(
+            Layer.mergeAll(
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              }),
+              Layer.succeed(
+                PullRequestProviderRegistry.PullRequestProviderRegistry,
+                PullRequestProviderRegistry.fromProviders([azure.pullRequests!]),
+              ),
+              Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+                resolveLink: () => undefined,
+                resolveHandle: () => Effect.die("Unexpected provider refinement"),
+                get: () => Effect.succeed(azure.sourceControl),
+              }),
+              Layer.mock(ProjectService.ProjectService)({
+                listShells: () => Effect.succeed([azureProject]),
+                getShell: (id) =>
+                  Effect.succeed(id === projectId ? Option.some(azureProject) : Option.none()),
+              }),
+              Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
+                resolve: () => Effect.succeed(null),
+              }),
+              SourceControlRateLimit.layer,
+              PullRequestFilesViewed.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+              Layer.effect(
+                PullRequestReadCache.PullRequestReadCache,
+                PullRequestReadCache.make,
+              ).pipe(
+                Layer.provide(KeyValueStore.layerMemory),
+                Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+              ),
+            ),
+          ),
+          (context) => Effect.provideContext(PullRequestService.make, context),
+        );
+
+        const reactor = yield* PullRequestWatchReactor.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.succeed(PullRequestService.PullRequestService, pullRequestService),
+            ),
+          ),
+        );
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sweep = reactor.sweep.pipe(Effect.andThen(worker.drain()));
+        const summaries = Effect.map(
+          orchestrator.getThreadRecords(threadId, ["messages"]),
+          ({ messages }) => messages.flatMap((message) => message.notification?.summary ?? []),
+        );
+
+        yield* sweep;
+        assert.isAbove(prShowCalls, 0);
+        assert.deepEqual(yield* summaries, []);
+
+        failing = true;
+        for (let pass = 0; pass < 10; pass += 1) {
+          yield* TestClock.adjust("2 minutes");
+          yield* sweep;
+        }
+
+        const thread = yield* orchestrator.getThreadShell(threadId);
+        if (mode !== "offline") {
+          assert.isUndefined(thread?.pullRequests?.[0]?.watch);
+          const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+          const stopped = messages.filter((message) => message.notification !== undefined);
+          assert.deepEqual(
+            stopped.map((message) => message.notification?.summary),
+            ["#115: stopped watching, host not set up on the server"],
+          );
+          assert.include(stopped[0]?.text, "Azure CLI is not signed in. Run `az login` and retry.");
+          return;
+        }
+
+        assert.isDefined(thread?.pullRequests?.[0]?.watch);
+        assert.deepEqual(yield* summaries, []);
+
+        failing = false;
+        passed = true;
+        yield* TestClock.adjust("2 minutes");
+        yield* sweep;
+        assert.deepEqual(yield* summaries, ["#115: checks passed"]);
+
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`pr-watch-ado-auth-stop-${mode}`),
+          threadId,
+          host: "dev.azure.com",
+          repository,
+          number: 115,
           watching: false,
         });
         yield* worker.drain();

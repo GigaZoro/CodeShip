@@ -6,7 +6,11 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { NonNegativeInt, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
 import type { SourceControlRepositoryVisibility } from "@t3tools/contracts/sourceControl";
-import type { VcsError, VcsProcessExitFailureKind } from "@t3tools/contracts/vcs";
+import {
+  VcsProcessExitError,
+  type VcsError,
+  type VcsProcessExitFailureKind,
+} from "@t3tools/contracts/vcs";
 
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -20,6 +24,8 @@ import {
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** Azure DevOps's Entra resource ID, matching `azext_devops`'s `get_token_from_az_login`. */
+const AZURE_DEVOPS_RESOURCE_ID = "499b84ac-1321-427f-aa17-267ca6975798";
 
 /**
  * Each az run starts Python, about a second of CPU, and reads the token cache every az command on
@@ -467,6 +473,23 @@ export function scopeAzureCliArgs(
   return scoped;
 }
 
+const isGenericAzDevOpsLoginPrompt = (stderr: string): boolean =>
+  stderr.toLowerCase().includes("az devops login");
+
+const DEFINITE_AZURE_AUTH_FAILURE =
+  /\baadsts\d+\b|\b(?:invalid_grant|interaction_required|login_required|consent_required|invalid_client|unauthorized_client|invalid_tenant|bad_token|token_expired)\b|please run ['`"]?az login['`"]?|interactive authentication is needed|does not exist in msal token cache|can't find token from msal cache|no subscription found/i;
+
+const TRANSIENT_AZURE_TOKEN_REFRESH_FAILURE =
+  /\b(?:connectionerror|proxyerror|connecttimeout|readtimeout|connecttimeouterror|readtimeouterror|sslerror|chunkedencodingerror|maxretryerror|nameresolutionerror|newconnectionerror|remotedisconnected|gaierror|timeouterror|azureconnectionerror|servicerequesterror|status_nonetwork|status_transienterror|status_serviceunavailable|server_temporarily_unavailable|temporarily_unavailable|econnrefused|econnreset|econnaborted|etimedout|enetunreach|ehostunreach|eai_again)\b|requests\.exceptions\.timeout|max retries exceeded with url|failed to establish a new connection|failed to resolve|temporary failure in name resolution|nodename nor servname provided|name or service not known|no address associated with hostname|getaddrinfo failed|unable to connect to proxy|connection (?:refused|reset|aborted|broken|error|timed out)|read timed out|connect timed out|network is unreachable|network is unavailable|host is unreachable|no route to host|no network|no internet|remote end closed connection|502 bad gateway|503 service unavailable|504 gateway timeout/i;
+
+/**
+ * `azext_devops` catches `BaseException` around MSAL token refresh and emits its generic login
+ * prompt even when a signed-in user is merely offline; distinguish transport errors from real
+ * sign-out or revoked-token rejections.
+ */
+const isTransientAzureTokenRefreshFailure = (stderr: string): boolean =>
+  !DEFINITE_AZURE_AUTH_FAILURE.test(stderr) && TRANSIENT_AZURE_TOKEN_REFRESH_FAILURE.test(stderr);
+
 const classifyAzFailure = (stderr: string): VcsProcessExitFailureKind | null => {
   const normalized = stderr.toLowerCase();
   if (normalized.includes("az devops login") || /please run '?az login'?/.test(normalized)) {
@@ -526,9 +549,39 @@ export const make = Effect.gen(function* () {
   const { process } = yield* SourceControlHost.SourceControlHost;
   const invocation = yield* azureCliInvocation();
 
+  const isOfflineTokenRefresh = (cwd: string, timeoutMs: number): Effect.Effect<boolean> =>
+    process
+      .run({
+        operation: "AzureDevOpsCli.verifyTokenRefresh",
+        command: invocation.command,
+        args: [
+          ...invocation.args,
+          "account",
+          "get-access-token",
+          "--resource",
+          AZURE_DEVOPS_RESOURCE_ID,
+          "--only-show-errors",
+          "--output",
+          "none",
+        ],
+        concurrency: AZ_PROCESS_CONCURRENCY,
+        cwd,
+        ...(invocation.env === undefined ? {} : { env: invocation.env }),
+        allowNonZeroExit: true,
+        timeoutMs,
+        maxOutputBytes: 64 * 1024,
+      })
+      .pipe(
+        Effect.map(
+          (result) => result.exitCode !== 0 && isTransientAzureTokenRefreshFailure(result.stderr),
+        ),
+        Effect.catch((error) => Effect.succeed(error._tag === "VcsProcessTimeoutError")),
+      );
+
   const execute: AzureDevOpsCli["Service"]["execute"] = Effect.fn("AzureDevOpsCli.execute")(
     function* (input) {
       let args = input.args;
+      const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
       if (detectsScope(args)) {
         // Windows az running in WSL cannot inspect the server's Linux checkout.
         const remoteUrl =
@@ -547,7 +600,7 @@ export const make = Effect.gen(function* () {
                 GIT_OBJECT_DIRECTORY: undefined,
                 GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
               },
-              timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+              timeoutMs,
               maxOutputBytes: 64 * 1024,
               allowNonZeroExit: true,
             })
@@ -561,6 +614,17 @@ export const make = Effect.gen(function* () {
             ));
         if (remoteUrl !== null) args = scopeAzureCliArgs(args, remoteUrl);
       }
+      const context = {
+        operation: "execute" as const,
+        command: "az" as const,
+        cwd: input.cwd,
+        argumentCount: input.args.length,
+      };
+      let sawGenericLoginPrompt = false;
+      const classifyFailure = (stderr: string): VcsProcessExitFailureKind | null => {
+        sawGenericLoginPrompt = isGenericAzDevOpsLoginPrompt(stderr);
+        return classifyAzFailure(stderr);
+      };
       return yield* process
         .run({
           operation: "AzureDevOpsCli.execute",
@@ -570,23 +634,38 @@ export const make = Effect.gen(function* () {
           cwd: input.cwd,
           ...(invocation.env === undefined ? {} : { env: invocation.env }),
           ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
-          classifyFailure: classifyAzFailure,
+          classifyFailure,
           notFoundDetail: "Pull request not found.",
-          timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          timeoutMs,
           ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
         })
         .pipe(
-          Effect.mapError((error) =>
-            AzureDevOpsCommandFailedError.fromVcsError(
-              {
-                operation: "execute",
-                command: "az",
-                cwd: input.cwd,
-                argumentCount: input.args.length,
-              },
-              error,
-            ),
-          ),
+          Effect.catch((error) => {
+            if (
+              error._tag === "VcsProcessExitError" &&
+              error.failureKind === "authentication" &&
+              sawGenericLoginPrompt &&
+              args[0] !== "account"
+            ) {
+              return isOfflineTokenRefresh(input.cwd, timeoutMs).pipe(
+                Effect.flatMap((offline) =>
+                  Effect.fail(
+                    offline
+                      ? new AzureDevOpsCommandFailedError({
+                          ...context,
+                          cause: new VcsProcessExitError({
+                            ...error,
+                            failureKind: "command-failed",
+                            detail: "Azure CLI could not refresh its access token while offline.",
+                          }),
+                        })
+                      : AzureDevOpsCommandFailedError.fromVcsError(context, error),
+                  ),
+                ),
+              );
+            }
+            return Effect.fail(AzureDevOpsCommandFailedError.fromVcsError(context, error));
+          }),
         );
     },
   );
