@@ -1233,7 +1233,11 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
       for (const wait of request.waits) {
         yield* Console.log(`Note [${wait.code}]: ${wait.reason}`);
       }
-    }).pipe(reportThreadErrors),
+    }).pipe(
+      reportThreadErrors,
+      // Scripts parse stdout as one JSON document; settings and release diagnostics go to stderr.
+      Effect.provideService(References.LogToStderr, true),
+    ),
   ),
 );
 

@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeUtil from "node:util";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -1826,6 +1827,14 @@ const releaseRun = (
 
 const isReleaseRefusal = Schema.is(WorktreeReleaseRefusedError);
 
+// Scripts parse all of a command's stdout: one JSON document, and no local path a log could carry.
+const onlyStdoutDocument = Effect.fnUntraced(function* (localRoot: string, linesBefore: number) {
+  const stdout = (yield* TestConsole.logLines).slice(linesBefore).map(String);
+  assert.lengthOf(stdout, 1, stdout.join("\n"));
+  assert.notInclude(stdout[0], localRoot);
+  return JSON.parse(stdout[0]!) as unknown;
+});
+
 const refusalCodes = Effect.fnUntraced(function* <A, E, R>(attempt: Effect.Effect<A, E, R>) {
   const refused = yield* Effect.flip(attempt);
   assert.instanceOf(refused, WorktreeReleaseRefusedError);
@@ -2116,11 +2125,43 @@ it.live.skipIf(isWindowsHost)(
       yield* fs.writeFileString(path.join(nested, ".git", "HEAD"), "ref: refs/heads/main\n");
       yield* fs.writeFileString(path.join(nested, "data.txt"), "local data\n");
 
+      const linesBefore = (yield* TestConsole.logLines).length;
       const codes = yield* refusalCodes(release("owner", checkout, "--save-ignored", "--json"));
       assert.include(codes, "ignored_files_unsaved");
-      const output = String((yield* TestConsole.logLines).at(-1));
-      assert.strictEqual((JSON.parse(output) as { readonly status: string }).status, "refused");
-      assert.notInclude(output, temp);
+      const document = yield* onlyStdoutDocument(temp, linesBefore);
+      assert.strictEqual((document as { readonly status: string }).status, "refused");
+      assert.notInclude(NodeUtil.inspect(yield* TestConsole.errorLines, { depth: null }), temp);
       assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
     }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live("release-worktree --json prints only its result to stdout under a managed policy", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { temp, checkout, bind, release, request } = yield* releaseCliFixture;
+    bind("owner", checkout);
+    const policyPath = path.join(temp, "managed-policy.json");
+    yield* fs.writeFileString(
+      policyPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        organization: "Example Corp",
+        settings: { defaultRuntimeMode: { value: "approval-required", locked: false } },
+      }),
+    );
+    const linesBefore = (yield* TestConsole.logLines).length;
+
+    yield* release("owner", checkout, "--json").pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { T3CODE_DEV_MANAGED_POLICY_PATH: policyPath } }),
+        ),
+      ),
+    );
+
+    const document = yield* onlyStdoutDocument(temp, linesBefore);
+    assert.strictEqual((document as { readonly status: string }).status, "accepted");
+    assert.strictEqual((yield* request).threadId, "owner");
+  }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );

@@ -2780,8 +2780,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
         // Without the setup baseline nothing is preserved, so ignored output keeps the checkout.
         Effect.catch((cause) =>
           Effect.logError("Setup output could not be captured for a worktree release", {
-            cwd,
-            cause,
+            error: cause._tag,
           }).pipe(Effect.as(null)),
         ),
       );
@@ -2814,7 +2813,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
                       }),
                     ),
                     Effect.catch(() =>
-                      Effect.logWarning("Retained unpublished worktree backup", { saved }),
+                      Effect.logWarning(
+                        "Retained an unpublished worktree backup; `t3 thread backups` lists it",
+                      ),
                     ),
                   )
                 : Effect.void,
@@ -2832,11 +2833,14 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     }
     return saved;
   });
-  // The CLI reports a refusal its caller can act on; the cause names local paths, so it is logged.
+  // The CLI reports a refusal its caller can act on; the cause names local paths, so only its kind
+  // is logged.
   const savedFiles = preflight
     ? yield* captureIgnored.pipe(
         Effect.catch((cause) =>
-          Effect.logError("Could not save ignored files for a worktree release", { cause }).pipe(
+          Effect.logError("Could not save ignored files for a worktree release", {
+            error: cause._tag,
+          }).pipe(
             Effect.andThen(
               new WorktreeReleaseRefusedError({
                 holds: [
