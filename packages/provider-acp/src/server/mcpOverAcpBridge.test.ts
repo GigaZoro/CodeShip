@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
+import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -279,6 +280,76 @@ describe("AcpMcpOverAcpBridge", () => {
 
         expect(seenVersions).toEqual(["2025-06-18", "2025-06-18", "2025-06-18"]);
       }),
+  );
+
+  it.effect.each([1, 4, 6, 10])(
+    "propagates negotiated mcp-protocol-version to concurrent calls under forced scheduler yields (maxOps=%s)",
+    (maxOps) =>
+      Effect.gen(function* () {
+        const initializeStarted = Promise.withResolvers<void>();
+        const initializeResponse = Promise.withResolvers<void>();
+        const seenListVersions: Array<string | null> = [];
+        const bridge = yield* makeAcpMcpOverAcpBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          allocateConnectionId: Effect.succeed("connection-1"),
+          fetchImplementation: async (_url, init) => {
+            if (init?.method === "DELETE") return new Response(null, { status: 204 });
+            const headers = new Headers(init?.headers);
+            const request = JSON.parse(String(init?.body)) as {
+              readonly id?: number;
+              readonly method?: string;
+            };
+            if (request.method === "initialize") {
+              initializeStarted.resolve();
+              await initializeResponse.promise;
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: request.id,
+                  result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: {} },
+                }),
+                {
+                  headers: {
+                    "content-type": "application/json",
+                    "mcp-session-id": "session-race",
+                  },
+                },
+              );
+            }
+            seenListVersions.push(headers.get("mcp-protocol-version"));
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: request.id,
+                result: { tools: [] },
+              }),
+              {
+                headers: {
+                  "content-type": "application/json",
+                  "mcp-session-id": "session-race",
+                },
+              },
+            );
+          },
+        });
+
+        const { connectionId } = yield* bridge.connect({ serverId: "t3-code" });
+        const initFiber = yield* bridge
+          .message({ connectionId, method: "initialize" })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => initializeStarted.promise);
+        const listFiber = yield* bridge
+          .message({ connectionId, method: "tools/list" })
+          .pipe(Effect.forkChild);
+        // Yield so tools/list queues on the initialization mutex before initialize completes.
+        yield* Effect.yieldNow;
+        initializeResponse.resolve();
+
+        expect(yield* Fiber.join(initFiber)).toMatchObject({ protocolVersion: "2025-06-18" });
+        expect(yield* Fiber.join(listFiber)).toEqual({ tools: [] });
+        expect(seenListVersions).toEqual(["2025-06-18"]);
+      }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, maxOps)),
   );
 
   it.effect("rejects unknown servers, connections, and oversized messages", () =>

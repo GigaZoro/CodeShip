@@ -174,6 +174,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
   const sendRequest = (
     connection: Connection,
     requestId: number,
+    method: string,
     message: unknown,
   ): Effect.Effect<JsonRpcResponseEnvelope, AcpMcpOverAcpError> =>
     raceStopped(
@@ -184,6 +185,14 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
             decodeWebMcpExchange(response, {
               requestId,
               maxTotalBytes: options.maxResponseBytes,
+            }),
+          ),
+          Effect.tap((envelope) =>
+            Effect.sync(() => {
+              if (method === "initialize" && envelope.error === undefined) {
+                connection.protocolVersion =
+                  protocolVersionOf(envelope) ?? connection.protocolVersion;
+              }
             }),
           ),
           Effect.mapError(bridgeError),
@@ -277,7 +286,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
     message: Effect.fn("mcpOverAcpBridge.message")(function* (request) {
       const connection = yield* connectionFor(request.connectionId);
       const id = ++connection.nextRequestId;
-      const envelope = yield* sendRequest(connection, id, {
+      const envelope = yield* sendRequest(connection, id, request.method, {
         jsonrpc: "2.0",
         id,
         method: request.method,
@@ -285,9 +294,6 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
       });
       if (envelope.error !== undefined) {
         return yield* new AcpMcpOverAcpError({ message: errorMessage(envelope.error) });
-      }
-      if (request.method === "initialize") {
-        connection.protocolVersion = protocolVersionOf(envelope) ?? connection.protocolVersion;
       }
       return (envelope.result ?? null) as AcpSchema.MessageMcpResponse;
     }),

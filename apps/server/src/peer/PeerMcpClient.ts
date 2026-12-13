@@ -312,10 +312,10 @@ interface Peer {
  */
 const ANSWER_BYTES_PER_RESULT_BYTE = 4;
 
-const answerTooLarge = (maxResultBytes: number) =>
+const answerTooLarge = (maxResultBytes: number, executed: Execution) =>
   new OrchestratorMcpFailure({
     code: "orchestration_error",
-    executed: "unknown",
+    executed,
     message: `The linked environment's answer is larger than the ${maxResultBytes} bytes this call takes.`,
   });
 
@@ -327,7 +327,10 @@ const mapDecodeError = (
   switch (error.reason) {
     case "response_too_large":
     case "event_too_large":
-      return answerTooLarge(maxResultBytes ?? error.maxBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES);
+      return answerTooLarge(
+        maxResultBytes ?? error.maxBytes ?? DEFAULT_MAX_MCP_RESPONSE_BYTES,
+        executed,
+      );
     case "truncated_sse_event":
     case "malformed_json":
       return framingFailure(executed);
@@ -852,7 +855,7 @@ const make = Effect.gen(function* () {
       input.maxResultBytes !== undefined &&
       Buffer.byteLength(text, "utf8") > input.maxResultBytes
     ) {
-      return yield* answerTooLarge(input.maxResultBytes);
+      return yield* answerTooLarge(input.maxResultBytes, "unknown");
     }
     if (body.result.isError === true) return Result.fail(refusedByPeer(text));
     const value = yield* Effect.fromOption(decodeJson(text)).pipe(

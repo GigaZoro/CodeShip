@@ -182,6 +182,62 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
+    "resolves switch discriminant against outer scope rather than switch-body lexical declarations",
+    `
+      const SEP = "\\n";
+      export function parseSwitch(text: string) {
+        switch (text.split(SEP).filter((line) => line.startsWith("data:")).length) {
+          case 0:
+            const SEP = ",";
+            return SEP;
+          default:
+            return "";
+        }
+      }
+    `,
+  );
+
+  rule.valid(
+    "respects lexical shadowing inside a class static block",
+    `
+      const SEP = "\\n";
+      export class Parser {
+        static {
+          const SEP = ",";
+          void "a,b".split(SEP).filter((line) => line.startsWith("data:"));
+        }
+      }
+      export function useOuter(text: string) {
+        return text.split(SEP);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports newline const declared inside a class static block shadowing an outer non-newline const",
+    `
+      const SEP = ",";
+      export class Parser {
+        static {
+          const SEP = "\\n";
+          void "a\\nb".split(SEP).filter((line) => line.startsWith("data:"));
+        }
+      }
+    `,
+  );
+
+  rule.invalid(
+    "follows const alias chains through Oxlint variable references",
+    `
+      const RAW_SEP = "\\n";
+      const SEP = RAW_SEP;
+      export function parseAliased(text: string) {
+        return text.split(SEP).filter((line) => line.startsWith("data:"));
+      }
+    `,
+  );
+
+  rule.invalid(
     "reports module-level newline .split combined with startsWith('data:')",
     `
       declare const text: string;

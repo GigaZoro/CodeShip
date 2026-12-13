@@ -22,6 +22,7 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { classifyPeerFailure } from "./PeerFailure.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
@@ -689,6 +690,8 @@ it.effect("refuses an answer larger than the call takes", () =>
         [overResult, 9_000],
         [overAnswer, 1_000],
       ] as const) {
+        expect(error.executed).toBe("unknown");
+        expect(classifyPeerFailure(error).postDispatchOutcomeUnknown).toBe(true);
         expect(error.message).toBe(
           `The linked environment's answer is larger than the ${maxResultBytes} bytes this call takes.`,
         );
@@ -1657,4 +1660,102 @@ it.effect("reads the peer's answer when the server broadcasts tools/list_changed
       expect(listed?.versionWarning).toBeUndefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  {
+    name: "oversized SSE event",
+    contentType: "text/event-stream",
+    prefix: "data: ",
+    chunkCount: 11,
+  },
+  {
+    name: "oversized JSON body",
+    contentType: "application/json",
+    prefix: '{"jsonrpc":"2.0","id":1,"result":{"tools":"',
+    chunkCount: 17,
+  },
+])(
+  "marks pre-dispatch tools/list size failure ($name) as executed='no' without unknown outcome",
+  ({ contentType, prefix, chunkCount }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const methods: Array<string> = [];
+        const oneMiB = new Uint8Array(1024 * 1024).fill(0x61);
+        const prefixBytes = new TextEncoder().encode(prefix);
+        const http = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const { method } = JSON.parse(
+              request.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(request.body.body)
+                : "{}",
+            ) as { method: string };
+            methods.push(method);
+            const response =
+              method === "initialize"
+                ? new Response("", {
+                    headers: { "mcp-session-id": "s", "content-type": "application/json" },
+                  })
+                : method === "notifications/initialized"
+                  ? new Response("", { status: 202 })
+                  : new Response(
+                      new ReadableStream<Uint8Array>({
+                        start(controller) {
+                          controller.enqueue(prefixBytes);
+                          for (let i = 0; i < chunkCount; i++) {
+                            controller.enqueue(oneMiB);
+                          }
+                          controller.close();
+                        },
+                      }),
+                      { headers: { "content-type": contentType } },
+                    );
+            return HttpClientResponse.fromWeb(request, response);
+          }),
+        );
+        const box = descriptorOf("environment-box", "Box");
+        const context = yield* Layer.build(
+          PeerMcpClient.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(HttpClient.HttpClient, http),
+                Layer.mock(PeerLinks.PeerLinks)({
+                  resolve: (environmentId) =>
+                    Effect.succeed({
+                      link: {
+                        environmentId,
+                        label: box.label,
+                        urls: ["https://peer.example"],
+                        access: "auto",
+                        linkedAt: DateTime.makeUnsafe(0),
+                        expiresAt: DateTime.makeUnsafe(1),
+                        lastReachedAt: null,
+                        lastError: null,
+                      },
+                      url: "https://peer.example",
+                      token: "fixture",
+                      serverVersion: packageJson.version,
+                      capabilities: box.capabilities,
+                    }),
+                  recordOutcome: () => Effect.void,
+                }),
+              ),
+            ),
+          ),
+        );
+        const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+        const failure = yield* Effect.flip(
+          client.call({
+            environmentId: box.environmentId,
+            tool: "probe",
+            arguments: { query: "check-schema" },
+            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+            success: Result,
+          }),
+        );
+        expect(methods).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+        expect(failure).toMatchObject({ code: "orchestration_error", executed: "no" });
+        expect(classifyPeerFailure(failure).postDispatchOutcomeUnknown).toBe(false);
+      }),
+    ),
 );
