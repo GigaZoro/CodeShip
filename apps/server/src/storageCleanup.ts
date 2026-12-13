@@ -496,6 +496,8 @@ export const familyDelegateResultConsumed = Effect.fn(
                 AND coalesce(json_extract(result.payload_json,'$.sourcePoint.threadId'), child_run.thread_id)=child_run.thread_id
                 AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs sibling
                   WHERE sibling.thread_id=child_run.thread_id AND sibling.run_id!=child_run.run_id
+                    -- A run cancelled before it started produced no output to publish.
+                    AND NOT (sibling.status='cancelled' AND json_extract(sibling.payload_json,'$.startedAt') IS NULL)
                     AND (json_extract(sibling.payload_json,'$.delegatedTaskId') IS NULL
                       OR json_extract(sibling.payload_json,'$.delegatedTaskId')=t.subagent_id))
                 AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers other

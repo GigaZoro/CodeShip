@@ -333,7 +333,12 @@ const releaseCliFixture = Effect.gen(function* () {
     CREATE TABLE orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
     CREATE TABLE orchestration_v2_projection_runs (
-      thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT);
+      thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT,
+      payload_json TEXT DEFAULT '{}', completed_at TEXT);
+    CREATE TABLE orchestration_v2_projection_messages (
+      message_id TEXT PRIMARY KEY, role TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_turn_items (
+      thread_id TEXT, run_id TEXT, type TEXT, status TEXT);
   `);
   db.prepare("INSERT INTO projection_projects VALUES('project', ?, NULL)").run(repo);
   const bind = (
@@ -364,11 +369,9 @@ const releaseCliFixture = Effect.gen(function* () {
         ...(status !== null ? { status, latestRunId: runId } : {}),
       }),
     );
-    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?, ?, 1, ?)").run(
-      id,
-      runId,
-      status,
-    );
+    db.prepare(
+      "INSERT INTO orchestration_v2_projection_runs (thread_id, run_id, ordinal, status) VALUES(?, ?, 1, ?)",
+    ).run(id, runId, status);
   };
   const release = (id: string, spelling: string, ...flags: string[]) =>
     Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1123,14 +1126,6 @@ it.live(
       }
 
       // 3. Silent idle-compaction run B after completed run A: refuse B, accept A, note if B is active.
-      db.exec(`
-        ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT DEFAULT '{}';
-        ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at TEXT;
-        CREATE TABLE orchestration_v2_projection_messages (
-          message_id TEXT PRIMARY KEY, role TEXT, payload_json TEXT);
-        CREATE TABLE orchestration_v2_projection_turn_items (
-          thread_id TEXT, run_id TEXT, type TEXT, status TEXT);
-      `);
       db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?)").run(
         "msg-compact",
         JSON.stringify({
@@ -1188,7 +1183,22 @@ it.live(
       assert.include(failedCompact.message, "silent-run");
       db.prepare("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'silent-run'").run();
 
-      // 4. projection_projects missing deleted_at fails closed in strict preflight.
+      // 4. Run selection columns the sweep reads are missing: refuse instead of guessing the run.
+      for (const [table, column] of [
+        ["orchestration_v2_projection_messages", "role"],
+        ["orchestration_v2_projection_turn_items", "status"],
+      ] as const) {
+        db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+        const incompleteRuns = yield* Effect.flip(release("owner", checkout, "--json"));
+        assert.instanceOf(incompleteRuns, WorktreeReleaseRefusedError);
+        assert.include(
+          incompleteRuns.holds.map((hold) => hold.code),
+          "server_database_incomplete",
+        );
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      }
+
+      // 5. projection_projects missing deleted_at fails closed in strict preflight.
       const repoRoot = (yield* gitOutput(checkout, ["worktree", "list", "--porcelain"]))
         .split(/\r?\n/)[0]!
         .slice("worktree ".length);
@@ -1209,7 +1219,7 @@ it.live(
         "refused",
       );
 
-      // 5. Malformed orchestration_v2_projection_subagents table returns structured refusal JSON, not a defect.
+      // 6. Malformed orchestration_v2_projection_subagents table returns structured refusal JSON, not a defect.
       db.exec(`
         DROP TABLE projection_projects;
         CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);

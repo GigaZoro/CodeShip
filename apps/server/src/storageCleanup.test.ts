@@ -659,55 +659,61 @@ const cleanupFixture = (
         streamDomainEvents: Stream.suspend(() => events),
         delegatedTaskResultPending: () => Effect.succeed(false),
       } as unknown as Orchestrator.OrchestratorV2["Service"]),
-      provideFixtureSql(((strings: TemplateStringsArray) =>
-        Effect.sync(() =>
-          strings.join("").includes("retained_checkpoint_threads")
-            ? []
-            : strings.join("").includes('AS "deletedWorktree"')
-              ? deletedThreads.map((thread) => ({
-                  deletedWorktree: thread.worktreePath,
-                  unused: closedSideChats.has(thread.id) ? JSON.stringify(thread) : null,
-                }))
-              : openSessionCwd !== null && strings.join("").includes("projection_provider_sessions")
-                ? [
-                    {
-                      payload_json: JSON.stringify({
-                        id: "session-1",
-                        driver: "codex",
-                        providerInstanceId: "codex",
-                        status: "ready",
-                        cwd: openSessionCwd,
-                        model: null,
-                        capabilities: CodexProviderCapabilitiesV2,
-                        createdAt: "2026-06-01T12:00:00.000Z",
-                        updatedAt: "2026-06-01T12:00:00.000Z",
-                        lastError: null,
-                      }),
-                    },
-                  ]
-                : outboxStatus !== null &&
-                    strings.join("").includes("orchestration_v2_effect_outbox")
-                  ? [{ status: outboxStatus }]
-                  : strings.join("").includes("deleted_at IS NOT NULL")
-                    ? deletedThreads.map((thread) => ({
-                        payload_json: JSON.stringify(thread),
-                        workspaceRoot: repo,
-                      }))
-                    : strings.join("").includes('AS "worktreePath"')
-                      ? [
-                          ...threads.flatMap((thread) => thread.worktreePath ?? []),
-                          ...storedWorktreePaths,
-                        ].map((worktreePath) => ({ worktreePath }))
-                      : strings.join("").includes("scheduled_tasks")
-                        ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                        : [],
-        ).pipe(
-          Effect.tap(() =>
-            Effect.map(NodeSqliteClient.Background, (background) => {
-              sqlReads.push({ query: strings.join(""), background });
-            }),
-          ),
-        )) as unknown as SqlClient.SqlClient),
+      provideFixtureSql(
+        Object.assign(
+          (strings: TemplateStringsArray) =>
+            Effect.sync(() =>
+              strings.join("").includes("retained_checkpoint_threads")
+                ? []
+                : strings.join("").includes('AS "deletedWorktree"')
+                  ? deletedThreads.map((thread) => ({
+                      deletedWorktree: thread.worktreePath,
+                      unused: closedSideChats.has(thread.id) ? JSON.stringify(thread) : null,
+                    }))
+                  : openSessionCwd !== null &&
+                      strings.join("").includes("projection_provider_sessions")
+                    ? [
+                        {
+                          payload_json: JSON.stringify({
+                            id: "session-1",
+                            driver: "codex",
+                            providerInstanceId: "codex",
+                            status: "ready",
+                            cwd: openSessionCwd,
+                            model: null,
+                            capabilities: CodexProviderCapabilitiesV2,
+                            createdAt: "2026-06-01T12:00:00.000Z",
+                            updatedAt: "2026-06-01T12:00:00.000Z",
+                            lastError: null,
+                          }),
+                        },
+                      ]
+                    : outboxStatus !== null &&
+                        strings.join("").includes("orchestration_v2_effect_outbox")
+                      ? [{ status: outboxStatus }]
+                      : strings.join("").includes("deleted_at IS NOT NULL")
+                        ? deletedThreads.map((thread) => ({
+                            payload_json: JSON.stringify(thread),
+                            workspaceRoot: repo,
+                          }))
+                        : strings.join("").includes('AS "worktreePath"')
+                          ? [
+                              ...threads.flatMap((thread) => thread.worktreePath ?? []),
+                              ...storedWorktreePaths,
+                            ].map((worktreePath) => ({ worktreePath }))
+                          : strings.join("").includes("scheduled_tasks")
+                            ? scheduledThreadIds.map((threadId) => ({ threadId }))
+                            : [],
+            ).pipe(
+              Effect.tap(() =>
+                Effect.map(NodeSqliteClient.Background, (background) => {
+                  sqlReads.push({ query: strings.join(""), background });
+                }),
+              ),
+            ),
+          { literal: (fragment: string) => fragment },
+        ) as unknown as SqlClient.SqlClient,
+      ),
       Effect.provideService(GitManager.GitManager, {
         invalidateStatus: () => Effect.void,
         branchPullRequest: (input: { branch: string }) =>
@@ -3438,6 +3444,37 @@ it.effect("requires the approved child's result and a completed parent run that 
     yield* sql`UPDATE orchestration_v2_projection_runs SET thread_id = 'gone' WHERE run_id = 'spawner'`;
     expect(yield* consumed()).toBe(false);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "keeps a legacy sole result consumed when a sibling run was cancelled before it started",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const parent = ThreadId.make("parent");
+      const task = NodeId.make("node:delegated-task:release-result");
+      const original = RunId.make("original");
+      const child = shell({
+        id: ThreadId.make("child"),
+        lineage: { rootThreadId: parent, parentThreadId: parent, relationshipToParent: "subagent" },
+        forkedFrom: { type: "node", nodeId: task },
+      });
+      const recordRead = yield* seedDelegateResult(sql, {
+        childId: child.id,
+        childRunId: original,
+        parentId: parent,
+        observerRunId: RunId.make("reader"),
+      });
+      yield* recordRead;
+      const cancelledAt = DateTime.formatIso(at(-2 * DAY_MS - 1000));
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+        VALUES ('never-started',${child.id},2,'codex','cancelled',${cancelledAt},${cancelledAt},'{}')`;
+
+      const consumed = yield* StorageCleanup.familyDelegateResultConsumed(sql, child, original);
+
+      expect(consumed).toBe(true);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("binds explicit reads and inline wakes to the saved child's published result", () =>

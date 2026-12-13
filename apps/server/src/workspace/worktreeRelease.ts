@@ -1356,6 +1356,12 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
               hasRunStatus: runColumns.includes("status"),
               hasRunPayloadJson: runColumns.includes("payload_json"),
               hasRunCompletedAt: runColumns.includes("completed_at"),
+              hasRunsThreadStatusIndex:
+                db
+                  .prepare(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'orchestration_v2_projection_runs_thread_status_idx'",
+                  )
+                  .get() !== undefined,
               hasMessagesForSilentRun:
                 tables.has("orchestration_v2_projection_messages") &&
                 messageColumns.includes("message_id") &&
@@ -1381,6 +1387,7 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
           return {
             schemaMissing: true as const,
             hasRunStatus: false,
+            runSelectionComplete: false,
             requestedThread: null,
             rows: [] as Array<Record<string, unknown>>,
             nativeSubagents: new Map<string, ReadonlyArray<Record<string, unknown>>>(),
@@ -1455,7 +1462,9 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
         const otherActiveRunQuerySql = metadata.hasRunStatus
           ? `
             SELECT r.run_id AS runId, r.status AS status
+            -- Read active runs by status: the ordinal index walks every run of an idle thread.
             FROM orchestration_v2_projection_runs r
+              ${metadata.hasRunsThreadStatusIndex ? "INDEXED BY orchestration_v2_projection_runs_thread_status_idx" : ""}
             WHERE r.thread_id = ?
               AND (? IS NULL OR r.run_id <> ?)
               AND r.status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
@@ -1576,9 +1585,21 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
             }>,
           catch: releaseIoError("read family threads", database),
         });
+        const requestedSummary =
+          requestedThread === null
+            ? null
+            : {
+                runId: requestedThread.runId,
+                runStatus: requestedThread.runStatus,
+                otherActiveRunId: requestedThread.otherActiveRunId,
+                otherActiveRunStatus: requestedThread.otherActiveRunStatus,
+              };
         const rows = yield* Effect.forEach(rawRows, (row) =>
           typeof row.threadId === "string"
-            ? readThreadRunSummary(row.threadId).pipe(
+            ? (row.threadId === threadId && requestedSummary !== null
+                ? Effect.succeed(requestedSummary)
+                : readThreadRunSummary(row.threadId)
+              ).pipe(
                 Effect.map((summary) => ({
                   threadId: row.threadId,
                   projectId: row.projectId,
@@ -1653,6 +1674,8 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
         return {
           schemaMissing: false as const,
           hasRunStatus: metadata.hasRunStatus,
+          runSelectionComplete:
+            canFilterSilentRuns && canFilterOutlivedCancelled && metadata.hasTurnItemsForSilentRun,
           requestedThread,
           rows,
           nativeSubagents,
@@ -1696,6 +1719,16 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
     requestedThreadLive && typeof requestedPayload.branch === "string"
       ? requestedPayload.branch
       : null;
+
+  if (strictProjection && !observed.runSelectionComplete) {
+    holds.push({
+      code: "server_database_incomplete",
+      severity: "refuse",
+      reason:
+        "Server database lacks run or message projection columns needed to tell which run the storage sweep binds a release to.",
+      fix: "Upgrade the server that owns this checkout, or pass the --base-dir (or T3CODE_HOME) of a server with current projections.",
+    });
+  }
 
   if (strictProjection && requestedThreadLive) {
     if (project.status === "table_missing") {
