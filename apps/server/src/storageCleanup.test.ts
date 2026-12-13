@@ -7830,6 +7830,20 @@ it.live.each([
         });
         return;
       }
+      if (scenario === "deletion cleanup disabled") {
+        // A deleted owner's request is never delivered, so it is withdrawn and the deletion
+        // rules alone decide whether the checkout stays.
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: `Withdrew release request because owner thread ${owner.id} was deleted`,
+        });
+        expect((yield* ownershipStore.getWorkspace(fixture.worktree))?.requestJson ?? null).toBe(
+          null,
+        );
+        expect((yield* fixture.service.runNow).entries).toEqual([]);
+        expect(yield* fs.exists(fixture.worktree)).toBe(true);
+        return;
+      }
       if (scenario === "receipt exists") {
         expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
           state: "released",
@@ -7843,8 +7857,7 @@ it.live.each([
       const reason = {
         "branch changed": "Checkout does not have the requested sole owner",
         "checkout recreated": "Checkout path reappeared during removal",
-        "deletion cleanup disabled": "Worktree cleanup on thread deletion is disabled",
-      }[scenario];
+      }[scenario as "branch changed" | "checkout recreated"];
       expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
         { reason },
       ]);
