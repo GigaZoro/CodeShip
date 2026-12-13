@@ -69,16 +69,92 @@ function literalRegexPatternValue(node: unknown): Option.Option<string> {
   return Option.none();
 }
 
-function resolveStringValue(
-  node: unknown,
-  constBindings: ReadonlyMap<string, ConstBinding | null>,
-): Option.Option<string> {
+const BLOCK_SCOPE_TYPES = new Set([
+  "Program",
+  "BlockStatement",
+  "ForStatement",
+  "ForInStatement",
+  "ForOfStatement",
+  "SwitchStatement",
+  "CatchClause",
+]);
+
+const VAR_SCOPE_TYPES = new Set([
+  "Program",
+  "FunctionDeclaration",
+  "FunctionExpression",
+  "ArrowFunctionExpression",
+]);
+
+type ScopeBindingsMap = Map<ESTree.Node, Map<string, ConstBinding | null>>;
+
+function enclosingScopeForKind(
+  node: ESTree.Node,
+  scopeTypes: ReadonlySet<string>,
+): ESTree.Node | undefined {
+  let current = node.parent;
+  while (current !== null && current !== undefined) {
+    if (scopeTypes.has(current.type)) return current;
+    current = current.parent;
+  }
+  return undefined;
+}
+
+function collectPatternBindingNames(pattern: unknown, out: Array<string>): void {
+  if (typeof pattern !== "object" || pattern === null) return;
+  const node = pattern as ESTree.Node;
+  switch (node.type) {
+    case "Identifier":
+      out.push(node.name);
+      return;
+    case "AssignmentPattern":
+      collectPatternBindingNames(node.left, out);
+      return;
+    case "RestElement":
+      collectPatternBindingNames(node.argument, out);
+      return;
+    case "ArrayPattern":
+      for (const element of node.elements) {
+        collectPatternBindingNames(element, out);
+      }
+      return;
+    case "ObjectPattern":
+      for (const property of node.properties) {
+        if (property.type === "RestElement") {
+          collectPatternBindingNames(property.argument, out);
+        } else {
+          collectPatternBindingNames(property.value, out);
+        }
+      }
+      return;
+    default:
+      return;
+  }
+}
+
+function resolveLexicalBinding(
+  identifier: ESTree.Node & { readonly name: string },
+  scopeBindings: ScopeBindingsMap,
+): ConstBinding | undefined {
+  let current = identifier.parent;
+  while (current !== null && current !== undefined) {
+    const bindings = scopeBindings.get(current);
+    if (bindings !== undefined && bindings.has(identifier.name)) {
+      const value = bindings.get(identifier.name);
+      return value === null ? undefined : value;
+    }
+    current = current.parent;
+  }
+  return undefined;
+}
+
+function resolveStringValue(node: unknown, scopeBindings: ScopeBindingsMap): Option.Option<string> {
   const literal = literalStringValue(node);
   if (Option.isSome(literal)) return literal;
   const unwrapped = unwrapExpression(node);
   if (Option.isSome(unwrapped) && unwrapped.value.type === "Identifier") {
-    const binding = constBindings.get(unwrapped.value.name);
-    if (binding !== undefined && binding !== null && binding.kind === "string") {
+    const binding = resolveLexicalBinding(unwrapped.value, scopeBindings);
+    if (binding !== undefined && binding.kind === "string") {
       return Option.some(binding.value);
     }
   }
@@ -87,14 +163,14 @@ function resolveStringValue(
 
 function resolveRegexPatternValue(
   node: unknown,
-  constBindings: ReadonlyMap<string, ConstBinding | null>,
+  scopeBindings: ScopeBindingsMap,
 ): Option.Option<string> {
   const literal = literalRegexPatternValue(node);
   if (Option.isSome(literal)) return literal;
   const unwrapped = unwrapExpression(node);
   if (Option.isSome(unwrapped) && unwrapped.value.type === "Identifier") {
-    const binding = constBindings.get(unwrapped.value.name);
-    if (binding !== undefined && binding !== null && binding.kind === "regex") {
+    const binding = resolveLexicalBinding(unwrapped.value, scopeBindings);
+    if (binding !== undefined && binding.kind === "regex") {
       return Option.some(binding.value);
     }
   }
@@ -103,16 +179,16 @@ function resolveRegexPatternValue(
 
 function isNewlineSeparatorArg(
   node: unknown,
-  constBindings: ReadonlyMap<string, ConstBinding | null>,
+  scopeBindings: ScopeBindingsMap,
 ): { readonly isNewline: boolean; readonly isBlankLine: boolean } {
-  const str = resolveStringValue(node, constBindings);
+  const str = resolveStringValue(node, scopeBindings);
   if (Option.isSome(str)) {
     const isNewline = str.value.includes("\n") || str.value.includes("\r");
     const isBlankLine =
       str.value.includes("\n\n") || str.value.includes("\r\n\r\n") || str.value.includes("\r\r");
     return { isNewline, isBlankLine };
   }
-  const regex = resolveRegexPatternValue(node, constBindings);
+  const regex = resolveRegexPatternValue(node, scopeBindings);
   if (Option.isSome(regex) && NEWLINE_REGEX_PATTERN.test(regex.value)) {
     return {
       isNewline: true,
@@ -207,7 +283,7 @@ export default defineRule({
 
     let hasCanonicalSseImport = false;
     let mentionsEventStreamLiteral = false;
-    const constBindings = new Map<string, ConstBinding | null>();
+    const scopeBindings: ScopeBindingsMap = new Map();
     const newlineSplitters: Array<{ readonly node: ESTree.Node; readonly blankLine: boolean }> = [];
     const callExpressions: Array<ESTree.CallExpression> = [];
     const binaryExpressions: Array<ESTree.BinaryExpression> = [];
@@ -215,12 +291,34 @@ export default defineRule({
     const dataUriEvidenceNodes: Array<ESTree.Node> = [];
     const ssePayloadEvidenceNodes: Array<ESTree.Node> = [];
 
-    const recordConstBinding = (name: string, value: ConstBinding | null) => {
-      if (constBindings.has(name)) {
-        constBindings.set(name, null);
+    const recordScopedBinding = (
+      scope: ESTree.Node | undefined,
+      name: string,
+      value: ConstBinding | null,
+    ) => {
+      if (scope === undefined) return;
+      let bindings = scopeBindings.get(scope);
+      if (bindings === undefined) {
+        bindings = new Map();
+        scopeBindings.set(scope, bindings);
+      }
+      if (bindings.has(name)) {
+        bindings.set(name, null);
         return;
       }
-      constBindings.set(name, value);
+      bindings.set(name, value);
+    };
+
+    const recordFunctionParams = (
+      node: ESTree.Node & { readonly params: ReadonlyArray<unknown> },
+    ) => {
+      const names: Array<string> = [];
+      for (const param of node.params) {
+        collectPatternBindingNames(param, names);
+      }
+      for (const name of names) {
+        recordScopedBinding(node, name, null);
+      }
     };
 
     return {
@@ -232,28 +330,58 @@ export default defineRule({
         }
       },
 
+      FunctionDeclaration(node) {
+        recordFunctionParams(node);
+      },
+
+      FunctionExpression(node) {
+        recordFunctionParams(node);
+      },
+
+      ArrowFunctionExpression(node) {
+        recordFunctionParams(node);
+      },
+
+      CatchClause(node) {
+        if (node.param === null || node.param === undefined) return;
+        const names: Array<string> = [];
+        collectPatternBindingNames(node.param, names);
+        for (const name of names) {
+          recordScopedBinding(node, name, null);
+        }
+      },
+
       VariableDeclarator(node) {
-        if (node.id.type !== "Identifier") return;
         const parent = node.parent;
+        const isVar = parent?.type === "VariableDeclaration" && parent.kind === "var";
+        const scope = enclosingScopeForKind(node, isVar ? VAR_SCOPE_TYPES : BLOCK_SCOPE_TYPES);
+        if (node.id.type !== "Identifier") {
+          const names: Array<string> = [];
+          collectPatternBindingNames(node.id, names);
+          for (const name of names) {
+            recordScopedBinding(scope, name, null);
+          }
+          return;
+        }
         if (parent?.type !== "VariableDeclaration" || parent.kind !== "const") {
-          recordConstBinding(node.id.name, null);
+          recordScopedBinding(scope, node.id.name, null);
           return;
         }
         if (node.init === null || node.init === undefined) {
-          recordConstBinding(node.id.name, null);
+          recordScopedBinding(scope, node.id.name, null);
           return;
         }
         const str = literalStringValue(node.init);
         if (Option.isSome(str)) {
-          recordConstBinding(node.id.name, { kind: "string", value: str.value });
+          recordScopedBinding(scope, node.id.name, { kind: "string", value: str.value });
           return;
         }
         const regex = literalRegexPatternValue(node.init);
         if (Option.isSome(regex)) {
-          recordConstBinding(node.id.name, { kind: "regex", value: regex.value });
+          recordScopedBinding(scope, node.id.name, { kind: "regex", value: regex.value });
           return;
         }
-        recordConstBinding(node.id.name, null);
+        recordScopedBinding(scope, node.id.name, null);
       },
 
       Literal(node) {
@@ -326,8 +454,8 @@ export default defineRule({
         const fieldNameChecks: Array<{ readonly node: ESTree.Node; readonly field: string }> = [];
 
         for (const node of binaryExpressions) {
-          const left = resolveStringValue(node.left, constBindings);
-          const right = resolveStringValue(node.right, constBindings);
+          const left = resolveStringValue(node.left, scopeBindings);
+          const right = resolveStringValue(node.right, scopeBindings);
           if (
             (Option.isSome(left) && isEventStreamString(left.value)) ||
             (Option.isSome(right) && isEventStreamString(right.value))
@@ -389,7 +517,7 @@ export default defineRule({
           }
 
           if (method.value === "split" && firstArg !== undefined) {
-            const newlineInfo = isNewlineSeparatorArg(firstArg, constBindings);
+            const newlineInfo = isNewlineSeparatorArg(firstArg, scopeBindings);
             if (newlineInfo.isNewline) {
               newlineSplitters.push({ node, blankLine: newlineInfo.isBlankLine });
               if (newlineInfo.isBlankLine) ssePayloadEvidenceNodes.push(node);
@@ -398,7 +526,7 @@ export default defineRule({
           }
 
           if (method.value === "startsWith" && firstArg !== undefined) {
-            const arg = resolveStringValue(firstArg, constBindings);
+            const arg = resolveStringValue(firstArg, scopeBindings);
             if (Option.isSome(arg)) {
               if (isSseDataPrefixString(arg.value)) {
                 sseDataChecks.push({ node, ambiguousDataPrefix: arg.value === "data:" });
@@ -424,7 +552,7 @@ export default defineRule({
             (method.value === "includes" || method.value === "indexOf") &&
             firstArg !== undefined
           ) {
-            const arg = resolveStringValue(firstArg, constBindings);
+            const arg = resolveStringValue(firstArg, scopeBindings);
             if (Option.isSome(arg)) {
               if (isEventStreamString(arg.value)) {
                 eventStreamTypeChecks.push(node);
@@ -443,7 +571,7 @@ export default defineRule({
           }
 
           if (method.value === "test" || method.value === "exec") {
-            const pattern = resolveRegexPatternValue(callee.value.object, constBindings);
+            const pattern = resolveRegexPatternValue(callee.value.object, scopeBindings);
             if (Option.isSome(pattern)) {
               if (isSseDataLineRegex(pattern.value)) {
                 sseDataChecks.push({ node, ambiguousDataPrefix: false });
@@ -462,7 +590,7 @@ export default defineRule({
           }
 
           if ((method.value === "replace" || method.value === "match") && firstArg !== undefined) {
-            const pattern = resolveRegexPatternValue(firstArg, constBindings);
+            const pattern = resolveRegexPatternValue(firstArg, scopeBindings);
             if (Option.isSome(pattern)) {
               if (isSseDataLineRegex(pattern.value)) {
                 sseDataChecks.push({ node, ambiguousDataPrefix: false });

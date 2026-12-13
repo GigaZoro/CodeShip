@@ -153,6 +153,34 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
     `,
   );
 
+  rule.valid(
+    "respects lexical shadowing when an inner const shadows an outer newline constant",
+    `
+      const SEP = "\\n";
+      export function parseCsv(text: string) {
+        const SEP = ",";
+        return text.split(SEP).filter((line) => line.startsWith("data:"));
+      }
+      export function useOuter(text: string) {
+        return text.split(SEP);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports constant newline separator even when an unrelated scope declares the same const name",
+    `
+      export function splitCsv(text: string) {
+        const SEP = ",";
+        return text.split(SEP);
+      }
+      export function parseSse(text: string) {
+        const SEP = "\\n";
+        return text.split(SEP).filter((line) => line.startsWith("data:"));
+      }
+    `,
+  );
+
   rule.invalid(
     "reports module-level newline .split combined with startsWith('data:')",
     `

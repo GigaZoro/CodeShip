@@ -272,10 +272,20 @@ function fromWebResponse(response: Response): McpByteResponse<McpResponseDecodeE
 export function fromHttpClientResponse(
   response: HttpClientResponse.HttpClientResponse,
 ): McpByteResponse<HttpClientError.HttpClientError> {
+  const web = HttpClientResponse.toWeb(response);
+  const stream =
+    Option.isSome(web) && web.value.body === null
+      ? null
+      : response.stream.pipe(
+          Stream.catchIf(
+            (error) => error.reason._tag === "EmptyBodyError",
+            () => Stream.empty,
+          ),
+        );
   return {
     status: response.status,
     contentType: response.headers["content-type"],
-    stream: response.stream,
+    stream,
     discard: discardHttpClientResponseBody(response),
   };
 }

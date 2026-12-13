@@ -433,6 +433,41 @@ describe("MCP SSE exchange differential conformance (shared adapters)", () => {
     expect(cancelled).toBe(1);
   });
 
+  it.effect.each(["application/json", "text/event-stream"])(
+    "normalizes null HTTP 200 %s bodies to missing_response across Web and HttpClient adapters",
+    (contentType) =>
+      Effect.gen(function* () {
+        const webError = yield* decodeWebMcpExchange(
+          new Response(null, { status: 200, headers: { "content-type": contentType } }),
+          { requestId: 1 },
+        ).pipe(Effect.flip);
+        expect(webError.reason).toBe("missing_response");
+        expect(webError.retryable).toBe(true);
+
+        const httpResponse = HttpClientResponse.fromWeb(
+          dummyRequest,
+          new Response(null, { status: 200, headers: { "content-type": contentType } }),
+        );
+        const httpError = yield* decodeHttpClientMcpExchange(httpResponse, {
+          requestId: 1,
+        }).pipe(Effect.flip);
+        expect(httpError.reason).toBe("missing_response");
+        expect(httpError.retryable).toBe(true);
+
+        const streamItems = yield* Stream.runCollect(
+          decodeMcpResponseStream(
+            fromHttpClientResponse(
+              HttpClientResponse.fromWeb(
+                dummyRequest,
+                new Response(null, { status: 200, headers: { "content-type": contentType } }),
+              ),
+            ),
+          ),
+        );
+        expect(Array.from(streamItems)).toEqual([]);
+      }),
+  );
+
   it.effect(
     "preserves distinct stream_error category instead of conflating with malformed_json",
     () =>

@@ -52,7 +52,8 @@ type McpResponseDecodeFailureReason =
   | "malformed_json"
   | "missing_response"
   | "response_too_large"
-  | "event_too_large";
+  | "event_too_large"
+  | "stream_error";
 
 type McpResponseDecodeOptions = {
   readonly maxEventSize?: number;
@@ -491,6 +492,22 @@ async function readErrorSnippet(response: Response): Promise<string> {
   }
 }
 
+async function readNextChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  try {
+    return await reader.read();
+  } catch (cause) {
+    const error = new McpResponseDecodeError(
+      "stream_error",
+      true,
+      "Failed to read the MCP response body.",
+    );
+    (error as Error & { cause?: unknown }).cause = cause;
+    throw error;
+  }
+}
+
 async function readMcpResponse(
   response: Response,
   expectedId: JsonRpcRequestId,
@@ -512,7 +529,7 @@ async function readMcpResponse(
     if (isEventStreamContentType(contentType)) {
       const processor = createInlineSseByteProcessor(options);
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readNextChunk(reader);
         if (done) break;
         if (value.byteLength === 0) continue;
         let offset = 0;
@@ -543,7 +560,7 @@ async function readMcpResponse(
     const decoder = new TextDecoder();
     let body = "";
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readNextChunk(reader);
       if (done) break;
       totalBytes += value.byteLength;
       if (totalBytes > maxTotalBytes) {

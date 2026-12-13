@@ -184,11 +184,6 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
             decodeWebMcpExchange(response, {
               requestId,
               maxTotalBytes: options.maxResponseBytes,
-              onMessage: (payload) =>
-                Effect.sync(() => {
-                  connection.protocolVersion =
-                    protocolVersionOf(payload) ?? connection.protocolVersion;
-                }),
             }),
           ),
           Effect.mapError(bridgeError),
@@ -205,13 +200,8 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
         connection,
         postJson(connection, message).pipe(
           Effect.flatMap((response) =>
-            Stream.runForEach(
+            Stream.runDrain(
               responsePayloads(response, bridgeError, { maxTotalBytes: options.maxResponseBytes }),
-              (payload) =>
-                Effect.sync(() => {
-                  connection.protocolVersion =
-                    protocolVersionOf(payload) ?? connection.protocolVersion;
-                }),
             ),
           ),
           Effect.mapError(bridgeError),
@@ -295,6 +285,9 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
       });
       if (envelope.error !== undefined) {
         return yield* new AcpMcpOverAcpError({ message: errorMessage(envelope.error) });
+      }
+      if (request.method === "initialize") {
+        connection.protocolVersion = protocolVersionOf(envelope) ?? connection.protocolVersion;
       }
       return (envelope.result ?? null) as AcpSchema.MessageMcpResponse;
     }),

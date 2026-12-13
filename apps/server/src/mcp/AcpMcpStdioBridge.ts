@@ -137,7 +137,6 @@ export const mcpToolSession = (
   });
 
   const handleIncoming = (payload: unknown): Effect.Effect<void, AcpMcpBridgeError> => {
-    protocolVersion = protocolVersionOf(payload) ?? protocolVersion;
     const envelope = asEnvelope(payload);
     if (envelope?.id !== undefined && typeof envelope.method === "string") {
       return send(replyToServerRequest(envelope));
@@ -172,6 +171,9 @@ export const mcpToolSession = (
         message: `T3.CodeShip MCP ${method} failed: ${JSON.stringify(envelope.error)}`,
         ...(rpcError === undefined ? {} : { rpcError }),
       });
+    }
+    if (method === "initialize") {
+      protocolVersion = protocolVersionOf(envelope) ?? protocolVersion;
     }
     return envelope;
   });
@@ -234,21 +236,20 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         options.output.write(`${JSON.stringify(message)}\n`);
       });
 
-    const handleServerPayload = Effect.fn("AcpMcpStdioBridge.handleServerPayload")(function* (
-      payload: unknown,
-    ): Effect.fn.Return<void> {
-      for (const entry of Array.isArray(payload) ? payload : [payload]) {
-        protocolVersion = protocolVersionOf(entry) ?? protocolVersion;
-        yield* writeMessage(entry);
-      }
-    });
-
     const forwardServerInitiatedMessage = (entry: unknown): Effect.Effect<void> => {
       // Forward live notifications and server-initiated requests; correlate JSON-RPC responses
       // separately so foreign or duplicate response envelopes never leak onto stdout.
       if (typeof asEnvelope(entry)?.method !== "string") return Effect.void;
       return writeMessage(entry);
     };
+
+    const forwardServerInitiatedPayload = Effect.fn(
+      "AcpMcpStdioBridge.forwardServerInitiatedPayload",
+    )(function* (payload: unknown): Effect.fn.Return<void> {
+      for (const entry of Array.isArray(payload) ? payload : [payload]) {
+        yield* forwardServerInitiatedMessage(entry);
+      }
+    });
 
     const respondWithError = (
       requestId: unknown,
@@ -305,13 +306,15 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
             maxTotalBytes: options.maxResponseBytes,
             onMessage: forwardServerInitiatedMessage,
           }).pipe(Effect.mapError(bridgeError));
-          protocolVersion = protocolVersionOf(reply) ?? protocolVersion;
+          if (envelope.method === "initialize" && reply.error === undefined) {
+            protocolVersion = protocolVersionOf(reply) ?? protocolVersion;
+          }
           terminalReplyWritten = true;
           yield* writeMessage(reply);
         } else {
           yield* Stream.runForEach(
             responsePayloads(response, bridgeError, { maxTotalBytes: options.maxResponseBytes }),
-            handleServerPayload,
+            forwardServerInitiatedPayload,
           );
         }
       }).pipe(

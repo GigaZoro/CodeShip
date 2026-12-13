@@ -512,6 +512,64 @@ describe("WHATWG/MCP SSE differential conformance across all consumers", () => {
     runFakeProviderBoundaryCase(testCase),
   );
 
+  it.effect.each(["application/json", "text/event-stream"])(
+    "matches null HTTP 200 %s body classification across PeerMcpClient, AcpMcpStdioBridge, mcpOverAcpBridge, provider-pi, and fakeProviderAgent",
+    (contentType) =>
+      Effect.gen(function* () {
+        const nullCase: McpSseConformanceCase = {
+          name: `null HTTP 200 ${contentType} body`,
+          contentType,
+          buildBodyString: () => "",
+          buildResponse: () => ({
+            response: new Response(null, { status: 200, headers: { "content-type": contentType } }),
+            chunksPulled: () => 0,
+            totalChunks: 0,
+          }),
+          expected: { kind: "error", category: "missing_response", retryable: true },
+        };
+
+        yield* runPeerMcpClientCase(nullCase);
+        yield* runAcpToolSessionCase(nullCase);
+        yield* runAcpStdioBridgeCase(nullCase);
+        yield* runMcpOverAcpBridgeCase(nullCase);
+        yield* Effect.promise(() => runPiStreamingReadCase(nullCase));
+        yield* Effect.promise(() => runFakeProviderAgentCase(nullCase));
+      }),
+  );
+
+  it.each(["application/json", "text/event-stream"])(
+    "matches typed retryable stream_error on socket reset (%s) across provider-pi and fakeProviderAgent",
+    async (contentType) => {
+      const makeResetResponse = () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.error(new Error("socket reset"));
+            },
+          }),
+          { status: 200, headers: { "content-type": contentType } },
+        );
+
+      let piOutcome: ConformanceOutcome;
+      try {
+        await piExtension.readMcpResponse(makeResetResponse(), 1);
+        throw new Error("Expected provider-pi readMcpResponse to reject on socket reset");
+      } catch (error) {
+        piOutcome = outcomeFromThrownDecodeError(error);
+      }
+      expect(piOutcome).toEqual({ kind: "error", category: "stream_error", retryable: true });
+
+      let fakeOutcome: ConformanceOutcome;
+      try {
+        await readFakeProviderMcpResponse(makeResetResponse(), 1);
+        throw new Error("Expected fakeProviderAgent to reject on socket reset");
+      } catch (error) {
+        fakeOutcome = outcomeFromThrownDecodeError(error);
+      }
+      expect(fakeOutcome).toEqual({ kind: "error", category: "stream_error", retryable: true });
+    },
+  );
+
   it("matches effect/encoding/Sse single leading U+0020 space stripping byte-for-byte in provider-pi", () => {
     const rawStream =
       "data:  two-leading-spaces\n\n" +

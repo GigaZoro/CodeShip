@@ -227,6 +227,60 @@ describe("AcpMcpOverAcpBridge", () => {
     }),
   );
 
+  it.effect(
+    "preserves negotiated mcp-protocol-version despite foreign responses and tool results",
+    () =>
+      Effect.gen(function* () {
+        const seenVersions: Array<string | null> = [];
+        const bridge = yield* makeAcpMcpOverAcpBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          allocateConnectionId: Effect.succeed("connection-1"),
+          fetchImplementation: async (_url, init) => {
+            if (init?.method === "DELETE") return new Response(null, { status: 204 });
+            const headers = new Headers(init?.headers);
+            const request = JSON.parse(String(init?.body)) as {
+              readonly id?: number;
+              readonly method?: string;
+            };
+            if (request.method !== "initialize") {
+              seenVersions.push(headers.get("mcp-protocol-version"));
+            }
+            if (request.method === "initialize") {
+              return new Response(
+                'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-init"}}\n\n' +
+                  `data: ${JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18" } })}\n\n`,
+                {
+                  headers: {
+                    "content-type": "text/event-stream",
+                    "mcp-session-id": "session-proto",
+                  },
+                },
+              );
+            }
+            if (request.method === "notifications/initialized") {
+              return new Response(
+                'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-notify"}}\n\n',
+                { headers: { "content-type": "text/event-stream" } },
+              );
+            }
+            return new Response(
+              'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-tool"}}\n\n' +
+                `data: ${JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "tool-result-version" } })}\n\n`,
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          },
+        });
+        const { connectionId } = yield* bridge.connect({ serverId: "t3-code" });
+        yield* bridge.message({ connectionId, method: "initialize" });
+        yield* bridge.notification({ connectionId, method: "notifications/initialized" });
+        yield* bridge.message({ connectionId, method: "tools/call", params: { name: "probe" } });
+        yield* bridge.message({ connectionId, method: "tools/call", params: { name: "probe" } });
+
+        expect(seenVersions).toEqual(["2025-06-18", "2025-06-18", "2025-06-18"]);
+      }),
+  );
+
   it.effect("rejects unknown servers, connections, and oversized messages", () =>
     Effect.gen(function* () {
       const bridge = yield* makeAcpMcpOverAcpBridge({
