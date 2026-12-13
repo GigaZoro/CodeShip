@@ -338,7 +338,8 @@ so remote git config can never recurse) in a temporary remote git worktree witho
 cleans up the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
 The remote landing runs detached under `nohup`, with its output and exit code in a run folder (`$TMPDIR/t3-remote-land-<id>`) on the host, so a dropped SSH session does not end it:
 the lander reconnects with backoff and resumes the output from the bytes it already has, and a stopped lander stops the remote run.
-Later landings on the host clean up abandoned remote worktrees and their temporary refs, preserving active, locked or unrecognized checkouts.
+A finished or failed run removes its own worktree, branch and temporary refs, including a commit its own rebase made, which the worker records in the run folder.
+Later landings on the host clean up abandoned remote worktrees and their temporary refs, preserving active, locked or unrecognized checkouts and any branch holding a commit the run did not make; the sweep warns about a run it has kept for over two days.
 Logs left behind after a disconnect remain available for two days.
 Once remote execution has started, a remote check failure, conflict, or lost connection never falls back to local landing so two landers cannot race on the same change.
 When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, it reports `remote-disconnected`: the outcome is unknown.

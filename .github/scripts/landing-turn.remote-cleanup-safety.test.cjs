@@ -12,6 +12,7 @@ const {
   deleteRefChecked,
   isFreshRef,
   listWorktreesPorcelain,
+  recordRebasedHead,
   runGit,
   sweepRemoteLandings,
   teardownRemoteRun,
@@ -634,6 +635,122 @@ test("AB#9100: Git probe and post-deletion verification failures return EXIT_FAI
     assert.equal(p4Code, EXIT_FAILED);
     assert.ok(p4Warnings.some((w) => /check ancestry/.test(w)));
     assert.equal(git(dir, "rev-parse", "--verify", `refs/heads/${p4Branch}`), first);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#9100: a run's own rebased head is cleaned after its landing fails, while any other head is preserved", () => {
+  const { root, dir, first, git } = checkoutFixture();
+  try {
+    const tmpBase = path.join(root, "remote-tmp");
+    fs.mkdirSync(tmpBase, { recursive: true });
+    const nowMs = fs.statSync(tmpBase).mtimeMs;
+
+    // The worker rebases its checkout onto origin/main: a new commit that is neither the tip nor on main.
+    const rebasedRun = () => {
+      const branch = `remote-land-${randomUUID()}`;
+      const tmpRef = `refs/tmp/${branch}`;
+      const runDir = path.join(tmpBase, `t3-${branch}`);
+      const wt = path.join(runDir, branch);
+      fs.mkdirSync(runDir);
+      fs.writeFileSync(path.join(runDir, "pid"), `${DEAD_PID}\n`);
+      fs.writeFileSync(path.join(runDir, "out.log"), "");
+      writeRunMeta({ remoteDir: dir, runDir, branch, tmpRef, tip: first });
+      git(dir, "update-ref", tmpRef, first);
+      git(dir, "worktree", "add", "-q", "-b", branch, wt, first);
+      git(wt, "reset", "-q", "--hard", "refs/remotes/origin/main");
+      fs.writeFileSync(path.join(wt, "rebased.txt"), `${branch}\n`);
+      git(wt, "add", "rebased.txt");
+      git(wt, "commit", "-qm", "rebased tip");
+      const head = git(wt, "rev-parse", "HEAD");
+      assert.notEqual(head, first);
+      return { branch, tmpRef, runDir, wt, head };
+    };
+    const teardown = (run, removeRunDir) =>
+      teardownRemoteRun({
+        remoteDir: dir,
+        runDir: run.runDir,
+        branch: run.branch,
+        tmpRef: run.tmpRef,
+        tip: first,
+        removeRunDir,
+        now: () => nowMs,
+        warn: (message) => assert.fail(message),
+      });
+    const left = (run) => ({
+      checkout: fs.existsSync(run.wt),
+      branch: git(dir, "for-each-ref", `refs/heads/${run.branch}`) !== "",
+      tmpRef: git(dir, "for-each-ref", run.tmpRef) !== "",
+      runDir: fs.existsSync(run.runDir),
+    });
+    const nothingLeft = { checkout: false, branch: false, tmpRef: false, runDir: false };
+    const allLeft = { checkout: true, branch: true, tmpRef: true, runDir: true };
+
+    // 1. The wrapper's own `one` cleanup after the rebased landing fails a check or has its push rejected.
+    const failed = rebasedRun();
+    recordRebasedHead(failed.runDir, failed.head);
+    assert.equal(teardown(failed, true), EXIT_OK);
+    assert.deepEqual(left(failed), nothingLeft);
+
+    // 2. A later sweep reclaims a dead run whose wrapper never cleaned up.
+    const dead = rebasedRun();
+    recordRebasedHead(dead.runDir, dead.head);
+    assert.equal(
+      sweepRemoteLandings({
+        remoteDir: dir,
+        tmpDirs: [tmpBase],
+        now: () => nowMs + 3 * 24 * 60 * 60 * 1000,
+        sweepOldLogs: true,
+      }),
+      EXIT_OK,
+    );
+    assert.equal(left(dead).checkout, false);
+    assert.equal(left(dead).branch, false);
+    assert.equal(left(dead).tmpRef, false);
+
+    // 3. Unrecorded: nothing tells the rebase apart from someone else's commit, so it is kept.
+    const unrecorded = rebasedRun();
+    assert.equal(teardown(unrecorded, true), EXIT_PRESERVED);
+    assert.deepEqual(left(unrecorded), allLeft);
+
+    // 4. A commit added after the recorded rebase is someone else's work.
+    const moved = rebasedRun();
+    recordRebasedHead(moved.runDir, moved.head);
+    fs.writeFileSync(path.join(moved.wt, "later.txt"), "later\n");
+    git(moved.wt, "add", "later.txt");
+    git(moved.wt, "commit", "-qm", "later work");
+    assert.equal(teardown(moved, true), EXIT_PRESERVED);
+    assert.deepEqual(left(moved), allLeft);
+
+    // 5. A malformed record never authorizes deletion.
+    const malformed = rebasedRun();
+    fs.writeFileSync(path.join(malformed.runDir, "rebased"), "not-an-object-id\n");
+    assert.equal(teardown(malformed, true), EXIT_PRESERVED);
+    assert.deepEqual(left(malformed), allLeft);
+    assert.throws(() => recordRebasedHead(malformed.runDir, "HEAD"), /object id/);
+
+    // 6. Runs kept past the log window are reported, so a person reclaims them instead of the sweep staying silent.
+    const warnings = [];
+    assert.equal(
+      sweepRemoteLandings({
+        remoteDir: dir,
+        tmpDirs: [tmpBase],
+        now: () => nowMs + 3 * 24 * 60 * 60 * 1000,
+        sweepOldLogs: true,
+        warn: (message) => warnings.push(message),
+      }),
+      EXIT_OK,
+    );
+    for (const run of [unrecorded, moved, malformed]) {
+      assert.deepEqual(left(run), allLeft);
+      assert.equal(
+        warnings.filter((message) => message.includes(run.branch)).length,
+        1,
+        warnings.join("\n"),
+      );
+    }
+    assert.equal(warnings.length, 3, warnings.join("\n"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

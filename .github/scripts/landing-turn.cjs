@@ -64,14 +64,20 @@ const {
   worktreeLockPath,
 } = require("./worktree-lock.cjs");
 const {
+  REMOTE_RUN_DIR_ENV,
   REMOTE_RUN_NAME_RE,
   REMOTE_RUN_PREFIX,
   isRemoteLandingWorktree,
+  recordRebasedHead,
   sweepRemoteLandings,
 } = require("./remote-landing-cleanup.cjs");
 
-// Read as this process loads, beside the require above: the landing's rebase rewrites the file on disk.
+// Read as this process loads, beside the requires above: the landing's rebase rewrites these files on disk.
 const WORKTREE_LOCK_CHECK_SOURCE = fs.readFileSync(require.resolve("./worktree-lock.cjs"), "utf8");
+const REMOTE_CLEANUP_SOURCE = fs.readFileSync(
+  require.resolve("./remote-landing-cleanup.cjs"),
+  "utf8",
+);
 const LEASE_REF = "refs/heads/landing-lease/main";
 const CANDIDATE_REF = "refs/heads/landing-lease/candidate";
 /** The upstream sync's lease: while it is live, other pushes to main keep off the paths it names. */
@@ -3344,6 +3350,17 @@ function acquireWorktreeLock({
   };
 }
 
+// A remote run's cleanup discards only commits its run recorded; without the record it keeps the branch for a person.
+function recordRemoteRebase(head) {
+  const runDir = process.env[REMOTE_RUN_DIR_ENV];
+  if (process.env.T3_LANDING_REMOTE_WORKER !== "1" || !runDir) return;
+  try {
+    recordRebasedHead(runDir, head);
+  } catch (error) {
+    console.error(`warning: could not record the rebased head for cleanup: ${error.message}`);
+  }
+}
+
 const WIN_REF_PUSH_ATTEMPTS = 3;
 const WIN_REF_PUSH_PAUSE_MS = 2_000;
 
@@ -3624,6 +3641,7 @@ async function runLanding(
       await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report }));
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
+      recordRemoteRebase(rebasedHead);
       return { status: "rebased", base: checked, head: rebasedHead };
     }
     const failures = failedChecksOf(commonGitDir(cwd), tipTree, checked);
@@ -3660,6 +3678,7 @@ async function runLanding(
         await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
         tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
         worktreeLock.updateHead(tip);
+        recordRemoteRebase(tip);
         noteHead();
         if (
           git(cwd, ["diff", "--name-only", `${previous}..${latestBase}`, "--", ".github/scripts/"])
@@ -3729,6 +3748,7 @@ async function runLanding(
             await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
+            recordRemoteRebase(tip);
             noteHead();
             const scriptsChanged = git(cwd, [
               "diff",
@@ -4107,6 +4127,7 @@ async function runLanding(
               await record.time("rebase", () => rebaseOnto(cwd, base, { remote, report }));
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
+              recordRemoteRebase(tip);
               noteHead();
             }
             if (signal.aborted) {
@@ -5203,7 +5224,7 @@ const REMOTE_ENV_SETUP = [
 // A host may have an older checkout, and the worker may rebase its own scripts while running.
 // Send the caller's cleanup logic once per command, compressed to stay below the Windows argv limit.
 function remoteCleanupPayload() {
-  const source = fs.readFileSync(require.resolve("./remote-landing-cleanup.cjs"), "utf8");
+  const source = REMOTE_CLEANUP_SOURCE;
   return zlib
     .deflateRawSync(
       JSON.stringify({
@@ -5255,7 +5276,7 @@ const REMOTE_RUN_SHELL = [
   'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
   'git -C "$REMOTE_DIR" worktree add --quiet -b "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
   'if [ -n "$FINALIZE_CMD" ]; then set -- land --local --finalize "$FINALIZE_CMD"; else set -- land --local; fi',
-  '( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export T3_LANDING_REMOTE_WORKER=1; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!',
+  `( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export T3_LANDING_REMOTE_WORKER=1 ${REMOTE_RUN_DIR_ENV}="$RUN_DIR"; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!`,
   "RC=0",
   'wait "$CHILD_PID" || RC=$?',
   'CHILD_PID=""',

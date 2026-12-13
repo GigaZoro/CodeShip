@@ -14,6 +14,7 @@ const OLD_RUN = /^t3-remote-land-[A-Za-z0-9._-]{6}$/;
 const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const REMOTE_RUN_KEEP_MS = 2 * 24 * 60 * 60 * 1000;
 const REMOTE_RUN_STARTUP_GRACE_MS = 60_000;
+const REMOTE_RUN_DIR_ENV = "T3_LANDING_REMOTE_RUN_DIR";
 const ORPHAN_GRACE_MS = 5 * 60_000;
 const GIT_TIMEOUT_MS = 15_000;
 const LOCK_WAIT_MS = 15_000;
@@ -31,6 +32,8 @@ const RUN_FILES = new Set([
   "err.log",
   "exit",
   "exit.tmp",
+  "rebased",
+  "rebased.tmp",
 ]);
 
 function isRemoteLandingWorktree(worktree) {
@@ -144,6 +147,20 @@ function readRunMeta(runDir, common, branch) {
   )
     return false;
   return meta;
+}
+
+// The worker records each head its own rebase creates, so cleanup can tell that commit from someone else's.
+function recordRebasedHead(runDir, head) {
+  if (!OBJECT_ID.test(head)) throw new Error(`rebased head is not an object id: ${head}`);
+  const file = path.join(runDir, "rebased");
+  fs.writeFileSync(`${file}.tmp`, head);
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+function readRebasedHead(runDir) {
+  const raw = readFile(path.join(runDir, "rebased"));
+  if (raw === null) return null;
+  return OBJECT_ID.test(raw) ? raw : false;
 }
 
 function removeRunDirSafe(runDir) {
@@ -445,8 +462,10 @@ function cleanRun(ctx, runDir, { branch: requested, tmpRef, tip, removeRunDir } 
   const tmp = ctx.refs.get(`refs/tmp/${branch}`);
   const expected = tip ?? meta?.tip ?? tmp;
   if (head === null || tmp === null || (tmp && expected !== tmp)) return EXIT_PRESERVED;
-  // Without a recorded tip or staging ref, only a commit already on main is safe to discard.
-  if (head && head !== expected && !onMain(ctx, head)) return EXIT_PRESERVED;
+  const rebased = tip || meta?.tip ? readRebasedHead(runDir) : null;
+  if (rebased === false) return EXIT_PRESERVED;
+  // The branch may hold the submitted tip or the run's own rebase of it; any other commit not on main is someone's work.
+  if (head && head !== expected && head !== rebased && !onMain(ctx, head)) return EXIT_PRESERVED;
   if (partial) {
     if (known || old || !removePartial(partial, ctx.now)) return EXIT_PRESERVED;
     ctx.registrations.partial.delete(branch);
@@ -495,7 +514,11 @@ function sweep(ctx, tmpDirs) {
   let result = EXIT_OK;
   for (const run of collectRuns(ctx, bases)) {
     try {
-      cleanRun(ctx, run);
+      if (cleanRun(ctx, run) === EXIT_PRESERVED && stat(run) && runState(run, ctx.now).expired) {
+        ctx.warn(
+          `remote run ${run} has been kept for over ${REMOTE_RUN_KEEP_MS / 86_400_000} days; inspect its branch and remove it by hand`,
+        );
+      }
     } catch (error) {
       ctx.warn(`clean remote run ${run}: ${error.message}`);
       result = EXIT_FAILED;
@@ -593,6 +616,7 @@ module.exports = {
   EXIT_FAILED,
   EXIT_OK,
   EXIT_PRESERVED,
+  REMOTE_RUN_DIR_ENV,
   REMOTE_RUN_NAME_RE,
   REMOTE_RUN_PREFIX,
   REMOTE_RUN_STARTUP_GRACE_MS,
@@ -603,6 +627,7 @@ module.exports = {
   isFreshRef,
   listWorktreesPorcelain,
   deleteRefChecked,
+  recordRebasedHead,
   runGit,
   sweepRemoteLandings: cleanup,
   teardownRemoteRun: cleanup,

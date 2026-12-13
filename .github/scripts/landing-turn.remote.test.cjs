@@ -601,3 +601,75 @@ test(
     }
   },
 );
+
+test(
+  "AB#9100: a real remote landing that rebases and then fails its check leaves no worktree, branch, tmp ref or run folder",
+  POSIX_ONLY,
+  async (t) => {
+    const { root, origin, git, clone, commit } = setup();
+    try {
+      const seed = clone("seed-scripts");
+      copyLanderScripts(seed);
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "add landing scripts");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+
+      const remoteHome = path.join(root, "remote-home");
+      const remoteCheckout = path.join(remoteHome, "CodeShip");
+      const remoteBin = path.join(root, "remote-bin");
+      const remoteTmp = path.join(root, "remote-tmp");
+      fs.mkdirSync(path.join(remoteHome, ".config", "vite-plus"), { recursive: true });
+      fs.mkdirSync(remoteBin, { recursive: true });
+      fs.mkdirSync(remoteTmp, { recursive: true });
+      git(root, "clone", "-q", origin, remoteCheckout);
+      const checkRuns = path.join(root, "check-runs.log");
+      fs.writeFileSync(
+        path.join(remoteBin, "vp"),
+        `#!/bin/sh\ncase "$*" in *check:changed*) git rev-parse HEAD >> ${shellQuote(checkRuns)}; exit 1;; esac\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(
+        path.join(remoteHome, ".config", "vite-plus", "env"),
+        `export PATH=${shellQuote(`${remoteBin}:${path.dirname(process.execPath)}`)}:"$PATH"\n`,
+      );
+
+      const local = clone("local-caller");
+      git(local, "switch", "-q", "-c", "cs/e2e-rebased-fail");
+      commit(local, "e2e-feature.txt");
+      const localTip = git(local, "rev-parse", "HEAD");
+      const mover = clone("mover-e2e");
+      commit(mover, "moved-e2e.txt");
+      git(mover, "push", "-q", "origin", "HEAD:main");
+      const mainBefore = git(origin, "rev-parse", "main");
+
+      const remoteEnv = { ...process.env, HOME: remoteHome, TMPDIR: remoteTmp };
+      t.mock.method(console, "log", () => {});
+      t.mock.method(process.stderr, "write", () => true);
+      const exitCode = await main(["land", "--remote", "sim-linux"], {
+        cwd: local,
+        execSsh: async ({ remoteCommand, onStdout }) =>
+          remoteCommand.includes("remote checkout not found")
+            ? runShell(remoteCommand, remoteEnv)
+            : runShellStreaming(remoteCommand, remoteEnv, { onStdout }),
+      });
+
+      assert.equal(exitCode, 1);
+      assert.equal(git(origin, "rev-parse", "main"), mainBefore);
+      // The check ran on the rebased commit, so the leftovers below are the worker's own rebase.
+      const [checked] = fs.readFileSync(checkRuns, "utf8").trim().split("\n");
+      assert.notEqual(checked, localTip);
+      assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
+      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-*"), "");
+      const worktrees = git(remoteCheckout, "worktree", "list", "--porcelain")
+        .split("\n")
+        .filter((line) => line.startsWith("worktree ") && !line.includes("t3-landing-checkouts"));
+      assert.equal(worktrees.length, 1);
+      assert.deepEqual(
+        fs.readdirSync(remoteTmp).filter((name) => name.startsWith("t3-remote-land-")),
+        [],
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
