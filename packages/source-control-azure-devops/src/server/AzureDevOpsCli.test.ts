@@ -493,6 +493,24 @@ describe("AzureDevOpsCli.layer", () => {
         "Run the command below to authenticate interactively:\naz logout\naz login",
     },
     {
+      name: "Entra ExternalServerRetryableError AADSTS90006",
+      stderr:
+        "ERROR: AADSTS90006: ExternalServerRetryableError - The external server returned a retryable error.\n" +
+        "Run the command below to authenticate interactively:\naz logout\naz login",
+    },
+    {
+      name: "Entra GraphRetryableError AADSTS90090",
+      stderr:
+        "ERROR: AADSTS90090: GraphRetryableError - A temporary error occurred while contacting Microsoft Graph.\n" +
+        "Run the command below to authenticate interactively:\naz logout\naz login",
+    },
+    {
+      name: "unlisted future Entra error code AADSTS90999",
+      stderr:
+        "ERROR: AADSTS90999: Unexpected service error.\n" +
+        "Run the command below to authenticate interactively:\naz logout\naz login",
+    },
+    {
       name: "inconclusive stderr without positive auth evidence",
       stderr: "ERROR: Unexpected internal failure while loading SSL certificates.",
     },
@@ -637,13 +655,49 @@ describe("AzureDevOpsCli.layer", () => {
         assert.instanceOf(secondTenantOffline, AzureDevOpsCli.AzureDevOpsCommandFailedError);
         assert.include(mockRun.mock.calls[3]?.[0].args ?? [], "--tenant=tenant-2");
 
-        // Both tenants cached valid, org probe offline -> transient.
+        // Both tenants cached valid -> secondary tenant cannot be explicitly rejected by `az rest`,
+        // so the generic login prompt remains inconclusive (transient) without probing `az rest`.
         mockRun.mockReset();
         mockRun
           .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
           .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
           .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+        const bothTenantsValid = yield* az
+          .execute({ cwd: "/repo", args: orgArgs })
+          .pipe(Effect.flip);
+        assert.instanceOf(bothTenantsValid, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+        assert.strictEqual(mockRun.mock.calls.length, 4);
+
+        // Default tenant expired, secondary tenant valid (e.g. secondary-tenant validation 503
+        // emitting repeated generic prompts) -> remains transient, never calls anonymous `az rest`.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput("ERROR: AADSTS700082: The refresh token has expired (invalid_grant)."),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+        const secondaryTenantValid = yield* az
+          .execute({ cwd: "/repo", args: orgArgs })
+          .pipe(Effect.flip);
+        assert.instanceOf(secondaryTenantValid, AzureDevOpsCli.AzureDevOpsCommandFailedError);
+        assert.strictEqual(mockRun.mock.calls.length, 4);
+
+        // Default tenant valid, non-default tenant revoked, org returns 503 -> transient.
+        mockRun.mockReset();
+        mockRun
+          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
+          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
           .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(
+            Effect.succeed(
+              failedOutput("ERROR: AADSTS700082: The refresh token has expired (invalid_grant)."),
+            ),
+          )
           .mockReturnValueOnce(
             Effect.succeed(
               failedOutput(
@@ -668,73 +722,18 @@ describe("AzureDevOpsCli.layer", () => {
           "none",
         ]);
 
-        // Both tenants cached valid, org probe recovers (exit 0) -> transient, not signed out.
+        // Single tenant valid, org probe recovers (exit 0) -> transient, not signed out.
         mockRun.mockReset();
         mockRun
           .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
-          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
-          .mockReturnValueOnce(Effect.succeed(processOutput("")))
+          .mockReturnValueOnce(Effect.succeed(singleTenantAccounts))
           .mockReturnValueOnce(Effect.succeed(processOutput("")))
           .mockReturnValueOnce(Effect.succeed(processOutput("")));
         const orgRecovered = yield* az.execute({ cwd: "/repo", args: orgArgs }).pipe(Effect.flip);
         assert.instanceOf(orgRecovered, AzureDevOpsCli.AzureDevOpsCommandFailedError);
 
-        // Both tenants cached valid, reachable org rejects default tenant (401) while `az devops`
-        // succeeds via non-default tenant (brief blip cleared) -> transient, not signed out.
-        mockRun.mockReset();
-        mockRun
-          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
-          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
-          .mockReturnValueOnce(Effect.succeed(processOutput("")))
-          .mockReturnValueOnce(Effect.succeed(processOutput("")))
-          .mockReturnValueOnce(
-            Effect.succeed(
-              failedOutput(
-                'Unauthorized({"message":"TF400813: The user is not authorized to access this resource."})',
-              ),
-            ),
-          )
-          .mockReturnValueOnce(Effect.succeed(processOutput("")));
-        const orgNonDefaultRecovered = yield* az
-          .execute({ cwd: "/repo", args: orgArgs })
-          .pipe(Effect.flip);
-        assert.instanceOf(orgNonDefaultRecovered, AzureDevOpsCli.AzureDevOpsCommandFailedError);
-        assert.deepStrictEqual(mockRun.mock.calls[5]?.[0].args, [
-          "devops",
-          "project",
-          "list",
-          "--organization",
-          "https://dev.azure.com/acme",
-          "--top",
-          "1",
-          "--detect",
-          "false",
-          "--only-show-errors",
-          "--output",
-          "none",
-        ]);
-
-        // Both tenants cached valid, reachable org rejects default tenant AND `az devops` still
-        // rejects every tenant -> authentication error.
-        mockRun.mockReset();
-        mockRun
-          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
-          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
-          .mockReturnValueOnce(Effect.succeed(processOutput("")))
-          .mockReturnValueOnce(Effect.succeed(processOutput("")))
-          .mockReturnValueOnce(
-            Effect.succeed(
-              failedOutput(
-                'Unauthorized({"message":"TF400813: The user is not authorized to access this resource."})',
-              ),
-            ),
-          )
-          .mockReturnValueOnce(Effect.succeed(failedOutput(genericLoginPrompt)));
-        const orgRejected = yield* az.execute({ cwd: "/repo", args: orgArgs }).pipe(Effect.flip);
-        assert.instanceOf(orgRejected, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
-
-        // Default tenant valid, non-default tenant revoked, reachable org rejects default tenant ->
-        // authentication error without needing a second devops probe.
+        // Default tenant valid, non-default tenant revoked, reachable org explicitly rejects
+        // the sole remaining valid credential -> authentication error.
         mockRun.mockReset();
         mockRun
           .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
@@ -748,7 +747,7 @@ describe("AzureDevOpsCli.layer", () => {
           .mockReturnValueOnce(
             Effect.succeed(
               failedOutput(
-                "ERROR: 401 Client Error: Unauthorized for url: https://dev.azure.com/acme/_apis/projects",
+                'Unauthorized({"message":"TF400813: The user is not authorized to access this resource."})',
               ),
             ),
           );
@@ -757,31 +756,6 @@ describe("AzureDevOpsCli.layer", () => {
           .pipe(Effect.flip);
         assert.instanceOf(defaultOnlyRejected, AzureDevOpsCli.AzureDevOpsCliAuthenticationError);
         assert.strictEqual(mockRun.mock.calls.length, 5);
-
-        // Default tenant revoked, non-default tenant valid, org unreachable -> checks org without
-        // default-tenant auth header and stays transient.
-        mockRun.mockReset();
-        mockRun
-          .mockImplementationOnce((input) => failAzExit(input, genericLoginPrompt))
-          .mockReturnValueOnce(Effect.succeed(multiTenantAccounts))
-          .mockReturnValueOnce(
-            Effect.succeed(
-              failedOutput("ERROR: AADSTS700082: The refresh token has expired (invalid_grant)."),
-            ),
-          )
-          .mockReturnValueOnce(Effect.succeed(processOutput("")))
-          .mockReturnValueOnce(
-            Effect.succeed(
-              failedOutput(
-                "requests.exceptions.ConnectionError: HTTPSConnectionPool(host='dev.azure.com', port=443): Max retries exceeded",
-              ),
-            ),
-          );
-        const nonDefaultOrgOffline = yield* az
-          .execute({ cwd: "/repo", args: orgArgs })
-          .pipe(Effect.flip);
-        assert.instanceOf(nonDefaultOrgOffline, AzureDevOpsCli.AzureDevOpsCommandFailedError);
-        assert.include(mockRun.mock.calls[4]?.[0].args ?? [], "--skip-authorization-header");
 
         // Valid token with no organization URL available stays inconclusive -> transient.
         mockRun.mockReset();
@@ -812,6 +786,13 @@ describe("AzureDevOpsCli.layer", () => {
       accounts: singleTenantAccounts,
       tokenStderr:
         "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n" +
+        "Run the command below to authenticate interactively:\naz logout\naz login\n",
+    },
+    {
+      name: "revoked grant without OAuth code (AADSTS50173)",
+      accounts: singleTenantAccounts,
+      tokenStderr:
+        "ERROR: AADSTS50173: The provided grant has expired due to it being revoked.\n" +
         "Run the command below to authenticate interactively:\naz logout\naz login\n",
     },
     {

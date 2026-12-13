@@ -6789,8 +6789,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   it.effect.each([
     "offline",
     "multi-tenant-offline",
+    "multi-tenant-secondary-valid",
     "multi-tenant-org-offline",
     "gateway-outage",
+    "entra-retryable-90006",
+    "entra-retryable-90090",
     "signed-out",
     "revoked",
     "org-rejected",
@@ -6865,10 +6868,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const isTransientMode =
           mode === "offline" ||
           mode === "multi-tenant-offline" ||
+          mode === "multi-tenant-secondary-valid" ||
           mode === "multi-tenant-org-offline" ||
-          mode === "gateway-outage";
+          mode === "gateway-outage" ||
+          mode === "entra-retryable-90006" ||
+          mode === "entra-retryable-90090";
         const isMultiTenantMode =
           mode === "multi-tenant-offline" ||
+          mode === "multi-tenant-secondary-valid" ||
           mode === "multi-tenant-org-offline" ||
           mode === "org-rejected";
         const accountsJson =
@@ -6927,13 +6934,34 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                   "503 Server Error: Service Unavailable for url: https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
                 );
               }
+              if (mode === "entra-retryable-90006") {
+                return failOutput(
+                  "ERROR: AADSTS90006: ExternalServerRetryableError - The external server returned a retryable error.\nRun the command below to authenticate interactively:\naz logout\naz login\n",
+                );
+              }
+              if (mode === "entra-retryable-90090") {
+                return failOutput(
+                  "ERROR: AADSTS90090: GraphRetryableError - A temporary error occurred while contacting Microsoft Graph.\nRun the command below to authenticate interactively:\naz logout\naz login\n",
+                );
+              }
               if (mode === "multi-tenant-offline") {
                 return isSecondaryTenant
                   ? failOutput("NameResolutionError: Failed to resolve 'login.microsoftonline.com'")
                   : okOutput("");
               }
+              if (mode === "multi-tenant-secondary-valid") {
+                return isSecondaryTenant
+                  ? okOutput("")
+                  : failOutput(
+                      "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n",
+                    );
+              }
               if (mode === "multi-tenant-org-offline") {
-                return okOutput("");
+                return isSecondaryTenant
+                  ? failOutput(
+                      "ERROR: AADSTS700082: The refresh token has expired due to inactivity (invalid_grant).\n",
+                    )
+                  : okOutput("");
               }
               if (mode === "org-rejected") {
                 return isSecondaryTenant
@@ -6949,7 +6977,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               );
             }
             if (input.args[0] === "rest") {
-              if (mode === "org-rejected") {
+              if (mode === "org-rejected" || mode === "multi-tenant-secondary-valid") {
                 return failOutput(
                   'Unauthorized({"message":"TF400813: The user is not authorized to access this resource."})',
                 );

@@ -481,10 +481,11 @@ const isGenericAzDevOpsLoginPrompt = (stderr: string): boolean =>
   stderr.toLowerCase().includes("az devops login");
 
 const TRANSIENT_AZURE_ERROR =
-  /\b(?:connectionerror|proxyerror|connecttimeout|readtimeout|connecttimeouterror|readtimeouterror|sslerror|chunkedencodingerror|maxretryerror|nameresolutionerror|newconnectionerror|remotedisconnected|gaierror|timeouterror|azureconnectionerror|servicerequesterror|status_nonetwork|status_transienterror|status_serviceunavailable|server_temporarily_unavailable|temporarily_unavailable|server_error|econnrefused|econnreset|econnaborted|etimedout|enetunreach|ehostunreach|eai_again|aadsts(?:90033|50000|50196|90024|90038|900382|900384))\b|requests\.exceptions\.timeout|\b(?:500|502|503|504|429)\s+(?:server|client)\s+error\b|\bhttp\s*(?:status:?\s*)?(?:500|502|503|504|429)\b|\b(?:bad gateway|service unavailable|gateway timeout|too many requests|internal server error|transient error)\b|max retries exceeded with url|failed to establish a new connection|failed to resolve|temporary failure in name resolution|nodename nor servname provided|name or service not known|no address associated with hostname|getaddrinfo failed|unable to connect to proxy|connection (?:refused|reset|aborted|broken|error|timed out)|read timed out|connect timed out|network is unreachable|network is unavailable|host is unreachable|no route to host|no network|no internet|remote end closed connection/i;
+  /\b(?:connectionerror|proxyerror|connecttimeout|readtimeout|connecttimeouterror|readtimeouterror|sslerror|chunkedencodingerror|maxretryerror|nameresolutionerror|newconnectionerror|remotedisconnected|gaierror|timeouterror|azureconnectionerror|servicerequesterror|status_nonetwork|status_transienterror|status_serviceunavailable|server_temporarily_unavailable|temporarily_unavailable|server_error|econnrefused|econnreset|econnaborted|etimedout|enetunreach|ehostunreach|eai_again|aadsts(?:90006|90024|90033|90038|900382|900384|90090|50000|50196))\b|requests\.exceptions\.timeout|\b(?:500|502|503|504|429)\s+(?:server|client)\s+error\b|\bhttp\s*(?:status:?\s*)?(?:500|502|503|504|429)\b|\b(?:bad gateway|service unavailable|gateway timeout|too many requests|internal server error|transient error)\b|max retries exceeded with url|failed to establish a new connection|failed to resolve|temporary failure in name resolution|nodename nor servname provided|name or service not known|no address associated with hostname|getaddrinfo failed|unable to connect to proxy|connection (?:refused|reset|aborted|broken|error|timed out)|read timed out|connect timed out|network is unreachable|network is unavailable|host is unreachable|no route to host|no network|no internet|remote end closed connection/i;
 
+// Recognized non-transient Entra / MSAL authentication failures only; unknown AADSTS codes stay transient.
 const POSITIVE_AZURE_AUTH_FAILURE =
-  /\baadsts\d+\b|\b(?:invalid_grant|interaction_required|login_required|consent_required|invalid_client|unauthorized_client|invalid_tenant|bad_token|token_expired)\b|please run ['`"]?az login['`"]?|interactive authentication is needed|does not exist in msal token cache|can't find token from msal cache|no subscription found/i;
+  /\baadsts(?:50020|50055|50057|50058|50076|50079|50126|50133|50158|50173|53003|65001|70000|70008|700024|700082|700084|70043|7000215|7000222|90002)\b|\b(?:invalid_grant|interaction_required|login_required|consent_required|invalid_client|unauthorized_client|invalid_tenant|bad_token|token_expired)\b|please run ['`"]?az login['`"]?|interactive authentication is needed|does not exist in msal token cache|can't find token from msal cache|no subscription found/i;
 
 const POSITIVE_AZURE_ORG_AUTH_REJECTION =
   /\b(?:unauthorized|forbidden|tf400813)\b|\b(?:401|403)\s+client\s+error\b|\bhttp\s*(?:status:?\s*)?(?:401|403)\b|\bstatus(?:\s+code)?:?\s*(?:401|403)\b/i;
@@ -759,13 +760,12 @@ export const make = Effect.gen(function* () {
       return { kind: "unauthenticated" };
     }
 
-    // At least one tenant holds a valid token; verify whether the organization is reachable and
-    // positively rejecting auth (multi-tenant `validate_token_for_instance` fails offline too).
-    if (organization === null) {
+    // `az rest` attaches only the default tenant's token, and `az devops` hides org 5xx errors
+    // behind the same generic login prompt; only conclude unauthenticated when the default tenant
+    // is the sole remaining valid credential and the reachable organization explicitly rejects it.
+    if (organization === null || validTenants.length !== 1 || validTenants[0] !== null) {
       return { kind: "transient" };
     }
-    const defaultTenantValid = validTenants.includes(null);
-    const hasNonDefaultValidTenant = validTenants.some((tenantId) => tenantId !== null);
     const orgProbe = yield* Effect.result(
       runAzProbe(
         "AzureDevOpsCli.verifyOrganizationAuth",
@@ -776,9 +776,8 @@ export const make = Effect.gen(function* () {
           "get",
           "--url",
           `${organization}/_apis/projects?%24top=1&api-version=7.1`,
-          ...(defaultTenantValid
-            ? ["--resource", AZURE_DEVOPS_RESOURCE_ID]
-            : ["--skip-authorization-header"]),
+          "--resource",
+          AZURE_DEVOPS_RESOURCE_ID,
           "--headers",
           "X-TFS-FedAuthRedirect=Suppress",
           "--only-show-errors",
@@ -791,44 +790,7 @@ export const make = Effect.gen(function* () {
     if (Result.isFailure(orgProbe)) {
       return { kind: "transient", cause: orgProbe.failure };
     }
-    if (orgProbe.success.exitCode === 0 || !isPositiveOrgAuthRejection(orgProbe.success.stderr)) {
-      return { kind: "transient" };
-    }
-    if (!hasNonDefaultValidTenant) {
-      return { kind: "unauthenticated" };
-    }
-
-    // `az rest` only attaches the default tenant's token; confirm whether `az devops` still
-    // rejects every active-cloud tenant against the now-verified reachable organization.
-    const devopsProbe = yield* Effect.result(
-      runAzProbe(
-        "AzureDevOpsCli.verifyOrganizationTenants",
-        cwd,
-        [
-          "devops",
-          "project",
-          "list",
-          "--organization",
-          organization,
-          "--top",
-          "1",
-          "--detect",
-          "false",
-          "--only-show-errors",
-          "--output",
-          "none",
-        ],
-        timeoutMs,
-      ),
-    );
-    if (Result.isFailure(devopsProbe)) {
-      return { kind: "transient", cause: devopsProbe.failure };
-    }
-    if (devopsProbe.success.exitCode === 0) {
-      return { kind: "transient" };
-    }
-    return isGenericAzDevOpsLoginPrompt(devopsProbe.success.stderr) ||
-      isPositiveOrgAuthRejection(devopsProbe.success.stderr)
+    return orgProbe.success.exitCode !== 0 && isPositiveOrgAuthRejection(orgProbe.success.stderr)
       ? { kind: "unauthenticated" }
       : { kind: "transient" };
   });
