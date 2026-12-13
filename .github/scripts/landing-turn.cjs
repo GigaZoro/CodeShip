@@ -3624,6 +3624,8 @@ async function runLanding(
   // Always uses real wall-clock Date.now() for `startedAt` so hook processes agree on lock age even when tests
   // inject a simulated `now` clock for lease expiry.
   const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
+  // A relaunch after a rebase may follow an older lander's rebase, which kept no record.
+  if (rebased) recordRemoteRebase(rebased.head);
   try {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
@@ -4614,6 +4616,9 @@ function withoutManagedCheckEnv(source = process.env) {
     TEST_STEP_MAX_ENV,
     TURN_ENV,
     ACTIVE_TOKEN_ENV,
+    // A check or finalize command that lands a fixture must not write this landing's cleanup record.
+    "T3_LANDING_REMOTE_WORKER",
+    REMOTE_RUN_DIR_ENV,
   ]);
 }
 

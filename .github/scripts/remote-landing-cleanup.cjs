@@ -93,7 +93,7 @@ function acquireCleanupLock(common, { waitMs = 0 } = {}) {
     return db;
   } catch (error) {
     db.close();
-    if (error.errcode === SQLITE_BUSY) return null;
+    if ((error.errcode & 0xff) === SQLITE_BUSY) return null;
     throw error;
   }
 }
@@ -207,7 +207,14 @@ function runState(runDir, now) {
       if (now - latest < grace) return { live: true };
     }
   }
-  return { expired: !logs.some(Boolean) || now - latest > REMOTE_RUN_KEEP_MS };
+  const old = now - latest > REMOTE_RUN_KEEP_MS;
+  return { expired: !logs.some(Boolean) || old, old };
+}
+
+// Another local account can create a lookalike folder in a shared /tmp: only this user's own folder speaks for a run.
+function ownedRunDir(info) {
+  if (typeof process.getuid !== "function") return true;
+  return info.uid === process.getuid() && (info.mode & 0o002) === 0;
 }
 
 function listWorktreesPorcelain(repo, { execGit = runGit } = {}) {
@@ -449,7 +456,8 @@ function cleanRun(ctx, runDir, { branch: requested, tmpRef, tip, removeRunDir } 
   if (name === ctx.selfRunName) return EXIT_PRESERVED;
   const state = runState(runDir, ctx.now);
   if (state.live && (!ctx.direct || (!ctx.finishing && state.wrapper))) return EXIT_PRESERVED;
-  if (stat(runDir)?.isDirectory() === false) return EXIT_PRESERVED;
+  const dirInfo = stat(runDir);
+  if (dirInfo && (!dirInfo.isDirectory() || !ownedRunDir(dirInfo))) return EXIT_PRESERVED;
   const meta = readRunMeta(runDir, ctx.common, branch);
   if (meta === false || (tip && meta?.tip && tip !== meta.tip)) return EXIT_PRESERVED;
 
@@ -462,10 +470,23 @@ function cleanRun(ctx, runDir, { branch: requested, tmpRef, tip, removeRunDir } 
   const tmp = ctx.refs.get(`refs/tmp/${branch}`);
   const expected = tip ?? meta?.tip ?? tmp;
   if (head === null || tmp === null || (tmp && expected !== tmp)) return EXIT_PRESERVED;
-  const rebased = tip || meta?.tip ? readRebasedHead(runDir) : null;
-  if (rebased === false) return EXIT_PRESERVED;
+  // A run's own checkout or staging ref must back the record, so a folder alone never authorizes a delete.
+  const rebased = (tip || meta?.tip) && (tmp || known) ? readRebasedHead(runDir) : null;
+  // A sweep reports a run of this clone it keeps past the log window, so a person reclaims it.
+  const keepForPerson = (why) => {
+    if (!ctx.direct && state.old) {
+      const days = REMOTE_RUN_KEEP_MS / 86_400_000;
+      ctx.warn(
+        `clean remote run ${runDir}: ${why}; kept for over ${days} days, inspect it and remove it by hand`,
+      );
+    }
+    return EXIT_PRESERVED;
+  };
+  if (rebased === false) return keepForPerson("its rebased-head record is malformed");
   // The branch may hold the submitted tip or the run's own rebase of it; any other commit not on main is someone's work.
-  if (head && head !== expected && head !== rebased && !onMain(ctx, head)) return EXIT_PRESERVED;
+  if (head && head !== expected && head !== rebased && !onMain(ctx, head)) {
+    return keepForPerson(`its branch holds ${head}, a commit the run did not record`);
+  }
   if (partial) {
     if (known || old || !removePartial(partial, ctx.now)) return EXIT_PRESERVED;
     ctx.registrations.partial.delete(branch);
@@ -514,11 +535,7 @@ function sweep(ctx, tmpDirs) {
   let result = EXIT_OK;
   for (const run of collectRuns(ctx, bases)) {
     try {
-      if (cleanRun(ctx, run) === EXIT_PRESERVED && stat(run) && runState(run, ctx.now).expired) {
-        ctx.warn(
-          `remote run ${run} has been kept for over ${REMOTE_RUN_KEEP_MS / 86_400_000} days; inspect its branch and remove it by hand`,
-        );
-      }
+      cleanRun(ctx, run);
     } catch (error) {
       ctx.warn(`clean remote run ${run}: ${error.message}`);
       result = EXIT_FAILED;

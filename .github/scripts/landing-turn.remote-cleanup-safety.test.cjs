@@ -19,6 +19,7 @@ const {
   writeRunMeta,
 } = require("./remote-landing-cleanup.cjs");
 const { GIT_OUTPUT_MAX_BYTES, GIT_CALL_LIMITS } = require("./git-history.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { checkoutFixture } = require("./landing-turn.repo.testkit.cjs");
 
 const DEAD_PID = "99999999";
@@ -688,10 +689,17 @@ test("AB#9100: a run's own rebased head is cleaned after its landing fails, whil
     const allLeft = { checkout: true, branch: true, tmpRef: true, runDir: true };
 
     // 1. The wrapper's own `one` cleanup after the rebased landing fails a check or has its push rejected.
+    // It keeps the run folder, whose logs a reconnecting lander still reads.
     const failed = rebasedRun();
     recordRebasedHead(failed.runDir, failed.head);
-    assert.equal(teardown(failed, true), EXIT_OK);
-    assert.deepEqual(left(failed), nothingLeft);
+    assert.equal(teardown(failed, false), EXIT_OK);
+    assert.deepEqual(left(failed), { ...nothingLeft, runDir: true });
+
+    // A stop of the dead run (`stop-dead`) removes its folder too.
+    const stopped = rebasedRun();
+    recordRebasedHead(stopped.runDir, stopped.head);
+    assert.equal(teardown(stopped, true), EXIT_OK);
+    assert.deepEqual(left(stopped), nothingLeft);
 
     // 2. A later sweep reclaims a dead run whose wrapper never cleaned up.
     const dead = rebasedRun();
@@ -730,6 +738,20 @@ test("AB#9100: a run's own rebased head is cleaned after its landing fails, whil
     assert.deepEqual(left(malformed), allLeft);
     assert.throws(() => recordRebasedHead(malformed.runDir, "HEAD"), /object id/);
 
+    // A sweep before the log window ends keeps the same runs without a word.
+    const early = [];
+    assert.equal(
+      sweepRemoteLandings({
+        remoteDir: dir,
+        tmpDirs: [tmpBase],
+        now: () => nowMs,
+        sweepOldLogs: true,
+        warn: (message) => early.push(message),
+      }),
+      EXIT_OK,
+    );
+    assert.deepEqual(early, []);
+
     // 6. Runs kept past the log window are reported, so a person reclaims them instead of the sweep staying silent.
     const warnings = [];
     assert.equal(
@@ -751,7 +773,59 @@ test("AB#9100: a run's own rebased head is cleaned after its landing fails, whil
       );
     }
     assert.equal(warnings.length, 3, warnings.join("\n"));
+    // Callers print "landing: could not <message>", so each message reads as that clause.
+    for (const message of warnings) {
+      assert.match(
+        message,
+        /^clean remote run \S+: .+; kept for over 2 days, inspect it and remove it by hand$/,
+      );
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "AB#9100: a run folder another account could write, or one without its checkout or staging ref, never authorizes deleting a branch",
+  POSIX_ONLY,
+  () => {
+    const { root, dir, first, git } = checkoutFixture();
+    try {
+      const tmpBase = path.join(root, "shared-tmp");
+      fs.mkdirSync(tmpBase, { recursive: true });
+      const nowMs = fs.statSync(tmpBase).mtimeMs;
+      // A parked branch holding someone's unmerged commit, and a lookalike run folder that claims it as a rebase.
+      const forged = ({ mode, staged }) => {
+        const branch = `remote-land-${randomUUID()}`;
+        const tmpRef = `refs/tmp/${branch}`;
+        const runDir = path.join(tmpBase, `t3-${branch}`);
+        const parked = git(dir, "commit-tree", `${first}^{tree}`, "-p", first, "-m", "parked work");
+        git(dir, "update-ref", `refs/heads/${branch}`, parked);
+        if (staged) git(dir, "update-ref", tmpRef, first);
+        fs.mkdirSync(runDir);
+        fs.chmodSync(runDir, mode);
+        fs.writeFileSync(path.join(runDir, "pid"), `${DEAD_PID}\n`);
+        fs.writeFileSync(path.join(runDir, "out.log"), "");
+        writeRunMeta({ remoteDir: dir, runDir, branch, tmpRef, tip: first });
+        fs.writeFileSync(path.join(runDir, "rebased"), parked);
+        return { branch, parked };
+      };
+      const worldWritable = forged({ mode: 0o777, staged: true });
+      const uncorroborated = forged({ mode: 0o700, staged: false });
+
+      sweepRemoteLandings({
+        remoteDir: dir,
+        tmpDirs: [tmpBase],
+        now: () => nowMs + 3 * 24 * 60 * 60 * 1000,
+        sweepOldLogs: true,
+        warn: () => {},
+      });
+
+      for (const run of [worldWritable, uncorroborated]) {
+        assert.equal(git(dir, "rev-parse", `refs/heads/${run.branch}`), run.parked);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
