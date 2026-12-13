@@ -526,6 +526,55 @@ const cleanupFixture = (
     };
     let events: Stream.Stream<OrchestrationV2DomainEvent> = Stream.empty;
     const activated = yield* Deferred.make<void>();
+    // Shared release SQL runs through `sql.unsafe`, so both call forms answer from one table.
+    const fixtureSqlRead = (query: string) =>
+      Effect.sync(() =>
+        query.includes("retained_checkpoint_threads")
+          ? []
+          : query.includes('AS "deletedWorktree"')
+            ? deletedThreads.map((thread) => ({
+                deletedWorktree: thread.worktreePath,
+                unused: closedSideChats.has(thread.id) ? JSON.stringify(thread) : null,
+              }))
+            : openSessionCwd !== null && query.includes("projection_provider_sessions")
+              ? [
+                  {
+                    payload_json: JSON.stringify({
+                      id: "session-1",
+                      driver: "codex",
+                      providerInstanceId: "codex",
+                      status: "ready",
+                      cwd: openSessionCwd,
+                      model: null,
+                      capabilities: CodexProviderCapabilitiesV2,
+                      createdAt: "2026-06-01T12:00:00.000Z",
+                      updatedAt: "2026-06-01T12:00:00.000Z",
+                      lastError: null,
+                    }),
+                  },
+                ]
+              : outboxStatus !== null && query.includes("orchestration_v2_effect_outbox")
+                ? [{ status: outboxStatus }]
+                : query.includes("deleted_at IS NOT NULL")
+                  ? deletedThreads.map((thread) => ({
+                      payload_json: JSON.stringify(thread),
+                      workspaceRoot: repo,
+                    }))
+                  : query.includes('AS "worktreePath"')
+                    ? [
+                        ...threads.flatMap((thread) => thread.worktreePath ?? []),
+                        ...storedWorktreePaths,
+                      ].map((worktreePath) => ({ worktreePath }))
+                    : query.includes("scheduled_tasks")
+                      ? scheduledThreadIds.map((threadId) => ({ threadId }))
+                      : [],
+      ).pipe(
+        Effect.tap(() =>
+          Effect.map(NodeSqliteClient.Background, (background) => {
+            sqlReads.push({ query, background });
+          }),
+        ),
+      );
     const provideFixtureSql = (fallback: SqlClient.SqlClient) =>
       Effect.provideService(SqlClient.SqlClient, sqlOverride ?? fallback);
     const context = yield* Layer.build(
@@ -660,59 +709,10 @@ const cleanupFixture = (
         delegatedTaskResultPending: () => Effect.succeed(false),
       } as unknown as Orchestrator.OrchestratorV2["Service"]),
       provideFixtureSql(
-        Object.assign(
-          (strings: TemplateStringsArray) =>
-            Effect.sync(() =>
-              strings.join("").includes("retained_checkpoint_threads")
-                ? []
-                : strings.join("").includes('AS "deletedWorktree"')
-                  ? deletedThreads.map((thread) => ({
-                      deletedWorktree: thread.worktreePath,
-                      unused: closedSideChats.has(thread.id) ? JSON.stringify(thread) : null,
-                    }))
-                  : openSessionCwd !== null &&
-                      strings.join("").includes("projection_provider_sessions")
-                    ? [
-                        {
-                          payload_json: JSON.stringify({
-                            id: "session-1",
-                            driver: "codex",
-                            providerInstanceId: "codex",
-                            status: "ready",
-                            cwd: openSessionCwd,
-                            model: null,
-                            capabilities: CodexProviderCapabilitiesV2,
-                            createdAt: "2026-06-01T12:00:00.000Z",
-                            updatedAt: "2026-06-01T12:00:00.000Z",
-                            lastError: null,
-                          }),
-                        },
-                      ]
-                    : outboxStatus !== null &&
-                        strings.join("").includes("orchestration_v2_effect_outbox")
-                      ? [{ status: outboxStatus }]
-                      : strings.join("").includes("deleted_at IS NOT NULL")
-                        ? deletedThreads.map((thread) => ({
-                            payload_json: JSON.stringify(thread),
-                            workspaceRoot: repo,
-                          }))
-                        : strings.join("").includes('AS "worktreePath"')
-                          ? [
-                              ...threads.flatMap((thread) => thread.worktreePath ?? []),
-                              ...storedWorktreePaths,
-                            ].map((worktreePath) => ({ worktreePath }))
-                          : strings.join("").includes("scheduled_tasks")
-                            ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                            : [],
-            ).pipe(
-              Effect.tap(() =>
-                Effect.map(NodeSqliteClient.Background, (background) => {
-                  sqlReads.push({ query: strings.join(""), background });
-                }),
-              ),
-            ),
-          { literal: (fragment: string) => fragment },
-        ) as unknown as SqlClient.SqlClient,
+        Object.assign((strings: TemplateStringsArray) => fixtureSqlRead(strings.join("")), {
+          literal: (fragment: string) => fragment,
+          unsafe: (query: string) => fixtureSqlRead(query),
+        }) as unknown as SqlClient.SqlClient,
       ),
       Effect.provideService(GitManager.GitManager, {
         invalidateStatus: () => Effect.void,
@@ -10672,6 +10672,231 @@ it.live(
           state: "released",
           releaseStage: "released",
         });
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+it.live(
+  "checks a family member's presented run with the shared rule for held queues, failed compactions and outlived cancellations",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const ownerRunId = RunId.make("root-completed");
+        const childRunId = RunId.make("child-completed");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: ownerRunId,
+          latestRunCompletedAt: at(-DAY_MS),
+          settledAt: at(-DAY_MS),
+          settledOverride: "settled",
+        });
+        const child = {
+          ...owner,
+          id: ThreadId.make("child"),
+          latestRunId: childRunId,
+          latestRunCompletedAt: at(-2 * DAY_MS),
+          lineage: {
+            ...owner.lineage,
+            parentThreadId: owner.id,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        fixture.setThreads([child, owner]);
+        yield* yield* seedDelegateResult(sql, {
+          childId: child.id,
+          childRunId,
+          parentId: owner.id,
+          observerRunId: ownerRunId,
+        });
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: ownerRunId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const baseRequest = yield* decodeReleaseRequest(
+          (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+        );
+        const familyRequest = {
+          ...baseRequest,
+          family: [child, owner].map((member) => ({
+            threadId: member.id,
+            runId: member.latestRunId!,
+            projectId: member.projectId,
+            lineage: member.lineage,
+          })),
+        };
+        // A held queued run is never presented but keeps the child active, so a family check that
+        // passes reaches the pending-work hold and a changed presented run stops before it.
+        const passes = "Run, task delivery or durable effect is pending";
+        const changed = "Latest family run changed or did not complete";
+        const childCompletedAt = at(-2 * DAY_MS);
+        const iso = (offsetMs: number) =>
+          DateTime.formatIso(DateTime.add(childCompletedAt, { milliseconds: offsetMs }));
+        const extraRun = (status: string, completedAt: string, payload: object) =>
+          sql`INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+            VALUES ('child-extra', ${child.id}, 2, 'codex', ${status}, ${iso(-60_000)},
+              ${completedAt}, ${JSON.stringify(payload)})`;
+        const idleCompaction = Effect.gen(function* () {
+          yield* sql`INSERT INTO orchestration_v2_projection_messages
+            (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+            VALUES ('child-compact', ${child.id}, 'child-extra', 'user', 0, ${iso(0)}, ${iso(0)},
+              ${JSON.stringify({ text: "/compact", idleCompaction: { triggeredAt: iso(0) } })})`;
+          yield* extraRun("completed", iso(60_000), { userMessageId: "child-compact" });
+        });
+        const scenarios = [
+          { name: "held queued run only", seed: Effect.void, reason: passes },
+          { name: "silent idle compaction", seed: idleCompaction, reason: passes },
+          {
+            name: "compaction whose item failed",
+            seed: Effect.andThen(
+              idleCompaction,
+              sql`INSERT INTO orchestration_v2_projection_turn_items
+                (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+                VALUES ('child-compaction', ${child.id}, 'child-extra', 1, 'compaction', 'failed',
+                  ${iso(60_000)}, '{}')`,
+            ),
+            reason: changed,
+          },
+          {
+            name: "never-started cancellation before the earlier completion",
+            seed: extraRun("cancelled", iso(-30_000), {}),
+            reason: passes,
+          },
+          {
+            name: "never-started cancellation at the earlier completion",
+            seed: extraRun("cancelled", iso(0), {}),
+            reason: passes,
+          },
+          {
+            name: "never-started cancellation after the earlier completion",
+            seed: extraRun("cancelled", iso(30_000), {}),
+            reason: changed,
+          },
+          {
+            name: "started cancellation before the earlier completion",
+            seed: extraRun("cancelled", iso(-30_000), { startedAt: iso(-45_000) }),
+            reason: changed,
+          },
+        ];
+        for (const scenario of scenarios) {
+          yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${child.id}`;
+          yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE thread_id = ${child.id}`;
+          yield* sql`DELETE FROM orchestration_v2_projection_runs
+            WHERE thread_id = ${child.id} AND run_id <> ${childRunId}`;
+          yield* sql`INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+            VALUES ('child-held', ${child.id}, 3, 'codex', 'queued', ${iso(120_000)}, NULL,
+              '{"queueHeld":true}')`;
+          yield* scenario.seed;
+          yield* fixture.ownershipStore.queueRelease({ request: familyRequest });
+
+          const entry = (yield* fixture.service.runNow).entries[0];
+
+          expect({
+            scenario: scenario.name,
+            outcome: entry?.outcome,
+            reason: entry?.reason,
+          }).toEqual({ scenario: scenario.name, outcome: "kept", reason: scenario.reason });
+        }
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+it.live(
+  "withdraws a deleted owner's release whose approved run failed, then removes the checkout as deletion cleanup",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(
+          {
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: null,
+            worktreeOnDelete: true,
+          },
+          true,
+          sql,
+        );
+        const runId = RunId.make("run-active");
+        const requestedAt = DateTime.formatIso(at(-DAY_MS));
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "running",
+          latestRunId: runId,
+          latestRunRequestedAt: at(-DAY_MS),
+          activeRunId: runId,
+          activityRunStatus: "running",
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${runId}, ${owner.id}, 1, 'codex', 'running', ${requestedAt}, NULL, '{}')`;
+        fixture.setThreads([owner]);
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        yield* sql`UPDATE orchestration_v2_projection_runs
+          SET status = 'failed', completed_at = ${requestedAt} WHERE run_id = ${runId}`;
+        fixture.setThreads([]);
+        // The sweep reads deleted owners from the projection, as after a real thread deletion.
+        const deletedAt = DateTime.formatIso(at(-60_000));
+        yield* sql`INSERT INTO projection_projects ${sql.insert({
+          project_id: owner.projectId,
+          title: "Deleted owner",
+          workspace_root: fixture.repo,
+          scripts_json: "[]",
+          created_at: requestedAt,
+          updated_at: requestedAt,
+          deleted_at: null,
+        })}`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+          thread_id: owner.id,
+          project_id: owner.projectId,
+          title: owner.title,
+          default_provider: "codex",
+          runtime_mode: "full-access",
+          interaction_mode: "default",
+          created_at: requestedAt,
+          updated_at: deletedAt,
+          archived_at: null,
+          deleted_at: deletedAt,
+          payload_json: JSON.stringify({
+            ...owner,
+            status: "failed",
+            activeRunId: null,
+            activityRunStatus: null,
+            latestRunCompletedAt: at(-DAY_MS),
+            deletedAt: at(-60_000),
+          }),
+        })}`;
+
+        const withdrawal = (yield* fixture.service.runNow).entries[0];
+        const deletion = (yield* fixture.service.runNow).entries[0];
+
+        expect(withdrawal).toMatchObject({
+          threadId: owner.id,
+          outcome: "kept",
+          reason: `Withdrew release request because run ${runId} ended with status failed`,
+        });
+        expect(deletion).toMatchObject({
+          threadId: owner.id,
+          outcome: "removed",
+          reason: "Thread was deleted",
+        });
+        expect(yield* fs.exists(fixture.worktree)).toBe(false);
       }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
 );

@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFSP from "node:fs/promises";
-import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -17,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Runtime from "effect/Runtime";
+import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
@@ -46,6 +46,7 @@ import {
   worktreeReleaseName,
 } from "../workspace/worktreeRelease.ts";
 import { getWorkspaceInDatabase } from "../workspace/WorktreeOwnershipStore.ts";
+import { makeReleaseDatabase } from "../workspace/worktreeReleaseDatabase.testkit.ts";
 import {
   latestRunError,
   launchModelSelection,
@@ -315,32 +316,14 @@ const releaseCliFixture = Effect.gen(function* () {
   const repo = path.join(temp, "primary");
   const { initialBranch } = yield* initRepoWithCommit(repo);
   const durableRef = "refs/heads/" + initialBranch;
-  const parent = path.join(temp, "checkouts");
-  const checkout = path.join(parent, "finished checkout");
-  yield* fs.makeDirectory(parent);
-  yield* git(repo, ["worktree", "add", "-b", "finished", checkout]);
-
   const baseDir = path.join(temp, "server");
-  const { stateDir, dbPath } = yield* deriveServerPaths(baseDir, undefined);
+  const { stateDir, dbPath, worktreesDir } = yield* deriveServerPaths(baseDir, undefined);
+  const checkout = path.join(worktreesDir, "primary", "finished checkout");
+  yield* fs.makeDirectory(path.dirname(checkout), { recursive: true });
+  yield* git(repo, ["worktree", "add", "-b", "finished", checkout]);
   yield* fs.makeDirectory(stateDir, { recursive: true });
-  const db = yield* Effect.acquireRelease(
-    Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
-    (database) => Effect.sync(() => database.close()),
-  );
-  db.exec(`
-    CREATE TABLE projection_projects (
-      project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);
-    CREATE TABLE orchestration_v2_projection_threads (
-      thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
-    CREATE TABLE orchestration_v2_projection_runs (
-      thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT,
-      payload_json TEXT DEFAULT '{}', completed_at TEXT);
-    CREATE TABLE orchestration_v2_projection_messages (
-      message_id TEXT PRIMARY KEY, role TEXT, payload_json TEXT);
-    CREATE TABLE orchestration_v2_projection_turn_items (
-      thread_id TEXT, run_id TEXT, type TEXT, status TEXT);
-  `);
-  db.prepare("INSERT INTO projection_projects VALUES('project', ?, NULL)").run(repo);
+  const { db, ...rows } = yield* makeReleaseDatabase(dbPath);
+  rows.project("project", repo);
   const bind = (
     id: string,
     spelling: string,
@@ -349,29 +332,28 @@ const releaseCliFixture = Effect.gen(function* () {
     options?: {
       readonly branch?: string;
       readonly runId?: string;
-      readonly status?: string | null;
+      readonly status?: string;
     },
   ) => {
-    const lineage = {
-      rootThreadId: parentId ?? id,
-      parentThreadId: parentId,
-      relationshipToParent: parentId === null ? null : "subagent",
-    };
     const runId = options?.runId ?? id + "-run";
-    const status = options?.status === undefined ? "completed" : options.status;
-    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?, 'project', ?, NULL)").run(
-      id,
-      JSON.stringify({
+    const status = options?.status ?? "completed";
+    rows.thread({
+      threadId: id,
+      projectId: "project",
+      payload: {
         branch: options?.branch ?? "finished",
-        lineage,
+        lineage: {
+          rootThreadId: parentId ?? id,
+          parentThreadId: parentId,
+          relationshipToParent: parentId === null ? null : "subagent",
+        },
         archivedAt: archived ? "2026-01-01T00:00:00Z" : null,
         worktreePath: spelling,
-        ...(status !== null ? { status, latestRunId: runId } : {}),
-      }),
-    );
-    db.prepare(
-      "INSERT INTO orchestration_v2_projection_runs (thread_id, run_id, ordinal, status) VALUES(?, ?, 1, ?)",
-    ).run(id, runId, status);
+        status,
+        latestRunId: runId,
+      },
+    });
+    rows.run({ threadId: id, runId, status });
   };
   const release = (id: string, spelling: string, ...flags: string[]) =>
     Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -403,6 +385,7 @@ const releaseCliFixture = Effect.gen(function* () {
     checkout,
     baseDir,
     db,
+    rows,
     dbPath,
     bind,
     release,
@@ -470,8 +453,14 @@ it.live("release-worktree binds every owner across aliased checkout parents", ()
     );
     assert.instanceOf(yield* Effect.flip(issue("unrelated")), WorktreeReleaseRefusedError);
     assert.deepStrictEqual(yield* request, approved);
-    yield* issue("root", ownerCheckout);
-    assert.isUndefined((yield* request).family);
+    // The sweep keeps a checkout that deleted owners with runs still name.
+    const deletedOwners = yield* Effect.flip(issue("root", ownerCheckout));
+    assert.instanceOf(deletedOwners, WorktreeReleaseRefusedError);
+    assert.include(
+      deletedOwners.holds.map((hold) => hold.code),
+      "deleted_owner",
+    );
+    assert.deepStrictEqual(yield* request, approved);
   }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
@@ -544,7 +533,7 @@ it.live(
       }
 
       db.prepare(
-        "UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE thread_id = 'owner'",
+        "UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL WHERE thread_id = 'owner'",
       ).run();
       yield* release("owner", checkout, "--json");
       const lines = yield* TestConsole.logLines;
@@ -803,7 +792,7 @@ it.live(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const { checkout, db, dbPath, bind, release } = yield* releaseCliFixture;
+      const { checkout, db, rows, dbPath, bind, release } = yield* releaseCliFixture;
       bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
       const admin = (yield* gitOutput(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
 
@@ -831,19 +820,17 @@ it.live(
       const repoRoot = (yield* gitOutput(checkout, ["worktree", "list", "--porcelain"]))
         .split(/\r?\n/)[0]!
         .slice("worktree ".length);
-      db.prepare("INSERT INTO projection_projects VALUES('project', ?, NULL)").run(repoRoot);
-      for (const badStatus of [null, "mystery_status"] as const) {
-        db.prepare(
-          "UPDATE orchestration_v2_projection_runs SET status = ? WHERE thread_id = 'owner'",
-        ).run(badStatus);
-        const unknownStatus = yield* Effect.flip(release("owner", checkout));
-        assert.instanceOf(unknownStatus, WorktreeReleaseRefusedError);
-        assert.include(
-          unknownStatus.holds.map((hold) => hold.code),
-          "run_status_unknown",
-        );
-        assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
-      }
+      rows.project("project", repoRoot);
+      db.prepare(
+        "UPDATE orchestration_v2_projection_runs SET status = 'mystery_status' WHERE thread_id = 'owner'",
+      ).run();
+      const unknownStatus = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(unknownStatus, WorktreeReleaseRefusedError);
+      assert.include(
+        unknownStatus.holds.map((hold) => hold.code),
+        "run_status_unknown",
+      );
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
       db.prepare(
         "UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE thread_id = 'owner'",
       ).run();
@@ -1065,7 +1052,7 @@ it.live(
   "release-worktree aligns silent idle-compaction runs with presented shells, rejects incomplete schemas/merge-base, and hides raw invalid durable refs",
   () =>
     Effect.gen(function* () {
-      const { checkout, baseDir, db, dbPath, bind, release, durableRef, request } =
+      const { checkout, baseDir, db, rows, dbPath, bind, release, durableRef, request } =
         yield* releaseCliFixture;
       bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
 
@@ -1126,16 +1113,21 @@ it.live(
       }
 
       // 3. Silent idle-compaction run B after completed run A: refuse B, accept A, note if B is active.
-      db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?)").run(
-        "msg-compact",
-        JSON.stringify({
-          text: "/compact",
-          idleCompaction: { triggeredAt: "2026-01-01T00:00:00Z" },
-        }),
-      );
-      db.prepare(
-        "INSERT INTO orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, payload_json, completed_at) VALUES ('owner', 'silent-run', 2, 'completed', ?, '2026-01-01T00:00:00Z')",
-      ).run(JSON.stringify({ userMessageId: "msg-compact" }));
+      rows.message({
+        messageId: "msg-compact",
+        threadId: "owner",
+        role: "user",
+        payload: { text: "/compact", idleCompaction: { triggeredAt: "2026-01-01T00:02:00Z" } },
+      });
+      rows.run({
+        threadId: "owner",
+        runId: "silent-run",
+        ordinal: 2,
+        status: "completed",
+        requestedAt: "2026-01-01T00:02:00.000Z",
+        completedAt: "2026-01-01T00:03:00.000Z",
+        payload: { userMessageId: "msg-compact" },
+      });
 
       const refusedSilent = yield* Effect.flip(
         Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1175,7 +1167,7 @@ it.live(
 
       // Failed compaction is NOT silent -> refuses owner-run as mismatched against failed silent-run.
       db.prepare(
-        "UPDATE orchestration_v2_projection_runs SET status = 'failed', completed_at = '2026-01-01T00:01:00Z' WHERE run_id = 'silent-run'",
+        "UPDATE orchestration_v2_projection_runs SET status = 'failed', completed_at = '2026-01-01T00:04:00.000Z' WHERE run_id = 'silent-run'",
       ).run();
       const failedCompact = yield* Effect.flip(release("owner", checkout));
       assert.instanceOf(failedCompact, WorktreeReleaseRefusedError);
@@ -1183,66 +1175,51 @@ it.live(
       assert.include(failedCompact.message, "silent-run");
       db.prepare("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'silent-run'").run();
 
-      // 4. Run selection columns the sweep reads are missing: refuse instead of guessing the run.
-      for (const [table, column] of [
-        ["orchestration_v2_projection_messages", "role"],
-        ["orchestration_v2_projection_turn_items", "status"],
-      ] as const) {
-        db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
-        const incompleteRuns = yield* Effect.flip(release("owner", checkout, "--json"));
-        assert.instanceOf(incompleteRuns, WorktreeReleaseRefusedError);
+      // 4. A projection or index the sweep reads is missing: refuse instead of guessing the run.
+      const incomplete = Effect.fnUntraced(function* (damage: string, repair: string) {
+        db.exec(damage);
+        const refused = yield* Effect.flip(release("owner", checkout, "--json"));
+        db.exec(repair);
+        assert.instanceOf(refused, WorktreeReleaseRefusedError);
         assert.include(
-          incompleteRuns.holds.map((hold) => hold.code),
+          refused.holds.map((hold) => hold.code),
           "server_database_incomplete",
         );
-        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
-      }
-
-      // 5. projection_projects missing deleted_at fails closed in strict preflight.
-      const repoRoot = (yield* gitOutput(checkout, ["worktree", "list", "--porcelain"]))
-        .split(/\r?\n/)[0]!
-        .slice("worktree ".length);
-      db.exec(`
-        DROP TABLE projection_projects;
-        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL);
-      `);
-      db.prepare("INSERT INTO projection_projects VALUES('project', ?)").run(repoRoot);
-      const incompleteProjects = yield* Effect.flip(release("owner", checkout, "--json"));
-      assert.instanceOf(incompleteProjects, WorktreeReleaseRefusedError);
-      assert.include(
-        incompleteProjects.holds.map((hold) => hold.code),
-        "project_unavailable",
+        assert.strictEqual(
+          (JSON.parse(String((yield* TestConsole.logLines).at(-1))) as { readonly status: string })
+            .status,
+          "refused",
+        );
+      });
+      for (const table of [
+        "orchestration_v2_projection_messages",
+        "orchestration_v2_projection_turn_items",
+        "orchestration_v2_projection_subagents",
+        "projection_projects",
+      ])
+        yield* incomplete(
+          `ALTER TABLE ${table} RENAME TO ${table}_aside; CREATE TABLE ${table} (only_id TEXT);`,
+          `DROP TABLE ${table}; ALTER TABLE ${table}_aside RENAME TO ${table};`,
+        );
+      const statusIndex = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE name = 'orchestration_v2_projection_runs_thread_status_idx'",
+        )
+        .get() as { readonly sql: string };
+      yield* incomplete(
+        "DROP INDEX orchestration_v2_projection_runs_thread_status_idx",
+        statusIndex.sql,
       );
-      assert.strictEqual(
-        (JSON.parse(String((yield* TestConsole.logLines).at(-1))) as { readonly status: string })
-          .status,
-        "refused",
-      );
 
-      // 6. Malformed orchestration_v2_projection_subagents table returns structured refusal JSON, not a defect.
-      db.exec(`
-        DROP TABLE projection_projects;
-        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);
-        CREATE TABLE orchestration_v2_projection_subagents (only_id TEXT);
-      `);
-      db.prepare("INSERT INTO projection_projects VALUES('project', ?, NULL)").run(repoRoot);
+      // 5. A projection row SQLite cannot read returns structured refusal JSON, not a defect.
+      rows.thread({ threadId: "unreadable", projectId: "project", payload: {} });
       db.prepare(
-        "INSERT INTO orchestration_v2_projection_threads VALUES('native-child', 'project', ?, NULL)",
-      ).run(
-        JSON.stringify({
-          branch: "finished",
-          worktreePath: checkout,
-          lineage: {
-            rootThreadId: "owner",
-            parentThreadId: "owner",
-            relationshipToParent: "subagent",
-          },
-        }),
-      );
-      const brokenSubagents = yield* Effect.flip(release("owner", checkout, "--json"));
-      assert.instanceOf(brokenSubagents, WorktreeReleaseRefusedError);
+        "UPDATE orchestration_v2_projection_threads SET payload_json = '{\"worktreePath\":' WHERE thread_id = 'unreadable'",
+      ).run();
+      const unreadable = yield* Effect.flip(release("owner", checkout, "--json"));
+      assert.instanceOf(unreadable, WorktreeReleaseRefusedError);
       assert.include(
-        brokenSubagents.holds.map((hold) => hold.code),
+        unreadable.holds.map((hold) => hold.code),
         "server_database_unreadable",
       );
       assert.strictEqual(
@@ -1825,4 +1802,325 @@ it.live("resolves a path inside a git worktree of the project's repository to th
     yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
     assert.deepStrictEqual(yield* resolveFrom([sample], path.join(worktree, "pkg")), sample);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const releaseRun = (
+  fixture: Effect.Success<typeof releaseCliFixture>,
+  id: string,
+  run: string,
+  ...flags: string[]
+) =>
+  Command.runWith(threadCommand, { version: "0.0.0" })([
+    "release-worktree",
+    id,
+    "--run",
+    run,
+    "--worktree",
+    fixture.checkout,
+    "--durable-ref",
+    fixture.durableRef,
+    "--base-dir",
+    fixture.baseDir,
+    ...flags,
+  ]);
+
+const isReleaseRefusal = Schema.is(WorktreeReleaseRefusedError);
+
+const refusalCodes = Effect.fnUntraced(function* <A, E, R>(attempt: Effect.Effect<A, E, R>) {
+  const refused = yield* Effect.flip(attempt);
+  assert.instanceOf(refused, WorktreeReleaseRefusedError);
+  return refused.holds.map((hold) => hold.code);
+});
+
+it.live("release-worktree presents the completed run, not a later held queued run", () =>
+  Effect.gen(function* () {
+    const fixture = yield* releaseCliFixture;
+    const { checkout, bind, rows, dbPath, request } = fixture;
+    bind("owner", checkout);
+    rows.run({
+      threadId: "owner",
+      runId: "held-run",
+      ordinal: 2,
+      status: "queued",
+      requestedAt: "2026-01-01T00:02:00.000Z",
+      payload: { queueHeld: true },
+    });
+
+    assert.include(yield* refusalCodes(releaseRun(fixture, "owner", "held-run")), "run_mismatch");
+    assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+    yield* releaseRun(fixture, "owner", "owner-run", "--json");
+    const accepted = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as {
+      readonly status: string;
+      readonly waits: ReadonlyArray<{ readonly code: string; readonly reason: string }>;
+    };
+    assert.strictEqual(accepted.status, "accepted");
+    assert.deepStrictEqual(
+      accepted.waits.map((wait) => wait.code),
+      ["run_still_active"],
+    );
+    assert.include(accepted.waits[0]!.reason, "held-run");
+    assert.strictEqual((yield* request).runId, "owner-run");
+  }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live("release-worktree presents a completed run whose compaction item failed", () =>
+  Effect.gen(function* () {
+    const fixture = yield* releaseCliFixture;
+    const { checkout, bind, rows, dbPath, request } = fixture;
+    bind("owner", checkout);
+    rows.message({
+      messageId: "msg-compact",
+      threadId: "owner",
+      role: "user",
+      payload: { text: "/compact", idleCompaction: { triggeredAt: "2026-01-01T00:02:00Z" } },
+    });
+    rows.run({
+      threadId: "owner",
+      runId: "compact-run",
+      ordinal: 2,
+      status: "completed",
+      requestedAt: "2026-01-01T00:02:00.000Z",
+      completedAt: "2026-01-01T00:03:00.000Z",
+      payload: { userMessageId: "msg-compact" },
+    });
+    rows.turnItem({
+      turnItemId: "compaction-item",
+      threadId: "owner",
+      runId: "compact-run",
+      type: "compaction",
+      status: "failed",
+    });
+
+    assert.include(yield* refusalCodes(releaseRun(fixture, "owner", "owner-run")), "run_mismatch");
+    assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+    yield* releaseRun(fixture, "owner", "compact-run");
+    assert.strictEqual((yield* request).runId, "compact-run");
+  }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live.each([
+  {
+    name: "before the earlier completion",
+    completedAt: "2026-01-01T00:00:30.000Z",
+    started: false,
+    presented: false,
+  },
+  {
+    name: "at the earlier completion",
+    completedAt: "2026-01-01T00:01:00.000Z",
+    started: false,
+    presented: false,
+  },
+  {
+    name: "after the earlier completion",
+    completedAt: "2026-01-01T00:01:30.000Z",
+    started: false,
+    presented: true,
+  },
+  {
+    name: "started, before the earlier completion",
+    completedAt: "2026-01-01T00:00:30.000Z",
+    started: true,
+    presented: true,
+  },
+] as const)(
+  "release-worktree applies the outlived-cancellation rule to a cancellation ending $name",
+  ({ completedAt, started, presented }) =>
+    Effect.gen(function* () {
+      const fixture = yield* releaseCliFixture;
+      const { checkout, bind, rows, dbPath, request } = fixture;
+      // owner-run completes at 00:01:00, after the cancelled run was requested.
+      bind("owner", checkout);
+      rows.run({
+        threadId: "owner",
+        runId: "cancelled-run",
+        ordinal: 2,
+        status: "cancelled",
+        requestedAt: "2026-01-01T00:00:20.000Z",
+        completedAt,
+        payload: started ? { startedAt: "2026-01-01T00:00:25.000Z" } : {},
+      });
+
+      if (presented) {
+        assert.include(
+          yield* refusalCodes(releaseRun(fixture, "owner", "owner-run")),
+          "run_mismatch",
+        );
+        assert.include(
+          yield* refusalCodes(releaseRun(fixture, "owner", "cancelled-run")),
+          "run_ended_incomplete",
+        );
+        assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+      } else {
+        yield* releaseRun(fixture, "owner", "owner-run");
+        assert.strictEqual((yield* request).runId, "owner-run");
+      }
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live("release-worktree refuses a checkout outside the server's managed worktree folder", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const { temp, repo, bind, release, dbPath } = yield* releaseCliFixture;
+    const outside = path.join(temp, "outside checkout");
+    yield* git(repo, ["worktree", "add", "-b", "outside", outside]);
+    bind("outsider", outside, null, false, { branch: "outside" });
+
+    assert.include(yield* refusalCodes(release("outsider", outside)), "worktree_unmanaged");
+    assert.isNull(yield* getWorkspaceInDatabase(dbPath, outside));
+  }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live("release-worktree refuses live owners of a checkout inside or around this one", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const { checkout, db, bind, release, dbPath } = yield* releaseCliFixture;
+    bind("owner", checkout);
+    bind("nested", path.join(checkout, "nested"), null, false, { branch: "nested" });
+    assert.include(yield* refusalCodes(release("owner", checkout)), "checkout_overlaps_thread");
+
+    db.prepare("DELETE FROM orchestration_v2_projection_threads WHERE thread_id = 'nested'").run();
+    bind("outer", path.dirname(checkout), null, false, { branch: "outer" });
+    assert.include(yield* refusalCodes(release("owner", checkout)), "checkout_overlaps_thread");
+    assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+  }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree allows only a closed unused side chat of the owner as a deleted owner",
+  () =>
+    Effect.gen(function* () {
+      const { checkout, db, rows, bind, release, request } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      const sideChat = (projectId: string) => ({
+        id: "side",
+        projectId,
+        title: "Side chat",
+        providerInstanceId: "codex",
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "finished",
+        worktreePath: checkout,
+        activeProviderThreadId: null,
+        lineage: {
+          rootThreadId: "owner",
+          parentThreadId: "owner",
+          relationshipToParent: "fork",
+          sideChat: true,
+        },
+        forkedFrom: null,
+        createdBy: "user",
+        creationSource: "web",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        archivedAt: null,
+        deletedAt: "2026-01-02T00:00:00.000Z",
+      });
+      rows.thread({
+        threadId: "side",
+        projectId: "project",
+        payload: sideChat("other-project"),
+        deletedAt: "2026-01-02T00:00:00.000Z",
+      });
+      rows.finishedDeletionCleanup("side");
+      assert.include(yield* refusalCodes(release("owner", checkout)), "deleted_owner");
+
+      db.prepare(
+        "UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = 'side'",
+      ).run(JSON.stringify(sideChat("project")));
+      yield* release("owner", checkout);
+      assert.strictEqual((yield* request).runId, "owner-run");
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree reads run times from the selected run and requires a recorded completion",
+  () =>
+    Effect.gen(function* () {
+      const { checkout, db, bind, release, dbPath, request } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      // Undo restored an older unsettledAt; the run requested after it counts as running since.
+      db.prepare(
+        `UPDATE orchestration_v2_projection_threads
+       SET payload_json = json_set(payload_json, '$.settledOverride', 'active', '$.unsettledAt', '2026-01-01T00:02:00.000Z')
+       WHERE thread_id = 'owner'`,
+      ).run();
+      assert.include(yield* refusalCodes(release("owner", checkout)), "reopened_unrun");
+      db.prepare(
+        `UPDATE orchestration_v2_projection_runs
+       SET requested_at = '2026-01-01T00:05:00.000Z', completed_at = NULL
+       WHERE run_id = 'owner-run'`,
+      ).run();
+      assert.include(yield* refusalCodes(release("owner", checkout)), "run_completion_unrecorded");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      db.prepare(
+        "UPDATE orchestration_v2_projection_runs SET completed_at = '2026-01-01T00:06:00.000Z' WHERE run_id = 'owner-run'",
+      ).run();
+      yield* release("owner", checkout);
+      assert.strictEqual((yield* request).runId, "owner-run");
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live("release-worktree refuses a delegate whose parked parent has its own checkout", () =>
+  Effect.gen(function* () {
+    const { checkout, db, rows, bind, release, dbPath } = yield* releaseCliFixture;
+    // The parent and delegate name each other as parent, so the ancestor walk must stop.
+    rows.thread({
+      threadId: "parent",
+      projectId: "project",
+      payload: {
+        branch: "parent-branch",
+        worktreePath: null,
+        settledOverride: "settled",
+        settledReason: "parked",
+        lineage: {
+          rootThreadId: "parent",
+          parentThreadId: "delegate",
+          relationshipToParent: "subagent",
+        },
+      },
+    });
+    bind("delegate", checkout, "parent");
+    assert.include(yield* refusalCodes(release("delegate", checkout)), "work_parked");
+    assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+    db.prepare(
+      "UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(payload_json, '$.settledReason', '$.settledOverride') WHERE thread_id = 'parent'",
+    ).run();
+    assert.notInclude(
+      yield* Effect.flip(release("delegate", checkout)).pipe(
+        Effect.map((error) =>
+          isReleaseRefusal(error) ? error.holds.map((hold) => hold.code) : [],
+        ),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      ),
+      "work_parked",
+    );
+  }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "release-worktree --save-ignored turns an ignored nested repository into refusal JSON without local paths",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { temp, repo, checkout, bind, release, dbPath } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      yield* fs.writeFileString(path.join(repo, ".git", "info", "exclude"), "cache/\n");
+      const nested = path.join(checkout, "cache", "nested");
+      yield* fs.makeDirectory(path.join(nested, ".git"), { recursive: true });
+      yield* fs.writeFileString(path.join(nested, ".git", "HEAD"), "ref: refs/heads/main\n");
+      yield* fs.writeFileString(path.join(nested, "data.txt"), "local data\n");
+
+      const codes = yield* refusalCodes(release("owner", checkout, "--save-ignored", "--json"));
+      assert.include(codes, "ignored_files_unsaved");
+      const output = String((yield* TestConsole.logLines).at(-1));
+      assert.strictEqual((JSON.parse(output) as { readonly status: string }).status, "refused");
+      assert.notInclude(output, temp);
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );

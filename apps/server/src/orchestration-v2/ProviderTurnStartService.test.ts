@@ -122,6 +122,7 @@ import {
 } from "../vcs/familyWorktreeCheckout.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import { prepareLinkedWorktreeRemoval, windowsRemovalStage } from "../vcs/worktreeRemoval.ts";
+import { makeReleaseDatabase } from "../workspace/worktreeReleaseDatabase.testkit.ts";
 import { layerNoTaskFolders, layerRealGit } from "./ProviderTurnStartService.testkit.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -2660,26 +2661,15 @@ effectIt.live.each([
       });
       const { thread } = harness.projection();
       yield* fs.makeDirectory(stateDir, { recursive: true });
-      const db = yield* Effect.acquireRelease(
-        Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
-        (db) => Effect.sync(() => db.close()),
-      );
-      db.exec(`
-      CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);
-      CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
-      CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT);
-    `);
-      db.prepare("INSERT INTO projection_projects VALUES (?, ?, NULL)").run(
-        thread.projectId,
-        workspaceRoot,
-      );
-      for (const stmt of WORKTREE_OWNERSHIP_SCHEMA_SQL) db.exec(stmt);
+      // Release preflight refuses a reduced schema, so the CLI reads a fully migrated database.
+      const { db, ...rows } = yield* makeReleaseDatabase(dbPath);
+      rows.project(thread.projectId, workspaceRoot);
       const singleton = scenario.startsWith("singleton ");
       for (const id of singleton ? [thread.id] : [thread.id, "child"]) {
-        db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
-          id,
-          thread.projectId,
-          JSON.stringify({
+        rows.thread({
+          threadId: id,
+          projectId: thread.projectId,
+          payload: {
             worktreePath,
             branch: unicode ? plainBranch : branch,
             lineage:
@@ -2690,11 +2680,9 @@ effectIt.live.each([
                     parentThreadId: thread.id,
                     relationshipToParent: "subagent",
                   },
-          }),
-        );
-        db.prepare(
-          "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, 'completed')",
-        ).run(id, id + "-finished");
+          },
+        });
+        rows.run({ threadId: id, runId: id + "-finished", status: "completed" });
       }
       const queueRelease = Command.runWith(threadCommand, { version: "0.0.0" })([
         "release-worktree",
