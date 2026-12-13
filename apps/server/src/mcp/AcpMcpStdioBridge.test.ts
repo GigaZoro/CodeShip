@@ -737,4 +737,91 @@ describe("AcpMcpStdioBridge", () => {
       expect(signal?.aborted).toBe(true);
     }),
   );
+
+  it.effect(
+    "emits a -32603 fallback reply when the first stdout write throws on a decoded response",
+    () =>
+      Effect.gen(function* () {
+        const input = new NodeStream.PassThrough();
+        const written: Array<string> = [];
+        let attempts = 0;
+        const bridge = runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          input,
+          output: {
+            write(chunk) {
+              attempts += 1;
+              if (attempts === 1) throw new Error("transient stdout write failure");
+              written.push(chunk);
+            },
+          },
+          fetchImplementation: async () =>
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 7, result: { tools: [] } }), {
+              headers: { "content-type": "application/json" },
+            }),
+        });
+        const fiber = yield* Effect.forkChild(bridge);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" })}\n`);
+        input.end();
+        yield* Fiber.join(fiber);
+
+        expect(written).toHaveLength(1);
+        expect(JSON.parse(written[0]!)).toMatchObject({
+          jsonrpc: "2.0",
+          id: 7,
+          error: {
+            code: -32603,
+            message: expect.stringContaining("transient stdout write failure"),
+          },
+        });
+      }),
+  );
+
+  it.effect(
+    "cancels HTTP error response bodies even when stdout throws while delivering the error reply",
+    () =>
+      Effect.gen(function* () {
+        const input = new NodeStream.PassThrough();
+        const written: Array<string> = [];
+        let attempts = 0;
+        let cancelCount = 0;
+        const bridge = runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          input,
+          output: {
+            write(chunk) {
+              attempts += 1;
+              if (attempts === 1) throw new Error("stdout failed on 503 reply");
+              written.push(chunk);
+            },
+          },
+          fetchImplementation: async () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  controller.enqueue(new TextEncoder().encode("service unavailable"));
+                },
+                cancel() {
+                  cancelCount += 1;
+                },
+              }),
+              { status: 503, headers: { "content-type": "text/plain" } },
+            ),
+        });
+        const fiber = yield* Effect.forkChild(bridge);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" })}\n`);
+        input.end();
+        yield* Fiber.join(fiber);
+
+        expect(cancelCount).toBe(1);
+        expect(written).toHaveLength(1);
+        expect(JSON.parse(written[0]!)).toMatchObject({
+          jsonrpc: "2.0",
+          id: 9,
+          error: { code: -32603, message: expect.stringContaining("stdout failed on 503 reply") },
+        });
+      }),
+  );
 });

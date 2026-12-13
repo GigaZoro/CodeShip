@@ -287,10 +287,7 @@ function createInlineSseParser(maxEventSize: number) {
 
   const feed = (chunk: string): string[] => {
     if (chunk.length === 0) return [];
-    let text = chunk;
-    if (isFirstChunk && text.startsWith("\\uFEFF")) {
-      text = text.slice(1);
-    }
+    let text = isFirstChunk ? stripSingleLeadingBom(chunk) : chunk;
     isFirstChunk = false;
 
     const emitted: string[] = [];
@@ -407,15 +404,20 @@ function createInlineSseByteProcessor(options?: McpResponseDecodeOptions) {
   return { step, finish };
 }
 
+function stripSingleLeadingBom(text: string): string {
+  return text.startsWith("\\uFEFF") ? text.slice(1) : text;
+}
+
 function parseJsonExchangeBody(body: string, expectedId: JsonRpcRequestId): JsonRpcResponse {
-  if (body.trim().length === 0) {
+  const normalized = stripSingleLeadingBom(body);
+  if (normalized.trim().length === 0) {
     throw new McpResponseDecodeError(
       "missing_response",
       true,
       "MCP response did not contain a matching JSON-RPC response.",
     );
   }
-  const parsed = parseJsonRpcPayload(body);
+  const parsed = parseJsonRpcPayload(normalized);
   for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
     if (isMatchingJsonRpcResponse(entry, expectedId)) return entry;
   }
@@ -557,7 +559,7 @@ async function readMcpResponse(
       );
     }
 
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
     let body = "";
     while (true) {
       const { done, value } = await readNextChunk(reader);

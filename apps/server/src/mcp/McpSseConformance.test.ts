@@ -95,7 +95,21 @@ function runPeerMcpClientCase(testCase: McpSseConformanceCase) {
           if (parsed.method === "initialize") {
             return HttpClientResponse.fromWeb(
               request,
-              new Response("", { status: 200, headers: { "mcp-session-id": "session-conf" } }),
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: parsed.id ?? 0,
+                  result: {
+                    protocolVersion: "2025-06-18",
+                    capabilities: {},
+                    serverInfo: { name: "conformance-peer", version: "1" },
+                  },
+                }),
+                {
+                  status: 200,
+                  headers: { "mcp-session-id": "session-conf", "content-type": "application/json" },
+                },
+              ),
             );
           }
           if (parsed.method === "notifications/initialized") {

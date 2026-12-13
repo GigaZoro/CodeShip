@@ -379,4 +379,46 @@ describe("AcpMcpOverAcpBridge", () => {
       expect(failure.message).toContain("exceeds 8 MiB");
     }),
   );
+
+  it.effect("cancels the HTTP error response body when disconnect is rejected with HTTP 503", () =>
+    Effect.gen(function* () {
+      let cancelCount = 0;
+      const bridge = yield* makeAcpMcpOverAcpBridge({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer bridge-test",
+        allocateConnectionId: Effect.succeed("connection-1"),
+        fetchImplementation: async (_url, init) => {
+          if (init?.method === "DELETE") {
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  controller.enqueue(new TextEncoder().encode("unavailable"));
+                },
+                cancel() {
+                  cancelCount += 1;
+                },
+              }),
+              { status: 503 },
+            );
+          }
+          const request = JSON.parse(String(init?.body)) as { readonly id: number };
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: request.id,
+              result: { protocolVersion: "2025-06-18" },
+            }),
+            {
+              headers: { "content-type": "application/json", "mcp-session-id": "session-close" },
+            },
+          );
+        },
+      });
+      const { connectionId } = yield* bridge.connect({ serverId: "t3-code" });
+      yield* bridge.message({ connectionId, method: "initialize" });
+      const failure = yield* bridge.disconnect({ connectionId }).pipe(Effect.flip);
+      expect(failure.message).toContain("HTTP 503");
+      expect(cancelCount).toBe(1);
+    }),
+  );
 });

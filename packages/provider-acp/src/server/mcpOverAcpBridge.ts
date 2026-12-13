@@ -242,6 +242,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
           catch: bridgeError,
         });
         if (!response.ok && response.status !== 404) {
+          yield* discardResponseBody(response);
           return yield* new AcpMcpOverAcpError({
             message: `T3.CodeShip MCP endpoint rejected disconnect with HTTP ${response.status}.`,
           });

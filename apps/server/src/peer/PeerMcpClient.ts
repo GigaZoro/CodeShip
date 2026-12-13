@@ -132,8 +132,13 @@ export class PeerMcpClient extends Context.Service<
 
 /** JSON-RPC's invalid params, which an MCP server answers for a tool it does not have. */
 const INVALID_PARAMS = -32602;
+const INITIALIZE_REQUEST_ID = 0;
 const JSON_RPC_REQUEST_ID = 1;
 
+const InitializeResponse = Schema.Struct({
+  result: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  error: Schema.optional(Schema.Struct({ message: Schema.String })),
+});
 const ToolCallResponse = Schema.Struct({
   result: Schema.optional(
     Schema.Struct({
@@ -154,6 +159,7 @@ const ToolsListResponse = Schema.Struct({
   ),
   error: Schema.optional(Schema.Struct({ message: Schema.String })),
 });
+const decodeInitializeResponse = Schema.decodeUnknownEffect(InitializeResponse);
 const decodeToolCallResponse = Schema.decodeUnknownEffect(ToolCallResponse);
 const decodeToolsListResponse = Schema.decodeUnknownEffect(ToolsListResponse);
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -516,7 +522,7 @@ const make = Effect.gen(function* () {
         token,
         {
           jsonrpc: "2.0",
-          id: 0,
+          id: INITIALIZE_REQUEST_ID,
           method: "initialize",
           params: {
             protocolVersion: PROTOCOL_VERSION,
@@ -525,7 +531,7 @@ const make = Effect.gen(function* () {
           },
         },
         callHeaders,
-        { initializing: link.environmentId },
+        { initializing: link.environmentId, requestId: INITIALIZE_REQUEST_ID },
       );
       const sessionId = initialized.headers["mcp-session-id"];
       if (initialized.status === 403) return yield* linkedEnvironmentsOffThere;
@@ -542,6 +548,15 @@ const make = Effect.gen(function* () {
               : `The linked environment refused to start an MCP session (HTTP ${initialized.status}).`,
         });
       }
+      const initializeBody = yield* decodeResponse(initialized, decodeInitializeResponse, "no");
+      if (initializeBody.error !== undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          executed: "no",
+          message: initializeBody.error.message,
+        });
+      }
+      if (initializeBody.result === undefined) return yield* envelopeFailure("no");
       yield* recordLinkExpiry(link, initialized.headers);
       const notification = yield* post(
         url,

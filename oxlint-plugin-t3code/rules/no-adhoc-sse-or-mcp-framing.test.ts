@@ -238,6 +238,76 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
+    "resolves const separator when merged with a TypeScript type alias of the same name",
+    `
+      const SEP = "\\n";
+      type SEP = typeof SEP;
+      export function parseMergedType(body: string, _marker?: SEP) {
+        return body.split(SEP).filter((line) => line.startsWith("data: "));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "resolves const separator when merged with a TypeScript interface of the same name",
+    `
+      const SEP = "\\n";
+      interface SEP {
+        readonly kind: string;
+      }
+      export function parseMergedInterface(body: string, _marker?: SEP) {
+        return body.split(SEP).filter((line) => line.startsWith("data: "));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports equivalent prefix checks using indexOf('data:') === 0 or slice(0, 5) === 'data:'",
+    `
+      export function parseIndexOf(body: string) {
+        return body
+          .split("\\n")
+          .filter((line) => line.indexOf("data:") === 0)
+          .map((line) => JSON.parse(line.slice(5)));
+      }
+      export function parseSlicePrefix(body: string) {
+        const out: Array<unknown> = [];
+        for (const line of body.split("\\n")) {
+          if (line.slice(0, 5) !== "data:") continue;
+          out.push(JSON.parse(line.slice(5)));
+        }
+        return out;
+      }
+    `,
+  );
+
+  rule.valid(
+    "isolates nested class static blocks and unrelated sibling functions from outer newline splitters",
+    `
+      export function outerWithStaticBlock(text: string) {
+        const lines = text.split("\\n");
+        class CsvHelper {
+          static {
+            const SEP = ",";
+            void "a,b".split(SEP).filter((line) => line.startsWith("data:"));
+          }
+        }
+        return { lines, CsvHelper };
+      }
+
+      export function outerWithSiblingHelpers() {
+        function splitCommit(message: string) {
+          return message.split("\\n");
+        }
+        function isDataPrefix(entry: string) {
+          return entry.startsWith("data:");
+        }
+        return { splitCommit, isDataPrefix };
+      }
+    `,
+  );
+
+  rule.invalid(
     "reports module-level newline .split combined with startsWith('data:')",
     `
       declare const text: string;

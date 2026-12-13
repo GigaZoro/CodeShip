@@ -329,6 +329,42 @@ export const MCP_SSE_CONFORMANCE_CASES: ReadonlyArray<McpSseConformanceCase> = [
     expected: { kind: "ok", payload: { text: "json-media-type", count: 7 } },
   },
   {
+    name: "single UTF-8 BOM-prefixed plain JSON response",
+    contentType: "application/json; charset=utf-8",
+    buildBodyString(requestId) {
+      return `\uFEFF${makeToolCallResponseJson(requestId, { text: "json-bom-ok", count: 8 })}`;
+    },
+    buildResponse(requestId) {
+      return oneByteStreamResponse(this.buildBodyString(requestId), this.contentType);
+    },
+    expected: { kind: "ok", payload: { text: "json-bom-ok", count: 8 } },
+  },
+  {
+    name: "double UTF-8 BOM-prefixed plain JSON response is malformed JSON",
+    contentType: "application/json; charset=utf-8",
+    buildBodyString(requestId) {
+      return `\uFEFF\uFEFF${makeToolCallResponseJson(requestId, { text: "json-double-bom", count: 9 })}`;
+    },
+    buildResponse(requestId) {
+      return oneByteStreamResponse(this.buildBodyString(requestId), this.contentType);
+    },
+    expected: { kind: "error", category: "malformed_json", retryable: true },
+  },
+  {
+    name: "UTF-8 BOM wire bytes count toward maxTotalBytes on plain JSON response",
+    contentType: "application/json; charset=utf-8",
+    maxTotalBytes:
+      new TextEncoder().encode(makeToolCallResponseJson(1, { text: "json-bom-cap", count: 10 }))
+        .byteLength + 1,
+    buildBodyString(requestId) {
+      return `\uFEFF${makeToolCallResponseJson(requestId, { text: "json-bom-cap", count: 10 })}`;
+    },
+    buildResponse(requestId) {
+      return oneByteStreamResponse(this.buildBodyString(requestId), this.contentType);
+    },
+    expected: { kind: "error", category: "too_large", retryable: false },
+  },
+  {
     name: "total-byte cap fails fast on flood of tiny notifications",
     contentType: "text/event-stream",
     maxTotalBytes: FLOOD_CAP_BYTES,

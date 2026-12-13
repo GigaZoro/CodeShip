@@ -1,5 +1,6 @@
 import {
   defineRule,
+  type Definition,
   type ESTree,
   type Scope,
   type SourceCode,
@@ -17,11 +18,16 @@ const CANONICAL_SSE_MODULES = new Set([
 const MESSAGE =
   "Do not hand-roll SSE or MCP response framing. Use @t3tools/shared/mcpResponsePayloads (for MCP HTTP/SSE responses) or effect/encoding/Sse (for general SSE streams) so WHATWG line endings, single-space stripping, byte caps, and EOF truncation stay uniform.";
 
-const EXECUTION_SCOPE_TYPES = new Set([
+const FUNCTION_TYPES = new Set([
   "ArrowFunctionExpression",
   "FunctionDeclaration",
   "FunctionExpression",
-  "StaticBlock",
+]);
+
+const TYPE_ONLY_NODE_TYPES = new Set([
+  "TSTypeAliasDeclaration",
+  "TSInterfaceDeclaration",
+  "TSTypeParameter",
 ]);
 
 const NEWLINE_REGEX_PATTERN = /\\r|\\n/u;
@@ -64,14 +70,48 @@ function literalStringValue(node: unknown): Option.Option<string> {
   return Option.none();
 }
 
-function literalRegexPatternValue(node: unknown): Option.Option<string> {
+function literalNumberValue(node: unknown): Option.Option<number> {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped)) return Option.none();
+  const expr = unwrapped.value;
+  if (expr.type === "Literal" && typeof expr.value === "number") {
+    return Option.some(expr.value);
+  }
+  return Option.none();
+}
+
+function literalRegexPatternValue(sourceCode: SourceCode, node: unknown): Option.Option<string> {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return Option.none();
   const expr = unwrapped.value;
   if (expr.type === "Literal" && "regex" in expr && expr.regex) {
     return Option.some(expr.regex.pattern);
   }
+  if (
+    expr.type === "NewExpression" &&
+    expr.arguments.length >= 1 &&
+    Option.exists(
+      unwrapExpression(expr.callee),
+      (callee) => callee.type === "Identifier" && callee.name === "RegExp",
+    )
+  ) {
+    return resolveStringValue(sourceCode, expr.arguments[0]);
+  }
   return Option.none();
+}
+
+function isTypeOnlyDefinition(def: Definition): boolean {
+  if (String(def.type) === "Type") return true;
+  if (TYPE_ONLY_NODE_TYPES.has(def.node.type)) return true;
+  if (def.type === "ImportBinding") {
+    if (def.parent?.type === "ImportDeclaration" && def.parent.importKind === "type") {
+      return true;
+    }
+    if (def.node.type === "ImportSpecifier" && def.node.importKind === "type") {
+      return true;
+    }
+  }
+  return false;
 }
 
 function resolveVariableReference(
@@ -104,10 +144,10 @@ function resolveConstInit(
   if (expr.type !== "Identifier") return unwrapped;
   if (depth >= MAX_CONST_ALIAS_DEPTH) return Option.none();
   const variable = resolveVariableReference(sourceCode, expr);
-  if (variable === undefined || seen.has(variable) || variable.defs.length !== 1) {
-    return Option.none();
-  }
-  const def = variable.defs[0];
+  if (variable === undefined || seen.has(variable)) return Option.none();
+  const valueDefs = variable.defs.filter((def) => !isTypeOnlyDefinition(def));
+  if (valueDefs.length !== 1) return Option.none();
+  const def = valueDefs[0];
   if (
     def === undefined ||
     def.type !== "Variable" ||
@@ -127,8 +167,14 @@ function resolveStringValue(sourceCode: SourceCode, node: unknown): Option.Optio
   return Option.flatMap(resolveConstInit(sourceCode, node), literalStringValue);
 }
 
+function resolveNumberValue(sourceCode: SourceCode, node: unknown): Option.Option<number> {
+  return Option.flatMap(resolveConstInit(sourceCode, node), literalNumberValue);
+}
+
 function resolveRegexPatternValue(sourceCode: SourceCode, node: unknown): Option.Option<string> {
-  return Option.flatMap(resolveConstInit(sourceCode, node), literalRegexPatternValue);
+  return Option.flatMap(resolveConstInit(sourceCode, node), (expr) =>
+    literalRegexPatternValue(sourceCode, expr),
+  );
 }
 
 function isNewlineSeparatorArg(
@@ -164,11 +210,26 @@ function isEventStreamString(value: string): boolean {
   return value.toLowerCase() === "text/event-stream";
 }
 
-function nonCallbackEnclosingFunctions(node: ESTree.Node): ReadonlyArray<ESTree.Node> {
+function executionScopeChain(node: ESTree.Node): ReadonlyArray<ESTree.Node> {
   const owners: Array<ESTree.Node> = [];
   let current = node.parent;
   while (current !== null && current !== undefined) {
-    if (EXECUTION_SCOPE_TYPES.has(current.type)) {
+    if (
+      current.type === "StaticBlock" ||
+      current.type === "PropertyDefinition" ||
+      current.type === "ClassDeclaration" ||
+      current.type === "ClassExpression"
+    ) {
+      if (
+        current.type === "StaticBlock" ||
+        current.type === "PropertyDefinition" ||
+        owners.length === 0
+      ) {
+        owners.push(current);
+      }
+      break;
+    }
+    if (FUNCTION_TYPES.has(current.type)) {
       const isInlineCallback =
         (current.type === "ArrowFunctionExpression" ||
           (current.type === "FunctionExpression" && current.id === null)) &&
@@ -184,17 +245,19 @@ function nonCallbackEnclosingFunctions(node: ESTree.Node): ReadonlyArray<ESTree.
 }
 
 /**
- * Returns true if `candidate` shares a nearby non-callback execution scope with `anchor`
- * (same function, nested helper inside it, or both executing at module top level — including
- * inline array/stream callbacks such as `text.split("\n").filter(line => ...)`).
+ * Returns true if `candidate` shares the same non-callback execution scope with `anchor` or is a
+ * direct parent/child nested helper inside it (never unrelated sibling functions or class/static
+ * block boundaries).
  */
 function isScopeAdjacent(anchor: ESTree.Node, candidate: ESTree.Node): boolean {
-  const anchorFns = nonCallbackEnclosingFunctions(anchor);
-  const candidateFns = nonCallbackEnclosingFunctions(candidate);
-  if (anchorFns.length === 0 && candidateFns.length === 0) return true;
-  if (anchorFns.length === 0 || candidateFns.length === 0) return false;
-  const anchorNearby = new Set(anchorFns.slice(0, 2));
-  return candidateFns.slice(0, 2).some((fn) => anchorNearby.has(fn));
+  const anchorChain = executionScopeChain(anchor);
+  const candidateChain = executionScopeChain(candidate);
+  const anchorOwner = anchorChain[0];
+  const candidateOwner = candidateChain[0];
+  if (anchorOwner === undefined && candidateOwner === undefined) return true;
+  if (anchorOwner === undefined || candidateOwner === undefined) return false;
+  if (anchorOwner === candidateOwner) return true;
+  return anchorChain[1] === candidateOwner || candidateChain[1] === anchorOwner;
 }
 
 function isMemberNamed(
@@ -220,8 +283,88 @@ function receiverIdentifierName(node: ESTree.CallExpression): string | undefined
 }
 
 interface SseDataCheckCandidate {
-  readonly node: ESTree.CallExpression;
+  readonly node: ESTree.Node;
+  readonly receiverNode: ESTree.CallExpression;
   readonly ambiguousDataPrefix: boolean;
+}
+
+function classifyPrefixEvidence(
+  node: ESTree.Node,
+  receiverNode: ESTree.CallExpression,
+  prefix: string,
+  sseDataChecks: Array<SseDataCheckCandidate>,
+  eventStreamTypeChecks: Array<ESTree.Node>,
+  ssePayloadEvidenceNodes: Array<ESTree.Node>,
+  dataUriEvidenceNodes: Array<ESTree.Node>,
+): void {
+  if (isSseDataPrefixString(prefix)) {
+    sseDataChecks.push({ node, receiverNode, ambiguousDataPrefix: prefix === "data:" });
+    return;
+  }
+  if (isEventStreamString(prefix)) {
+    eventStreamTypeChecks.push(node);
+    return;
+  }
+  if (SSE_MARKER_PREFIXES.has(prefix)) {
+    ssePayloadEvidenceNodes.push(node);
+    return;
+  }
+  const lowered = prefix.toLowerCase();
+  if (URI_SCHEME_PREFIXES.some((scheme) => lowered.startsWith(scheme))) {
+    dataUriEvidenceNodes.push(node);
+  }
+}
+
+function extractZeroIndexOfPrefix(
+  sourceCode: SourceCode,
+  expr: ESTree.Node,
+  otherSide: ESTree.Node,
+): Option.Option<{ readonly call: ESTree.CallExpression; readonly prefix: string }> {
+  const otherNum = resolveNumberValue(sourceCode, otherSide);
+  if (Option.isNone(otherNum) || otherNum.value !== 0) return Option.none();
+  const unwrapped = unwrapExpression(expr);
+  if (Option.isNone(unwrapped) || unwrapped.value.type !== "CallExpression") return Option.none();
+  const call = unwrapped.value;
+  const callee = unwrapExpression(call.callee);
+  if (Option.isNone(callee) || !isMemberNamed(sourceCode, callee.value, "indexOf")) {
+    return Option.none();
+  }
+  const firstArg = call.arguments[0];
+  if (firstArg === undefined) return Option.none();
+  const prefix = resolveStringValue(sourceCode, firstArg);
+  return Option.isSome(prefix) ? Option.some({ call, prefix: prefix.value }) : Option.none();
+}
+
+function extractZeroSlicePrefix(
+  sourceCode: SourceCode,
+  expr: ESTree.Node,
+  otherSide: ESTree.Node,
+): Option.Option<{ readonly call: ESTree.CallExpression; readonly prefix: string }> {
+  const prefix = resolveStringValue(sourceCode, otherSide);
+  if (Option.isNone(prefix)) return Option.none();
+  const unwrapped = unwrapExpression(expr);
+  if (Option.isNone(unwrapped) || unwrapped.value.type !== "CallExpression") return Option.none();
+  const call = unwrapped.value;
+  const callee = unwrapExpression(call.callee);
+  if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return Option.none();
+  const method = resolvePropertyName(sourceCode, callee.value.property);
+  if (
+    Option.isNone(method) ||
+    (method.value !== "slice" && method.value !== "substring" && method.value !== "substr")
+  ) {
+    return Option.none();
+  }
+  const start = resolveNumberValue(sourceCode, call.arguments[0]);
+  const end = resolveNumberValue(sourceCode, call.arguments[1]);
+  if (
+    Option.isSome(start) &&
+    start.value === 0 &&
+    Option.isSome(end) &&
+    end.value === prefix.value.length
+  ) {
+    return Option.some({ call, prefix: prefix.value });
+  }
+  return Option.none();
 }
 
 export default defineRule({
@@ -331,6 +474,26 @@ export default defineRule({
           ) {
             eventStreamTypeChecks.push(node);
           }
+          const prefixCheck = Option.orElse(
+            Option.orElse(extractZeroIndexOfPrefix(sourceCode, node.left, node.right), () =>
+              extractZeroIndexOfPrefix(sourceCode, node.right, node.left),
+            ),
+            () =>
+              Option.orElse(extractZeroSlicePrefix(sourceCode, node.left, node.right), () =>
+                extractZeroSlicePrefix(sourceCode, node.right, node.left),
+              ),
+          );
+          if (Option.isSome(prefixCheck)) {
+            classifyPrefixEvidence(
+              node,
+              prefixCheck.value.call,
+              prefixCheck.value.prefix,
+              sseDataChecks,
+              eventStreamTypeChecks,
+              ssePayloadEvidenceNodes,
+              dataUriEvidenceNodes,
+            );
+          }
           if (node.operator === "===" || node.operator === "==") {
             const value = Option.isSome(left)
               ? left.value
@@ -397,22 +560,15 @@ export default defineRule({
           if (method.value === "startsWith" && firstArg !== undefined) {
             const arg = resolveStringValue(sourceCode, firstArg);
             if (Option.isSome(arg)) {
-              if (isSseDataPrefixString(arg.value)) {
-                sseDataChecks.push({ node, ambiguousDataPrefix: arg.value === "data:" });
-                continue;
-              }
-              if (isEventStreamString(arg.value)) {
-                eventStreamTypeChecks.push(node);
-                continue;
-              }
-              if (SSE_MARKER_PREFIXES.has(arg.value)) {
-                ssePayloadEvidenceNodes.push(node);
-                continue;
-              }
-              const lowered = arg.value.toLowerCase();
-              if (URI_SCHEME_PREFIXES.some((prefix) => lowered.startsWith(prefix))) {
-                dataUriEvidenceNodes.push(node);
-              }
+              classifyPrefixEvidence(
+                node,
+                node,
+                arg.value,
+                sseDataChecks,
+                eventStreamTypeChecks,
+                ssePayloadEvidenceNodes,
+                dataUriEvidenceNodes,
+              );
             }
             continue;
           }
@@ -443,7 +599,7 @@ export default defineRule({
             const pattern = resolveRegexPatternValue(sourceCode, callee.value.object);
             if (Option.isSome(pattern)) {
               if (isSseDataLineRegex(pattern.value)) {
-                sseDataChecks.push({ node, ambiguousDataPrefix: false });
+                sseDataChecks.push({ node, receiverNode: node, ambiguousDataPrefix: false });
                 continue;
               }
               if (DATA_URI_REGEX_HINT.test(pattern.value)) {
@@ -462,7 +618,7 @@ export default defineRule({
             const pattern = resolveRegexPatternValue(sourceCode, firstArg);
             if (Option.isSome(pattern)) {
               if (isSseDataLineRegex(pattern.value)) {
-                sseDataChecks.push({ node, ambiguousDataPrefix: false });
+                sseDataChecks.push({ node, receiverNode: node, ambiguousDataPrefix: false });
                 continue;
               }
               if (DATA_URI_REGEX_HINT.test(pattern.value)) {
@@ -501,7 +657,7 @@ export default defineRule({
               isScopeAdjacent(check.node, evidence),
             );
             if (!hasStrongSseEvidence) {
-              const receiverName = receiverIdentifierName(check.node);
+              const receiverName = receiverIdentifierName(check.receiverNode);
               const looksLikeUriReceiver =
                 receiverName !== undefined && URI_RECEIVER_NAME_PATTERN.test(receiverName);
               const hasUriEvidence =

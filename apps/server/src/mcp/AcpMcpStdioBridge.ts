@@ -291,14 +291,15 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         });
         sessionId = response.headers.get("mcp-session-id") ?? sessionId;
         if (!response.ok) {
+          yield* discardResponseBody(response);
           if (clientRequestId !== undefined) {
-            terminalReplyWritten = true;
             yield* respondWithError(
               clientRequestId,
               `T3.CodeShip MCP endpoint responded with HTTP ${response.status}.`,
             );
+            terminalReplyWritten = true;
           }
-          return yield* discardResponseBody(response);
+          return;
         }
         if (clientRequestId !== undefined) {
           const reply = yield* decodeWebMcpExchange(response, {
@@ -309,8 +310,8 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           if (envelope.method === "initialize" && reply.error === undefined) {
             protocolVersion = protocolVersionOf(reply) ?? protocolVersion;
           }
-          terminalReplyWritten = true;
           yield* writeMessage(reply);
+          terminalReplyWritten = true;
         } else {
           yield* Stream.runForEach(
             responsePayloads(response, bridgeError, { maxTotalBytes: options.maxResponseBytes }),
@@ -320,11 +321,16 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       }).pipe(
         Effect.catchCause((cause) => {
           if (terminalReplyWritten || clientRequestId === undefined) return Effect.void;
-          terminalReplyWritten = true;
           const error = Cause.squash(cause);
           return respondWithError(
             clientRequestId,
             `T3.CodeShip MCP bridge request failed: ${error instanceof Error ? error.message : String(error)}`,
+          ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                terminalReplyWritten = true;
+              }),
+            ),
           );
         }),
       );
