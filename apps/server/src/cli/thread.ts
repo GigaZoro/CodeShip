@@ -34,6 +34,8 @@ import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
+  WorktreeReleaseHeldError,
+  WorktreeReleaseRefusedError,
   listWorktreeBackups,
   queueWorktreeRelease,
   readWorktreeReleaseQueueHealth,
@@ -158,6 +160,8 @@ const ThreadCliError = Schema.Union([
   ThreadProjectNotFoundError,
   ThreadNeedsInputError,
   ThreadRunEndedError,
+  WorktreeReleaseRefusedError,
+  WorktreeReleaseHeldError,
 ]);
 const isThreadCliError = Schema.is(ThreadCliError);
 
@@ -1139,13 +1143,16 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
     ),
     Flag.withDefault(false),
   ),
+  json: jsonFlag,
 }).pipe(
   Command.withDescription(
     "Hand a disposable checkout to this server after its external owners and claims have released it. Queues removal after this run finishes.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
-      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel);
+      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+        quietLogs: flags.json,
+      });
       const request = yield* queueWorktreeRelease({
         stateDir: config.stateDir,
         dbPath: config.dbPath,
@@ -1155,13 +1162,72 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
         durableRef: flags.durableRef,
         alsoDurable: flags.alsoDurable,
         saveIgnored: flags.saveIgnored,
-      }).pipe(Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))));
+        preflight: true,
+      }).pipe(
+        Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))),
+        Effect.tapError((error) =>
+          flags.json && error._tag === "WorktreeReleaseRefusedError"
+            ? printJson({
+                status: "refused",
+                queued: false,
+                removed: false,
+                holds: error.holds,
+              })
+            : Effect.void,
+        ),
+      );
+      if (request.holds.length > 0) {
+        if (flags.json) {
+          yield* printJson({
+            status: "held",
+            queued: true,
+            removed: false,
+            file: request.file,
+            savedFiles: request.savedFiles ?? null,
+            savedAllocatedBytes: request.savedAllocatedBytes,
+            holds: request.holds,
+            waits: request.waits,
+          });
+        } else if (request.savedFiles) {
+          yield* Console.log(
+            `Preserved ignored files in ${request.savedFiles} (${request.savedAllocatedBytes} allocated bytes).`,
+          );
+        }
+        return yield* new WorktreeReleaseHeldError({
+          file: request.file,
+          holds: request.holds,
+          waits: request.waits,
+          ...(request.savedFiles
+            ? {
+                savedFiles: request.savedFiles,
+                savedAllocatedBytes: request.savedAllocatedBytes,
+              }
+            : {}),
+        });
+      }
+      if (flags.json) {
+        return yield* printJson({
+          status: "accepted",
+          queued: true,
+          removed: false,
+          file: request.file,
+          savedFiles: request.savedFiles ?? null,
+          savedAllocatedBytes: request.savedAllocatedBytes,
+          holds: [],
+          waits: request.waits,
+        });
+      }
       if (request.savedFiles)
         yield* Console.log(
           `Preserved ignored files in ${request.savedFiles} (${request.savedAllocatedBytes} allocated bytes).`,
         );
-      yield* Console.log(`Queued worktree release in ${request.file}`);
-    }),
+      yield* Console.log(
+        `Queued worktree release in ${request.file} (accepted for cleanup sweep; not yet removed).`,
+      );
+      for (const wait of request.waits) {
+        yield* Console.log(`Note [${wait.code}]: ${wait.reason}`);
+      }
+    }).pipe(reportThreadErrors),
   ),
 );
 

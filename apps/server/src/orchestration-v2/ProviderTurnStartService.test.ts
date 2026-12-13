@@ -2712,8 +2712,11 @@ effectIt.live.each([
         // Both refs exist. An old projection cannot authorize the differently named checkout.
         const hold = yield* Effect.flip(queueRelease);
         expect(hold).toMatchObject({
-          detail: "Only the root of the exact checkout family can release its current run.",
+          _tag: "WorktreeReleaseRefusedError",
         });
+        expect(hold.message).toContain(
+          `switch the checkout to ${plainBranch} at the same commit, then queue again`,
+        );
         expect(yield* getWorkspaceInDatabase(dbPath, worktreePath)).toBeNull();
         const update = yield* decodeCommand({
           type: "thread.metadata.update",

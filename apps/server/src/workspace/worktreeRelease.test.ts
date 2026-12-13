@@ -797,6 +797,20 @@ it.live("retains unknown ignored build files without relinking installed depende
       yield* Effect.promise(() => changeAcl("-a"));
     }
     expect(yield* releaseHold(request, project)).toBeNull();
+    const gcLog = path.join(admin, "gc.log");
+    yield* fs.writeFileString(
+      gcLog,
+      "warning: There are too many unreachable loose objects; run 'git prune' to remove them.\n",
+    );
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* fs.remove(gcLog);
+    yield* fs.makeDirectory(gcLog);
+    expect(yield* releaseHold(request, project)).toBe("worktree metadata exceeds inspection limit");
+    yield* fs.remove(gcLog, { recursive: true });
+    const fetchHead = path.join(admin, "FETCH_HEAD");
+    yield* fs.writeFileString(fetchHead, `${"b".repeat(40)}\t\tbranch 'missing' of origin\n`);
+    expect(yield* releaseHold(request, project)).toBe("FETCH_HEAD references 1 missing Git object");
+    yield* fs.remove(fetchHead);
     const editMessage = path.join(admin, "COMMIT_EDITMSG");
     yield* fs.writeFileString(editMessage, "\0".repeat(95));
     expect(yield* releaseHold(request, project)).toBeNull();

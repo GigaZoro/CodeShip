@@ -5,7 +5,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AuthSessionId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { GitCommandError } from "@t3tools/contracts/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -16,6 +15,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Runtime from "effect/Runtime";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
@@ -29,7 +29,11 @@ import {
   persistServerRuntimeState,
 } from "../serverRuntimeState.ts";
 import { initRepoWithCommit, layerTest, makeTmpDir } from "../vcs/GitVcsDriverCore.testkit.ts";
+import { setupProofName } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import {
+  WORKTREE_RELEASE_EXIT_CODES,
+  WorktreeReleaseHeldError,
+  WorktreeReleaseRefusedError,
   decodeReleaseRequest,
   releasePath,
   worktreeReleaseName,
@@ -294,6 +298,7 @@ const releaseCliLayer = Layer.mergeAll(
   layerTest,
   NetService.layer,
   ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+  TestConsole.layer,
 );
 
 const releaseCliFixture = Effect.gen(function* () {
@@ -319,24 +324,40 @@ const releaseCliFixture = Effect.gen(function* () {
     CREATE TABLE orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
     CREATE TABLE orchestration_v2_projection_runs (
-      thread_id TEXT, run_id TEXT, ordinal INTEGER);
+      thread_id TEXT, run_id TEXT, ordinal INTEGER, status TEXT);
   `);
-  const bind = (id: string, spelling: string, parentId: string | null = null, archived = false) => {
+  const bind = (
+    id: string,
+    spelling: string,
+    parentId: string | null = null,
+    archived = false,
+    options?: {
+      readonly branch?: string;
+      readonly runId?: string;
+      readonly status?: string | null;
+    },
+  ) => {
     const lineage = {
       rootThreadId: parentId ?? id,
       parentThreadId: parentId,
       relationshipToParent: parentId === null ? null : "subagent",
     };
+    const runId = options?.runId ?? id + "-run";
     db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?, 'project', ?, NULL)").run(
       id,
       JSON.stringify({
-        branch: "finished",
+        branch: options?.branch ?? "finished",
         lineage,
         archivedAt: archived ? "2026-01-01T00:00:00Z" : null,
         worktreePath: spelling,
+        ...(options?.status !== undefined ? { status: options.status, latestRunId: runId } : {}),
       }),
     );
-    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?, ?, 1)").run(id, id + "-run");
+    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?, ?, 1, ?)").run(
+      id,
+      runId,
+      options?.status ?? null,
+    );
   };
   const release = (id: string, spelling: string, ...flags: string[]) =>
     Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -362,7 +383,19 @@ const releaseCliFixture = Effect.gen(function* () {
     if (!row?.requestJson) return yield* Effect.die("missing SQLite worktree release record");
     return yield* decodeReleaseRequest(row.requestJson);
   });
-  return { temp, checkout, db, dbPath, bind, release, durableRef, requestFile, request };
+  return {
+    temp,
+    repo,
+    checkout,
+    baseDir,
+    db,
+    dbPath,
+    bind,
+    release,
+    durableRef,
+    requestFile,
+    request,
+  };
 });
 
 it.live("release-worktree queues an ordinary request when --save-ignored is omitted", () =>
@@ -393,12 +426,15 @@ it.live("release-worktree binds every owner across aliased checkout parents", ()
     const childCheckout = path.join(otherAlias, path.basename(checkout));
     const issue = (id: string, spelling = checkout) => release(id, spelling, "--no-save-ignored");
 
-    assert.instanceOf(yield* Effect.flip(issue("root")), GitCommandError);
+    assert.instanceOf(yield* Effect.flip(issue("root")), WorktreeReleaseRefusedError);
     assert.isFalse(yield* fs.exists(requestFile));
     assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
     bind("root", ownerCheckout, null);
     bind("child", childCheckout, "root", true);
-    assert.instanceOf(yield* Effect.flip(issue("child", childCheckout)), GitCommandError);
+    assert.instanceOf(
+      yield* Effect.flip(issue("child", childCheckout)),
+      WorktreeReleaseRefusedError,
+    );
     assert.isFalse(yield* fs.exists(requestFile));
     assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
     const staleParent = path.join(temp, "former-worktree-parent");
@@ -413,16 +449,279 @@ it.live("release-worktree binds every owner across aliased checkout parents", ()
     assert.strictEqual(approved.worktreePath, checkout);
 
     bind("unrelated", checkout, null);
-    assert.instanceOf(yield* Effect.flip(issue("root")), GitCommandError);
+    assert.instanceOf(yield* Effect.flip(issue("root")), WorktreeReleaseRefusedError);
     assert.deepStrictEqual(yield* request, approved);
     db.exec(
       "UPDATE orchestration_v2_projection_threads SET deleted_at='closed' WHERE thread_id IN ('child','unrelated')",
     );
-    assert.instanceOf(yield* Effect.flip(issue("unrelated")), GitCommandError);
+    assert.instanceOf(yield* Effect.flip(issue("unrelated")), WorktreeReleaseRefusedError);
     assert.deepStrictEqual(yield* request, approved);
     yield* issue("root", ownerCheckout);
     assert.isUndefined((yield* request).family);
   }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree refuses mismatched branch, detached HEAD, path, run, or ended-incomplete run and allows active runs with a note",
+  () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { temp, checkout, baseDir, db, dbPath, bind, release, durableRef, request } =
+        yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+
+      yield* git(checkout, ["switch", "-c", "renamed"]);
+      const wrongBranch = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(wrongBranch, WorktreeReleaseRefusedError);
+      assert.strictEqual(wrongBranch[Runtime.errorExitCode], WORKTREE_RELEASE_EXIT_CODES.REFUSED);
+      assert.include(
+        wrongBranch.message,
+        "switch the checkout to finished at the same commit, then queue again",
+      );
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      yield* git(checkout, ["switch", "--detach", "HEAD"]);
+      const detached = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(detached, WorktreeReleaseRefusedError);
+      assert.include(
+        detached.message,
+        "switch the checkout to finished at the same commit, then queue again",
+      );
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      yield* git(checkout, ["switch", "finished"]);
+      yield* git(checkout, ["branch", "-D", "renamed"]);
+
+      const wrongRun = yield* Effect.flip(
+        Command.runWith(threadCommand, { version: "0.0.0" })([
+          "release-worktree",
+          "owner",
+          "--run",
+          "stale-run",
+          "--worktree",
+          checkout,
+          "--durable-ref",
+          durableRef,
+          "--base-dir",
+          baseDir,
+        ]),
+      );
+      assert.instanceOf(wrongRun, WorktreeReleaseRefusedError);
+      assert.include(wrongRun.message, "run_mismatch");
+      assert.include(wrongRun.message, "--run owner-run");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      const otherPath = path.join(temp, "other-checkout");
+      bind("other-owner", otherPath, null, false, { branch: "finished", status: "completed" });
+      const wrongPath = yield* Effect.flip(release("other-owner", checkout));
+      assert.instanceOf(wrongPath, WorktreeReleaseRefusedError);
+      assert.include(wrongPath.message, "worktree_path_mismatch");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      for (const endedStatus of ["failed", "cancelled", "interrupted"] as const) {
+        db.prepare(
+          "UPDATE orchestration_v2_projection_runs SET status = ? WHERE thread_id = 'owner'",
+        ).run(endedStatus);
+        const ended = yield* Effect.flip(release("owner", checkout));
+        assert.instanceOf(ended, WorktreeReleaseRefusedError);
+        assert.include(ended.message, "run_ended_incomplete");
+        assert.include(ended.message, endedStatus);
+        assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+      }
+
+      db.prepare(
+        "UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE thread_id = 'owner'",
+      ).run();
+      yield* release("owner", checkout, "--json");
+      const lines = yield* TestConsole.logLines;
+      const payload = JSON.parse(String(lines.at(-1))) as {
+        readonly status: string;
+        readonly queued: boolean;
+        readonly removed: boolean;
+        readonly waits: ReadonlyArray<{ readonly code: string }>;
+      };
+      assert.strictEqual(payload.status, "accepted");
+      assert.strictEqual(payload.queued, true);
+      assert.strictEqual(payload.removed, false);
+      assert.deepStrictEqual(
+        payload.waits.map((entry) => entry.code),
+        ["run_still_active"],
+      );
+      assert.strictEqual((yield* request).threadId, "owner");
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree refuses releaseHold issues, self-branch --also-durable-ref, and FETCH_HEAD issues, while accepting gc.log",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { repo, checkout, dbPath, bind, release, request } = yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+      const admin = (yield* gitOutput(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+
+      const selfAnchor = yield* Effect.flip(
+        release("owner", checkout, "--also-durable-ref", "refs/heads/finished"),
+      );
+      assert.instanceOf(selfAnchor, WorktreeReleaseRefusedError);
+      assert.include(selfAnchor.message, "durable_ref_is_worktree_branch");
+      assert.include(selfAnchor.message, "refs/archive/finished");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      const unknownMeta = path.join(admin, "owner-notes.txt");
+      yield* fs.writeFileString(unknownMeta, "keep me");
+      const metaRefusal = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(metaRefusal, WorktreeReleaseRefusedError);
+      assert.include(metaRefusal.message, "unknown_admin_metadata");
+      assert.include(metaRefusal.message, "owner-notes.txt");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+      yield* fs.remove(unknownMeta);
+
+      // Build an unpreserved commit on a side branch and pair it with a missing SHA in FETCH_HEAD.
+      yield* git(repo, ["checkout", "-b", "fetched-side"]);
+      yield* git(repo, [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "secret-commit-body-must-not-leak",
+      ]);
+      const sideCommit = (yield* gitOutput(repo, ["rev-parse", "HEAD"])).trim();
+      const missingSha = "a".repeat(40);
+      const fetchHead = path.join(admin, "FETCH_HEAD");
+      yield* fs.writeFileString(
+        fetchHead,
+        `${missingSha}\t\tbranch 'missing' of https://token:secret@example.invalid/repo\n${sideCommit}\t\tbranch 'fetched-side' of https://token:secret@example.invalid/repo\n`,
+      );
+      const fetchRefusal = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(fetchRefusal, WorktreeReleaseRefusedError);
+      assert.deepStrictEqual(
+        fetchRefusal.holds.map((hold) => ({ code: hold.code, count: hold.count })),
+        [
+          { code: "fetch_head_missing_objects", count: 1 },
+          { code: "fetch_head_outside_durable_ref", count: 1 },
+        ],
+      );
+      assert.notInclude(fetchRefusal.message, "secret-commit-body-must-not-leak");
+      assert.notInclude(fetchRefusal.message, "token:secret");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+      yield* fs.remove(fetchHead);
+
+      yield* fs.writeFileString(
+        path.join(admin, "gc.log"),
+        "warning: There are too many unreachable loose objects; run 'git prune' to remove them.\n",
+      );
+      yield* release("owner", checkout);
+      assert.strictEqual((yield* request).threadId, "owner");
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree exits with code 2 for a stale setup proof and lists all cheap holds together on refusal",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { repo, checkout, baseDir, dbPath, bind, release, durableRef } =
+        yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+      yield* fs.writeFileString(path.join(repo, ".gitignore"), "node_modules/\n.t3/\n");
+      yield* git(repo, ["add", ".gitignore"]);
+      yield* git(repo, [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "ignore setup",
+      ]);
+      yield* git(checkout, ["merge", "--ff-only", "HEAD"]);
+      yield* git(checkout, ["reset", "--hard", durableRef]);
+
+      const admin = (yield* gitOutput(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+      yield* fs.makeDirectory(path.join(checkout, "node_modules"), { recursive: true });
+      yield* fs.writeFileString(path.join(checkout, "node_modules", "installed.js"), "pkg");
+      yield* fs.makeDirectory(path.join(checkout, ".t3"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(checkout, ".t3", "setup-done"),
+        "1a2b3c4d-1234-4567-8910-1a2b3c4d5e6f\n",
+      );
+      // Stale setup proof: checkout identity does not match the worktree's .git file.
+      yield* fs.writeFileString(
+        path.join(admin, setupProofName),
+        JSON.stringify({
+          root: repo,
+          checkout: "v2/999999/1/1/1/1",
+          head: (yield* gitOutput(checkout, ["rev-parse", "HEAD"])).trim(),
+          marker: "1a2b3c4d-1234-4567-8910-1a2b3c4d5e6f\n",
+          modules: { node_modules: "0".repeat(64) },
+          links: [],
+        }),
+        { mode: 0o600 },
+      );
+
+      // Multiple cheap holds at once -> refused (exit 1, not queued), listing every hold together.
+      yield* git(checkout, ["switch", "-c", "wrong-branch"]);
+      const unknownMeta = path.join(admin, "leftover.tmp");
+      yield* fs.writeFileString(unknownMeta, "extra");
+      const combined = yield* Effect.flip(
+        Command.runWith(threadCommand, { version: "0.0.0" })([
+          "release-worktree",
+          "owner",
+          "--run",
+          "wrong-run",
+          "--worktree",
+          checkout,
+          "--durable-ref",
+          durableRef,
+          "--base-dir",
+          baseDir,
+        ]),
+      );
+      assert.instanceOf(combined, WorktreeReleaseRefusedError);
+      assert.strictEqual(combined[Runtime.errorExitCode], WORKTREE_RELEASE_EXIT_CODES.REFUSED);
+      const combinedCodes = new Set(combined.holds.map((hold) => hold.code));
+      assert.isTrue(combinedCodes.has("branch_mismatch"));
+      assert.isTrue(combinedCodes.has("run_mismatch"));
+      assert.isTrue(combinedCodes.has("unknown_admin_metadata"));
+      assert.isTrue(combinedCodes.has("stale_setup_proof"));
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      // Clear the hard refusals, leaving only the stale setup proof -> queued with exit code 2.
+      yield* fs.remove(unknownMeta);
+      yield* git(checkout, ["switch", "finished"]);
+      yield* git(checkout, ["branch", "-D", "wrong-branch"]);
+      const held = yield* Effect.flip(release("owner", checkout, "--json"));
+      assert.instanceOf(held, WorktreeReleaseHeldError);
+      assert.strictEqual(held[Runtime.errorExitCode], WORKTREE_RELEASE_EXIT_CODES.QUEUED_HELD);
+      assert.deepStrictEqual(
+        held.holds.map((entry) => entry.code),
+        ["stale_setup_proof"],
+      );
+      assert.include(held.message, "Unrecognized setup proof");
+      const row = yield* getWorkspaceInDatabase(dbPath, checkout);
+      assert.strictEqual(row?.releaseStage, "queued");
+      assert.include(row?.holdReason ?? "", "Unrecognized setup proof");
+      const jsonLines = yield* TestConsole.logLines;
+      const heldJson = JSON.parse(String(jsonLines.at(-1))) as {
+        readonly status: string;
+        readonly queued: boolean;
+        readonly removed: boolean;
+        readonly holds: ReadonlyArray<{ readonly code: string }>;
+      };
+      assert.strictEqual(heldJson.status, "held");
+      assert.strictEqual(heldJson.queued, true);
+      assert.strictEqual(heldJson.removed, false);
+      assert.deepStrictEqual(
+        heldJson.holds.map((entry) => entry.code),
+        ["stale_setup_proof"],
+      );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
 /** Answers each tool call with the next scripted response for that tool. */
@@ -894,6 +1193,11 @@ const git = Effect.fn("test.git")(function* (cwd: string, args: ReadonlyArray<st
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const exitCode = yield* spawner.exitCode(ChildProcess.make("git", args, { cwd }));
   assert.strictEqual(Number(exitCode), 0, `git ${args.join(" ")}`);
+});
+
+const gitOutput = Effect.fn("test.gitOutput")(function* (cwd: string, args: ReadonlyArray<string>) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  return yield* spawner.string(ChildProcess.make("git", args, { cwd }));
 });
 
 const commitAll = (cwd: string) =>

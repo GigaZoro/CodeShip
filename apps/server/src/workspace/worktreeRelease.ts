@@ -21,6 +21,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 import { STATE_DB_FILENAME, WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
 import { existingWorkspacePath, resolveWorkspacePath } from "./workspaceLease.ts";
@@ -209,6 +210,76 @@ export const listWorktreeBackups = Effect.fn("WorktreeRelease.listBackups")(func
   }
   return entries;
 });
+
+export const WORKTREE_RELEASE_EXIT_CODES = {
+  QUEUED: 0,
+  REFUSED: 1,
+  QUEUED_HELD: 2,
+} as const;
+
+const WorktreeReleaseHoldSeverity = Schema.Literals(["refuse", "held", "wait"]);
+
+export const WorktreeReleaseHoldItem = Schema.Struct({
+  code: Schema.String,
+  severity: WorktreeReleaseHoldSeverity,
+  reason: Schema.String,
+  fix: Schema.optional(Schema.String),
+  count: Schema.optional(Schema.Int),
+});
+export type WorktreeReleaseHoldItem = typeof WorktreeReleaseHoldItem.Type;
+
+const formatReleaseHolds = (holds: ReadonlyArray<WorktreeReleaseHoldItem>) =>
+  holds
+    .map((hold) =>
+      hold.fix
+        ? `- [${hold.code}] ${hold.reason}\n  Fix: ${hold.fix}`
+        : `- [${hold.code}] ${hold.reason}`,
+    )
+    .join("\n");
+
+const formatReleaseErrorBody = (prefix: string, holds: ReadonlyArray<WorktreeReleaseHoldItem>) => {
+  if (holds.length === 1) {
+    const [only] = holds;
+    return only!.fix
+      ? `${prefix}: [${only!.code}] ${only!.reason}\n  Fix: ${only!.fix}`
+      : `${prefix}: [${only!.code}] ${only!.reason}`;
+  }
+  return `${prefix} (${holds.length} issues):\n${formatReleaseHolds(holds)}`;
+};
+
+export class WorktreeReleaseRefusedError extends Schema.TaggedError<WorktreeReleaseRefusedError>()(
+  "WorktreeReleaseRefusedError",
+  { holds: Schema.Array(WorktreeReleaseHoldItem) },
+) {
+  override readonly [Runtime.errorReported] = false;
+  override readonly [Runtime.errorExitCode] = WORKTREE_RELEASE_EXIT_CODES.REFUSED;
+
+  override get message(): string {
+    return formatReleaseErrorBody("Refused worktree release (not queued)", this.holds);
+  }
+}
+
+export class WorktreeReleaseHeldError extends Schema.TaggedError<WorktreeReleaseHeldError>()(
+  "WorktreeReleaseHeldError",
+  {
+    file: Schema.String,
+    holds: Schema.Array(WorktreeReleaseHoldItem),
+    waits: Schema.Array(WorktreeReleaseHoldItem),
+    savedFiles: Schema.optional(Schema.String),
+    savedAllocatedBytes: Schema.optional(Schema.Number),
+  },
+) {
+  override readonly [Runtime.errorReported] = false;
+  override readonly [Runtime.errorExitCode] = WORKTREE_RELEASE_EXIT_CODES.QUEUED_HELD;
+
+  override get message(): string {
+    const notes =
+      this.waits.length === 0
+        ? ""
+        : `\n${this.waits.map((wait) => `Note [${wait.code}]: ${wait.reason}`).join("\n")}`;
+    return `${formatReleaseErrorBody(`Queued worktree release in ${this.file}, but the sweep will hold it (not yet removed)`, this.holds)}${notes}`;
+  }
+}
 
 export class WorktreeReleaseIoError extends Schema.TaggedError<WorktreeReleaseIoError>()(
   "WorktreeReleaseIoError",
@@ -420,12 +491,17 @@ export const checkoutActivityFloor = (identity: string) => {
       );
 };
 
-const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
+const readGitWithStatus = Effect.fn("WorktreeRelease.readGitWithStatus")(function* (
   cwd: string,
   args: string[],
-  options: { readonly maxOutputBytes?: number; readonly stdin?: string } = {},
+  options: {
+    readonly maxOutputBytes?: number;
+    readonly stdin?: string;
+    readonly allowedExitCodes?: ReadonlyArray<number>;
+  } = {},
 ) {
   const git = yield* GitVcsDriver.GitVcsDriver;
+  const allowNonZeroExit = (options.allowedExitCodes?.length ?? 0) > 0;
   const result = yield* git.execute({
     operation: "WorktreeRelease.inspect",
     cwd,
@@ -439,10 +515,13 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
       ...args,
     ],
     maxOutputBytes: options.maxOutputBytes ?? 4 * 1024 * 1024,
+    ...(allowNonZeroExit ? { allowNonZeroExit: true } : {}),
     ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
   });
   const stderr = result.stderr.trim();
-  if (result.stdoutTruncated || result.stderrTruncated || stderr !== "") {
+  const exitAllowed =
+    result.exitCode === 0 || (options.allowedExitCodes?.includes(result.exitCode) ?? false);
+  if (result.stdoutTruncated || result.stderrTruncated || stderr !== "" || !exitAllowed) {
     const gitLines = gitErrorLines(stderr);
     return yield* new GitCommandError({
       operation: "WorktreeRelease.inspect",
@@ -453,7 +532,15 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
       ...(gitLines === "" ? {} : { diagnostics: `Git said: ${gitLines}` }),
     });
   }
-  return result.stdout;
+  return result;
+});
+
+const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
+  cwd: string,
+  args: string[],
+  options: { readonly maxOutputBytes?: number; readonly stdin?: string } = {},
+) {
+  return (yield* readGitWithStatus(cwd, args, options)).stdout;
 });
 
 const trackedIndex = (cwd: string) =>
@@ -1119,77 +1206,221 @@ const decodeReleaseMemberLineage = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadLineage),
 );
 
-const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
+const ACTIVE_RUN_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+const ENDED_INCOMPLETE_RUN_STATUSES = new Set([
+  "failed",
+  "cancelled",
+  "interrupted",
+  "rolled_back",
+]);
+const DURABLE_REF_PATTERN = /^refs\/(?:heads|remotes|archive)\//;
+const ADMIN_METADATA_MAX_BYTES = 4 * 1024 * 1024;
+const MAX_HISTORY_TIPS = 256;
+
+interface ObservedThreadPayload {
+  readonly branch?: unknown;
+  readonly worktreePath?: unknown;
+  readonly status?: unknown;
+  readonly activeRunId?: unknown;
+  readonly latestRunId?: unknown;
+  readonly settledOverride?: unknown;
+  readonly settledReason?: unknown;
+  readonly unsettledAt?: unknown;
+  readonly latestRunRequestedAt?: unknown;
+  readonly delegatedFrom?: unknown;
+  readonly pinnedAt?: unknown;
+}
+
+const parseThreadPayload = (raw: unknown): ObservedThreadPayload => {
+  if (typeof raw !== "string") return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null ? (parsed as ObservedThreadPayload) : {};
+  } catch {
+    return {};
+  }
+};
+
+const readBranchState = Effect.fn("WorktreeRelease.readBranchState")(function* (cwd: string) {
+  const headResult = yield* readGitWithStatus(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"], {
+    allowedExitCodes: [1],
+  });
+  const head = headResult.exitCode === 0 ? headResult.stdout.trim() : null;
+  const directRef = yield* readGitWithStatus(
+    cwd,
+    ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
+    {
+      allowedExitCodes: [1],
+    },
+  );
+  if (directRef.exitCode !== 0) {
+    return {
+      head: head && oid.test(head) ? head : null,
+      branch: null as string | null,
+      branchRef: null as string | null,
+      detached: true,
+      symbolicAlias: false,
+    };
+  }
+  const direct = gitOutputLine(directRef.stdout);
+  const resolvedRef = gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "--quiet", "HEAD"]));
+  const symbolicAlias = direct !== resolvedRef;
+  const branch =
+    !symbolicAlias && direct.startsWith("refs/heads/") ? direct.slice("refs/heads/".length) : null;
+  return {
+    head: head && oid.test(head) ? head : null,
+    branch,
+    branchRef: direct,
+    detached: false,
+    symbolicAlias,
+  };
+});
+
+const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function* (
   database: string,
   cwd: string,
   threadId: string,
   runId: string,
-  branch: string,
+  branch: string | null,
 ) {
-  const hold = (detail: string) =>
-    new GitCommandError({
-      operation: "WorktreeRelease.observeFamily",
-      command: "release-worktree",
-      cwd,
-      detail,
+  const holds: Array<WorktreeReleaseHoldItem> = [];
+  const waits: Array<WorktreeReleaseHoldItem> = [];
+  const fs = yield* FileSystem.FileSystem;
+  if (!(yield* fs.exists(database))) {
+    holds.push({
+      code: "server_database_missing",
+      severity: "refuse",
+      reason: "No T3.CodeShip server database was found for this --base-dir.",
+      fix: "Pass the --base-dir (or T3CODE_HOME) of the server that owns this checkout.",
     });
-  const { rows, nativeSubagents } = yield* Effect.acquireUseRelease(
+    return { family: undefined, projectRoot: null as string | null, holds, waits };
+  }
+  const observed = yield* Effect.acquireUseRelease(
     Effect.try({
-      try: () => new NodeSqlite.DatabaseSync(database, { readOnly: true }),
+      try: () => {
+        const db = new NodeSqlite.DatabaseSync(database, { readOnly: true });
+        db.exec("PRAGMA busy_timeout = 5000;");
+        return db;
+      },
       catch: releaseIoError("open database", database),
     }),
     (db) =>
       Effect.gen(function* () {
-        const paths = yield* Effect.try({
+        const metadata = yield* Effect.try({
           try: () => {
             db.exec("BEGIN");
-            return db
-              .prepare(`
-          SELECT DISTINCT json_extract(payload_json, '$.worktreePath') AS storedPath
-          FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND storedPath IS NOT NULL
-        `)
-              .all();
+            const tables = new Set(
+              (
+                db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+                  readonly name: string;
+                }>
+              ).map((entry) => entry.name),
+            );
+            const runColumns = tables.has("orchestration_v2_projection_runs")
+              ? (
+                  db.prepare("PRAGMA table_info(orchestration_v2_projection_runs)").all() as Array<{
+                    readonly name: string;
+                  }>
+                ).map((column) => column.name)
+              : [];
+            return {
+              hasThreadsTable: tables.has("orchestration_v2_projection_threads"),
+              hasRunsTable: tables.has("orchestration_v2_projection_runs"),
+              hasRunStatus: runColumns.includes("status"),
+              hasSubagentsTable: tables.has("orchestration_v2_projection_subagents"),
+              hasProjectsTable: tables.has("projection_projects"),
+            };
           },
+          catch: releaseIoError("inspect database schema", database),
+        });
+        if (!metadata.hasThreadsTable || !metadata.hasRunsTable) {
+          return {
+            schemaMissing: true as const,
+            requestedThread: null,
+            rows: [] as Array<Record<string, unknown>>,
+            nativeSubagents: new Map<string, ReadonlyArray<Record<string, unknown>>>(),
+            projectRoot: null as string | null,
+            aliasIssue: null as string | null,
+          };
+        }
+        const latestRunStatusSql = metadata.hasRunStatus
+          ? `, (SELECT status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
+               ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runStatus`
+          : "";
+        const requestedThread = yield* Effect.try({
+          try: () =>
+            (db
+              .prepare(`
+                SELECT t.thread_id AS threadId, t.project_id AS projectId, t.deleted_at AS deletedAt,
+                  t.payload_json AS payloadJson,
+                  (SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
+                   ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runId
+                  ${latestRunStatusSql}
+                FROM orchestration_v2_projection_threads t
+                WHERE t.thread_id = ?
+              `)
+              .get(threadId) as Record<string, unknown> | undefined) ?? null,
+          catch: releaseIoError("read requested thread", database),
+        });
+        const paths = yield* Effect.try({
+          try: () =>
+            db
+              .prepare(`
+                SELECT DISTINCT json_extract(payload_json, '$.worktreePath') AS storedPath
+                FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND storedPath IS NOT NULL
+              `)
+              .all(),
           catch: releaseIoError("read worktree paths", database),
         });
         const matches = yield* Effect.forEach(
           paths,
           ({ storedPath }) =>
             Effect.gen(function* () {
-              if (typeof storedPath !== "string" || !NodePath.isAbsolute(storedPath))
-                return yield* hold("Cannot verify a saved checkout path.");
-              if (storedPath === cwd) return storedPath;
-              if ((yield* observedCheckoutPath(storedPath)) !== cwd) return null;
-              if ((yield* releaseReceiptPath(storedPath)) !== cwd)
-                return yield* hold("A thread points to an alias of the checkout directory itself.");
-              return storedPath;
+              if (typeof storedPath !== "string" || !NodePath.isAbsolute(storedPath)) {
+                return { storedPath: null, aliasIssue: "Cannot verify a saved checkout path." };
+              }
+              if (storedPath === cwd) return { storedPath, aliasIssue: null };
+              if ((yield* observedCheckoutPath(storedPath)) !== cwd)
+                return { storedPath: null, aliasIssue: null };
+              if ((yield* releaseReceiptPath(storedPath)) !== cwd) {
+                return {
+                  storedPath: null,
+                  aliasIssue: "A thread points to an alias of the checkout directory itself.",
+                };
+              }
+              return { storedPath, aliasIssue: null };
             }),
           { concurrency: 16 },
         );
+        const aliasIssue = matches.find((entry) => entry.aliasIssue !== null)?.aliasIssue ?? null;
         const matchingPaths = yield* encodeCheckoutPaths(
-          matches.filter((spelling) => spelling !== null),
+          matches
+            .map((entry) => entry.storedPath)
+            .filter((spelling): spelling is string => spelling !== null),
         );
         const rows = yield* Effect.try({
           try: () =>
             db
               .prepare(`
-        SELECT t.thread_id AS threadId, t.project_id AS projectId,
-          json_extract(t.payload_json, '$.lineage') AS lineage,
-          json_extract(t.payload_json, '$.branch') AS branch,
-          (SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
-           ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runId
-        FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL
-          AND json_extract(t.payload_json, '$.worktreePath') IN (SELECT value FROM json_each(?))
-        ORDER BY t.thread_id
-      `)
-              .all(matchingPaths),
+                SELECT t.thread_id AS threadId, t.project_id AS projectId,
+                  t.payload_json AS payloadJson,
+                  json_extract(t.payload_json, '$.lineage') AS lineage,
+                  json_extract(t.payload_json, '$.branch') AS branch,
+                  (SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
+                   ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runId
+                  ${latestRunStatusSql}
+                FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL
+                  AND json_extract(t.payload_json, '$.worktreePath') IN (SELECT value FROM json_each(?))
+                ORDER BY t.thread_id
+              `)
+              .all(matchingPaths) as Array<Record<string, unknown>>,
           catch: releaseIoError("read family threads", database),
         });
         const runlessIds = rows
           .filter((row) => row.runId === null && typeof row.threadId === "string")
           .map((row) => String(row.threadId));
         const nativeSubagents = new Map<string, ReadonlyArray<Record<string, unknown>>>();
-        if (runlessIds.length > 0 && rows.length > 1) {
+        if (metadata.hasSubagentsTable && runlessIds.length > 0 && rows.length > 1) {
           const query = db.prepare(`
             SELECT thread_id AS threadId, run_id AS runId, origin, status, completed_at AS completedAt
             FROM orchestration_v2_projection_subagents
@@ -1204,22 +1435,115 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
             nativeSubagents.set(childId, subagentRows);
           }
         }
-        return { rows, nativeSubagents };
+        const projectId =
+          (typeof requestedThread?.projectId === "string" ? requestedThread.projectId : null) ??
+          (typeof rows[0]?.projectId === "string" ? rows[0].projectId : null);
+        const projectRoot =
+          metadata.hasProjectsTable && projectId !== null
+            ? yield* Effect.try({
+                try: () => {
+                  const row = db
+                    .prepare(
+                      "SELECT workspace_root AS workspaceRoot FROM projection_projects WHERE project_id = ?",
+                    )
+                    .get(projectId) as { readonly workspaceRoot?: unknown } | undefined;
+                  return typeof row?.workspaceRoot === "string" ? row.workspaceRoot : null;
+                },
+                catch: releaseIoError("read project workspace root", database),
+              })
+            : null;
+        return {
+          schemaMissing: false as const,
+          requestedThread,
+          rows,
+          nativeSubagents,
+          projectRoot,
+          aliasIssue,
+        };
       }),
     (db) => Effect.sync(() => db.close()),
   );
-  if (rows.length === 0)
-    return yield* hold("No thread in this server owns the requested checkout.");
+
+  if (observed.schemaMissing) {
+    holds.push({
+      code: "server_database_uninitialized",
+      severity: "refuse",
+      reason: "Server database does not contain thread projections.",
+      fix: "Pass the --base-dir (or T3CODE_HOME) of the server that owns this checkout.",
+    });
+    return { family: undefined, projectRoot: null as string | null, holds, waits };
+  }
+
+  if (observed.aliasIssue !== null) {
+    holds.push({
+      code: "checkout_path_alias",
+      severity: "refuse",
+      reason: observed.aliasIssue,
+      fix: "Ensure threads reference the real checkout directory path rather than an alias.",
+    });
+  }
+
+  const { requestedThread, rows, nativeSubagents, projectRoot } = observed;
+  const requestedPayload = parseThreadPayload(requestedThread?.payloadJson);
+  const requestedThreadLive = requestedThread !== null && requestedThread.deletedAt === null;
+  const registeredBranch =
+    requestedThreadLive && typeof requestedPayload.branch === "string"
+      ? requestedPayload.branch
+      : null;
+
+  if (requestedThread === null) {
+    holds.push({
+      code: "thread_not_found",
+      severity: "refuse",
+      reason: `Thread ${threadId} was not found in this server's database.`,
+      fix: "Verify the thread ID and --base-dir match the server that owns this checkout.",
+    });
+  } else if (requestedThread.deletedAt !== null) {
+    holds.push({
+      code: "thread_deleted",
+      severity: "refuse",
+      reason: `Thread ${threadId} is deleted.`,
+      fix: "A deleted thread cannot queue a worktree release; let deletion cleanup remove the checkout or inspect it manually.",
+    });
+  } else if (!rows.some((row) => row.threadId === threadId)) {
+    const registeredPath =
+      typeof requestedPayload.worktreePath === "string" ? requestedPayload.worktreePath : null;
+    holds.push({
+      code: "worktree_path_mismatch",
+      severity: "refuse",
+      reason:
+        registeredPath === null
+          ? `Thread ${threadId} has no registered worktree path.`
+          : `Checkout path differs from thread ${threadId}'s registered worktree path.`,
+      fix:
+        registeredPath === null
+          ? "Pass a thread that owns this linked worktree."
+          : "Pass the thread's registered worktree path to --worktree, or queue from the thread that owns this checkout.",
+    });
+  }
+
   if (rows.length === 1) {
     const sole = rows[0]!;
-    if (sole.threadId !== threadId || sole.runId !== runId || sole.branch !== branch)
-      return yield* hold("Only the current owner can release its checkout and run.");
-    return undefined;
+    if (sole.threadId !== threadId) {
+      holds.push({
+        code: "owner_mismatch",
+        severity: "refuse",
+        reason: `Checkout is owned by thread ${String(sole.threadId)}, not ${threadId}.`,
+        fix: `Queue the release from the owning thread ${String(sole.threadId)}.`,
+      });
+    }
   }
-  const memberIds = new Set(rows.map((row) => row.threadId));
-  const resolvedRows = yield* Effect.forEach(rows, (row) =>
-    Effect.gen(function* () {
-      if (row.runId !== null) return row;
+
+  let family: Array<Effect.Success<ReturnType<typeof decodeReleaseMemberRow>>> | undefined;
+  if (rows.length > 1) {
+    const memberIds = new Set(rows.map((row) => row.threadId));
+    let missingMemberRun = false;
+    const resolvedRows: Array<Record<string, unknown>> = [];
+    for (const row of rows) {
+      if (row.runId !== null) {
+        resolvedRows.push(row);
+        continue;
+      }
       const lineage = yield* decodeReleaseMemberLineage(row.lineage).pipe(
         Effect.orElseSucceed(() => null),
       );
@@ -1243,28 +1567,211 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
         subagents.length === 0 ||
         !subagents.every(isFinishedNative)
       ) {
-        return yield* hold("A thread sharing this checkout has no run to release.");
+        missingMemberRun = true;
+        continue;
       }
-      return {
+      resolvedRows.push({
         ...row,
         runId: subagents[0]!.runId,
-      };
-    }),
-  );
-  const family = yield* Effect.forEach(resolvedRows, (row) => decodeReleaseMemberRow(row));
-  const owner = worktreeOwner(family.map((member) => ({ ...member, id: member.threadId })));
-  if (
-    !owner ||
-    owner.id !== threadId ||
-    owner.lineage.parentThreadId !== null ||
-    owner.lineage.rootThreadId !== owner.id ||
-    owner.runId !== runId ||
-    family.some((member) => member.projectId !== owner.projectId) ||
-    rows.some((row) => row.branch !== branch)
-  ) {
-    return yield* hold("Only the root of the exact checkout family can release its current run.");
+      });
+    }
+    if (missingMemberRun) {
+      holds.push({
+        code: "family_member_missing_run",
+        severity: "refuse",
+        reason: "A thread sharing this checkout has no run to release.",
+        fix: "Wait for every sharing thread's run to finish or detach it from this checkout, then queue again.",
+      });
+    }
+    if (resolvedRows.length === rows.length) {
+      const decodedFamily = yield* Effect.forEach(resolvedRows, (row) =>
+        decodeReleaseMemberRow(row),
+      );
+      const owner = worktreeOwner(
+        decodedFamily.map((member) => ({ ...member, id: member.threadId })),
+      );
+      if (!owner || decodedFamily.some((member) => member.projectId !== owner.projectId)) {
+        holds.push({
+          code: "shared_checkout_unrelated",
+          severity: "refuse",
+          reason: "Checkout is shared by unrelated threads.",
+          fix: "Detach the unrelated threads, then queue again from the remaining owner.",
+        });
+      } else {
+        if (
+          owner.id !== threadId ||
+          owner.lineage.parentThreadId !== null ||
+          owner.lineage.rootThreadId !== owner.id
+        ) {
+          holds.push({
+            code: "owner_not_family_root",
+            severity: "refuse",
+            reason: `Only the root thread (${owner.id}) of the checkout family can release this shared checkout.`,
+            fix: `Queue the release from the root thread ${owner.id} with its latest run.`,
+          });
+        }
+        const ownerRow = rows.find((row) => row.threadId === owner.id);
+        const ownerBranch = typeof ownerRow?.branch === "string" ? ownerRow.branch : null;
+        if (ownerBranch !== null && rows.some((row) => row.branch !== ownerBranch)) {
+          holds.push({
+            code: "family_branch_mismatch",
+            severity: "refuse",
+            reason: "A thread sharing this checkout has a different registered branch.",
+            fix: "Reconcile the shared threads' branches before queuing again.",
+          });
+        }
+        family = decodedFamily;
+      }
+    }
+    for (const row of rows) {
+      if (row.threadId === threadId || row.runId === null) continue;
+      const memberPayload = parseThreadPayload(row.payloadJson);
+      const memberStatus =
+        (typeof row.runStatus === "string" ? row.runStatus : null) ??
+        (typeof memberPayload.status === "string" ? memberPayload.status : null);
+      if (memberStatus !== null && ENDED_INCOMPLETE_RUN_STATUSES.has(memberStatus)) {
+        holds.push({
+          code: "run_ended_incomplete",
+          severity: "refuse",
+          reason: `Family thread ${String(row.threadId)}'s latest run (${String(row.runId)}) ended with status ${memberStatus}, not completed.`,
+          fix: "Complete a run on that thread or detach it before queuing a release.",
+        });
+      } else if (memberStatus !== null && ACTIVE_RUN_STATUSES.has(memberStatus)) {
+        waits.push({
+          code: "run_still_active",
+          severity: "wait",
+          reason: `Family thread ${String(row.threadId)}'s run (${String(row.runId)}) is still ${memberStatus}; the sweep will wait for it to finish.`,
+        });
+      }
+    }
   }
-  return family;
+
+  if (requestedThreadLive) {
+    if (registeredBranch === null) {
+      holds.push({
+        code: "thread_no_branch",
+        severity: "refuse",
+        reason: `Thread ${threadId} has no registered branch.`,
+        fix: "Only a branch-backed worktree thread can queue a worktree release.",
+      });
+    } else if (branch === null) {
+      holds.push({
+        code: "branch_mismatch",
+        severity: "refuse",
+        reason: `Checkout has a detached HEAD, but thread ${threadId} is registered on branch ${registeredBranch}.`,
+        fix: `switch the checkout to ${registeredBranch} at the same commit, then queue again`,
+      });
+    } else if (branch !== registeredBranch) {
+      holds.push({
+        code: "branch_mismatch",
+        severity: "refuse",
+        reason: `Checkout branch ${branch} differs from thread ${threadId}'s registered branch ${registeredBranch}.`,
+        fix: `switch the checkout to ${registeredBranch} at the same commit, then queue again`,
+      });
+    }
+
+    const latestRunId = typeof requestedThread.runId === "string" ? requestedThread.runId : null;
+    const latestRunStatus =
+      (typeof requestedThread.runStatus === "string" ? requestedThread.runStatus : null) ??
+      (requestedPayload.latestRunId === latestRunId && typeof requestedPayload.status === "string"
+        ? requestedPayload.status
+        : null) ??
+      (requestedPayload.activeRunId === latestRunId ? "running" : null);
+
+    if (latestRunId === null) {
+      holds.push({
+        code: "run_missing",
+        severity: "refuse",
+        reason: `Thread ${threadId} has no recorded run to release.`,
+        fix: "Complete a run on this thread before queuing a worktree release.",
+      });
+    } else if (latestRunId !== runId) {
+      const latestEndedIncomplete =
+        latestRunStatus !== null && ENDED_INCOMPLETE_RUN_STATUSES.has(latestRunStatus);
+      holds.push({
+        code: "run_mismatch",
+        severity: "refuse",
+        reason: `Requested run ${runId} differs from thread ${threadId}'s latest run ${latestRunId}.`,
+        fix: latestEndedIncomplete
+          ? `Latest run ${latestRunId} ended with status ${latestRunStatus}; let ordinary cleanup remove this checkout or finish a new run and queue with its run ID.`
+          : `Queue again with --run ${latestRunId}.`,
+      });
+    } else if (latestRunStatus !== null && ENDED_INCOMPLETE_RUN_STATUSES.has(latestRunStatus)) {
+      holds.push({
+        code: "run_ended_incomplete",
+        severity: "refuse",
+        reason: `Run ${runId} already ended with status ${latestRunStatus}, not completed.`,
+        fix: "Only a completed (or currently active) run can release a worktree; let ordinary cleanup remove this checkout or finish a new run and queue with its run ID.",
+      });
+    } else if (latestRunStatus !== null && ACTIVE_RUN_STATUSES.has(latestRunStatus)) {
+      waits.push({
+        code: "run_still_active",
+        severity: "wait",
+        reason: `Run ${runId} is still ${latestRunStatus}; the sweep will wait for it to finish.`,
+      });
+    }
+
+    const payloads =
+      rows.length > 0 ? rows.map((row) => parseThreadPayload(row.payloadJson)) : [requestedPayload];
+    if (
+      payloads.some(
+        (payload) => payload.settledOverride === "settled" && payload.settledReason === "parked",
+      )
+    ) {
+      holds.push({
+        code: "work_parked",
+        severity: "refuse",
+        reason: "Thread work is parked, so cleanup will keep this checkout.",
+        fix: "Unpark the thread before queuing a release.",
+      });
+    }
+    if (
+      payloads.some((payload) => {
+        if (payload.settledOverride !== "active" || typeof payload.unsettledAt !== "string")
+          return false;
+        const unsettledMs = Date.parse(payload.unsettledAt);
+        if (!Number.isFinite(unsettledMs)) return false;
+        if (typeof payload.latestRunRequestedAt !== "string") return true;
+        const requestedMs = Date.parse(payload.latestRunRequestedAt);
+        return !Number.isFinite(requestedMs) || requestedMs < unsettledMs;
+      })
+    ) {
+      holds.push({
+        code: "reopened_unrun",
+        severity: "refuse",
+        reason: "Thread was reopened and has not run since, so cleanup will keep this checkout.",
+        fix: "Settle the thread or finish a new run before queuing a release.",
+      });
+    }
+    if (payloads.some((payload) => payload.delegatedFrom != null)) {
+      holds.push({
+        code: "remote_delegate",
+        severity: "refuse",
+        reason: "Remote delegate ownership requires its peer.",
+        fix: "Release this checkout through the peer that delegated it.",
+      });
+    }
+    if (payloads.some((payload) => payload.pinnedAt != null)) {
+      waits.push({
+        code: "thread_pinned",
+        severity: "wait",
+        reason: "Thread is pinned; unpin it so the sweep can remove the checkout.",
+      });
+    }
+    if (
+      rows.length > 1 &&
+      requestedPayload.settledOverride !== undefined &&
+      requestedPayload.settledOverride !== "settled"
+    ) {
+      waits.push({
+        code: "family_not_settled",
+        severity: "wait",
+        reason: "Shared checkout family root must settle before the sweep removes it.",
+      });
+    }
+  }
+
+  return { family, projectRoot, registeredBranch, holds, waits };
 });
 
 type SetupProof = NonNullable<Awaited<ReturnType<typeof readSetupProof>>>;
@@ -1366,76 +1873,260 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   durableRef: string;
   alsoDurable?: readonly string[];
   saveIgnored?: boolean;
+  preflight?: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const preflight = input.preflight === true;
+
+  if (preflight) {
+    const resolvedInput = path.resolve(input.worktreePath);
+    const inputStat = yield* lstatReleaseEntry(resolvedInput).pipe(Effect.option);
+    if (Option.isNone(inputStat)) {
+      return yield* new WorktreeReleaseRefusedError({
+        holds: [
+          {
+            code: "worktree_missing",
+            severity: "refuse",
+            reason: "Worktree path does not exist.",
+            fix: "Pass the existing linked worktree path to --worktree.",
+          },
+        ],
+      });
+    }
+    if (inputStat.value.isSymbolicLink()) {
+      return yield* new WorktreeReleaseRefusedError({
+        holds: [
+          {
+            code: "worktree_is_symlink",
+            severity: "refuse",
+            reason: "Worktree directory is a symbolic link.",
+            fix: "Pass the real linked worktree directory path, not a symbolic link.",
+          },
+        ],
+      });
+    }
+  }
+
   const cwd = yield* releasePath(input.worktreePath);
-  const identity = yield* gitFileIdentity(path.join(cwd, ".git"));
-  yield* readGit(cwd, ["check-ref-format", input.durableRef]);
-  const branchRef = gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "HEAD"]));
-  if (!branchRef.startsWith("refs/heads/") || branchRef === input.durableRef)
-    return yield* new GitCommandError({
-      operation: "WorktreeRelease.queue",
-      command: "symbolic-ref",
-      cwd,
-      detail: "The durable ref must be separate from the worktree branch.",
+  const identityResult = yield* Effect.result(gitFileIdentity(path.join(cwd, ".git")));
+  if (Result.isFailure(identityResult)) {
+    if (!preflight) return yield* identityResult.failure;
+    return yield* new WorktreeReleaseRefusedError({
+      holds: [
+        {
+          code: "not_linked_worktree",
+          severity: "refuse",
+          reason: "Path is not a linked Git worktree.",
+          fix: "Pass a disposable linked worktree path, not the primary checkout or a non-Git directory.",
+        },
+      ],
     });
-  const directory = path.join(input.stateDir, WORKTREE_RELEASE_DIRECTORY);
-  yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
-  const branch = branchRef.slice("refs/heads/".length);
-  const family = input.dbPath
-    ? yield* observeFamily(input.dbPath, cwd, input.threadId, input.runId, branch)
-    : undefined;
-  const branchBase = yield* readReleasedBranchBase(cwd, branch);
-  for (const [property, value, reference] of [
-    ["t3-merge-base", branchBase.name, branchBase.name && "refs/heads/" + branchBase.name],
-    [
-      "gh-merge-base",
-      branchBase.legacyName,
-      branchBase.legacyName && "refs/heads/" + branchBase.legacyName,
-    ],
-    ["t3-merge-base-ref", branchBase.ref, branchBase.ref],
-  ] as const) {
-    if (!value || !reference) continue;
-    const key = `branch.${branch}.${property}`;
-    if (property === "t3-merge-base-ref" && !/^refs\/(?:heads|remotes)\//.test(value))
+  }
+  const identity = identityResult.success;
+
+  const branchState = yield* readBranchState(cwd);
+  const holds: Array<WorktreeReleaseHoldItem> = [];
+  const waits: Array<WorktreeReleaseHoldItem> = [];
+
+  if (preflight) {
+    if (branchState.symbolicAlias) {
+      holds.push({
+        code: "branch_symbolic_alias",
+        severity: "refuse",
+        reason: "Checkout HEAD points to a symbolic branch alias.",
+        fix: "Switch the checkout directly to its registered branch at the same commit, then queue again.",
+      });
+    } else if (branchState.head === null) {
+      holds.push({
+        code: "unborn_head",
+        severity: "refuse",
+        reason: "Checkout HEAD does not resolve to a commit.",
+        fix: "Ensure the checkout is on a committed branch before queuing a release.",
+      });
+    }
+  } else {
+    yield* readGit(cwd, ["check-ref-format", input.durableRef]);
+    if (
+      branchState.detached ||
+      branchState.symbolicAlias ||
+      branchState.branchRef === null ||
+      !branchState.branchRef.startsWith("refs/heads/") ||
+      branchState.branchRef === input.durableRef
+    ) {
       return yield* new GitCommandError({
         operation: "WorktreeRelease.queue",
+        command: "symbolic-ref",
         cwd,
-        command: "git check-ref-format",
-        detail: `${key} must name a local or remote ref.`,
+        detail: "The durable ref must be separate from the worktree branch.",
       });
-    yield* readGit(cwd, ["check-ref-format", reference]).pipe(
-      Effect.mapError(
-        (cause) =>
-          new GitCommandError({
-            operation: "WorktreeRelease.queue",
-            cwd,
-            command: "git check-ref-format",
-            detail: `${key} contains an invalid ref.`,
-            cause,
-          }),
-      ),
-    );
+    }
   }
+
+  const branch = branchState.branch;
+  const observed = input.dbPath
+    ? yield* observeReleaseOwners(input.dbPath, cwd, input.threadId, input.runId, branch)
+    : undefined;
+  const family = observed?.family;
+  if (observed) {
+    holds.push(...observed.holds);
+    waits.push(...observed.waits);
+  }
+  if (!preflight && holds.some((hold) => hold.severity === "refuse")) {
+    return yield* new WorktreeReleaseRefusedError({ holds });
+  }
+  if (preflight && branchState.detached && !holds.some((hold) => hold.code === "branch_mismatch")) {
+    holds.push({
+      code: "detached_head",
+      severity: "refuse",
+      reason: "Checkout has a detached HEAD.",
+      fix: "Switch the checkout to its registered branch at the same commit, then queue again.",
+    });
+  }
+
+  let branchBase: Effect.Success<ReturnType<typeof readReleasedBranchBase>> = {
+    name: null,
+    ref: null,
+  };
+  if (branch !== null) {
+    const baseResult = yield* Effect.result(readReleasedBranchBase(cwd, branch));
+    if (Result.isFailure(baseResult)) {
+      if (!preflight) return yield* baseResult.failure;
+      holds.push({
+        code: "invalid_branch_base",
+        severity: "refuse",
+        reason: baseResult.failure.detail,
+        fix: "Fix or unset the invalid branch base Git configuration before queuing again.",
+      });
+    } else {
+      branchBase = baseResult.success;
+      for (const [property, value, reference] of [
+        ["t3-merge-base", branchBase.name, branchBase.name && "refs/heads/" + branchBase.name],
+        [
+          "gh-merge-base",
+          branchBase.legacyName,
+          branchBase.legacyName && "refs/heads/" + branchBase.legacyName,
+        ],
+        ["t3-merge-base-ref", branchBase.ref, branchBase.ref],
+      ] as const) {
+        if (!value || !reference) continue;
+        const key = `branch.${branch}.${property}`;
+        if (property === "t3-merge-base-ref" && !/^refs\/(?:heads|remotes)\//.test(value)) {
+          if (!preflight)
+            return yield* new GitCommandError({
+              operation: "WorktreeRelease.queue",
+              cwd,
+              command: "git check-ref-format",
+              detail: `${key} must name a local or remote ref.`,
+            });
+          holds.push({
+            code: "invalid_branch_base",
+            severity: "refuse",
+            reason: `${key} must name a local or remote ref.`,
+            fix: `Fix or unset git config ${key}, then queue again.`,
+          });
+          continue;
+        }
+        const checked = yield* Effect.result(readGit(cwd, ["check-ref-format", reference]));
+        if (Result.isFailure(checked)) {
+          if (!preflight)
+            return yield* new GitCommandError({
+              operation: "WorktreeRelease.queue",
+              cwd,
+              command: "git check-ref-format",
+              detail: `${key} contains an invalid ref.`,
+              cause: checked.failure,
+            });
+          holds.push({
+            code: "invalid_branch_base",
+            severity: "refuse",
+            reason: `${key} contains an invalid ref.`,
+            fix: `Fix or unset git config ${key}, then queue again.`,
+          });
+        }
+      }
+    }
+  }
+
+  let preflightSetupProof: SetupProof | null = null;
+  let preflightHasSetupProof = false;
+  let preflightStatus: string | null = null;
+  if (preflight) {
+    const preflightReport = yield* inspectWorktreeReleasePreflight({
+      cwd,
+      head: branchState.head,
+      branch,
+      registeredBranch: observed?.registeredBranch ?? null,
+      family,
+      durableRef: input.durableRef,
+      ...(input.alsoDurable ? { alsoDurable: input.alsoDurable } : {}),
+      saveIgnored: input.saveIgnored === true,
+      dbProjectRoot: observed?.projectRoot ?? null,
+    });
+    holds.push(...preflightReport.holds);
+    preflightSetupProof = preflightReport.setupProof;
+    preflightHasSetupProof = preflightReport.hasSetupProofFile;
+    preflightStatus = preflightReport.status;
+    if (holds.some((hold) => hold.severity === "refuse")) {
+      return yield* new WorktreeReleaseRefusedError({ holds });
+    }
+  }
+
+  const head = branchState.head ?? (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
+  const directory = path.join(input.stateDir, WORKTREE_RELEASE_DIRECTORY);
+  yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
   const request = yield* validateRequest({
     ...(family ? { family } : {}),
     threadId: input.threadId,
     runId: input.runId,
     worktreePath: cwd,
-    branch,
+    branch: branch!,
     branchBase,
     durableRef: input.durableRef,
     ...(input.alsoDurable?.length ? { alsoDurable: input.alsoDurable } : {}),
-    head: (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim(),
+    head,
     identity,
     ...((yield* HostProcess.isWindows)
       ? { directoryIdentity: yield* checkoutDirectoryIdentity(cwd) }
       : {}),
   });
-  const extras = input.saveIgnored
-    ? null
-    : yield* captureSetupExtras(cwd).pipe(
+
+  let extras: string | null = null;
+  if (!input.saveIgnored) {
+    if (preflight) {
+      if (preflightSetupProof && !preflightSetupProof.inPlace) {
+        const status = preflightStatus ?? (yield* worktreeStatus(cwd));
+        const checked = yield* Effect.result(setupExtras(preflightSetupProof, cwd, status));
+        if (Result.isFailure(checked)) {
+          yield* Effect.logError("Setup output could not be captured for a worktree release", {
+            cwd,
+            cause: checked.failure,
+          });
+          holds.push({
+            code: "setup_output_unverified",
+            severity: "held",
+            reason: failedCheckHold(
+              SETUP_OUTPUT_HOLD,
+              "verifying standard setup output",
+              checked.failure,
+            ),
+            fix: "Pass --save-ignored to preserve ignored files, or restore/re-run worktree setup and queue again.",
+          });
+        } else if (checked.success === null) {
+          holds.push({
+            code: "setup_output_unverified",
+            severity: "held",
+            reason: SETUP_OUTPUT_HOLD,
+            fix: "Pass --save-ignored to preserve ignored files, or restore/re-run worktree setup and queue again.",
+          });
+        } else {
+          extras = checked.success;
+        }
+      } else if (preflightHasSetupProof && preflightSetupProof === null) {
+        // Stale or unreadable setup proof was already recorded as a cheap "held" issue above; skip scanning node_modules.
+      }
+    } else {
+      extras = yield* captureSetupExtras(cwd).pipe(
         // Without the setup baseline nothing is preserved, so ignored output keeps the checkout.
         Effect.catch((cause) =>
           Effect.logError("Setup output could not be captured for a worktree release", {
@@ -1444,6 +2135,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
           }).pipe(Effect.as(null)),
         ),
       );
+    }
+  }
+
   const capture: BackupCapture = {
     pending: Promise.resolve(),
     inodes: new Set(),
@@ -1476,7 +2170,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
         )
       : undefined;
   if (savedFiles) {
-    const records = extras ?? (yield* worktreeStatus(cwd));
+    const records = extras ?? preflightStatus ?? (yield* worktreeStatus(cwd));
     if (!(yield* inspectIgnored(cwd, savedFiles, records, capture)))
       return yield* new GitCommandError({
         operation: "WorktreeRelease.queue",
@@ -1492,14 +2186,25 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     ...(extras === "" ? { requiresSetupProof: true as const } : {}),
   };
   const body = yield* encodeRequest(savedRequest);
+  const heldIssues = holds.filter((hold) => hold.severity === "held");
+  const initialHoldReason =
+    heldIssues.length > 0
+      ? heldIssues
+          .map((hold) => hold.reason.charAt(0).toUpperCase() + hold.reason.slice(1))
+          .join("; ")
+      : null;
   const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
   const dbPath = input.dbPath ?? path.join(input.stateDir, STATE_DB_FILENAME);
   yield* Effect.uninterruptible(
     Effect.gen(function* () {
       if (Option.isSome(store)) {
-        yield* store.value.queueRelease({ request: savedRequest, requestJson: body });
+        yield* store.value.queueRelease({
+          request: savedRequest,
+          requestJson: body,
+          holdReason: initialHoldReason,
+        });
       } else {
-        yield* queueReleaseInDatabase(dbPath, savedRequest, body);
+        yield* queueReleaseInDatabase(dbPath, savedRequest, body, initialHoldReason);
       }
       unpublished = false;
     }),
@@ -1508,6 +2213,8 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     file: worktreeReleaseName(cwd),
     savedFiles,
     savedAllocatedBytes: capture.allocatedBytes,
+    holds: heldIssues,
+    waits,
   };
 }, Effect.scoped);
 
@@ -1852,6 +2559,683 @@ const releaseRepositoryHold = Effect.fnUntraced(function* (
   return null;
 });
 
+const holdsOnlyFolders = Effect.fnUntraced(function* (directory: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (!(yield* lstatReleaseEntry(directory)).isDirectory()) return false;
+  const entries = yield* fs.readDirectory(directory, { recursive: true });
+  if (entries.length > 256) return false;
+  for (const entry of entries)
+    if (!(yield* lstatReleaseEntry(path.join(directory, entry))).isDirectory()) return false;
+  return true;
+});
+
+type HistoryGitReader = (
+  args: string[],
+  options?: { readonly maxOutputBytes?: number; readonly stdin?: string },
+) => ReturnType<typeof readGit>;
+
+const inspectAdminDirectory = Effect.fnUntraced(function* (input: {
+  readonly cwd: string;
+  readonly projectRoot: string;
+  readonly admin: string;
+  readonly currentHead: string | null;
+  readonly initialLocalTips: ReadonlyArray<string>;
+  readonly staged?: true;
+  readonly readHistoryGit: HistoryGitReader;
+}) {
+  const { cwd, projectRoot, admin, currentHead, initialLocalTips, staged, readHistoryGit } = input;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const localTips = new Set<string>(initialLocalTips);
+  const fetchTips = new Set<string>();
+  const holds: Array<WorktreeReleaseHoldItem> = [];
+  let setupProof: Awaited<ReturnType<typeof readSetupProof>> = null;
+  let hasSetupProofFile = false;
+  let tipLimitExceeded = false;
+
+  if (windowsSetupHost && !staged) {
+    const hold = yield* windowsInspectionHold(
+      admin,
+      { scanTimeoutMs: 15_000 },
+      "worktree metadata requires its owner",
+    );
+    if (hold) {
+      holds.push({
+        code: "windows_admin_metadata",
+        severity: "refuse",
+        reason: hold,
+        fix: "Inspect the worktree admin directory on Windows before queuing again.",
+      });
+    }
+  }
+
+  for (const name of (yield* fs.readDirectory(admin)).sort()) {
+    if (
+      ["HEAD", "index", "commondir", "gitdir"].includes(name) ||
+      (staged && (name === "locked" || name === windowsRemovalPlanName))
+    )
+      continue;
+    if (name === setupProofName) {
+      hasSetupProofFile = true;
+      const read = yield* Effect.result(readCheckoutSetupProof(cwd, admin, projectRoot));
+      if (Result.isFailure(read)) {
+        holds.push({
+          code: "stale_setup_proof",
+          severity: "held",
+          reason: failedCheckHold(
+            "worktree setup metadata requires its owner",
+            "reading worktree setup metadata",
+            read.failure,
+          ),
+          fix: "Remove the stale setup proof or re-run worktree setup, then queue again.",
+        });
+      } else if (!read.success) {
+        holds.push({
+          code: "stale_setup_proof",
+          severity: "held",
+          reason: "worktree setup metadata requires its owner",
+          fix: "Remove the stale setup proof or re-run worktree setup, then queue again.",
+        });
+      } else {
+        setupProof = read.success;
+      }
+      continue;
+    }
+    let file = path.join(admin, name);
+    // Git keeps the emptied folders of a deleted worktree-only ref (refs/worktree, refs/bisect)
+    // and of its reflog under logs/refs.
+    if (name === "refs") {
+      if (!(yield* holdsOnlyFolders(file))) {
+        holds.push({
+          code: "private_refs",
+          severity: "refuse",
+          reason: "worktree has private refs",
+          fix: "Archive or remove the worktree-local refs under the admin refs/ directory, then queue again.",
+        });
+      }
+      continue;
+    }
+    if (name === "AUTO_MERGE") {
+      const marker = yield* readAutoMergeMarker(file);
+      if (marker === null) {
+        holds.push({
+          code: "uninspectable_auto_merge",
+          severity: "refuse",
+          reason: "worktree metadata requires its owner",
+          fix: "Inspect or remove AUTO_MERGE in the worktree admin directory, then queue again.",
+        });
+        continue;
+      }
+      const tree =
+        currentHead === null
+          ? ""
+          : (yield* readHistoryGit(["rev-parse", "--verify", currentHead + "^{tree}"])).trim();
+      if (!oid.test(tree) || marker !== tree + "\n") {
+        holds.push({
+          code: "unpreserved_auto_merge",
+          severity: "refuse",
+          reason: "worktree has an unpreserved auto-merge tree",
+          fix: "Inspect or remove AUTO_MERGE in the worktree admin directory, then queue again.",
+        });
+      }
+      continue;
+    }
+    // Background git gc --auto writes diagnostic warnings to gc.log; it carries no owner data.
+    if (name === "gc.log") {
+      const stat = yield* lstatReleaseEntry(file);
+      if (stat.size > ADMIN_METADATA_MAX_BYTES || !stat.isFile()) {
+        holds.push({
+          code: "metadata_exceeds_limit",
+          severity: "refuse",
+          reason: "worktree metadata exceeds inspection limit",
+          fix: "Inspect or remove the oversized or non-regular gc.log file in the worktree admin directory, then queue again.",
+        });
+      }
+      continue;
+    }
+    if (name === "logs") {
+      if (!(yield* lstatReleaseEntry(file)).isDirectory()) {
+        holds.push({
+          code: "private_reflogs",
+          severity: "refuse",
+          reason: "worktree has private reflogs",
+          fix: "Inspect or remove the unexpected logs entry in the worktree admin directory, then queue again.",
+        });
+        continue;
+      }
+      const logs = yield* fs.readDirectory(file);
+      let privateReflogs = false;
+      for (const log of logs) {
+        if (
+          log !== "HEAD" &&
+          (log !== "refs" || !(yield* holdsOnlyFolders(path.join(file, log))))
+        ) {
+          privateReflogs = true;
+          break;
+        }
+      }
+      if (privateReflogs) {
+        holds.push({
+          code: "private_reflogs",
+          severity: "refuse",
+          reason: "worktree has private reflogs",
+          fix: "Inspect or remove extra worktree reflogs under logs/ in the admin directory, then queue again.",
+        });
+        continue;
+      }
+      if (!logs.includes("HEAD")) continue;
+      file = path.join(file, "HEAD");
+    } else if (!["ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG"].includes(name)) {
+      holds.push({
+        code: "unknown_admin_metadata",
+        severity: "refuse",
+        reason: `worktree metadata ${name} requires its owner`,
+        fix: `Inspect, preserve, or remove ${name} in the worktree admin directory (or finish/unlock any active Git operation), then queue again.`,
+      });
+      continue;
+    }
+    const stat = yield* lstatReleaseEntry(file);
+    if (stat.size > ADMIN_METADATA_MAX_BYTES || !stat.isFile()) {
+      holds.push({
+        code: "metadata_exceeds_limit",
+        severity: "refuse",
+        reason: "worktree metadata exceeds inspection limit",
+        fix: `Inspect or remove the oversized or non-regular ${name} metadata entry, then queue again.`,
+      });
+      continue;
+    }
+    const contents = yield* fs.readFileString(file);
+    if (name === "COMMIT_EDITMSG") {
+      // A power cut can leave the file zero-filled; with no text it holds no message to keep.
+      if (contents.replaceAll("\0", "").trim() === "") continue;
+      const headMessage =
+        currentHead === null
+          ? null
+          : (yield* readHistoryGit(["log", "-1", "--format=format:%B", "HEAD"])).replaceAll(
+              "\r\n",
+              "\n",
+            );
+      if (headMessage === null || contents.replaceAll("\r\n", "\n") !== headMessage) {
+        holds.push({
+          code: "unpreserved_commit_message",
+          severity: "refuse",
+          reason: "worktree contains an unpreserved commit message",
+          fix: "Preserve or remove COMMIT_EDITMSG in the worktree admin directory, then queue again.",
+        });
+      }
+      continue;
+    }
+    const targetTips = name === "FETCH_HEAD" ? fetchTips : localTips;
+    let malformedHistory = false;
+    for (const line of contents.split(/\r?\n/).filter(Boolean)) {
+      const hashes = name === "logs" ? line.split(" ", 2) : [line.split("\t")[0]!];
+      if (name === "logs" && hashes.length !== 2) {
+        malformedHistory = true;
+        break;
+      }
+      for (const hash of hashes) {
+        if (!oid.test(hash)) {
+          malformedHistory = true;
+          break;
+        }
+        if (!/^0+$/.test(hash)) targetTips.add(hash);
+      }
+      if (malformedHistory) break;
+      const uniqueCount = new Set([...localTips, ...fetchTips]).size;
+      if (uniqueCount > MAX_HISTORY_TIPS) {
+        tipLimitExceeded = true;
+        break;
+      }
+    }
+    if (malformedHistory) {
+      holds.push({
+        code: "history_uninspectable",
+        severity: "refuse",
+        reason: "worktree history could not be inspected",
+        fix: `Inspect ${name} in the worktree admin directory for malformed object IDs, then queue again.`,
+      });
+    }
+  }
+  if (tipLimitExceeded) {
+    holds.push({
+      code: "history_inspection_limit",
+      severity: "refuse",
+      reason: "worktree history exceeds inspection limit",
+      fix: "Expire or prune excess worktree reflog/FETCH_HEAD entries after verifying history is preserved, then queue again.",
+    });
+  }
+  return { setupProof, hasSetupProofFile, localTips, fetchTips, holds, tipLimitExceeded };
+});
+
+const inspectTipObjects = Effect.fnUntraced(function* (
+  readHistoryGit: HistoryGitReader,
+  localTips: ReadonlySet<string>,
+  fetchOnlyTips: ReadonlyArray<string>,
+) {
+  const ordered = [...localTips, ...fetchOnlyTips];
+  if (ordered.length === 0) {
+    return {
+      existingLocal: [] as Array<string>,
+      existingFetchOnly: [] as Array<string>,
+      missingLocalCount: 0,
+      missingFetchCount: 0,
+      uninspectableCount: 0,
+    };
+  }
+  const output = yield* readHistoryGit(["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+    stdin: ordered.join("\n") + "\n",
+  });
+  const lines = output.split(/\r?\n/).filter(Boolean);
+  const existingLocal: Array<string> = [];
+  const existingFetchOnly: Array<string> = [];
+  let missingLocalCount = 0;
+  let missingFetchCount = 0;
+  let uninspectableCount = 0;
+  for (const [index, tip] of ordered.entries()) {
+    const isLocal = index < localTips.size;
+    const line = lines[index] ?? "";
+    if (line.endsWith(" missing")) {
+      if (isLocal) missingLocalCount++;
+      else missingFetchCount++;
+      continue;
+    }
+    const type = line.split(" ")[1];
+    if (type === "commit" || type === "tag") {
+      if (isLocal) existingLocal.push(tip);
+      else existingFetchOnly.push(tip);
+    } else {
+      uninspectableCount++;
+    }
+  }
+  return {
+    existingLocal,
+    existingFetchOnly,
+    missingLocalCount,
+    missingFetchCount,
+    uninspectableCount,
+  };
+});
+
+const countUnpreservedTips = Effect.fnUntraced(function* (
+  readHistoryGit: HistoryGitReader,
+  tips: ReadonlyArray<string>,
+  anchors: ReadonlyArray<string>,
+) {
+  if (tips.length === 0 || anchors.length === 0) return 0;
+  const first = (yield* readHistoryGit([
+    "rev-list",
+    "--max-count=1",
+    ...tips,
+    "--not",
+    ...anchors,
+  ])).trim();
+  if (!first) return 0;
+  const listed = (yield* readHistoryGit(["rev-list", "--no-walk", ...tips, "--not", ...anchors]))
+    .split(/\r?\n/)
+    .filter(Boolean);
+  return listed.length > 0 ? listed.length : 1;
+});
+
+const inspectTrackedIndex = Effect.fnUntraced(function* (cwd: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const index = yield* trackedIndex(cwd);
+  const trackedLinks: Array<string> = [];
+  const holds: Array<WorktreeReleaseHoldItem> = [];
+  if (index && !index.endsWith("\0")) {
+    holds.push({
+      code: "incomplete_index",
+      severity: "refuse",
+      reason: "incomplete worktree index",
+      fix: "Inspect the worktree index with git status and repair it before queuing again.",
+    });
+    return { index, trackedLinks, holds };
+  }
+  let hiddenChanges = false;
+  let badGitlink = false;
+  let dirtyGitlink = false;
+  for (const item of index.split("\0").filter(Boolean)) {
+    const entry = /^H (100644|100755|120000|160000) [a-f0-9]+ 0\t/.exec(item);
+    if (!entry) {
+      hiddenChanges = true;
+      continue;
+    }
+    if (windowsSetupHost && entry[1] === "120000") trackedLinks.push(item.slice(entry[0].length));
+    if (entry[1] !== "160000") continue;
+    // Git status can omit arbitrary files inside an uninitialized gitlink.
+    const name = item.slice(entry[0].length);
+    if (
+      name.includes("\uFFFD") ||
+      path.isAbsolute(name) ||
+      name.split(/[\\/]/).some((part) => !part || part === "." || part === "..")
+    ) {
+      badGitlink = true;
+      continue;
+    }
+    const target = path.join(cwd, name);
+    if (
+      (yield* existingWorkspacePath(target)) !== target ||
+      !(yield* lstatReleaseEntry(target)).isDirectory() ||
+      (yield* fs.readDirectory(target)).length
+    ) {
+      dirtyGitlink = true;
+    }
+  }
+  if (hiddenChanges) {
+    holds.push({
+      code: "hidden_index_changes",
+      severity: "refuse",
+      reason: "worktree index contains hidden changes",
+      fix: "Clear assume-unchanged/skip-worktree flags or commit/discard staged changes, then queue again.",
+    });
+  }
+  if (badGitlink) {
+    holds.push({
+      code: "gitlink_uninspectable",
+      severity: "refuse",
+      reason: "gitlink path could not be inspected",
+      fix: "Inspect submodule entries in this worktree before queuing again.",
+    });
+  }
+  if (dirtyGitlink) {
+    holds.push({
+      code: "gitlink_local_data",
+      severity: "refuse",
+      reason: "gitlink contains local data",
+      fix: "Preserve or remove local files inside the uninitialized submodule directory, then queue again.",
+    });
+  }
+  return { index, trackedLinks, holds };
+});
+
+const inspectWorktreeReleasePreflight = Effect.fn("WorktreeRelease.preflight")(function* (input: {
+  readonly cwd: string;
+  readonly head: string | null;
+  readonly branch: string | null;
+  readonly registeredBranch: string | null;
+  readonly family: ReleaseRequest["family"];
+  readonly durableRef: string;
+  readonly alsoDurable?: readonly string[];
+  readonly saveIgnored: boolean;
+  readonly dbProjectRoot: string | null;
+}) {
+  const {
+    cwd,
+    head,
+    branch,
+    registeredBranch,
+    family,
+    durableRef,
+    alsoDurable,
+    saveIgnored,
+    dbProjectRoot,
+  } = input;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const holds: Array<WorktreeReleaseHoldItem> = [];
+  const readHistoryGit: HistoryGitReader = (args, options) => readGit(cwd, args, options);
+
+  if (family && !(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args)))) {
+    holds.push({
+      code: "family_hook_unavailable",
+      severity: "refuse",
+      reason: familyHookUnavailable,
+      fix: "Upgrade Git to a version supporting family checkout hooks before releasing a shared checkout.",
+    });
+  }
+
+  const registrations = yield* readGit(cwd, ["worktree", "list", "--porcelain", "-z"]);
+  const mainEntry = registrations.split("\0", 1)[0];
+  const gitProjectRoot = mainEntry?.startsWith("worktree ")
+    ? mainEntry.slice("worktree ".length)
+    : null;
+  let projectRoot: string | null = gitProjectRoot;
+  let dbProjectMissing = false;
+  if (dbProjectRoot !== null) {
+    if (yield* fs.exists(dbProjectRoot)) {
+      projectRoot = dbProjectRoot;
+    } else {
+      dbProjectMissing = true;
+      holds.push({
+        code: "project_unavailable",
+        severity: "refuse",
+        reason: "The thread's project workspace root is unavailable on disk.",
+        fix: "Restore or update the project's workspace root before queuing a worktree release.",
+      });
+    }
+  }
+
+  let registration: { readonly admin: string; readonly common: string } | null = null;
+  if (projectRoot === null) {
+    holds.push({
+      code: "registration_mismatch",
+      severity: "refuse",
+      reason: "checkout registration changed",
+      fix: "Verify the worktree is registered with its Git repository via git worktree list --porcelain.",
+    });
+  } else if (!dbProjectMissing) {
+    const resolvedTop = yield* existingWorkspacePath(
+      gitOutputLine(yield* readGit(cwd, ["rev-parse", "--show-toplevel"])),
+    );
+    if (resolvedTop !== cwd) {
+      holds.push({
+        code: "working_directory_changed",
+        severity: "refuse",
+        reason: "working directory changed",
+        fix: "Pass the worktree root directory to --worktree.",
+      });
+    } else {
+      registration = yield* worktreeRegistration(cwd, projectRoot);
+      if (!registration) {
+        holds.push({
+          code: "registration_mismatch",
+          severity: "refuse",
+          reason: "checkout registration changed",
+          fix: "Verify the checkout belongs to the thread's project repository.",
+        });
+      }
+    }
+  }
+
+  // Validate --durable-ref and every --also-durable-ref against Git and the checkout's own branch.
+  const effectiveBranch = branch ?? registeredBranch;
+  const anchors: Array<string> = [];
+  const allRefs = [...new Set([durableRef, ...(alsoDurable ?? [])])];
+  for (const ref of allRefs) {
+    if (!DURABLE_REF_PATTERN.test(ref)) {
+      holds.push({
+        code: "invalid_durable_ref",
+        severity: "refuse",
+        reason: `Durable ref ${ref} must start with refs/heads/, refs/remotes/, or refs/archive/.`,
+        fix: "Pass a full durable ref such as refs/remotes/origin/main or refs/archive/<name>.",
+      });
+      continue;
+    }
+    const formatted = yield* Effect.result(readGit(cwd, ["check-ref-format", ref]));
+    if (Result.isFailure(formatted)) {
+      holds.push({
+        code: "invalid_durable_ref",
+        severity: "refuse",
+        reason: `Durable ref ${ref} is not a valid Git ref name.`,
+        fix: "Pass a valid full ref such as refs/remotes/origin/main or refs/archive/<name>.",
+      });
+      continue;
+    }
+    if (effectiveBranch !== null && ref === "refs/heads/" + effectiveBranch) {
+      holds.push({
+        code: "durable_ref_is_worktree_branch",
+        severity: "refuse",
+        reason: `Durable ref ${ref} is the worktree's own branch, which cannot serve as a durable anchor.`,
+        fix: `Archive the tip at a separate ref such as refs/archive/${effectiveBranch} (or pass a remote-tracking ref like refs/remotes/origin/main), then queue again.`,
+      });
+      continue;
+    }
+    const anchor = gitOutputLine(
+      yield* readGit(cwd, ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref]),
+    ).split("\0");
+    if (anchor.length !== 3 || anchor[0] !== ref || !oid.test(anchor[1]!) || anchor[2] !== "") {
+      holds.push({
+        code: "durable_ref_unavailable",
+        severity: "refuse",
+        reason: `Durable ref ${ref} is unavailable (missing or symbolic ref).`,
+        fix: "Verify the ref exists and points directly to a commit (for example, fetch origin or create an archive ref), then queue again.",
+      });
+      continue;
+    }
+    anchors.push(anchor[1]!);
+  }
+
+  let setupProof: SetupProof | null = null;
+  let hasSetupProofFile = false;
+  if (registration && projectRoot !== null) {
+    if (yield* fs.exists(path.join(registration.common, "info", "grafts"))) {
+      holds.push({
+        code: "repository_grafts",
+        severity: "refuse",
+        reason: "repository uses grafts",
+        fix: "Remove .git/info/grafts before queuing a worktree release.",
+      });
+    }
+    const adminInspection = yield* inspectAdminDirectory({
+      cwd,
+      projectRoot,
+      admin: registration.admin,
+      currentHead: head,
+      initialLocalTips: head ? [head] : [],
+      readHistoryGit,
+    });
+    setupProof = adminInspection.setupProof;
+    hasSetupProofFile = adminInspection.hasSetupProofFile;
+    holds.push(...adminInspection.holds);
+
+    if (!adminInspection.tipLimitExceeded) {
+      const fetchOnlyTips = [...adminInspection.fetchTips].filter(
+        (tip) => !adminInspection.localTips.has(tip),
+      );
+      const objects = yield* inspectTipObjects(
+        readHistoryGit,
+        adminInspection.localTips,
+        fetchOnlyTips,
+      );
+      if (objects.missingFetchCount > 0) {
+        holds.push({
+          code: "fetch_head_missing_objects",
+          severity: "refuse",
+          count: objects.missingFetchCount,
+          reason: `FETCH_HEAD references ${objects.missingFetchCount} missing Git ${objects.missingFetchCount === 1 ? "object" : "objects"} not present in the local object store.`,
+          fix: "Fetch or recover the missing object(s) if needed, or clear the stale FETCH_HEAD entry once verified, then queue again.",
+        });
+      }
+      if (objects.missingLocalCount > 0) {
+        holds.push({
+          code: "worktree_history_missing_objects",
+          severity: "refuse",
+          count: objects.missingLocalCount,
+          reason: `Worktree history references ${objects.missingLocalCount} missing Git ${objects.missingLocalCount === 1 ? "object" : "objects"}.`,
+          fix: "Inspect the repository object store and recover the missing history before queuing again.",
+        });
+      }
+      if (objects.uninspectableCount > 0) {
+        holds.push({
+          code: "history_uninspectable",
+          severity: "refuse",
+          count: objects.uninspectableCount,
+          reason: `Worktree history references ${objects.uninspectableCount} non-commit ${objects.uninspectableCount === 1 ? "object" : "objects"}.`,
+          fix: "Inspect worktree reflogs and FETCH_HEAD before queuing again.",
+        });
+      }
+      if (anchors.length > 0) {
+        const unpreservedLocalCount = yield* countUnpreservedTips(
+          readHistoryGit,
+          objects.existingLocal,
+          anchors,
+        );
+        if (unpreservedLocalCount > 0) {
+          holds.push({
+            code: "commits_outside_durable_ref",
+            severity: "refuse",
+            count: unpreservedLocalCount,
+            reason: `Worktree has ${unpreservedLocalCount} commit ${unpreservedLocalCount === 1 ? "tip" : "tips"} outside the durable ref(s).`,
+            fix: "Ensure local commits are reachable from --durable-ref or archive them and pass --also-durable-ref <full-ref>, then queue again.",
+          });
+        }
+        const unpreservedFetchCount = yield* countUnpreservedTips(
+          readHistoryGit,
+          objects.existingFetchOnly,
+          anchors,
+        );
+        if (unpreservedFetchCount > 0) {
+          holds.push({
+            code: "fetch_head_outside_durable_ref",
+            severity: "refuse",
+            count: unpreservedFetchCount,
+            reason: `FETCH_HEAD has ${unpreservedFetchCount} ${unpreservedFetchCount === 1 ? "record" : "records"} outside the durable ref(s).`,
+            fix: "Pass --also-durable-ref <full-ref> for a ref covering the fetched commit(s) (for example refs/remotes/origin/main or an archive ref), then queue again.",
+          });
+        }
+      }
+    }
+  }
+
+  const indexInspection = yield* inspectTrackedIndex(cwd);
+  holds.push(...indexInspection.holds);
+
+  const status = yield* worktreeStatus(cwd);
+  const statusRecords = status.split("\0").filter(Boolean);
+  let dirtyCount = 0;
+  let hasIgnored = false;
+  for (let i = 0; i < statusRecords.length; i++) {
+    const record = statusRecords[i]!;
+    if (record.startsWith("!! ")) {
+      hasIgnored = true;
+      continue;
+    }
+    dirtyCount++;
+    if (/^[RC]|^.[RC]/.test(record)) i++;
+  }
+  if (dirtyCount > 0) {
+    holds.push({
+      code: "dirty_worktree",
+      severity: "refuse",
+      count: dirtyCount,
+      reason: `Worktree contains ${dirtyCount} tracked or untracked local ${dirtyCount === 1 ? "change" : "changes"}.`,
+      fix: "Commit, stash, or remove local tracked/untracked changes, then queue again.",
+    });
+  }
+  if (hasIgnored && !saveIgnored) {
+    if (!hasSetupProofFile) {
+      holds.push({
+        code: "unpreserved_ignored_files",
+        severity: "refuse",
+        reason: "Worktree contains ignored local files and --save-ignored was not set.",
+        fix: "Queue again with --save-ignored to preserve ignored files in a private backup, or remove them.",
+      });
+    } else if (setupProof?.inPlace) {
+      holds.push({
+        code: "setup_in_place_requires_save_ignored",
+        severity: "held",
+        reason: "Worktree dependencies were installed in place and --save-ignored was not set.",
+        fix: "Queue again with --save-ignored to preserve ignored files, or remove them.",
+      });
+    }
+  }
+
+  if (!indexInspection.holds.some((hold) => hold.code === "incomplete_index")) {
+    const metadataHold = yield* trackedPosixMetadataHold(cwd, indexInspection.index);
+    if (metadataHold) {
+      holds.push({
+        code: "tracked_posix_metadata",
+        severity: "refuse",
+        reason: metadataHold,
+        fix: "Remove custom extended attributes, resource forks, or ACLs from the named tracked file, then queue again.",
+      });
+    }
+  }
+
+  return { holds, setupProof, hasSetupProofFile, status };
+});
+
 // An interrupted removal lasts longer than the approval that first checked these refs.
 const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (input: {
   request: ReleaseRequest;
@@ -1862,119 +3246,53 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   staged?: true;
 }) {
   const { request, projectRoot, cwd, admin, common, staged } = input;
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const readHistoryGit = (args: string[]) =>
-    readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args);
+  const readHistoryGit: HistoryGitReader = (args, options) =>
+    readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args, options);
   const repositoryHold = yield* releaseRepositoryHold(request, staged ? projectRoot : cwd, common);
   if (repositoryHold) return repositoryHold;
   const anchors = yield* releaseAnchors(request, readHistoryGit);
   if (typeof anchors === "string") return anchors;
-  const holdsOnlyFolders = Effect.fnUntraced(function* (directory: string) {
-    if (!(yield* lstatReleaseEntry(directory)).isDirectory()) return false;
-    const entries = yield* fs.readDirectory(directory, { recursive: true });
-    if (entries.length > 256) return false;
-    for (const entry of entries)
-      if (!(yield* lstatReleaseEntry(path.join(directory, entry))).isDirectory()) return false;
-    return true;
-  });
   const currentHead = (yield* readHistoryGit(["rev-parse", "--verify", "HEAD"])).trim();
   if (!oid.test(currentHead)) return "worktree history could not be inspected";
-  if (windowsSetupHost && !staged) {
-    const hold = yield* windowsInspectionHold(
-      admin,
-      { scanTimeoutMs: 15_000 },
-      "worktree metadata requires its owner",
+  const inspected = yield* inspectAdminDirectory({
+    cwd,
+    projectRoot,
+    admin,
+    currentHead,
+    initialLocalTips: [request.head, currentHead],
+    ...(staged ? { staged } : {}),
+    readHistoryGit,
+  });
+  if (inspected.holds.length > 0) return inspected.holds[0]!.reason;
+  const allTips = [...new Set([...inspected.localTips, ...inspected.fetchTips])];
+  const revList = yield* Effect.result(
+    readHistoryGit(["rev-list", "--max-count=1", ...allTips, "--not", ...anchors]),
+  );
+  if (Result.isFailure(revList)) {
+    const fetchOnlyTips = [...inspected.fetchTips].filter((tip) => !inspected.localTips.has(tip));
+    const objects = yield* Effect.result(
+      inspectTipObjects(readHistoryGit, inspected.localTips, fetchOnlyTips),
     );
-    if (hold) return hold;
-  }
-  const tips = new Set([request.head, currentHead]);
-  let setupProof: Awaited<ReturnType<typeof readSetupProof>> = null;
-  for (const name of yield* fs.readDirectory(admin)) {
-    if (
-      ["HEAD", "index", "commondir", "gitdir"].includes(name) ||
-      (staged && (name === "locked" || name === windowsRemovalPlanName))
-    )
-      continue;
-    if (name === setupProofName) {
-      const read = yield* Effect.result(readCheckoutSetupProof(cwd, admin, projectRoot));
-      if (Result.isFailure(read))
-        return failedCheckHold(
-          "worktree setup metadata requires its owner",
-          "reading worktree setup metadata",
-          read.failure,
-        );
-      setupProof = read.success;
-      if (!setupProof) return "worktree setup metadata requires its owner";
-      continue;
-    }
-    let file = path.join(admin, name);
-    // Git keeps the emptied folders of a deleted worktree-only ref (refs/worktree, refs/bisect)
-    // and of its reflog under logs/refs.
-    if (name === "refs") {
-      if (!(yield* holdsOnlyFolders(file))) return "worktree has private refs";
-      continue;
-    }
-    if (name === "AUTO_MERGE") {
-      const marker = yield* readAutoMergeMarker(file);
-      if (marker === null) return "worktree metadata requires its owner";
-      const tree = (yield* readHistoryGit([
-        "rev-parse",
-        "--verify",
-        currentHead + "^{tree}",
-      ])).trim();
-      if (!oid.test(tree) || marker !== tree + "\n")
-        return "worktree has an unpreserved auto-merge tree";
-      continue;
-    }
-    if (name === "logs") {
-      if (!(yield* lstatReleaseEntry(file)).isDirectory()) return "worktree has private reflogs";
-      const logs = yield* fs.readDirectory(file);
-      for (const log of logs)
-        if (log !== "HEAD" && (log !== "refs" || !(yield* holdsOnlyFolders(path.join(file, log)))))
-          return "worktree has private reflogs";
-      if (!logs.includes("HEAD")) continue;
-      file = path.join(file, "HEAD");
-    } else if (!["ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG"].includes(name))
-      return `worktree metadata ${name} requires its owner`;
-    const stat = yield* lstatReleaseEntry(file);
-    if (stat.size > 4 * 1024 * 1024 || !stat.isFile())
-      return "worktree metadata exceeds inspection limit";
-    const contents = yield* fs.readFileString(file);
-    if (name === "COMMIT_EDITMSG") {
-      // A power cut can leave the file zero-filled; with no text it holds no message to keep.
-      if (contents.replaceAll("\0", "").trim() === "") continue;
-      if (
-        contents.replaceAll("\r\n", "\n") !==
-        (yield* readHistoryGit(["log", "-1", "--format=format:%B", "HEAD"])).replaceAll(
-          "\r\n",
-          "\n",
-        )
-      )
-        return "worktree contains an unpreserved commit message";
-      continue;
-    }
-    for (const line of contents.split(/\r?\n/).filter(Boolean)) {
-      const hashes = name === "logs" ? line.split(" ", 2) : [line.split("\t")[0]!];
-      if (name === "logs" && hashes.length !== 2) return "worktree history could not be inspected";
-      for (const hash of hashes) {
-        if (!oid.test(hash)) return "worktree history could not be inspected";
-        if (!/^0+$/.test(hash)) tips.add(hash);
+    if (Result.isSuccess(objects)) {
+      if (objects.success.missingFetchCount > 0) {
+        const count = objects.success.missingFetchCount;
+        return `FETCH_HEAD references ${count} missing Git ${count === 1 ? "object" : "objects"}`;
       }
-      if (tips.size > 256) return "worktree history exceeds inspection limit";
+      if (objects.success.missingLocalCount > 0) {
+        const count = objects.success.missingLocalCount;
+        return `worktree history references ${count} missing Git ${count === 1 ? "object" : "objects"}`;
+      }
     }
+    return yield* revList.failure;
   }
-  if ((yield* readHistoryGit(["rev-list", "--max-count=1", ...tips, "--not", ...anchors])).trim())
-    return "worktree has commits outside the durable ref";
-  return { setupProof };
+  if (revList.success.trim()) return "worktree has commits outside the durable ref";
+  return { setupProof: inspected.setupProof };
 });
 
 export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
   request: ReleaseRequest,
   projectRoot: string,
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
   const cwd = request.worktreePath;
   if (request.family && !(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args))))
     return familyHookUnavailable;
@@ -1984,30 +3302,9 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
   const history = yield* releaseHistory({ request, projectRoot, cwd, admin, common });
   if (typeof history === "string") return history;
   const { setupProof } = history;
-  const index = yield* trackedIndex(cwd);
-  if (index && !index.endsWith("\0")) return "incomplete worktree index";
-  const trackedLinks: string[] = [];
-  for (const item of index.split("\0").filter(Boolean)) {
-    const entry = /^H (100644|100755|120000|160000) [a-f0-9]+ 0\t/.exec(item);
-    if (!entry) return "worktree index contains hidden changes";
-    if (windowsSetupHost && entry[1] === "120000") trackedLinks.push(item.slice(entry[0].length));
-    if (entry[1] !== "160000") continue;
-    // Git status can omit arbitrary files inside an uninitialized gitlink.
-    const name = item.slice(entry[0].length);
-    if (
-      name.includes("\uFFFD") ||
-      path.isAbsolute(name) ||
-      name.split(/[\\/]/).some((part) => !part || part === "." || part === "..")
-    )
-      return "gitlink path could not be inspected";
-    const target = path.join(cwd, name);
-    if (
-      (yield* existingWorkspacePath(target)) !== target ||
-      !(yield* lstatReleaseEntry(target)).isDirectory() ||
-      (yield* fs.readDirectory(target)).length
-    )
-      return "gitlink contains local data";
-  }
+  const indexInspection = yield* inspectTrackedIndex(cwd);
+  if (indexInspection.holds.length > 0) return indexInspection.holds[0]!.reason;
+  const { index, trackedLinks } = indexInspection;
   const status = yield* worktreeStatus(cwd);
   if (status.split("\0").some((record) => record && !record.startsWith("!! ")))
     return "worktree contains tracked, untracked or ignored local data";

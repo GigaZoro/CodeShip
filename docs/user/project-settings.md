@@ -755,6 +755,12 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
+`t3 thread release-worktree` verifies the thread's registered path, branch, run state, durable refs,
+and checkout metadata before queuing: exit `0` means accepted for the cleanup sweep (not yet removed;
+an active run still queues with a note), exit `1` means refused with the reasons and fixes without
+queuing, and exit `2` means queued but held (for example, a stale or unverifiable setup proof). Use
+`--json` for machine-readable output.
+
 Run `t3 thread release-queue` on the server machine to see pending requests and their last
 known hold reasons. Requests pending for at least 24 hours are marked stale. Use `--json`
 for scripting.

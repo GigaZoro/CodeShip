@@ -4103,8 +4103,16 @@ it.live("releases the bound family only after every member settles and delivers"
         "Parent has not received this delegate's result",
       );
       yield* recordParentRead;
+      fixture.setThreads([owner, { ...child, status: "failed" as const }]);
+      expect((yield* fixture.service.runNow).entries[0]).toMatchObject({
+        outcome: "kept",
+        reason: "Withdrew release request because run child-run ended with status failed",
+      });
+      expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+        null,
+      );
+      yield* fixture.ownershipStore.queueRelease({ request });
       for (const changed of [
-        { ...child, status: "failed" as const },
         { ...child, latestRunId: RunId.make("another-run"), latestUserMessageAt: at(0) },
         { ...child, settledAt: null },
       ]) {
@@ -10314,4 +10322,123 @@ it.live("fails closed without deleting a quarantined worktree when listPendingRe
       });
     }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
   ),
+);
+
+it.live("removes a released worktree whose admin folder contains a regular gc.log", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* cleanupFixture(undefined, true);
+      fixture.disable();
+      const runId = RunId.make("gc-log-run");
+      const owner = shell({
+        status: "completed",
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        latestRunId: runId,
+        latestRunCompletedAt: at(-DAY_MS),
+        settledAt: at(-DAY_MS),
+      });
+      fixture.setThreads([owner]);
+      const admin = (yield* fixture.command(fixture.worktree, [
+        "rev-parse",
+        "--absolute-git-dir",
+      ])).stdout.trim();
+      yield* fs.writeFileString(
+        NodePath.join(admin, "gc.log"),
+        "warning: There are too many unreachable loose objects; run 'git prune' to remove them.\n",
+      );
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      const report = yield* fixture.service.runNow;
+      expect(report.counts.removed).toBe(1);
+      expect(yield* fs.exists(fixture.worktree)).toBe(false);
+      expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "released",
+        releaseStage: "released",
+      });
+    }),
+  ),
+);
+
+it.live.each(["failed", "cancelled", "interrupted"] as const)(
+  "withdraws a release request for a %s run so ordinary cleanup removes an inactive checkout, while holding an active run",
+  (endedStatus) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* cleanupFixture(
+          {
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 7,
+          },
+          true,
+        );
+        const runId = RunId.make(`run-${endedStatus}`);
+        const baseOwner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          latestRunId: runId,
+          createdAt: at(-10 * DAY_MS),
+          latestRunRequestedAt: at(-10 * DAY_MS),
+          latestRunStartedAt: at(-10 * DAY_MS),
+          latestRunCompletedAt: at(-10 * DAY_MS),
+        });
+        fixture.setThreads([
+          {
+            ...baseOwner,
+            status: "running",
+            activeRunId: runId,
+            activityRunStatus: "running",
+            latestRunCompletedAt: null,
+          },
+        ]);
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: baseOwner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+
+        // Active runs must stay queued and held, never withdrawn.
+        const activeSweep = yield* fixture.service.runNow;
+        expect(activeSweep.entries[0]?.outcome).toBe("kept");
+        expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+          "queued",
+        );
+
+        // Once the approved run ends without completing, the sweep withdraws the dead request.
+        fixture.setThreads([
+          {
+            ...baseOwner,
+            status: endedStatus,
+            activeRunId: null,
+            activityRunStatus: null,
+          },
+        ]);
+        const withdrawnSweep = yield* fixture.service.runNow;
+        expect(withdrawnSweep.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: `Withdrew release request because run ${runId} ended with status ${endedStatus}`,
+        });
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "active",
+          releaseStage: null,
+          requestJson: null,
+        });
+        expect(yield* fs.exists(fixture.worktree)).toBe(true);
+
+        // With the stuck request gone, ordinary inactivity cleanup removes the checkout.
+        const ordinarySweep = yield* fixture.service.runNow;
+        expect(ordinarySweep.counts.removed).toBe(1);
+        expect(ordinarySweep.entries[0]?.outcome).toBe("removed");
+        expect(yield* fs.exists(fixture.worktree)).toBe(false);
+      }),
+    ),
 );

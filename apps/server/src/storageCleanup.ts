@@ -1566,22 +1566,39 @@ const make = Effect.gen(function* () {
     return ok ? null : withdrawn;
   });
 
-  const finishedSupersedingRun = (
+  const isTerminalRunStatus = (status: OrchestrationV2ThreadShell["status"]) =>
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "interrupted" ||
+    status === "rolled_back";
+
+  const uncompletableApprovedRun = (
     owner: OrchestrationV2ThreadShell,
     approved: ReleaseRequest["runId"],
-  ) =>
-    owner.latestRunId !== null &&
-    owner.latestRunId !== approved &&
-    owner.latestRunCompletedAt != null &&
-    owner.activityRunStatus == null &&
-    (owner.status === "completed" ||
-      owner.status === "failed" ||
-      owner.status === "cancelled" ||
-      owner.status === "interrupted") &&
-    (owner.latestUserMessageAt === null ||
-      !DateTime.isGreaterThan(owner.latestUserMessageAt, owner.latestRunCompletedAt))
-      ? owner.latestRunId
-      : null;
+  ): string | null => {
+    if (
+      owner.latestRunId !== null &&
+      owner.latestRunId !== approved &&
+      owner.latestRunCompletedAt != null &&
+      owner.activityRunStatus == null &&
+      isTerminalRunStatus(owner.status) &&
+      (owner.latestUserMessageAt === null ||
+        !DateTime.isGreaterThan(owner.latestUserMessageAt, owner.latestRunCompletedAt))
+    ) {
+      return `withdrew release request superseded by finished run ${owner.latestRunId}`;
+    }
+    if (
+      owner.latestRunId === approved &&
+      owner.activeRunId === null &&
+      owner.activityRunStatus == null &&
+      owner.status !== "completed" &&
+      isTerminalRunStatus(owner.status)
+    ) {
+      return `withdrew release request because run ${approved} ended with status ${owner.status}`;
+    }
+    return null;
+  };
 
   const deliveryHold = Effect.fn("StorageCleanup.deliveryHold")(function* (
     shell: OrchestrationV2ThreadShell,
@@ -2492,19 +2509,18 @@ const make = Effect.gen(function* () {
           const approvals = release.request.family ?? [release.request];
           for (const approved of approvals) {
             const shell = threadsById.get(approved.threadId);
-            const supersedingRun = shell && finishedSupersedingRun(shell, approved.runId);
-            if (!supersedingRun) continue;
+            const uncompletable = shell && uncompletableApprovedRun(shell, approved.runId);
+            if (!uncompletable) continue;
             const hold = yield* withWorkspaceLease(
               worktreePath,
               threadCommands.withLock(
                 approved.threadId,
                 Effect.gen(function* () {
                   const current = yield* projections.getThreadShell(approved.threadId);
-                  const newer = current && finishedSupersedingRun(current, approved.runId);
-                  if (!newer) return "run activity changed during inspection";
+                  const reason = current && uncompletableApprovedRun(current, approved.runId);
+                  if (!reason) return "run activity changed during inspection";
                   const hold = yield* withdrawRelease(release);
                   if (hold !== null) return hold;
-                  const reason = `withdrew release request superseded by finished run ${newer}`;
                   yield* Effect.logInfo(sentence(reason), { threadId: release.request.threadId });
                   return reason;
                 }),

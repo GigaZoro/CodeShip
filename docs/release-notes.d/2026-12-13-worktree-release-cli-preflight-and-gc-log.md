@@ -1,0 +1,5 @@
+## 2026-12-13 — Worktree release CLI preflight checks and `gc.log` support
+
+- `t3 thread release-worktree` now checks thread ownership, registered worktree path, branch, latest run and run status, durable refs (including `--also-durable-ref`), checkout history (`FETCH_HEAD` missing or unpreserved objects with safe counts), and admin/working-tree metadata before queuing: exit `0` means accepted for the cleanup sweep (still waiting for any active run), exit `1` refuses the request without queuing while listing every cheap hold and fix at once, and exit `2` queues a request that will be held (such as a stale or unverifiable setup proof) with its hold reason recorded immediately (AB#7221).
+- Regular `gc.log` files within the inspection limit in a worktree's Git admin folder no longer hold worktree releases.
+- Storage cleanup now withdraws pending worktree release requests whose approved run ended without completing (`failed`, `cancelled`, `interrupted`, or `rolled_back`) so ordinary cleanup policies can reclaim inactive checkouts again.

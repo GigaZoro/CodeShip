@@ -511,6 +511,7 @@ export interface WorktreeOwnershipStoreShape {
     readonly requestJson?: string;
     readonly adminName?: string | null;
     readonly queuedAt?: string;
+    readonly holdReason?: string | null;
   }) => Effect.Effect<WorkspaceRow, WorktreeOwnershipError>;
   readonly claimRelease: (input: {
     readonly worktreePath: string;
@@ -913,7 +914,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                   ${id}, ${canonicalPath}, ${foldedPath}, ${input.adminName ?? null}, 'worktree',
                   ${projectId}, ${input.request.branch}, 'branch', ${input.request.head},
                   'active', 'queued', NULL, ${input.request.durableRef},
-                  ${encoded}, NULL, ${queuedAt}, ${now}, ${now}
+                  ${encoded}, ${input.holdReason ?? null}, ${queuedAt}, ${now}, ${now}
                 )
                 ON CONFLICT(canonical_path) DO UPDATE SET
                   folded_path = excluded.folded_path,
@@ -938,7 +939,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                   request_json = excluded.request_json,
                   hold_reason = CASE
                     WHEN workspaces.state = 'quarantined' THEN workspaces.hold_reason
-                    ELSE NULL
+                    ELSE excluded.hold_reason
                   END,
                   queued_at = excluded.queued_at,
                   updated_at = excluded.updated_at
@@ -1997,7 +1998,12 @@ const withStandaloneDb = <A>(
   );
 
 export const queueReleaseInDatabase = Effect.fn("WorktreeOwnershipStore.queueReleaseInDatabase")(
-  function* (dbPath: string, request: ReleaseRequest, requestJson: string) {
+  function* (
+    dbPath: string,
+    request: ReleaseRequest,
+    requestJson: string,
+    holdReason: string | null = null,
+  ) {
     if (!(yield* directoryEntryExists(dbPath))) {
       return yield* new WorktreeOwnershipError({
         operation: "queueReleaseInDatabase",
@@ -2031,7 +2037,7 @@ export const queueReleaseInDatabase = Effect.fn("WorktreeOwnershipStore.queueRel
             project_id, branch, head_state, last_known_head_sha,
             state, release_stage, release_epoch, durable_ref,
             request_json, hold_reason, queued_at, created_at, updated_at
-          ) VALUES (?, ?, ?, NULL, 'worktree', ?, ?, 'branch', ?, 'active', 'queued', NULL, ?, ?, NULL, ?, ?, ?)
+          ) VALUES (?, ?, ?, NULL, 'worktree', ?, ?, 'branch', ?, 'active', 'queued', NULL, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(canonical_path) DO UPDATE SET
             folded_path = excluded.folded_path,
             project_id = COALESCE(excluded.project_id, workspaces.project_id),
@@ -2043,7 +2049,7 @@ export const queueReleaseInDatabase = Effect.fn("WorktreeOwnershipStore.queueRel
             release_epoch = CASE WHEN workspaces.state = 'releasing' THEN workspaces.release_epoch ELSE NULL END,
             durable_ref = excluded.durable_ref,
             request_json = excluded.request_json,
-            hold_reason = CASE WHEN workspaces.state = 'quarantined' THEN workspaces.hold_reason ELSE NULL END,
+            hold_reason = CASE WHEN workspaces.state = 'quarantined' THEN workspaces.hold_reason ELSE excluded.hold_reason END,
             queued_at = excluded.queued_at,
             updated_at = excluded.updated_at
         `).run(
@@ -2055,6 +2061,7 @@ export const queueReleaseInDatabase = Effect.fn("WorktreeOwnershipStore.queueRel
           request.head,
           request.durableRef,
           requestJson,
+          holdReason,
           now,
           now,
           now,
