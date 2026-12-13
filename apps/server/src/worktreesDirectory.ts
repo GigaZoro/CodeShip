@@ -4,6 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
 
 import { resolveWorkspacePath } from "./workspace/workspaceLease.ts";
 import * as ServerConfig from "./config.ts";
@@ -45,12 +46,31 @@ export function managedWorktreesDirectories(
   return [...directories];
 }
 
+/** The folders the storage sweep removes checkouts from. */
+export const sweptWorktreesDirectories = Effect.fnUntraced(function* (
+  settings: {
+    readonly worktreesDirectory: string;
+    readonly previousWorktreesDirectories: ReadonlyArray<string>;
+  },
+  config: { readonly baseDir: string; readonly worktreesDir: string },
+) {
+  const path = yield* Path.Path;
+  // A git worktree's dev home is seeded from real data, so its threads and any
+  // copied settings can point at the developer's real worktrees.
+  if ((yield* resolveWorktreeT3Home(config.baseDir)) === path.resolve(config.baseDir))
+    return [config.worktreesDir];
+  return managedWorktreesDirectories(
+    settings,
+    config.worktreesDir,
+    path,
+    yield* HostProcess.HomeDirectory,
+  );
+});
+
 // Client paths/branches are untrusted; recreate only real paths matching managed-folder/repo/branch.
-export const makeIsManagedWorktreePath = Effect.gen(function* () {
+export const makeIsManagedWorktreePathIn = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const serverConfig = yield* ServerConfig.ServerConfig;
-  const serverSettings = yield* ServerSettings.ServerSettingsService;
 
   // Match Git's symlink-following location: nearest real ancestor plus missing path components.
   const realLocation = (target: string): Effect.Effect<string> =>
@@ -67,26 +87,15 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
     path.sep === "\\" && (yield* HostProcess.isWindows)
       ? (target: string) => resolveWorkspacePath(target).pipe(Effect.orElseSucceed(() => null))
       : realLocation;
-  return Effect.fn("worktreesDirectory.isManagedWorktreePath")(function* (worktreePath: string) {
+  return Effect.fn("worktreesDirectory.isManagedWorktreePathIn")(function* (
+    worktreePath: string,
+    directories: ReadonlyArray<string>,
+  ) {
     // git resolves a relative path against the project, not the server cwd.
     if (!path.isAbsolute(worktreePath)) return false;
     // Require normalized paths; Git and realPath disagree on .. after symlink traversal.
     if (path.resolve(worktreePath) !== worktreePath) return false;
-    const settings = yield* serverSettings.getSettings.pipe(
-      Effect.orElseSucceed(() => ({
-        worktreesDirectory: "",
-        previousWorktreesDirectories: [],
-      })),
-    );
-    const roots = yield* Effect.forEach(
-      managedWorktreesDirectories(
-        settings,
-        serverConfig.worktreesDir,
-        path,
-        yield* HostProcess.HomeDirectory,
-      ),
-      location,
-    );
+    const roots = yield* Effect.forEach(directories, location);
     const candidate = yield* location(worktreePath);
     if (candidate === null) return false;
     return roots.some((root) => {
@@ -99,5 +108,29 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
         segments.every((segment) => segment !== "" && segment !== "..")
       );
     });
+  });
+});
+
+export const makeIsManagedWorktreePath = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const isManagedWorktreePathIn = yield* makeIsManagedWorktreePathIn;
+  return Effect.fn("worktreesDirectory.isManagedWorktreePath")(function* (worktreePath: string) {
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.orElseSucceed(() => ({
+        worktreesDirectory: "",
+        previousWorktreesDirectories: [],
+      })),
+    );
+    return yield* isManagedWorktreePathIn(
+      worktreePath,
+      managedWorktreesDirectories(
+        settings,
+        serverConfig.worktreesDir,
+        path,
+        yield* HostProcess.HomeDirectory,
+      ),
+    );
   });
 });

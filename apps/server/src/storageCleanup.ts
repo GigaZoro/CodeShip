@@ -2,7 +2,6 @@
 import { CheckpointScopeId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import {
-  IDLE_COMPACTION_TEXT,
   OrchestrationV2AppThreadJson,
   OrchestrationV2ProviderSessionJson,
   type OrchestrationV2ThreadShell,
@@ -21,7 +20,6 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
-import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
 import { compactLegacyId } from "@t3tools/provider-core/server/compactId";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
@@ -66,11 +64,7 @@ import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
-import {
-  isFilesystemRoot,
-  managedWorktreesDirectories,
-  makeIsManagedWorktreePath,
-} from "./worktreesDirectory.ts";
+import { makeIsManagedWorktreePath, sweptWorktreesDirectories } from "./worktreesDirectory.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { gitErrorLines, isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
@@ -89,17 +83,35 @@ import {
   finishWindowsSetupRemoval,
   restoreStagedWindowsCheckout,
   observedCheckoutPath,
+  overlapsReleasePath,
   readWorktreeReleaseQueueHealth,
   summarizeWorktreeReleaseQueue,
   worktreeReleaseName,
   worktreeOwner,
   releasePath,
-  releaseReceiptPath,
   releaseHold,
+  sameReleaseCheckout,
   trackedPosixMetadataHold,
+  usesReleasePath,
   type ReleaseRequest,
 } from "./workspace/worktreeRelease.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import {
+  ACTIVE_RUN_EXISTS_SQL,
+  ACTIVE_RUN_STATUSES,
+  DELETED_OWNER_TOMBSTONES_SQL,
+  ENDED_INCOMPLETE_RUN_STATUSES,
+  RELEASE_RUN_ROWS_SQL,
+  isClosedSideChatOf,
+  isTerminalRunStatus,
+  presentedRunSql,
+  resolveReleaseRoots,
+  subagentAncestors,
+  unlandedWorkHold,
+  worktreePathHold,
+  type DeletedOwnerTombstone,
+  type UnlandedWorkMember,
+} from "./workspace/worktreeReleaseEligibility.ts";
 import {
   WorktreeOwnershipStore,
   directoryEntryExists,
@@ -294,31 +306,19 @@ export function storageCleanupActivityAt(thread: OrchestrationV2ThreadShell): nu
   );
 }
 
-/** Why a checkout whose work never landed stays: only it holds the uncommitted and ignored files. */
-function unlandedWorkHold(
+const unlandedMember = (shell: OrchestrationV2ThreadShell): UnlandedWorkMember => ({
+  settledOverride: shell.settledOverride,
+  settledReason: shell.settledReason,
+  unsettledAt: shell.unsettledAt == null ? null : DateTime.toEpochMillis(shell.unsettledAt),
+  latestRunRequestedAt:
+    shell.latestRunRequestedAt == null ? null : DateTime.toEpochMillis(shell.latestRunRequestedAt),
+});
+
+/** Why a checkout whose work never landed stays, walking subagent parents for a park. */
+const shellUnlandedWorkHold = (
   group: ReadonlyArray<OrchestrationV2ThreadShell>,
   ancestors: ReadonlyArray<OrchestrationV2ThreadShell>,
-) {
-  if (
-    [...group, ...ancestors].some(
-      (member) => member.settledOverride === "settled" && member.settledReason === "parked",
-    )
-  )
-    return "work is parked";
-  // Un-settling drops the parked reason and the activity dates stay old, so until the chat runs
-  // again the same files have nothing else keeping them.
-  if (
-    group.some(
-      (member) =>
-        member.settledOverride === "active" &&
-        member.unsettledAt != null &&
-        (member.latestRunRequestedAt == null ||
-          DateTime.isLessThan(member.latestRunRequestedAt, member.unsettledAt)),
-    )
-  )
-    return "reopened and not run since";
-  return null;
-}
+) => unlandedWorkHold(group.map(unlandedMember), ancestors.map(unlandedMember));
 
 function familyMemberSettled(
   member: OrchestrationV2ThreadShell,
@@ -693,24 +693,6 @@ const make = Effect.gen(function* () {
       relative !== ".." &&
       !relative.startsWith(`..${path.sep}`) &&
       !path.isAbsolute(relative)
-    );
-  };
-  // Untraced like the other per-row helpers: a span for each filled the server trace.
-  const usesReleasePath = Effect.fnUntraced(function* (root: string, candidate: string) {
-    const cwd = path.resolve(candidate);
-    if (pathKey(cwd) === pathKey(root) || inside(root, cwd)) return true;
-    const real = yield* observedCheckoutPath(cwd);
-    return real !== null && (pathKey(real) === pathKey(root) || inside(root, real));
-  });
-  // Git may store a symlinked ancestor. A symlink at the checkout itself is never an owner binding.
-  const sameReleaseCheckout = (stored: string, canonical: string) => {
-    if (!path.isAbsolute(stored) || path.resolve(stored) !== stored) return Effect.succeed(false);
-    if (stored === canonical) return Effect.succeed(true);
-    const leaf = path.basename(stored);
-    if (leaf !== path.basename(canonical)) return Effect.succeed(false);
-    return releaseReceiptPath(stored).pipe(
-      Effect.map((checkout) => checkout === canonical),
-      Effect.orElseSucceed(() => false),
     );
   };
   // pnpm imports packages by clone or reflink when its store shares a device
@@ -1569,16 +1551,6 @@ const make = Effect.gen(function* () {
     return ok ? null : withdrawn;
   });
 
-  const ACTIVE_RUN_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
-  const ENDED_INCOMPLETE_RUN_STATUSES = new Set([
-    "failed",
-    "cancelled",
-    "interrupted",
-    "rolled_back",
-  ]);
-  const isTerminalRunStatus = (status: string) =>
-    status === "completed" || ENDED_INCOMPLETE_RUN_STATUSES.has(status);
-
   const uncompletableApprovedRun = (
     owner: OrchestrationV2ThreadShell,
     approved: ReleaseRequest["runId"],
@@ -1634,57 +1606,13 @@ const make = Effect.gen(function* () {
     )
       return "requested run has unfinished work or was superseded";
     if (request.family) {
-      const isSilentFamilyRun = (alias: string) => {
-        const run = sql.literal(alias);
-        return sql`(
-          ${run}.status <> 'failed'
-          AND EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_messages prompt
-            WHERE prompt.message_id = json_extract(${run}.payload_json, '$.userMessageId')
-              AND prompt.role = 'user'
-              AND lower(trim(json_extract(prompt.payload_json, '$.text'),
-                char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
-                  8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)
-              )) = ${IDLE_COMPACTION_TEXT}
-              AND coalesce(json_array_length(prompt.payload_json, '$.attachments'), 0) = 0
-              AND (
-                json_extract(prompt.payload_json, '$.idleCompaction') IS NOT NULL
-                OR (
-                  json_extract(prompt.payload_json, '$.createdBy') = 'agent'
-                  AND json_extract(prompt.payload_json, '$.creationSource') = 'server'
-                )
-              )
-          ) AND NOT EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_turn_items compaction
-            WHERE compaction.thread_id = ${run}.thread_id AND compaction.run_id = ${run}.run_id
-              AND compaction.type = 'compaction'
-              AND compaction.status = 'failed'
-          )
-        )`;
-      };
       const changed = yield* sql`
         SELECT 1 WHERE NOT EXISTS (
           SELECT 1 FROM (
             SELECT candidate.run_id, candidate.status
             FROM orchestration_v2_projection_runs candidate
             WHERE candidate.thread_id = ${shell.id}
-              AND NOT ${isSilentFamilyRun("candidate")}
-              AND NOT (
-                candidate.status = 'cancelled'
-                AND json_extract(candidate.payload_json, '$.startedAt') IS NULL
-                AND candidate.completed_at IS NOT NULL
-                AND EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_runs earlier
-                  WHERE earlier.thread_id = candidate.thread_id
-                    AND earlier.ordinal < candidate.ordinal
-                    AND earlier.status <> 'queued'
-                    AND NOT ${isSilentFamilyRun("earlier")}
-                    AND (
-                      earlier.completed_at IS NULL
-                      OR julianday(earlier.completed_at) >= julianday(candidate.completed_at)
-                    )
-                )
-              )
+              AND ${sql.literal(presentedRunSql("candidate"))}
             ORDER BY candidate.ordinal DESC, candidate.run_id DESC
             LIMIT 1
           )
@@ -2023,25 +1951,9 @@ const make = Effect.gen(function* () {
       return { waiting: false, kept: [] };
     let waiting = false;
     const kept: string[] = [];
-    const roots: Array<string> = [];
-    // A git worktree's dev home is seeded from real data, so its threads and any
-    // copied settings can point at the developer's real worktrees.
-    const isWorktreeDevHome =
-      (yield* resolveWorktreeT3Home(config.baseDir)) === path.resolve(config.baseDir);
-    for (const directory of isWorktreeDevHome
-      ? [config.worktreesDir]
-      : managedWorktreesDirectories(
-          serverSettings,
-          config.worktreesDir,
-          path,
-          yield* HostProcess.HomeDirectory,
-        )) {
-      const root = yield* fs.exists(directory).pipe(
-        Effect.flatMap((exists) => (exists ? realWorkspacePath(directory) : Effect.succeed(null))),
-        Effect.orElseSucceed(() => null),
-      );
-      if (root !== null && !isFilesystemRoot(root, path)) roots.push(root);
-    }
+    const roots = yield* resolveReleaseRoots(
+      yield* sweptWorktreesDirectories(serverSettings, config),
+    );
     const scratchRoot = yield* fs
       .realPath(scratchFolderRoot(config.baseDir, path))
       .pipe(Effect.orElseSucceed(() => null));
@@ -2070,23 +1982,13 @@ const make = Effect.gen(function* () {
     });
     const worktreePathReason = Effect.fn("StorageCleanup.worktreePathReason")(function* (
       worktreePath: string,
-      // A released checkout is recreated from the thread's own layout on resume.
       requireManagedLayout: boolean,
     ) {
-      // Allow symlinked parents, never a symlinked worktree directory.
-      const realPath = yield* realWorkspacePath(worktreePath);
-      const realParent = yield* realWorkspacePath(path.dirname(worktreePath));
-      if (realPath !== path.join(realParent, path.basename(worktreePath)))
-        return "worktree is a symbolic link";
-      if (requireManagedLayout && !(yield* isManagedWorktreePath(worktreePath)))
-        return "checkout is outside the managed layout for resuming this thread";
-      if (!roots.some((root) => inside(root, realPath)))
-        return "outside the managed worktree folder";
-      const linked = yield* isLinkedWorktree(worktreePath).pipe(
-        Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
-      );
-      if (!linked) return "not a linked worktree";
-      return null;
+      return yield* worktreePathHold(worktreePath, {
+        roots,
+        requireManagedLayout,
+        isManagedWorktreePath,
+      });
     });
     // The checks a single worktree passes before removal, for one checkout of a task folder.
     const inspectCheckout = Effect.fn("StorageCleanup.inspectCheckout")(
@@ -2519,6 +2421,88 @@ const make = Effect.gen(function* () {
           return keep(
             "checkout exists; re-release from its owner to replace the unverified reconciliation claim",
           );
+        // A request whose approved run can no longer complete is never delivered, whoever owns the
+        // checkout now; withdraw it first so ordinary cleanup, deletion cleanup included, decides.
+        if (release && release.stage !== "releasing") {
+          const approvals = release.request.family ?? [release.request];
+          for (const approved of approvals) {
+            const shell = threadsById.get(approved.threadId);
+            const deletedOwner = deleted && approved.threadId === thread.id;
+            if (!(shell ? uncompletableApprovedRun(shell, approved.runId) : deletedOwner)) continue;
+            const hold = yield* withWorkspaceLease(
+              worktreePath,
+              threadCommands.withLock(
+                approved.threadId,
+                Effect.gen(function* () {
+                  const current = deletedOwner
+                    ? null
+                    : yield* projections.getThreadShell(approved.threadId);
+                  const candidate = current && uncompletableApprovedRun(current, approved.runId);
+                  if (!deletedOwner && !candidate) return "run activity changed during inspection";
+                  // Presented shells omit held queued runs and silent runs, and a deleted owner has
+                  // none, so verify the approved run's authoritative status and ordinal first.
+                  // Two lookups: an OR of run ids and statuses walks the thread's whole history.
+                  const runRows = yield* sql
+                    .unsafe<{ runId: string; ordinal: number; status: string }>(
+                      RELEASE_RUN_ROWS_SQL,
+                      [approved.threadId, approved.runId, current?.latestRunId ?? approved.runId],
+                    )
+                    .pipe(NodeSqliteClient.readOnly);
+                  const [activeRow] = yield* sql
+                    .unsafe<{ active: number }>(ACTIVE_RUN_EXISTS_SQL, [approved.threadId])
+                    .pipe(NodeSqliteClient.readOnly);
+                  const approvedRow = runRows.find((row) => row.runId === approved.runId);
+                  const latestRow =
+                    current?.latestRunId == null
+                      ? undefined
+                      : runRows.find((row) => row.runId === current.latestRunId);
+                  const hasActiveRun =
+                    activeRow?.active === 1 ||
+                    runRows.some((row) => ACTIVE_RUN_STATUSES.has(row.status));
+                  let reason: string;
+                  if (approvedRow !== undefined) {
+                    if (ACTIVE_RUN_STATUSES.has(approvedRow.status)) {
+                      return "requested run is still active";
+                    }
+                    if (ENDED_INCOMPLETE_RUN_STATUSES.has(approvedRow.status)) {
+                      reason = `withdrew release request because run ${approved.runId} ended with status ${approvedRow.status}`;
+                    } else if (candidate?.kind === "superseded") {
+                      if (
+                        hasActiveRun ||
+                        latestRow === undefined ||
+                        latestRow.ordinal <= approvedRow.ordinal ||
+                        !isTerminalRunStatus(latestRow.status)
+                      ) {
+                        return "requested run has unfinished work or was superseded";
+                      }
+                      reason = candidate.reason;
+                    } else if (deletedOwner) {
+                      return null;
+                    } else {
+                      return "run activity changed during inspection";
+                    }
+                  } else {
+                    if (!candidate) return null;
+                    if (
+                      hasActiveRun ||
+                      (candidate.kind === "superseded" &&
+                        latestRow !== undefined &&
+                        !isTerminalRunStatus(latestRow.status))
+                    ) {
+                      return "requested run has unfinished work or was superseded";
+                    }
+                    reason = candidate.reason;
+                  }
+                  const hold = yield* withdrawRelease(release);
+                  if (hold !== null) return hold;
+                  yield* Effect.logInfo(sentence(reason), { threadId: release.request.threadId });
+                  return reason;
+                }),
+              ),
+            );
+            if (hold !== null) return keep(hold);
+          }
+        }
         if (deleted && !settings.worktreeOnDelete)
           return keep(
             release ? "worktree cleanup on thread deletion is disabled" : "no rules apply",
@@ -2548,103 +2532,15 @@ const make = Effect.gen(function* () {
           );
         }
         // Parking a parent keeps its subagents' checkouts too, wherever the settlement chain stops.
-        const subagentAncestors = Effect.fnUntraced(function* (
-          members: ReadonlyArray<OrchestrationV2ThreadShell>,
-        ) {
-          const lineage = [...members];
-          const seen = new Set(members.map((member) => member.id));
-          for (const member of lineage) {
-            const parentId = member.lineage.parentThreadId;
-            if (member.lineage.relationshipToParent !== "subagent" || parentId === null) continue;
-            if (seen.has(parentId)) continue;
-            seen.add(parentId);
-            const parent = yield* projections.getThreadShell(parentId);
-            if (parent !== null) lineage.push(parent);
-          }
-          return lineage.slice(members.length);
-        });
-        const unlanded = deleted ? null : unlandedWorkHold(group, yield* subagentAncestors(group));
+        const shellAncestors = (members: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+          subagentAncestors(members, (parentId) => projections.getThreadShell(parentId));
+        const unlanded = deleted
+          ? null
+          : shellUnlandedWorkHold(group, yield* shellAncestors(group));
         if (unlanded !== null) return keep(unlanded);
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
-        if (release && release.stage !== "releasing") {
-          const approvals = release.request.family ?? [release.request];
-          for (const approved of approvals) {
-            const shell = threadsById.get(approved.threadId);
-            const uncompletable = shell && uncompletableApprovedRun(shell, approved.runId);
-            if (!uncompletable) continue;
-            const hold = yield* withWorkspaceLease(
-              worktreePath,
-              threadCommands.withLock(
-                approved.threadId,
-                Effect.gen(function* () {
-                  const current = yield* projections.getThreadShell(approved.threadId);
-                  const candidate = current && uncompletableApprovedRun(current, approved.runId);
-                  if (!candidate) return "run activity changed during inspection";
-                  // Presented shells omit held queued runs and silent runs, so verify the
-                  // approved run's authoritative status and ordinal before withdrawing.
-                  const runRows = yield* sql<{
-                    runId: string;
-                    ordinal: number;
-                    status: string;
-                  }>`
-                    SELECT run_id AS "runId", ordinal, status
-                    FROM orchestration_v2_projection_runs
-                    WHERE thread_id = ${approved.threadId}
-                      AND (
-                        run_id = ${approved.runId}
-                        OR run_id = ${current.latestRunId}
-                        OR status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
-                      )
-                  `.pipe(NodeSqliteClient.readOnly);
-                  const approvedRow = runRows.find((row) => row.runId === approved.runId);
-                  const latestRow =
-                    current.latestRunId === null
-                      ? undefined
-                      : runRows.find((row) => row.runId === current.latestRunId);
-                  const hasActiveRun = runRows.some((row) => ACTIVE_RUN_STATUSES.has(row.status));
-                  let reason: string;
-                  if (approvedRow !== undefined) {
-                    if (ACTIVE_RUN_STATUSES.has(approvedRow.status)) {
-                      return "requested run is still active";
-                    }
-                    if (ENDED_INCOMPLETE_RUN_STATUSES.has(approvedRow.status)) {
-                      reason = `withdrew release request because run ${approved.runId} ended with status ${approvedRow.status}`;
-                    } else if (candidate.kind === "superseded") {
-                      if (
-                        hasActiveRun ||
-                        latestRow === undefined ||
-                        latestRow.ordinal <= approvedRow.ordinal ||
-                        !isTerminalRunStatus(latestRow.status)
-                      ) {
-                        return "requested run has unfinished work or was superseded";
-                      }
-                      reason = candidate.reason;
-                    } else {
-                      return "run activity changed during inspection";
-                    }
-                  } else {
-                    if (
-                      hasActiveRun ||
-                      (candidate.kind === "superseded" &&
-                        latestRow !== undefined &&
-                        !isTerminalRunStatus(latestRow.status))
-                    ) {
-                      return "requested run has unfinished work or was superseded";
-                    }
-                    reason = candidate.reason;
-                  }
-                  const hold = yield* withdrawRelease(release);
-                  if (hold !== null) return hold;
-                  yield* Effect.logInfo(sentence(reason), { threadId: release.request.threadId });
-                  return reason;
-                }),
-              ),
-            );
-            return keep(hold);
-          }
-        }
         if (!group.every((member) => storageCleanupThreadIdle(member, now, serverSettings)))
           return keep(waitForStop("thread is running or has pending work"));
         if (thread.branch === null && !scratch) return keep("thread has no branch");
@@ -2733,13 +2629,7 @@ const make = Effect.gen(function* () {
                 latest.push(other);
                 continue;
               }
-              const otherCanonical = yield* observedCheckoutPath(path.resolve(other.worktreePath));
-              if (otherCanonical === null) continue;
-              if (
-                pathKey(otherCanonical) === pathKey(releaseRoot) ||
-                inside(releaseRoot, otherCanonical) ||
-                inside(otherCanonical, releaseRoot)
-              )
+              if (yield* overlapsReleasePath(releaseRoot, other.worktreePath))
                 return "checkout is shared by another thread";
             }
           } else {
@@ -2775,7 +2665,7 @@ const make = Effect.gen(function* () {
           // parent can park whether or not it was part of the first settlement chain.
           const latestUnlanded = deleted
             ? null
-            : unlandedWorkHold(latestGroup, yield* subagentAncestors(latestGroup));
+            : shellUnlandedWorkHold(latestGroup, yield* shellAncestors(latestGroup));
           if (latestUnlanded !== null) return latestUnlanded;
           if (release) {
             for (const shell of latestGroup)
@@ -2810,20 +2700,9 @@ const make = Effect.gen(function* () {
             // A closed, unused side chat keeps its worktree binding. Recheck its provenance and
             // deletion effects on the same lease as the live owners, including the final recheck.
             const leafSuffix = path.sep + path.basename(worktreePath);
-            const tombstones = yield* sql<{ deletedWorktree: string; unused: string | null }>`
-              SELECT json_extract(t.payload_json, '$.worktreePath') AS "deletedWorktree",
-                CASE WHEN NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id)
-                  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id)
-                  AND NOT EXISTS (SELECT 1 FROM command_runs c WHERE c.thread_id = t.thread_id)
-                  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e
-                    WHERE e.thread_id = t.thread_id AND e.status != 'succeeded')
-                  AND EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e WHERE e.thread_id = t.thread_id
-                    AND e.status = 'succeeded' AND e.effect_type IN ('scheduled-tasks.cleanup','terminal.cleanup','preview.cleanup')
-                    GROUP BY e.command_id HAVING count(DISTINCT e.effect_type) = 3)
-                  THEN t.payload_json END AS unused
-              FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NOT NULL
-                AND substr(json_extract(t.payload_json, '$.worktreePath'), -length(${leafSuffix})) = ${leafSuffix} COLLATE NOCASE
-            `.pipe(NodeSqliteClient.readOnly);
+            const tombstones = yield* sql
+              .unsafe<DeletedOwnerTombstone>(DELETED_OWNER_TOMBSTONES_SQL, [leafSuffix, leafSuffix])
+              .pipe(NodeSqliteClient.readOnly);
             const closedSideChats = [];
             for (const row of tombstones) {
               if (!(yield* boundToCheckout(row.deletedWorktree))) {
@@ -2832,15 +2711,7 @@ const make = Effect.gen(function* () {
                 continue;
               }
               const side = row.unused === null ? null : yield* decodeCleanupThread(row.unused);
-              if (
-                !side ||
-                side.deletedAt === null ||
-                side.projectId !== thread.projectId ||
-                side.branch !== thread.branch ||
-                side.lineage.sideChat !== true ||
-                side.lineage.relationshipToParent !== "fork" ||
-                side.lineage.rootThreadId !== thread.id
-              )
+              if (!side || !isClosedSideChatOf(side, thread))
                 return "checkout still has a deleted owner";
               closedSideChats.push(side);
             }

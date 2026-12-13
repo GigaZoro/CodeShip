@@ -41,6 +41,8 @@ import {
   readWorktreeReleaseQueueHealth,
 } from "../workspace/worktreeRelease.ts";
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { readServerSettingsFromDisk } from "../serverSettings.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -1153,6 +1155,10 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
         quietLogs: flags.json,
       });
+      // The worktree folders the sweep removes released checkouts from, as the server reads them.
+      const settings = yield* readServerSettingsFromDisk.pipe(
+        Effect.provide(ManagedPolicy.layer.pipe(Layer.provideMerge(ServerConfig.layer(config)))),
+      );
       const request = yield* queueWorktreeRelease({
         stateDir: config.stateDir,
         dbPath: config.dbPath,
@@ -1162,7 +1168,7 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
         durableRef: flags.durableRef,
         alsoDurable: flags.alsoDurable,
         saveIgnored: flags.saveIgnored,
-        preflight: true,
+        preflight: { baseDir: config.baseDir, worktreesDir: config.worktreesDir, settings },
       }).pipe(
         Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))),
         Effect.tapError((error) =>
