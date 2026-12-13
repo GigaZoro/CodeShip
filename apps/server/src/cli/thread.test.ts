@@ -1058,6 +1058,224 @@ it.live.skipIf(isWindowsHost)(
     }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
+it.live(
+  "release-worktree aligns silent idle-compaction runs with presented shells, rejects incomplete schemas/merge-base, and hides raw invalid durable refs",
+  () =>
+    Effect.gen(function* () {
+      const { checkout, baseDir, db, dbPath, bind, release, durableRef, request } =
+        yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+
+      // 1. Invalid durable refs (accidental URLs/tokens) report flag + position without echoing input.
+      const urlSecret = "https://user:TOP_SECRET_TOKEN@example.invalid/repo?key=SECRET_QUERY";
+      const badGitRefSecret = "refs/heads/bad..SECRET_REF_VALUE";
+      const invalidRefs = yield* Effect.flip(
+        Command.runWith(threadCommand, { version: "0.0.0" })([
+          "release-worktree",
+          "owner",
+          "--run",
+          "owner-run",
+          "--worktree",
+          checkout,
+          "--durable-ref",
+          urlSecret,
+          "--also-durable-ref",
+          badGitRefSecret,
+          "--base-dir",
+          baseDir,
+          "--json",
+        ]),
+      );
+      assert.instanceOf(invalidRefs, WorktreeReleaseRefusedError);
+      assert.deepStrictEqual(
+        invalidRefs.holds.map((hold) => hold.code),
+        ["invalid_durable_ref", "invalid_durable_ref"],
+      );
+      assert.include(invalidRefs.holds[0]!.reason, "--durable-ref");
+      assert.include(invalidRefs.holds[1]!.reason, "--also-durable-ref");
+      const invalidRefJson = String((yield* TestConsole.logLines).at(-1));
+      for (const secret of ["TOP_SECRET_TOKEN", "SECRET_QUERY", "SECRET_REF_VALUE"]) {
+        assert.notInclude(invalidRefs.message, secret);
+        assert.notInclude(invalidRefJson, secret);
+      }
+
+      // 2. Leading-dash merge-base config fails as structured refusal JSON, not SchemaError.
+      yield* git(checkout, ["config", "branch.finished.t3-merge-base", "-bad"]);
+      try {
+        const badBase = yield* Effect.flip(release("owner", checkout, "--json"));
+        assert.instanceOf(badBase, WorktreeReleaseRefusedError);
+        assert.include(
+          badBase.holds.map((hold) => hold.code),
+          "invalid_branch_base",
+        );
+        const parsed = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as {
+          readonly status: string;
+          readonly holds: ReadonlyArray<{ readonly code: string }>;
+        };
+        assert.strictEqual(parsed.status, "refused");
+        assert.include(
+          parsed.holds.map((hold) => hold.code),
+          "invalid_branch_base",
+        );
+        assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+      } finally {
+        yield* git(checkout, ["config", "--unset", "branch.finished.t3-merge-base"]);
+      }
+
+      // 3. Silent idle-compaction run B after completed run A: refuse B, accept A, note if B is active.
+      db.exec(`
+        ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT DEFAULT '{}';
+        ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at TEXT;
+        CREATE TABLE orchestration_v2_projection_messages (
+          message_id TEXT PRIMARY KEY, role TEXT, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_turn_items (
+          thread_id TEXT, run_id TEXT, type TEXT, status TEXT);
+      `);
+      db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?)").run(
+        "msg-compact",
+        JSON.stringify({
+          text: "/compact",
+          idleCompaction: { triggeredAt: "2026-01-01T00:00:00Z" },
+        }),
+      );
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runs (thread_id, run_id, ordinal, status, payload_json, completed_at) VALUES ('owner', 'silent-run', 2, 'completed', ?, '2026-01-01T00:00:00Z')",
+      ).run(JSON.stringify({ userMessageId: "msg-compact" }));
+
+      const refusedSilent = yield* Effect.flip(
+        Command.runWith(threadCommand, { version: "0.0.0" })([
+          "release-worktree",
+          "owner",
+          "--run",
+          "silent-run",
+          "--worktree",
+          checkout,
+          "--durable-ref",
+          durableRef,
+          "--base-dir",
+          baseDir,
+        ]),
+      );
+      assert.instanceOf(refusedSilent, WorktreeReleaseRefusedError);
+      assert.include(refusedSilent.message, "run_mismatch");
+      assert.include(refusedSilent.message, "--run owner-run");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+
+      // Active silent compaction run still accepts owner-run with a run_still_active note.
+      db.prepare(
+        "UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL WHERE run_id = 'silent-run'",
+      ).run();
+      yield* release("owner", checkout, "--json");
+      const activeSilentJson = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as {
+        readonly status: string;
+        readonly waits: ReadonlyArray<{ readonly code: string; readonly reason: string }>;
+      };
+      assert.strictEqual(activeSilentJson.status, "accepted");
+      assert.deepStrictEqual(
+        activeSilentJson.waits.map((wait) => wait.code),
+        ["run_still_active"],
+      );
+      assert.include(activeSilentJson.waits[0]!.reason, "silent-run");
+      assert.strictEqual((yield* request).runId, "owner-run");
+
+      // Failed compaction is NOT silent -> refuses owner-run as mismatched against failed silent-run.
+      db.prepare(
+        "UPDATE orchestration_v2_projection_runs SET status = 'failed', completed_at = '2026-01-01T00:01:00Z' WHERE run_id = 'silent-run'",
+      ).run();
+      const failedCompact = yield* Effect.flip(release("owner", checkout));
+      assert.instanceOf(failedCompact, WorktreeReleaseRefusedError);
+      assert.include(failedCompact.message, "run_mismatch");
+      assert.include(failedCompact.message, "silent-run");
+      db.prepare("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'silent-run'").run();
+
+      // 4. projection_projects missing deleted_at fails closed in strict preflight.
+      const repoRoot = (yield* gitOutput(checkout, ["worktree", "list", "--porcelain"]))
+        .split(/\r?\n/)[0]!
+        .slice("worktree ".length);
+      db.exec(`
+        DROP TABLE projection_projects;
+        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL);
+      `);
+      db.prepare("INSERT INTO projection_projects VALUES('project', ?)").run(repoRoot);
+      const incompleteProjects = yield* Effect.flip(release("owner", checkout, "--json"));
+      assert.instanceOf(incompleteProjects, WorktreeReleaseRefusedError);
+      assert.include(
+        incompleteProjects.holds.map((hold) => hold.code),
+        "project_unavailable",
+      );
+      assert.strictEqual(
+        (JSON.parse(String((yield* TestConsole.logLines).at(-1))) as { readonly status: string })
+          .status,
+        "refused",
+      );
+
+      // 5. Malformed orchestration_v2_projection_subagents table returns structured refusal JSON, not a defect.
+      db.exec(`
+        DROP TABLE projection_projects;
+        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, deleted_at TEXT);
+        CREATE TABLE orchestration_v2_projection_subagents (only_id TEXT);
+      `);
+      db.prepare("INSERT INTO projection_projects VALUES('project', ?, NULL)").run(repoRoot);
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_threads VALUES('native-child', 'project', ?, NULL)",
+      ).run(
+        JSON.stringify({
+          branch: "finished",
+          worktreePath: checkout,
+          lineage: {
+            rootThreadId: "owner",
+            parentThreadId: "owner",
+            relationshipToParent: "subagent",
+          },
+        }),
+      );
+      const brokenSubagents = yield* Effect.flip(release("owner", checkout, "--json"));
+      assert.instanceOf(brokenSubagents, WorktreeReleaseRefusedError);
+      assert.include(
+        brokenSubagents.holds.map((hold) => hold.code),
+        "server_database_unreadable",
+      );
+      assert.strictEqual(
+        (JSON.parse(String((yield* TestConsole.logLines).at(-1))) as { readonly status: string })
+          .status,
+        "refused",
+      );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live.runIf(isWindowsHost)(
+  "release-worktree refuses Windows NTFS alternate data streams in preflight",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { repo, checkout, dbPath, bind, release, durableRef } = yield* releaseCliFixture;
+      bind("owner", checkout, null, false, { branch: "finished", status: "completed" });
+      const tracked = path.join(repo, "tracked.txt");
+      yield* fs.writeFileString(tracked, "hello\n");
+      yield* git(repo, ["add", "tracked.txt"]);
+      yield* git(repo, [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "add tracked file",
+      ]);
+      yield* git(checkout, ["reset", "--hard", durableRef]);
+      yield* fs.writeFileString(path.join(checkout, "tracked.txt") + ":owner-data", "secret");
+      const refused = yield* Effect.flip(release("owner", checkout, "--json"));
+      assert.instanceOf(refused, WorktreeReleaseRefusedError);
+      assert.include(
+        refused.holds.map((hold) => hold.code),
+        "windows_working_tree_metadata",
+      );
+      assert.include(refused.message, "private-stream");
+      assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
 /** Answers each tool call with the next scripted response for that tool. */
 const scriptedTools = (script: Record<string, Array<unknown>>) => {
   const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];

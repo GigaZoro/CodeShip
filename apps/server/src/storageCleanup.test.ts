@@ -10540,3 +10540,101 @@ it.live(
       }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
 );
+
+it.live(
+  "removes a released family whose member had a completed silent idle-compaction run after its presented run",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const ownerRunId = RunId.make("root-completed");
+        const childRunId = RunId.make("child-completed");
+        const silentRunId = RunId.make("root-silent-compact");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: ownerRunId,
+          latestRunCompletedAt: at(-DAY_MS),
+          settledAt: at(-DAY_MS),
+          settledOverride: "settled",
+        });
+        const child = {
+          ...owner,
+          id: ThreadId.make("child"),
+          latestRunId: childRunId,
+          latestRunCompletedAt: at(-2 * DAY_MS),
+          lineage: {
+            ...owner.lineage,
+            parentThreadId: owner.id,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        fixture.setThreads([child, owner]);
+        const recordParentRead = yield* seedDelegateResult(sql, {
+          childId: child.id,
+          childRunId,
+          parentId: owner.id,
+          observerRunId: ownerRunId,
+        });
+        yield* recordParentRead;
+        const compactAt = DateTime.formatIso(at(-DAY_MS + 60_000));
+        yield* sql`INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES (
+            'msg-idle-compact',
+            ${owner.id},
+            ${silentRunId},
+            'user',
+            0,
+            ${compactAt},
+            ${compactAt},
+            ${JSON.stringify({ text: "/compact", idleCompaction: { triggeredAt: compactAt } })}
+          )`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (
+            ${silentRunId},
+            ${owner.id},
+            3,
+            'codex',
+            'completed',
+            ${compactAt},
+            ${compactAt},
+            ${JSON.stringify({ userMessageId: "msg-idle-compact" })}
+          )`;
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: ownerRunId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const baseRequest = yield* decodeReleaseRequest(
+          (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+        );
+        yield* fixture.ownershipStore.queueRelease({
+          request: {
+            ...baseRequest,
+            family: [child, owner].map((member) => ({
+              threadId: member.id,
+              runId: member.latestRunId!,
+              projectId: member.projectId,
+              lineage: member.lineage,
+            })),
+          },
+        });
+
+        const report = yield* fixture.service.runNow;
+        expect(report.counts.removed).toBe(1);
+        expect(yield* fs.exists(fixture.worktree)).toBe(false);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);

@@ -2,6 +2,7 @@
 import { CheckpointScopeId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import {
+  IDLE_COMPACTION_TEXT,
   OrchestrationV2AppThreadJson,
   OrchestrationV2ProviderSessionJson,
   type OrchestrationV2ThreadShell,
@@ -1631,10 +1632,60 @@ const make = Effect.gen(function* () {
     )
       return "requested run has unfinished work or was superseded";
     if (request.family) {
+      const isSilentFamilyRun = (alias: string) => {
+        const run = sql.literal(alias);
+        return sql`(
+          ${run}.status <> 'failed'
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_messages prompt
+            WHERE prompt.message_id = json_extract(${run}.payload_json, '$.userMessageId')
+              AND prompt.role = 'user'
+              AND lower(trim(json_extract(prompt.payload_json, '$.text'),
+                char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
+                  8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)
+              )) = ${IDLE_COMPACTION_TEXT}
+              AND coalesce(json_array_length(prompt.payload_json, '$.attachments'), 0) = 0
+              AND (
+                json_extract(prompt.payload_json, '$.idleCompaction') IS NOT NULL
+                OR (
+                  json_extract(prompt.payload_json, '$.createdBy') = 'agent'
+                  AND json_extract(prompt.payload_json, '$.creationSource') = 'server'
+                )
+              )
+          ) AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_turn_items compaction
+            WHERE compaction.thread_id = ${run}.thread_id AND compaction.run_id = ${run}.run_id
+              AND compaction.type = 'compaction'
+              AND compaction.status = 'failed'
+          )
+        )`;
+      };
       const changed = yield* sql`
         SELECT 1 WHERE NOT EXISTS (
-          SELECT 1 FROM (SELECT run_id, status FROM orchestration_v2_projection_runs
-            WHERE thread_id = ${shell.id} ORDER BY ordinal DESC LIMIT 1)
+          SELECT 1 FROM (
+            SELECT candidate.run_id, candidate.status
+            FROM orchestration_v2_projection_runs candidate
+            WHERE candidate.thread_id = ${shell.id}
+              AND NOT ${isSilentFamilyRun("candidate")}
+              AND NOT (
+                candidate.status = 'cancelled'
+                AND json_extract(candidate.payload_json, '$.startedAt') IS NULL
+                AND candidate.completed_at IS NOT NULL
+                AND EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs earlier
+                  WHERE earlier.thread_id = candidate.thread_id
+                    AND earlier.ordinal < candidate.ordinal
+                    AND earlier.status <> 'queued'
+                    AND NOT ${isSilentFamilyRun("earlier")}
+                    AND (
+                      earlier.completed_at IS NULL
+                      OR julianday(earlier.completed_at) >= julianday(candidate.completed_at)
+                    )
+                )
+              )
+            ORDER BY candidate.ordinal DESC, candidate.run_id DESC
+            LIMIT 1
+          )
           WHERE run_id = ${request.runId} AND status = 'completed'
         )
       `.pipe(NodeSqliteClient.readOnly);

@@ -10,6 +10,7 @@ import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import {
+  IDLE_COMPACTION_TEXT,
   OrchestrationV2AppThreadLineage,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
@@ -1335,14 +1336,43 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
                   }>
                 ).map((column) => column.name)
               : [];
+            const messageColumns = tables.has("orchestration_v2_projection_messages")
+              ? (
+                  db
+                    .prepare("PRAGMA table_info(orchestration_v2_projection_messages)")
+                    .all() as Array<{ readonly name: string }>
+                ).map((column) => column.name)
+              : [];
+            const turnItemColumns = tables.has("orchestration_v2_projection_turn_items")
+              ? (
+                  db
+                    .prepare("PRAGMA table_info(orchestration_v2_projection_turn_items)")
+                    .all() as Array<{ readonly name: string }>
+                ).map((column) => column.name)
+              : [];
             return {
               hasThreadsTable: tables.has("orchestration_v2_projection_threads"),
               hasRunsTable: tables.has("orchestration_v2_projection_runs"),
               hasRunStatus: runColumns.includes("status"),
+              hasRunPayloadJson: runColumns.includes("payload_json"),
+              hasRunCompletedAt: runColumns.includes("completed_at"),
+              hasMessagesForSilentRun:
+                tables.has("orchestration_v2_projection_messages") &&
+                messageColumns.includes("message_id") &&
+                messageColumns.includes("role") &&
+                messageColumns.includes("payload_json"),
+              hasTurnItemsForSilentRun:
+                tables.has("orchestration_v2_projection_turn_items") &&
+                turnItemColumns.includes("thread_id") &&
+                turnItemColumns.includes("run_id") &&
+                turnItemColumns.includes("type") &&
+                turnItemColumns.includes("status"),
               hasSubagentsTable: tables.has("orchestration_v2_projection_subagents"),
               hasProjectsTable:
-                tables.has("projection_projects") && projectColumns.includes("workspace_root"),
-              hasProjectDeletedAt: projectColumns.includes("deleted_at"),
+                tables.has("projection_projects") &&
+                projectColumns.includes("project_id") &&
+                projectColumns.includes("workspace_root") &&
+                projectColumns.includes("deleted_at"),
             };
           },
           catch: releaseIoError("inspect database schema", database),
@@ -1358,25 +1388,137 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
             aliasIssue: null as string | null,
           };
         }
-        const latestRunStatusSql = metadata.hasRunStatus
-          ? `, (SELECT status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
-               ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runStatus`
-          : "";
-        const requestedThread = yield* Effect.try({
+        const canFilterSilentRuns =
+          metadata.hasRunStatus && metadata.hasRunPayloadJson && metadata.hasMessagesForSilentRun;
+        const canFilterOutlivedCancelled =
+          metadata.hasRunStatus && metadata.hasRunPayloadJson && metadata.hasRunCompletedAt;
+        const silentRunSql = (alias: string) => {
+          const failedCompactionSql = metadata.hasTurnItemsForSilentRun
+            ? `AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_turn_items compaction
+                WHERE compaction.thread_id = ${alias}.thread_id AND compaction.run_id = ${alias}.run_id
+                  AND compaction.type = 'compaction'
+                  AND compaction.status = 'failed'
+              )`
+            : "";
+          return `(
+            ${alias}.status <> 'failed'
+            AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_messages prompt
+              WHERE prompt.message_id = json_extract(${alias}.payload_json, '$.userMessageId')
+                AND prompt.role = 'user'
+                AND lower(trim(json_extract(prompt.payload_json, '$.text'),
+                  char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
+                    8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)
+                )) = ?
+                AND coalesce(json_array_length(prompt.payload_json, '$.attachments'), 0) = 0
+                AND (
+                  json_extract(prompt.payload_json, '$.idleCompaction') IS NOT NULL
+                  OR (
+                    json_extract(prompt.payload_json, '$.createdBy') = 'agent'
+                    AND json_extract(prompt.payload_json, '$.creationSource') = 'server'
+                  )
+                )
+            )
+            ${failedCompactionSql}
+          )`;
+        };
+        const outlivedCancelledSql = (alias: string) => `(
+          ${alias}.status = 'cancelled'
+          AND json_extract(${alias}.payload_json, '$.startedAt') IS NULL
+          AND ${alias}.completed_at IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs earlier
+            WHERE earlier.thread_id = ${alias}.thread_id
+              AND earlier.ordinal < ${alias}.ordinal
+              AND earlier.status <> 'queued'
+              ${canFilterSilentRuns ? `AND NOT ${silentRunSql("earlier")}` : ""}
+              AND (
+                earlier.completed_at IS NULL
+                OR julianday(earlier.completed_at) >= julianday(${alias}.completed_at)
+              )
+          )
+        )`;
+        const latestRunFilterParams: Array<string> = [
+          ...(canFilterSilentRuns ? [IDLE_COMPACTION_TEXT] : []),
+          ...(canFilterOutlivedCancelled && canFilterSilentRuns ? [IDLE_COMPACTION_TEXT] : []),
+        ];
+        const latestRunQuerySql = `
+          SELECT r.run_id AS runId, ${metadata.hasRunStatus ? "r.status" : "NULL"} AS runStatus
+          FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id = ?
+            ${canFilterSilentRuns ? `AND NOT ${silentRunSql("r")}` : ""}
+            ${canFilterOutlivedCancelled ? `AND NOT ${outlivedCancelledSql("r")}` : ""}
+          ORDER BY r.ordinal DESC, r.run_id DESC
+          LIMIT 1
+        `;
+        const otherActiveRunQuerySql = metadata.hasRunStatus
+          ? `
+            SELECT r.run_id AS runId, r.status AS status
+            FROM orchestration_v2_projection_runs r
+            WHERE r.thread_id = ?
+              AND (? IS NULL OR r.run_id <> ?)
+              AND r.status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
+            ORDER BY r.ordinal DESC, r.run_id DESC
+            LIMIT 1
+          `
+          : null;
+        const readThreadRunSummary = (targetThreadId: string) =>
+          Effect.try({
+            try: () => {
+              const latest = db
+                .prepare(latestRunQuerySql)
+                .get(targetThreadId, ...latestRunFilterParams) as
+                | { readonly runId?: unknown; readonly runStatus?: unknown }
+                | undefined;
+              const resolvedRunId = typeof latest?.runId === "string" ? latest.runId : null;
+              const otherActive =
+                otherActiveRunQuerySql !== null
+                  ? (db
+                      .prepare(otherActiveRunQuerySql)
+                      .get(targetThreadId, resolvedRunId, resolvedRunId) as
+                      | { readonly runId?: unknown; readonly status?: unknown }
+                      | undefined)
+                  : undefined;
+              return {
+                runId: resolvedRunId,
+                runStatus: latest?.runStatus ?? null,
+                otherActiveRunId: typeof otherActive?.runId === "string" ? otherActive.runId : null,
+                otherActiveRunStatus:
+                  typeof otherActive?.status === "string" ? otherActive.status : null,
+              };
+            },
+            catch: releaseIoError("read thread runs", database),
+          });
+        const requestedThreadRow = yield* Effect.try({
           try: () =>
             (db
               .prepare(`
                 SELECT t.thread_id AS threadId, t.project_id AS projectId, t.deleted_at AS deletedAt,
-                  t.payload_json AS payloadJson,
-                  (SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
-                   ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runId
-                  ${latestRunStatusSql}
+                  t.payload_json AS payloadJson
                 FROM orchestration_v2_projection_threads t
                 WHERE t.thread_id = ?
               `)
-              .get(threadId) as Record<string, unknown> | undefined) ?? null,
+              .get(threadId) as
+              | {
+                  readonly threadId?: unknown;
+                  readonly projectId?: unknown;
+                  readonly deletedAt?: unknown;
+                  readonly payloadJson?: unknown;
+                }
+              | undefined) ?? null,
           catch: releaseIoError("read requested thread", database),
         });
+        const requestedThread =
+          requestedThreadRow === null
+            ? null
+            : {
+                threadId: requestedThreadRow.threadId,
+                projectId: requestedThreadRow.projectId,
+                deletedAt: requestedThreadRow.deletedAt,
+                payloadJson: requestedThreadRow.payloadJson,
+                ...(yield* readThreadRunSummary(threadId)),
+              };
         const paths = yield* Effect.try({
           try: () =>
             db
@@ -1413,35 +1555,66 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
             .map((entry) => entry.storedPath)
             .filter((spelling): spelling is string => spelling !== null),
         );
-        const rows = yield* Effect.try({
+        const rawRows = yield* Effect.try({
           try: () =>
             db
               .prepare(`
                 SELECT t.thread_id AS threadId, t.project_id AS projectId,
                   t.payload_json AS payloadJson,
                   json_extract(t.payload_json, '$.lineage') AS lineage,
-                  json_extract(t.payload_json, '$.branch') AS branch,
-                  (SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
-                   ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runId
-                  ${latestRunStatusSql}
+                  json_extract(t.payload_json, '$.branch') AS branch
                 FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL
                   AND json_extract(t.payload_json, '$.worktreePath') IN (SELECT value FROM json_each(?))
                 ORDER BY t.thread_id
               `)
-              .all(matchingPaths) as Array<Record<string, unknown>>,
+              .all(matchingPaths) as Array<{
+              readonly threadId?: unknown;
+              readonly projectId?: unknown;
+              readonly payloadJson?: unknown;
+              readonly lineage?: unknown;
+              readonly branch?: unknown;
+            }>,
           catch: releaseIoError("read family threads", database),
         });
+        const rows = yield* Effect.forEach(rawRows, (row) =>
+          typeof row.threadId === "string"
+            ? readThreadRunSummary(row.threadId).pipe(
+                Effect.map((summary) => ({
+                  threadId: row.threadId,
+                  projectId: row.projectId,
+                  payloadJson: row.payloadJson,
+                  lineage: row.lineage,
+                  branch: row.branch,
+                  ...summary,
+                })),
+              )
+            : Effect.succeed({
+                threadId: row.threadId,
+                projectId: row.projectId,
+                payloadJson: row.payloadJson,
+                lineage: row.lineage,
+                branch: row.branch,
+                runId: null as string | null,
+                runStatus: null as unknown,
+                otherActiveRunId: null as string | null,
+                otherActiveRunStatus: null as string | null,
+              }),
+        );
         const runlessIds = rows
           .filter((row) => row.runId === null && typeof row.threadId === "string")
           .map((row) => String(row.threadId));
         const nativeSubagents = new Map<string, ReadonlyArray<Record<string, unknown>>>();
         if (metadata.hasSubagentsTable && runlessIds.length > 0 && rows.length > 1) {
-          const query = db.prepare(`
-            SELECT thread_id AS threadId, run_id AS runId, origin, status, completed_at AS completedAt
-            FROM orchestration_v2_projection_subagents
-            WHERE child_thread_id = ?
-            ORDER BY updated_at DESC, subagent_id DESC
-          `);
+          const query = yield* Effect.try({
+            try: () =>
+              db.prepare(`
+                SELECT thread_id AS threadId, run_id AS runId, origin, status, completed_at AS completedAt
+                FROM orchestration_v2_projection_subagents
+                WHERE child_thread_id = ?
+                ORDER BY updated_at DESC, subagent_id DESC
+              `),
+            catch: releaseIoError("prepare family subagents query", database),
+          });
           for (const childId of runlessIds) {
             const subagentRows = yield* Effect.try({
               try: () => query.all(childId),
@@ -1461,9 +1634,7 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
                 try: () => {
                   const row = db
                     .prepare(
-                      metadata.hasProjectDeletedAt
-                        ? "SELECT workspace_root AS workspaceRoot, deleted_at AS deletedAt FROM projection_projects WHERE project_id = ?"
-                        : "SELECT workspace_root AS workspaceRoot, NULL AS deletedAt FROM projection_projects WHERE project_id = ?",
+                      "SELECT workspace_root AS workspaceRoot, deleted_at AS deletedAt FROM projection_projects WHERE project_id = ?",
                     )
                     .get(projectId) as
                     | { readonly workspaceRoot?: unknown; readonly deletedAt?: unknown }
@@ -1691,7 +1862,19 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
         ? authoritativeMemberStatus
         : (authoritativeMemberStatus ??
           (typeof memberPayload.status === "string" ? memberPayload.status : null));
-      if (memberStatus === "completed") continue;
+      if (memberStatus === "completed") {
+        if (
+          typeof row.otherActiveRunId === "string" &&
+          typeof row.otherActiveRunStatus === "string"
+        ) {
+          waits.push({
+            code: "run_still_active",
+            severity: "wait",
+            reason: `Family thread ${String(row.threadId)}'s run (${row.otherActiveRunId}) is still ${row.otherActiveRunStatus}; the sweep will wait for it to finish.`,
+          });
+        }
+        continue;
+      }
       if (memberStatus !== null && ENDED_INCOMPLETE_RUN_STATUSES.has(memberStatus)) {
         holds.push({
           code: "run_ended_incomplete",
@@ -1770,7 +1953,17 @@ const observeReleaseOwners = Effect.fn("WorktreeRelease.observeFamily")(function
           : `Queue again with --run ${latestRunId}.`,
       });
     } else if (latestRunStatus === "completed") {
-      // Authoritative completed status.
+      // Authoritative completed status; note any concurrent silent/background active run.
+      if (
+        typeof requestedThread.otherActiveRunId === "string" &&
+        typeof requestedThread.otherActiveRunStatus === "string"
+      ) {
+        waits.push({
+          code: "run_still_active",
+          severity: "wait",
+          reason: `Run ${requestedThread.otherActiveRunId} is still ${requestedThread.otherActiveRunStatus}; the sweep will wait for it to finish.`,
+        });
+      }
     } else if (latestRunStatus !== null && ENDED_INCOMPLETE_RUN_STATUSES.has(latestRunStatus)) {
       holds.push({
         code: "run_ended_incomplete",
@@ -2216,6 +2409,22 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       ] as const) {
         if (!value || !reference) continue;
         const key = `branch.${branch}.${property}`;
+        if (property !== "t3-merge-base-ref" && value.startsWith("-")) {
+          if (!preflight)
+            return yield* new GitCommandError({
+              operation: "WorktreeRelease.queue",
+              cwd,
+              command: "git check-ref-format",
+              detail: `${key} must not start with '-'.`,
+            });
+          holds.push({
+            code: "invalid_branch_base",
+            severity: "refuse",
+            reason: `${key} must not start with '-'.`,
+            fix: `Fix or unset git config ${key}, then queue again.`,
+          });
+          continue;
+        }
         if (property === "t3-merge-base-ref" && !/^refs\/(?:heads|remotes)\//.test(value)) {
           if (!preflight)
             return yield* new GitCommandError({
@@ -2277,24 +2486,77 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     }
   }
 
-  const head = branchState.head ?? (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
+  let head: string;
+  if (branchState.head !== null) {
+    head = branchState.head;
+  } else {
+    const headResult = yield* Effect.result(readGit(cwd, ["rev-parse", "--verify", "HEAD"]));
+    if (Result.isFailure(headResult)) {
+      if (!preflight) return yield* headResult.failure;
+      return yield* new WorktreeReleaseRefusedError({
+        holds: [
+          {
+            code: "branch_uninspectable",
+            severity: "refuse",
+            reason: "Checkout HEAD could not be resolved.",
+            fix: "Ensure the checkout is on a committed branch before queuing a release.",
+          },
+        ],
+      });
+    }
+    head = headResult.success.trim();
+  }
+
+  let directoryIdentity: string | undefined;
+  if (yield* HostProcess.isWindows) {
+    const dirIdResult = yield* Effect.result(checkoutDirectoryIdentity(cwd));
+    if (Result.isFailure(dirIdResult)) {
+      if (!preflight) return yield* dirIdResult.failure;
+      return yield* new WorktreeReleaseRefusedError({
+        holds: [
+          {
+            code: "worktree_unreadable",
+            severity: "refuse",
+            reason: "Worktree directory identity could not be read.",
+            fix: "Verify permissions on the worktree directory, then queue again.",
+          },
+        ],
+      });
+    }
+    directoryIdentity = dirIdResult.success;
+  }
+
+  const validatedRequest = yield* Effect.result(
+    validateRequest({
+      ...(family ? { family } : {}),
+      threadId: input.threadId,
+      runId: input.runId,
+      worktreePath: cwd,
+      branch: branch!,
+      branchBase,
+      durableRef: input.durableRef,
+      ...(input.alsoDurable?.length ? { alsoDurable: input.alsoDurable } : {}),
+      head,
+      identity,
+      ...(directoryIdentity !== undefined ? { directoryIdentity } : {}),
+    }),
+  );
+  if (Result.isFailure(validatedRequest)) {
+    if (!preflight) return yield* validatedRequest.failure;
+    return yield* new WorktreeReleaseRefusedError({
+      holds: [
+        {
+          code: "invalid_release_request",
+          severity: "refuse",
+          reason: "Worktree release request failed validation.",
+          fix: "Verify the thread ID, run ID, branch base configuration, and checkout identity, then queue again.",
+        },
+      ],
+    });
+  }
+  const request = validatedRequest.success;
   const directory = path.join(input.stateDir, WORKTREE_RELEASE_DIRECTORY);
   yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
-  const request = yield* validateRequest({
-    ...(family ? { family } : {}),
-    threadId: input.threadId,
-    runId: input.runId,
-    worktreePath: cwd,
-    branch: branch!,
-    branchBase,
-    durableRef: input.durableRef,
-    ...(input.alsoDurable?.length ? { alsoDurable: input.alsoDurable } : {}),
-    head,
-    identity,
-    ...((yield* HostProcess.isWindows)
-      ? { directoryIdentity: yield* checkoutDirectoryIdentity(cwd) }
-      : {}),
-  });
 
   let extras: string | null = null;
   if (!input.saveIgnored) {
@@ -2322,6 +2584,28 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
           });
         } else {
           extras = checked.success;
+          if (windowsSetupHost && extras) {
+            const additions = setupAdditionsInside(preflightSetupProof, extras);
+            if (additions.length) {
+              const additionsHold = yield* windowsInspectionHold(
+                cwd,
+                { targets: additions },
+                WINDOWS_WORKING_TREE_HOLD,
+              );
+              if (additionsHold) {
+                return yield* new WorktreeReleaseRefusedError({
+                  holds: [
+                    {
+                      code: "windows_working_tree_metadata",
+                      severity: "refuse",
+                      reason: additionsHold,
+                      fix: "Remove alternate data streams, unexpected reparse points, or unverifiable entries inside setup caches on Windows, then queue again.",
+                    },
+                  ],
+                });
+              }
+            }
+          }
         }
       } else if (preflightHasSetupProof && preflightSetupProof === null) {
         // Stale or unreadable setup proof was already recorded as a cheap "held" issue above; skip scanning node_modules.
@@ -2450,6 +2734,9 @@ const readAutoMergeMarker = Effect.fn("WorktreeRelease.readAutoMergeMarker")(fun
   );
 });
 
+const WINDOWS_WORKING_TREE_HOLD =
+  "Windows worktree contains data or filesystem entries that could not be verified";
+
 const windowsInspectionHold = (
   root: string,
   options: Parameters<typeof checkWindowsWorktreeFiles>[1],
@@ -2469,6 +2756,26 @@ const windowsInspectionHold = (
       ),
     ),
   );
+
+const windowsWorkingTreeHold = (input: {
+  readonly cwd: string;
+  readonly trackedLinks: ReadonlyArray<string>;
+  readonly setupProof: SetupProof | null;
+  readonly fullBackup: boolean;
+  readonly hasStatus: boolean;
+}) => {
+  if (!windowsSetupHost || (input.hasStatus && !input.fullBackup && !input.setupProof)) {
+    return Effect.succeed(null);
+  }
+  return windowsInspectionHold(
+    input.cwd,
+    {
+      links: [...input.trackedLinks, ...(input.setupProof?.links.map((link) => link.name) ?? [])],
+      modules: input.fullBackup ? [] : Object.keys(input.setupProof?.modules ?? {}),
+    },
+    WINDOWS_WORKING_TREE_HOLD,
+  );
+};
 
 const worktreeRegistration = Effect.fn("WorktreeRelease.registration")(function* (
   cwd: string,
@@ -3306,15 +3613,28 @@ const inspectWorktreeReleasePreflight = Effect.fn("WorktreeRelease.preflight")(f
   }
 
   // Validate --durable-ref and every --also-durable-ref against Git and the checkout's own branch.
+  // Refer to invalid arguments only by flag and position so accidental URLs or tokens never echo back.
   const effectiveBranch = branch ?? registeredBranch;
   const anchors: Array<string> = [];
-  const allRefs = [...new Set([durableRef, ...(alsoDurable ?? [])])];
-  for (const ref of allRefs) {
+  const rawRefInputs: Array<{ readonly label: string; readonly ref: string }> = [
+    { label: "--durable-ref", ref: durableRef },
+    ...(alsoDurable ?? []).map((ref, index) => ({
+      label:
+        (alsoDurable?.length ?? 0) === 1
+          ? "--also-durable-ref"
+          : `--also-durable-ref #${index + 1}`,
+      ref,
+    })),
+  ];
+  const seenRefs = new Set<string>();
+  for (const { label, ref } of rawRefInputs) {
+    if (seenRefs.has(ref)) continue;
+    seenRefs.add(ref);
     if (!DURABLE_REF_PATTERN.test(ref)) {
       holds.push({
         code: "invalid_durable_ref",
         severity: "refuse",
-        reason: `Durable ref ${ref} must start with refs/heads/, refs/remotes/, or refs/archive/.`,
+        reason: `${label} must start with refs/heads/, refs/remotes/, or refs/archive/.`,
         fix: "Pass a full durable ref such as refs/remotes/origin/main or refs/archive/<name>.",
       });
       continue;
@@ -3324,7 +3644,7 @@ const inspectWorktreeReleasePreflight = Effect.fn("WorktreeRelease.preflight")(f
       holds.push({
         code: "invalid_durable_ref",
         severity: "refuse",
-        reason: `Durable ref ${ref} is not a valid Git ref name.`,
+        reason: `${label} is not a valid Git ref name.`,
         fix: "Pass a valid full ref such as refs/remotes/origin/main or refs/archive/<name>.",
       });
       continue;
@@ -3333,7 +3653,7 @@ const inspectWorktreeReleasePreflight = Effect.fn("WorktreeRelease.preflight")(f
       holds.push({
         code: "durable_ref_is_worktree_branch",
         severity: "refuse",
-        reason: `Durable ref ${ref} is the worktree's own branch, which cannot serve as a durable anchor.`,
+        reason: `${label} names the worktree's own branch (${effectiveBranch}), which cannot serve as a durable anchor.`,
         fix: `Archive the tip at a separate ref such as refs/archive/${effectiveBranch} (or pass a remote-tracking ref like refs/remotes/origin/main), then queue again.`,
       });
       continue;
@@ -3345,7 +3665,7 @@ const inspectWorktreeReleasePreflight = Effect.fn("WorktreeRelease.preflight")(f
       holds.push({
         code: "durable_ref_unavailable",
         severity: "refuse",
-        reason: `Durable ref ${ref} could not be inspected.`,
+        reason: `${label} could not be inspected.`,
         fix: "Verify the ref exists and points directly to a commit, then queue again.",
       });
       continue;
@@ -3355,7 +3675,7 @@ const inspectWorktreeReleasePreflight = Effect.fn("WorktreeRelease.preflight")(f
       holds.push({
         code: "durable_ref_unavailable",
         severity: "refuse",
-        reason: `Durable ref ${ref} is unavailable (missing or symbolic ref).`,
+        reason: `${label} is unavailable (missing or symbolic ref).`,
         fix: "Verify the ref exists and points directly to a commit (for example, fetch origin or create an archive ref), then queue again.",
       });
       continue;
@@ -3578,6 +3898,21 @@ const inspectWorktreeReleasePreflight = Effect.fn("WorktreeRelease.preflight")(f
         fix: "Remove custom extended attributes, resource forks, or ACLs from the named tracked file, then queue again.",
       });
     }
+    const windowsHold = yield* windowsWorkingTreeHold({
+      cwd,
+      trackedLinks: indexInspection.trackedLinks,
+      setupProof,
+      fullBackup: saveIgnored,
+      hasStatus: status === null ? true : status.length > 0,
+    });
+    if (windowsHold) {
+      holds.push({
+        code: "windows_working_tree_metadata",
+        severity: "refuse",
+        reason: windowsHold,
+        fix: "Remove alternate data streams, unexpected reparse points, or unverifiable entries on Windows, then queue again.",
+      });
+    }
   }
 
   return { holds, setupProof, hasSetupProofFile, status };
@@ -3658,17 +3993,14 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
   if (request.requiresSetupProof && !setupProof)
     return "worktree setup metadata requires its owner";
   const fullBackup = request.savedFiles !== undefined && !request.savedSetupExtras;
-  if (windowsSetupHost && (!status || request.savedFiles || setupProof)) {
-    const hold = yield* windowsInspectionHold(
-      cwd,
-      {
-        links: [...trackedLinks, ...(setupProof?.links.map((link) => link.name) ?? [])],
-        modules: fullBackup ? [] : Object.keys(setupProof?.modules ?? {}),
-      },
-      "Windows worktree contains data or filesystem entries that could not be verified",
-    );
-    if (hold) return hold;
-  }
+  const windowsHold = yield* windowsWorkingTreeHold({
+    cwd,
+    trackedLinks,
+    setupProof,
+    fullBackup,
+    hasStatus: Boolean(status),
+  });
+  if (windowsHold) return windowsHold;
   const ignoredCopyHold = (savedFiles: string, records: string) =>
     inspectIgnored(cwd, savedFiles, records).pipe(
       Effect.map((matches) => (matches ? null : IGNORED_COPY_HOLD)),
