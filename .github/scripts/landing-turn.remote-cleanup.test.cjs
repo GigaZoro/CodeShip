@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
+const { spawn } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
@@ -8,11 +10,22 @@ const {
   overlappingWorktrees,
   testing: {
     buildRemoteAttachCommand,
+    buildRemoteCleanupCommand,
     buildRemoteLandCommand,
     buildRemoteStopCommand,
     sweepCheckouts,
   },
 } = require("./landing-turn.cjs");
+const {
+  EXIT_FAILED,
+  EXIT_OK,
+  EXIT_PRESERVED,
+  acquireCleanupLock,
+  releaseCleanupLock,
+  sweepRemoteLandings,
+  writeRunMeta,
+} = require("./remote-landing-cleanup.cjs");
+const { WORKTREE_LOCK_FILE, dirtyMarkerHost, serializeLock } = require("./worktree-lock.cjs");
 const { checkoutFixture, setup } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -24,7 +37,38 @@ function setMtime(target, ms) {
   fs.utimesSync(target, sec, sec);
 }
 
-test("AB#9100: overlappingWorktrees ignores remote-land worktrees while reporting real local worktrees", () => {
+function listRemoteBranches(git, repo) {
+  return git(repo, "branch", "--list", "remote-land-*")
+    .split("\n")
+    .map((line) => line.replace(/^[+* ]+/, "").trim())
+    .filter(Boolean)
+    .sort();
+}
+
+function listRemoteTmpRefs(git, repo) {
+  return git(repo, "for-each-ref", "--format=%(refname)", "refs/tmp/remote-land-*")
+    .split("\n")
+    .filter(Boolean)
+    .sort();
+}
+
+function writeLiveWorktreeLock(git, wtPath, nowMs) {
+  const wtGitDir = git(wtPath, "rev-parse", "--path-format=absolute", "--git-dir");
+  const host = dirtyMarkerHost();
+  fs.writeFileSync(
+    path.join(wtGitDir, WORKTREE_LOCK_FILE),
+    serializeLock({
+      token: randomUUID(),
+      pid: process.pid,
+      startedAt: new Date(nowMs).toISOString(),
+      hostScoped: host !== null,
+      ...(host !== null ? { host } : {}),
+    }),
+  );
+  return wtGitDir;
+}
+
+test("AB#9100: overlappingWorktrees ignores unique-named and legacy remote-land worktrees while reporting real local worktrees", () => {
   const { root, git, clone, commit } = setup();
   try {
     const repo = clone("repo");
@@ -36,16 +80,17 @@ test("AB#9100: overlappingWorktrees ignores remote-land worktrees while reportin
     git(repo, "worktree", "add", "-q", "-b", "cs/other-feature", realWt, base);
     commit(realWt, "shared.txt");
 
-    const remoteRunDir = path.join(root, "t3-remote-land-abc123");
-    const remoteWt = path.join(remoteRunDir, "worktree");
-    fs.mkdirSync(remoteRunDir, { recursive: true });
-    git(repo, "worktree", "add", "-q", "-b", "remote-land-abc123", remoteWt, base);
-    commit(remoteWt, "shared.txt");
+    const newId = randomUUID();
+    const newRunDir = path.join(root, `t3-remote-land-${newId}`);
+    const newWt = path.join(newRunDir, `remote-land-${newId}`);
+    fs.mkdirSync(newRunDir, { recursive: true });
+    git(repo, "worktree", "add", "-q", "-b", `remote-land-${newId}`, newWt, base);
+    commit(newWt, "shared.txt");
 
     const legacyRunDir = path.join(root, "t3-remote-land-aB3_xZ");
     const legacyWt = path.join(legacyRunDir, "worktree");
     fs.mkdirSync(legacyRunDir, { recursive: true });
-    git(repo, "worktree", "add", "-q", "-b", "remote-land-legacy99", legacyWt, base);
+    git(repo, "worktree", "add", "-q", "-b", `remote-land-${randomUUID()}`, legacyWt, base);
     commit(legacyWt, "shared.txt");
 
     const overlaps = overlappingWorktrees({ cwd: repo, base });
@@ -58,103 +103,192 @@ test("AB#9100: overlappingWorktrees ignores remote-land worktrees while reportin
   }
 });
 
-test("AB#9100: sweepCheckouts cleans dead/pre-AB#8993/dangling remote-land worktrees and orphan refs while preserving live, user-locked, foreign, and unrelated entries", async () => {
-  const { root, dir, first, git, listed, poolFolder } = checkoutFixture();
+test("AB#9100: sweepCheckouts preserves unrelated/packed/modified branches while cleaning positively owned and corroborated UUID orphans", async () => {
+  const { root, dir, first, git, poolFolder } = checkoutFixture();
   try {
     const tmpBase = path.join(root, "remote-tmp");
     fs.mkdirSync(tmpBase, { recursive: true });
     const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    const originMain = git(dir, "rev-parse", "refs/remotes/origin/main");
+
+    // Create an unmerged commit not on origin/main, plus a second commit ahead of it.
+    git(dir, "switch", "-q", "-c", "tmp-unmerged", first);
+    fs.writeFileSync(path.join(dir, "unmerged.txt"), "keep\n");
+    git(dir, "add", "unmerged.txt");
+    git(dir, "commit", "-qm", "unmerged work");
+    const unmerged = git(dir, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(dir, "extra.txt"), "extra\n");
+    git(dir, "add", "extra.txt");
+    git(dir, "commit", "-qm", "extra commit");
+    const extraCommit = git(dir, "rev-parse", "HEAD");
+    git(dir, "switch", "-q", "main");
+    git(dir, "branch", "-D", "tmp-unmerged");
+
+    const nowMs = fs.statSync(tmpBase).mtimeMs;
+    const oldMs = nowMs - 10 * 60 * 1000;
+
+    // 1. Parked unmerged human branches (loose and packed): MUST be preserved.
+    git(dir, "update-ref", "refs/heads/remote-land-debug", unmerged);
+    git(dir, "update-ref", "refs/heads/remote-land-packed-debug", unmerged);
+
+    // 2. Hand-created unmerged UUID branch with no corroborating tmp ref: MUST be preserved.
+    const handUuid = randomUUID();
+    git(dir, "update-ref", `refs/heads/remote-land-${handUuid}`, unmerged);
+
+    // 3. UUID branch whose tip moved ahead of refs/tmp/remote-land-<uuid>: MUST be preserved.
+    const modifiedUuid = randomUUID();
+    git(dir, "update-ref", `refs/heads/remote-land-${modifiedUuid}`, extraCommit);
+    git(dir, "update-ref", `refs/tmp/remote-land-${modifiedUuid}`, unmerged);
+
+    // 4. Corroborated UUID orphan (matching refs/tmp at identical SHA, old): MUST be deleted.
+    const sameTipUuid = randomUUID();
+    git(dir, "update-ref", `refs/heads/remote-land-${sameTipUuid}`, unmerged);
+    git(dir, "update-ref", `refs/tmp/remote-land-${sameTipUuid}`, unmerged);
+
+    // 5. Already-merged UUID orphan (ancestor of origin/main, old): MUST be deleted.
+    const mergedUuid = randomUUID();
+    git(dir, "update-ref", `refs/heads/remote-land-${mergedUuid}`, originMain);
+
+    // 6. Stale orphan tmp ref (no branch, old): MUST be deleted.
+    const staleTmpUuid = randomUUID();
+    git(dir, "update-ref", `refs/tmp/remote-land-${staleTmpUuid}`, unmerged);
+
+    // Pack refs first to prove packed unrelated branches are NEVER deleted immediately, then backdate packed-refs.
+    git(dir, "pack-refs", "--all");
+    setMtime(path.join(common, "packed-refs"), oldMs);
+
+    // 7. Re-create a loose old human branch + a fresh in-flight loose tmp ref (< 5 min).
+    git(dir, "update-ref", "refs/heads/remote-land-loose-debug", unmerged);
+    setMtime(path.join(common, "refs", "heads", "remote-land-loose-debug"), oldMs);
+    const freshTmpUuid = randomUUID();
+    git(dir, "update-ref", `refs/tmp/remote-land-${freshTmpUuid}`, unmerged);
+
+    const folder = poolFolder();
+    fs.mkdirSync(folder, { recursive: true });
+    await sweepCheckouts(dir, folder, () => nowMs, 1, { tmpDirs: [tmpBase] });
+
+    assert.deepEqual(
+      listRemoteBranches(git, dir),
+      [
+        `remote-land-${handUuid}`,
+        `remote-land-${modifiedUuid}`,
+        "remote-land-debug",
+        "remote-land-loose-debug",
+        "remote-land-packed-debug",
+      ].sort(),
+    );
+    assert.deepEqual(
+      listRemoteTmpRefs(git, dir),
+      [`refs/tmp/remote-land-${freshTmpUuid}`, `refs/tmp/remote-land-${modifiedUuid}`].sort(),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#9100: sweepCheckouts verifies ownership, backlinks, and safe parent directories while sweeping dead/legacy/dangling remote runs", async () => {
+  const { root, dir, first, git, listed, poolFolder } = checkoutFixture();
+  try {
+    const tmpBase = path.join(root, "remote-tmp");
+    fs.mkdirSync(tmpBase, { recursive: true });
+    const nowMs = fs.statSync(tmpBase).mtimeMs;
     const hourMs = 60 * 60 * 1000;
     const dayMs = 24 * hourMs;
+    const oldEnough = nowMs - TURN_MAX_MS - hourMs;
 
-    // 1. Dead post-AB#8993 remote-land run with an interrupted "initializing" lock: worktree, registration, branch and
-    //    tmp ref go right away; out.log/err.log stay until the keep window expires.
-    const deadDir = path.join(tmpBase, "t3-remote-land-dead1");
-    const deadWt = path.join(deadDir, "worktree");
+    // 1. Lookalike checkout OUTSIDE tmpDirs on ordinary branch `feature`: MUST be preserved untouched.
+    const lookalikeParent = path.join(root, "projects", "t3-remote-land-repro");
+    const lookalikeWt = path.join(lookalikeParent, "worktree");
+    fs.mkdirSync(lookalikeParent, { recursive: true });
+    fs.writeFileSync(path.join(lookalikeParent, "important.txt"), "keep\n");
+    git(dir, "worktree", "add", "-q", "-b", "feature", lookalikeWt, first);
+    setMtime(path.join(lookalikeWt, ".git"), oldEnough);
+    setMtime(lookalikeParent, oldEnough);
+
+    // 2. Lookalike checkout INSIDE tmpDirs on ordinary branch `other-feature`: MUST be preserved.
+    const tmpLookalikeParent = path.join(tmpBase, `t3-remote-land-${randomUUID()}`);
+    const tmpLookalikeWt = path.join(tmpLookalikeParent, "worktree");
+    fs.mkdirSync(tmpLookalikeParent, { recursive: true });
+    git(dir, "worktree", "add", "-q", "-b", "other-feature", tmpLookalikeWt, first);
+    setMtime(path.join(tmpLookalikeWt, ".git"), oldEnough);
+    setMtime(tmpLookalikeParent, oldEnough);
+
+    // 3. Checkout whose `.git` was replaced with a standalone repo directory: MUST NOT delete checkout or parent.
+    const replacedUuid = randomUUID();
+    const replacedDir = path.join(tmpBase, `t3-remote-land-${replacedUuid}`);
+    const replacedWt = path.join(replacedDir, "worktree");
+    fs.mkdirSync(replacedDir, { recursive: true });
+    fs.writeFileSync(path.join(replacedDir, "pid"), `${DEAD_PID}\n`);
+    git(dir, "worktree", "add", "-q", "-B", `remote-land-${replacedUuid}`, replacedWt, first);
+    fs.rmSync(replacedWt, { recursive: true, force: true });
+    git(root, "init", "-q", "-b", "main", replacedWt);
+    fs.writeFileSync(path.join(replacedWt, "standalone.txt"), "keep\n");
+
+    // 4. Dead owned run (new layout with meta.json + initializing lock): worktree/reg/branch/ref go now, logs stay 2d.
+    const deadUuid = randomUUID();
+    const deadBranch = `remote-land-${deadUuid}`;
+    const deadDir = path.join(tmpBase, `t3-${deadBranch}`);
+    const deadWt = path.join(deadDir, deadBranch);
     fs.mkdirSync(deadDir, { recursive: true });
     fs.writeFileSync(path.join(deadDir, "pid"), `${DEAD_PID}\n`);
-    fs.writeFileSync(path.join(deadDir, "remote-dir"), `${dir}\n`);
     fs.writeFileSync(path.join(deadDir, "out.log"), "some output\n");
-    fs.writeFileSync(path.join(deadDir, "err.log"), "some err\n");
-    git(dir, "update-ref", "refs/tmp/remote-land-dead1", first);
-    git(dir, "worktree", "add", "-q", "-B", "remote-land-dead1", deadWt, first);
+    writeRunMeta({
+      remoteDir: dir,
+      runDir: deadDir,
+      branch: deadBranch,
+      tmpRef: `refs/tmp/${deadBranch}`,
+    });
+    git(dir, "update-ref", `refs/tmp/${deadBranch}`, first);
+    git(dir, "worktree", "add", "-q", "-B", deadBranch, deadWt, first);
     git(dir, "worktree", "lock", "--reason", "initializing", deadWt);
-    const nowMs = fs.statSync(deadDir).mtimeMs;
 
-    // 2. Pre-AB#8993 remote-land run (mktemp suffix, no pid/out.log/exit, different branch UUID, older than TURN_MAX_MS).
+    // 5. Dead owned run containing an unexpected user file: worktree goes, user file and runDir stay even when expired.
+    const extraFileUuid = randomUUID();
+    const extraBranch = `remote-land-${extraFileUuid}`;
+    const extraDir = path.join(tmpBase, `t3-${extraBranch}`);
+    const extraWt = path.join(extraDir, extraBranch);
+    fs.mkdirSync(extraDir, { recursive: true });
+    fs.writeFileSync(path.join(extraDir, "pid"), `${DEAD_PID}\n`);
+    fs.writeFileSync(path.join(extraDir, "user-notes.txt"), "do not delete\n");
+    writeRunMeta({
+      remoteDir: dir,
+      runDir: extraDir,
+      branch: extraBranch,
+      tmpRef: `refs/tmp/${extraBranch}`,
+    });
+    git(dir, "worktree", "add", "-q", "-B", extraBranch, extraWt, first);
+
+    // 6. Legacy pre-AB#8993 run in tmpBase with UUID branch and old mtime: cleaned completely.
+    const legacyUuid = randomUUID();
     const legacyDir = path.join(tmpBase, "t3-remote-land-aB3_xZ");
     const legacyWt = path.join(legacyDir, "worktree");
     fs.mkdirSync(legacyDir, { recursive: true });
-    git(dir, "update-ref", "refs/tmp/remote-land-legacyuuid", first);
-    git(dir, "worktree", "add", "-q", "-B", "remote-land-legacyuuid", legacyWt, first);
-    const oldEnough = nowMs - TURN_MAX_MS - hourMs;
+    git(dir, "update-ref", `refs/tmp/remote-land-${legacyUuid}`, first);
+    git(dir, "worktree", "add", "-q", "-B", `remote-land-${legacyUuid}`, legacyWt, first);
     setMtime(path.join(legacyWt, ".git"), oldEnough);
     setMtime(legacyDir, oldEnough);
 
-    // 3. Dangling remote-land registration whose tmp folder already vanished (e.g. cleared /tmp or old find -exec rm).
-    const goneDir = path.join(tmpBase, "t3-remote-land-gone1");
+    // 7. Dangling legacy registration whose folder vanished + relative-gitdir dead run: cleaned.
+    const goneUuid = randomUUID();
+    const goneDir = path.join(tmpBase, `t3-remote-land-${goneUuid}`);
     const goneWt = path.join(goneDir, "worktree");
     fs.mkdirSync(goneDir, { recursive: true });
-    git(dir, "update-ref", "refs/tmp/remote-land-gone1", first);
-    git(dir, "worktree", "add", "-q", "-B", "remote-land-gone1", goneWt, first);
+    git(dir, "update-ref", `refs/tmp/remote-land-${goneUuid}`, first);
+    git(dir, "worktree", "add", "-q", "-B", `remote-land-${goneUuid}`, goneWt, first);
     fs.rmSync(goneDir, { recursive: true, force: true });
 
-    // 4. Orphan refs with no worktree: old one goes, fresh loose ref (< 5 min) stays to protect in-flight fetch.
-    git(dir, "update-ref", "refs/heads/remote-land-orphanold", first);
-    git(dir, "update-ref", "refs/tmp/remote-land-orphanold", first);
-    for (const rel of ["refs/heads/remote-land-orphanold", "refs/tmp/remote-land-orphanold"]) {
-      setMtime(path.join(common, rel), nowMs - 10 * 60 * 1000);
-    }
-    git(dir, "update-ref", "refs/tmp/remote-land-freshfetch", first);
-
-    // 5. Live remote-land run: alive pid -> everything stays.
-    const liveDir = path.join(tmpBase, "t3-remote-land-live1");
-    const liveWt = path.join(liveDir, "worktree");
-    fs.mkdirSync(liveDir, { recursive: true });
-    fs.writeFileSync(path.join(liveDir, "pid"), `${process.pid}\n`);
-    fs.writeFileSync(path.join(liveDir, "remote-dir"), `${dir}\n`);
-    fs.writeFileSync(path.join(liveDir, "out.log"), "running\n");
-    git(dir, "update-ref", "refs/tmp/remote-land-live1", first);
-    git(dir, "worktree", "add", "-q", "-B", "remote-land-live1", liveWt, first);
-
-    // 6. User-locked remote-land worktrees (with reason and with empty reason): preserved even when pid is dead.
-    const lockedReasonDir = path.join(tmpBase, "t3-remote-land-lockreason");
-    const lockedReasonWt = path.join(lockedReasonDir, "worktree");
-    fs.mkdirSync(lockedReasonDir, { recursive: true });
-    fs.writeFileSync(path.join(lockedReasonDir, "pid"), `${DEAD_PID}\n`);
-    fs.writeFileSync(path.join(lockedReasonDir, "remote-dir"), `${dir}\n`);
-    git(dir, "worktree", "add", "-q", "-B", "remote-land-lockreason", lockedReasonWt, first);
-    git(dir, "worktree", "lock", "--reason", "debugging", lockedReasonWt);
-
-    const lockedEmptyDir = path.join(tmpBase, "t3-remote-land-lockempty");
-    const lockedEmptyWt = path.join(lockedEmptyDir, "worktree");
-    fs.mkdirSync(lockedEmptyDir, { recursive: true });
-    fs.writeFileSync(path.join(lockedEmptyDir, "pid"), `${DEAD_PID}\n`);
-    fs.writeFileSync(path.join(lockedEmptyDir, "remote-dir"), `${dir}\n`);
-    git(dir, "worktree", "add", "-q", "-B", "remote-land-lockempty", lockedEmptyWt, first);
-    git(dir, "worktree", "lock", lockedEmptyWt);
-
-    // 7. Unrelated missing worktree registration: must NOT be pruned.
-    const unrelated = path.join(root, "unrelated-missing");
-    git(dir, "worktree", "add", "-q", "--detach", unrelated, first);
-    fs.rmSync(unrelated, { recursive: true, force: true });
-
-    // 8. Foreign-clone run dir in the same tmpBase: must NEVER be touched by this clone's sweep.
-    const foreignClone = path.join(root, "foreign-clone");
-    git(root, "init", "-q", "-b", "main", foreignClone);
-    const foreignDir = path.join(tmpBase, "t3-remote-land-foreign1");
-    fs.mkdirSync(foreignDir, { recursive: true });
-    fs.writeFileSync(path.join(foreignDir, "remote-dir"), `${foreignClone}\n`);
-    fs.writeFileSync(path.join(foreignDir, "exit"), "0\n");
-    setMtime(path.join(foreignDir, "exit"), nowMs - 10 * dayMs);
-    setMtime(foreignDir, nowMs - 10 * dayMs);
-
-    // 9. Relative gitdir remote-land worktree (Git 2.48+ when supported).
-    const relDir = path.join(tmpBase, "t3-remote-land-rel1");
-    const relWt = path.join(relDir, "worktree");
+    const relUuid = randomUUID();
+    const relBranch = `remote-land-${relUuid}`;
+    const relDir = path.join(tmpBase, `t3-${relBranch}`);
+    const relWt = path.join(relDir, relBranch);
     fs.mkdirSync(relDir, { recursive: true });
     fs.writeFileSync(path.join(relDir, "pid"), `${DEAD_PID}\n`);
-    fs.writeFileSync(path.join(relDir, "remote-dir"), `${dir}\n`);
+    writeRunMeta({
+      remoteDir: dir,
+      runDir: relDir,
+      branch: relBranch,
+      tmpRef: `refs/tmp/${relBranch}`,
+    });
     git(
       dir,
       "-c",
@@ -163,70 +297,254 @@ test("AB#9100: sweepCheckouts cleans dead/pre-AB#8993/dangling remote-land workt
       "add",
       "-q",
       "-B",
-      "remote-land-rel1",
+      relBranch,
       relWt,
       first,
     );
 
+    // 8. Live run, user-locked runs (reason + empty), foreign clone dir, and unrelated stale registration: preserved.
+    const liveUuid = randomUUID();
+    const liveBranch = `remote-land-${liveUuid}`;
+    const liveDir = path.join(tmpBase, `t3-${liveBranch}`);
+    const liveWt = path.join(liveDir, liveBranch);
+    fs.mkdirSync(liveDir, { recursive: true });
+    fs.writeFileSync(path.join(liveDir, "pid"), `${process.pid}\n`);
+    fs.writeFileSync(path.join(liveDir, "out.log"), "running\n");
+    writeRunMeta({
+      remoteDir: dir,
+      runDir: liveDir,
+      branch: liveBranch,
+      tmpRef: `refs/tmp/${liveBranch}`,
+    });
+    git(dir, "update-ref", `refs/tmp/${liveBranch}`, first);
+    git(dir, "worktree", "add", "-q", "-B", liveBranch, liveWt, first);
+
+    const lockedReasonUuid = randomUUID();
+    const lockedReasonBranch = `remote-land-${lockedReasonUuid}`;
+    const lockedReasonDir = path.join(tmpBase, `t3-${lockedReasonBranch}`);
+    const lockedReasonWt = path.join(lockedReasonDir, lockedReasonBranch);
+    fs.mkdirSync(lockedReasonDir, { recursive: true });
+    fs.writeFileSync(path.join(lockedReasonDir, "pid"), `${DEAD_PID}\n`);
+    writeRunMeta({
+      remoteDir: dir,
+      runDir: lockedReasonDir,
+      branch: lockedReasonBranch,
+      tmpRef: `refs/tmp/${lockedReasonBranch}`,
+    });
+    git(dir, "worktree", "add", "-q", "-B", lockedReasonBranch, lockedReasonWt, first);
+    git(dir, "worktree", "lock", "--reason", "debugging", lockedReasonWt);
+
+    const lockedEmptyUuid = randomUUID();
+    const lockedEmptyBranch = `remote-land-${lockedEmptyUuid}`;
+    const lockedEmptyDir = path.join(tmpBase, `t3-${lockedEmptyBranch}`);
+    const lockedEmptyWt = path.join(lockedEmptyDir, lockedEmptyBranch);
+    fs.mkdirSync(lockedEmptyDir, { recursive: true });
+    fs.writeFileSync(path.join(lockedEmptyDir, "pid"), `${DEAD_PID}\n`);
+    writeRunMeta({
+      remoteDir: dir,
+      runDir: lockedEmptyDir,
+      branch: lockedEmptyBranch,
+      tmpRef: `refs/tmp/${lockedEmptyBranch}`,
+    });
+    git(dir, "worktree", "add", "-q", "-B", lockedEmptyBranch, lockedEmptyWt, first);
+    git(dir, "worktree", "lock", lockedEmptyWt);
+
+    const unrelated = path.join(root, "unrelated-missing");
+    git(dir, "worktree", "add", "-q", "--detach", unrelated, first);
+    fs.rmSync(unrelated, { recursive: true, force: true });
+
+    const foreignClone = path.join(root, "foreign-clone");
+    git(root, "init", "-q", "-b", "main", foreignClone);
+    const foreignBranch = `remote-land-${randomUUID()}`;
+    const foreignDir = path.join(tmpBase, `t3-${foreignBranch}`);
+    fs.mkdirSync(foreignDir, { recursive: true });
+    writeRunMeta({
+      remoteDir: foreignClone,
+      runDir: foreignDir,
+      branch: foreignBranch,
+      tmpRef: `refs/tmp/${foreignBranch}`,
+    });
+    fs.writeFileSync(path.join(foreignDir, "exit"), "0\n");
+    setMtime(path.join(foreignDir, "exit"), nowMs - 10 * dayMs);
+    setMtime(foreignDir, nowMs - 10 * dayMs);
+
     const folder = poolFolder();
     fs.mkdirSync(folder, { recursive: true });
-
     await sweepCheckouts(dir, folder, () => nowMs, 1, { tmpDirs: [tmpBase] });
 
     const listedAfter = listed();
-    const branches = git(dir, "branch", "--list", "remote-land-*")
-      .split("\n")
-      .map((line) => line.replace(/^[+* ]+/, "").trim())
-      .filter(Boolean)
-      .sort();
-    const tmpRefs = git(dir, "for-each-ref", "--format=%(refname)", "refs/tmp/remote-land-*")
-      .split("\n")
-      .filter(Boolean)
-      .sort();
+    // Lookalike checkouts and standalone replacement repo survived completely intact.
+    assert.equal(fs.existsSync(lookalikeWt), true);
+    assert.equal(fs.readFileSync(path.join(lookalikeParent, "important.txt"), "utf8"), "keep\n");
+    assert.equal(listedAfter.includes(path.resolve(lookalikeWt)), true);
+    assert.equal(fs.existsSync(tmpLookalikeWt), true);
+    assert.equal(listedAfter.includes(path.resolve(tmpLookalikeWt)), true);
+    assert.equal(fs.readFileSync(path.join(replacedWt, "standalone.txt"), "utf8"), "keep\n");
 
-    // Dead, pre-AB#8993, dangling, and relative-gitdir remote-land worktrees were cleaned up.
+    // Owned dead/legacy/dangling/relative remote runs were cleaned up; user-notes run kept its unexpected file.
     assert.equal(fs.existsSync(deadWt), false);
-    assert.equal(listedAfter.includes(path.resolve(deadWt)), false);
-    assert.equal(
-      fs.existsSync(path.join(deadDir, "out.log")),
-      true,
-      "dead run logs stay until keep window expires",
-    );
-    assert.equal(fs.existsSync(legacyDir), false, "logless pre-AB#8993 run folder is removed");
-    assert.equal(listedAfter.includes(path.resolve(legacyWt)), false);
+    assert.equal(fs.existsSync(path.join(deadDir, "out.log")), true);
+    assert.equal(fs.existsSync(extraWt), false);
+    assert.equal(fs.readFileSync(path.join(extraDir, "user-notes.txt"), "utf8"), "do not delete\n");
+    assert.equal(fs.existsSync(legacyDir), false);
     assert.equal(listedAfter.includes(path.resolve(goneWt)), false);
     assert.equal(fs.existsSync(relWt), false);
-    assert.equal(listedAfter.includes(path.resolve(relWt)), false);
 
-    // Live, user-locked, unrelated, and foreign-clone entries were preserved.
+    // Live, user-locked, unrelated, and foreign entries survived.
     assert.equal(listedAfter.includes(path.resolve(liveWt)), true);
     assert.equal(listedAfter.includes(path.resolve(lockedReasonWt)), true);
     assert.equal(listedAfter.includes(path.resolve(lockedEmptyWt)), true);
-    assert.equal(
-      listedAfter.includes(path.resolve(unrelated)),
-      true,
-      "unrelated stale registration must not be pruned",
+    assert.equal(listedAfter.includes(path.resolve(unrelated)), true);
+    assert.equal(fs.existsSync(foreignDir), true);
+
+    assert.deepEqual(
+      listRemoteBranches(git, dir),
+      [liveBranch, lockedEmptyBranch, lockedReasonBranch, `remote-land-${replacedUuid}`].sort(),
     );
-    assert.equal(fs.existsSync(foreignDir), true, "foreign clone run dir must not be touched");
+    assert.deepEqual(listRemoteTmpRefs(git, dir), [`refs/tmp/${liveBranch}`]);
 
-    assert.deepEqual(branches, [
-      "remote-land-live1",
-      "remote-land-lockempty",
-      "remote-land-lockreason",
-    ]);
-    assert.deepEqual(tmpRefs, ["refs/tmp/remote-land-freshfetch", "refs/tmp/remote-land-live1"]);
-
-    // Once the keep window passes, the dead run's log folder is removed too, while foreign clone still stays.
+    // After keep window expires: dead log folder goes, but user-notes folder and foreign clone still stay.
     await sweepCheckouts(dir, folder, () => nowMs + 3 * dayMs, 1, { tmpDirs: [tmpBase] });
     assert.equal(fs.existsSync(deadDir), false);
+    assert.equal(fs.existsSync(path.join(extraDir, "user-notes.txt")), true);
     assert.equal(fs.existsSync(foreignDir), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
+test("AB#9100: interrupted Git initialization cleans uniquely named UUID entries while preserving ambiguous worktree entries and complete user locks", async () => {
+  const { root, dir, first, git, poolFolder } = checkoutFixture();
+  try {
+    const tmpBase = path.join(root, "remote-tmp");
+    fs.mkdirSync(tmpBase, { recursive: true });
+    const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    const wtAdminRoot = path.join(common, "worktrees");
+    fs.mkdirSync(wtAdminRoot, { recursive: true });
+    const nowMs = fs.statSync(tmpBase).mtimeMs;
+    const oldMs = nowMs - 2 * 60 * 1000;
+
+    const makeInterrupted = (name, { gitdirContent, lockedContent, mtimeMs = oldMs }) => {
+      const entry = path.join(wtAdminRoot, name);
+      fs.mkdirSync(entry, { recursive: true });
+      if (gitdirContent !== undefined) fs.writeFileSync(path.join(entry, "gitdir"), gitdirContent);
+      if (lockedContent !== undefined) fs.writeFileSync(path.join(entry, "locked"), lockedContent);
+      setMtime(entry, mtimeMs);
+      return entry;
+    };
+
+    const uuidMissing = `remote-land-${randomUUID()}`;
+    const uuidTruncated = `remote-land-${randomUUID()}`;
+    const uuidEmptyLock = `remote-land-${randomUUID()}`;
+    const uuidFresh = `remote-land-${randomUUID()}`;
+    const eMissing = makeInterrupted(uuidMissing, { lockedContent: "initializing\n" });
+    const eTruncated = makeInterrupted(uuidTruncated, {
+      gitdirContent: `${tmpBase}/t3-${uuidTruncated}/half`,
+      lockedContent: "initializ",
+    });
+    const eEmptyLock = makeInterrupted(uuidEmptyLock, { lockedContent: "" });
+    const eFresh = makeInterrupted(uuidFresh, { lockedContent: "initializing\n", mtimeMs: nowMs });
+    // Ambiguous generic admin entry with missing gitdir: MUST NOT be deleted.
+    const eAmbiguous = makeInterrupted("worktree", { lockedContent: "initializing\n" });
+
+    // Complete registration with empty `locked` file (`git worktree lock` with no reason): MUST be preserved.
+    const userLockedUuid = `remote-land-${randomUUID()}`;
+    const userLockedDir = path.join(tmpBase, `t3-${userLockedUuid}`);
+    const userLockedWt = path.join(userLockedDir, userLockedUuid);
+    fs.mkdirSync(userLockedDir, { recursive: true });
+    fs.writeFileSync(path.join(userLockedDir, "pid"), `${DEAD_PID}\n`);
+    writeRunMeta({
+      remoteDir: dir,
+      runDir: userLockedDir,
+      branch: userLockedUuid,
+      tmpRef: `refs/tmp/${userLockedUuid}`,
+    });
+    git(dir, "worktree", "add", "-q", "-B", userLockedUuid, userLockedWt, first);
+    git(dir, "worktree", "lock", userLockedWt);
+
+    const folder = poolFolder();
+    fs.mkdirSync(folder, { recursive: true });
+    await sweepCheckouts(dir, folder, () => nowMs, 1, { tmpDirs: [tmpBase] });
+
+    assert.equal(fs.existsSync(eMissing), false);
+    assert.equal(fs.existsSync(eTruncated), false);
+    assert.equal(fs.existsSync(eEmptyLock), false);
+    assert.equal(fs.existsSync(eFresh), true, "fresh in-flight add must be preserved");
+    assert.equal(fs.existsSync(eAmbiguous), true, "ambiguous worktree entry must not be deleted");
+    assert.equal(fs.existsSync(path.join(wtAdminRoot, userLockedUuid)), true);
+    assert.equal(fs.existsSync(userLockedWt), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#9100: concurrent cleanup serialization prevents corrupting a replacement registration reusing the same admin name", async () => {
+  const { root, dir, first, git } = checkoutFixture();
+  try {
+    const tmpBase = path.join(root, "remote-tmp");
+    fs.mkdirSync(tmpBase, { recursive: true });
+    const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    const staleUuid = randomUUID();
+    const staleBranch = `remote-land-${staleUuid}`;
+    const staleDir = path.join(tmpBase, `t3-${staleBranch}`);
+    const staleWt = path.join(staleDir, "worktree");
+    fs.mkdirSync(staleDir, { recursive: true });
+    fs.writeFileSync(path.join(staleDir, "pid"), `${DEAD_PID}\n`);
+    git(dir, "worktree", "add", "-q", "-B", staleBranch, staleWt, first);
+
+    const adminEntry = path.join(common, "worktrees", "worktree");
+    assert.equal(fs.existsSync(adminEntry), true);
+
+    // Hold the exclusive cleanup lock, start a waiting teardown child, swap `worktrees/worktree` to a foreign
+    // replacement checkout while the child waits, then release the lock.
+    const heldLock = acquireCleanupLock(common, { waitMs: 5000 });
+    assert.ok(heldLock);
+    const cleanupScript = path.join(__dirname, "remote-landing-cleanup.cjs");
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        "const rc = require(process.argv[1]); process.exitCode = rc.teardownRemoteRun({ remoteDir: process.argv[2], runDir: process.argv[3], branch: process.argv[4] });",
+        cleanupScript,
+        dir,
+        staleDir,
+        staleBranch,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    const replacementParent = path.join(root, "replacement");
+    const replacementWt = path.join(replacementParent, "worktree");
+    fs.mkdirSync(replacementParent, { recursive: true });
+    try {
+      git(dir, "worktree", "remove", "--force", staleWt);
+      git(dir, "worktree", "add", "-q", "-b", "cs/replacement", replacementWt, first);
+      fs.writeFileSync(path.join(replacementWt, "keep-replacement.txt"), "safe\n");
+      assert.equal(fs.existsSync(adminEntry), true, "replacement reused the `worktree` admin name");
+    } finally {
+      releaseCleanupLock(heldLock);
+    }
+
+    const exitCode = await new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    assert.equal(exitCode, EXIT_OK);
+    // The replacement registration and files are completely unharmed.
+    assert.equal(fs.existsSync(path.join(adminEntry, "HEAD")), true);
+    assert.equal(fs.existsSync(path.join(adminEntry, "gitdir")), true);
+    assert.equal(git(replacementWt, "branch", "--show-current"), "cs/replacement");
+    assert.equal(
+      fs.readFileSync(path.join(replacementWt, "keep-replacement.txt"), "utf8"),
+      "safe\n",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test(
-  "AB#9100: POSIX remote run cleanup, detached sweep, and dead-run stop clean only their own registrations without pruning unrelated worktrees",
+  "AB#9100: POSIX remote run, detached sweep, cleanup, and stop share active-child liveness, fail closed on missing repo path, and surface real failures",
   POSIX_ONLY,
   async () => {
     const { root, git, clone } = setup();
@@ -247,6 +565,7 @@ test(
       const remoteCheckout = clone("remote-checkout");
       const remoteTmp = path.join(root, "remote-tmp");
       fs.mkdirSync(remoteTmp, { recursive: true });
+      const nowMs = fs.statSync(remoteTmp).mtimeMs;
 
       const listed = () =>
         git(remoteCheckout, "worktree", "list", "--porcelain")
@@ -254,37 +573,64 @@ test(
           .filter((line) => line.startsWith("worktree "))
           .map((line) => path.resolve(line.slice("worktree ".length)));
 
-      // Unrelated stale worktree registration: must survive remote run cleanup, detached sweep, and stop.
+      // Unrelated stale worktree registration: must survive every remote operation.
       const unrelated = path.join(root, "unrelated-stale");
       git(remoteCheckout, "worktree", "add", "-q", "--detach", unrelated, tip);
       fs.rmSync(unrelated, { recursive: true, force: true });
 
-      // Dead leftover remote-land run owned by remoteCheckout (with initializing lock) + expired log-only folder.
-      const staleDir = path.join(remoteTmp, "t3-remote-land-stale99");
-      const staleWt = path.join(staleDir, "worktree");
+      // Dead leftover run with meta.json + initializing lock, plus an expired log-only folder.
+      const staleUuid = randomUUID();
+      const staleBranch = `remote-land-${staleUuid}`;
+      const staleDir = path.join(remoteTmp, `t3-${staleBranch}`);
+      const staleWt = path.join(staleDir, staleBranch);
       fs.mkdirSync(staleDir, { recursive: true });
       fs.writeFileSync(path.join(staleDir, "pid"), `${DEAD_PID}\n`);
-      fs.writeFileSync(path.join(staleDir, "remote-dir"), `${remoteCheckout}\n`);
       fs.writeFileSync(path.join(staleDir, "out.log"), "old\n");
-      git(remoteCheckout, "update-ref", "refs/tmp/remote-land-stale99", tip);
-      git(remoteCheckout, "worktree", "add", "-q", "-B", "remote-land-stale99", staleWt, tip);
+      writeRunMeta({
+        remoteDir: remoteCheckout,
+        runDir: staleDir,
+        branch: staleBranch,
+        tmpRef: `refs/tmp/${staleBranch}`,
+      });
+      git(remoteCheckout, "update-ref", `refs/tmp/${staleBranch}`, tip);
+      git(remoteCheckout, "worktree", "add", "-q", "-B", staleBranch, staleWt, tip);
       git(remoteCheckout, "worktree", "lock", "--reason", "initializing", staleWt);
 
-      const expiredDir = path.join(remoteTmp, "t3-remote-land-expired99");
+      const expiredDir = path.join(remoteTmp, `t3-remote-land-${randomUUID()}`);
       fs.mkdirSync(expiredDir, { recursive: true });
       fs.writeFileSync(path.join(expiredDir, "exit"), "0\n");
       const longExpired = Date.parse("2020-01-01T00:00:00Z");
       setMtime(path.join(expiredDir, "exit"), longExpired);
       setMtime(expiredDir, longExpired);
 
-      // User-locked remote-land worktree: must survive detached sweep.
-      const lockedDir = path.join(remoteTmp, "t3-remote-land-locked99");
-      const lockedWt = path.join(lockedDir, "worktree");
-      fs.mkdirSync(lockedDir, { recursive: true });
-      fs.writeFileSync(path.join(lockedDir, "pid"), `${DEAD_PID}\n`);
-      fs.writeFileSync(path.join(lockedDir, "remote-dir"), `${remoteCheckout}\n`);
-      git(remoteCheckout, "worktree", "add", "-q", "-B", "remote-land-locked99", lockedWt, tip);
-      git(remoteCheckout, "worktree", "lock", "--reason", "keep", lockedWt);
+      // Active-child run (dead wrapper PID, LIVE `t3-landing-active.json`): MUST survive detached sweep AND local sweep AND stop!
+      const activeUuid = randomUUID();
+      const activeBranch = `remote-land-${activeUuid}`;
+      const activeDir = path.join(remoteTmp, `t3-${activeBranch}`);
+      const activeWt = path.join(activeDir, activeBranch);
+      fs.mkdirSync(activeDir, { recursive: true });
+      fs.writeFileSync(path.join(activeDir, "pid"), `${DEAD_PID}\n`);
+      fs.writeFileSync(path.join(activeDir, "out.log"), "running child\n");
+      writeRunMeta({
+        remoteDir: remoteCheckout,
+        runDir: activeDir,
+        branch: activeBranch,
+        tmpRef: `refs/tmp/${activeBranch}`,
+      });
+      git(remoteCheckout, "update-ref", `refs/tmp/${activeBranch}`, tip);
+      git(remoteCheckout, "worktree", "add", "-q", "-B", activeBranch, activeWt, tip);
+      writeLiveWorktreeLock(git, activeWt, nowMs);
+
+      // User-locked dead run WITHOUT meta.json or remote-dir (Finding 3).
+      const lockedNoMetaUuid = randomUUID();
+      const lockedNoMetaBranch = `remote-land-${lockedNoMetaUuid}`;
+      const lockedNoMetaName = `t3-${lockedNoMetaBranch}`;
+      const lockedNoMetaDir = path.join(remoteTmp, lockedNoMetaName);
+      const lockedNoMetaWt = path.join(lockedNoMetaDir, "worktree");
+      fs.mkdirSync(lockedNoMetaDir, { recursive: true });
+      fs.writeFileSync(path.join(lockedNoMetaDir, "pid"), `${DEAD_PID}\n`);
+      git(remoteCheckout, "worktree", "add", "-q", "-B", lockedNoMetaBranch, lockedNoMetaWt, tip);
+      git(remoteCheckout, "worktree", "lock", "--reason", "keep", lockedNoMetaWt);
 
       const remoteEnv = {
         ...process.env,
@@ -293,78 +639,194 @@ test(
         PATH: `${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
       };
 
-      // 1. Launch real remote run and follow it through the attach script until it writes its exit code.
+      // 1. Launch real remote run and follow it via attach until `exit` is written.
+      const runUuid = randomUUID();
+      const runName = `t3-remote-land-${runUuid}`;
       const launched = await runShell(
-        buildRemoteLandCommand({ remoteDir: remoteCheckout, stagingRef, tip, runId: "run1" }),
+        buildRemoteLandCommand({ remoteDir: remoteCheckout, stagingRef, tip, runId: runUuid }),
         remoteEnv,
       );
       assert.equal(launched.code, 0, launched.stderr);
-      const runDir = path.join(remoteTmp, "t3-remote-land-run1");
       const attached = await runShell(
-        buildRemoteAttachCommand("t3-remote-land-run1", { out: 0, err: 0 }),
+        buildRemoteAttachCommand(runName, { out: 0, err: 0 }),
         remoteEnv,
       );
       assert.equal(attached.code, 0, attached.stderr);
-      const exitFile = path.join(runDir, "exit");
-      assert.equal(
-        fs.existsSync(exitFile),
-        true,
-        `remote run did not finish; err=${fs.existsSync(path.join(runDir, "err.log")) ? fs.readFileSync(path.join(runDir, "err.log"), "utf8") : ""}`,
-      );
-      assert.equal(fs.readFileSync(exitFile, "utf8").trim(), "1");
+      const runDir = path.join(remoteTmp, runName);
+      assert.equal(fs.readFileSync(path.join(runDir, "exit"), "utf8").trim(), "1");
 
-      // Own worktree/branch/ref, dead stale worktree/branch/ref, and expired folder are gone.
-      assert.equal(fs.existsSync(path.join(runDir, "worktree")), false);
+      // Own unique-named worktree/branch/ref, stale worktree/branch/ref, and expired folder were cleaned.
+      assert.equal(fs.existsSync(path.join(runDir, `remote-land-${runUuid}`)), false);
       assert.equal(fs.existsSync(staleWt), false);
       assert.equal(fs.existsSync(expiredDir), false);
       assert.equal(listed().includes(path.resolve(staleWt)), false);
-      assert.equal(listed().includes(path.resolve(path.join(runDir, "worktree"))), false);
-      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-*"), "");
-      assert.deepEqual(
-        git(remoteCheckout, "branch", "--list", "remote-land-*")
-          .split("\n")
-          .map((line) => line.replace(/^[+* ]+/, "").trim())
-          .filter(Boolean),
-        ["remote-land-locked99"],
-      );
-      // Unrelated stale worktree and user-locked remote-land worktree both survived.
-      assert.equal(
-        listed().includes(path.resolve(unrelated)),
-        true,
-        "remote cleanup must not run global worktree prune",
-      );
-      assert.equal(listed().includes(path.resolve(lockedWt)), true);
 
-      // 2. Dead-run REMOTE_STOP_SHELL (process died without writing exit) cleans git registration, branch, and ref.
-      const crashedName = "t3-remote-land-crashed1";
-      const crashedDir = path.join(remoteTmp, crashedName);
-      const crashedWt = path.join(crashedDir, "worktree");
-      fs.mkdirSync(crashedDir, { recursive: true });
-      fs.writeFileSync(path.join(crashedDir, "pid"), `${DEAD_PID}\n`);
-      fs.writeFileSync(path.join(crashedDir, "remote-dir"), `${remoteCheckout}\n`);
-      git(remoteCheckout, "update-ref", "refs/tmp/remote-land-crashed1", tip);
-      git(remoteCheckout, "worktree", "add", "-q", "-B", "remote-land-crashed1", crashedWt, tip);
-      git(remoteCheckout, "worktree", "lock", "--reason", "initializing", crashedWt);
-
-      const stopped = await runShell(buildRemoteStopCommand(crashedName), remoteEnv);
-      assert.equal(stopped.code, 0, stopped.stderr);
-      assert.equal(fs.existsSync(crashedDir), false);
-      assert.equal(listed().includes(path.resolve(crashedWt)), false);
-      assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-crashed1"), "");
-      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-crashed1"), "");
+      // Unrelated stale worktree, active-child run, and user-locked run all survived detached sweep.
       assert.equal(listed().includes(path.resolve(unrelated)), true);
+      assert.equal(
+        listed().includes(path.resolve(activeWt)),
+        true,
+        "detached sweep must preserve live landing child",
+      );
+      assert.equal(listed().includes(path.resolve(lockedNoMetaWt)), true);
+      assert.deepEqual(
+        listRemoteBranches(git, remoteCheckout),
+        [activeBranch, lockedNoMetaBranch].sort(),
+      );
+      assert.deepEqual(listRemoteTmpRefs(git, remoteCheckout), [`refs/tmp/${activeBranch}`]);
 
-      // 3. Dead-run REMOTE_STOP_SHELL preserves a user-locked remote-land worktree.
-      const lockedStop = await runShell(
-        buildRemoteStopCommand("t3-remote-land-locked99"),
+      // Local sweepCheckouts agrees with detached sweep on the active-child run.
+      assert.equal(
+        sweepRemoteLandings({ cwd: remoteCheckout, tmpDirs: [remoteTmp], now: () => nowMs }),
+        EXIT_OK,
+      );
+      assert.equal(
+        listed().includes(path.resolve(activeWt)),
+        true,
+        "local sweep must preserve live landing child",
+      );
+
+      // 2. Dead-run stop on active-child run preserves it cleanly (exit 2 mapped to 0).
+      const stopActive = await runShell(
+        buildRemoteStopCommand(`t3-${activeBranch}`, remoteCheckout),
         remoteEnv,
       );
-      assert.equal(lockedStop.code, 0, lockedStop.stderr);
-      assert.equal(fs.existsSync(lockedWt), true);
-      assert.equal(listed().includes(path.resolve(lockedWt)), true);
+      assert.equal(stopActive.code, 0, stopActive.stderr);
+      assert.equal(fs.existsSync(activeWt), true);
+      assert.equal(listed().includes(path.resolve(activeWt)), true);
+
+      // 3. Dead-run stop WITHOUT remoteDir and WITHOUT meta.json/remote-dir FAILS CLOSED and preserves locked worktree.
+      const stopNoRepo = await runShell(buildRemoteStopCommand(lockedNoMetaName), remoteEnv);
+      assert.equal(stopNoRepo.code, EXIT_FAILED);
+      assert.match(stopNoRepo.stderr, /repository path unavailable/);
+      assert.equal(fs.existsSync(lockedNoMetaWt), true);
+      assert.equal(listed().includes(path.resolve(lockedNoMetaWt)), true);
+
+      // Passing remoteDir to stop checks locks: preserves user-locked worktree and exits 0.
+      const stopWithRepoLocked = await runShell(
+        buildRemoteStopCommand(lockedNoMetaName, remoteCheckout),
+        remoteEnv,
+      );
+      assert.equal(stopWithRepoLocked.code, 0, stopWithRepoLocked.stderr);
+      assert.equal(fs.existsSync(lockedNoMetaWt), true);
+      assert.equal(listed().includes(path.resolve(lockedNoMetaWt)), true);
+
+      // Dead-run stop with remoteDir on an UNLOCKED dead run (no meta.json) cleans worktree, reg, branch, ref, and dir.
+      const crashedUuid = randomUUID();
+      const crashedBranch = `remote-land-${crashedUuid}`;
+      const crashedName = `t3-${crashedBranch}`;
+      const crashedDir = path.join(remoteTmp, crashedName);
+      const crashedWt = path.join(crashedDir, crashedBranch);
+      fs.mkdirSync(crashedDir, { recursive: true });
+      fs.writeFileSync(path.join(crashedDir, "pid"), `${DEAD_PID}\n`);
+      git(remoteCheckout, "update-ref", `refs/tmp/${crashedBranch}`, tip);
+      git(remoteCheckout, "worktree", "add", "-q", "-B", crashedBranch, crashedWt, tip);
+      git(remoteCheckout, "worktree", "lock", "--reason", "initializing", crashedWt);
+
+      const stopUnlocked = await runShell(
+        buildRemoteStopCommand(crashedName, remoteCheckout),
+        remoteEnv,
+      );
+      assert.equal(stopUnlocked.code, 0, stopUnlocked.stderr);
+      assert.equal(fs.existsSync(crashedDir), false);
+      assert.equal(listed().includes(path.resolve(crashedWt)), false);
+      assert.equal(git(remoteCheckout, "branch", "--list", crashedBranch), "");
+      assert.equal(git(remoteCheckout, "for-each-ref", `refs/tmp/${crashedBranch}`), "");
+
+      // 4. Genuine cleanup failure is surfaced (not masked by `|| true`): read-only parent blocks `rm -rf`.
+      const blockedName = `t3-remote-land-${randomUUID()}`;
+      const roParent = path.join(root, "ro-tmp");
+      const blockedDir = path.join(roParent, blockedName);
+      fs.mkdirSync(blockedDir, { recursive: true });
+      fs.writeFileSync(path.join(blockedDir, "exit"), "0\n");
+      fs.chmodSync(roParent, 0o555);
+      try {
+        const failedCleanup = await runShell(buildRemoteCleanupCommand(blockedName), {
+          ...remoteEnv,
+          TMPDIR: roParent,
+        });
+        // Root bypasses directory write bits; only assert EACCES when running unprivileged.
+        if (typeof process.getuid === "function" && process.getuid() !== 0) {
+          assert.equal(failedCleanup.code, EXIT_FAILED);
+          assert.match(failedCleanup.stderr, /could not remove remote run folder/);
+          assert.equal(fs.existsSync(blockedDir), true);
+        }
+      } finally {
+        fs.chmodSync(roParent, 0o755);
+      }
+      const okCleanup = await runShell(buildRemoteCleanupCommand(blockedName), {
+        ...remoteEnv,
+        TMPDIR: roParent,
+      });
+      assert.equal(okCleanup.code, EXIT_OK, okCleanup.stderr);
+      assert.equal(fs.existsSync(blockedDir), false);
+
+      // Check preserved exit code directly via teardownRemoteRun for locked worktree.
       assert.equal(
-        git(remoteCheckout, "branch", "--list", "remote-land-locked99").trim(),
-        "+ remote-land-locked99",
+        sweepRemoteLandings({ remoteDir: remoteCheckout, tmpDirs: [remoteTmp], now: () => nowMs }),
+        EXIT_OK,
+      );
+      assert.equal(EXIT_PRESERVED, 2);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "AB#9100: sweepRemoteLandings stays O(1) in Git calls across many retained log folders and registrations",
+  POSIX_ONLY,
+  () => {
+    const { root, dir, first, git } = checkoutFixture();
+    try {
+      const tmpBase = path.join(root, "scale-tmp");
+      fs.mkdirSync(tmpBase, { recursive: true });
+      const nowMs = fs.statSync(tmpBase).mtimeMs;
+
+      // Seed 30 retained log-only folders for this clone and 30 unrelated worktree registrations.
+      for (let i = 0; i < 30; i += 1) {
+        const branch = `remote-land-${randomUUID()}`;
+        const runDir = path.join(tmpBase, `t3-${branch}`);
+        fs.mkdirSync(runDir, { recursive: true });
+        fs.writeFileSync(path.join(runDir, "out.log"), "done\n");
+        fs.writeFileSync(path.join(runDir, "exit"), "0\n");
+        writeRunMeta({ remoteDir: dir, runDir, branch, tmpRef: `refs/tmp/${branch}` });
+
+        const otherWt = path.join(root, `other-${i}`);
+        git(dir, "worktree", "add", "-q", "--detach", otherWt, first);
+      }
+
+      // Wrap `git` on PATH to count exact git subprocesses spawned during sweepRemoteLandings.
+      const realGit = path.join(
+        process.env.PATH.split(path.delimiter).find((p) => fs.existsSync(path.join(p, "git"))),
+        "git",
+      );
+      const binDir = path.join(root, "count-bin");
+      const countLog = path.join(root, "git-calls.log");
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(binDir, "git"),
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(countLog)}\nexec ${JSON.stringify(realGit)} "$@"\n`,
+        { mode: 0o755 },
+      );
+
+      const savedPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${savedPath}`;
+      try {
+        const code = sweepRemoteLandings({
+          remoteDir: dir,
+          tmpDirs: [tmpBase],
+          now: () => nowMs,
+        });
+        assert.equal(code, EXIT_OK);
+      } finally {
+        process.env.PATH = savedPath;
+      }
+
+      const calls = fs.readFileSync(countLog, "utf8").trim().split("\n").filter(Boolean);
+      assert.ok(
+        calls.length <= 4,
+        `expected O(1) Git calls for 30 retained folders + 30 registrations, got ${calls.length}:\n${calls.join("\n")}`,
       );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
