@@ -1987,6 +1987,17 @@ const QUEUE_TICKET = /^wait-(\d+)-[0-9a-f-]+\.lock$/;
 const EXTRA_SLOT_NAME = /^extra-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // A temp-folder checkout of a landing from before the pool; a killed one stayed on disk and in `git worktree list`.
 const OLD_CHECKOUT = /^t3-landing-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const REMOTE_RUN_PREFIX = "t3-remote-land-";
+const REMOTE_RUN_NAME_RE = new RegExp(`^${REMOTE_RUN_PREFIX}[A-Za-z0-9-]+$`);
+// Matches both current run folders and pre-AB#8993 `mktemp -d t3-remote-land-XXXXXX` folders.
+const REMOTE_WORKTREE_RUN_DIR_RE = new RegExp(`^${REMOTE_RUN_PREFIX}[A-Za-z0-9._-]+$`);
+const REMOTE_BRANCH_RE = /^remote-land-[A-Za-z0-9-]+$/;
+const REMOTE_TMP_REF_PREFIX = "refs/tmp/remote-land-";
+// Run folders a lander never came back for (its machine died) are swept after this window.
+const REMOTE_RUN_KEEP_DAYS = 2;
+const REMOTE_RUN_KEEP_MS = REMOTE_RUN_KEEP_DAYS * 24 * 60 * 60 * 1000;
+const REMOTE_RUN_STARTUP_GRACE_MS = 60 * 1000;
+const REMOTE_ORPHAN_REF_GRACE_MS = 5 * 60 * 1000;
 const SQLITE_BUSY = 5;
 const SQLITE_CANTOPEN = 14;
 // Node exits on these without running `finally`.
@@ -2142,6 +2153,14 @@ function lowDiskSpace(folders, { statfs = fs.statfsSync } = {}) {
 
 const gib = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
+/** Whether `worktree` is a remote landing's temporary checkout (`.../t3-remote-land-<id>/worktree`). */
+function isRemoteLandingWorktree(worktree) {
+  return (
+    path.basename(worktree) === "worktree" &&
+    REMOTE_WORKTREE_RUN_DIR_RE.test(path.basename(path.dirname(worktree)))
+  );
+}
+
 /** Whether `worktree` is a checkout a landing checks a commit in, not one holding work. */
 function landingCheckout(worktree) {
   const cloneDir = path.dirname(worktree);
@@ -2150,7 +2169,335 @@ function landingCheckout(worktree) {
     path.basename(path.dirname(cloneDir)) === CHECKOUTS_FOLDER &&
     /^[0-9a-f]{16}$/.test(path.basename(cloneDir)) &&
     (/^\d+$/.test(base) || EXTRA_SLOT_NAME.test(base));
-  return pooled || OLD_CHECKOUT.test(base);
+  return pooled || OLD_CHECKOUT.test(base) || isRemoteLandingWorktree(worktree);
+}
+
+/** Resolves symlinks on the deepest existing ancestor so missing leaves still compare equal across /tmp symlinks. */
+function resolveCanonicalPath(target) {
+  let current = path.resolve(target);
+  const tail = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(current);
+      return tail.length === 0 ? real : path.join(real, ...tail.toReversed());
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") return path.resolve(target);
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(target);
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function samePath(a, b) {
+  return path.relative(resolveCanonicalPath(a), resolveCanonicalPath(b)) === "";
+}
+
+function defaultProbeRemotePid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    // oxlint-disable-next-line t3code/no-raw-process-probe -- a CommonJS script that loads no package
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function statMtimeMs(file) {
+  return fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? null;
+}
+
+function readTrimmedFile(file) {
+  try {
+    return fs.readFileSync(file, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function inspectRemoteRunDir(
+  runDir,
+  { nowMs = Date.now(), keepMs = REMOTE_RUN_KEEP_MS, probePid = defaultProbeRemotePid } = {},
+) {
+  const dirMtime = statMtimeMs(runDir);
+  if (dirMtime === null) return { state: "missing", hasLogs: false, expired: false };
+  const wtPath = path.join(runDir, "worktree");
+  if (fs.existsSync(path.join(wtPath, ".git"))) {
+    try {
+      const lock = inspectWorktreeLock({ cwd: wtPath, now: () => nowMs });
+      if (lock.locked || lock.self) return { state: "alive", hasLogs: true, expired: false };
+    } catch {
+      // A broken or half-deleted worktree cannot hold a valid landing lock.
+    }
+  }
+  const exitMtime = statMtimeMs(path.join(runDir, "exit"));
+  const outMtime = statMtimeMs(path.join(runDir, "out.log"));
+  const errMtime = statMtimeMs(path.join(runDir, "err.log"));
+  const pidMtime = statMtimeMs(path.join(runDir, "pid"));
+  const hasLogs = exitMtime !== null || outMtime !== null || errMtime !== null;
+  const latestMtime = Math.max(
+    dirMtime,
+    exitMtime ?? -Infinity,
+    outMtime ?? -Infinity,
+    errMtime ?? -Infinity,
+    pidMtime ?? -Infinity,
+  );
+  const expired = latestMtime < nowMs - keepMs;
+  if (exitMtime !== null) return { state: "ended", hasLogs: true, expired };
+  if (pidMtime !== null) {
+    const pid = Number(readTrimmedFile(path.join(runDir, "pid")));
+    if (Number.isInteger(pid) && pid > 0) {
+      if (!probePid(pid)) return { state: "ended", hasLogs, expired: expired || !hasLogs };
+      if (expired) return { state: "ended", hasLogs, expired: true };
+      return { state: "alive", hasLogs, expired: false };
+    }
+    if (latestMtime >= nowMs - REMOTE_RUN_STARTUP_GRACE_MS) {
+      return { state: "alive", hasLogs, expired: false };
+    }
+    return { state: "ended", hasLogs, expired: expired || !hasLogs };
+  }
+  if (hasLogs) {
+    if (latestMtime >= nowMs - REMOTE_RUN_STARTUP_GRACE_MS) {
+      return { state: "alive", hasLogs: true, expired: false };
+    }
+    return { state: "ended", hasLogs: true, expired };
+  }
+  const wtGitMtime = statMtimeMs(path.join(wtPath, ".git"));
+  if (Math.max(dirMtime, wtGitMtime ?? -Infinity) >= nowMs - TURN_MAX_MS) {
+    return { state: "alive", hasLogs: false, expired: false };
+  }
+  return { state: "ended", hasLogs: false, expired: true };
+}
+
+async function removeRemoteWorktreeEntry(entryDir, wtPath) {
+  let lockedText = null;
+  try {
+    lockedText = fs.readFileSync(path.join(entryDir, "locked"), "utf8");
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  if (lockedText !== null && lockedText.trim() !== "initializing") {
+    return { removed: false, userLocked: true };
+  }
+  await fs.promises.rm(wtPath, RM_OPTIONS);
+  let files;
+  try {
+    files = await fs.promises.readdir(entryDir);
+  } catch (error) {
+    if (error?.code === "ENOENT") return { removed: true, userLocked: false };
+    throw error;
+  }
+  for (const file of files) {
+    if (file !== "gitdir") await fs.promises.rm(path.join(entryDir, file), RM_OPTIONS);
+  }
+  await fs.promises.rm(path.join(entryDir, "gitdir"), { force: true });
+  await fs.promises.rmdir(entryDir);
+  return { removed: true, userLocked: false };
+}
+
+function readCommonGitDirSafe(dir) {
+  if (!dir) return null;
+  const shown = git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    allowFailure: true,
+    timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
+  });
+  if (!shown.ok || !shown.stdout) return null;
+  try {
+    return fs.realpathSync.native(shown.stdout);
+  } catch {
+    return path.resolve(shown.stdout);
+  }
+}
+
+/**
+ * Best-effort sweep of dead/dangling remote-land worktrees, their exact Git registrations (never global
+ * `worktree prune` and never user-locked worktrees), orphaned `remote-land-*` branches/refs, and expired
+ * clone-owned run folders. Never throws so a sweep failure cannot abort a landing.
+ */
+async function sweepRemoteLandings(
+  cwd,
+  {
+    now = Date.now,
+    keepMs = REMOTE_RUN_KEEP_MS,
+    tmpDirs,
+    probePid = defaultProbeRemotePid,
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass platform.
+    platform = process.platform,
+  } = {},
+) {
+  let common;
+  let selfTop;
+  try {
+    common = fs.realpathSync.native(commonGitDir(cwd));
+    selfTop = resolveCanonicalPath(git(cwd, ["rev-parse", "--show-toplevel"]).stdout);
+  } catch (error) {
+    warnLanding("resolve repository paths for remote landing sweep", error);
+    return;
+  }
+  const nowMs = now();
+  const protectedBranches = new Set();
+  const endedRunIds = new Set();
+  const handledRunDirs = new Set();
+  const rootHead = readTrimmedFile(path.join(common, "HEAD"));
+  if (rootHead.startsWith("ref: refs/heads/")) {
+    protectedBranches.add(rootHead.slice("ref: refs/heads/".length));
+  }
+
+  // Pass 1: inspect worktree registrations belonging to this clone.
+  const worktreesDir = path.join(common, "worktrees");
+  let adminEntries = [];
+  try {
+    adminEntries = fs.readdirSync(worktreesDir);
+  } catch (error) {
+    if (error?.code !== "ENOENT")
+      warnLanding(`list worktree registrations in ${worktreesDir}`, error);
+  }
+  for (const name of adminEntries) {
+    const entryDir = path.join(worktreesDir, name);
+    let rawGitdir = "";
+    try {
+      rawGitdir = fs.readFileSync(path.join(entryDir, "gitdir"), "utf8");
+    } catch {
+      continue;
+    }
+    if (!rawGitdir.endsWith("\n")) continue;
+    const head = readTrimmedFile(path.join(entryDir, "HEAD"));
+    const headBranch = head.startsWith("ref: refs/heads/")
+      ? head.slice("ref: refs/heads/".length)
+      : null;
+    let realEntry;
+    try {
+      realEntry = fs.realpathSync.native(entryDir);
+    } catch {
+      continue;
+    }
+    const named = resolveCanonicalPath(path.resolve(realEntry, rawGitdir.trimEnd()));
+    const wtPath = path.dirname(named);
+    if (path.basename(named) !== ".git" || !isRemoteLandingWorktree(wtPath)) {
+      if (headBranch) protectedBranches.add(headBranch);
+      continue;
+    }
+    const runDir = path.dirname(wtPath);
+    const runDirKey = resolveCanonicalPath(runDir);
+    const derivedBranch = path.basename(runDir).replace(/^t3-/, "");
+    handledRunDirs.add(runDirKey);
+    const protectRun = () => {
+      if (headBranch) protectedBranches.add(headBranch);
+      if (REMOTE_BRANCH_RE.test(derivedBranch)) protectedBranches.add(derivedBranch);
+    };
+    if (samePath(wtPath, selfTop)) {
+      protectRun();
+      continue;
+    }
+    try {
+      const info = inspectRemoteRunDir(runDir, { nowMs, keepMs, probePid });
+      if (info.state === "alive") {
+        protectRun();
+        continue;
+      }
+      const { userLocked } = await removeRemoteWorktreeEntry(entryDir, wtPath);
+      if (userLocked) {
+        protectRun();
+        continue;
+      }
+      for (const candidate of [headBranch, derivedBranch]) {
+        if (candidate && REMOTE_BRANCH_RE.test(candidate)) endedRunIds.add(candidate);
+      }
+      if (info.state === "ended" && (info.expired || !info.hasLogs)) {
+        await fs.promises.rm(runDir, RM_OPTIONS);
+      }
+    } catch (error) {
+      protectRun();
+      warnLanding(`sweep remote landing worktree ${wtPath}`, error);
+    }
+  }
+
+  // Pass 2: sweep remaining clone-owned run folders (already unregistered or expired logs).
+  const candidateTmpDirs = tmpDirs ?? [os.tmpdir(), ...(platform === "win32" ? [] : ["/tmp"])];
+  const uniqueTmpDirs = [];
+  const seenTmpDirs = new Set();
+  for (const dir of candidateTmpDirs) {
+    if (!dir) continue;
+    const key = resolveCanonicalPath(dir);
+    if (seenTmpDirs.has(key)) continue;
+    seenTmpDirs.add(key);
+    uniqueTmpDirs.push(dir);
+  }
+  for (const tmpDir of uniqueTmpDirs) {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(tmpDir, { withFileTypes: true });
+    } catch (error) {
+      if (error?.code !== "ENOENT") warnLanding(`list remote landing runs in ${tmpDir}`, error);
+      continue;
+    }
+    for (const dirent of entries) {
+      if (!dirent.isDirectory() || !REMOTE_WORKTREE_RUN_DIR_RE.test(dirent.name)) continue;
+      const runDir = path.join(tmpDir, dirent.name);
+      const runDirKey = resolveCanonicalPath(runDir);
+      if (handledRunDirs.has(runDirKey)) continue;
+      const wtPath = path.join(runDir, "worktree");
+      const derivedBranch = dirent.name.replace(/^t3-/, "");
+      if (samePath(wtPath, selfTop)) {
+        if (REMOTE_BRANCH_RE.test(derivedBranch)) protectedBranches.add(derivedBranch);
+        continue;
+      }
+      const ownerDir = readTrimmedFile(path.join(runDir, "remote-dir"));
+      if (!ownerDir) continue;
+      const ownerCommon = readCommonGitDirSafe(ownerDir);
+      if (!ownerCommon || !samePath(ownerCommon, common)) continue;
+      try {
+        const info = inspectRemoteRunDir(runDir, { nowMs, keepMs, probePid });
+        if (info.state === "alive") {
+          if (REMOTE_BRANCH_RE.test(derivedBranch)) protectedBranches.add(derivedBranch);
+          continue;
+        }
+        if (REMOTE_BRANCH_RE.test(derivedBranch)) endedRunIds.add(derivedBranch);
+        if (fs.existsSync(wtPath)) await fs.promises.rm(wtPath, RM_OPTIONS);
+        if (info.state === "ended" && (info.expired || !info.hasLogs)) {
+          await fs.promises.rm(runDir, RM_OPTIONS);
+        }
+      } catch (error) {
+        if (REMOTE_BRANCH_RE.test(derivedBranch)) protectedBranches.add(derivedBranch);
+        warnLanding(`sweep remote landing run ${runDir}`, error);
+      }
+    }
+  }
+
+  // Pass 3: remove orphaned `remote-land-*` branches and `refs/tmp/remote-land-*` refs.
+  const refList = await gitAsync(
+    cwd,
+    ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/tmp"],
+    {
+      allowFailure: true,
+      timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
+    },
+  );
+  if (!refList.ok) return;
+  for (const ref of refList.stdout.split("\n").filter(Boolean)) {
+    const isHead = ref.startsWith("refs/heads/");
+    const isTmp = ref.startsWith(REMOTE_TMP_REF_PREFIX);
+    if (!isHead && !isTmp) continue;
+    const branch = isHead ? ref.slice("refs/heads/".length) : ref.slice("refs/tmp/".length);
+    if (!REMOTE_BRANCH_RE.test(branch) || protectedBranches.has(branch)) continue;
+    if (!endedRunIds.has(branch)) {
+      const loose = statMtimeMs(path.join(common, ...ref.split("/")));
+      if (loose !== null && loose >= nowMs - REMOTE_ORPHAN_REF_GRACE_MS) continue;
+    }
+    if (isHead) {
+      await gitAsync(cwd, ["branch", "-D", branch], {
+        allowFailure: true,
+        timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
+      });
+    } else {
+      await gitAsync(cwd, ["update-ref", "-d", ref], {
+        allowFailure: true,
+        timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
+      });
+    }
+  }
 }
 
 function listQueueTickets(queueDir) {
@@ -2599,7 +2946,7 @@ async function prepareCheckout(
  * Best-effort sweep of extra checkouts whose landing is gone, dead local-queue tickets, and old temp-folder checkouts
  * older than any turn. Never throws so a sweep failure cannot abort a new landing.
  */
-async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) {
+async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), { tmpDirs } = {}) {
   let entries = [];
   try {
     entries = fs.readdirSync(folder);
@@ -2671,6 +3018,7 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) 
       warnLanding(`sweep old temp checkout ${worktree}`, error);
     }
   }
+  await sweepRemoteLandings(cwd, { now, tmpDirs });
 }
 
 /**
@@ -5171,10 +5519,6 @@ function validateStagingRef(stagingRef) {
 // A remote landing outlives its SSH session (AB#8993). The launcher starts it under nohup with its output in a run
 // folder on the host, and the lander follows that output over as many sessions as the connection needs: a dropped
 // connection used to kill the landing, hours into its checks or its wait for the turn.
-const REMOTE_RUN_PREFIX = "t3-remote-land-";
-const REMOTE_RUN_NAME_RE = new RegExp(`^${REMOTE_RUN_PREFIX}[A-Za-z0-9-]+$`);
-// Run folders a lander never came back for (its machine died) are swept by later launches on the host.
-const REMOTE_RUN_KEEP_DAYS = 2;
 const REMOTE_CONTROL_TIMEOUT_MS = 60 * 1000;
 // Sessions in a row that end without new output before the lander gives the run up: about a quarter of an hour.
 const REMOTE_ATTACH_MAX_FAILURES = 20;
@@ -5187,6 +5531,154 @@ const REMOTE_ENV_SETUP = [
   'TMP_BASE="${TMP_BASE%/}"',
 ];
 
+// Inline Node helper for POSIX remote hosts (no single quotes so quoting stays portable):
+// - `one`: removes one run's worktree, its exact Git registration (never global `worktree prune`, never a user-locked
+//   registration), its `remote-land-*` branch, and its `refs/tmp/remote-land-*` ref. Exits 2 when user-locked.
+// - `sweep`: removes dead remote-land worktrees for this clone and expired run folders in `TMP_BASE`.
+const REMOTE_TEARDOWN_SCRIPT = [
+  'const fs = require("node:fs");',
+  'const path = require("node:path");',
+  'const { execFileSync } = require("node:child_process");',
+  'const [mode, rawRemoteDir = "", arg2 = "", arg3 = "", arg4 = ""] = process.argv.slice(1);',
+  "const RM = { recursive: true, force: true, maxRetries: 3, retryDelay: 100 };",
+  `const RUN_RE = /^${REMOTE_RUN_PREFIX}[A-Za-z0-9._-]+$/;`,
+  "const BRANCH_RE = /^remote-land-[A-Za-z0-9-]+$/;",
+  "const canon = (target) => {",
+  "  let cur = path.resolve(target);",
+  "  const tail = [];",
+  "  for (;;) {",
+  "    try {",
+  "      const real = fs.realpathSync.native(cur);",
+  "      return tail.length === 0 ? real : path.join(real, ...tail.reverse());",
+  "    } catch (e) {",
+  '      if (e && e.code !== "ENOENT" && e.code !== "ENOTDIR") return path.resolve(target);',
+  "      const parent = path.dirname(cur);",
+  "      if (parent === cur) return path.resolve(target);",
+  "      tail.push(path.basename(cur));",
+  "      cur = parent;",
+  "    }",
+  "  }",
+  "};",
+  "const commonDirOf = (dir) => {",
+  "  if (!dir) return null;",
+  "  try {",
+  '    return fs.realpathSync.native(execFileSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());',
+  "  } catch { return null; }",
+  "};",
+  'const readTrim = (file) => { try { return fs.readFileSync(file, "utf8").trim(); } catch { return ""; } };',
+  "const mtime = (file) => { try { return fs.statSync(file).mtimeMs; } catch { return null; } };",
+  "const alivePid = (pid) => {",
+  "  if (!Number.isInteger(pid) || pid <= 0) return false;",
+  '  try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === "EPERM"); }',
+  "};",
+  "const teardownOne = (remoteDir, runDir, branch, tmpRef, requireMatch) => {",
+  '  const resolvedRemote = remoteDir || readTrim(path.join(runDir, "remote-dir"));',
+  "  const common = commonDirOf(resolvedRemote);",
+  '  const wt = path.join(runDir, "worktree");',
+  '  const targetGitdir = canon(path.join(wt, ".git"));',
+  "  let userLocked = false;",
+  "  let matched = false;",
+  "  const branches = new Set();",
+  "  if (branch && BRANCH_RE.test(branch)) branches.add(branch);",
+  '  const derived = path.basename(runDir).replace(/^t3-/, "");',
+  "  if (!branch && BRANCH_RE.test(derived)) branches.add(derived);",
+  "  if (common) {",
+  '    const wtRoot = path.join(common, "worktrees");',
+  "    let names = [];",
+  "    try { names = fs.readdirSync(wtRoot); } catch {}",
+  "    for (const name of names) {",
+  "      const entry = path.join(wtRoot, name);",
+  '      let rawGitdir = "";',
+  '      try { rawGitdir = fs.readFileSync(path.join(entry, "gitdir"), "utf8"); } catch { continue; }',
+  '      if (!rawGitdir.endsWith("\\n")) continue;',
+  "      let realEntry;",
+  "      try { realEntry = fs.realpathSync.native(entry); } catch { continue; }",
+  "      const named = canon(path.resolve(realEntry, rawGitdir.trimEnd()));",
+  "      if (named !== targetGitdir) continue;",
+  "      matched = true;",
+  "      let lockedText = null;",
+  '      try { lockedText = fs.readFileSync(path.join(entry, "locked"), "utf8"); } catch (e) { if (e && e.code !== "ENOENT") { userLocked = true; continue; } }',
+  '      if (lockedText !== null && lockedText.trim() !== "initializing") { userLocked = true; continue; }',
+  '      const head = readTrim(path.join(entry, "HEAD"));',
+  '      if (head.startsWith("ref: refs/heads/")) {',
+  '        const hb = head.slice("ref: refs/heads/".length);',
+  "        if (BRANCH_RE.test(hb)) branches.add(hb);",
+  "      }",
+  "      fs.rmSync(wt, RM);",
+  "      let files = [];",
+  "      try { files = fs.readdirSync(entry); } catch { continue; }",
+  '      for (const f of files) { if (f !== "gitdir") fs.rmSync(path.join(entry, f), RM); }',
+  '      fs.rmSync(path.join(entry, "gitdir"), { force: true });',
+  "      try { fs.rmdirSync(entry); } catch {}",
+  "    }",
+  "  }",
+  "  if (resolvedRemote && !common && fs.existsSync(wt)) return { ok: false, matched: false };",
+  "  if (userLocked) return { ok: false, matched };",
+  "  if (requireMatch && !matched) return { ok: false, matched: false };",
+  "  fs.rmSync(wt, RM);",
+  "  if (resolvedRemote && common) {",
+  "    for (const b of branches) {",
+  '      try { execFileSync("git", ["-C", resolvedRemote, "branch", "-D", b], { stdio: "ignore" }); } catch {}',
+  '      try { execFileSync("git", ["-C", resolvedRemote, "update-ref", "-d", "refs/tmp/" + b], { stdio: "ignore" }); } catch {}',
+  "    }",
+  '    if (tmpRef && tmpRef.startsWith("refs/tmp/remote-land-")) {',
+  '      try { execFileSync("git", ["-C", resolvedRemote, "update-ref", "-d", tmpRef], { stdio: "ignore" }); } catch {}',
+  "    }",
+  "  }",
+  "  return { ok: true, matched };",
+  "};",
+  'if (mode === "one") {',
+  "  if (!teardownOne(rawRemoteDir, arg2, arg3, arg4, false).ok) process.exit(2);",
+  '} else if (mode === "sweep") {',
+  "  const tmpBase = arg2;",
+  "  const selfName = arg3;",
+  `  const keepMs = Number(arg4) || ${REMOTE_RUN_KEEP_MS};`,
+  "  const nowMs = Date.now();",
+  "  const selfCommon = commonDirOf(rawRemoteDir);",
+  "  let entries = [];",
+  "  try { entries = fs.readdirSync(tmpBase, { withFileTypes: true }); } catch {}",
+  "  for (const dirent of entries) {",
+  "    if (!dirent.isDirectory() || dirent.name === selfName || !RUN_RE.test(dirent.name)) continue;",
+  "    const dir = path.join(tmpBase, dirent.name);",
+  '    const exitM = mtime(path.join(dir, "exit"));',
+  '    const outM = mtime(path.join(dir, "out.log"));',
+  '    const errM = mtime(path.join(dir, "err.log"));',
+  '    const pidM = mtime(path.join(dir, "pid"));',
+  "    const dirM = mtime(dir);",
+  "    if (dirM === null) continue;",
+  "    const hasLogs = exitM !== null || outM !== null || errM !== null;",
+  "    const latest = Math.max(dirM, exitM || 0, outM || 0, errM || 0, pidM || 0);",
+  "    const expired = latest < nowMs - keepMs;",
+  "    let ended = false;",
+  "    if (exitM !== null) {",
+  "      ended = true;",
+  "    } else if (pidM !== null) {",
+  '      const pid = Number(readTrim(path.join(dir, "pid")));',
+  `      ended = Number.isInteger(pid) && pid > 0 ? !alivePid(pid) || expired : latest < nowMs - ${REMOTE_RUN_STARTUP_GRACE_MS};`,
+  "    } else if (hasLogs) {",
+  `      ended = latest < nowMs - ${REMOTE_RUN_STARTUP_GRACE_MS};`,
+  "    } else {",
+  '      const wtGitM = mtime(path.join(dir, "worktree", ".git"));',
+  `      ended = Math.max(dirM, wtGitM || 0) < nowMs - ${TURN_MAX_MS};`,
+  "    }",
+  "    if (!ended) continue;",
+  '    const ownerDir = readTrim(path.join(dir, "remote-dir"));',
+  "    const ownerCommon = ownerDir ? commonDirOf(ownerDir) : null;",
+  '    const hasWt = fs.existsSync(path.join(dir, "worktree"));',
+  "    if (ownerCommon && selfCommon && ownerCommon !== selfCommon) continue;",
+  "    if (ownerCommon && selfCommon && ownerCommon === selfCommon) {",
+  '      if (!teardownOne(rawRemoteDir, dir, "", "", false).ok) continue;',
+  "      if (expired || !hasLogs) fs.rmSync(dir, RM);",
+  "    } else if (!ownerDir && hasWt && selfCommon) {",
+  '      const res = teardownOne(rawRemoteDir, dir, "", "", true);',
+  "      if (res.ok && res.matched && (expired || !hasLogs)) fs.rmSync(dir, RM);",
+  "    } else if (!ownerDir && !hasWt && expired) {",
+  "      fs.rmSync(dir, RM);",
+  "    }",
+  "  }",
+  "}",
+].join(" ");
+
 // Runs detached in the run folder: `exit` is written last, after the temporary worktree is gone.
 const REMOTE_RUN_SHELL = [
   "RUN_DIR=$1",
@@ -5195,12 +5687,13 @@ const REMOTE_RUN_SHELL = [
   "TIP=$4",
   "TMP_BRANCH=$5",
   "TMP_REF=$6",
-  "FINALIZE_CMD=${7-}",
+  "TEARDOWN=$7",
+  "FINALIZE_CMD=${8-}",
   'TMP_WT="$RUN_DIR/worktree"',
   'CHILD_PID=""',
   "RC=1",
   "CLEANED=0",
-  'cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; rm -rf "$TMP_WT" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree prune >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }',
+  'cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; node -e "$TEARDOWN" -- one "$REMOTE_DIR" "$RUN_DIR" "$TMP_BRANCH" "$TMP_REF" >/dev/null 2>&1 || true; }',
   // A second stop signal during cleanup must not skip writing `exit`.
   'finish() { trap "" INT TERM; cleanup; printf "%s\\n" "$RC" > "$RUN_DIR/exit.tmp" && mv -f "$RUN_DIR/exit.tmp" "$RUN_DIR/exit"; }',
   "trap finish EXIT",
@@ -5208,10 +5701,13 @@ const REMOTE_RUN_SHELL = [
   'trap "RC=143; exit 143" TERM',
   // The launcher writes this too, but its session can drop before it does.
   '{ printf "%s\\n" "$$" > "$RUN_DIR/pid.run.tmp" && mv -f "$RUN_DIR/pid.run.tmp" "$RUN_DIR/pid"; } 2>/dev/null || true',
+  '{ printf "%s\\n" "$REMOTE_DIR" > "$RUN_DIR/remote-dir.tmp" && mv -f "$RUN_DIR/remote-dir.tmp" "$RUN_DIR/remote-dir"; } 2>/dev/null || true',
+  `node -e "$TEARDOWN" -- sweep "$REMOTE_DIR" "\${RUN_DIR%/*}" "\${RUN_DIR##*/}" ${REMOTE_RUN_KEEP_MS} >/dev/null 2>&1 || true`,
   'git -C "$REMOTE_DIR" fetch --quiet --no-tags --no-write-fetch-head origin "+$STAGING_REF:$TMP_REF" || exit 1',
   'FETCHED=$(git -C "$REMOTE_DIR" rev-parse --verify "${TMP_REF}^{commit}") || exit 1',
   'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
-  'git -C "$REMOTE_DIR" worktree add --quiet -B "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
+  'git -C "$REMOTE_DIR" worktree add --quiet --no-checkout -B "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
+  'git -C "$TMP_WT" reset --hard --quiet "$TIP" || exit 1',
   'if [ -n "$FINALIZE_CMD" ]; then set -- land --local --finalize "$FINALIZE_CMD"; else set -- land --local; fi',
   '( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export T3_LANDING_REMOTE_WORKER=1; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!',
   "RC=0",
@@ -5221,13 +5717,12 @@ const REMOTE_RUN_SHELL = [
 ].join("; ");
 
 // Starting a run twice is harmless, so a launch whose session dropped is simply sent again.
+// Leftover cleanup runs detached inside REMOTE_RUN_SHELL so launch never blocks or times out SSH.
 const REMOTE_LAUNCH_SHELL = [
   ...REMOTE_ENV_SETUP,
   "RUNNER=$1",
   'RUN_DIR="$TMP_BASE/$2"',
   "shift 2",
-  // -H: macOS's /tmp is a symlink, and find does not otherwise descend into a symlinked start folder.
-  `find -H "$TMP_BASE" -maxdepth 1 -type d -name "${REMOTE_RUN_PREFIX}*" -mtime +${REMOTE_RUN_KEEP_DAYS} -exec rm -rf {} + >/dev/null 2>&1 || true`,
   // Once the run is started the launch succeeds: the run writes its own pid if this one does not get written.
   'if mkdir -m 700 "$RUN_DIR" 2>/dev/null; then nohup sh -c "$RUNNER" t3-remote-land-run "$RUN_DIR" "$@" </dev/null >"$RUN_DIR/out.log" 2>"$RUN_DIR/err.log" & { printf "%s\\n" "$!" > "$RUN_DIR/pid.launch.tmp" && mv -f "$RUN_DIR/pid.launch.tmp" "$RUN_DIR/pid"; } 2>/dev/null || true; elif [ ! -d "$RUN_DIR" ]; then printf "%s\\n" "landing turn: could not create $RUN_DIR" >&2; exit 1; fi',
 ].join("; ");
@@ -5308,10 +5803,14 @@ const REMOTE_STOP_SHELL = [
   "N=0",
   'PID=""',
   'while [ ! -f "$RUN_DIR/exit" ] && [ "$N" -lt 30 ]; do PID=$(cat "$RUN_DIR/pid" 2>/dev/null); if [ -n "$PID" ]; then if [ "$SENT" -eq 0 ]; then kill -TERM "$PID" >/dev/null 2>&1 || true; SENT=1; elif ! kill -0 "$PID" >/dev/null 2>&1; then break; fi; fi; sleep 1; N=$((N + 1)); done',
-  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; rm -rf "$RUN_DIR"; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then rm -rf "$RUN_DIR"; fi',
+  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; [ ! -d "$RUN_DIR/worktree" ] && rm -rf "$RUN_DIR" || true; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then if node -e "$2" -- one "" "$RUN_DIR" >/dev/null 2>&1; then rm -rf "$RUN_DIR"; fi; fi',
 ].join("; ");
 
-const REMOTE_CLEANUP_SHELL = [...REMOTE_ENV_SETUP, 'rm -rf "$TMP_BASE/$1"'].join("; ");
+const REMOTE_CLEANUP_SHELL = [
+  ...REMOTE_ENV_SETUP,
+  'RUN_DIR="$TMP_BASE/$1"',
+  '[ ! -d "$RUN_DIR/worktree" ] && rm -rf "$RUN_DIR" || true',
+].join("; ");
 
 function remoteRunName(runId) {
   const safeId = String(runId).replace(/[^A-Za-z0-9-]/g, "");
@@ -5345,6 +5844,7 @@ function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCom
     tip,
     tmpBranch,
     tmpRef,
+    REMOTE_TEARDOWN_SCRIPT,
     ...(finalizeCommand ? [finalizeCommand] : []),
   ];
   return `exec sh -c ${shellQuote(REMOTE_LAUNCH_SHELL)} t3-remote-land-launch ${args.map(shellQuote).join(" ")}`;
@@ -5360,7 +5860,7 @@ function buildRemoteAttachCommand(runName, { out, err }) {
 
 function buildRemoteStopCommand(runName) {
   validateRemoteRunName(runName);
-  return `exec sh -c ${shellQuote(REMOTE_STOP_SHELL)} t3-remote-land-stop ${shellQuote(runName)}`;
+  return `exec sh -c ${shellQuote(REMOTE_STOP_SHELL)} t3-remote-land-stop ${shellQuote(runName)} ${shellQuote(REMOTE_TEARDOWN_SCRIPT)}`;
 }
 
 function buildRemoteCleanupCommand(runName) {
@@ -6279,6 +6779,9 @@ async function landRemote({
           status = disconnected.status;
           return disconnected;
         }
+        process.stderr.write(
+          `landing turn: remote landing on ${selected.host} ended with exit ${exitCode ?? "unknown"} without a landing result; inspect the output above. If the remote host is broken and ${remote}/${branch} does not hold this change, land here with \`node .github/scripts/landing-turn.cjs land --local\`.\n`,
+        );
         const failed = {
           status: "remote-failed",
           remote: selected.host,

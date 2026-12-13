@@ -375,6 +375,7 @@ test("AB#7668: remote check-failed, conflict, remote error, and mid-run SSH disc
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
     // 4. Remote exit 1 without JSON (e.g. uncaught rebase error on remote).
+    stderrLines.length = 0;
     const remoteErrCode = await main(["land", "--remote", "linux-box"], {
       ...baseOpts,
       runRemote: async () => ({ code: 1, stdout: "" }),
@@ -385,6 +386,8 @@ test("AB#7668: remote check-failed, conflict, remote error, and mid-run SSH disc
       remote: "linux-box",
       exitCode: 1,
     });
+    assert.match(stderrLines.join(""), /without a landing result/);
+    assert.match(stderrLines.join(""), /land --local/);
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
     // Local landing was NEVER invoked in any of the 4 cases, and main never moved.
@@ -547,7 +550,7 @@ test(
       assert.equal(git(remoteCheckout, "rev-parse", "HEAD"), remoteHeadBefore);
       assert.equal(fs.readFileSync(remoteDirty, "utf8"), "remote uncommitted\n");
       assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
-      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");
+      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-*"), "");
       const worktreeCount = git(remoteCheckout, "worktree", "list", "--porcelain")
         .split("\n")
         .filter(

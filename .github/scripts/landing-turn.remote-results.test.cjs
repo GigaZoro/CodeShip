@@ -496,7 +496,7 @@ test(
       assert.equal(sentRemoteTerm, true);
       assert.equal(fs.readFileSync(remoteChildStopped, "utf8"), "term");
       assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
-      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");
+      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-*"), "");
       assert.deepEqual(fs.readdirSync(remoteTmp), []);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
