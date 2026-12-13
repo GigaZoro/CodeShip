@@ -2032,11 +2032,15 @@ const make = Effect.gen(function* () {
           JOIN projection_projects p ON p.project_id = t.project_id
           WHERE t.deleted_at IS NOT NULL
         `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-    const deletedThreads = (yield* Effect.forEach(deletedRows, (row) =>
+    const deletedOwners = yield* Effect.forEach(deletedRows, (row) =>
       decodeCleanupThread(row.payload_json).pipe(
         Effect.map((thread) => ({ ...thread, workspaceRoot: row.workspaceRoot })),
       ),
-    )).filter((thread) => thread.worktreePath !== null && thread.branch !== null);
+    );
+    const deletedThreadIds = new Set(deletedOwners.map((thread) => thread.id));
+    const deletedThreads = deletedOwners.filter(
+      (thread) => thread.worktreePath !== null && thread.branch !== null,
+    );
     const snapshot = yield* readThreads();
     const threadsById = new Map(snapshot.threads.map((thread) => [thread.id, thread]));
     // Failures are cached too, so one broken repository costs one fetch per sweep.
@@ -2427,7 +2431,8 @@ const make = Effect.gen(function* () {
           const approvals = release.request.family ?? [release.request];
           for (const approved of approvals) {
             const shell = threadsById.get(approved.threadId);
-            const deletedOwner = deleted && approved.threadId === thread.id;
+            // Any deleted approver, not only the checkout candidate: deletion purges its run rows.
+            const deletedOwner = shell === undefined && deletedThreadIds.has(approved.threadId);
             if (!(shell ? uncompletableApprovedRun(shell, approved.runId) : deletedOwner)) continue;
             const hold = yield* withWorkspaceLease(
               worktreePath,
@@ -2460,13 +2465,19 @@ const make = Effect.gen(function* () {
                     activeRow?.active === 1 ||
                     runRows.some((row) => ACTIVE_RUN_STATUSES.has(row.status));
                   let reason: string;
-                  if (approvedRow !== undefined) {
-                    if (ACTIVE_RUN_STATUSES.has(approvedRow.status)) {
-                      return "requested run is still active";
-                    }
-                    if (ENDED_INCOMPLETE_RUN_STATUSES.has(approvedRow.status)) {
-                      reason = `withdrew release request because run ${approved.runId} ended with status ${approvedRow.status}`;
-                    } else if (candidate?.kind === "superseded") {
+                  if (approvedRow !== undefined && ACTIVE_RUN_STATUSES.has(approvedRow.status))
+                    return "requested run is still active";
+                  if (
+                    approvedRow !== undefined &&
+                    ENDED_INCOMPLETE_RUN_STATUSES.has(approvedRow.status)
+                  ) {
+                    reason = `withdrew release request because run ${approved.runId} ended with status ${approvedRow.status}`;
+                  } else if (deletedOwner) {
+                    // A deleted owner never runs again, so only a run still active can deliver.
+                    if (hasActiveRun) return "deleted owner still has an active run";
+                    reason = `withdrew release request because owner thread ${approved.threadId} was deleted`;
+                  } else if (approvedRow !== undefined) {
+                    if (candidate?.kind === "superseded") {
                       if (
                         hasActiveRun ||
                         latestRow === undefined ||
@@ -2476,8 +2487,6 @@ const make = Effect.gen(function* () {
                         return "requested run has unfinished work or was superseded";
                       }
                       reason = candidate.reason;
-                    } else if (deletedOwner) {
-                      return null;
                     } else {
                       return "run activity changed during inspection";
                     }

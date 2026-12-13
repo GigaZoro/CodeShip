@@ -10900,3 +10900,184 @@ it.live(
       }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
 );
+
+// The thread row stays as the deletion tombstone after ProjectionMaintenance purges its runs.
+const insertDeletedThread = (
+  sql: SqlClient.SqlClient,
+  thread: ReturnType<typeof shell>,
+  workspaceRoot: string,
+) =>
+  Effect.gen(function* () {
+    const createdAt = DateTime.formatIso(at(-DAY_MS));
+    const deletedAt = at(-60_000);
+    yield* sql`INSERT OR IGNORE INTO projection_projects ${sql.insert({
+      project_id: thread.projectId,
+      title: "Deleted owner",
+      workspace_root: workspaceRoot,
+      scripts_json: "[]",
+      created_at: createdAt,
+      updated_at: createdAt,
+      deleted_at: null,
+    })}`;
+    yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+      thread_id: thread.id,
+      project_id: thread.projectId,
+      title: thread.title,
+      default_provider: "codex",
+      runtime_mode: "full-access",
+      interaction_mode: "default",
+      created_at: createdAt,
+      updated_at: DateTime.formatIso(deletedAt),
+      archived_at: null,
+      deleted_at: DateTime.formatIso(deletedAt),
+      payload_json: JSON.stringify({
+        ...thread,
+        activeRunId: null,
+        activityRunStatus: null,
+        deletedAt,
+      }),
+    })}`;
+  });
+
+it.live.each([
+  { name: "run rows purged", purged: true },
+  { name: "run still active", purged: false },
+])(
+  "withdraws a deleted owner's release after the purge unless its run is still active: $name",
+  ({ purged }) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(
+          {
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: null,
+            worktreeOnDelete: true,
+          },
+          true,
+          sql,
+        );
+        const runId = RunId.make("run-active");
+        const requestedAt = DateTime.formatIso(at(-DAY_MS));
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "running",
+          latestRunId: runId,
+          latestRunRequestedAt: at(-DAY_MS),
+          activeRunId: runId,
+          activityRunStatus: "running",
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${runId}, ${owner.id}, 1, 'codex', 'running', ${requestedAt}, NULL, '{}')`;
+        fixture.setThreads([owner]);
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        if (purged)
+          yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE thread_id = ${owner.id}`;
+        fixture.setThreads([]);
+        yield* insertDeletedThread(sql, owner, fixture.repo);
+
+        const first = (yield* fixture.service.runNow).entries[0];
+        const second = (yield* fixture.service.runNow).entries[0];
+
+        expect({ first, second, exists: yield* fs.exists(fixture.worktree) }).toMatchObject(
+          purged
+            ? {
+                first: {
+                  outcome: "kept",
+                  reason: `Withdrew release request because owner thread ${owner.id} was deleted`,
+                },
+                second: { outcome: "removed", reason: "Thread was deleted" },
+                exists: false,
+              }
+            : {
+                first: { outcome: "kept", reason: "Requested run is still active" },
+                second: { outcome: "kept", reason: "Requested run is still active" },
+                exists: true,
+              },
+        );
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+it.live(
+  "withdraws a family release whose deleted child's run failed while its live parent owns the checkout",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const ownerRunId = RunId.make("root-completed");
+        const childRunId = RunId.make("child-failed");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: ownerRunId,
+          latestRunCompletedAt: at(-DAY_MS),
+          settledAt: at(-DAY_MS),
+          settledOverride: "settled",
+        });
+        const child = {
+          ...owner,
+          id: ThreadId.make("child"),
+          latestRunId: childRunId,
+          latestRunCompletedAt: at(-2 * DAY_MS),
+          lineage: {
+            ...owner.lineage,
+            parentThreadId: owner.id,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        fixture.setThreads([child, owner]);
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: ownerRunId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const baseRequest = yield* decodeReleaseRequest(
+          (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+        );
+        yield* fixture.ownershipStore.queueRelease({
+          request: {
+            ...baseRequest,
+            family: [child, owner].map((member) => ({
+              threadId: member.id,
+              runId: member.latestRunId!,
+              projectId: member.projectId,
+              lineage: member.lineage,
+            })),
+          },
+        });
+        const failedAt = DateTime.formatIso(at(-2 * DAY_MS));
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${childRunId}, ${child.id}, 1, 'codex', 'failed', ${failedAt}, ${failedAt}, '{}')`;
+        fixture.setThreads([owner]);
+        yield* insertDeletedThread(sql, { ...child, status: "failed" }, fixture.repo);
+
+        const entry = (yield* fixture.service.runNow).entries[0];
+        const workspace = yield* fixture.ownershipStore.getWorkspace(fixture.worktree);
+
+        expect({ entry, requestJson: workspace?.requestJson ?? null }).toMatchObject({
+          entry: {
+            threadId: owner.id,
+            outcome: "kept",
+            reason: `Withdrew release request because run ${childRunId} ended with status failed`,
+          },
+          requestJson: null,
+        });
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
