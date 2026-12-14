@@ -111,6 +111,19 @@ const WORKTREE_INDEX_REFRESH_WAIT = Duration.millis(WORKTREE_INDEX_REFRESH_TIMEO
 const WORKTREE_GIT_DIR_RESOLVE_TIMEOUT = Duration.seconds(5);
 const WORKTREE_REMOVE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const LANDING_POINT_MAX_CANDIDATES = 50;
+const LANDING_PATHS_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+// Paths without a merge attribute use merge.default, which can name the union merge.
+const LANDING_MERGE_DEFAULT_DRIVER = "text";
+const LANDING_MERGE_ARGS = [
+  "-c",
+  `merge.default=${LANDING_MERGE_DEFAULT_DRIVER}`,
+  "-c",
+  "merge.renormalize=false",
+  "merge-tree",
+  "--write-tree",
+  "--end-of-options",
+];
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES = 49_000;
 const RANGE_COMMIT_SUMMARY_MAX_OUTPUT_BYTES = 19_000;
@@ -7828,21 +7841,52 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ])).trim(),
         10,
       );
-      if (!Number.isFinite(bySha) || bySha <= 0) return 0;
+      if (!Number.isFinite(bySha)) {
+        return yield* new GitCommandError({
+          operation: "GitVcsDriver.countUnmergedCommits.rangeCount",
+          command: "git",
+          cwd,
+          detail: "Git printed no commit count.",
+        });
+      }
+      if (bySha <= 0) return 0;
       // A rebase or squash that shipped the same changes leaves the base's tree unchanged by HEAD.
       const merged = yield* executeGit(
         "GitVcsDriver.countUnmergedCommits.mergeTree",
         cwd,
-        ["merge-tree", "--write-tree", "--end-of-options", base, "HEAD"],
+        [...LANDING_MERGE_ARGS, base, "HEAD"],
         { allowNonZeroExit: true },
       );
-      if (merged.exitCode === 0) {
-        const baseTree = (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.baseTree", cwd, [
-          "rev-parse",
-          "--verify",
-          `${base}^{tree}`,
-        ])).trim();
-        if (merged.stdout.trim().split("\n")[0] === baseTree) return 0;
+      if (merged.exitCode === 0 || merged.exitCode === 1) {
+        const changed = yield* executeGit(
+          "GitVcsDriver.countUnmergedCommits.changedPaths",
+          cwd,
+          [
+            "diff",
+            "--no-relative",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--end-of-options",
+            `${base}...HEAD`,
+            "--",
+          ],
+          { maxOutputBytes: LANDING_PATHS_MAX_OUTPUT_BYTES, appendTruncationMarker: true },
+        );
+        const paths = changed.stdout.split("\0").filter((path) => path !== "");
+        if (!changed.stdoutTruncated && (yield* mergesLineByLine(cwd, paths))) {
+          if (merged.exitCode === 0) {
+            const baseTree = (yield* runGitStdout(
+              "GitVcsDriver.countUnmergedCommits.baseTree",
+              cwd,
+              ["rev-parse", "--verify", `${base}^{tree}`],
+            )).trim();
+            if (merged.stdout.trim().split("\n")[0] === baseTree) return 0;
+          }
+          // A later base commit that changed landed lines again keeps the tip's merge from
+          // coming out clean or equal, so an earlier commit may still be where HEAD landed.
+          if (yield* baseHeldHeadChanges(cwd, base, paths)) return 0;
+        }
       }
       // Patch-ids ignore whitespace, so they also match a commit the base holds only reformatted.
       // When the merge conflicts, cannot run or leaves part of HEAD out, they narrow the count
@@ -7860,6 +7904,96 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
       return Number.isFinite(byPatch) ? Math.min(bySha, Math.max(1, byPatch)) : bySha;
     });
+
+  /**
+   * Whether Git merges each of `paths` (from the repository root) line by line. A union or
+   * configured merge driver can drop HEAD's change without a conflict. check-attr prints a driver
+   * named "set", "unset" or "unspecified" like those states, so such a configured driver counts.
+   */
+  const mergesLineByLine = Effect.fn("GitVcsDriver.mergesLineByLine")(function* (
+    cwd: string,
+    paths: ReadonlyArray<string>,
+  ) {
+    if (paths.length === 0) return true;
+    const root = yield* readWorktreeRoot(cwd);
+    if (root === null) return false;
+    const attributes = yield* executeGit(
+      "GitVcsDriver.countUnmergedCommits.mergeAttributes",
+      root,
+      ["check-attr", "-z", "--stdin", "merge"],
+      {
+        stdin: paths.map((path) => `${path}\0`).join(""),
+        maxOutputBytes: 2 * LANDING_PATHS_MAX_OUTPUT_BYTES,
+        appendTruncationMarker: true,
+      },
+    );
+    if (attributes.stdoutTruncated) return false;
+    const fields = attributes.stdout.split("\0");
+    const driverNames = new Set<string>();
+    for (let index = 2; index < fields.length; index += 3) {
+      const value = fields[index] ?? "";
+      if (value === "union") return false;
+      driverNames.add(value);
+      if (value === "unspecified") driverNames.add(LANDING_MERGE_DEFAULT_DRIVER);
+    }
+    const configured = yield* executeGit(
+      "GitVcsDriver.countUnmergedCommits.mergeDrivers",
+      root,
+      ["config", "-z", "--name-only", "--get-regexp", "^merge\\..*\\.driver$"],
+      { allowNonZeroExit: true },
+    );
+    if (configured.exitCode === 1) return true;
+    if (configured.exitCode !== 0) return false;
+    return !configured.stdout
+      .split("\0")
+      .some((name) => driverNames.has(name.slice("merge.".length, -".driver".length)));
+  });
+
+  /**
+   * Whether a commit on the base's first-parent line since HEAD forked held all of HEAD's changes:
+   * merging HEAD into it changes nothing. Their content is then in the base's history even when
+   * later base commits changed or reverted it. Only commits touching HEAD's changed `paths` can be
+   * that commit; the oldest are tried, up to a cap.
+   */
+  const baseHeldHeadChanges = Effect.fn("GitVcsDriver.baseHeldHeadChanges")(function* (
+    cwd: string,
+    base: string,
+    paths: ReadonlyArray<string>,
+  ) {
+    // A pathspec read from stdin ends at a newline.
+    if (paths.length === 0 || paths.some((path) => path.includes("\n"))) return false;
+    const listed = yield* executeGit(
+      "GitVcsDriver.countUnmergedCommits.landingCandidates",
+      cwd,
+      [
+        "rev-list",
+        "--first-parent",
+        "--reverse",
+        "--no-commit-header",
+        "--format=%H %T",
+        "--stdin",
+      ],
+      {
+        stdin: `${base}\n^HEAD\n--\n${paths.map((path) => `:(top,literal)${path}\n`).join("")}`,
+        appendTruncationMarker: true,
+      },
+    );
+    const candidates = listed.stdout.split("\n").flatMap((line) => {
+      const [commit, tree] = line.split(" ");
+      return commit && tree ? [{ commit, tree }] : [];
+    });
+    for (const { commit, tree } of candidates.slice(0, LANDING_POINT_MAX_CANDIDATES)) {
+      const merged = yield* executeGit(
+        "GitVcsDriver.countUnmergedCommits.landingMerge",
+        cwd,
+        [...LANDING_MERGE_ARGS, commit, "HEAD"],
+        { allowNonZeroExit: true, appendTruncationMarker: true },
+      );
+      if (merged.exitCode === 0 && merged.stdout.split("\n")[0]?.trim() === tree) return true;
+      if (merged.exitCode !== 0 && merged.exitCode !== 1) return false;
+    }
+    return false;
+  });
 
   /**
    * The scratch refs under `under`. A listing past the output cap keeps its whole lines; the refs

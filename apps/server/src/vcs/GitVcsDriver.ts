@@ -573,8 +573,8 @@ export class GitVcsDriver extends Context.Service<
       input: GitResolveCommitInput,
     ) => Effect.Effect<GitResolveCommitResult, GitCommandError>;
     /**
-     * Counts HEAD's commits whose changes the base does not have. A commit that reached the base
-     * under another SHA (cherry-pick, a rebase shipped from another worktree) is not counted.
+     * Counts HEAD's commits whose changes the base does not have; one that reached the base under
+     * another SHA (cherry-pick, rebase) is not counted, even once a later base commit changed it.
      * Without `baseRef` the branch's own base is used, and a detached HEAD is compared with the
      * default branch; a detached HEAD in a repository with no default branch fails.
      */
