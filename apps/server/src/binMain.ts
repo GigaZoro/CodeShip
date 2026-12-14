@@ -1,9 +1,13 @@
+import { removeInheritedClaudeSession } from "@t3tools/shared/inheritedClaudeSession";
+
 import { enableCliCompileCache } from "./cliCompileCache.ts";
 
 // Packaged builds load this graph with require(esm): top-level await anywhere in it breaks them.
 // ACP agents spawn `acp-mcp-bridge` per session and `acp-mcp-call` per tool call, so those fast
 // paths dispatch before the full CLI module graph (seconds of evaluation) loads.
 export async function runCliCommand() {
+  // Before anything starts a process, so no provider, terminal or worker joins the launching session.
+  removeInheritedClaudeSession(process.env);
   const command = process.argv[2];
   if (command === "__session-host") {
     const { runSessionHostBroker } = await import("./sessionHost/broker.ts");

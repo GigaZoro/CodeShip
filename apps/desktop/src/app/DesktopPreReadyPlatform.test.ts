@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import { beforeEach, vi } from "vite-plus/test";
 
@@ -17,6 +18,9 @@ const {
   execFileSyncMock,
   readFileSyncMock,
   symlinkSyncMock,
+  showErrorBoxMock,
+  exitMock,
+  packageVirtualization,
 } = vi.hoisted(() => ({
   appendSwitchMock: vi.fn(),
   getSwitchValueMock: vi.fn(),
@@ -29,10 +33,18 @@ const {
   execFileSyncMock: vi.fn(),
   readFileSyncMock: vi.fn(),
   symlinkSyncMock: vi.fn(),
+  showErrorBoxMock: vi.fn(),
+  exitMock: vi.fn(),
+  packageVirtualization: {
+    redirected: undefined as
+      | { readonly packageFamilyName: string; readonly folder: string }
+      | undefined,
+  },
 }));
 
 vi.mock("electron", () => ({
   app: {
+    exit: exitMock,
     setDesktopName: setDesktopNameMock,
     getVersion: () => "0.0.37",
     isPackaged: true,
@@ -43,9 +55,16 @@ vi.mock("electron", () => ({
       hasSwitch: hasSwitchMock,
     },
   },
+  dialog: {
+    showErrorBox: showErrorBoxMock,
+  },
   protocol: {
     registerSchemesAsPrivileged: registerSchemesMock,
   },
+}));
+
+vi.mock("@t3tools/shared/windowsPackageVirtualization", () => ({
+  detectWindowsPackageVirtualization: () => packageVirtualization.redirected,
 }));
 
 vi.mock("node:fs", () => ({
@@ -76,7 +95,44 @@ describe("DesktopPreReadyPlatform", () => {
     execFileSyncMock.mockReset();
     readFileSyncMock.mockReset().mockReturnValue("{}");
     symlinkSyncMock.mockReset();
+    showErrorBoxMock.mockReset();
+    exitMock.mockReset();
+    packageVirtualization.redirected = undefined;
   });
+
+  it.effect("refuses to start inside another Windows app's AppData redirection", () =>
+    Effect.gen(function* () {
+      packageVirtualization.redirected = {
+        packageFamilyName: "Claude_pzs8sxrjxfjjc",
+        folder: "C:\\Users\\Admin\\AppData",
+      };
+
+      const exit = yield* DesktopPreReadyPlatform.make.pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.exit,
+      );
+
+      assert.isTrue(Exit.hasInterrupts(exit));
+      assert.deepEqual(exitMock.mock.calls, [[1]]);
+      assert.equal(showErrorBoxMock.mock.calls.length, 1);
+      assert.include(
+        String(showErrorBoxMock.mock.calls[0]?.[1]),
+        "Windows redirects C:\\Users\\Admin\\AppData into the private storage of the app Claude_pzs8sxrjxfjjc",
+      );
+    }),
+  );
+
+  it.effect("starts on Windows when AppData is the user's own", () =>
+    Effect.gen(function* () {
+      const options = yield* DesktopPreReadyPlatform.make.pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+
+      assert.deepEqual(options, { linux: null, linuxPasswordStoreCommandLine: null });
+      assert.equal(showErrorBoxMock.mock.calls.length, 0);
+      assert.equal(exitMock.mock.calls.length, 0);
+    }),
+  );
 
   it.effect("persists Linux scaling synchronously across relaunches and settings rewrites", () => {
     vi.stubEnv("T3CODE_HOME", "/isolated");

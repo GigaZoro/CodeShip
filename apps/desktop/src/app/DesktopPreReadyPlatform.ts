@@ -10,6 +10,8 @@ import * as Option from "effect/Option";
 
 import * as Electron from "electron";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { t } from "@t3tools/shared/i18n";
+import { detectWindowsPackageVirtualization } from "@t3tools/shared/windowsPackageVirtualization";
 
 import * as DesktopEarlyElectronStartup from "./DesktopEarlyElectronStartup.ts";
 import { trimmedString } from "./DesktopConfig.ts";
@@ -63,10 +65,31 @@ const LinuxDesktopEntryConfig = Config.all({
   relaunchedByUpdater: trimmedString("APPIMAGE_SILENT_INSTALL"),
 });
 
+// A packaged Windows app such as Claude Desktop passes its AppData redirection to what it starts,
+// which would put this profile, and what its agents write under AppData, in that app's storage.
+const refuseWindowsPackageVirtualization = Effect.fnUntraced(function* (homeDirectory: string) {
+  const redirected = detectWindowsPackageVirtualization({
+    environment: yield* HostProcess.Environment,
+    homeDirectory,
+  });
+  if (redirected === undefined) return;
+  Electron.dialog.showErrorBox(
+    t("T3.CodeShip cannot start from this app"),
+    t(
+      "Windows redirects {folder} into the private storage of the app {packageName}, which started T3.CodeShip, so T3.CodeShip and its agents would read and write that app's copy of your settings. Start T3.CodeShip from the Start menu or its desktop shortcut.",
+      { folder: redirected.folder, packageName: redirected.packageFamilyName },
+    ),
+  );
+  Electron.app.exit(1);
+  return yield* Effect.interrupt;
+});
+
 /** @public */
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const homeDirectory = yield* HostProcess.HomeDirectory;
+  // Before Clerk points userData under AppData and takes the single-instance lock there.
+  if (platform === "win32") yield* refuseWindowsPackageVirtualization(homeDirectory);
   const linuxDesktopEntryConfig = yield* LinuxDesktopEntryConfig;
   return yield* Effect.sync((): DesktopPreReadyElectronOptions["Service"] => {
     const linuxPasswordStoreCommandLine =

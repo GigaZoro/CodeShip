@@ -472,6 +472,14 @@
       "types": "./src/windowsJob.ts",
       "import": "./src/windowsJob.ts"
     },
+    "./windowsPackageVirtualization": {
+      "types": "./src/windowsPackageVirtualization.ts",
+      "import": "./src/windowsPackageVirtualization.ts"
+    },
+    "./inheritedClaudeSession": {
+      "types": "./src/inheritedClaudeSession.ts",
+      "import": "./src/inheritedClaudeSession.ts"
+    },
     "./testing/longTempDir": {
       "types": "./src/testing/longTempDir.ts",
       "import": "./src/testing/longTempDir.ts"

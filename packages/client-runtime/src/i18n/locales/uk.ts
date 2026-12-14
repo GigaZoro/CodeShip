@@ -16463,6 +16463,7 @@ const catalog: MessageCatalog = {
   "T3.CodeShip app for iPhone and Android": "Застосунок T3.CodeShip для iPhone і Android",
   "T3.CodeShip cannot install the relay client automatically on {platform}-{arch}.":
     "T3.CodeShip не може автоматично встановити клієнт ретранслятора на {platform}-{arch}.",
+  "T3.CodeShip cannot start from this app": "T3.CodeShip не може запуститися з цього застосунку",
   "T3.CodeShip closes now so the update can finish, then opens by itself.":
     "T3.CodeShip зараз закриється, щоб оновлення завершилося, а потім відкриється автоматично.",
   "T3.CodeShip collects anonymous usage data to improve the app. To opt out, see the {policy}.":
@@ -20735,6 +20736,8 @@ const catalog: MessageCatalog = {
   Window: "Вікно",
   "Window capture": "Захоплення вікна",
   "Windows (PowerShell)": "Windows (PowerShell)",
+  "Windows redirects {folder} into the private storage of the app {packageName}, which started T3.CodeShip, so T3.CodeShip and its agents would read and write that app's copy of your settings. Start T3.CodeShip from the Start menu or its desktop shortcut.":
+    "Windows перенаправляє {folder} у приватне сховище застосунку {packageName}, який запустив T3.CodeShip, тому T3.CodeShip і його агенти читали б і записували б копію ваших налаштувань цього застосунку. Запустіть T3.CodeShip з меню «Пуск» або з ярлика на робочому столі.",
   "Windows window capture cancelled.": "Захоплення вікна Windows скасовано.",
   "Windows window capture failed.": "Не вдалося захопити вікно Windows.",
   "Windows window capture is still in progress. Try again.":
