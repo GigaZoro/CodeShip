@@ -36004,3 +36004,22 @@ describe("ClaudeAdapterV2 query message stream", () => {
 
 const POLICY_HELPER_REASON =
   "Your organization computes Claude's settings with a policy helper, which T3.CodeShip cannot run.";
+
+describe("ClaudeAdapterV2 command shells", () => {
+  it.each([
+    { env: {}, shells: ["zsh", "bash"] },
+    { env: { SHELL: "/bin/sh" }, shells: ["zsh", "bash"] },
+    { env: { SHELL: "/bin/bash" }, shells: ["/bin/bash", "bash", "zsh"] },
+    { env: { SHELL: "/usr/bin/zsh" }, shells: ["/usr/bin/zsh", "zsh", "bash"] },
+    {
+      env: { SHELL: "/bin/bash", CLAUDE_CODE_SHELL: "zsh" },
+      shells: ["zsh", "/bin/bash", "bash", "zsh"],
+    },
+    {
+      env: { SHELL: "/bin/bash", CLAUDE_CODE_SHELL: "/usr/bin/fish" },
+      shells: ["/bin/bash", "bash", "zsh"],
+    },
+  ])("asks for the shells Claude Code would pick with $env", ({ env, shells }) => {
+    expect(ClaudeAdapterV2.claudeCommandShells(env)).toEqual(shells);
+  });
+});

@@ -5,6 +5,8 @@ import * as NodeOS from "node:os";
 import {
   AgentScope,
   agentScopeCommand,
+  formatGiB,
+  type AgentScopeCommandShell,
   type AgentScopeMemoryCap,
   type AgentScopeMemoryKill,
   type AgentScopeShape,
@@ -22,6 +24,11 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import {
+  COMMAND_SHELL_ENV,
+  type CommandShellName,
+  commandShellScript,
+} from "./agentCommandShell.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 
 const AGENT_SLICE = "app-t3code-agents.slice";
@@ -49,7 +56,8 @@ function agentSliceMemoryMax(totalBytes: number) {
 }
 
 // Backstops against one runaway process, far above the anon use of a healthy session
-// (under 2 GB). A session's own Bash builds and landing checks run in its scope too.
+// (under 2 GB). A session's own Bash builds and landing checks count against its cap too:
+// in scopes of their own beside the agent when it has a session slice, else in its scope.
 const SCOPE_MEMORY = {
   agent: { floor: 16 * GiB, share: 0.25 },
   command: { floor: 16 * GiB, share: 0.4 },
@@ -76,21 +84,22 @@ export interface ScopeState {
   readonly capOoms?: number | undefined;
   /** systemd's MemoryPeak, which outlives the cgroup on systemd 256 and later. */
   readonly peakBytes?: number | undefined;
+  /** Scopes in this cgroup's tree that an OOM killed as one unit, where the kernel counts them. */
+  readonly groupKills?: number | undefined;
   readonly populated: boolean | undefined;
   /** Empty once systemd released the unit's cgroup. */
   readonly controlGroup: string;
 }
 
 /** Pipes can close before systemd records oom-kill; stopping, empty or OOM-counted scopes remain pending. */
+const isSettled = (state: ScopeState) =>
+  state.loadState !== "loaded" ||
+  state.activeState === "inactive" ||
+  state.activeState === "failed";
+
 export function classifyScope(state: ScopeState): "oom-killed" | "gone" | "running" | "stopping" {
   if (state.result === "oom-kill") return "oom-killed";
-  if (
-    state.loadState !== "loaded" ||
-    state.activeState === "inactive" ||
-    state.activeState === "failed"
-  ) {
-    return "gone";
-  }
+  if (isSettled(state)) return "gone";
   if (
     state.activeState === "deactivating" ||
     (state.oomKills ?? 0) > 0 ||
@@ -121,6 +130,8 @@ const parseBytes = (value: string | undefined) =>
 // systemd's default 90 s stop timeout would outlast our leftover-agent wait.
 // Delegation lets rootless containers (Podman, kind) manage their own cgroups.
 const SCOPE_OPTIONS = ["--property=TimeoutStopSec=10s", "--property=Delegate=yes"];
+// systemd 258 expands $VAR in a scope's command line unless told not to; 254 added the switch.
+const LITERAL_ARGS = "--expand-environment=no";
 const STOPPING_POLL_INTERVAL = "100 millis";
 const STOPPING_POLL_ATTEMPTS = 20;
 const CLEAR_FAILED_INTERVAL = "1 second";
@@ -166,6 +177,11 @@ export const make = Effect.gen(function* () {
     ? "/bin/sh"
     : ((yield* resolve("sh", hostEnvironment)) ?? "/bin/sh");
 
+  // A command found through a relative PATH entry runs elsewhere than the server's cwd: anchor it
+  // there. Keep ".." as spelled: collapsing it would skip a symlinked parent directory.
+  const anchored = (file: string) =>
+    path.isAbsolute(file) ? file : `${process.cwd()}${path.sep}${file}`;
+
   const run = (command: string, args: ReadonlyArray<string>) =>
     runner.run({ command, args, timeout: "5 seconds" }).pipe(Effect.option);
 
@@ -192,8 +208,10 @@ export const make = Effect.gen(function* () {
     if (values.get("ActiveState") !== "active") return;
     const controlGroup = values.get("ControlGroup") ?? "";
     const events = controlGroup ? yield* readCgroupFile(controlGroup, "cgroup.events") : "";
-    if (parseCgroupCounter(events, "populated") === 0) return;
-    yield* Effect.logWarning("Stopping agents left by a previous server", { slice: ownedSlice });
+    // An empty owned slice stays active only for session slices a killed server left.
+    if (parseCgroupCounter(events, "populated") !== 0) {
+      yield* Effect.logWarning("Stopping agents left by a previous server", { slice: ownedSlice });
+    }
     const stopped = yield* runner
       .run({ command: systemctl, args: ["--user", "stop", ownedSlice], timeout: "30 seconds" })
       .pipe(Effect.option);
@@ -227,6 +245,8 @@ export const make = Effect.gen(function* () {
       const systemdRun = yield* resolve("systemd-run", hostEnvironment);
       const systemctl = yield* resolve("systemctl", hostEnvironment);
       if (systemdRun === null || systemctl === null) return undefined;
+      // systemd-run makes no slices, and set-property would leave a file behind per session.
+      const busctl = (yield* resolve("busctl", hostEnvironment)) ?? undefined;
       yield* stopLeftoverAgents(systemctl);
       // Scopes take OOMPolicy from systemd 253; older managers still get scopes.
       const supportsOomPolicy = probeSucceeded(yield* probe(systemdRun, OOM_PROBE_OPTIONS));
@@ -234,6 +254,7 @@ export const make = Effect.gen(function* () {
         yield* Effect.logInfo("Agent scopes are off: no systemd user manager");
         return undefined;
       }
+      const literalArgs = probeSucceeded(yield* probe(systemdRun, [LITERAL_ARGS]));
       const setProperties = Effect.fn("agentScope.setProperties")(function* (
         slice: string,
         properties: ReadonlyArray<string>,
@@ -301,12 +322,15 @@ export const make = Effect.gen(function* () {
               commandScopeMax: scopeMemoryMax("command", NodeOS.totalmem()),
             }),
         oomPolicy: supportsOomPolicy,
+        commandScopes: supportsOomPolicy && busctl !== undefined,
       });
       return {
         systemdRun,
         systemctl,
+        busctl,
         runtimeDir,
         supportsOomPolicy,
+        literalArgs,
         applyMemoryLimits,
         // Without scope OOMPolicy, a cap would kill one process and leave its agent running.
         capsScopes: memoryPolicy !== "host-managed" && supportsOomPolicy,
@@ -326,9 +350,10 @@ export const make = Effect.gen(function* () {
     /** OOMPolicy=continue: the scope outlives the process its cap killed. */
     readonly continues: boolean;
     readonly capBytes: number | undefined;
-    /** A shared scope's counters at the last turn end, so each turn claims only its own kill. */
+    /** Counters at the last turn end, so each turn claims only its own kill. */
     seenOoms: number;
     seenKills: number;
+    seenGroupKills: number;
     peakBytes: number | undefined;
     killed: AgentScopeMemoryKill | undefined;
   }
@@ -361,6 +386,7 @@ export const make = Effect.gen(function* () {
       oomKills: parseCgroupCounter(memoryEvents, "oom_kill"),
       capOoms: parseCgroupCounter(localEvents, "oom"),
       peakBytes: livePeak ?? parseBytes(values.get("MemoryPeak")),
+      groupKills: parseCgroupCounter(memoryEvents, "oom_group_kill"),
       populated: populated === undefined ? undefined : populated === 1,
       controlGroup,
     } satisfies ScopeState;
@@ -382,8 +408,41 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  // Agents whose commands run in scopes of their own: agent scope to the session slice holding both.
+  const sessionSlices = new Map<string, string>();
+
+  const stopSessionSlice = Effect.fn("agentScope.stopSessionSlice")(function* (
+    systemctl: string,
+    unit: string,
+  ) {
+    const slice = sessionSlices.get(unit);
+    if (slice === undefined) return;
+    // Taken while it stops, so a concurrent stop does not repeat it; back for a retry if it fails.
+    sessionSlices.delete(unit);
+    const stopped = yield* run(systemctl, ["--user", "stop", "--no-block", slice]);
+    if (stopped._tag === "None" || stopped.value.code !== 0) {
+      sessionSlices.set(unit, slice);
+      yield* Effect.logWarning("Could not stop an exited agent's session slice", {
+        unit,
+        slice,
+        exitCode: stopped._tag === "Some" ? stopped.value.code : undefined,
+      });
+    }
+  });
+
+  // A replaced session can still be running: its own exit stops its slice then.
   const forget = (systemctl: string, unit: string) =>
-    clearFailed(systemctl, unit).pipe(Effect.forkIn(layerScope), Effect.asVoid);
+    clearFailed(systemctl, unit).pipe(
+      Effect.andThen(
+        Effect.gen(function* () {
+          if (!sessionSlices.has(unit)) return;
+          const state = yield* readScope(systemctl, unit);
+          if (state !== undefined && isSettled(state)) yield* stopSessionSlice(systemctl, unit);
+        }),
+      ),
+      Effect.forkIn(layerScope),
+      Effect.asVoid,
+    );
 
   const evictOldest = Effect.fn("agentScope.evictOldest")(function* (systemctl: string) {
     const oldest = scopeByThread.entries().next();
@@ -412,6 +471,7 @@ export const make = Effect.gen(function* () {
         ...scope,
         seenOoms: 0,
         seenKills: 0,
+        seenGroupKills: 0,
         peakBytes: undefined,
         killed: undefined,
       });
@@ -427,13 +487,19 @@ export const make = Effect.gen(function* () {
       if (tracked.killed !== undefined) return tracked.killed;
       const scope = yield* systemd;
       if (scope === undefined) return undefined;
+      // A session slice holds the cap the agent shares with its commands.
+      const sessionSlice = sessionSlices.get(tracked.unit);
       // Only a counter read by this call counts: one from an earlier turn's end predates this death.
       let capOoms: number | undefined;
+      let groupKills: number | undefined;
       for (let attempt = 0; attempt < STOPPING_POLL_ATTEMPTS; attempt++) {
         const state = yield* readScope(scope.systemctl, tracked.unit);
         if (state === undefined) return undefined;
-        capOoms = state.capOoms ?? capOoms;
-        tracked.peakBytes = state.peakBytes ?? tracked.peakBytes;
+        const memory =
+          sessionSlice === undefined ? state : yield* readScope(scope.systemctl, sessionSlice);
+        capOoms = memory?.capOoms ?? capOoms;
+        groupKills = memory?.groupKills ?? groupKills;
+        tracked.peakBytes = memory?.peakBytes ?? tracked.peakBytes;
         if (tracked.continues) {
           // Only an OOM at the cap plus a kill (nested cgroups count) since the last turn end is
           // this failure's: an OOM can end without a kill. A scope whose only process died loses
@@ -460,7 +526,12 @@ export const make = Effect.gen(function* () {
           return killed;
         }
         const status = classifyScope(state);
-        if (status === "running") return undefined;
+        if (status === "running") {
+          // A command that ran out of memory at the shared cap took only itself down.
+          tracked.seenOoms = capOoms ?? tracked.seenOoms;
+          tracked.seenGroupKills = groupKills ?? tracked.seenGroupKills;
+          return undefined;
+        }
         if (status === "stopping") {
           yield* Effect.sleep(STOPPING_POLL_INTERVAL);
           continue;
@@ -468,12 +539,16 @@ export const make = Effect.gen(function* () {
         yield* forget(scope.systemctl, tracked.unit);
         if (status === "gone") return undefined;
         const { capBytes, peakBytes } = tracked;
+        // Each OOM at the cap kills one scope. The kills this turn besides the agent's own could
+        // each be a command's at the cap, so only an OOM beyond those blames the cap.
+        const otherKills =
+          groupKills === undefined ? 0 : Math.max(0, groupKills - tracked.seenGroupKills - 1);
         // A counter read before the cgroup went is proof either way; a peak only stands in for it.
         const atCap =
           capBytes !== undefined &&
           (capOoms === undefined
             ? peakBytes !== undefined && peakBytes >= capBytes * CAP_HIT_RATIO
-            : capOoms > 0);
+            : capOoms - tracked.seenOoms > otherKills);
         const killed = {
           scope: tracked.name,
           capBytes: atCap ? capBytes : undefined,
@@ -516,18 +591,30 @@ export const make = Effect.gen(function* () {
     const scope = yield* systemd;
     if (scope === undefined) return;
     const state = yield* readScope(scope.systemctl, unit);
-    if (
-      state === undefined ||
-      state.loadState !== "loaded" ||
-      state.activeState !== "active" ||
-      state.result === "oom-kill" ||
-      state.populated === false
-    )
-      return;
+    if (state === undefined) return;
     // The kernel counts OOM kills before signaling the victim. Let OOMPolicy
     // record the result before a manual stop can overwrite it; an unreadable
     // counter cannot rule out that race. Older managers need us to stop it.
-    if (scope.supportsOomPolicy && (state.oomKills === undefined || state.oomKills > 0)) return;
+    const outOfMemory =
+      state.result === "oom-kill" ||
+      (!isSettled(state) &&
+        scope.supportsOomPolicy &&
+        (state.oomKills === undefined || state.oomKills > 0));
+    // The agent's commands outlive it in their own scopes, so its slice goes even once it is gone:
+    // after the diagnosis of an OOM kill has read the counters the slice holds.
+    if (sessionSlices.has(unit)) {
+      const thread = [...scopeByThread].find(([, tracked]) => tracked.unit === unit);
+      if (outOfMemory && thread !== undefined) yield* memoryKill(thread[0]);
+      return yield* stopSessionSlice(scope.systemctl, unit);
+    }
+    if (outOfMemory) return;
+    if (
+      state.loadState !== "loaded" ||
+      state.activeState !== "active" ||
+      state.populated === false
+    ) {
+      return;
+    }
     const stopped = yield* run(scope.systemctl, ["--user", "stop", "--no-block", unit]);
     if (stopped._tag === "None" || stopped.value.code !== 0) {
       yield* Effect.logWarning("Could not stop an exited agent's scope", {
@@ -588,10 +675,12 @@ export const make = Effect.gen(function* () {
     if (tracked === undefined || tracked.shared) return false;
     const scope = yield* systemd;
     if (scope === undefined) return false;
+    // A session slice also holds the agent's commands.
+    const target = sessionSlices.get(tracked.unit) ?? tracked.unit;
     const shown = yield* run(scope.systemctl, [
       "--user",
       "show",
-      tracked.unit,
+      target,
       "--property=ActiveState,ControlGroup",
     ]);
     if (shown._tag === "None" || shown.value.code !== 0) return false;
@@ -608,12 +697,7 @@ export const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => false),
         ));
     if (killedByCgroup) return true;
-    const killed = yield* run(scope.systemctl, [
-      "--user",
-      "kill",
-      "--signal=SIGKILL",
-      tracked.unit,
-    ]);
+    const killed = yield* run(scope.systemctl, ["--user", "kill", "--signal=SIGKILL", target]);
     return killed._tag === "Some" && killed.value.code === 0;
   });
 
@@ -621,6 +705,121 @@ export const make = Effect.gen(function* () {
     if (!scopeByThread.has(threadId)) return;
     const scope = yield* systemd;
     if (scope !== undefined) yield* track(scope.systemctl, threadId, undefined);
+  });
+
+  const commandShellsDir = path.join(stateDir, "agent-shells");
+
+  // The stand-in reads its shell from the environment, so one file per name serves every session.
+  const writeCommandShell = Effect.fn("agentScope.writeCommandShell")(function* (
+    name: CommandShellName,
+    tools: {
+      readonly systemdRun: string;
+      readonly systemctl: string;
+      readonly runtimeDir: string;
+      readonly literalArgs: boolean;
+    },
+  ) {
+    const file = path.join(commandShellsDir, name);
+    const content = commandShellScript({
+      name,
+      sh: anchored(shell),
+      systemdRun: anchored(tools.systemdRun),
+      systemctl: anchored(tools.systemctl),
+      runtimeDir: tools.runtimeDir,
+      literalArgs: tools.literalArgs,
+    });
+    const current = yield* fileSystem
+      .readFileString(file)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (current === content) return file;
+    yield* fileSystem.makeDirectory(commandShellsDir, { recursive: true, mode: 0o700 });
+    // A rename swaps the whole file in, so a running session never reads half of one.
+    const temp = `${file}.${NodeCrypto.randomUUID().slice(0, 8)}`;
+    yield* fileSystem.writeFileString(temp, content, { mode: 0o700 }).pipe(
+      Effect.andThen(fileSystem.rename(temp, file)),
+      Effect.tapError(() => fileSystem.remove(temp).pipe(Effect.ignore)),
+    );
+    return file;
+  });
+
+  /**
+   * Gives each command the agent runs a scope of its own beside the agent, in a session slice
+   * that holds the cap they share. A command that runs out of memory then takes only itself and
+   * what it started down. Without it, commands stay in the agent's scope under the same cap.
+   */
+  const isolateCommands = Effect.fn("agentScope.isolateCommands")(function* (input: {
+    readonly id: string;
+    readonly shells: ReadonlyArray<string>;
+    readonly env: NodeJS.ProcessEnv;
+    readonly cwd: string | undefined;
+    readonly capBytes: number | undefined;
+    readonly tools: {
+      readonly systemdRun: string;
+      readonly systemctl: string;
+      readonly busctl: string | undefined;
+      readonly runtimeDir: string;
+      readonly literalArgs: boolean;
+    };
+  }) {
+    const unavailable = (reason: string, detail?: string) =>
+      Effect.logWarning("Agent commands share the agent's memory scope", { reason, detail }).pipe(
+        Effect.as(undefined),
+      );
+    const { busctl } = input.tools;
+    if (busctl === undefined) return yield* unavailable("busctl not found");
+    // A server started by an agent's command inherits that agent's stand-in: use the shell under it.
+    const inherited = input.env[COMMAND_SHELL_ENV.shell];
+    let realShell: string | undefined;
+    for (const candidate of inherited ? [inherited, ...input.shells] : input.shells) {
+      const resolved = yield* resolve(candidate, input.env, input.cwd);
+      if (resolved !== null) {
+        realShell = anchored(resolved);
+        break;
+      }
+    }
+    if (realShell === undefined) return yield* unavailable("no bash or zsh found");
+    const name: CommandShellName = path.basename(realShell).includes("zsh") ? "zsh" : "bash";
+    const standIn = yield* writeCommandShell(name, input.tools).pipe(
+      Effect.map((file) => ({ file })),
+      Effect.catch((error) => unavailable("could not write the command shell", error.message)),
+    );
+    if (standIn === undefined) return undefined;
+    const slice = `${ownedSlice.slice(0, -".slice".length)}-${input.id}.slice`;
+    // Without swap off, a leak would page out past its cap instead of being killed.
+    const properties =
+      input.capBytes === undefined
+        ? ["0"]
+        : ["2", "MemoryMax", "t", String(input.capBytes), "MemorySwapMax", "t", "0"];
+    const started = yield* run(busctl, [
+      "--user",
+      "call",
+      "org.freedesktop.systemd1",
+      "/org/freedesktop/systemd1",
+      "org.freedesktop.systemd1.Manager",
+      "StartTransientUnit",
+      "ssa(sv)a(sa(sv))",
+      slice,
+      "fail",
+      ...properties,
+      "0",
+    ]);
+    if (started._tag === "None" || started.value.code !== 0) {
+      return yield* unavailable(
+        "systemd could not create a session slice",
+        started._tag === "Some" ? started.value.stderr.trim() : undefined,
+      );
+    }
+    const commandShell: AgentScopeCommandShell = {
+      path: standIn.file,
+      env: {
+        [COMMAND_SHELL_ENV.shell]: realShell,
+        [COMMAND_SHELL_ENV.slice]: slice,
+        ...(input.capBytes === undefined
+          ? {}
+          : { [COMMAND_SHELL_ENV.cap]: formatGiB(input.capBytes) }),
+      },
+    };
+    return { slice, commandShell };
   });
 
   return {
@@ -635,6 +834,7 @@ export const make = Effect.gen(function* () {
       shared,
       memoryCap,
       innerLoop,
+      commandShells,
     }) {
       const resolved = yield* resolve(command, env ?? hostEnvironment, cwd);
       if (resolved === null) return { command, args };
@@ -654,12 +854,28 @@ export const make = Effect.gen(function* () {
         return agentScopeCommand({ command: resolved, args });
       }
       yield* scope.applyMemoryLimits;
-      const unit = `t3code-${name}-${NodeCrypto.randomUUID().slice(0, 8)}.scope`;
+      const id = NodeCrypto.randomUUID().slice(0, 8);
+      const unit = `t3code-${name}-${id}.scope`;
       const continuing = shared === true && scope.supportsOomPolicy;
       const owned = threadId !== undefined && !continuing;
       const cap = memoryCap ?? "agent";
       const capBytes =
         cap !== "none" && scope.capsScopes ? scopeMemoryMax(cap, NodeOS.totalmem()) : undefined;
+      // A command scope stops at OOM only as a unit, which needs OOMPolicy.
+      const isolated =
+        commandShells !== undefined && owned && survivesRestart !== true && scope.supportsOomPolicy
+          ? yield* isolateCommands({
+              id,
+              shells: commandShells,
+              env: env ?? hostEnvironment,
+              cwd,
+              capBytes,
+              tools: scope,
+            })
+          : undefined;
+      if (isolated !== undefined) sessionSlices.set(unit, isolated.slice);
+      // The session slice holds the cap, so the agent scope inside it needs none of its own.
+      const scopeCapBytes = isolated === undefined ? capBytes : undefined;
       // A continuing shared scope is tracked only to report kills at its own cap.
       if (threadId !== undefined) {
         yield* track(
@@ -676,11 +892,14 @@ export const make = Effect.gen(function* () {
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
-        slice: survivesRestart === true ? AGENT_SLICE : ownedSlice,
+        slice: isolated?.slice ?? (survivesRestart === true ? AGENT_SLICE : ownedSlice),
         unit,
         // Without an owning thread nothing reads the result, so let systemd
         // unload the unit even when it fails.
         options: [
+          // The journal would otherwise describe the scope with its command line, prompts included.
+          `--description=T3.CodeShip ${name}`,
+          ...(scope.literalArgs ? [LITERAL_ARGS] : []),
           ...SCOPE_OPTIONS,
           ...(innerLoop
             ? [
@@ -693,21 +912,19 @@ export const make = Effect.gen(function* () {
             : []),
           ...(scope.supportsOomPolicy ? [`--property=OOMPolicy=${oomPolicy}`] : []),
           // Without swap off, a leak would page out past its cap instead of being killed.
-          ...(capBytes === undefined
+          ...(scopeCapBytes === undefined
             ? []
-            : [`--property=MemoryMax=${capBytes}`, "--property=MemorySwapMax=0"]),
+            : [`--property=MemoryMax=${scopeCapBytes}`, "--property=MemorySwapMax=0"]),
           // A tracked shared scope stays loaded, so its peak outlives a kill that empties it.
           ...(owned || (threadId !== undefined && capBytes !== undefined) ? [] : ["--collect"]),
         ],
       };
-      // systemd-run does not search the caller's cwd, so anchor a relative path to it. Keep ".."
-      // as spelled: collapsing it would skip a symlinked parent directory.
-      const executable = path.isAbsolute(resolved)
-        ? resolved
-        : `${process.cwd()}${path.sep}${resolved}`;
+      // systemd-run does not search the caller's cwd.
+      const executable = anchored(resolved);
       return {
         ...agentScopeCommand({ command: executable, args, scope: systemdScope, shell }),
         unit,
+        ...(isolated === undefined ? {} : { commandShell: isolated.commandShell }),
       };
     }),
     memoryKill,

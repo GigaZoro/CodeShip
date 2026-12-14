@@ -1,0 +1,5 @@
+## 2026-12-14 — A Claude command that runs out of memory no longer ends its session
+
+- On Linux with systemd 253 or later, each command a Claude session runs in its Bash tool gets a memory scope of its own inside the session's cap. When the session runs out of memory, the kernel now stops a command, such as a review's large test probe, before the agent unless the agent itself uses far more memory. The command stops with every process it started and reports "Killed: out of memory" to the agent, and the session keeps running and can finish its turn. Before, the kernel stopped the whole session.
+- The session and its commands still share the same cap, and a session that goes over it still stops with a "memory cap exceeded" error. Where systemd cannot give commands scopes of their own, they run in the session's scope as before: the server log says why, and a command whose own scope fails to start says so in its output.
+- The systemd journal names agent and command scopes, such as "T3.CodeShip claude", instead of showing their command lines, and on systemd 258 and later a `$` in their arguments reaches the program unchanged.

@@ -227,6 +227,13 @@ before it enforces a cap, so reading large files does not trip one. Terminals,
 and the Cursor and OpenCode servers that every session shares, are not capped
 on their own. Per-session caps need systemd 253 or later, which can stop a whole session
 at once; older systemd gets only the slice limit.
+In a Claude session, each command the agent runs in its Bash tool gets a scope of
+its own inside the session's cap. When the session runs out of memory, the
+kernel stops a command before the agent unless the agent itself uses far more
+memory: the command stops with every process it started and reports "Killed: out
+of memory", and the session keeps running. If systemd cannot give commands scopes of their own, they run in
+the session's scope as before: the server log says why, and a command whose own
+scope fails to start says so in its output.
 An agent that goes over its cap stops with a "memory cap exceeded" error naming
 the cap; a command reports the same in its result.
 

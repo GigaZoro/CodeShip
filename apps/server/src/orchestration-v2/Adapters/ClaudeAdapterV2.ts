@@ -473,6 +473,18 @@ function mergeClaudeStreamUsage(
 export const CLAUDE_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CLAUDE_PROVIDER);
 
 const CLAUDE_SCRIPT_EXTENSIONS = [".js", ".mjs", ".tsx", ".ts", ".jsx"];
+
+/**
+ * The shells Claude Code runs its Bash tool in, in the order it picks one: CLAUDE_CODE_SHELL or
+ * SHELL when they name bash or zsh, else zsh first unless SHELL names bash.
+ */
+export function claudeCommandShells(env: NodeJS.ProcessEnv): ReadonlyArray<string> {
+  const named = [env.CLAUDE_CODE_SHELL, env.SHELL].filter(
+    (shell): shell is string => shell !== undefined && /bash|zsh/.test(shell),
+  );
+  return [...named, ...(env.SHELL?.includes("bash") ? ["bash", "zsh"] : ["zsh", "bash"])];
+}
+
 // The SDK has no control-request deadline; the CLI waits up to 30 s per MCP server.
 const CLAUDE_MCP_REGISTRATION_TIMEOUT = "90 seconds";
 const CLAUDE_BOOT_TIMEOUT = "5 minutes";
@@ -2339,14 +2351,28 @@ export const layerQueryRunner: Layer.Layer<
               cwd: queryOptions.cwd,
               threadId: input.threadId,
               env: queryOptions.env,
+              commandShells: claudeCommandShells(queryOptions.env),
             });
-      const options =
+      const scopedOptions =
         launch === undefined || launch.args.length === 0
           ? queryOptions
           : {
               ...queryOptions,
               pathToClaudeCodeExecutable: launch.command,
               executableArgs: [...launch.args, ...(queryOptions.executableArgs ?? [])],
+            };
+      // Claude Code's Bash tool runs each command through CLAUDE_CODE_SHELL; its hooks do not.
+      const commandShell = launch?.commandShell;
+      const options =
+        commandShell === undefined
+          ? scopedOptions
+          : {
+              ...scopedOptions,
+              env: {
+                ...queryOptions.env,
+                ...commandShell.env,
+                CLAUDE_CODE_SHELL: commandShell.path,
+              },
             };
       const unit = launch?.unit;
       const stopScope = unit === undefined ? undefined : () => void runFork(agentScope.stop(unit));

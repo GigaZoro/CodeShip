@@ -6,12 +6,16 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import { AgentScope, agentScopeCommand, memoryKillFailure } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Queue from "effect/Queue";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -19,6 +23,7 @@ import { pathEntryTempRoot } from "../serverTemp.testkit.ts";
 import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
+import { commandShellScript } from "./agentCommandShell.ts";
 import {
   classifyScope,
   make,
@@ -71,7 +76,10 @@ const withFakeSystemd = <A, E>(
     readonly failingVerbs: Set<string>;
     readonly stateDir: string;
     readonly cgroupRoot: string;
+    readonly bin: string;
     readonly agentPath: string;
+    /** Each unit a stop was asked for, so a test can await one made in the background. */
+    readonly stopped: Queue.Queue<string>;
     /** systemd-run fails as it does when XDG_RUNTIME_DIR is full. */
     readonly breakScopes: () => void;
   }) => Effect.Effect<A, E>,
@@ -86,26 +94,36 @@ const withFakeSystemd = <A, E>(
     liveOwner = false,
     noBinSh = false,
     noScopes = false,
+    noBusctl = false,
+    literalArgs = true,
+    shells = ["bash", "zsh"],
   }: {
     readonly oomPolicy?: boolean;
     readonly stopFails?: boolean;
     readonly showFails?: boolean;
     readonly runtimeDir?: string;
     readonly memoryPolicy?: string;
-    readonly leftovers?: boolean;
+    /** "empty": a killed server's slice whose agents have all exited since. */
+    readonly leftovers?: boolean | "empty";
     readonly liveOwner?: boolean;
     readonly noBinSh?: boolean;
     readonly noScopes?: boolean;
+    readonly noBusctl?: boolean;
+    /** systemd-run takes --expand-environment, which systemd 254 added. */
+    readonly literalArgs?: boolean;
+    readonly shells?: ReadonlyArray<string>;
   } = {},
 ) =>
   Effect.gen(function* () {
     const bin = makeBinDirectory();
-    for (const name of ["systemd-run", "systemctl", "agent", "sh"]) {
+    const tools = ["systemd-run", "systemctl", "agent", "sh", ...(noBusctl ? [] : ["busctl"])];
+    for (const name of [...tools, ...shells]) {
       NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
     }
     const cgroupRoot = NodePath.join(bin, "cgroup");
     const units = new Map<string, FakeUnit>();
     const calls: Array<ReadonlyArray<string>> = [];
+    const stopped = yield* Queue.unbounded<string>();
     let scopesBroken = false;
     const failingVerbs = new Set<string>();
     const output = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
@@ -120,7 +138,7 @@ const withFakeSystemd = <A, E>(
     });
     const runner = ProcessRunner.ProcessRunner.of({
       run: ({ command, args }) =>
-        Effect.sync(() => {
+        Effect.sync((): ProcessRunner.ProcessRunOutput => {
           calls.push(args);
           if (scopesBroken && NodePath.basename(command) === "systemd-run") {
             return {
@@ -133,6 +151,7 @@ const withFakeSystemd = <A, E>(
           if (!oomPolicy && args.some((arg) => arg.startsWith("--property=OOMPolicy="))) {
             return output("", 1);
           }
+          if (!literalArgs && args.includes("--expand-environment=no")) return output("", 1);
           const [, verb, unit = ""] = args;
           if (failingVerbs.has(verb!)) return output("", 1);
           if (showFails && verb === "show") return output("", 1);
@@ -153,11 +172,25 @@ const withFakeSystemd = <A, E>(
                   `ControlGroup=${state.controlGroup ?? ""}\n` +
                   `MemoryPeak=${state.memoryPeak ?? "[not set]"}\n`,
           );
-        }),
+        }).pipe(
+          Effect.tap(() => (args[1] === "stop" ? Queue.offer(stopped, args.at(-1)!) : Effect.void)),
+        ),
     });
     const fileSystem = yield* FileSystem.FileSystem;
     const { stateDir } = yield* ServerConfig.ServerConfig;
-    if (leftovers) {
+    if (leftovers === "empty") {
+      const controlGroup = `/${ownedAgentSlice(stateDir)}`;
+      NodeFS.mkdirSync(NodePath.join(cgroupRoot, controlGroup), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(cgroupRoot, controlGroup, "cgroup.events"),
+        "populated 0\n",
+      );
+      units.set(ownedAgentSlice(stateDir), {
+        activeState: "active",
+        result: "success",
+        controlGroup,
+      });
+    } else if (leftovers) {
       units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
     }
     const toFakeCgroup = (path: string) =>
@@ -197,7 +230,9 @@ const withFakeSystemd = <A, E>(
       failingVerbs,
       stateDir,
       cgroupRoot,
+      bin,
       agentPath,
+      stopped,
       breakScopes,
     }).pipe(
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(bin, { recursive: true, force: true }))),
@@ -229,10 +264,13 @@ const exitedAgent = (
     populated,
     oomKills,
     capOoms = 0,
+    groupKills = 0,
   }: {
     readonly populated: boolean;
     readonly oomKills: number | undefined;
     readonly capOoms?: number;
+    /** Scopes in this cgroup's tree that a kernel OOM killed as one unit. */
+    readonly groupKills?: number;
   },
 ) => {
   const controlGroup = `/${unit}`;
@@ -246,7 +284,7 @@ const exitedAgent = (
   if (oomKills !== undefined) {
     NodeFS.writeFileSync(
       NodePath.join(cgroupRoot, controlGroup, "memory.events"),
-      `low 0\nhigh 0\nmax 7\noom ${oomKills}\noom_kill ${oomKills}\noom_group_kill 0\n`,
+      `low 0\nhigh 0\nmax 7\noom ${oomKills}\noom_kill ${oomKills}\noom_group_kill ${groupKills}\n`,
     );
     NodeFS.writeFileSync(
       NodePath.join(cgroupRoot, controlGroup, "memory.events.local"),
@@ -1024,7 +1062,13 @@ describe("AgentScope service", () => {
           ProcessRunner.ProcessRunner.of({ run: () => Effect.die("macOS needs no systemd") }),
         ),
       );
-      const launch = yield* scope.wrap({ command: "agent", args: ["a b"], name: "t" });
+      const launch = yield* scope.wrap({
+        command: "agent",
+        args: ["a b"],
+        name: "t",
+        threadId: "a",
+        commandShells: ["zsh", "bash"],
+      });
       expect(launch).toEqual(agentScopeCommand({ command: agentPath, args: ["a b"] }));
     }).pipe(
       Effect.scoped,
@@ -1044,4 +1088,451 @@ describe("AgentScope service", () => {
       }),
     ),
   );
+});
+
+const launchClaude = (
+  scope: Effect.Success<typeof make>,
+  threadId: string,
+  env?: NodeJS.ProcessEnv,
+) =>
+  scope.wrap({
+    command: "agent",
+    args: [],
+    name: "claude",
+    threadId,
+    commandShells: ["bash", "zsh"],
+    ...(env === undefined ? {} : { env }),
+  });
+
+const slicesStarted = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
+  calls.filter(([, verb]) => verb === "call");
+
+const collectWarnings = () => {
+  const warnings: Array<unknown> = [];
+  const logger = Logger.layer(
+    [
+      Logger.make(({ message }) => {
+        warnings.push(message);
+      }),
+    ],
+    { mergeWithExisting: false },
+  );
+  return { warnings, logger };
+};
+
+describe("AgentScope command scopes", () => {
+  it.effect("runs a session's commands beside the agent under the cap they share", () =>
+    withFakeSystemd(({ scope, calls, stateDir, bin }) =>
+      Effect.gen(function* () {
+        const cap = scopeMemoryMax("agent", memory.total);
+
+        const launch = yield* launchClaude(scope, "a");
+
+        const id = unitOf(launch).slice("t3code-claude-".length, -".scope".length);
+        const slice = `${ownedAgentSlice(stateDir).slice(0, -".slice".length)}-${id}.slice`;
+        expect(sliceOf(launch)).toBe(slice);
+        expect(slicesStarted(calls)).toEqual([
+          [
+            "--user",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            slice,
+            "fail",
+            "2",
+            "MemoryMax",
+            "t",
+            String(cap),
+            "MemorySwapMax",
+            "t",
+            "0",
+            "0",
+          ],
+        ]);
+        expect(launch.args).toContain("--property=OOMPolicy=kill");
+        expect(launch.args.filter((arg) => arg.startsWith("--property=MemoryMax="))).toEqual([]);
+        expect(launch.commandShell).toEqual({
+          path: NodePath.join(stateDir, "agent-shells", "bash"),
+          env: {
+            T3CODE_SHELL_SCOPE_SHELL: NodePath.resolve(bin, "bash"),
+            T3CODE_SHELL_SCOPE_SLICE: slice,
+            T3CODE_SHELL_SCOPE_CAP: "12.0 GiB",
+          },
+        });
+        expect(NodeFS.readFileSync(launch.commandShell!.path, "utf8")).toBe(
+          commandShellScript({
+            name: "bash",
+            sh: "/bin/sh",
+            systemdRun: NodePath.resolve(bin, "systemd-run"),
+            systemctl: NodePath.resolve(bin, "systemctl"),
+            runtimeDir: "/run/user/1",
+            literalArgs: true,
+          }),
+        );
+      }),
+    ),
+  );
+
+  it.effect.each([{ literalArgs: true }, { literalArgs: false }])(
+    "keeps command lines out of scope descriptions (literal arguments $literalArgs)",
+    ({ literalArgs }) =>
+      withFakeSystemd(
+        ({ scope }) =>
+          Effect.gen(function* () {
+            const launch = yield* scope.wrap({
+              command: "agent",
+              args: ["--prompt", "${HOME} costs $$5"],
+              name: "claude",
+              threadId: "a",
+              commandShells: ["bash"],
+            });
+
+            expect(launch.args).toContain("--description=T3.CodeShip claude");
+            expect(launch.args.includes("--expand-environment=no")).toBe(literalArgs);
+            const standIn = NodeFS.readFileSync(launch.commandShell!.path, "utf8");
+            expect(standIn).toContain("--description='T3.CodeShip agent command'");
+            expect(standIn.includes("--expand-environment=no")).toBe(literalArgs);
+          }),
+        { literalArgs },
+      ),
+  );
+
+  it.effect.skipIf(isWindowsHost)("lets only its owner run or change the command shell", () =>
+    withFakeSystemd(({ scope }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+
+        const shellFile = launch.commandShell!.path;
+        expect(NodeFS.statSync(shellFile).mode & 0o777).toBe(0o700);
+        expect(NodeFS.statSync(NodePath.dirname(shellFile)).mode & 0o777).toBe(0o700);
+      }),
+    ),
+  );
+
+  it.effect("names no cap where the host manages agent memory", () =>
+    withFakeSystemd(
+      ({ scope, calls }) =>
+        Effect.gen(function* () {
+          const launch = yield* launchClaude(scope, "a");
+
+          expect(slicesStarted(calls)[0]?.slice(8)).toEqual(["fail", "0", "0"]);
+          expect(Object.keys(launch.commandShell?.env ?? {})).toEqual([
+            "T3CODE_SHELL_SCOPE_SHELL",
+            "T3CODE_SHELL_SCOPE_SLICE",
+          ]);
+        }),
+      { memoryPolicy: "host-managed" },
+    ),
+  );
+
+  it.effect("keeps the shell an outer session's stand-in runs commands in", () =>
+    withFakeSystemd(({ scope, stateDir, bin }) =>
+      Effect.gen(function* () {
+        // A server one of an agent's commands started inherits that agent's stand-in.
+        const launch = yield* launchClaude(scope, "a", {
+          PATH: bin,
+          CLAUDE_CODE_SHELL: "/outer/agent-shells/bash",
+          T3CODE_SHELL_SCOPE_SHELL: NodePath.resolve(bin, "zsh"),
+        });
+
+        expect(launch.commandShell?.path).toBe(NodePath.join(stateDir, "agent-shells", "zsh"));
+        expect(launch.commandShell?.env.T3CODE_SHELL_SCOPE_SHELL).toBe(
+          NodePath.resolve(bin, "zsh"),
+        );
+      }),
+    ),
+  );
+
+  it.effect.each([
+    { failure: "no busctl", options: { noBusctl: true } },
+    { failure: "no shell", options: { shells: [] } },
+    { failure: "a refused slice", options: {} },
+    { failure: "an unwritable shells folder", options: {} },
+  ] as const)(
+    "keeps commands in the agent's capped scope with $failure",
+    ({ failure, options }) => {
+      const { warnings, logger } = collectWarnings();
+      return withFakeSystemd(
+        ({ scope, stateDir, failingVerbs }) =>
+          Effect.gen(function* () {
+            if (failure === "a refused slice") failingVerbs.add("call");
+            if (failure === "an unwritable shells folder") {
+              NodeFS.writeFileSync(NodePath.join(stateDir, "agent-shells"), "");
+            }
+
+            const launch = yield* launchClaude(scope, "a");
+
+            expect(launch.commandShell).toBeUndefined();
+            expect(sliceOf(launch)).toBe(ownedAgentSlice(stateDir));
+            expect(launch.args).toContain(
+              `--property=MemoryMax=${scopeMemoryMax("agent", memory.total)}`,
+            );
+            expect(warnings.flat()).toContain("Agent commands share the agent's memory scope");
+          }).pipe(Effect.provide(logger)),
+        options,
+      );
+    },
+  );
+
+  it.effect(
+    "keeps commands in the agent's scope where a command scope cannot die as one unit",
+    () =>
+      withFakeSystemd(
+        ({ scope, calls, stateDir }) =>
+          Effect.gen(function* () {
+            const launch = yield* launchClaude(scope, "a");
+
+            expect(launch.commandShell).toBeUndefined();
+            expect(sliceOf(launch)).toBe(ownedAgentSlice(stateDir));
+            expect(slicesStarted(calls)).toEqual([]);
+          }),
+        { oomPolicy: false },
+      ),
+  );
+
+  it.effect("gives no stand-in to agents that pick no shell from their environment", () =>
+    withFakeSystemd(({ scope, calls }) =>
+      Effect.gen(function* () {
+        const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+        const codex = yield* launchCodex(scope, "b");
+
+        expect([agent, codex].map((launch) => "commandShell" in launch)).toEqual([false, false]);
+        expect(slicesStarted(calls)).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("stops a session's commands with it once the agent is gone", () =>
+    withFakeSystemd(({ scope, units, calls }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        // The agent exited; a command it left in the background still runs in its own scope.
+        units.set(unitOf(launch), { activeState: "inactive", result: "success" });
+
+        yield* scope.stop(unitOf(launch));
+        yield* scope.stop(unitOf(launch));
+
+        expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", sliceOf(launch)]]);
+      }),
+    ),
+  );
+
+  it.effect("stops the commands an agent killed between turns left, keeping its diagnosis", () =>
+    withFakeSystemd(({ scope, units, calls, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        const slice = sliceOf(launch);
+        exitedAgent(units, cgroupRoot, slice, {
+          populated: true,
+          oomKills: 1,
+          capOoms: 1,
+          groupKills: 1,
+        });
+        units.set(unitOf(launch), { activeState: "failed", result: "oom-kill" });
+
+        yield* scope.stop(unitOf(launch));
+
+        expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", slice]]);
+        expect((yield* scope.memoryKill("a"))?.capBytes).toBe(
+          scopeMemoryMax("agent", memory.total),
+        );
+      }),
+    ),
+  );
+
+  it.effect("stops a session's commands only once systemd records the agent's OOM kill", () =>
+    withFakeSystemd(({ scope, units, calls, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        const slice = sliceOf(launch);
+        exitedAgent(units, cgroupRoot, slice, {
+          populated: true,
+          oomKills: 1,
+          capOoms: 1,
+          groupKills: 1,
+        });
+        // The kernel counted the kill before systemd recorded the result.
+        exitedAgent(units, cgroupRoot, unitOf(launch), { populated: true, oomKills: 1 });
+        const stopping = yield* scope.stop(unitOf(launch)).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        expect(stopsOf(calls)).toEqual([]);
+
+        units.set(unitOf(launch), { activeState: "failed", result: "oom-kill" });
+        yield* TestClock.adjust("100 millis");
+        yield* Fiber.join(stopping);
+
+        expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", slice]]);
+        expect((yield* scope.memoryKill("a"))?.capBytes).toBe(
+          scopeMemoryMax("agent", memory.total),
+        );
+      }),
+    ),
+  );
+
+  it.effect("keeps a session's slice for the next stop when stopping it fails", () =>
+    withFakeSystemd(({ scope, units, calls, failingVerbs }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        units.set(unitOf(launch), { activeState: "inactive", result: "success" });
+        failingVerbs.add("stop");
+        yield* scope.stop(unitOf(launch));
+        failingVerbs.delete("stop");
+
+        yield* scope.stop(unitOf(launch));
+
+        expect(stopsOf(calls)).toEqual([
+          ["--user", "stop", "--no-block", sliceOf(launch)],
+          ["--user", "stop", "--no-block", sliceOf(launch)],
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("stops a replaced session's slice only once that session is gone", () =>
+    withFakeSystemd(({ scope, units, calls, stopped }) =>
+      Effect.gen(function* () {
+        const first = yield* launchClaude(scope, "a");
+        units.set(unitOf(first), { activeState: "active", result: "success" });
+        const second = yield* launchClaude(scope, "a");
+        units.set(unitOf(second), { activeState: "inactive", result: "success" });
+
+        yield* scope.clear("a");
+
+        expect(yield* Queue.take(stopped)).toBe(sliceOf(second));
+        expect(stopsOf(calls).flat()).not.toContain(sliceOf(first));
+        // The replaced session's own exit stops its slice.
+        units.set(unitOf(first), { activeState: "inactive", result: "success" });
+        yield* scope.stop(unitOf(first));
+        expect(yield* Queue.take(stopped)).toBe(sliceOf(first));
+      }),
+    ),
+  );
+
+  it.effect("names the shared cap only for the kill that took the agent down", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const cap = scopeMemoryMax("agent", memory.total);
+        const launch = yield* launchClaude(scope, "a");
+        const unit = unitOf(launch);
+        const slice = sliceOf(launch);
+        // A review's probe ran out of memory at the cap: only its own scope died.
+        exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0 });
+        exitedAgent(units, cgroupRoot, slice, {
+          populated: true,
+          oomKills: 1,
+          capOoms: 1,
+          groupKills: 1,
+        });
+        expect(yield* scope.memoryKill("a")).toBeUndefined();
+
+        // A later turn's agent outgrew the cap itself.
+        units.set(unit, { activeState: "failed", result: "oom-kill" });
+        exitedAgent(units, cgroupRoot, slice, {
+          populated: false,
+          oomKills: 2,
+          capOoms: 2,
+          groupKills: 2,
+        });
+        NodeFS.writeFileSync(NodePath.join(cgroupRoot, slice, "memory.peak"), `${cap}\n`);
+        const killed = yield* scope.memoryKill("a");
+
+        expect(killed).toEqual({ scope: "claude", capBytes: cap, peakBytes: cap });
+        expect(memoryKillFailure(killed!).code).toBe("memory_cap_exceeded");
+      }),
+    ),
+  );
+
+  it.effect("does not blame the shared cap when host pressure picked the agent", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        exitedAgent(units, cgroupRoot, unitOf(launch), { populated: true, oomKills: 0 });
+        exitedAgent(units, cgroupRoot, sliceOf(launch), {
+          populated: true,
+          oomKills: 1,
+          capOoms: 1,
+        });
+        expect(yield* scope.memoryKill("a")).toBeUndefined();
+        units.set(unitOf(launch), { activeState: "failed", result: "oom-kill" });
+
+        const killed = yield* scope.memoryKill("a");
+
+        expect(killed?.capBytes).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect(
+    "does not blame the shared cap when a command hit it and host pressure took the agent",
+    () =>
+      withFakeSystemd(({ scope, units, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const launch = yield* launchClaude(scope, "a");
+          // In one turn a command ran out of memory at the cap, then host pressure took the agent.
+          exitedAgent(units, cgroupRoot, sliceOf(launch), {
+            populated: true,
+            oomKills: 2,
+            capOoms: 1,
+            groupKills: 2,
+          });
+          units.set(unitOf(launch), { activeState: "failed", result: "oom-kill" });
+
+          const killed = yield* scope.memoryKill("a");
+
+          expect(killed?.capBytes).toBeUndefined();
+        }),
+      ),
+  );
+
+  it.effect("Force stop kills every command through systemd where the kernel cannot", () =>
+    withFakeSystemd(({ scope, units, calls, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        exitedAgent(units, cgroupRoot, unitOf(launch), { populated: true, oomKills: 0 });
+        // Before Linux 5.14 a cgroup has no cgroup.kill to write.
+        units.set(sliceOf(launch), {
+          activeState: "active",
+          result: "success",
+          controlGroup: "/without-cgroup-kill",
+        });
+
+        expect(yield* scope.kill("a")).toBe(true);
+
+        expect(calls.filter(([, verb]) => verb === "kill")).toEqual([
+          ["--user", "kill", "--signal=SIGKILL", sliceOf(launch)],
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("Force stop kills the agent with every command it runs", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        exitedAgent(units, cgroupRoot, unitOf(launch), { populated: true, oomKills: 0 });
+        exitedAgent(units, cgroupRoot, sliceOf(launch), { populated: true, oomKills: 0 });
+
+        expect(yield* scope.kill("a")).toBe(true);
+
+        expect(
+          NodeFS.readFileSync(NodePath.join(cgroupRoot, sliceOf(launch), "cgroup.kill"), "utf8"),
+        ).toBe("1");
+      }),
+    ),
+  );
+
+  it.effect("stops the empty session slices a killed server left", () => {
+    const { warnings, logger } = collectWarnings();
+    return withFakeSystemd(
+      ({ calls, stateDir }) =>
+        Effect.sync(() => {
+          expect(stopsOf(calls)).toEqual([["--user", "stop", ownedAgentSlice(stateDir)]]);
+          expect(warnings.flat()).not.toContain("Stopping agents left by a previous server");
+        }),
+      { leftovers: "empty" },
+    ).pipe(Effect.provide(logger));
+  });
 });

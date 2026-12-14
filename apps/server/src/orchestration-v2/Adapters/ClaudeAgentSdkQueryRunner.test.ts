@@ -1641,6 +1641,59 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
     }).pipe(Effect.provide(runner));
   });
 
+  it.effect("runs Claude's commands through the shell stand-in its scope provides", () => {
+    let requested: ReadonlyArray<string> | undefined;
+    const scope = Layer.succeed(AgentScope, {
+      ...AgentScope.defaultValue(),
+      wrap: ({ command, commandShells }) =>
+        Effect.sync(() => {
+          requested = commandShells;
+          return {
+            command,
+            args: [],
+            unit: "t3code-claude-test.scope",
+            commandShell: {
+              path: "/state/agent-shells/zsh",
+              env: { T3CODE_SHELL_SCOPE_SHELL: "/bin/zsh", T3CODE_SHELL_SCOPE_SLICE: "s.slice" },
+            },
+          };
+        }),
+    });
+    return Effect.gen(function* () {
+      const cli = fakeClaudeCli(
+        [
+          'dir=$(dirname "$0")',
+          `printf '%s|%s|%s|%s' "$CLAUDE_CODE_SHELL" "$T3CODE_SHELL_SCOPE_SHELL" "$T3CODE_SHELL_SCOPE_SLICE" "$KEPT" > "$dir/shell"`,
+          "cat > /dev/null",
+        ].join("\n"),
+      );
+      const dir = NodePath.dirname(cli);
+      NodeChildProcess.execFileSync("mkfifo", [NodePath.join(dir, "shell")]);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+      );
+      const shellRead = new Promise<string>((resolve) => {
+        let shell = "";
+        NodeFS.createReadStream(NodePath.join(dir, "shell"), "utf8")
+          .on("data", (chunk) => (shell += chunk))
+          .once("end", () => resolve(shell));
+      });
+
+      const session = yield* openFakeCli(cli, {
+        ...HELD_ENV,
+        SHELL: "/bin/zsh",
+        KEPT: "yes",
+      }).pipe(Effect.provide(realQueryRunner.pipe(Layer.provide(scope))));
+
+      assert.equal(
+        yield* Effect.promise(() => shellRead),
+        "/state/agent-shells/zsh|/bin/zsh|s.slice|yes",
+      );
+      assert.deepEqual(requested, ["/bin/zsh", "zsh", "bash"]);
+      yield* session.close;
+    });
+  });
+
   it.effect("runs a script-entry CLI below the server's CPU priority", () =>
     Effect.gen(function* () {
       const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-claude-cli-"));

@@ -19,6 +19,11 @@ export interface AgentScopeShape {
     readonly innerLoop?: boolean | undefined;
     /** The scope's memory cap tier; agents are capped unless they opt out with `none`. */
     readonly memoryCap?: AgentScopeMemoryCap | "none" | undefined;
+    /**
+     * The shells the agent runs its commands in, preferred first, for an agent that takes its
+     * shell from its environment. Asks for a `commandShell` stand-in for the first that exists.
+     */
+    readonly commandShells?: ReadonlyArray<string> | undefined;
   }) => Effect.Effect<AgentScopeCommand>;
   /** Why the thread's scope died for memory, or a shared one killed a process at its cap. */
   readonly memoryKill: (threadId: string) => Effect.Effect<AgentScopeMemoryKill | undefined>;
@@ -52,6 +57,18 @@ export interface AgentScopeCommand {
   readonly args: ReadonlyArray<string>;
   /** The systemd scope the command runs in, for `stop`. */
   readonly unit?: string | undefined;
+  /**
+   * Set only where each of the agent's commands can get a scope of its own, so running out of
+   * memory kills that command and everything it started instead of the agent.
+   */
+  readonly commandShell?: AgentScopeCommandShell | undefined;
+}
+
+export interface AgentScopeCommandShell {
+  /** Named like the shell it stands in for, which agents read to pick their shell syntax. */
+  readonly path: string;
+  /** Variables the agent's environment needs for the stand-in to find its session. */
+  readonly env: Readonly<Record<string, string>>;
 }
 
 export type AgentScopeMemoryCap = "agent" | "command";
@@ -64,7 +81,7 @@ export interface AgentScopeMemoryKill {
   readonly peakBytes: number | undefined;
 }
 
-const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+export const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
 /** The typed failure an agent and the UI see instead of a bare SIGKILL or exit 137. */
 export function memoryKillFailure(kill: AgentScopeMemoryKill): {
@@ -132,7 +149,7 @@ export interface AgentSystemdScope {
   readonly options: ReadonlyArray<string>;
 }
 
-const quoteShell = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+export const quoteShell = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 /** An executable file for launchers that take a path, not a command line, such as Playwright. */
 export function agentScopeLauncherScript(launch: AgentScopeCommand): string {
