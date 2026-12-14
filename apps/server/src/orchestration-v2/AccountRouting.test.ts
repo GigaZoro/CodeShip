@@ -282,6 +282,39 @@ describe("pay-per-use account priority", () => {
     );
   });
 
+  const candidateContext = (providers: ReadonlyArray<ServerProvider>) =>
+    Effect.gen(function* () {
+      const routing = yield* AccountRouting.AccountRouting;
+      return yield* routing.quotaCandidateContext({
+        projectId,
+        cwd: "/workspace",
+        registered: new Set(providers.map((entry) => entry.instanceId)),
+        seats: [],
+      });
+    }).pipe(
+      Effect.provide(
+        AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest(settings([primary, second, third])).pipe(Layer.orDie),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+                refreshUsageIfStale: () => Effect.succeed(providers),
+                autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                listLoaded: () => Effect.succeedNone,
+                discover: () => Effect.succeedNone,
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+
   it.effect("excludes pay-per-use accounts from quotaCandidateContext as metered", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(nowMs);
@@ -299,48 +332,40 @@ describe("pay-per-use account priority", () => {
         auth: { status: "authenticated", funding: "included" },
         models: autoOpusModels,
       });
-      const runWith = (providers: ReadonlyArray<ServerProvider>) =>
-        Effect.gen(function* () {
-          const routing = yield* AccountRouting.AccountRouting;
-          return yield* routing.quotaCandidateContext({
-            projectId,
-            cwd: "/workspace",
-            registered: new Set(providers.map((entry) => entry.instanceId)),
-            seats: [],
-          });
-        }).pipe(
-          Effect.provide(
-            AccountRouting.layer.pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  ServerSettings.layerTest(settings([primary, second, third])).pipe(Layer.orDie),
-                  Layer.mock(ProviderRegistry.ProviderRegistry)({
-                    getProviders: Effect.succeed(providers),
-                    refreshUsageIfStale: () => Effect.succeed(providers),
-                    autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
-                  }),
-                  Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                    getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
-                  }),
-                  Layer.mock(ProviderMcp.ProviderMcp)({
-                    listLoaded: () => Effect.succeedNone,
-                    discover: () => Effect.succeedNone,
-                  }),
-                ),
-              ),
-            ),
-          ),
-        );
-      const paidOnly = yield* runWith([paid]);
+      const paidOnly = yield* candidateContext([paid]);
       assert.deepEqual(paidOnly.selections, []);
       assert.isFalse(paidOnly.executableInstanceIds.has(primary));
       assert.deepEqual(paidOnly.dropped, [
         { instanceId: primary, reason: "metered", fundingSource: "snapshot", model: null },
       ]);
       assert.deepEqual(
-        (yield* runWith([paid, exhaustedPlan, healthyPlan])).selections.map((s) => s.instanceId),
+        (yield* candidateContext([paid, exhaustedPlan, healthyPlan])).selections.map(
+          (s) => s.instanceId,
+        ),
         [second, third],
       );
+    }),
+  );
+
+  it.effect("marks a signed-out subscription account in quotaCandidateContext", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const signedOut = provider(second, {
+        auth: { status: "unauthenticated" },
+        models: autoOpusModels,
+      });
+
+      const context = yield* candidateContext([signedOut]);
+
+      assert.deepEqual(context.dropped, [
+        {
+          instanceId: second,
+          model: null,
+          reason: "not_eligible",
+          fundingSource: "none",
+          accountIssue: "signed_out",
+        },
+      ]);
     }),
   );
 

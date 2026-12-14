@@ -14,6 +14,7 @@ export const AutoRouteExclusion = Schema.Struct({
   fundingIssue: Schema.optionalKey(
     Schema.Literals(["missing_chatgpt_workspace", "claude_setup_token"]),
   ),
+  accountIssue: Schema.optionalKey(Schema.Literals(["signed_out"])),
 });
 export type AutoRouteExclusion = typeof AutoRouteExclusion.Type;
 

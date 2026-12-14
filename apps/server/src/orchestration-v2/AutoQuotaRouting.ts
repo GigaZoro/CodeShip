@@ -18,6 +18,7 @@ import type {
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettingsError } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -126,16 +127,67 @@ export function describeAutoRouteExclusions(exclusions: readonly AutoRouteExclus
     );
   if (issues.has("claude_setup_token"))
     guidance.push(
-      "A Claude setup token needs a recent turn whose overage status confirms paid extra usage is off before Auto can use it, or a regular Claude sign-in with extra usage disabled.",
+      "A Claude setup token needs a recent turn whose overage status confirms paid extra usage is off before Auto can use it. First check in that Claude account's settings that extra usage is disabled or capped at zero, then start one chat on that account with a chosen model, not Auto. Or use a regular Claude sign-in with extra usage disabled.",
     );
-  const accounts = exclusions.map(({ instanceId, model, reason, fundingSource }) =>
-    [instanceId, model, reason, fundingSource].filter((value) => value !== null).join(" "),
+  if (exclusions.some((entry) => entry.accountIssue === "signed_out"))
+    guidance.push("A signed-out account needs a new sign-in in Settings → Providers & models.");
+  const accounts = exclusions.map(({ instanceId, model, reason, fundingSource, accountIssue }) =>
+    [instanceId, model, reason, fundingSource, accountIssue ?? null]
+      .filter((value) => value !== null)
+      .join(" "),
   );
   return " " + [...guidance, `Excluded accounts (${accounts.join(", ")}).`].join(" ");
 }
 
+type RefusedRoute = Extract<
+  Effect.Success<ReturnType<typeof chooseQuotaDestination>>,
+  { readonly kind: "unavailable" }
+>;
+
+/** Why Auto refused this request; `select` words its message from it. */
+function routeRefusal(chosen: RefusedRoute) {
+  const { workflowRefusal, recovery } = chosen;
+  // A refused participant has no route on any account, so funding and exclusions would mislead.
+  if (
+    ("demandRefused" in chosen && chosen.demandRefused) ||
+    (workflowRefusal && workflowRefusal.reason !== "no_route")
+  )
+    return "workflow" as const;
+  if (recovery.kind === "measured" || recovery.kind === "estimated")
+    return "recovery_known" as const;
+  return chosen.limited !== undefined
+    ? ("usage_limited" as const)
+    : ("no_eligible_account" as const);
+}
+
+/** A refusal judged when it happened, for `recordRefusal` to write under its caller's key. */
+export type AutoRefusalRecord = Omit<Parameters<typeof recordQuotaShadow>[0], "requestId">;
+
+const REFUSAL_SEVERITY = { recovery_known: 0, usage_limited: 1, no_eligible_account: 2 } as const;
+// A tier asks for the whole catalog, nearest first; frontier is Auto's own preference.
+const WHOLE_CATALOG: AutoRoutingConstraints = { capabilityTier: "frontier" };
+
+// A refusal's record only explains the refusal: its failure is logged by tag, since a defect's
+// payload can carry the request's own data.
+const withoutRefusalRecord =
+  (message: string) =>
+  <A, E extends { readonly _tag: string }, R>(self: Effect.Effect<A, E, R>) =>
+    self.pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning(message, {
+              failure: Option.match(Cause.findErrorOption(cause), {
+                onNone: () => "defect",
+                onSome: (error) => error._tag,
+              }),
+            }).pipe(Effect.as(undefined)),
+      ),
+    );
+
 type UnavailableQuota = {
   readonly exclusions?: readonly AutoRouteExclusion[];
+  readonly refusal?: AutoRefusalRecord;
 } & (
   | { readonly kind: "unknown" }
   | {
@@ -166,13 +218,21 @@ type QuotaAvailability =
 export class AutoQuotaRouting extends Context.Service<
   AutoQuotaRouting,
   {
-    /** `cachedOnly` judges from current observations without probing providers. */
+    /**
+     * `cachedOnly` judges from current observations without probing providers. `keepRefusal`
+     * also judges a refusal, for a caller that may skip the request without `select`.
+     */
     readonly availability: (
-      request: Omit<QuotaDestinationRequest, "requestId"> & { readonly cachedOnly?: boolean },
+      request: Omit<QuotaDestinationRequest, "requestId"> & {
+        readonly cachedOnly?: boolean;
+        readonly keepRefusal?: boolean;
+      },
     ) => Effect.Effect<QuotaAvailability, QuotaRouteError>;
     readonly select: (
       request: QuotaDestinationRequest,
     ) => Effect.Effect<AutoRouteDecision, QuotaRouteError>;
+    /** Records, once per `requestKey`, a refusal `availability` kept for a request then skipped. */
+    readonly recordRefusal: (refusal: AutoRefusalRecord, requestKey: string) => Effect.Effect<void>;
     readonly withAdmission: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   }
 >()("t3/orchestration-v2/AutoQuotaRouting") {}
@@ -186,7 +246,10 @@ export const layer = Layer.effect(
     const ledger = yield* SqlClient.SqlClient;
     const gate = yield* Semaphore.make(1);
     const candidates = Effect.fn("AutoQuotaRouting.candidates")(
-      function* (input: Omit<QuotaDestinationRequest, "requestId">, cachedOnly: boolean) {
+      function* (
+        input: Omit<QuotaDestinationRequest, "requestId">,
+        reads: { readonly cachedOnly: boolean; readonly machineWide?: boolean },
+      ) {
         const cwd =
           input.cwd ?? Option.getOrNull(yield* projects.getById(input.projectId))?.workspaceRoot;
         if (!cwd)
@@ -221,8 +284,9 @@ export const layer = Layer.effect(
             input.routingConstraints?.minTier !== undefined,
           seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
           ...(input.retryOfRunId === undefined ? {} : { retrying: true }),
-          cachedOnly,
+          cachedOnly: reads.cachedOnly,
           ...(background ? { background: true } : {}),
+          ...(reads.machineWide ? { machineWide: true } : {}),
         });
         const chosen = yield* chooseQuotaDestination(context, input.workClass, input);
         if (chosen.exclusions.length || (chosen.kind === "selected" && chosen.comparisonFailure)) {
@@ -240,37 +304,91 @@ export const layer = Layer.effect(
       },
       Effect.provideService(SqlClient.SqlClient, ledger),
     );
-    const decide = Effect.fn("AutoQuotaRouting.decide")(
-      function* (input: QuotaDestinationRequest) {
-        const requestedAtMs = input.requestedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-        const { context, chosen } = yield* candidates(input, false);
-        const proposed = chosen.kind === "selected" ? chosen.decision : null;
-        yield* recordQuotaShadow({
-          ...(input.retryOfRunId === undefined ? {} : { retryOfRunId: input.retryOfRunId }),
-          fundingEvidence:
-            chosen.kind === "selected"
-              ? chosen.fundingEvidence
-              : chosen.exclusions.some((entry) => entry.reason === "funding_unverified")
-                ? "unknown"
-                : (context.catalogEvidence ?? "unknown"),
-          ...(chosen.exclusions.length ? { exclusions: chosen.exclusions } : {}),
-          requestId: input.requestId,
+    // Machine health counts refusals that hold for any request here, so one whose own limits
+    // (workflow, vendor, tier, runtime mode, review target, project and background policy) left no
+    // route is judged without them. That pass reads what the request left unread with the same
+    // turn-free probes any request makes.
+    const machineRefusal = Effect.fn("AutoQuotaRouting.machineRefusal")(function* (
+      input: Omit<QuotaDestinationRequest, "requestId">,
+      own: {
+        readonly chosen: RefusedRoute;
+        readonly context: Effect.Success<ReturnType<typeof candidates>>["context"];
+      },
+    ) {
+      const constrained = { refusal: "constrained" as const, ...own };
+      const ownRefusal = routeRefusal(own.chosen);
+      if (ownRefusal === "workflow") return constrained;
+      const { chosen: open, context } = yield* candidates(
+        {
           projectId: input.projectId,
           workClass: input.workClass,
-          proposed,
-          rotation: chosen.kind === "selected" ? chosen.rotation : null,
-          ...(input.workflow?.rounds ? { requestedRounds: input.workflow.rounds.length } : {}),
-          atMs: context.nowMs,
-          requestedAtMs,
-        }).pipe(Effect.ignoreCause({ log: true }));
-        return chosen;
-      },
-      Effect.provideService(SqlClient.SqlClient, ledger),
-    );
+          ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+          ...(input.requesterThreadId === undefined
+            ? {}
+            : { requesterThreadId: input.requesterThreadId }),
+          background: false,
+          routingConstraints: WHOLE_CATALOG,
+          accepts: () => true,
+        },
+        { cachedOnly: false, machineWide: true },
+      );
+      if (open.kind === "selected") return constrained;
+      const refusal = routeRefusal(open);
+      if (refusal === "workflow") return constrained;
+      // This request saw at least as much room as it reports, so the machine has that room too.
+      return REFUSAL_SEVERITY[refusal] <= REFUSAL_SEVERITY[ownRefusal]
+        ? { refusal, chosen: open, context }
+        : { refusal: ownRefusal, ...own };
+    });
+    const judgeRefusal = Effect.fn("AutoQuotaRouting.judgeRefusal")(function* (
+      input: Omit<QuotaDestinationRequest, "requestId">,
+      { chosen, context }: Effect.Success<ReturnType<typeof candidates>>,
+      requestedAtMs: number,
+    ) {
+      const machine =
+        chosen.kind === "selected" || input.retryOfRunId !== undefined
+          ? undefined
+          : yield* machineRefusal(input, { chosen, context });
+      const exclusions = machine?.chosen.exclusions ?? chosen.exclusions;
+      const record: AutoRefusalRecord = {
+        ...(input.retryOfRunId === undefined ? {} : { retryOfRunId: input.retryOfRunId }),
+        fundingEvidence:
+          chosen.kind === "selected"
+            ? chosen.fundingEvidence
+            : exclusions.some((entry) => entry.reason === "funding_unverified")
+              ? "unknown"
+              : ((machine?.context ?? context).catalogEvidence ?? "unknown"),
+        ...(exclusions.length ? { exclusions } : {}),
+        ...(machine ? { refusal: machine.refusal } : {}),
+        projectId: input.projectId,
+        workClass: input.workClass,
+        proposed: chosen.kind === "selected" ? chosen.decision : null,
+        rotation: chosen.kind === "selected" ? chosen.rotation : null,
+        ...(input.workflow?.rounds ? { requestedRounds: input.workflow.rounds.length } : {}),
+        atMs: context.nowMs,
+        requestedAtMs,
+      };
+      return record;
+    });
+    const writeRecord = (record: AutoRefusalRecord, requestId: string) =>
+      recordQuotaShadow({ ...record, requestId }).pipe(
+        Effect.provideService(SqlClient.SqlClient, ledger),
+      );
+    const decide = Effect.fn("AutoQuotaRouting.decide")(function* (input: QuotaDestinationRequest) {
+      const requestedAtMs = input.requestedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+      const decided = yield* candidates(input, { cachedOnly: false });
+      yield* judgeRefusal(input, decided, requestedAtMs).pipe(
+        Effect.flatMap((record) => writeRecord(record, input.requestId)),
+        withoutRefusalRecord("Auto could not record a refusal"),
+      );
+      return decided.chosen;
+    });
     return {
       withAdmission: gate.withPermit,
       availability: Effect.fn("AutoQuotaRouting.availability")(function* (input) {
-        const { context, chosen } = yield* candidates(input, input.cachedOnly === true);
+        const requestedAtMs = input.requestedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+        const decided = yield* candidates(input, { cachedOnly: input.cachedOnly === true });
+        const { context, chosen } = decided;
         if (chosen.kind === "selected")
           return {
             kind: "ready" as const,
@@ -283,14 +401,21 @@ export const layer = Layer.effect(
             onCredits: chosen.decision.onCredits === true,
           };
         const { recovery, exclusions, limited } = chosen;
+        // Judged now, so a skip recorded later keeps the refusal its caller acted on.
+        const refusal = input.keepRefusal
+          ? yield* judgeRefusal(input, decided, requestedAtMs).pipe(
+              withoutRefusalRecord("Auto could not judge a refusal to record"),
+            )
+          : undefined;
+        const kept = { exclusions, ...(refusal === undefined ? {} : { refusal }) };
         const unavailable = limited
           ? {
               kind: "usage_limited" as const,
               driver: limited.driver,
               accounts: limited.accounts,
-              exclusions,
+              ...kept,
             }
-          : { kind: "unknown" as const, exclusions };
+          : { kind: "unknown" as const, ...kept };
         if (recovery.kind !== "measured" && recovery.kind !== "estimated") return unavailable;
         const selection = recovery.selection;
         const driver = context.providers.find(
@@ -300,13 +425,17 @@ export const layer = Layer.effect(
           ? {
               kind: recovery.kind,
               atMs: recovery.atMs,
-              exclusions,
+              ...kept,
               selection,
               driver,
               ...(limited === undefined ? {} : { accounts: limited.accounts }),
             }
           : unavailable;
       }),
+      recordRefusal: Effect.fn("AutoQuotaRouting.recordRefusal")(
+        (refusal, requestKey) => writeRecord(refusal, requestKey),
+        withoutRefusalRecord("Auto could not record a refusal"),
+      ),
       select: Effect.fn("AutoQuotaRouting.select")(function* (input) {
         const chosen = yield* decide(input);
         if (chosen.kind === "selected")
@@ -322,13 +451,18 @@ export const layer = Layer.effect(
               : { routingConstraints: input.routingConstraints }),
           };
         const { recovery, workflowRefusal } = chosen;
-        // A refused participant has no route on any account, so funding and exclusions would mislead.
-        if (workflowRefusal && workflowRefusal.reason !== "no_route")
-          return yield* new QuotaRouteUnavailable({ message: workflowRefusal.message });
+        const refusal = routeRefusal(chosen);
+        if (refusal === "workflow")
+          return yield* new QuotaRouteUnavailable({
+            message:
+              workflowRefusal?.message ??
+              "Auto could not match this request to an accepted workflow declaration or assignment, so it has no route for it.",
+          });
         const message =
-          recovery.kind === "measured" || recovery.kind === "estimated"
+          refusal === "recovery_known" &&
+          (recovery.kind === "measured" || recovery.kind === "estimated")
             ? `Auto has no eligible route now. The earliest ${recovery.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs))}.`
-            : chosen.limited !== undefined
+            : refusal === "usage_limited"
               ? "Auto has no eligible route now. Every eligible provider is currently usage-limited and the next available time is unknown."
               : "Auto has no eligible provider with verified funding for this workspace. The next available time is unknown.";
         return yield* new QuotaRouteUnavailable({

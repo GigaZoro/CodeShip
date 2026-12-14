@@ -20,6 +20,7 @@ import {
 } from "@t3tools/contracts/managedPolicy";
 import {
   AutoRoutingConstraints,
+  type AutoRouteExclusion,
   hasVendorExclusions,
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
@@ -142,6 +143,8 @@ import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import {
   AutoQuotaRouting,
   describeAutoRouteExclusions,
+  type AutoRefusalRecord,
+  type QuotaDestinationRequest,
 } from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -290,6 +293,12 @@ interface RunConditionRow {
   readonly command: string;
   readonly timeout_seconds: number;
 }
+/** A run's usage block, with the accounts Auto set aside, and its refusal, when Auto was judged too. */
+interface ScheduledUsageBlock extends AccountRouting.UsageBlock {
+  readonly exclusions?: ReadonlyArray<AutoRouteExclusion>;
+  readonly refusal?: AutoRefusalRecord;
+}
+
 /** The task's check that ran first; its answer goes into the record of a gate that then skips. */
 interface CheckedOccurrence {
   readonly condition: RunConditionRow;
@@ -4435,11 +4444,12 @@ export const layer = Layer.effect(
 
     /**
      * Why a run of `task` must wait for usage, or null when it can start. A due run and a waiting
-     * one are judged alike; `cachedOnly` judges without probing providers.
+     * one are judged alike; `cachedOnly` judges without probing providers. `keepRefusal` keeps
+     * Auto's refusal in the block, for a skip that never reaches `select` to record.
      */
     const usageBlockFor = Effect.fn("ScheduledTaskService.usageBlockFor")(function* (
       task: ScheduledTask,
-      options: { readonly cachedOnly: boolean },
+      options: { readonly cachedOnly: boolean; readonly keepRefusal?: boolean },
     ) {
       if (Option.isNone(accountRouting)) return null;
       const delegates = task.delegateProviders ?? [];
@@ -4455,7 +4465,7 @@ export const layer = Layer.effect(
           ? launchModelSelection(yield* readSettings, task)
           : (boundSelection ?? null);
       if (selection === null && boundAutoThread === null && delegates.length === 0) return null;
-      const block = yield* accountRouting.value.scheduledRunBlock({
+      const block: ScheduledUsageBlock | null = yield* accountRouting.value.scheduledRunBlock({
         selection,
         projectId: boundThread?.projectId ?? task.projectId,
         delegates,
@@ -4498,7 +4508,7 @@ export const layer = Layer.effect(
         }
       }
       if (!checkAutoAvailability) return block;
-      const recovery = yield* quotaRouting.availability({
+      const autoRequest: Omit<QuotaDestinationRequest, "requestId"> = {
         projectId: boundAutoThread?.projectId ?? task.projectId,
         ...(boundAutoThread === null ? {} : { requesterThreadId: boundAutoThread.id }),
         workClass: "scheduled",
@@ -4512,47 +4522,56 @@ export const layer = Layer.effect(
         accepts: (provider) =>
           !provider.supportedRuntimeModes?.length ||
           provider.supportedRuntimeModes.includes(boundAutoThread?.runtimeMode ?? task.runtimeMode),
+      };
+      const recovery = yield* quotaRouting.availability({
+        ...autoRequest,
         cachedOnly: options.cachedOnly,
+        ...(options.keepRefusal ? { keepRefusal: true } : {}),
       });
-      const exclusions = recovery.kind === "ready" ? undefined : recovery.exclusions;
-      if (
-        (recovery.kind === "measured" || recovery.kind === "estimated") &&
-        // An unknown end outlasts any measured recovery.
-        (!block || (block.until !== null && Date.parse(block.until) < recovery.atMs))
-      ) {
-        const unresolvedFallbacks =
-          block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
-        return {
-          driver: recovery.driver,
-          until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
-          accounts: recovery.accounts ?? [recovery.selection.instanceId],
-          ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
-          ...(exclusions === undefined ? {} : { exclusions }),
-        };
-      }
-      if (recovery.kind === "usage_limited" && (!block || block.until !== null)) {
-        const unresolvedFallbacks =
-          block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
-        return {
-          driver: recovery.driver,
-          until: null,
-          accounts: recovery.accounts,
-          ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
-          ...(exclusions === undefined ? {} : { exclusions }),
-        };
-      }
-      if (
-        recovery.kind === "unknown" &&
-        block === null &&
-        hasVendorExclusions(task.routingConstraints)
-      ) {
-        return {
-          autoRouteUnavailable:
-            "Auto has no eligible provider available for this scheduled task." +
-            describeAutoRouteExclusions(exclusions),
-        };
-      }
-      return block && exclusions !== undefined ? { ...block, exclusions } : block;
+      const blocked = yield* Effect.gen(function* () {
+        const exclusions = recovery.kind === "ready" ? undefined : recovery.exclusions;
+        if (
+          (recovery.kind === "measured" || recovery.kind === "estimated") &&
+          // An unknown end outlasts any measured recovery.
+          (!block || (block.until !== null && Date.parse(block.until) < recovery.atMs))
+        ) {
+          const unresolvedFallbacks =
+            block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
+          return {
+            driver: recovery.driver,
+            until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
+            accounts: recovery.accounts ?? [recovery.selection.instanceId],
+            ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
+            ...(exclusions === undefined ? {} : { exclusions }),
+          };
+        }
+        if (recovery.kind === "usage_limited" && (!block || block.until !== null)) {
+          const unresolvedFallbacks =
+            block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
+          return {
+            driver: recovery.driver,
+            until: null,
+            accounts: recovery.accounts,
+            ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
+            ...(exclusions === undefined ? {} : { exclusions }),
+          };
+        }
+        if (
+          recovery.kind === "unknown" &&
+          block === null &&
+          hasVendorExclusions(task.routingConstraints)
+        ) {
+          return {
+            autoRouteUnavailable:
+              "Auto has no eligible provider available for this scheduled task." +
+              describeAutoRouteExclusions(exclusions),
+          };
+        }
+        return block && exclusions !== undefined ? { ...block, exclusions } : block;
+      });
+      return blocked !== null && recovery.kind !== "ready" && recovery.refusal !== undefined
+        ? { ...blocked, refusal: recovery.refusal }
+        : blocked;
     });
 
     /**
@@ -4567,8 +4586,17 @@ export const layer = Layer.effect(
         const current = yield* findTask(task.id);
         if (current === null) return false;
         if (checked === undefined && current.runCondition != null) return false;
-        const block = yield* usageBlockFor(current, { cachedOnly: false });
+        const block = yield* usageBlockFor(current, { cachedOnly: false, keepRefusal: true });
         if (block === null) return false;
+        // A skipped occurrence never reaches `select`, so its refusal is recorded once it is lost.
+        const refusal = "refusal" in block ? block.refusal : undefined;
+        const recordRefusal =
+          quotaRouting && refusal
+            ? quotaRouting.recordRefusal(
+                refusal,
+                `scheduled-skip:${task.id}:${fire.scheduledFor ?? task.nextRunAt}`,
+              )
+            : Effect.void;
         const now = yield* localNow;
         const following = nextRunAt(current, now);
         const gate = gateSkip(task, checked);
@@ -4585,7 +4613,11 @@ export const layer = Layer.effect(
             now,
             ...gate.details,
           });
-          if (skipped) yield* notifyChanged;
+          if (skipped) {
+            // A one-time occurrence is readmitted once room returns, and `select` records it then.
+            if (current.schedule.type !== "once") yield* recordRefusal;
+            yield* notifyChanged;
+          }
           return true;
         }
         // A daily task would lose its whole day to a limit that lifts within it, so a fixed-time
@@ -4641,6 +4673,8 @@ export const layer = Layer.effect(
                 : {}),
             },
           );
+          // An occurrence that waits for room still runs, and `select` records it then.
+          if (!waitsForRoom) yield* recordRefusal;
           yield* notifyChanged;
         }
         // A moved occurrence is someone else's now; the next poll judges it afresh.

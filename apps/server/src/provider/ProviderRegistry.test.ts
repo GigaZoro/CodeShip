@@ -3740,20 +3740,18 @@ it.layer(
             assert.isNull(yield* lookup("/different-login", true));
             assert.equal((yield* registry.getProviders)[0]?.models[0]?.slug, "workspace-model");
             const input = { provider: current, cwd: "/workspace", model: "workspace-model" };
-            assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
+            assert.isUndefined(yield* registry.observedWorkspaceFunding!(input));
             assert.strictEqual(yield* registry.fundingForWorkspace!(input), "included");
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "included");
-            assert.strictEqual(
+            assert.isUndefined(
               yield* registry.observedWorkspaceFunding!({ ...input, cwd: "/other" }),
-              "unknown",
             );
-            assert.strictEqual(
+            assert.isUndefined(
               yield* registry.observedWorkspaceFunding!({ ...input, model: "other" }),
-              "unknown",
             );
             yield* TestClock.adjust(60_001);
             assert.isNull(yield* lookup("/workspace", true));
-            assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
+            assert.isUndefined(yield* registry.observedWorkspaceFunding!(input));
           }).pipe(Effect.provide(runtimeServices));
         }),
     );

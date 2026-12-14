@@ -23,6 +23,18 @@ export function quotaRouteKey(selection: ModelSelection | null): string | null {
 
 const encodeExclusions = Schema.encodeSync(Schema.fromJsonString(Schema.Array(AutoRouteExclusion)));
 
+/**
+ * Why Auto refused a route. `constrained`: the request's own limits (workflow, vendor, runtime
+ * mode) left no route though the machine has one. Machine health reads `no_eligible_account` and
+ * `usage_limited` from this ledger to report that Auto has no account to run on, so a rename must
+ * change its reader too.
+ */
+export type AutoQuotaRefusal =
+  | "constrained"
+  | "recovery_known"
+  | "usage_limited"
+  | "no_eligible_account";
+
 export const recordQuotaShadow = Effect.fn("AutoQuotaShadow.record")(function* (input: {
   readonly requestId: string;
   readonly retryOfRunId?: RunId;
@@ -34,6 +46,7 @@ export const recordQuotaShadow = Effect.fn("AutoQuotaShadow.record")(function* (
   readonly requestedAtMs: number;
   readonly fundingEvidence: "known" | "unknown";
   readonly exclusions?: readonly AutoRouteExclusion[];
+  readonly refusal?: AutoQuotaRefusal;
   readonly requestedRounds?: number;
 }) {
   // The run keeps its accepted pre-send replacements. Each fresh demand enters the trial once.
@@ -42,7 +55,7 @@ export const recordQuotaShadow = Effect.fn("AutoQuotaShadow.record")(function* (
   const decision = input.proposed;
   yield* sql`INSERT INTO auto_quota_shadow
     (request_key,project_key,work_class,mode,observed_ms,requested_ms,event_cursor,actual_route,proposed_route,
-     rotation_route,reason,inventory,reset_ms,requested_rounds,funding_evidence,exclusions_json)
+     rotation_route,reason,inventory,reset_ms,requested_rounds,funding_evidence,exclusions_json,refusal)
     VALUES (${quotaEvidenceKey("request", input.requestId)}, ${quotaEvidenceKey("project", input.projectId)},
       ${input.workClass}, 'canary', ${input.atMs}, ${input.requestedAtMs},
       (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),
@@ -50,6 +63,7 @@ export const recordQuotaShadow = Effect.fn("AutoQuotaShadow.record")(function* (
       ${quotaRouteKey(input.rotation)}, ${decision?.reason ?? null},
       ${decision?.inventory ?? null}, ${decision?.resetsAt ? Date.parse(decision.resetsAt) : null},
       ${input.requestedRounds ?? null}, ${input.fundingEvidence},
-      ${input.exclusions === undefined ? null : encodeExclusions(input.exclusions)})
+      ${input.exclusions === undefined ? null : encodeExclusions(input.exclusions)},
+      ${input.refusal ?? null})
     ON CONFLICT(request_key) DO NOTHING`;
 });

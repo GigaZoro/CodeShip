@@ -43,6 +43,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { usageHistoryForRoutingMs } from "./AutoQuotaHistory.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { providerLoginExpiry } from "@t3tools/shared/providerLoginExpiry";
 import {
   acceptedOptionSelections,
   modelPicksEqual,
@@ -680,6 +681,11 @@ export function autoDiagnosticModel(provider: ServerProvider, model: string | nu
     : null;
 }
 
+/** Whether a person must sign in to this account again before it can take a turn. */
+export const isSignedOut = (provider: ServerProvider, nowMs: number) =>
+  provider.auth.status === "unauthenticated" ||
+  providerLoginExpiry(provider.auth.loginExpiresAt, nowMs)?.state === "expired";
+
 /** Checks a proposed automatic pick before ranking it or waiting for its usage to reset. */
 export function automaticAccountEligibility(
   provider: ServerProvider,
@@ -688,10 +694,7 @@ export function automaticAccountEligibility(
     Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
 ) {
   const model = runnableModel(provider, input);
-  if (
-    model === null ||
-    (provider.auth.loginExpiresAt && Date.parse(provider.auth.loginExpiresAt) <= input.nowMs)
-  )
+  if (model === null || isSignedOut(provider, input.nowMs))
     return { kind: "account_unavailable" } as const;
   if (isCodexCloudAccount(provider)) return { kind: "metered" } as const;
   const { funding } = autoFundingEvidence(provider, model, input);
@@ -790,6 +793,11 @@ export interface AutoQuotaCandidateRequest {
   readonly retrying?: boolean;
   readonly cachedOnly?: boolean;
   readonly background?: boolean;
+  /**
+   * Judges the accounts themselves, apart from the requesting project's choice of them. It follows
+   * a refused request, so it reuses a reading from the last minute and reads the rest.
+   */
+  readonly machineWide?: boolean;
 }
 
 export interface AutoQuotaCandidateContext extends AccountRoutingContext {
@@ -3058,7 +3066,8 @@ export const layer = Layer.effect(
           ),
       ),
       quotaCandidateContext: Effect.fn("AccountRouting.quotaCandidateContext")(function* (input) {
-        const settings = yield* serverSettings.getSettings;
+        const stored = yield* serverSettings.getSettings;
+        const settings = input.machineWide ? { ...stored, projectSettingsOverrides: {} } : stored;
         const targets = input.seats.flatMap((seat) => {
           if (seat.targets) return Array.from(seat.targets);
           const pin = settings.delegatedTaskModelSelections[seat.role ?? "general"];
@@ -3152,11 +3161,19 @@ export const layer = Layer.effect(
             rows,
             (provider) =>
               local(provider)
-                ? read({
-                    provider,
-                    cwd,
-                    cachedOnly: cachedOnly && provider.instanceId !== refresh,
-                  }).pipe(
+                ? (cachedOnly || !input.machineWide
+                    ? read({
+                        provider,
+                        cwd,
+                        cachedOnly: cachedOnly && provider.instanceId !== refresh,
+                      })
+                    : read({ provider, cwd, cachedOnly: true }).pipe(
+                        Effect.filterOrElse(
+                          (models) => models !== null,
+                          () => read({ provider, cwd, cachedOnly: false }),
+                        ),
+                      )
+                  ).pipe(
                     Effect.map((models) => {
                       if (models === undefined) return provider;
                       if (models === null || models.some((model) => model.funding === "unknown"))
@@ -3232,13 +3249,18 @@ export const layer = Layer.effect(
             model: null,
             reason: paid ? "metered" : "not_eligible",
             fundingSource: paid ? "snapshot" : "none",
+            ...(configured(provider) && isSignedOut(provider, started)
+              ? { accountIssue: "signed_out" as const }
+              : {}),
           });
         }
         const candidates = kept.map(catalog);
         const proofs = new Map<ProviderInstanceId, Map<string, ServerProviderFunding>>();
-        const verify = input.cachedOnly
-          ? providerRegistry.observedWorkspaceFunding
-          : providerRegistry.fundingForWorkspace;
+        const reuse =
+          input.cachedOnly || input.machineWide
+            ? providerRegistry.observedWorkspaceFunding
+            : undefined;
+        const probe = input.cachedOnly ? undefined : providerRegistry.fundingForWorkspace;
         const cwd = input.cwd;
         const readAdmission = Effect.fn("AccountRouting.readAutoAdmission")(function* () {
           const now = yield* DateTime.now;
@@ -3251,7 +3273,7 @@ export const layer = Layer.effect(
           };
         });
         if (
-          verify &&
+          (reuse || probe) &&
           cwd &&
           candidates.some(({ provider }) => provider.auth.fundingScope === "workspace")
         ) {
@@ -3288,13 +3310,17 @@ export const layer = Layer.effect(
                 ) {
                   const cached = byModel.get(model);
                   if (cached) return cached;
-                  const funding = yield* verify({ provider, model, cwd });
+                  const reused = reuse ? yield* reuse({ provider, model, cwd }) : undefined;
+                  const probed = reused === undefined && probe !== undefined;
+                  const funding = probed
+                    ? yield* probe({ provider, model, cwd })
+                    : (reused ?? "unknown");
                   byModel.set(model, funding);
                   yield* Effect.annotateCurrentSpan({
                     "provider.instance_id": provider.instanceId,
                     "provider.model": autoDiagnosticModel(provider, model) ?? "",
                     "funding.verdict": funding,
-                    "funding.source": input.cachedOnly ? "workspace_cache" : "workspace_probe",
+                    "funding.source": probed ? "workspace_probe" : "workspace_cache",
                   });
                   return funding;
                 });

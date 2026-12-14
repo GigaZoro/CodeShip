@@ -39,7 +39,7 @@ import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import * as AutoQuotaRoutingModule from "../orchestration-v2/AutoQuotaRouting.ts";
 import { quotaEvidenceKey } from "../orchestration-v2/AutoQuotaShadow.ts";
 import { codexWorkspaceFunding } from "../provider/CodexProvider.ts";
-import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
+import { AutoQuotaRouting, type AutoRefusalRecord } from "../orchestration-v2/AutoQuotaRouting.ts";
 import { OrchestratorAutoRouteUnavailableError } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -1246,6 +1246,104 @@ it.effect(
           runCount: 1,
           lastRunScheduledFor: "2026-11-10T12:02:00.000Z",
         });
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  { branch: "usage limit", vendorExcluded: false },
+  { branch: "vendor exclusion", vendorExcluded: true },
+])(
+  "records Auto's refusal of an occurrence a skip loses, not of one that waits for room ($branch)",
+  ({ vendorExcluded }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const until = "2026-11-10T17:00:00.000Z";
+      const codex = ProviderDriverKind.make("codex");
+      const recorded = yield* Ref.make<ReadonlyArray<string>>([]);
+      const refusal: AutoRefusalRecord = {
+        projectId: "project-run-history",
+        workClass: "scheduled",
+        proposed: null,
+        rotation: null,
+        atMs: Date.parse("2026-11-10T12:01:00.000Z"),
+        requestedAtMs: Date.parse("2026-11-10T12:01:00.000Z"),
+        fundingEvidence: "known",
+        refusal: "recovery_known",
+      };
+      const layer = runHistoryLayer(
+        () => Effect.die("A usage-limited Auto occurrence must not start."),
+        Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+            streamChanges: Stream.empty,
+          }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            scheduledRunBlock: () => Effect.succeed(null),
+          }),
+          Layer.mock(AutoQuotaRouting)({
+            availability: (input) =>
+              Effect.succeed(
+                vendorExcluded
+                  ? {
+                      kind: "unknown" as const,
+                      exclusions: [],
+                      ...(input.keepRefusal ? { refusal } : {}),
+                    }
+                  : {
+                      kind: "measured" as const,
+                      selection: {
+                        instanceId: ProviderInstanceId.make("codex_main"),
+                        model: "main",
+                      },
+                      driver: codex,
+                      atMs: Date.parse(until),
+                      ...(input.keepRefusal ? { refusal } : {}),
+                    },
+              ),
+            recordRefusal: (_refusal, requestKey) =>
+              Ref.update(recorded, (keys) => [...keys, requestKey]),
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const auto = {
+          modelSelection: { instanceId: "carrier", model: "placeholder", quotaAwareAuto: true },
+          ...(vendorExcluded
+            ? { routingConstraints: { excludeVendorFamily: "anthropic" as const } }
+            : {}),
+        };
+        const { task: every } = yield* service.upsert(
+          yield* historyTask("Every minute", {
+            schedule: { type: "interval", everyMs: 60_000 },
+            ...auto,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: once } = yield* service.upsert(
+          yield* historyTask("Once", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            ...auto,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const byId = (tasks: ReadonlyArray<ScheduledTask>, id: string) =>
+          tasks.find((entry) => entry.id === id);
+        const skipped = yield* service.subscribeList().pipe(
+          Stream.filter(
+            ({ tasks }) =>
+              byId(tasks, every.id)?.nextRunAt !== every.nextRunAt &&
+              byId(tasks, once.id)?.nextRunAt === (vendorExcluded ? null : until),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("65 seconds");
+        yield* Fiber.join(skipped);
+
+        // The one-time occurrence is readmitted once room returns, and `select` records it then.
+        expect(yield* Ref.get(recorded)).toEqual([`scheduled-skip:${every.id}:${every.nextRunAt}`]);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

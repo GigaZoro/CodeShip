@@ -97,7 +97,10 @@ machine still work.
 Once a recent turn on that token reports that paid extra usage is disabled (or capped at `$0`),
 Auto can select it without needing a browser sign-in. Before that first turn, or whenever extra
 usage is enabled, Auto skips the token until confirmed or switched to a regular Claude sign-in
-with extra usage disabled.
+with extra usage disabled. Auto never starts that first turn itself. First check in that
+Claude account's settings that extra usage is disabled or capped at `$0`, since the first turn
+runs before anything has confirmed it; then start one chat on the token's account with a chosen
+model, not Auto.
 
 Choose **Use regular sign-in instead** and complete the browser sign-in to remove the
 saved token and its secret. If sign-in fails or is cancelled, the existing token stays in

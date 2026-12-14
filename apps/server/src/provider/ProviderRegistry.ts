@@ -14,6 +14,7 @@ import {
   type ServerProvider,
   type ServerProviderUpdateState,
 } from "@t3tools/contracts/server";
+import type { ServerProviderFunding } from "@t3tools/contracts/model";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -89,8 +90,10 @@ export class ProviderRegistry extends Context.Service<
       provider: ServerProvider,
     ) => Effect.Effect<boolean | undefined>;
     readonly fundingForWorkspace?: NonNullable<ProviderInstance["fundingForWorkspace"]>;
-    /** Shadow comparisons can reuse a recent verdict on this exact snapshot without launching a probe. */
-    readonly observedWorkspaceFunding?: NonNullable<ProviderInstance["fundingForWorkspace"]>;
+    /** A verdict read within the last minute on this exact snapshot; undefined when none was. */
+    readonly observedWorkspaceFunding?: (
+      input: Parameters<NonNullable<ProviderInstance["fundingForWorkspace"]>>[0],
+    ) => Effect.Effect<ServerProviderFunding | undefined>;
 
     readonly refresh: (
       provider?: ProviderDriverKind,
@@ -2110,14 +2113,14 @@ export const layer = Layer.effect(
               { ...provider, payPerUse: undefined },
             ))
         )
-          return "unknown";
+          return undefined;
         const reading = workspaceReadings
           .get(current)
           ?.find((row) => row.cwd === cwd && row.model === model);
         const age = reading && DateTime.toEpochMillis(yield* DateTime.now) - reading.observedAt;
         return reading && age !== undefined && age >= 0 && age <= 60_000
           ? reading.funding
-          : "unknown";
+          : undefined;
       }),
       observeAutoStartAccount: Effect.fn("ProviderRegistry.observeAutoStartAccount")(
         function* (id) {

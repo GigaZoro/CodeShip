@@ -201,6 +201,39 @@ it.effect("explains unverified managed Codex and Claude token logins even with q
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect("names a lapsed or signed-out login and asks for a new sign-in", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const [lapsed, signedOut, ready] = providers;
+    const accounts: ServerProvider[] = [
+      { ...lapsed!, auth: { ...lapsed!.auth, loginExpiresAt: time(-1) } },
+      { ...signedOut!, auth: { status: "unauthenticated" } },
+      ready!,
+    ];
+
+    const result = yield* chooseQuotaDestination(
+      { ...context, providers: accounts },
+      "interactive",
+    );
+
+    expect(result.exclusions).toEqual([
+      expect.objectContaining({
+        instanceId: "a",
+        reason: "not_eligible",
+        accountIssue: "signed_out",
+      }),
+      expect.objectContaining({
+        instanceId: "b",
+        reason: "not_eligible",
+        accountIssue: "signed_out",
+      }),
+    ]);
+    expect(describeAutoRouteExclusions(result.exclusions)).toContain(
+      "A signed-out account needs a new sign-in",
+    );
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect("preserves the actual observed time within the Auto clock skew allowance", () =>
   Effect.gen(function* () {
     yield* runMigrations();
