@@ -28,7 +28,16 @@ describe("removeInheritedClaudeSession", () => {
       CLAUDE_CODE_EXECPATH: "/home/user/.local/share/claude/versions/2.1.346",
       CLAUDE_EFFORT: "xhigh",
       CLAUDE_AGENT_SDK_VERSION: "0.3.321",
+      AI_AGENT: "claude-code_2-1-346_agent",
     };
+
+    removeInheritedClaudeSession(environment);
+
+    expect(environment).toEqual({});
+  });
+
+  it("drops the IDE link a VS Code terminal gives the commands run in it", () => {
+    const environment: NodeJS.ProcessEnv = { CLAUDE_CODE_SSE_PORT: "51234" };
 
     removeInheritedClaudeSession(environment);
 

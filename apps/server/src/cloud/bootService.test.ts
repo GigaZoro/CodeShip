@@ -58,6 +58,13 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
+const packageRedirect = vi.hoisted(() => ({
+  current: undefined as { readonly packageFamilyName: string; readonly folder: string } | undefined,
+}));
+vi.mock("@t3tools/shared/windowsPackageVirtualization", () => ({
+  detectWindowsPackageVirtualization: () => packageRedirect.current,
+}));
+
 const SCHTASKS = "D:\\WinNT\\System32\\schtasks.exe";
 
 const windowsTaskOptions = {
@@ -1639,6 +1646,31 @@ process.disconnect();
 });
 
 it.layer(NodeServices.layer)("Task Scheduler boot service", (it) => {
+  it.effect("refuses to write the task inside another Windows app's AppData redirection", () =>
+    Effect.gen(function* () {
+      const { service, fs, commands } = yield* makeHarness("win32");
+      const { unitPath } = yield* service.status;
+      packageRedirect.current = {
+        packageFamilyName: "Claude_pzs8sxrjxfjjc",
+        folder: "C:\\Users\\theo\\AppData",
+      };
+
+      const error = yield* service
+        .install()
+        .pipe(
+          Effect.flip,
+          Effect.ensuring(Effect.sync(() => (packageRedirect.current = undefined))),
+        );
+
+      expect(error).toMatchObject({
+        _tag: "WindowsPackageVirtualizationError",
+        packageFamilyName: "Claude_pzs8sxrjxfjjc",
+      });
+      expect(yield* fs.exists(unitPath)).toBe(false);
+      expect(commands.some((command) => command.includes("/Create"))).toBe(false);
+    }),
+  );
+
   it.effect("installs, reports a stopped launcher, and uninstalls on Windows", () =>
     Effect.gen(function* () {
       const { service, fs, statePath, commands, control, runtime } = yield* makeHarness("win32");

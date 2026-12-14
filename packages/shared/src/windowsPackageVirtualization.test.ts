@@ -42,14 +42,20 @@ describe("findWindowsPackageVirtualization", () => {
     expect(findWindowsPackageVirtualization(probe(identities))).toBeUndefined();
   });
 
-  it("names the package whose LocalCache AppData opens into", () => {
-    const identities = { [`${HOME}\\AppData`]: CLAUDE_CACHE, ...caches(PACKAGES) };
+  it.each([
+    { name: "unset", environment: {} },
+    { name: "empty", environment: { LOCALAPPDATA: "" } },
+  ])(
+    "names the package whose LocalCache AppData opens into, LOCALAPPDATA $name",
+    ({ environment }) => {
+      const identities = { [`${HOME}\\AppData`]: CLAUDE_CACHE, ...caches(PACKAGES) };
 
-    expect(findWindowsPackageVirtualization(probe(identities))).toEqual({
-      packageFamilyName: CLAUDE,
-      folder: `${HOME}\\AppData`,
-    });
-  });
+      expect(findWindowsPackageVirtualization(probe(identities, environment))).toEqual({
+        packageFamilyName: CLAUDE,
+        folder: `${HOME}\\AppData`,
+      });
+    },
+  );
 
   it("looks for packages under a relocated LOCALAPPDATA", () => {
     const packages = "D:\\Profiles\\Admin\\Local\\Packages";

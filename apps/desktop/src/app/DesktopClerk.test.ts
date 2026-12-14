@@ -17,17 +17,28 @@ afterAll(() => {
   NodeFS.rmSync(clerkStateDir, { recursive: true, force: true });
 });
 
-const { createClerkBridgeMock, requestSingleInstanceLockMock, storageAdapter, storageMock } =
-  vi.hoisted(() => ({
-    createClerkBridgeMock: vi.fn(),
-    requestSingleInstanceLockMock: vi.fn(() => true),
-    storageAdapter: {
-      getItem: vi.fn(),
-      setItem: vi.fn(),
-      removeItem: vi.fn(),
-    },
-    storageMock: vi.fn(),
-  }));
+const {
+  createClerkBridgeMock,
+  requestSingleInstanceLockMock,
+  storageAdapter,
+  storageMock,
+  packageRedirect,
+} = vi.hoisted(() => ({
+  createClerkBridgeMock: vi.fn(),
+  requestSingleInstanceLockMock: vi.fn(() => true),
+  storageAdapter: {
+    getItem: vi.fn(),
+    setItem: vi.fn(),
+    removeItem: vi.fn(),
+  },
+  storageMock: vi.fn(),
+  packageRedirect: {
+    current: undefined as
+      | { readonly packageFamilyName: string; readonly folder: string }
+      | undefined,
+    errorBoxes: [] as Array<readonly [title: string, content: string]>,
+  },
+}));
 
 vi.mock("@clerk/electron", () => ({
   createClerkBridge: createClerkBridgeMock,
@@ -36,9 +47,14 @@ vi.mock("@clerk/electron", () => ({
 vi.mock("@clerk/electron/storage", () => ({
   storage: storageMock,
 }));
+
+vi.mock("@t3tools/shared/windowsPackageVirtualization", () => ({
+  detectWindowsPackageVirtualization: () => packageRedirect.current,
+}));
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as ElectronApp from "../electron/ElectronApp.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
@@ -73,6 +89,7 @@ const layerDesktopClerk = (
     isPackaged: !isDevelopment,
     appRoot: "/tmp/app",
     appDataDirectory: "/tmp/app-data",
+    homeDirectory: "/tmp/home",
     platform,
   } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]);
 
@@ -88,6 +105,10 @@ const layerDesktopClerk = (
     quit: Effect.sync(() => {
       events.push("quit");
     }),
+    exit: (code: number) =>
+      Effect.sync(() => {
+        events.push(`exit:${code}`);
+      }),
     on: (name: string, listener: (...args: unknown[]) => void) =>
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -108,19 +129,29 @@ const layerDesktopClerk = (
         Layer.succeed(DesktopEnvironment.DesktopEnvironment, environment),
         Layer.succeed(ElectronApp.ElectronApp, electronApp),
         Layer.succeed(ElectronShell.ElectronShell, shell),
+        Layer.succeed(ElectronDialog.ElectronDialog, {
+          showErrorBox: (title: string, content: string) =>
+            Effect.sync(() => {
+              events.push("showErrorBox");
+              packageRedirect.errorBoxes.push([title, content]);
+            }),
+        } as unknown as ElectronDialog.ElectronDialog["Service"]),
         fileSystemLayer,
       ),
     ),
   );
 };
 
-describe("DesktopClerk", () => {
-  beforeEach(() => {
-    createClerkBridgeMock.mockReset();
-    requestSingleInstanceLockMock.mockReset().mockReturnValue(true);
-    storageMock.mockReset();
-  });
+// Every test, inside the describe or not, starts without another test's queued answers.
+beforeEach(() => {
+  createClerkBridgeMock.mockReset();
+  requestSingleInstanceLockMock.mockReset().mockReturnValue(true);
+  storageMock.mockReset();
+  packageRedirect.current = undefined;
+  packageRedirect.errorBoxes.length = 0;
+});
 
+describe("DesktopClerk", () => {
   it.each([
     {
       name: "packaged macOS",
@@ -342,6 +373,41 @@ describe("DesktopClerk", () => {
         assert.equal(createClerkBridgeMock.mock.calls.length, 0);
         assert.equal(storageMock.mock.calls.length, 0);
       }),
+  );
+
+  it.effect.each([
+    { name: "refuses the first launch", primary: true, after: ["showErrorBox", "exit:1"] },
+    { name: "hands a second launch to the running app", primary: false, after: ["quit"] },
+  ])("inside another Windows app's AppData redirection, $name", ({ primary, after }) =>
+    Effect.gen(function* () {
+      requestSingleInstanceLockMock.mockReturnValueOnce(primary);
+      createClerkBridgeMock.mockReturnValue({ cleanup: vi.fn(), isPrimaryInstance: true });
+      packageRedirect.current = {
+        packageFamilyName: "Claude_pzs8sxrjxfjjc",
+        folder: "C:\\Users\\Admin\\AppData",
+      };
+      const events: string[] = [];
+
+      const exit = yield* Effect.exit(
+        Effect.scoped(Layer.build(layerDesktopClerk(false, events, "win32"))),
+      );
+
+      assert.isTrue(Exit.hasInterrupts(exit));
+      assert.deepEqual(events, [
+        "setPath:userData:/tmp/app-data/t3code-v2",
+        "requestSingleInstanceLock",
+        ...after,
+      ]);
+      assert.equal(createClerkBridgeMock.mock.calls.length, 0);
+      assert.deepEqual(
+        packageRedirect.errorBoxes.map(([, content]) =>
+          content.includes(
+            "Windows redirects C:\\Users\\Admin\\AppData into the private storage of the app Claude_pzs8sxrjxfjjc",
+          ),
+        ),
+        primary ? [true] : [],
+      );
+    }),
   );
 });
 

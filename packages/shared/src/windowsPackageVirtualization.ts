@@ -31,7 +31,7 @@ export function findWindowsPackageVirtualization(
   const identity = probe.identity(appData);
   if (identity === undefined) return undefined;
   // The redirection leaves package folders alone, so each real `LocalCache` stays reachable.
-  const packages = join(probe.environment.LOCALAPPDATA ?? join(appData, "Local"), "Packages");
+  const packages = join(probe.environment.LOCALAPPDATA || join(appData, "Local"), "Packages");
   for (const packageFamilyName of probe.list(packages)) {
     if (probe.identity(join(packages, packageFamilyName, "LocalCache")) === identity) {
       return { packageFamilyName, folder: appData };

@@ -18,7 +18,9 @@ import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
 import { readPairingAppLink } from "@t3tools/shared/remote";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
+import { detectWindowsPackageVirtualization } from "@t3tools/shared/windowsPackageVirtualization";
 import * as ElectronApp from "../electron/ElectronApp.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
@@ -108,6 +110,29 @@ function createDesktopClerkBridge(
   });
 }
 
+// A packaged Windows app such as Claude Desktop passes its AppData redirection to what it starts,
+// which would put this profile, and what its agents write under AppData, in that app's storage.
+const refuseWindowsPackageVirtualization = Effect.fnUntraced(function* (
+  homeDirectory: string,
+  electronApp: ElectronApp.ElectronApp["Service"],
+) {
+  const redirected = detectWindowsPackageVirtualization({
+    environment: yield* HostProcess.Environment,
+    homeDirectory,
+  });
+  if (redirected === undefined) return;
+  const dialog = yield* ElectronDialog.ElectronDialog;
+  yield* dialog.showErrorBox(
+    t("T3.CodeShip cannot start from this app"),
+    t(
+      "Windows redirects {folder} into the private storage of the app {packageName}, which started T3.CodeShip, so T3.CodeShip and its agents would read and write that app's copy of your settings. Start T3.CodeShip from the Start menu or its desktop shortcut.",
+      { folder: redirected.folder, packageName: redirected.packageFamilyName },
+    ),
+  );
+  yield* electronApp.exit(1);
+  return yield* Effect.interrupt;
+});
+
 /** @public */
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -122,6 +147,10 @@ export const make = Effect.gen(function* () {
   if (!(yield* electronApp.requestSingleInstanceLock)) {
     yield* electronApp.quit;
     return yield* Effect.interrupt;
+  }
+  // After the lock, so a second launch still hands its link to the running app.
+  if (environment.platform === "win32") {
+    yield* refuseWindowsPackageVirtualization(environment.homeDirectory, electronApp);
   }
   // Chromium opens these caches at the first event-loop turn, before ready.
   yield* DesktopUserData.clearStaleGpuCaches({

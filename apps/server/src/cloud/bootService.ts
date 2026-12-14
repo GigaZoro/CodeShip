@@ -18,6 +18,10 @@ import * as Schema from "effect/Schema";
 import { CLI_RELEASE_BASE_URL_ENV, matchesCliVersion } from "@t3tools/shared/cliRelease";
 
 import * as ProcessRunner from "../processRunner.ts";
+import {
+  type WindowsPackageVirtualizationError,
+  refuseWindowsPackageVirtualization,
+} from "../windowsPackageVirtualization.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 import {
@@ -765,6 +769,7 @@ export class BootServiceBaseDirUnsupportedError extends Schema.TaggedError<BootS
 }
 
 export type BootServiceError =
+  | WindowsPackageVirtualizationError
   | BootServiceUnsupportedError
   | BootServiceBaseDirUnsupportedError
   | BootServiceOtherBaseDirError
@@ -1291,6 +1296,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     readonly allowDowngrade?: boolean;
     readonly start?: boolean;
   }) {
+    // The task's definition under LOCALAPPDATA would land in the app's private copy.
+    yield* refuseWindowsPackageVirtualization(platform);
     let manager = yield* requireManager;
     if (manager.kind === "systemd" && systemdUnsafeValue(plan)) {
       return yield* new BootServiceBaseDirUnsupportedError({ baseDir: input.baseDir });

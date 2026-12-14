@@ -4,6 +4,7 @@
  * fully drawn screen that key is meant for: any other screen ends the run instead.
  */
 import type { ServerProviderResetKind } from "@t3tools/contracts/providerUsageLimits";
+import { removeInheritedClaudeSession } from "@t3tools/shared/inheritedClaudeSession";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import xtermHeadless from "@xterm/headless";
 import * as Clock from "effect/Clock";
@@ -51,17 +52,9 @@ const IDLE_FOOTERS = ["shift+tab to cycle", "? for shortcuts"];
 /** Claude's status line while a turn runs. */
 const TURN_RUNNING = "esc to interrupt";
 const RULE = /^─{20,}$/;
-/** Variables of the parent Claude session that would make the child behave as its subagent. */
-const PARENT_SESSION_VARIABLES = [
-  "CLAUDECODE",
-  "CLAUDE_CODE_ENTRYPOINT",
-  "CLAUDE_CODE_CHILD_SESSION",
-];
 /** Resets belong to the account's own login, so API keys, gateways and cloud routes stay out. */
-const isOtherSessionVariable = (name: string) =>
-  PARENT_SESSION_VARIABLES.includes(name) ||
-  name.startsWith("ANTHROPIC_") ||
-  name.startsWith("CLAUDE_CODE_USE_");
+const isOtherLoginVariable = (name: string) =>
+  name.startsWith("ANTHROPIC_") || name.startsWith("CLAUDE_CODE_USE_");
 
 const FAILURES = {
   signedOut: "Claude is signed out.",
@@ -265,8 +258,10 @@ const openSession = Effect.fn("ClaudeLimitResetTerminal.openSession")(function* 
   if (Option.isNone(pty)) return yield* fail("readFailed");
   const environment: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(options.environment)) {
-    if (!isOtherSessionVariable(name)) environment[name] = value;
+    if (!isOtherLoginVariable(name)) environment[name] = value;
   }
+  // A child of another Claude session would behave as its subagent.
+  removeInheritedClaudeSession(environment);
   // Claude prints dates in its own zone; in UTC they parse to the same instant on any host.
   environment.TZ = "UTC";
   const executable = yield* resolveClaudeSdkExecutablePath(

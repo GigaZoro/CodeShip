@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +18,7 @@ import * as CliError from "effect/cli/CliError";
 import { vi } from "vite-plus/test";
 
 import { cli } from "../binCli.ts";
+import { WindowsPackageVirtualizationError } from "../windowsPackageVirtualization.ts";
 
 const hooks = vi.hoisted(() => ({
   redirected: undefined as
@@ -32,7 +34,7 @@ vi.mock("../server.ts", () => {
   throw new Error("server import reached");
 });
 
-const isUserError = Schema.is(CliError.UserError);
+const isRefusal = Schema.is(WindowsPackageVirtualizationError);
 
 const runServe = (baseDir: string, platform: NodeJS.Platform) =>
   Command.runWith(cli, { version: "0.0.0" })(["serve", "--base-dir", baseDir]).pipe(
@@ -58,10 +60,19 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
 
         assert.isFalse(Exit.hasDies(exit));
         const error = Option.getOrUndefined(Exit.findErrorOption(exit));
-        assert.isTrue(isUserError(error));
+        assert.deepInclude(error, {
+          _tag: "WindowsPackageVirtualizationError",
+          packageFamilyName: "Claude_pzs8sxrjxfjjc",
+          folder: "C:\\Users\\Admin\\AppData",
+        });
         assert.match(
           String(error?.message),
           /Windows redirects C:\\Users\\Admin\\AppData into the private storage of the app Claude_pzs8sxrjxfjjc/,
+        );
+        // Printed as the CLI's answer rather than a crash.
+        assert.strictEqual(
+          isRefusal(error) ? error[CliError.userMessage] : undefined,
+          error?.message,
         );
         assert.isFalse(yield* fs.exists(baseDir));
       }),
@@ -86,7 +97,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
 
         const exit = yield* runServe(NodePath.join(root, "state"), platform);
 
-        assert.isTrue(Exit.hasDies(exit));
+        assert.isTrue(Exit.isFailure(exit));
+        assert.match(Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "", /server import reached/);
       }),
     );
   },
