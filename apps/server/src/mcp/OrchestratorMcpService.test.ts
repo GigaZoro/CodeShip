@@ -5281,117 +5281,119 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect.each([
-    { held: false, preparedBy: "the delegation" },
-    { held: true, preparedBy: "its memory admission" },
-  ] as const)(
-    "a delegated worktree child held=$held for memory is prepared by $preparedBy",
-    ({ held }) =>
-      Effect.gen(function* () {
-        const childRunId = RunId.make("run:mcp-delegate-held-child");
-        const prepared = yield* Ref.make<ReadonlyArray<string>>([]);
-        const task = {
-          id: taskId,
-          threadId: parentThreadId,
-          runId: parentRunId,
-          parentNodeId,
-          origin: "app_owned",
-          createdBy: "agent",
-          driver: ProviderDriverKind.make("codex"),
-          providerInstanceId: codexInstanceId,
-          providerThreadId: null,
-          childThreadId,
-          nativeTaskRef: null,
-          prompt: "Summarize the diff.",
-          title: null,
-          model: "gpt-5.4",
-          status: "running",
-          result: null,
-          startedAt: null,
-          completedAt: null,
-        };
-        const layerDependencies = Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          Layer.mock(ThreadManagementService.ThreadManagementService)({
-            getThreadEventSequence: () => Effect.succeed(0),
-            hasReceipt: () => Effect.succeed(false),
-            getThreadRecords: (threadId) =>
-              Effect.succeed(
-                threadId === parentThreadId ? parentProjection([task]) : childProjection,
-              ),
-            getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
-            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
-            assertProviderInstanceEnabled: () => Effect.void,
-            dispatch: () =>
-              Effect.succeed({
-                sequence: 2,
-                storedEvents: [
-                  {
-                    sequence: 1,
-                    commandId: null,
-                    event: { type: "subagent.updated", payload: task },
-                  },
-                  {
-                    sequence: 2,
-                    commandId: null,
-                    event: {
-                      type: "run.created",
-                      threadId: childThreadId,
-                      payload: {
-                        id: childRunId,
-                        workspacePreparation: { type: "root" },
-                        ...(held
-                          ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) } }
-                          : {}),
-                      },
+    { hold: "none", preparedBy: "the delegation" },
+    { hold: "memory", preparedBy: "its memory admission" },
+    { hold: "repo cap", preparedBy: "its repo-cap admission" },
+  ] as const)("a delegated worktree child held for $hold is prepared by $preparedBy", ({ hold }) =>
+    Effect.gen(function* () {
+      const childRunId = RunId.make("run:mcp-delegate-held-child");
+      const prepared = yield* Ref.make<ReadonlyArray<string>>([]);
+      const task = {
+        id: taskId,
+        threadId: parentThreadId,
+        runId: parentRunId,
+        parentNodeId,
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        providerThreadId: null,
+        childThreadId,
+        nativeTaskRef: null,
+        prompt: "Summarize the diff.",
+        title: null,
+        model: "gpt-5.4",
+        status: "running",
+        result: null,
+        startedAt: null,
+        completedAt: null,
+      };
+      const layerDependencies = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          hasReceipt: () => Effect.succeed(false),
+          getThreadRecords: (threadId) =>
+            Effect.succeed(
+              threadId === parentThreadId ? parentProjection([task]) : childProjection,
+            ),
+          getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          assertProviderInstanceEnabled: () => Effect.void,
+          dispatch: () =>
+            Effect.succeed({
+              sequence: 2,
+              storedEvents: [
+                {
+                  sequence: 1,
+                  commandId: null,
+                  event: { type: "subagent.updated", payload: task },
+                },
+                {
+                  sequence: 2,
+                  commandId: null,
+                  event: {
+                    type: "run.created",
+                    threadId: childThreadId,
+                    payload: {
+                      id: childRunId,
+                      workspacePreparation: { type: "root" },
+                      ...(hold === "memory"
+                        ? { memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) } }
+                        : {}),
+                      ...(hold === "repo cap"
+                        ? { status: "queued", queueHeld: true, queueHeldByRepoCap: true }
+                        : {}),
                     },
                   },
-                ],
-              } as never),
+                },
+              ],
+            } as never),
+        }),
+        providerRegistryLayer([
+          providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            model: "gpt-5.4",
           }),
-          providerRegistryLayer([
-            providerSnapshot({
-              instanceId: codexInstanceId,
-              driver: ProviderDriverKind.make("codex"),
-              model: "gpt-5.4",
-            }),
-          ]),
-          adapterRegistryLayer([codexInstanceId]),
-          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
-          Layer.mock(SecretRequests.SecretRequests)({}),
-          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-          ServerSettings.layerTest(),
-        );
-        const layerService = OrchestratorMcpService.layer.pipe(
-          Layer.provide(Layer.mock(CommandRunner.CommandRunner)({})),
-          Layer.provide(
-            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-              prepareRun: (input) => Ref.update(prepared, (runs) => [...runs, input.runId]),
-            }),
-          ),
-          Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
-        );
+        ]),
+        adapterRegistryLayer([codexInstanceId]),
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        ServerSettings.layerTest(),
+      );
+      const layerService = OrchestratorMcpService.layer.pipe(
+        Layer.provide(Layer.mock(CommandRunner.CommandRunner)({})),
+        Layer.provide(
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            prepareRun: (input) => Ref.update(prepared, (runs) => [...runs, input.runId]),
+          }),
+        ),
+        Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+      );
 
-        yield* Effect.gen(function* () {
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          yield* service.delegateTask(scope, {
-            task: "Summarize the diff.",
-            target: { driverKind: ProviderDriverKind.make("codex") },
-            mode: "async",
-            clientRequestId: `delegate-held-${held}`,
-          });
-        }).pipe(Effect.provide(layerService.pipe(Layer.provide(layerDependencies))));
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.delegateTask(scope, {
+          task: "Summarize the diff.",
+          target: { driverKind: ProviderDriverKind.make("codex") },
+          mode: "async",
+          clientRequestId: `delegate-held-${hold}`,
+        });
+      }).pipe(Effect.provide(layerService.pipe(Layer.provide(layerDependencies))));
 
-        assert.deepEqual(yield* Ref.get(prepared), held ? [] : [childRunId]);
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            MemoryAdmission.layerTest(held ? memoryShortage : null),
-            Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.succeed(false) }),
-          ),
+      assert.deepEqual(yield* Ref.get(prepared), hold === "none" ? [childRunId] : []);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          MemoryAdmission.layerTest(hold === "memory" ? memoryShortage : null),
+          Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.succeed(false) }),
         ),
       ),
+    ),
   );
 
   const spawnDependencies = (input: {
@@ -5549,6 +5551,90 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.equal(result.status, status);
         if (reason === undefined) assert.isUndefined(result.queuedReason);
         else assert.include(result.queuedReason, reason);
+      }),
+  );
+
+  it.effect.each([
+    { gate: "seats", held: true },
+    { gate: "main_red", held: false },
+  ] as const)(
+    "an agent's delegation at a full repository cap ($gate) is held for a slot: $held",
+    ({ gate, held }) =>
+      Effect.gen(function* () {
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        // The run the orchestrator makes of a held child: queued until the repo-cap queue admits it.
+        const childRun = {
+          id: RunId.make("run:mcp-repo-cap-child"),
+          threadId: childThreadId,
+          ordinal: 1,
+          status: "queued",
+          queueHeld: true,
+          queueHeldByRepoCap: true,
+          providerInstanceId: codexInstanceId,
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+          rootNodeId: NodeId.make("node:mcp-repo-cap-child-root"),
+          activeAttemptId: null,
+          startedAt: null,
+          completedAt: null,
+        };
+        const fullCap = RepoConcurrencyAdmission.layerTest(() =>
+          Effect.succeed({
+            allowed: false,
+            activeCount: 4,
+            requestedCount: 1,
+            limit: 4,
+            repoKey: "github.com/pingdotgg/t3code",
+            breakdown: [{ environmentId: "local", label: "local", count: 4 }],
+            ...(gate === "main_red" ? { gateFailure: "main_red" as const } : {}),
+          }),
+        );
+
+        const result = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service
+            .delegateTask(scope, {
+              task: "Fix the bug.",
+              role: "implementation",
+              target: { providerInstanceId: codexInstanceId },
+              mode: "async",
+              clientRequestId: `delegate-repo-cap-${gate}`,
+            })
+            .pipe(Effect.result);
+        }).pipe(
+          Effect.provide(
+            // Short memory too: the repo-cap queue starts the child, so it does not wait for both.
+            layerOrchestratorServiceWithGit({}, MemoryAdmission.layerTest(memoryShortage)).pipe(
+              Layer.provide(
+                Layer.merge(
+                  spawnDependencies({ tasks, dispatched, childRuns: [childRun] }),
+                  fullCap,
+                ),
+              ),
+            ),
+          ),
+        );
+
+        const commands = yield* Ref.get(dispatched);
+        if (!held) {
+          assert.equal(result._tag, "Failure");
+          if (result._tag === "Failure") {
+            assert.equal(result.failure.code, "repo_capacity_full");
+            assert.equal(result.failure.gateFailure, "main_red");
+          }
+          assert.deepEqual(commands, []);
+          return;
+        }
+        assert.equal(result._tag, "Success");
+        if (result._tag !== "Success") return;
+        assert.equal(result.success.status, "queued");
+        assert.include(result.success.queuedReason, "starts by itself when a slot frees");
+        const [command] = commands;
+        assert.equal(command?.type, "delegated_task.request");
+        if (command?.type !== "delegated_task.request") return;
+        assert.equal(command.holdForRepoCap, true);
+        assert.isUndefined(command.waitForMemory);
+        assert.isUndefined(command.repoCapBypass);
       }),
   );
 
@@ -14749,7 +14835,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
   );
 
   it.effect(
-    "delegateTask enforces the repo concurrency cap while honoring exemptions, read-only roles, retries, and remote forwarding",
+    "delegateTask holds implementation work at the repo concurrency cap while honoring exemptions, read-only roles, retries, and remote forwarding",
     () =>
       Effect.gen(function* () {
         const codexProvider: ServerProvider = {
@@ -14788,6 +14874,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly turnStartedBy?: "person" | "agent";
           readonly isolation?: "shared" | "worktree";
           readonly parentWorktreePath?: string;
+          /** Checks on main are red, so the full cap refuses rather than queues. */
+          readonly mainRed?: boolean;
         }) =>
           Effect.gen(function* () {
             const dispatchedLocally = yield* Ref.make(0);
@@ -14795,6 +14883,9 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               ReadonlyArray<ReadonlyArray<string> | undefined>
             >([]);
             const dispatchedBypasses = yield* Ref.make<ReadonlyArray<string | undefined>>([]);
+            const dispatchedHolds = yield* Ref.make<
+              ReadonlyArray<{ readonly holdForRepoCap?: true; readonly waitForMemory?: true }>
+            >([]);
             const checkedCheckouts: Array<string | null | undefined> = [];
             const parentRecords = (
               subagents: OrchestrationV2ThreadProjection["subagents"],
@@ -14855,6 +14946,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                     breakdown: [
                       { environmentId: "local", label: "local", count: input.activeCount },
                     ],
+                    ...(input.mainRed === true ? { gateFailure: "main_red" as const } : {}),
                   }),
                 ),
               ),
@@ -14886,6 +14978,21 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                         command.type === "delegated_task.request"
                           ? command.repoCapBypass
                           : undefined,
+                      ]),
+                    ),
+                    Effect.andThen(
+                      Ref.update(dispatchedHolds, (items) => [
+                        ...items,
+                        command.type !== "delegated_task.request"
+                          ? {}
+                          : {
+                              ...(command.holdForRepoCap === true
+                                ? { holdForRepoCap: true as const }
+                                : {}),
+                              ...(command.waitForMemory === true
+                                ? { waitForMemory: true as const }
+                                : {}),
+                            },
                       ]),
                     ),
                     Effect.andThen(
@@ -14990,6 +15097,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               localDispatches: yield* Ref.get(dispatchedLocally),
               dispatchedTags: yield* Ref.get(dispatchedTags),
               dispatchedBypasses: yield* Ref.get(dispatchedBypasses),
+              dispatchedHolds: yield* Ref.get(dispatchedHolds),
               remoteDelegations: yield* Ref.get(remoteDelegations),
               checkedCheckouts,
             };
@@ -15000,23 +15108,27 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(fourth.localDispatches, 1);
         assert.deepEqual(fourth.dispatchedTags, [undefined]);
 
-        // 4/4 active -> 5th ordinary implementation task is rejected before dispatch.
+        // 4/4 active -> 5th ordinary implementation task is sent held for a slot, not refused.
         const fifth = yield* runDelegate({ activeCount: 4 });
-        assert.equal(fifth.outcome._tag, "Failure");
-        if (fifth.outcome._tag === "Failure") {
-          assert.equal(fifth.outcome.failure.code, "repo_capacity_full");
+        assert.equal(fifth.localDispatches, 1);
+        assert.deepEqual(fifth.dispatchedBypasses, [undefined]);
+        assert.deepEqual(fifth.dispatchedHolds, [{ holdForRepoCap: true }]);
+        // Red checks on main do not clear when a slot frees, so that full cap still refuses.
+        const mainRed = yield* runDelegate({ activeCount: 4, mainRed: true });
+        assert.equal(mainRed.outcome._tag, "Failure");
+        if (mainRed.outcome._tag === "Failure") {
+          assert.equal(mainRed.outcome.failure.code, "repo_capacity_full");
+          assert.equal(mainRed.outcome.failure.gateFailure, "main_red");
         }
-        assert.equal(fifth.localDispatches, 0);
+        assert.equal(mainRed.localDispatches, 0);
 
-        // At 4/4 active: a person's own turn passes and records why; an agent's message does not.
+        // At 4/4 active: a person's own turn passes and records why; an agent's message waits.
         const personRequested = yield* runDelegate({ activeCount: 4, turnStartedBy: "person" });
         assert.deepEqual(personRequested.dispatchedBypasses, ["user_requested"]);
+        assert.deepEqual(personRequested.dispatchedHolds, [{}]);
         const agentRequested = yield* runDelegate({ activeCount: 4, turnStartedBy: "agent" });
-        assert.equal(agentRequested.outcome._tag, "Failure");
-        if (agentRequested.outcome._tag === "Failure") {
-          assert.equal(agentRequested.outcome.failure.code, "repo_capacity_full");
-        }
-        assert.equal(agentRequested.localDispatches, 0);
+        assert.deepEqual(agentRequested.dispatchedBypasses, [undefined]);
+        assert.deepEqual(agentRequested.dispatchedHolds, [{ holdForRepoCap: true }]);
         const exempted = yield* runDelegate({ activeCount: 4, capExemption: "incident" });
         assert.deepEqual(exempted.dispatchedBypasses, ["incident"]);
         const underCap = yield* runDelegate({ activeCount: 3, turnStartedBy: "person" });
@@ -15048,10 +15160,11 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(retry.localDispatches, 1);
 
         // Two concurrent delegate_task calls racing at 3/4 against live RepoConcurrencyAdmission:
-        // exactly 1 enters dispatch while the 2nd fails with repo_capacity_full.
+        // the 1st takes the last slot and the 2nd is sent held for one, never both admitted.
         const firstDispatchEntered = yield* Deferred.make<void>();
         const releaseFirstDispatch = yield* Deferred.make<void>();
         const concurrentDispatches = yield* Ref.make(0);
+        const raceHolds: Array<boolean> = [];
         const existingThreads = new Map<ThreadId, OrchestrationV2AppThread>(
           (["thread:live-1", "thread:live-2", "thread:live-3"] as const).map((id) => [
             ThreadId.make(id),
@@ -15112,8 +15225,11 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             getThreadRecords: () => Effect.succeed(parentProjection()),
             hasReceipt: () => Effect.succeed(false),
             getThreadShell: () => Effect.succeed(null),
-            dispatch: () =>
+            dispatch: (command) =>
               Effect.gen(function* () {
+                raceHolds.push(
+                  command.type === "delegated_task.request" && command.holdForRepoCap === true,
+                );
                 const count = yield* Ref.updateAndGet(concurrentDispatches, (n) => n + 1);
                 if (count === 1) {
                   yield* Deferred.succeed(firstDispatchEntered, undefined);
@@ -15146,16 +15262,13 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             .delegateTask(scope, { task: "Race 1", role: "implementation", isolation: "worktree" })
             .pipe(Effect.result, Effect.forkChild);
           yield* Deferred.await(firstDispatchEntered);
-          const second = yield* service
+          yield* service
             .delegateTask(scope, { task: "Race 2", role: "implementation", isolation: "worktree" })
             .pipe(Effect.result);
-          assert.equal(second._tag, "Failure");
-          if (second._tag === "Failure") {
-            assert.equal(second.failure.code, "repo_capacity_full");
-          }
           yield* Deferred.succeed(releaseFirstDispatch, undefined);
           yield* Fiber.join(first);
-          assert.equal(yield* Ref.get(concurrentDispatches), 1);
+          assert.equal(yield* Ref.get(concurrentDispatches), 2);
+          assert.deepEqual(raceHolds, [false, true]);
         }).pipe(Effect.provide(raceLayer));
 
         // At 4/4 active: broken_main and incident exemptions proceed and forward to RemoteDelegation.
@@ -15196,7 +15309,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           "this machine's seat admission ran for a child on a named machine",
         );
         assert.equal(remoteOrdinary.localDispatches, 0);
-        // The same delegation without a named machine, or naming this one, is still refused here.
+        // The same delegation without a named machine, or naming this one, waits here for a slot;
+        // the repo-cap queue that starts it does not also hold it for memory.
         for (const targetEnvironmentId of [undefined, localEnvId]) {
           const localOrdinary = yield* runDelegate({
             activeCount: 4,
@@ -15204,11 +15318,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             turnStartedBy: "agent",
             ...(targetEnvironmentId === undefined ? {} : { targetEnvironmentId }),
           });
-          assert.equal(localOrdinary.outcome._tag, "Failure");
-          if (localOrdinary.outcome._tag === "Failure") {
-            assert.equal(localOrdinary.outcome.failure.code, "repo_capacity_full");
-          }
-          assert.equal(localOrdinary.localDispatches, 0);
+          assert.deepEqual(localOrdinary.dispatchedHolds, [{ holdForRepoCap: true }]);
           assert.deepEqual(localOrdinary.remoteDelegations, []);
         }
 
@@ -15255,7 +15365,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
   );
 
   it.effect(
-    "createThreads enforces the repo cap across batches, scheduled task tools preserve capExemption, and role-tagged delegates stay excluded from repo capacity",
+    "createThreads holds a batch over the repo cap, scheduled task tools preserve capExemption, and role-tagged delegates stay excluded from repo capacity",
     () =>
       Effect.gen(function* () {
         const codexProvider: ServerProvider = {
@@ -15293,6 +15403,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         }) =>
           Effect.gen(function* () {
             const dispatched = yield* Ref.make(0);
+            const heldCreates: Array<boolean> = [];
             const requestedCounts: Array<number> = [];
             const exemptCounts: Array<number | undefined> = [];
             let receiptIndex = 0;
@@ -15339,8 +15450,16 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                     return (input.existingReceiptIndices ?? []).includes(index);
                   }),
                 assertProviderInstanceEnabled: () => Effect.void,
-                dispatch: () =>
+                dispatch: (command) =>
                   Ref.update(dispatched, (n) => n + 1).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() =>
+                        heldCreates.push(
+                          command.type === "thread.create" &&
+                            command.initialMessage?.holdForRepoCap === true,
+                        ),
+                      ),
+                    ),
                     Effect.andThen(
                       Effect.fail(
                         new OrchestratorProjectionError({
@@ -15381,12 +15500,14 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             return {
               outcome,
               dispatched: yield* Ref.get(dispatched),
+              heldCreates,
               requestedCounts,
               exemptCounts,
             };
           });
 
-        // 2/4 active + requesting 3 implementation threads -> rejected upfront with 0 dispatched.
+        // 2/4 active + requesting 3 implementation threads -> created held, for the repo-cap
+        // queue to start each as a slot frees.
         const overBatch = yield* runCreateThreads({
           activeCount: 2,
           threads: [
@@ -15395,11 +15516,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             { title: "Three", prompt: "Third" },
           ],
         });
-        assert.equal(overBatch.outcome._tag, "Failure");
-        if (overBatch.outcome._tag === "Failure") {
-          assert.equal(overBatch.outcome.failure.code, "repo_capacity_full");
-        }
-        assert.equal(overBatch.dispatched, 0);
+        assert.isTrue(overBatch.dispatched > 0);
+        assert.isTrue(overBatch.heldCreates.every((held) => held));
 
         // 2/4 active + requesting 2 implementation threads -> allowed through to dispatch.
         const fitsBatch = yield* runCreateThreads({
@@ -15410,6 +15528,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           ],
         });
         assert.isTrue(fitsBatch.dispatched > 0);
+        assert.isFalse(fitsBatch.heldCreates.some((held) => held));
 
         // 3/4 active + mixed batch (1 retry + 1 plan + 1 fresh implementation) -> requests only 1 slot.
         const mixedBatch = yield* runCreateThreads({

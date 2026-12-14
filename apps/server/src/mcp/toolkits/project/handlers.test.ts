@@ -331,7 +331,10 @@ const clientLaunchHarness = (input: {
                         id: RunId.make(`run:${launch.commandId}`),
                         userMessageId: launch.initialMessage.messageId,
                         modelSelection: launch.modelSelection,
-                        status: "running",
+                        // The orchestrator queues a message held for a repository slot.
+                        ...(launch.initialMessage.holdForRepoCap === true
+                          ? { status: "queued", queueHeld: true, queueHeldByRepoCap: true }
+                          : { status: "running" }),
                       },
                     ],
               messages:
@@ -2969,6 +2972,78 @@ it.effect(
       const answered = yield* launchFrom(personRoot, human, [], true);
       expect(answered.result).toMatchObject({ code: "repo_capacity_full" });
       expect(answered.launched).toHaveLength(0);
+    }),
+);
+
+it.effect(
+  "t3_thread_launch holds an agent's message at a full repo cap, and refuses a forwarded launch or red main",
+  () =>
+    Effect.gen(function* () {
+      const fullCap = (gateFailure?: "main_red") =>
+        RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
+          Effect.succeed({
+            allowed: false,
+            activeCount: 4,
+            requestedCount: requestedCount ?? 1,
+            limit: 4,
+            repoKey: "github.com/pingdotgg/t3code",
+            breakdown: [{ environmentId: "local" as const, label: "local", count: 4 }],
+            ...(gateFailure === undefined ? {} : { gateFailure }),
+          }),
+        );
+      const runLaunch = (options: {
+        readonly linked?: boolean;
+        readonly gateFailure?: "main_red";
+        readonly message?: string;
+      }) =>
+        Effect.gen(function* () {
+          const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+          const harness = clientLaunchHarness({
+            runtimeModeCeiling: "full-access",
+            launched,
+            ...(options.linked === true ? { client: { linked: true } } : {}),
+          });
+          const dependencies = Layer.mergeAll(harness.dependencies, fullCap(options.gateFailure));
+          const toolkit = yield* ProjectToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+                Layer.provide(dependencies),
+              ),
+            ),
+          );
+          const chunks = yield* toolkit
+            .handle("t3_thread_launch", {
+              projectId: harness.projectId,
+              title: "Queued work",
+              ...(options.message === undefined ? {} : { message: options.message }),
+            } as never)
+            .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+          return { result: chunks.at(-1)?.result, launched };
+        });
+
+      const held = yield* runLaunch({ message: "Fix the bug." });
+      expect(held.launched).toHaveLength(1);
+      expect(held.launched[0]?.initialMessage?.holdForRepoCap).toBe(true);
+      expect(held.launched[0]?.repoCapBypass).toBeUndefined();
+      expect(held.result).toMatchObject({ status: "queued" });
+      expect((held.result as { queuedReason?: string }).queuedReason).toContain(
+        "starts by itself when a slot frees",
+      );
+
+      // Another machine can place a launch it forwarded elsewhere, so this one refuses it.
+      const forwarded = yield* runLaunch({ linked: true, message: "Fix the bug." });
+      expect(forwarded.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(forwarded.launched).toHaveLength(0);
+
+      // A slot freeing does not repair main, so that cap refuses and names the exemption.
+      const redMain = yield* runLaunch({ gateFailure: "main_red", message: "Fix the bug." });
+      expect(redMain.result).toMatchObject({ code: "repo_capacity_full", gateFailure: "main_red" });
+      expect(redMain.launched).toHaveLength(0);
+
+      // A launch with no message has no run to hold.
+      const empty = yield* runLaunch({});
+      expect(empty.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(empty.launched).toHaveLength(0);
     }),
 );
 

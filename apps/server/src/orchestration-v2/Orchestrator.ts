@@ -14029,6 +14029,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
         ...(verdictSchema === undefined ? {} : { outputSchema: verdictSchema }),
+        ...(command.holdForRepoCap === true ? { holdForRepoCap: true } : {}),
       } satisfies Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
       // `mode: "wait"` children (`completionWake: "settled_only"`) block an already-running parent
       // turn, so they must run even while draining. `mode: "async"` children queue until drain clears,

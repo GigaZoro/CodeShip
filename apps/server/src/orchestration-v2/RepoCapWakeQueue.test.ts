@@ -240,6 +240,81 @@ it.effect("run.repo-cap-admit lifts the hold and starts the run; a second one is
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  { start: "at once", effectType: "provider-turn.start", workspace: undefined },
+  {
+    start: "after its worktree setup",
+    effectType: "workspace.prepare",
+    workspace: { type: "worktree", baseRef: "main" },
+  },
+] as const)(
+  "a task an agent delegates at the cap, to start $start, waits held until the queue admits it",
+  ({ effectType, workspace }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const name = `delegate-held-${effectType}`;
+      const parentThreadId = yield* createIdleThread(name);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:msg:${name}`),
+        threadId: parentThreadId,
+        messageId: MessageId.make(`message:${name}`),
+        text: "Work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+      });
+      const parentRun = (yield* runsOf(parentThreadId))[0]!;
+      const task = `Fix it ${effectType}`;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`command:delegate:${name}`),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+        holdForRepoCap: true,
+        ...(workspace === undefined ? {} : { workspaceStrategy: workspace }),
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const childThreadId = (yield* orchestrator.getThreadProjection(
+        parentThreadId,
+      )).subagents.find((candidate) => candidate.prompt === task)!.childThreadId!;
+      const [held] = yield* runsOf(childThreadId);
+      const starts = sql<{ readonly run_id: string }>`
+        SELECT json_extract(payload_json, '$.runId') AS run_id
+        FROM orchestration_v2_effect_outbox
+        WHERE effect_type = ${effectType}
+      `.pipe(Effect.map((rows) => rows.filter((row) => row.run_id === held?.id).length));
+      const whileHeld = {
+        status: held?.status,
+        queueHeldByRepoCap: held?.queueHeldByRepoCap,
+        starts: yield* starts,
+      };
+
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:repo-cap-admit:${name}`),
+        threadId: childThreadId,
+        runId: held!.id,
+      });
+      const admitted = (yield* runsOf(childThreadId)).find((run) => run.id === held?.id);
+
+      assert.deepEqual(whileHeld, { status: "queued", queueHeldByRepoCap: true, starts: 0 });
+      assert.notEqual(admitted?.status, "queued");
+      assert.isUndefined(admitted?.queueHeldByRepoCap);
+      assert.equal(yield* starts, 1);
+    }).pipe(Effect.provide(layerTest)),
+);
+
 /** An admission that has room for `slots.free` more starts, as a repository near its cap does. */
 const layerAdmission = (slots: { free: number }, attempts: Array<ThreadId | undefined>) =>
   RepoConcurrencyAdmission.layerTest({

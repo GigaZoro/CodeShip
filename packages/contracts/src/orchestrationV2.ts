@@ -5237,7 +5237,10 @@ type LaunchCommand =
       readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
     })
-  | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
+  | (Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }> & {
+      /** Server-only: the repository was at its cap, so the child's first run waits held for a slot. */
+      readonly holdForRepoCap?: true;
+    });
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
 type MetadataUpdateCommand = Extract<
   OrchestrationV2Command,
@@ -5320,6 +5323,8 @@ export type OrchestrationV2ServerCommand =
             readonly routingConstraints?: AutoRoutingConstraints;
             readonly autoRoute?: AutoRouteDecision;
             readonly degradedReason?: AutoRoutingDegradationReason;
+            /** The repository was at its cap, so the first run waits held for a slot. */
+            readonly holdForRepoCap?: true;
           })
         | undefined;
     })
