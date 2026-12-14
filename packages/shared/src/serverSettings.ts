@@ -312,8 +312,12 @@ const QUOTA_AUTO_TIERS: ReadonlyArray<readonly [AutoCapabilityTier, RegExp]> = [
   ["deep", /^(?:gpt-.*codex|gemini-.*(?:argon|pro))\b/i],
 ];
 
+// Antigravity's orchestrator models run several agents per turn, at many times one model's quota.
+const isMetaOrchestrator = (model: AutoProfileModel) =>
+  /(?:^|-)orchestrator(?:-|$)/i.test(model.nativeModelFamily ?? model.slug);
+
 export function quotaAwareAutoModelTier(model: AutoProfileModel): AutoCapabilityTier | null {
-  if (model.isCustom) return null;
+  if (model.isCustom || isMetaOrchestrator(model)) return null;
   const slug = (model.nativeModelFamily ?? model.slug).split("/").at(-1)!;
   const family = (antigravityModelFamily(slug) ?? slug).replace(/^openai\./i, "");
   if (CLAUDE_OPUS_FAMILY.test(family)) return "frontier";
@@ -372,7 +376,10 @@ function fallbackAutoProfiles(
 ): ModelSelection[] {
   const preference = (model: AutoProfileModel) => (model.isDefault ? 0 : model.isLegacy ? 2 : 1);
   return account.models
-    .filter((m) => acceptsModel(m.slug) && supportsNativeAutoOptions(m, required))
+    .filter(
+      (m) =>
+        !isMetaOrchestrator(m) && acceptsModel(m.slug) && supportsNativeAutoOptions(m, required),
+    )
     .sort((a, b) => preference(a) - preference(b))
     .map((m) => {
       const normalized =
@@ -404,7 +411,7 @@ function nativeAutoProfile(
   const requested = required.find((o) => profile.optionIds.includes(o.id));
   if (requested !== undefined && typeof requested.value !== "string") return null;
   const eligible = account.models.flatMap((model) => {
-    if (model.isCustom || !acceptsModel(model.slug)) return [];
+    if (model.isCustom || isMetaOrchestrator(model) || !acceptsModel(model.slug)) return [];
     const identity =
       account.driver === "antigravity"
         ? (antigravityModelFamily(model.slug) ?? model.nativeModelFamily)

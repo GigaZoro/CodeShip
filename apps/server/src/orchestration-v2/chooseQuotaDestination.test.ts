@@ -1253,6 +1253,61 @@ it.effect.each(Object.entries(familyByTier))(
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect("sends every requested tier on Antigravity to a single-agent model", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const thought = {
+      id: "thought_level",
+      label: "Thinking level",
+      type: "select" as const,
+      options: [{ id: "xhigh", label: "Extra high" }],
+    };
+    const account: ServerProvider = {
+      ...provider("antigravity"),
+      models: [
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator-argon",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+      ].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: { optionDescriptors: [thought] },
+      })),
+    };
+    const expected: Record<AutoCapabilityTier, string> = {
+      fast: "gemini-4-hydrogen",
+      standard: "gemini-4-carbon",
+      deep: "gemini-4-neon",
+      frontier: "gemini-4-neon",
+    };
+    const chosen: Partial<Record<AutoCapabilityTier, string>> = {};
+    for (const capabilityTier of AutoCapabilityTier.literals) {
+      const choice = yield* chooseQuotaDestination(
+        {
+          ...context,
+          providers: [account],
+          executableInstanceIds: new Set([account.instanceId]),
+          selections: [{ instanceId: account.instanceId, model: "gemini-4-neon" }],
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: { [account.instanceId]: { driver: account.driver, enabled: true } },
+          },
+        },
+        "delegated",
+        { routingConstraints: { capabilityTier } },
+      );
+      chosen[capabilityTier] =
+        choice.kind === "selected" ? choice.decision.selection.model : choice.kind;
+    }
+
+    expect(chosen).toEqual(expected);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect(
   "routes around an excluded vendor family and refuses when all families are excluded",
   () =>
