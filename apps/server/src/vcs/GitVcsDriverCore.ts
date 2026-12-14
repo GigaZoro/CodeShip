@@ -111,6 +111,7 @@ const WORKTREE_INDEX_REFRESH_WAIT = Duration.millis(WORKTREE_INDEX_REFRESH_TIMEO
 const WORKTREE_GIT_DIR_RESOLVE_TIMEOUT = Duration.seconds(5);
 const WORKTREE_REMOVE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const LANDED_COPY_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES = 49_000;
 const RANGE_COMMIT_SUMMARY_MAX_OUTPUT_BYTES = 19_000;
@@ -7844,22 +7845,98 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ])).trim();
         if (merged.stdout.trim().split("\n")[0] === baseTree) return 0;
       }
-      // Patch-ids ignore whitespace, so they also match a commit the base holds only reformatted.
-      // When the merge conflicts, cannot run or leaves part of HEAD out, they narrow the count
-      // but never clear it.
-      const byPatch = Number.parseInt(
-        (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.patchCount", cwd, [
+      // A later base commit that changed a landed commit's lines again makes the merge conflict,
+      // and part of HEAD may not have landed, so each commit looks for a copy of its own.
+      return (yield* countCommitsWithoutLandedCopy(cwd, base)) ?? bySha;
+    });
+
+  /**
+   * HEAD's commits since `base` that have no copy on the base's side, or null when the listing
+   * was cut. A rebase or cherry-pick keeps a commit's author, author date and changed lines but
+   * can shift its context, so patch-ids are taken without context and with whitespace, which can
+   * be the change itself. The author stamp keeps them from pairing the same lines changed elsewhere.
+   */
+  const countCommitsWithoutLandedCopy = Effect.fn("GitVcsDriver.countCommitsWithoutLandedCopy")(
+    function* (cwd: string, base: string) {
+      const listed = yield* executeGit(
+        "GitVcsDriver.countUnmergedCommits.authors",
+        cwd,
+        [
           "rev-list",
-          "--count",
-          "--cherry-pick",
-          "--right-only",
+          "--left-right",
+          "--no-commit-header",
+          "--date=raw",
+          "--format=%m%x00%H%x00%P%x00%an%x00%ae%x00%ad",
           "--end-of-options",
           `${base}...HEAD`,
-        ])).trim(),
-        10,
+        ],
+        { maxOutputBytes: LANDED_COPY_MAX_OUTPUT_BYTES, appendTruncationMarker: true },
       );
-      return Number.isFinite(byPatch) ? Math.min(bySha, Math.max(1, byPatch)) : bySha;
-    });
+      if (listed.stdoutTruncated) return null;
+      const records = listed.stdout.split("\n").flatMap((line) => {
+        const [mark, sha, parents, name, email, date] = line.split("\0");
+        if (sha === undefined || parents === undefined || date === undefined) return [];
+        // A merge has no single patch to pair.
+        const stamp = parents.includes(" ") ? null : `${name}\0${email}\0${date}`;
+        return [{ onHead: mark === ">", sha, stamp }];
+      });
+      const headCount = records.filter((record) => record.onHead).length;
+      const stampsOn = (onHead: boolean) =>
+        new Set(
+          records.flatMap((record) =>
+            record.onHead === onHead && record.stamp !== null ? [record.stamp] : [],
+          ),
+        );
+      const headStamps = stampsOn(true);
+      const baseStamps = stampsOn(false);
+      const candidates = records.filter(
+        (record) =>
+          record.stamp !== null && (record.onHead ? baseStamps : headStamps).has(record.stamp),
+      );
+      if (!candidates.some((record) => record.onHead)) return headCount;
+      const diffs = yield* executeGit(
+        "GitVcsDriver.countUnmergedCommits.diffs",
+        cwd,
+        ["diff-tree", "--stdin", "-r", "-p", "-U0", "--full-index"],
+        {
+          stdin: `${candidates.map((record) => record.sha).join("\n")}\n`,
+          maxOutputBytes: LANDED_COPY_MAX_OUTPUT_BYTES,
+          appendTruncationMarker: true,
+        },
+      );
+      if (diffs.stdoutTruncated) return headCount;
+      const ids = yield* executeGit(
+        "GitVcsDriver.countUnmergedCommits.patchIds",
+        cwd,
+        ["patch-id", "--verbatim"],
+        { stdin: diffs.stdout, allowNonZeroExit: true },
+      );
+      // A Git without --verbatim cannot tell a whitespace change apart, so nothing pairs.
+      if (ids.exitCode !== 0) return headCount;
+      const patchIds = new Map(
+        ids.stdout.split("\n").flatMap((line) => {
+          const [patchId, sha] = line.split(" ");
+          return patchId && sha ? [[sha, patchId] as const] : [];
+        }),
+      );
+      const keyed = candidates.flatMap(({ onHead, sha, stamp }) => {
+        const patchId = patchIds.get(sha);
+        return patchId === undefined ? [] : [{ onHead, key: `${stamp}\0${patchId}` }];
+      });
+      const unpairedCopies = new Map<string, number>();
+      for (const { onHead, key } of keyed) {
+        if (!onHead) unpairedCopies.set(key, (unpairedCopies.get(key) ?? 0) + 1);
+      }
+      let paired = 0;
+      for (const { onHead, key } of keyed) {
+        const copies = unpairedCopies.get(key) ?? 0;
+        if (!onHead || copies === 0) continue;
+        unpairedCopies.set(key, copies - 1);
+        paired += 1;
+      }
+      return headCount - paired;
+    },
+  );
 
   /**
    * The scratch refs under `under`. A listing past the output cap keeps its whole lines; the refs

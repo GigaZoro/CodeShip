@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -206,7 +206,7 @@ it.layer(layerTest)("Git repository status", (it) => {
       yield* git(cwd, ["switch", "feature"]);
       assert.equal(yield* driver.countUnmergedCommits({ cwd, baseRef: base }), 0);
 
-      // Patch-ids ignore whitespace, so they pair these two; in Python the indent is the change.
+      // Only the indent tells these two apart, and in Python the indent is the change.
       yield* commitFile("code.py", "def f():\n    return 2\n");
       yield* git(cwd, ["switch", base]);
       yield* commitFile("code.py", "def f():\n  return 2\n");
@@ -223,6 +223,102 @@ it.layer(layerTest)("Git repository status", (it) => {
       assert.equal(error.operation, "GitVcsDriver.countUnmergedCommits.base");
     }),
   );
+
+  describe("a commit landed on main by rebase that a later main commit changed again", () => {
+    // main and a feature branch off it, each with notes.txt: twenty lines numbered from 1.
+    const landingRepo = Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["branch", "-M", "main"]);
+      const commitNotes = (edits: Readonly<Record<number, string>>, ...commitArgs: string[]) =>
+        Effect.gen(function* () {
+          const lines = Array.from(
+            { length: 20 },
+            (_, index) => edits[index + 1] ?? `${index + 1}`,
+          );
+          yield* writeTextFile(cwd, "notes.txt", `${lines.join("\n")}\n`);
+          yield* git(cwd, ["add", "notes.txt"]);
+          yield* git(cwd, ["commit", "-m", "notes", ...commitArgs]);
+        });
+      yield* commitNotes({});
+      yield* git(cwd, ["switch", "-c", "feature"]);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const count = Effect.gen(function* () {
+        yield* git(cwd, ["switch", "feature"]);
+        return yield* driver.countUnmergedCommits({ cwd, baseRef: "main" });
+      });
+      return { cwd, commitNotes, count };
+    });
+
+    it.effect("counts as merged", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* writeTextFile(cwd, "other.txt", "other\n");
+        yield* git(cwd, ["add", "other.txt"]);
+        yield* git(cwd, ["commit", "-m", "other"]);
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* commitNotes({ 10: "later" });
+
+        assert.equal(yield* count, 0);
+      }),
+    );
+
+    it.effect("counts as merged when main had changed the lines around it first", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* git(cwd, ["switch", "main"]);
+        // Inside the commit's diff context, so the landed copy's context and patch-id differ.
+        yield* commitNotes({ 12: "main" });
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* commitNotes({ 10: "later", 12: "main" });
+
+        assert.equal(yield* count, 0);
+      }),
+    );
+
+    it.effect("still counts a commit main holds only with its whitespace changed", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "    indented" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        // Amending keeps the author and author date, so only the changed lines tell them apart.
+        yield* commitNotes({ 10: "  indented" }, "--amend");
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect("still counts the branch's commit that did not land", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* writeTextFile(cwd, "unlanded.txt", "unlanded\n");
+        yield* git(cwd, ["add", "unlanded.txt"]);
+        yield* git(cwd, ["commit", "-m", "unlanded"]);
+        yield* git(cwd, ["switch", "main"]);
+        yield* git(cwd, ["cherry-pick", "feature~1"]);
+        yield* commitNotes({ 10: "later" });
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect("still counts a commit whose lines another commit added elsewhere", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 1: "1\nshared" });
+        yield* git(cwd, ["switch", "main"]);
+        // Without context its changed lines match the branch's, but its author date does not.
+        yield* commitNotes({ 20: "20\nshared" }, "--date=2001-01-01T00:00:00Z");
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+  });
 
   it.effect("does not open a project folder laid out as a bare repository", () =>
     Effect.gen(function* () {
