@@ -111,6 +111,33 @@ const WORKTREE_INDEX_REFRESH_WAIT = Duration.millis(WORKTREE_INDEX_REFRESH_TIMEO
 const WORKTREE_GIT_DIR_RESOLVE_TIMEOUT = Duration.seconds(5);
 const WORKTREE_REMOVE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+// A branch with more first-parent commits than this is counted without a proof.
+const LANDING_BRANCH_MAX = 50;
+// Caps the merges one count runs; the commits not yet proven held stay counted.
+const LANDING_REPLAY_MAX = 50;
+// The newest base commits read for a landing besides those keeping a branch commit's author and date.
+const LANDING_SCAN_MAX = 200;
+const LANDING_LIST_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const LANDED_COUNT_CACHE_MAX = 256;
+const LANDING_VERDICT_CACHE_MAX = 4096;
+// Within the 10 seconds an idle worktree's poll allows; a slower proof leaves the commits counted.
+const LANDING_PROOF_TIMEOUT = Duration.seconds(5);
+const LANDING_COMMIT_FORMAT = "--format=%H%x00%T%x00%P%x00%ae%x00%at";
+// Replays read commits as stored: a graft or replace ref would change a commit's parent.
+const LANDING_REPLAY_ARGS = [
+  "--no-replace-objects",
+  "-c",
+  "core.useReplaceRefs=false",
+  "-c",
+  "core.autocrlf=false",
+  "-c",
+  "merge.renormalize=false",
+];
+const LANDING_REPLAY_IDENTITY = {
+  name: "T3 Code",
+  email: "t3code@localhost",
+  date: "1700000000 +0000",
+};
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES = 49_000;
 const RANGE_COMMIT_SUMMARY_MAX_OUTPUT_BYTES = 19_000;
@@ -307,6 +334,214 @@ interface ExecuteGitOptions {
   quoteGitLines?: boolean | undefined;
   pushes?: boolean | undefined;
 }
+
+interface LandingCommit {
+  readonly sha: string;
+  readonly tree: string;
+  readonly firstParent: string | undefined;
+  readonly isMerge: boolean;
+  /** Author email and date, which a rebase or cherry-pick keeps. */
+  readonly author: string;
+}
+
+/** Reads a `rev-list` listing in LANDING_COMMIT_FORMAT. */
+const parseLandingCommits = (stdout: string) =>
+  stdout.split("\n").flatMap((line): LandingCommit[] => {
+    const [sha, tree, parents, email, date] = line.split("\0");
+    if (!sha || !tree || parents === undefined || email === undefined || date === undefined) {
+      return [];
+    }
+    const parentList = parents === "" ? [] : parents.split(" ");
+    return [
+      {
+        sha,
+        tree,
+        firstParent: parentList[0],
+        isMerge: parentList.length > 1,
+        author: `${email}\0${date}`,
+      },
+    ];
+  });
+
+/**
+ * Splits `diff-tree --stdin --always -z --name-only` output into each commit's paths. Each commit
+ * id opens its paths; a path spelled exactly like the next commit's id would end them early.
+ */
+const parseCommitPaths = (stdout: string, commits: ReadonlyArray<LandingCommit>) => {
+  const paths = new Map<string, Array<string>>();
+  let current: Array<string> | undefined;
+  for (const token of stdout.split("\0")) {
+    if (token === "") continue;
+    if (token === commits[paths.size]?.sha) {
+      current = [];
+      paths.set(token, current);
+    } else {
+      current?.push(token);
+    }
+  }
+  return paths;
+};
+
+/**
+ * The first branch commit from `start` by which the commits from `start` have changed every one of
+ * `paths`, or undefined when no run from `start` does.
+ */
+const landingRunEnd = (
+  touchedBy: ReadonlyMap<string, ReadonlyArray<number>>,
+  start: number,
+  paths: ReadonlyArray<string>,
+) => {
+  let end = start;
+  for (const path of paths) {
+    const index = touchedBy.get(path)?.find((commit) => commit >= start);
+    if (index === undefined) return undefined;
+    end = Math.max(end, index);
+  }
+  return end;
+};
+
+interface LandingRepository {
+  /** The object directory a replay repository borrows. */
+  readonly objects: string;
+  readonly objectFormat: string;
+}
+
+/** A base commit that may hold branch commits. */
+interface Landing extends LandingCommit {
+  readonly firstParent: string;
+  /** Its place among the listed base commits, oldest first. */
+  readonly order: number;
+  readonly paths: ReadonlyArray<string>;
+  readonly parentTree: string;
+}
+
+type LandingVerdict = "held" | "not-held" | "unknown";
+
+type ReplayGit = (
+  operation: string,
+  args: ReadonlyArray<string>,
+  options?: { readonly stdin?: string },
+) => Effect.Effect<GitVcsDriver.ExecuteGitResult, GitCommandError>;
+
+/** Whether `landing` holds the branch's change from commit `fork` to commit `tip`. */
+type HoldsAt = (
+  fork: string,
+  tip: string,
+  landing: Landing,
+) => Effect.Effect<LandingVerdict, GitCommandError>;
+
+/** Sets `key`, dropping the oldest entry once `map` holds more than `max`. */
+const rememberBounded = <Value>(
+  map: Map<string, Value>,
+  key: string,
+  value: Value,
+  max: number,
+) => {
+  map.set(key, value);
+  const oldest = map.keys().next();
+  if (map.size > max && !oldest.done) map.delete(oldest.value);
+};
+
+/** `landings` with those keeping `commit`'s author and date, as a rebase does, first. */
+const byAuthor = (landings: ReadonlyArray<Landing>, commit: LandingCommit) =>
+  landings.toSorted(
+    (left, right) => Number(right.author === commit.author) - Number(left.author === commit.author),
+  );
+
+/**
+ * How many of the branch commits that change something `holds` proves the base holds. Each is
+ * matched alone first; those left over are then matched in runs against one base commit each, as a
+ * squash lands them. The base commits must keep the branch's order, and a merge commit always
+ * counts. A landing the base reverted later still holds its commits: their change is in its history.
+ */
+const matchHeldCommits = Effect.fnUntraced(function* (
+  branch: ReadonlyArray<LandingCommit>,
+  touchedBy: ReadonlyMap<string, ReadonlyArray<number>>,
+  landings: ReadonlyArray<Landing>,
+  holds: HoldsAt,
+) {
+  const changing = new Set([...touchedBy.values()].flat());
+  // The order of the base commit that holds each branch commit by itself.
+  const landedAt = new Map<number, number>();
+  // A commit held alone only out of order still counts, and no run may include it.
+  const heldOutOfOrder = new Set<number>();
+  let last = -1;
+  for (const [index, commit] of branch.entries()) {
+    if (commit.isMerge || commit.firstParent === undefined) continue;
+    const fits = landings.filter(
+      (landing) => landingRunEnd(touchedBy, index, landing.paths) === index,
+    );
+    const tries = [
+      ...byAuthor(
+        fits.filter((landing) => landing.order > last),
+        commit,
+      ),
+      ...byAuthor(
+        fits.filter((landing) => landing.order <= last),
+        commit,
+      ),
+    ];
+    for (const landing of tries) {
+      const verdict = yield* holds(commit.firstParent, commit.sha, landing);
+      if (verdict === "unknown") return landedAt.size;
+      if (verdict === "not-held") continue;
+      if (landing.order > last) {
+        landedAt.set(index, landing.order);
+        last = landing.order;
+      } else {
+        heldOutOfOrder.add(index);
+      }
+      break;
+    }
+  }
+  const groupable = (index: number) => {
+    const commit = branch[index];
+    return (
+      commit !== undefined &&
+      !commit.isMerge &&
+      commit.firstParent !== undefined &&
+      !landedAt.has(index) &&
+      !heldOutOfOrder.has(index)
+    );
+  };
+  let held = landedAt.size;
+  let lowest = -1;
+  let start = 0;
+  runs: while (start < branch.length) {
+    const first = branch[start];
+    lowest = landedAt.get(start) ?? lowest;
+    // A run from or to a commit that changes nothing replays like the run without it.
+    if (first?.firstParent === undefined || !groupable(start) || !changing.has(start)) {
+      start += 1;
+      continue;
+    }
+    let runEnd = start;
+    while (groupable(runEnd + 1)) runEnd += 1;
+    const highest = [...landedAt].find(([index]) => index > start)?.[1] ?? Infinity;
+    const within = landings.filter((landing) => landing.order > lowest && landing.order < highest);
+    for (const landing of byAuthor(within, first)) {
+      const firstEnd = landingRunEnd(touchedBy, start, landing.paths);
+      if (firstEnd === undefined) continue;
+      for (let end = Math.max(firstEnd, start + 1); end <= runEnd; end += 1) {
+        const tip = branch[end];
+        if (tip === undefined) break;
+        if (!changing.has(end)) continue;
+        const verdict = yield* holds(first.firstParent, tip.sha, landing);
+        if (verdict === "unknown") return held;
+        if (verdict === "held") {
+          for (let index = start; index <= end; index += 1) {
+            if (changing.has(index)) held += 1;
+          }
+          lowest = landing.order;
+          start = end + 1;
+          continue runs;
+        }
+      }
+    }
+    start += 1;
+  }
+  return held;
+});
 
 function parseBranchAb(value: string): { ahead: number; behind: number } {
   const match = value.match(/^\+(\d+)\s+-(\d+)$/);
@@ -7785,6 +8020,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return { commitSha };
   });
 
+  // Proven counts by "<HEAD commit> <base commit>", oldest first; idle worktrees are polled often.
+  const landedCounts = new Map<string, number>();
+  // Replay verdicts by "<fork> <tip> <landing>"; a verdict depends only on those commits.
+  const landingVerdicts = new Map<string, boolean>();
   const countUnmergedCommits: GitVcsDriver.GitVcsDriver["Service"]["countUnmergedCommits"] =
     Effect.fn("GitVcsDriver.countUnmergedCommits")(function* (input) {
       const { cwd } = input;
@@ -7819,47 +8058,352 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         }
       }
-      const bySha = Number.parseInt(
-        (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.rangeCount", cwd, [
-          "rev-list",
-          "--count",
-          "--end-of-options",
-          `${base}..HEAD`,
-        ])).trim(),
-        10,
-      );
-      if (!Number.isFinite(bySha) || bySha <= 0) return 0;
-      // A rebase or squash that shipped the same changes leaves the base's tree unchanged by HEAD.
-      const merged = yield* executeGit(
-        "GitVcsDriver.countUnmergedCommits.mergeTree",
-        cwd,
-        ["merge-tree", "--write-tree", "--end-of-options", base, "HEAD"],
-        { allowNonZeroExit: true },
-      );
-      if (merged.exitCode === 0) {
-        const baseTree = (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.baseTree", cwd, [
+      const baseCommit = gitOutputLine(
+        yield* runGitStdout("GitVcsDriver.countUnmergedCommits.baseCommit", cwd, [
           "rev-parse",
           "--verify",
-          `${base}^{tree}`,
-        ])).trim();
-        if (merged.stdout.trim().split("\n")[0] === baseTree) return 0;
-      }
-      // Patch-ids ignore whitespace, so they also match a commit the base holds only reformatted.
-      // When the merge conflicts, cannot run or leaves part of HEAD out, they narrow the count
-      // but never clear it.
-      const byPatch = Number.parseInt(
-        (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.patchCount", cwd, [
-          "rev-list",
-          "--count",
-          "--cherry-pick",
-          "--right-only",
           "--end-of-options",
-          `${base}...HEAD`,
-        ])).trim(),
-        10,
+          `${base}^{commit}`,
+        ]),
       );
-      return Number.isFinite(byPatch) ? Math.min(bySha, Math.max(1, byPatch)) : bySha;
+      const [objects, objectFormat, headCommit] = (yield* runGitStdout(
+        "GitVcsDriver.countUnmergedCommits.head",
+        cwd,
+        [
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-path",
+          "objects",
+          "--show-object-format",
+          "HEAD^{commit}",
+        ],
+      )).split("\n");
+      if (!objects || !objectFormat || !headCommit) {
+        return yield* new GitCommandError({
+          operation: "GitVcsDriver.countUnmergedCommits.head",
+          command: "git",
+          cwd,
+          detail: "Git did not name HEAD's commit and object directory.",
+        });
+      }
+      // The count depends only on the two commits' histories, so it holds until either moves.
+      const key = `${headCommit} ${baseCommit}`;
+      const known = landedCounts.get(key);
+      if (known !== undefined) return known;
+      const counted = yield* countUnlandedCommits(cwd, baseCommit, headCommit, {
+        objects,
+        objectFormat,
+      });
+      if (counted.final) {
+        rememberBounded(landedCounts, key, counted.count, LANDED_COUNT_CACHE_MAX);
+      }
+      return counted.count;
     });
+
+  /**
+   * How many of `head`'s commits since `base` the base does not hold. Only commits proven held
+   * leave the count; `final` is false when the proof could not finish, so a later call may prove
+   * more.
+   */
+  const countUnlandedCommits = Effect.fn("GitVcsDriver.countUnlandedCommits")(function* (
+    cwd: string,
+    base: string,
+    head: string,
+    repository: LandingRepository,
+  ) {
+    const total = Number.parseInt(
+      (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.rangeCount", cwd, [
+        "rev-list",
+        "--count",
+        `${base}..${head}`,
+      ])).trim(),
+      10,
+    );
+    if (!Number.isFinite(total)) {
+      return yield* new GitCommandError({
+        operation: "GitVcsDriver.countUnmergedCommits.rangeCount",
+        command: "git",
+        cwd,
+        detail: "Git printed no commit count.",
+      });
+    }
+    if (total <= 0) return { count: 0, final: true };
+    const held = yield* findHeldCommits(base, head, total, repository).pipe(
+      Effect.scoped,
+      Effect.timeout(LANDING_PROOF_TIMEOUT),
+      Effect.map((count) => ({ count, final: true })),
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not replay a checkout's commits onto its base branch", {
+          cause,
+        }).pipe(Effect.as({ count: 0, final: false })),
+      ),
+    );
+    const unproven = total - held.count;
+    if (unproven === 0) return { count: 0, final: held.final };
+    // Patch-ids ignore whitespace, so they also match a commit the base holds only reformatted:
+    // they narrow the count but never clear it.
+    const byPatch = Number.parseInt(
+      (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.patchCount", cwd, [
+        "rev-list",
+        "--count",
+        "--cherry-pick",
+        "--right-only",
+        `${base}...${head}`,
+      ])).trim(),
+      10,
+    );
+    return {
+      count: Number.isFinite(byPatch) ? Math.min(unproven, Math.max(1, byPatch)) : unproven,
+      final: held.final,
+    };
+  });
+
+  /**
+   * A scratch bare repository that borrows only `repository`'s objects, and a Git runner for it.
+   * The runner's environment drops every inherited Git variable, so no attribute, merge driver,
+   * config, graft or replace ref of the user's changes what a replay makes, and the objects a
+   * replay writes stay out of the user's repository.
+   */
+  const openReplayRepository = Effect.fn("GitVcsDriver.openReplayRepository")(function* (
+    repository: LandingRepository,
+  ) {
+    const scratch = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-landing-" });
+    const gitDir = path.join(scratch, "replay.git");
+    const globalConfig = path.join(scratch, "gitconfig");
+    yield* fileSystem.writeFileString(globalConfig, "");
+    const hostEnv = yield* HostProcess.Environment;
+    const env: NodeJS.ProcessEnv = {
+      ...Object.fromEntries(
+        Object.keys(hostEnv)
+          .filter((name) =>
+            (hostPlatform === "win32" ? name.toUpperCase() : name).startsWith("GIT_"),
+          )
+          .map((name) => [name, undefined]),
+      ),
+      HOME: scratch,
+      XDG_CONFIG_HOME: scratch,
+      GIT_CONFIG_GLOBAL: globalConfig,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_ATTR_NOSYSTEM: "1",
+    };
+    yield* executeGit(
+      "GitVcsDriver.countUnmergedCommits.replayRepository",
+      scratch,
+      [
+        "init",
+        "--bare",
+        "--quiet",
+        "--template=",
+        `--object-format=${repository.objectFormat}`,
+        gitDir,
+      ],
+      { env },
+    );
+    yield* fileSystem.makeDirectory(path.join(gitDir, "objects", "info"), { recursive: true });
+    yield* fileSystem.writeFileString(
+      path.join(gitDir, "objects", "info", "alternates"),
+      `${hostPlatform === "win32" ? repository.objects.replaceAll("\\", "/") : repository.objects}\n`,
+    );
+    const replayEnv = {
+      ...env,
+      GIT_DIR: gitDir,
+      GIT_AUTHOR_NAME: LANDING_REPLAY_IDENTITY.name,
+      GIT_AUTHOR_EMAIL: LANDING_REPLAY_IDENTITY.email,
+      GIT_AUTHOR_DATE: LANDING_REPLAY_IDENTITY.date,
+      GIT_COMMITTER_NAME: LANDING_REPLAY_IDENTITY.name,
+      GIT_COMMITTER_EMAIL: LANDING_REPLAY_IDENTITY.email,
+      GIT_COMMITTER_DATE: LANDING_REPLAY_IDENTITY.date,
+    };
+    return (
+      operation: string,
+      args: ReadonlyArray<string>,
+      options: { readonly stdin?: string } = {},
+    ) =>
+      executeGit(operation, scratch, ["--git-dir", gitDir, ...LANDING_REPLAY_ARGS, ...args], {
+        ...options,
+        env: replayEnv,
+        allowNonZeroExit: true,
+        maxOutputBytes: LANDING_LIST_MAX_OUTPUT_BYTES,
+      });
+  });
+
+  /**
+   * How many of `head`'s `total` commits since `base` the base holds, read in a replay
+   * repository. A Git failure there leaves the rest unproven.
+   */
+  const findHeldCommits = Effect.fn("GitVcsDriver.findHeldCommits")(function* (
+    base: string,
+    head: string,
+    total: number,
+    repository: LandingRepository,
+  ) {
+    if (repository.objects.includes("\n")) return 0;
+    const git = yield* openReplayRepository(repository);
+    const listed = (operation: string, args: ReadonlyArray<string>, stdin?: string) =>
+      git(operation, args, stdin === undefined ? {} : { stdin }).pipe(
+        Effect.map((result) =>
+          result.exitCode === 0 && !result.stdoutTruncated ? result.stdout : undefined,
+        ),
+      );
+    // A graft or replace ref in the user's repository can make its count differ from the stored one.
+    const counted = yield* listed("GitVcsDriver.countUnmergedCommits.storedCount", [
+      "rev-list",
+      "--count",
+      `${base}..${head}`,
+    ]);
+    if (counted === undefined || Number.parseInt(counted.trim(), 10) !== total) return 0;
+    const spine = yield* listed("GitVcsDriver.countUnmergedCommits.branchCommits", [
+      "rev-list",
+      "--first-parent",
+      "--reverse",
+      `--max-count=${LANDING_BRANCH_MAX + 1}`,
+      "--no-commit-header",
+      LANDING_COMMIT_FORMAT,
+      `${base}..${head}`,
+    ]);
+    if (spine === undefined) return 0;
+    const branch = parseLandingCommits(spine);
+    const fork = branch[0]?.firstParent;
+    if (fork === undefined || branch.length > LANDING_BRANCH_MAX) return 0;
+    const branchPaths = yield* readCommitPaths(git, branch);
+    if (branchPaths?.size !== branch.length) return 0;
+    // The indexes of the branch commits that change each path.
+    const touchedBy = new Map<string, Array<number>>();
+    branch.forEach((commit, index) => {
+      for (const path of branchPaths.get(commit.sha) ?? []) {
+        const indexes = touchedBy.get(path) ?? [];
+        indexes.push(index);
+        touchedBy.set(path, indexes);
+      }
+    });
+    // A commit that changes nothing leaves nothing for the base to hold.
+    const unchanged = branch.filter(
+      (commit) =>
+        !commit.isMerge &&
+        commit.firstParent !== undefined &&
+        branchPaths.get(commit.sha)?.length === 0,
+    ).length;
+    // A pathspec read from stdin ends at a newline.
+    const paths = [...touchedBy.keys()];
+    if (paths.length === 0 || paths.some((path) => path.includes("\n"))) return unchanged;
+    // From the fork rather than the merge base, so main merged back in does not hide a landing.
+    const since = yield* listed(
+      "GitVcsDriver.countUnmergedCommits.landingCandidates",
+      [
+        "rev-list",
+        "--first-parent",
+        "--reverse",
+        "--no-commit-header",
+        LANDING_COMMIT_FORMAT,
+        "--stdin",
+      ],
+      `${base}\n^${fork}\n--\n${paths.map((path) => `:(top,literal)${path}\n`).join("")}`,
+    );
+    if (since === undefined) return unchanged;
+    const authors = new Set(branch.map((commit) => commit.author));
+    const listedCommits = parseLandingCommits(since);
+    const oldestScanned = listedCommits.length - LANDING_SCAN_MAX;
+    const candidates = listedCommits.flatMap(({ firstParent, ...commit }, order) =>
+      firstParent !== undefined && (order >= oldestScanned || authors.has(commit.author))
+        ? [{ ...commit, firstParent, order }]
+        : [],
+    );
+    if (candidates.length === 0) return unchanged;
+    const candidatePaths = yield* readCommitPaths(git, candidates);
+    const parentTrees = yield* listed(
+      "GitVcsDriver.countUnmergedCommits.parentTrees",
+      ["cat-file", "--batch-check=%(objectname)"],
+      candidates.map((commit) => `${commit.firstParent}^{tree}\n`).join(""),
+    );
+    if (candidatePaths === undefined || parentTrees === undefined) return unchanged;
+    const parentTreeLines = parentTrees.split("\n");
+    // A base commit can hold commits only when they change every path it changes; one that changes
+    // nothing would hold any change that comes to nothing.
+    const landings = candidates.flatMap((commit, index): Landing[] => {
+      const paths = candidatePaths.get(commit.sha) ?? [];
+      const parentTree = parentTreeLines[index];
+      return parentTree !== undefined &&
+        parentTree !== "" &&
+        !parentTree.includes(" ") &&
+        paths.length > 0 &&
+        paths.every((path) => touchedBy.has(path))
+        ? [{ ...commit, paths, parentTree }]
+        : [];
+    });
+    if (landings.length === 0) return unchanged;
+    let replays = 0;
+    const replay = Effect.fnUntraced(function* (
+      mergeBase: string,
+      ours: string,
+      theirs: string,
+      expectedTree: string,
+    ) {
+      if (replays === LANDING_REPLAY_MAX) return "unknown" as const;
+      replays += 1;
+      // Two commits on the merge base make it the merge's only base, as --merge-base does
+      // from Git 2.40, which macOS does not ship.
+      const sides: Array<string> = [];
+      for (const [side, commit] of [
+        ["ours", ours],
+        ["theirs", theirs],
+      ] as const) {
+        const made = yield* git("GitVcsDriver.countUnmergedCommits.replaySide", [
+          "commit-tree",
+          `${commit}^{tree}`,
+          "-p",
+          mergeBase,
+          "-m",
+          side,
+        ]);
+        if (made.exitCode !== 0) return "unknown" as const;
+        sides.push(gitOutputLine(made.stdout));
+      }
+      const merged = yield* git("GitVcsDriver.countUnmergedCommits.replay", [
+        "merge-tree",
+        "--write-tree",
+        ...sides,
+      ]);
+      // Git before 2.38 has no --write-tree, and a missing object fails the merge.
+      if (merged.exitCode !== 0 && merged.exitCode !== 1) return "unknown" as const;
+      return merged.exitCode === 0 && merged.stdout.split("\n")[0] === expectedTree
+        ? ("held" as const)
+        : ("not-held" as const);
+    });
+    const holds: HoldsAt = Effect.fnUntraced(function* (fork, tip, landing) {
+      const key = `${fork} ${tip} ${landing.sha}`;
+      const known = landingVerdicts.get(key);
+      if (known !== undefined) return known ? "held" : "not-held";
+      const forward = yield* replay(fork, landing.firstParent, tip, landing.tree);
+      const verdict =
+        forward === "held" ? yield* replay(tip, landing.sha, fork, landing.parentTree) : forward;
+      if (verdict !== "unknown") {
+        rememberBounded(landingVerdicts, key, verdict === "held", LANDING_VERDICT_CACHE_MAX);
+      }
+      return verdict;
+    });
+    return unchanged + (yield* matchHeldCommits(branch, touchedBy, landings, holds));
+  });
+
+  /** Each commit's changed paths against its first parent, or undefined when Git could not list them. */
+  const readCommitPaths = Effect.fn("GitVcsDriver.readCommitPaths")(function* (
+    git: ReplayGit,
+    commits: ReadonlyArray<LandingCommit>,
+  ) {
+    const listed = yield* git(
+      "GitVcsDriver.countUnmergedCommits.changedPaths",
+      ["diff-tree", "--stdin", "--always", "-r", "-z", "--name-only", "--no-renames"],
+      {
+        stdin: commits
+          .map(({ sha, firstParent }) =>
+            firstParent === undefined ? `${sha}\n` : `${sha} ${firstParent}\n`,
+          )
+          .join(""),
+      },
+    );
+    return listed.exitCode !== 0 || listed.stdoutTruncated
+      ? undefined
+      : parseCommitPaths(listed.stdout, commits);
+  });
 
   /**
    * The scratch refs under `under`. A listing past the output cap keeps its whole lines; the refs

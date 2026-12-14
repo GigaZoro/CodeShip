@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -206,7 +206,7 @@ it.layer(layerTest)("Git repository status", (it) => {
       yield* git(cwd, ["switch", "feature"]);
       assert.equal(yield* driver.countUnmergedCommits({ cwd, baseRef: base }), 0);
 
-      // Patch-ids ignore whitespace, so they pair these two; in Python the indent is the change.
+      // Only the indent tells these two apart, and in Python the indent is the change.
       yield* commitFile("code.py", "def f():\n    return 2\n");
       yield* git(cwd, ["switch", base]);
       yield* commitFile("code.py", "def f():\n  return 2\n");
@@ -223,6 +223,423 @@ it.layer(layerTest)("Git repository status", (it) => {
       assert.equal(error.operation, "GitVcsDriver.countUnmergedCommits.base");
     }),
   );
+
+  describe("a commit landed on main by rebase that a later main commit changed again", () => {
+    // main and a feature branch off it, each with notes.txt: twenty lines numbered from 1. An edit
+    // of null deletes its line.
+    const landingRepo = Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["branch", "-M", "main"]);
+      const commitNotes = (
+        edits: Readonly<Record<number, string | null>>,
+        ...commitArgs: string[]
+      ) =>
+        Effect.gen(function* () {
+          const lines = Array.from({ length: 20 }, (_, index) => {
+            const edit = edits[index + 1];
+            return edit === null ? [] : [edit ?? `${index + 1}`];
+          }).flat();
+          yield* writeTextFile(cwd, "notes.txt", `${lines.join("\n")}\n`);
+          yield* git(cwd, ["add", "notes.txt"]);
+          yield* git(cwd, ["commit", "-m", "notes", ...commitArgs]);
+        });
+      yield* commitNotes({});
+      yield* git(cwd, ["switch", "-c", "feature"]);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const count = Effect.gen(function* () {
+        yield* git(cwd, ["switch", "feature"]);
+        return yield* driver.countUnmergedCommits({ cwd, baseRef: "main" });
+      });
+      return { cwd, commitNotes, count };
+    });
+
+    it.effect("counts as merged", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* writeTextFile(cwd, "other.txt", "other\n");
+        yield* git(cwd, ["add", "other.txt"]);
+        yield* git(cwd, ["commit", "-m", "other"]);
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* commitNotes({ 10: "later" });
+
+        assert.equal(yield* count, 0);
+      }),
+    );
+
+    it.effect("counts as merged when main had changed the lines around it first", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* git(cwd, ["switch", "main"]);
+        // Inside the commit's diff context, so the landed copy's context and patch-id differ.
+        yield* commitNotes({ 12: "main" });
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* commitNotes({ 10: "later", 12: "main" });
+
+        assert.equal(yield* count, 0);
+      }),
+    );
+
+    it.effect("still counts a commit main holds only with its whitespace changed", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "    indented" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        // Main's history then holds the line only with the shorter indent.
+        yield* commitNotes({ 10: "  indented" }, "--amend");
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect("still counts the branch's commit that did not land", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* writeTextFile(cwd, "unlanded.txt", "unlanded\n");
+        yield* git(cwd, ["add", "unlanded.txt"]);
+        yield* git(cwd, ["commit", "-m", "unlanded"]);
+        yield* git(cwd, ["switch", "main"]);
+        yield* git(cwd, ["cherry-pick", "feature~1"]);
+        yield* commitNotes({ 10: "later" });
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect.each([
+      { later: "changed the same lines", file: "notes.txt", contents: "1\n" },
+      { later: "changed another file", file: "other.txt", contents: "other\n" },
+    ])(
+      "counts as merged when main landed it squashed with the rest of the branch and then $later",
+      ({ file, contents }) =>
+        Effect.gen(function* () {
+          const { cwd, commitNotes, count } = yield* landingRepo;
+          yield* commitNotes({ 10: "10\nadded" });
+          // Neither of the branch's commits matches the squashed one alone.
+          yield* commitNotes({ 10: "10\nchanged" });
+          yield* git(cwd, ["switch", "main"]);
+          yield* git(cwd, ["merge", "--squash", "feature"]);
+          yield* git(cwd, ["commit", "-m", "squashed"]);
+          yield* writeTextFile(cwd, file, contents);
+          yield* git(cwd, ["add", file]);
+          yield* git(cwd, ["commit", "-m", "later"]);
+
+          assert.equal(yield* count, 0);
+        }),
+    );
+
+    it.effect(
+      "counts as merged when main landed its commits one by one and changed them later",
+      () =>
+        Effect.gen(function* () {
+          const { cwd, commitNotes, count } = yield* landingRepo;
+          yield* commitNotes({ 5: "five" });
+          yield* commitNotes({ 5: "five", 15: "fifteen" });
+          yield* git(cwd, ["switch", "main"]);
+          yield* commitNotes({ 20: "main" });
+          yield* git(cwd, ["cherry-pick", "feature~1"]);
+          yield* git(cwd, ["cherry-pick", "feature"]);
+          yield* commitNotes({ 5: "later", 15: "fifteen", 20: "main" });
+
+          assert.equal(yield* count, 0);
+        }),
+    );
+
+    it.effect("counts as merged when the branch also made a commit that changes nothing", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "nothing"]);
+        yield* git(cwd, ["switch", "main"]);
+        yield* git(cwd, ["cherry-pick", "feature~1"]);
+        yield* commitNotes({ 10: "later" });
+
+        assert.equal(yield* count, 0);
+      }),
+    );
+
+    it.effect("counts as merged when main squashed commits around one that changes nothing", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "10\nadded" });
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "nothing"]);
+        yield* commitNotes({ 10: "10\nchanged" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* git(cwd, ["merge", "--squash", "feature"]);
+        yield* git(cwd, ["commit", "-m", "squashed"]);
+        yield* commitNotes({ 10: "later" });
+
+        assert.equal(yield* count, 0);
+      }),
+    );
+
+    it.effect(
+      "counts the commit merging main back in, but not the commit that landed before it",
+      () =>
+        Effect.gen(function* () {
+          const { cwd, commitNotes, count } = yield* landingRepo;
+          yield* commitNotes({ 10: "feature" });
+          yield* git(cwd, ["switch", "main"]);
+          yield* commitNotes({ 20: "main" });
+          yield* git(cwd, ["cherry-pick", "feature"]);
+          yield* writeTextFile(cwd, "other.txt", "other\n");
+          yield* git(cwd, ["add", "other.txt"]);
+          yield* git(cwd, ["commit", "-m", "other"]);
+          yield* git(cwd, ["switch", "feature"]);
+          // Main's landing is then older than the merge base.
+          yield* git(cwd, ["merge", "--no-edit", "main"]);
+
+          assert.equal(yield* count, 1);
+        }),
+    );
+
+    it.effect("still counts a commit that undid part of the landed one", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 5: "five", 15: "fifteen" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* commitNotes({ 20: "main" });
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* commitNotes({ 5: "later", 15: "fifteen", 20: "main" });
+        // A commit that changes nothing would hold any change that comes to nothing.
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "empty"]);
+        yield* git(cwd, ["switch", "feature"]);
+        // Restores line 15, which main still holds changed.
+        yield* commitNotes({ 5: "five" });
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect("still counts a commit that undid all of the landed one", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* commitNotes({ 20: "main" });
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "empty"]);
+        yield* git(cwd, ["switch", "feature"]);
+        yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect(
+      "still counts a commit that undid part of the landed one after main reapplied it",
+      () =>
+        Effect.gen(function* () {
+          const { cwd, commitNotes, count } = yield* landingRepo;
+          yield* commitNotes({ 5: "five", 15: "fifteen" });
+          yield* git(cwd, ["switch", "main"]);
+          yield* commitNotes({ 20: "main" });
+          yield* git(cwd, ["cherry-pick", "feature"]);
+          yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+          // Main takes back only the line the branch then keeps.
+          yield* commitNotes({ 5: "five", 20: "main" });
+          yield* git(cwd, ["switch", "feature"]);
+          yield* commitNotes({ 5: "five" });
+
+          assert.equal(yield* count, 1);
+        }),
+    );
+
+    it.effect("still counts a commit that never landed between two that did", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 5: "five", 15: "fifteen" });
+        // Restores line 15; the three together change what the next commit alone does.
+        yield* commitNotes({ 5: "five" });
+        yield* writeTextFile(cwd, "g.txt", "g\n");
+        yield* git(cwd, ["add", "g.txt"]);
+        yield* git(cwd, ["commit", "-m", "g"]);
+        yield* git(cwd, ["switch", "main"]);
+        yield* commitNotes({ 20: "main" });
+        yield* git(cwd, ["cherry-pick", "feature~2"]);
+        yield* git(cwd, ["cherry-pick", "feature"]);
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect("still counts a commit that deleted a file the landed one added", () =>
+      Effect.gen(function* () {
+        const { cwd, count } = yield* landingRepo;
+        yield* writeTextFile(cwd, "added.txt", "added\n");
+        yield* git(cwd, ["add", "added.txt"]);
+        yield* git(cwd, ["commit", "-m", "add"]);
+        yield* git(cwd, ["switch", "main"]);
+        yield* writeTextFile(cwd, "other.txt", "other\n");
+        yield* git(cwd, ["add", "other.txt"]);
+        yield* git(cwd, ["commit", "-m", "other"]);
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "empty"]);
+        yield* git(cwd, ["switch", "feature"]);
+        yield* git(cwd, ["rm", "--quiet", "added.txt"]);
+        yield* git(cwd, ["commit", "-m", "remove"]);
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect("still counts a commit main made with only its whitespace different", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "    indented" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* commitNotes({ 10: "  indented" });
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect("leaves the objects its replays write out of the repository", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* commitNotes({ 20: "main" });
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* commitNotes({ 10: "later", 20: "main" });
+        yield* git(cwd, ["switch", "feature"]);
+        const objectsBefore = yield* git(cwd, ["count-objects", "-v"]);
+
+        yield* count;
+
+        assert.equal(yield* git(cwd, ["count-objects", "-v"]), objectsBefore);
+      }),
+    );
+
+    it.effect("counts as merged when main reverted it after it landed", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "feature" });
+        yield* git(cwd, ["switch", "main"]);
+        // Else the cherry-pick can recreate the branch's own commit, which main then contains.
+        yield* commitNotes({ 20: "main" });
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+
+        assert.equal(yield* count, 0);
+      }),
+    );
+
+    it.effect.each([
+      {
+        source: "a tracked .gitattributes",
+        setUpDriver: (cwd: string) =>
+          Effect.gen(function* () {
+            yield* git(cwd, ["config", "merge.keep.driver", "true"]);
+            yield* writeTextFile(cwd, ".gitattributes", "notes.txt merge=keep\n");
+            yield* git(cwd, ["add", ".gitattributes"]);
+            yield* git(cwd, ["commit", "-m", "attributes"]);
+          }),
+        env: {},
+      },
+      {
+        source: "an untracked .gitattributes",
+        setUpDriver: (cwd: string) =>
+          Effect.gen(function* () {
+            yield* git(cwd, ["config", "merge.keep.driver", "true"]);
+            yield* writeTextFile(cwd, ".gitattributes", "notes.txt merge=keep\n");
+          }),
+        env: {},
+      },
+      {
+        source: "the repository's info/attributes",
+        setUpDriver: (cwd: string) =>
+          Effect.gen(function* () {
+            yield* git(cwd, ["config", "merge.keep.driver", "true"]);
+            yield* writeTextFile(cwd, ".git/info/attributes", "notes.txt merge=keep\n");
+          }),
+        env: {},
+      },
+      {
+        source: "merge.default",
+        setUpDriver: (cwd: string) =>
+          Effect.gen(function* () {
+            yield* git(cwd, ["config", "merge.keep.driver", "true"]);
+            yield* git(cwd, ["config", "merge.default", "keep"]);
+          }),
+        env: {},
+      },
+      {
+        source: "the server's environment",
+        setUpDriver: () => Effect.void,
+        env: {
+          GIT_CONFIG_COUNT: "2",
+          GIT_CONFIG_KEY_0: "merge.default",
+          GIT_CONFIG_VALUE_0: "keep",
+          GIT_CONFIG_KEY_1: "merge.keep.driver",
+          GIT_CONFIG_VALUE_1: "true",
+        },
+      },
+    ])(
+      "still counts a deleted line that a merge driver from $source keeps as main's",
+      ({ setUpDriver, env }) =>
+        Effect.gen(function* () {
+          const { cwd, commitNotes, count } = yield* landingRepo;
+          yield* setUpDriver(cwd);
+          yield* git(cwd, ["switch", "main"]);
+          yield* git(cwd, ["merge", "--ff-only", "feature"]);
+          yield* commitNotes({ 10: "main" });
+          yield* git(cwd, ["switch", "feature"]);
+          yield* writeTextFile(cwd, "g.txt", "g\n");
+          yield* git(cwd, ["add", "g.txt"]);
+          // Deletes the line main changed: a driver that keeps main's side hides the conflict.
+          yield* commitNotes({ 10: null });
+          yield* git(cwd, ["switch", "main"]);
+          // Main takes only the branch's other change.
+          yield* writeTextFile(cwd, "g.txt", "g\n");
+          yield* git(cwd, ["add", "g.txt"]);
+          yield* git(cwd, ["commit", "-m", "g"]);
+
+          const hostEnv = yield* HostProcess.Environment;
+          assert.equal(
+            yield* count.pipe(
+              Effect.provideService(HostProcess.Environment, { ...hostEnv, ...env }),
+            ),
+            1,
+          );
+        }),
+    );
+
+    it.effect("still counts a commit amended after it landed", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 10: "10\nadded" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* commitNotes({ 10: "10\nadded", 11: "main" });
+        yield* git(cwd, ["switch", "feature"]);
+        // The same line added further down: without context the change and its author match the landed copy.
+        yield* commitNotes({ 15: "15\nadded" }, "--amend");
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+
+    it.effect("still counts a commit amended after it landed to keep only part of it", () =>
+      Effect.gen(function* () {
+        const { cwd, commitNotes, count } = yield* landingRepo;
+        yield* commitNotes({ 5: "five", 15: "fifteen" });
+        yield* git(cwd, ["switch", "main"]);
+        yield* commitNotes({ 20: "main" });
+        yield* git(cwd, ["cherry-pick", "feature"]);
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "empty"]);
+        yield* git(cwd, ["switch", "feature"]);
+        yield* commitNotes({ 5: "five" }, "--amend");
+
+        assert.equal(yield* count, 1);
+      }),
+    );
+  });
 
   it.effect("does not open a project folder laid out as a bare repository", () =>
     Effect.gen(function* () {

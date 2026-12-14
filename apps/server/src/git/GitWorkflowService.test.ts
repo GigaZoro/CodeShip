@@ -530,7 +530,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       yield* fileSystem.makeDirectory(`${cwd}/.git/refs/remotes/origin`, { recursive: true });
       yield* fileSystem.writeFileString(`${cwd}/.git/refs/remotes/origin/main`, bogus.stdout);
       const failure = yield* Effect.flip(workflow.unmergedWork({ cwd }));
-      assert.include(failure.message, "GitVcsDriver.countUnmergedCommits.rangeCount");
+      assert.include(failure.message, "GitVcsDriver.countUnmergedCommits.baseCommit");
     }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 

@@ -1,0 +1,4 @@
+## 2026-12-14 — Settling a thread whose rebased commits were changed again on the base branch
+
+- Fixed settling refusing a worktree thread, and worktree cleanup keeping its folder, when the thread's commits had reached the base branch by a rebase, cherry-pick or squash and a later commit there changed the same lines again. A thread's commit now counts as merged when replaying it where it landed on the base branch makes exactly that base commit, and undoing it there gives back the commit before it, even if later commits changed or reverted it.
+- These still count as unmerged: a commit the base branch holds only reformatted, one amended after it landed, one that undid all or part of a landed commit, and a commit that merged the base branch back in. The check ignores the repository's own merge drivers, attributes and Git settings, so they cannot make unlanded work look merged.
