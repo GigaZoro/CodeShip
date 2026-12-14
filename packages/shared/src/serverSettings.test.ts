@@ -28,9 +28,11 @@ import {
   resolveModelPreferences,
   isModelSelectionProviderEnabled,
   parsePersistedServerObservabilitySettings,
+  quotaAwareAutoModelTier,
   quotaAwareAutoProfiles,
   quotaAwareAutoTierDistance,
   resolveInheritedDefaultModelSelection,
+  resolveQuotaAwareAutoProfiles,
   resolveReviewGuideModelSelection,
   resolveSourceControlWriterModelSelection,
   supportsAccountFailover,
@@ -1298,6 +1300,33 @@ describe("quotaAwareAutoTierDistance", () => {
     expect(new Set(near.map(({ distance }) => distance)).size).toBe(near.length);
   });
 
+  it("gives Antigravity's single-agent models a tier and its orchestrator models none", () => {
+    const tiers = Object.fromEntries(
+      [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator-argon",
+        "gemini-4-hydrogen-orchestrator",
+      ].map((slug) => [slug, quotaAwareAutoModelTier({ slug })]),
+    );
+
+    expect(tiers).toEqual({
+      "gemini-4-neon": "frontier",
+      "gemini-4-carbon": "standard",
+      "gemini-4-hydrogen": "fast",
+      "gemini-pro-orchestrator": null,
+      "gemini-pro-orchestrator-neon": null,
+      "gemini-pro-orchestrator-argon": null,
+      "gemini-4-hydrogen-orchestrator": null,
+    });
+    expect(
+      quotaAwareAutoModelTier({ slug: "model-c", nativeModelFamily: "gemini-pro-orchestrator" }),
+    ).toBeNull();
+  });
+
   it("ranks no model without a requested tier, and still applies the floor", () => {
     for (const constraints of [undefined, {}]) {
       expect(quotaAwareAutoTierDistance(custom!, constraints)).toBe(0);
@@ -1450,6 +1479,33 @@ describe("quotaAwareAutoProfiles", () => {
     expect(
       resolveQuotaAwareAutoProfile(destination, (slug) => noNeon(slug) && slug !== "agy-opus"),
     ).toEqual({ instanceId: destination.instanceId, model: "claude-opus-5-10" });
+  });
+
+  it("never offers an orchestrator model as an Antigravity profile or tier alternative", () => {
+    const thinking = [select("thinking_level", ["xhigh"])];
+    const destination = account(
+      "antigravity",
+      [
+        "gemini-4.1-neon-orchestrator",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ].map((slug) => model(slug, thinking)),
+    );
+
+    expect(
+      resolveQuotaAwareAutoProfiles(destination, () => true, [], true).map((p) => p.model),
+    ).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+  });
+
+  it("never falls back to an orchestrator model on a driver without a native profile", () => {
+    const destination = account("acpRegistry", [
+      { ...model("gemini-pro-orchestrator"), isDefault: true },
+      model("custom-acp-model"),
+    ]);
+
+    expect(resolveQuotaAwareAutoProfile(destination)?.model).toBe("custom-acp-model");
   });
 
   it("prefers a better profile on a later account over a fallback on an earlier one", () => {
