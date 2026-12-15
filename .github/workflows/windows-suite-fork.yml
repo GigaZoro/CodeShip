@@ -226,11 +226,11 @@ jobs:
           # check:changed runs these with node --test, which vitest cannot.
           node --test (Get-ChildItem .github/scripts -Filter *.test.cjs).FullName
           if ($LASTEXITCODE -ne 0) { $failed += '.github/scripts' }
+          Push-Location scripts
+          vp run prove:family-release
+          if ($LASTEXITCODE -ne 0) { $failed += 'prove:family-release' }
+          Pop-Location
           if ($failed.Count -gt 0) { throw "Tests failed on Windows in: $($failed -join ', ')" }
-
-      - name: Prove shared checkout release and recovery
-        working-directory: scripts
-        run: vp run prove:family-release
 
       - name: Publish Windows stall diagnostics
         if: always()
