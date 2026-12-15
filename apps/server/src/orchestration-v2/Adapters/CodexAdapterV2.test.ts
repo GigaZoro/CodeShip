@@ -2615,6 +2615,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                     auth: {
                       status: signedOut ? ("unauthenticated" as const) : ("authenticated" as const),
                     },
+                    installed: true,
                     models: signedOut ? [] : effortCatalog(fresh),
                     liveSlugs: new Set(signedOut ? [] : [CODEX_TEST_MODEL_SELECTION.model]),
                     ...(signedOut ? { signedOut } : {}),
@@ -17238,6 +17239,7 @@ describe("CodexAdapterV2 effort check at session open", () => {
         rediscoverModels: Effect.sync(() => probes++).pipe(
           Effect.as({
             auth: { status: "authenticated" as const },
+            installed: true,
             models: [],
             liveSlugs: new Set(),
           }),
@@ -17258,6 +17260,7 @@ describe("CodexAdapterV2 effort check at session open", () => {
         rediscoverModels: Effect.sync(() => steps.push("probe")).pipe(
           Effect.as({
             auth: { status: "authenticated" as const },
+            installed: true,
             models: persistentCatalog,
             liveSlugs: new Set(),
           }),
@@ -17278,6 +17281,7 @@ describe("CodexAdapterV2 effort check at session open", () => {
         models: Effect.succeed([]),
         rediscoverModels: Effect.succeed({
           auth: { status: "unauthenticated" as const },
+          installed: true,
           models: [],
           liveSlugs: new Set(),
           ...(row.signedOut === undefined ? {} : { signedOut: row.signedOut }),
@@ -17300,12 +17304,30 @@ describe("CodexAdapterV2 effort check at session open", () => {
         models: Effect.succeed([]),
         rediscoverModels: Effect.succeed({
           auth: { status: "unauthenticated" as const },
+          installed: true,
           models: [],
           liveSlugs: new Set(),
         }),
         readSignedOut: Effect.succeed(false),
       });
       const error = yield* open("not-signed-out");
+      assert.equal(opens.count, 1);
+      assert.strictEqual(error.cause, notStarted);
+    }).pipe(Effect.provide(services)),
+  );
+
+  it.effect("starts a configured Codex the probe could not run, so the start says why", () =>
+    Effect.gen(function* () {
+      const { open, opens } = yield* makeAdapter({
+        models: Effect.succeed([]),
+        rediscoverModels: Effect.succeed({
+          auth: { status: "unknown" as const },
+          installed: false,
+          models: [],
+          liveSlugs: new Set(),
+        }),
+      });
+      const error = yield* open("configured-missing");
       assert.equal(opens.count, 1);
       assert.strictEqual(error.cause, notStarted);
     }).pipe(Effect.provide(services)),
@@ -17323,7 +17345,12 @@ describe("CodexAdapterV2 effort check at session open", () => {
       const { open, opens } = yield* makeAdapter({
         models: Effect.succeed([]),
         rediscoverModels: Effect.sync(() => probes++).pipe(
-          Effect.as({ auth: { status: "unknown" as const }, models: [], liveSlugs: new Set() }),
+          Effect.as({
+            auth: { status: "unknown" as const },
+            installed: false,
+            models: [],
+            liveSlugs: new Set(),
+          }),
         ),
         resolveBinaryPath: Effect.fail(missing),
       });
@@ -17350,6 +17377,7 @@ describe("CodexAdapterV2 effort check at session open", () => {
           Effect.andThen(Deferred.await(answer)),
           Effect.as({
             auth: { status: "authenticated" as const },
+            installed: true,
             models: persistentCatalog,
             liveSlugs: new Set(),
           }),

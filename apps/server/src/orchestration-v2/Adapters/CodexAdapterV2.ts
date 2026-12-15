@@ -1128,11 +1128,11 @@ function codexEffortEvidence(
 const CODEX_MODEL_REDISCOVERY_TIMEOUT = "60 seconds";
 
 /**
- * The account probed again. `liveSlugs`: the models this probe listed live, the only ones whose
- * efforts can refuse one. `credentialsChanged`: the sign-in changed while it ran, so it proves
- * nothing. `signedOut`: Codex or its sign-in store reported the account signed out.
+ * The account probed again. `installed` false: Codex did not run. `liveSlugs`: the models this
+ * probe listed live, the only ones whose efforts can refuse one. `credentialsChanged`: the sign-in
+ * changed while it ran. `signedOut`: Codex or its sign-in store reported the account signed out.
  */
-export type CodexModelRediscovery = Pick<ServerProvider, "auth" | "models"> & {
+export type CodexModelRediscovery = Pick<ServerProvider, "auth" | "installed" | "models"> & {
   readonly liveSlugs: ReadonlySet<string>;
   readonly credentialsChanged?: boolean;
   readonly signedOut?: boolean;
@@ -1157,6 +1157,8 @@ export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexMo
     let evidence = codexEffortEvidence(modelSelection.model, effort, models);
     if ((evidence === "refused" || evidence === "unavailable") && rediscover !== undefined) {
       const fresh = yield* rediscover;
+      // Starting the session reports why Codex cannot run, such as a missing executable.
+      if (fresh?.installed === false) return publishedModels;
       if (fresh?.credentialsChanged === true) {
         return yield* new AcpCatalogUnavailableError({ model: modelSelection.model });
       }

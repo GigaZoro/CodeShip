@@ -955,6 +955,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
             readonly liveSlugs?: ReadonlyArray<string>;
             readonly credentialsChanged?: boolean;
             readonly signedOut?: boolean;
+            readonly installed?: boolean;
           }
         | undefined,
       status: "authenticated" | "unauthenticated" | "unknown" = "authenticated",
@@ -966,6 +967,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
           ? undefined
           : {
               auth: { status },
+              installed: true,
               ...answer,
               liveSlugs: new Set(answer.liveSlugs ?? answer.models.map((model) => model.slug)),
             };
@@ -1168,6 +1170,14 @@ describe("AB#7416 pre-send model and effort verification", () => {
     it.effect("leaves a sign-out Codex did not report to the session to explain", () =>
       Effect.gen(function* () {
         const { calls, rediscover } = probe({ models: [] }, "unauthenticated");
+        assert.deepEqual(yield* verify(select(ASTRA, "persistent"), [], rediscover), []);
+        assert.equal(calls.count, 1);
+      }),
+    );
+
+    it.effect("leaves a Codex that did not run to the session to explain", () =>
+      Effect.gen(function* () {
+        const { calls, rediscover } = probe({ models: [], installed: false }, "unknown");
         assert.deepEqual(yield* verify(select(ASTRA, "persistent"), [], rediscover), []);
         assert.equal(calls.count, 1);
       }),

@@ -17,7 +17,10 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import type * as CodexClient from "effect-codex-app-server/client";
-import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
+import {
+  CodexAppServerRequestError,
+  CodexAppServerSpawnError,
+} from "effect-codex-app-server/errors";
 import { V2GetAccountResponse } from "effect-codex-app-server/schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -476,10 +479,22 @@ it.effect("reports a sign-out when Codex rejects the account's login", () =>
         .pipe(
           Effect.scoped,
           Effect.exit,
-          Effect.as({ auth: { status: "unauthenticated" as const }, models: [] }),
+          Effect.as({ auth: { status: "unauthenticated" as const }, installed: true, models: [] }),
         ),
     );
     assert.deepEqual(proven(fresh), { ...nothingProven, signedOut: true });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("reports a Codex executable that cannot start as not installed", () =>
+  Effect.gen(function* () {
+    const catalog = yield* makeCodexCatalogProbe(() =>
+      Effect.fail(new CodexAppServerSpawnError({ command: "codex", cause: new Error("ENOENT") })),
+    );
+    const fresh = yield* catalog.rediscover(
+      checkCodexProviderStatus(decodeSettings({}), catalog.probe, {}),
+    );
+    assert.isFalse(fresh.installed);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -492,7 +507,9 @@ it.effect.each([
       Effect.succeed(probedSnapshot({ models: [], liveModelSlugs: new Set([ASTRA]) }, false)),
     );
     yield* checkCodexProviderStatus(decodeSettings({}), catalog.probe, {});
-    const fresh = yield* catalog.rediscover(Effect.succeed({ auth: { status }, models: [] }));
+    const fresh = yield* catalog.rediscover(
+      Effect.succeed({ auth: { status }, installed: true, models: [] }),
+    );
     assert.deepEqual(proven(fresh), nothingProven);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

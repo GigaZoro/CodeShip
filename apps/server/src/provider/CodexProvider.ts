@@ -1077,7 +1077,7 @@ export const makeCodexCatalogProbe = Effect.fn("makeCodexCatalogProbe")(function
     /** Call when the account's saved sign-in changes outside T3. */
     credentialsChanged: Ref.update(credentials, (generation) => generation + 1),
     rediscover: Effect.fn("CodexCatalogProbe.rediscover")(function* <E, R>(
-      refresh: Effect.Effect<Pick<ServerProvider, "auth" | "models">, E, R>,
+      refresh: Effect.Effect<Pick<ServerProvider, "auth" | "installed" | "models">, E, R>,
     ) {
       const generation = yield* Ref.get(credentials);
       yield* Ref.set(evidence, NO_PROBE_EVIDENCE);
@@ -1086,6 +1086,7 @@ export const makeCodexCatalogProbe = Effect.fn("makeCodexCatalogProbe")(function
       const credentialsChanged = (yield* Ref.get(credentials)) !== generation;
       return {
         auth: provider.auth,
+        installed: provider.installed,
         models: provider.models,
         liveSlugs: credentialsChanged ? NO_PROBE_EVIDENCE.liveSlugs : seen.liveSlugs,
         credentialsChanged,
