@@ -6440,6 +6440,28 @@ effectIt.effect("fails rather than starts a fresh thread when a resume outcome i
   }),
 );
 
+effectIt.effect(
+  "retries rather than starts a fresh thread when a resume loses its connection",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        resumeFailure: new ProviderAdapter.ProviderAdapterEventStreamError({
+          driver: ProviderDriverKind.make("codex"),
+          providerSessionId: ProviderSessionId.make("resume-provider-session"),
+          cause: new CodexAppServerTransportClosedError(),
+        }),
+      });
+
+      const error = yield* harness.startWithRetry.pipe(Effect.flip);
+
+      expect(error._tag).toBe("ProviderTurnStartError");
+      expect(harness.freshThread).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+    }),
+);
+
 effectIt.effect.each([
   {
     name: "the provider needs sign-in",

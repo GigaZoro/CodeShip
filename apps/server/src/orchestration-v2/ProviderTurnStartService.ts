@@ -578,12 +578,15 @@ interface UnstartedRunContext {
   readonly rootNode: OrchestrationV2ExecutionNode | undefined;
 }
 
-// The provider may have acted on a request it never answered, so a retry could duplicate it.
-const OUTCOME_UNKNOWN_TAGS = ["CodexAppServerUnresponsiveError"] as const;
-
+// An app server that stopped answering may still act on the request and report it later, so a
+// retry could duplicate it.
 const outcomeUnknown = (error: unknown): boolean =>
-  OUTCOME_UNKNOWN_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
-  (Predicate.hasProperty(error, "cause") && outcomeUnknown(error.cause));
+  causedBy(error, (cause) => Predicate.isTagged(cause, "CodexAppServerUnresponsiveError"));
+
+// A closed connection reports nothing more. A thread/start the old app server ran leaves only a
+// native thread nothing refers to, so the whole start is retried on a new app server.
+const connectionClosed = (error: unknown): boolean =>
+  causedBy(error, (cause) => Predicate.isTagged(cause, "CodexAppServerTransportClosedError"));
 
 /**
  * Whether a non-truncating provider's native session lost the conversation kept before `run`.
@@ -4244,12 +4247,14 @@ export const layer: Layer.Layer<
             runFailoverStates.delete(runId);
             return { _tag: "stop" as const };
           }
-          // Another client is still writing to the native thread, or the provider may have
-          // resumed it without answering. A fresh session would split the conversation.
+          // Another client is still writing to the native thread, the provider may have resumed
+          // it without answering, or the connection closed under the resume. A fresh session
+          // would split the conversation; a closed connection resumes again on retry.
           if (
             resumed._tag === "Failure" &&
             (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-              outcomeUnknown(resumed.failure))
+              outcomeUnknown(resumed.failure) ||
+              connectionClosed(resumed.failure))
           ) {
             return yield* loadFromProvider(Effect.fail(resumed.failure));
           }

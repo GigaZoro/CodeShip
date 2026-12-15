@@ -1180,15 +1180,18 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     () =>
       Effect.gen(function* () {
         const protocolScope = yield* Scope.make();
+        const classifying = yield* Deferred.make<void>();
         const { stdio, input, output } = yield* makeInMemoryStdio();
         const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
           stdio,
-          terminationError: Effect.never,
+          terminationError: Deferred.succeed(classifying, undefined).pipe(
+            Effect.andThen(Effect.never),
+          ),
         }).pipe(Scope.provide(protocolScope));
         const pending = yield* transport.request("config/read", {}).pipe(Effect.forkScoped);
         yield* Queue.take(output);
         yield* Queue.end(input);
-        yield* Effect.yieldNow;
+        yield* Deferred.await(classifying);
 
         yield* Scope.close(protocolScope, Exit.void);
 
@@ -1200,6 +1203,39 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         );
         assert.instanceOf(failure, CodexError.CodexAppServerTransportClosedError);
       }),
+  );
+
+  // Each budget makes the reader yield at a different step, so one of them lands between
+  // taking a request out of the pending map and answering it.
+  it.effect("settles a request whose reply arrives as its scope closes", () =>
+    Effect.gen(function* () {
+      const unsettled: Array<number> = [];
+      for (let opsBeforeYield = 1; opsBeforeYield <= 96; opsBeforeYield++) {
+        const settled = yield* Effect.gen(function* () {
+          const protocolScope = yield* Scope.make();
+          const { stdio, input, output } = yield* makeInMemoryStdio();
+          const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+            stdio,
+          }).pipe(Scope.provide(protocolScope));
+          const pending = yield* transport.request("config/read", {}).pipe(Effect.forkScoped);
+          yield* Queue.take(output);
+          yield* Queue.offer(input, encodeJsonl({ id: 1, result: {} }));
+          yield* Effect.yieldNow;
+
+          yield* Scope.close(protocolScope, Exit.void);
+
+          const joined = yield* Fiber.join(pending).pipe(
+            Effect.exit,
+            Effect.timeoutOption("1 second"),
+            Effect.forkScoped,
+          );
+          yield* TestClock.adjust("1 second");
+          return Option.isSome(yield* Fiber.join(joined));
+        }).pipe(Effect.scoped, Effect.provideService(References.MaxOpsBeforeYield, opsBeforeYield));
+        if (!settled) unsettled.push(opsBeforeYield);
+      }
+      assert.deepEqual(unsettled, []);
+    }),
   );
 
   it.effect("fails pending requests when a write fails while input stays open", () =>
