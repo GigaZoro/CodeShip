@@ -143,6 +143,25 @@ describe("setup fails", () => {
     });
   });
 
+  it("counts a run that found no test files against the run", () => {
+    const { status, text } = fixtureFolder({ "notes.txt": "no tests here" })();
+    const run = readCaseRun(text);
+
+    expect({ status, end: run.end, problems: runProblems(run) }).toEqual({
+      status: 1,
+      end: {
+        executed: 0,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 0,
+        errors: 1,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 errors outside tests"],
+    });
+  });
+
   it("gives a case the same identity in every run and leaves timings off without the variable", () => {
     const run = fixtureFolder({ "a.test.js": fixture["a.test.js"] });
     const ids = () => readCaseRun(run().text).cases.map(({ id }) => id);

@@ -14,6 +14,9 @@ import {
 const directory = process.env[CASE_TIMINGS_ENV];
 delete process.env[CASE_TIMINGS_ENV];
 
+// A suite fails with these when its tests failed or a parent stopped it; the tests carry the cause.
+const SUITE_RESULTS_OF_ITS_TESTS = new Set<unknown>(["subtestsFailed", "cancelledByParent"]);
+
 // node --test reports no start times: a start is when the result arrived minus its duration.
 // oxlint-disable-next-line require-yield -- node --test takes a generator; this one writes its own file.
 export default async function* caseTimings(source: AsyncIterable<NodeTestReporters.TestEvent>) {
@@ -21,7 +24,8 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
   const names = new Map<string, string[]>();
   const ordinals = new Map<string, number>();
   let recorded = 0;
-  let moduleErrors = 0;
+  let fileTests = 0;
+  const erroredFiles = new Set<string>();
   let totals:
     | {
         readonly tests: number;
@@ -40,10 +44,21 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     } else if ((type === "test:pass" || type === "test:fail") && data.file) {
       // A file that fails outside its tests is reported as one test named after the file.
       if (NodePath.resolve(data.name) === NodePath.resolve(data.file)) {
-        moduleErrors++;
+        fileTests++;
+        erroredFiles.add(data.file);
         continue;
       }
-      if (data.details.type === "suite") continue;
+      const failureType =
+        type === "test:fail"
+          ? (data.details.error as { failureType?: unknown } | undefined)?.failureType
+          : undefined;
+      if (data.details.type === "suite") {
+        // A failed before or after hook fails only its suite: the totals still count its tests as passed.
+        if (type === "test:fail" && !SUITE_RESULTS_OF_ITS_TESTS.has(failureType)) {
+          erroredFiles.add(data.file);
+        }
+        continue;
+      }
       const file = repoPath(data.file);
       const fullName = [...(names.get(data.file) ?? []).slice(0, data.nesting), data.name].join(
         " > ",
@@ -53,10 +68,7 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
       const ordinal = ordinals.get(key) ?? 0;
       ordinals.set(key, ordinal + 1);
       if (data.skip || data.todo) continue;
-      const failure = type === "test:fail" ? data.details.error : undefined;
-      if ((failure as { failureType?: unknown } | undefined)?.failureType === "cancelledByParent") {
-        continue;
-      }
+      if (failureType === "cancelledByParent") continue;
       const durationMs = data.details.duration_ms;
       recorded++;
       records.case({
@@ -76,13 +88,13 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
   if (records === undefined) return;
   // Every test that ran passed or failed; a file that failed to load counts as one of them.
   const executed = totals
-    ? totals.tests - totals.skipped - totals.todo - totals.cancelled - moduleErrors
+    ? totals.tests - totals.skipped - totals.todo - totals.cancelled - fileTests
     : recorded;
   records.end({
     executed,
     missing: Math.max(0, executed - recorded),
     unfinished: totals?.cancelled ?? 0,
-    moduleErrors,
+    moduleErrors: erroredFiles.size,
     errors: 0,
     interrupted: totals === undefined,
   });

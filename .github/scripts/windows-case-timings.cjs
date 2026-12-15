@@ -10,6 +10,7 @@ const {
   CASE_HISTORY_DIR,
   CASE_HISTORY_FILE,
   CASE_TIMINGS_ENV,
+  EXACT_ORIGIN,
   JOB_FILE,
   MIN_HISTORY,
   assessTimings,
@@ -65,26 +66,27 @@ function job(env) {
   const name = JOB_NAME.test(env.WINDOWS_CASE_TIMINGS_JOB ?? "")
     ? env.WINDOWS_CASE_TIMINGS_JOB
     : "unnamed job";
+  const timings = jobTimings(
+    name,
+    env.WINDOWS_CASE_TIMINGS_RUNS,
+    env.T3_TEST_WINDOWS_JOB_START,
+    env.T3_WINDOWS_DIAGNOSTICS_CLOCK,
+    readJobRuns(directory),
+  );
+  // The artifact carries only validated values, never the variables' own text.
   const meta = {
     version: 1,
     job: name,
-    expectedRuns: env.WINDOWS_CASE_TIMINGS_RUNS,
-    jobStart: env.T3_TEST_WINDOWS_JOB_START,
-    clock: env.T3_WINDOWS_DIAGNOSTICS_CLOCK,
+    expectedRuns: timings.expectedRuns,
+    jobStart: timings.jobStart,
+    clock: timings.origin === "exact" ? EXACT_ORIGIN : undefined,
   };
-  const runs = readJobRuns(directory);
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, JOB_FILE), JSON.stringify(meta));
   const { history, note } = loadHistory(historyFile(env));
-  const assessment = assessTimings(
-    [jobTimings(name, meta.expectedRuns, meta.jobStart, meta.clock, runs)],
-    1,
-    history,
-  );
+  const assessment = assessTimings([timings], 1, history);
   // windows-stall-report.cjs then prints the stall samples around each flagged case.
-  const outliers = assessment.flagged
-    .filter(({ minute, record }) => minute !== undefined && Number.isFinite(record.startTime))
-    .map(caseOutlier);
+  const outliers = assessment.flagged.filter(({ minute }) => minute !== undefined).map(caseOutlier);
   if (outliers.length && env.RUNNER_TEMP) {
     const stall = path.join(env.RUNNER_TEMP, "windows-stall");
     fs.mkdirSync(stall, { recursive: true });

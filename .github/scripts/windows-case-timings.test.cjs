@@ -7,6 +7,7 @@ const { test } = require("node:test");
 const { pathToFileURL } = require("node:url");
 const {
   CASE_TIMINGS_ENV,
+  JOB_FILE,
   assessTimings,
   caseDigest,
   jobTimings,
@@ -14,6 +15,7 @@ const {
   parseHistory,
   readCaseRun,
   repoPath,
+  runProblems,
   updateHistory,
 } = require("../../scripts/lib/windows-case-timings.ts");
 const { testDurationOutlier } = require("../../scripts/lib/windows-stall.ts");
@@ -272,6 +274,85 @@ test("a history kept as measured leaves the 15 s boundary where the median puts 
   );
 });
 
+test("a case without its start leaves the median alone, so the next run's stall still shows", (t) => {
+  const space = workspace(t);
+  writeHistory(space.history, { 1: [200, 200, 500] });
+  const compare = (run, record) => {
+    const artifacts = path.join(space.root, `artifacts-${run}`);
+    const folder = path.join(artifacts, "job-0");
+    writeRun(folder, [record]);
+    compareJob(space, folder, "Web");
+    return compareRun(space, artifacts, 1)
+      .split("\n")
+      .filter((line) => line.startsWith("::notice"));
+  };
+
+  const notices = [
+    compare(1, attempt(1, 500, { startTime: null })),
+    compare(2, attempt(1, 15_201)),
+  ];
+
+  assert.deepEqual(
+    {
+      notices,
+      stored: JSON.parse(fs.readFileSync(space.history, "utf8")).cases[id(1)].durations,
+    },
+    {
+      notices: [
+        [
+          "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (1 cases without a measurable excess)",
+        ],
+        [
+          "::notice title=First-attempt test timings::stall: 1 flagged, 1 of 1 first attempts compared with their own median, 1 of 1 test runs complete",
+        ],
+      ],
+      stored: [200, 200, 500, 15_201],
+    },
+  );
+});
+
+test("a job's timings artifact carries validated values, never the text of its variables", (t) => {
+  const space = workspace(t);
+  const records = path.join(space.temp, "windows-case-timings");
+  writeRun(records, [attempt(1, 10)]);
+  const job = (env) => {
+    execFileSync(process.execPath, [script, "job"], {
+      encoding: "utf8",
+      env: childEnv({
+        [CASE_TIMINGS_ENV]: records,
+        WINDOWS_CASE_TIMINGS_JOB: "Web",
+        GITHUB_WORKSPACE: space.work,
+        ...env,
+      }),
+    });
+    return JSON.parse(fs.readFileSync(path.join(records, JOB_FILE), "utf8"));
+  };
+
+  const written = [
+    job({
+      WINDOWS_CASE_TIMINGS_RUNS: "1 at C:\\Users\\SECRET",
+      T3_TEST_WINDOWS_JOB_START: "C:\\Users\\SECRET\\start",
+      T3_WINDOWS_DIAGNOSTICS_CLOCK: "Error: SECRET clock failure",
+    }),
+    job({
+      WINDOWS_CASE_TIMINGS_RUNS: "1",
+      T3_TEST_WINDOWS_JOB_START: String(started),
+      T3_WINDOWS_DIAGNOSTICS_CLOCK: EXACT,
+    }),
+    job({
+      WINDOWS_CASE_TIMINGS_RUNS: "1",
+      T3_TEST_WINDOWS_JOB_START: String(started),
+      T3_WINDOWS_DIAGNOSTICS_CLOCK: "runner clock",
+    }),
+  ];
+
+  assert.deepEqual(written, [
+    { version: 1, job: "Web" },
+    { version: 1, job: "Web", expectedRuns: 1, jobStart: started, clock: EXACT },
+    { version: 1, job: "Web", expectedRuns: 1, jobStart: started },
+  ]);
+});
+
 test("a fast sibling, missing history and incomplete records manufacture no stall and no clean run", () => {
   const history = parseHistory(
     JSON.stringify({
@@ -484,6 +565,62 @@ test("environment is cleared", () => {
         interrupted: false,
       },
       leaks: [],
+    },
+  );
+});
+
+test("node --test counts a failed suite hook against the run, though its totals say every test passed", (t) => {
+  const space = workspace(t);
+  const records = path.join(space.temp, "windows-case-timings");
+  fs.writeFileSync(
+    path.join(space.work, "hook.test.cjs"),
+    `const { after, describe, test } = require("node:test");
+describe("cleanup fails", () => {
+  after(() => { throw new Error("HOOK SECRET"); });
+  test("passes", () => {});
+});
+`,
+  );
+  fs.writeFileSync(
+    path.join(space.work, "plain.test.cjs"),
+    `const { describe, test } = require("node:test");
+describe("plain", () => { test("fails in a suite", () => { throw new Error("x"); }); });
+`,
+  );
+
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--test",
+      `--test-reporter=${nodeReporter}`,
+      "--test-reporter-destination=stdout",
+      "hook.test.cjs",
+      "plain.test.cjs",
+    ],
+    {
+      cwd: space.work,
+      encoding: "utf8",
+      env: childEnv({ [CASE_TIMINGS_ENV]: records }),
+      timeout: 120_000,
+    },
+  );
+  const [name] = fs.readdirSync(records);
+  const run = readCaseRun(fs.readFileSync(path.join(records, name), "utf8"));
+
+  assert.deepEqual(
+    { status: result.status, end: run.end, problems: runProblems(run) },
+    {
+      status: 1,
+      end: {
+        executed: 2,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 1,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 test files reported errors outside their tests"],
     },
   );
 });

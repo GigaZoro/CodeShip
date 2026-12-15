@@ -21,7 +21,7 @@ export const MIN_HISTORY = 3;
 const HISTORY_RETENTION_RUNS = 30;
 const MAX_HISTORY_CASES = 100_000;
 const MAX_CASES_PER_RUN = 25_000;
-const EXACT_ORIGIN = "GitHub job started_at";
+export const EXACT_ORIGIN = "GitHub job started_at";
 const REPO_ROOT = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../..");
 const DIGEST = /^[0-9a-f]{16}$/;
 
@@ -316,14 +316,13 @@ export function median(values: ReadonlyArray<number>) {
 
 export type CaseStatus = "flagged" | "within" | "unmeasured" | "unknown" | "ambiguous";
 
-export function classifyCase(
-  { startTime, durationMs }: CaseRecord,
-  history: ReadonlyArray<number> | undefined,
-) {
-  // Without its start a case has no job minute, so the observation is incomplete.
-  if (!Number.isFinite(durationMs) || !Number.isFinite(startTime)) {
-    return { status: "unknown" as const };
-  }
+// Without its start a case has no job minute, so neither the comparison nor the history uses it.
+const observed = ({ startTime, durationMs }: CaseRecord) =>
+  Number.isFinite(startTime) && Number.isFinite(durationMs);
+
+export function classifyCase(record: CaseRecord, history: ReadonlyArray<number> | undefined) {
+  if (!observed(record)) return { status: "unknown" as const };
+  const { durationMs } = record;
   if (history !== undefined && history.length >= MIN_HISTORY) {
     const medianMs = median(history);
     return {
@@ -447,8 +446,9 @@ export function updateHistory(
   const runs = history.runs + 1;
   const next = new Map(history.cases);
   for (const { record, complete, status } of cases) {
-    if (!complete || status === "ambiguous" || record.state !== "passed") continue;
-    if (!Number.isFinite(record.durationMs)) continue;
+    if (!complete || status === "ambiguous" || record.state !== "passed" || !observed(record)) {
+      continue;
+    }
     const previous = next.get(record.id)?.durations ?? [];
     next.set(record.id, {
       durations: [...previous, record.durationMs].slice(-HISTORY_SIZE),
