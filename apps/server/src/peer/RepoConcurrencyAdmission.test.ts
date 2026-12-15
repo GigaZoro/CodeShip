@@ -6,6 +6,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
+import { GitManagerError } from "@t3tools/contracts/git";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
@@ -2678,6 +2679,119 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
+  it.effect("keeps each unanswered worktree check's outcome and run time in a refusal", () =>
+    Effect.gen(function* () {
+      const wedged = ThreadId.make("thread:wedged-check");
+      const broken = ThreadId.make("thread:broken-check");
+      const thread = (id: ThreadId, title: string) =>
+        ({
+          id,
+          title,
+          projectId: TARGET_PROJECT_ID,
+          worktreePath: `/worktrees/${id}`,
+          interactionMode: "default",
+          archivedAt: null,
+        }) as OrchestrationV2AppThread;
+      const deps = makeAdmissionDependencies({
+        worktrees: [wedged, broken].map((threadId) => ({
+          threadId,
+          projectId: TARGET_PROJECT_ID,
+          revision: "initial",
+          wakeReason: null,
+        })),
+        threads: new Map([
+          [wedged, thread(wedged, "Wedged check")],
+          [broken, thread(broken, "Broken check")],
+        ]),
+      });
+      const worktreeCapacity = RepoWorktreeCapacity.layer.pipe(
+        Layer.provide(
+          Layer.mock(GitWorkflowService.GitWorkflowService)({
+            unmergedWork: ({ cwd }) =>
+              cwd === `/worktrees/${broken}`
+                ? Effect.fail(
+                    new GitManagerError({ operation: "test", cwd, detail: "broken checkout" }),
+                  ).pipe(Effect.delay("2 seconds"))
+                : Effect.never,
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const first = yield* admission
+          .check({ projectId: TARGET_PROJECT_ID })
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust("10 seconds");
+        yield* Fiber.join(first);
+        const decision = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+        assert.isFalse(decision.allowed);
+        const holders = decision.breakdown[0]?.holders ?? [];
+        assert.deepStrictEqual(
+          Object.fromEntries(holders.map((holder) => [holder.threadId, holder.worktreeCheck])),
+          {
+            [wedged]: { outcome: "timed_out", elapsedMs: 10_000 },
+            [broken]: { outcome: "failed", elapsedMs: 2_000 },
+          },
+        );
+        const message = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message;
+        assert.include(message, `${wedged}, worktree status unavailable, timed out after 10.0s`);
+        assert.include(message, `${broken}, worktree status unavailable, failed after 2.0s`);
+      }).pipe(
+        Effect.provide(
+          RepoConcurrencyAdmission.layerLive({ limit: 2 }).pipe(
+            Layer.provide(Layer.merge(deps, worktreeCapacity)),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect("names a linked machine's unanswered worktree checks in a refusal", () =>
+    Effect.gen(function* () {
+      const wedged = ThreadId.make("thread:peer-wedged");
+      const newer = ThreadId.make("thread:peer-newer-outcome");
+      const holder = (threadId: ThreadId, worktreeCheck: unknown) => ({
+        threadId,
+        title: "Peer worktree",
+        worktreePath: `/worktrees/${threadId}`,
+        reason: "worktree status unavailable",
+        createdAt: "2026-11-28T00:00:00Z",
+        worktreeCheck,
+      });
+      const deps = makeAdmissionDependencies({
+        peerLinks: [makeLink(PEER_A_ID)],
+        onPeerCall: () =>
+          Effect.succeed({
+            capacity: {
+              activeImplementationThreadsByRepo: { [REPO_IDENTITY.canonicalKey]: 2 },
+              implementationSlotHoldersByRepo: {
+                [REPO_IDENTITY.canonicalKey]: [
+                  holder(wedged, { outcome: "timed_out", elapsedMs: 10_000 }),
+                  holder(newer, { outcome: "stalled", elapsedMs: 4_000 }),
+                ],
+              },
+            },
+          }),
+      });
+      const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.check({ projectId: TARGET_PROJECT_ID }),
+      ).pipe(
+        Effect.provide(RepoConcurrencyAdmission.layerLive({ limit: 2 }).pipe(Layer.provide(deps))),
+      );
+      const peer = decision.breakdown.find((entry) => entry.environmentId === PEER_A_ID);
+      assert.deepStrictEqual(
+        peer?.holders?.map(({ threadId, worktreeCheck }) => ({ threadId, worktreeCheck })),
+        [
+          { threadId: wedged, worktreeCheck: { outcome: "timed_out", elapsedMs: 10_000 } },
+          { threadId: newer, worktreeCheck: undefined },
+        ],
+      );
+      const message = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message;
+      assert.include(message, `${wedged}, worktree status unavailable, timed out after 10.0s`);
+      assert.include(message, `${newer}, worktree status unavailable, /worktrees/${newer}`);
+    }),
+  );
+
   it.effect("answers admission while an idle worktree check is still running", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("thread:slow-worktree");
@@ -3486,7 +3600,8 @@ describe("RepoConcurrencyAdmission landing units", () => {
     });
   const layerUnlandedWork = (landed: ReadonlySet<ThreadId> = new Set()) =>
     Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
-      read: ({ threadId }) => Effect.succeed(landed.has(threadId) ? null : "unmerged commits"),
+      read: ({ threadId }) =>
+        Effect.succeed({ reason: landed.has(threadId) ? null : "unmerged commits" }),
     });
 
   it.effect.each(["shadow", "enforce"] as const)(
@@ -4478,7 +4593,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
           }).pipe(
             Layer.provide(
               Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
-                read: () => Effect.succeed("unmerged commits"),
+                read: () => Effect.succeed({ reason: "unmerged commits" }),
               }),
             ),
           ),
@@ -4682,7 +4797,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
           }).pipe(
             Layer.provide(
               Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
-                read: () => Effect.succeed("unmerged commits"),
+                read: () => Effect.succeed({ reason: "unmerged commits" }),
               }),
             ),
           ),
@@ -4778,7 +4893,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
       wakeReason: null,
     }));
   const everyWorktreeUnmerged = Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
-    read: () => Effect.succeed("unmerged commits"),
+    read: () => Effect.succeed({ reason: "unmerged commits" }),
   });
 
   it.effect("counts idle holders against a running chat taking a slot under another alias", () =>
@@ -4867,7 +4982,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
             Layer.provide(
               Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
                 read: ({ threadId }) =>
-                  Effect.succeed(threadId === holder[0] ? "unmerged commits" : null),
+                  Effect.succeed({ reason: threadId === holder[0] ? "unmerged commits" : null }),
               }),
             ),
           ),
@@ -5059,7 +5174,7 @@ describe("RepoConcurrencyAdmission agrees with the counting read", () => {
           }),
           Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
             read: ({ threadId }) =>
-              Effect.succeed(landed.has(threadId) ? null : "unmerged commits"),
+              Effect.succeed({ reason: landed.has(threadId) ? null : "unmerged commits" }),
           }),
         );
         const layer = Layer.merge(

@@ -1347,6 +1347,14 @@ export const OrchestratorMcpEnvironmentLinksResult = Schema.Struct({
 export type OrchestratorMcpEnvironmentLinksResult =
   typeof OrchestratorMcpEnvironmentLinksResult.Type;
 
+/** A worktree check that gave its slot holder no answer: it timed out, failed or is still waiting. */
+export const OrchestratorMcpWorktreeCheck = Schema.Struct({
+  outcome: Schema.Literals(["timed_out", "failed", "pending"]),
+  /** How long the check ran before it timed out or failed, or how long it has waited so far. */
+  elapsedMs: NonNegativeInt,
+});
+export type OrchestratorMcpWorktreeCheck = typeof OrchestratorMcpWorktreeCheck.Type;
+
 export const OrchestratorMcpImplementationSlotHolder = Schema.Struct({
   threadId: ThreadId,
   title: Schema.String,
@@ -1354,6 +1362,8 @@ export const OrchestratorMcpImplementationSlotHolder = Schema.Struct({
   worktreePath: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
   landingUnitHead: Schema.optional(ThreadId),
+  // Linked machines classify holders by `reason` text, so detail goes here; an unknown outcome drops only it.
+  worktreeCheck: ForwardCompatibleOptional(OrchestratorMcpWorktreeCheck),
 });
 export type OrchestratorMcpImplementationSlotHolder =
   typeof OrchestratorMcpImplementationSlotHolder.Type;

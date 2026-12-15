@@ -17,6 +17,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestratorMcpImplementationSlotHolder,
   OrchestratorMcpMachineCapacity,
+  type OrchestratorMcpWorktreeCheck,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLink, PeerLinkError, PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -342,6 +343,15 @@ interface AdmissionTarget {
 /** What a start with no repository is checked against when drain admission still applies. */
 const NO_REPOSITORY_TARGET: AdmissionTarget = { keys: [], workspaceRoot: "" };
 
+const WORKTREE_CHECK_OUTCOMES = {
+  timed_out: "timed out after",
+  failed: "failed after",
+  pending: "waiting",
+} satisfies Record<OrchestratorMcpWorktreeCheck["outcome"], string>;
+
+const describeWorktreeCheck = ({ outcome, elapsedMs }: OrchestratorMcpWorktreeCheck) =>
+  `${WORKTREE_CHECK_OUTCOMES[outcome]} ${(elapsedMs / 1000).toFixed(1)}s`;
+
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
 ): OrchestratorMcpFailure {
@@ -371,6 +381,7 @@ export function formatRepoConcurrencyFailure(
       const details = [
         holder.threadId,
         holder.reason,
+        holder.worktreeCheck === undefined ? null : describeWorktreeCheck(holder.worktreeCheck),
         holder.worktreePath,
         Number.isFinite(age) ? `opened ${age}m ago` : null,
         holder.landingUnitHead === undefined ? null : `landing unit ${holder.landingUnitHead}`,

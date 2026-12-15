@@ -16,6 +16,7 @@ import type {
   OrchestratorMcpImplementationSlotHolder,
   OrchestratorMcpMachineCapacity,
   OrchestratorMcpProviderCapability,
+  OrchestratorMcpWorktreeCheck,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
@@ -932,6 +933,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
               (commandThreadIds.has(threadId) && "running command") ||
               worktree?.wakeReason ||
               null;
+            let worktreeCheck: OrchestratorMcpWorktreeCheck | undefined;
             const cwd = thread.worktreePath;
             const identity =
               reason === null &&
@@ -952,7 +954,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                   link.snapshot?.state === "merged" &&
                   (link.watch !== undefined || link.endedWatch !== undefined),
               );
-              reason = yield* worktreeCapacity.read({
+              const reading = yield* worktreeCapacity.read({
                 threadId,
                 cwd,
                 revision: worktree.revision,
@@ -960,10 +962,12 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                   ? { mergedPullRequestRepositoryKey: repositoryGroupingKeyOf(identity) }
                   : {}),
               });
+              reason = reading.reason;
+              worktreeCheck = reading.check;
             }
             if (reason === null && threadId !== deps.wakeThreadId) return null;
             const head = yield* repositories.unitHead(thread, readThread);
-            return { threadId, thread, head, reason, keys };
+            return { threadId, thread, head, reason, worktreeCheck, keys };
           }),
           // Each new checkout may run git once; the lookups are cached after that.
           { concurrency: 8 },
@@ -996,7 +1000,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const running = (member: UnitMember) => member.running;
         for (const entry of implementationThreads) {
           if (entry === null || entry.threadId === deps.wakeThreadId) continue;
-          const { threadId, thread, head, reason, keys } = entry;
+          const { threadId, thread, head, reason, worktreeCheck, keys } = entry;
           const holderReason = reason ?? "implementation";
           addToUnits(entry, isRunningReason(holderReason), LENDING_REASONS.has(holderReason));
           for (const key of keys) {
@@ -1007,6 +1011,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
               createdAt: thread.createdAt == null ? "" : DateTime.formatIso(thread.createdAt),
               reason: holderReason,
               ...(head === null ? {} : { landingUnitHead: head }),
+              ...(worktreeCheck === undefined ? {} : { worktreeCheck }),
             });
           }
         }
