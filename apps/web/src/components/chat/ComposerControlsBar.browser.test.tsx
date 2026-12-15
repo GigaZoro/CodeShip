@@ -347,6 +347,11 @@ it.each([
       await expect.element(label).toBeVisible();
       const element = label.element();
       expect(element.scrollWidth, text).toBeLessThanOrEqual(element.clientWidth);
+      if (text === "sonnet" || text === "Medium") {
+        const word = document.createRange();
+        word.selectNodeContents(element);
+        expect(word.getClientRects(), text).toHaveLength(1);
+      }
       const bounds = element.getBoundingClientRect();
       const trigger = chip.element().getBoundingClientRect();
       expect(bounds.top).toBeGreaterThanOrEqual(trigger.top);
