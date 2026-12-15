@@ -324,11 +324,15 @@ it("names only a non-default mode in the run chip and changes it from the same p
   await expect.element(chip.getByText("Auto-accept edits")).toBeVisible();
 });
 
-it.each([false, true])(
-  "keeps the model and full access readable in a narrow composer (collapsed: %s)",
-  async (collapsed) => {
+it.each([
+  { collapsed: false, width: 154 },
+  { collapsed: true, width: 154 },
+  { collapsed: false, width: 124 },
+])(
+  "keeps the model, effort and full access readable at $width px (collapsed: $collapsed)",
+  async ({ collapsed, width }) => {
     await using screen = await render(
-      <div className="flex w-[154px]" data-slot="composer-shell">
+      <div className="flex" style={{ width }} data-slot="composer-shell">
         <Controls
           compatibleRuntimeMode="full-access"
           defaultRuntimeMode="full-access"
@@ -338,7 +342,7 @@ it.each([false, true])(
       </div>,
     );
     const chip = screen.getByRole("button", { name: /Claude sonnet/ });
-    for (const text of ["Full access", "sonnet"]) {
+    for (const text of ["Full access", "sonnet", "Medium"]) {
       const label = chip.getByText(text, { exact: true });
       await expect.element(label).toBeVisible();
       const element = label.element();
@@ -347,7 +351,9 @@ it.each([false, true])(
       const trigger = chip.element().getBoundingClientRect();
       expect(bounds.top).toBeGreaterThanOrEqual(trigger.top);
       expect(bounds.bottom).toBeLessThanOrEqual(trigger.bottom);
-      expect(trigger.width).toBeLessThanOrEqual(154);
+      expect(bounds.left).toBeGreaterThanOrEqual(trigger.left);
+      expect(bounds.right).toBeLessThanOrEqual(trigger.right);
+      expect(trigger.width).toBeLessThanOrEqual(width);
     }
     await chip.click();
     await expect.element(page.getByRole("radio", { name: "Full access" })).toBeVisible();
