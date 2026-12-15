@@ -1334,6 +1334,63 @@ it.effect(
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect(
+  "uses a partial weekly plan reading on its final day without waiting for cost history",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const pick = (minutes: number, usedPercent: number, observedAt = time(0)) => {
+        const weekly = {
+          ...providers[1]!,
+          expectedRateWindows: ["session", "week"],
+          usageLimits: {
+            ...providers[1]!.usageLimits!,
+            streamOnly: true as const,
+            windows: [
+              {
+                id: "week",
+                label: "Weekly",
+                kind: "weekly" as const,
+                scope: "account" as const,
+                usedPercent,
+                observedAt,
+                resetsAt: time(minutes),
+              },
+            ],
+          },
+        };
+        return chooseQuotaDestination(
+          { ...context, providers: [providers[0]!, weekly] },
+          "interactive",
+        );
+      };
+      expect(yield* pick(1_440, 95)).toMatchObject({
+        kind: "selected",
+        decision: {
+          driver: b,
+          reason: "upcoming_reset",
+          resetsAt: time(1_440),
+          inventory: "partial",
+        },
+      });
+      // Only a new turn can refresh a stream. The age discount alone used up this estimate.
+      expect(yield* pick(720, 90, time(-2160))).toMatchObject({
+        kind: "selected",
+        decision: { driver: b, reason: "upcoming_reset" },
+      });
+      for (const [minutes, used] of [
+        [1_441, 95],
+        [1_440, 100],
+        [0, 95],
+      ] as const) {
+        expect(yield* pick(minutes, used)).toMatchObject({
+          kind: "selected",
+          decision: { driver: a },
+        });
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect("rotates a burst on committed decisions before any native turn starts", () =>
   Effect.gen(function* () {
     yield* runMigrations();

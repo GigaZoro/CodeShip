@@ -185,7 +185,8 @@ function SegmentPopover({
   const timeLeft = paceRemainingPercent(window, now);
   const resetsIn = formatResetsIn(window, now, "after");
   const where = limitAccountLocations(account).join(", ");
-  const checkedAgo = formatCheckedAgo(account.limits.checkedAt, now);
+  const checkedAt = window.observedAt ?? account.limits.checkedAt;
+  const checkedAgo = formatCheckedAgo(checkedAt, now);
   return (
     <div className="flex w-72 max-w-[calc(100vw-3rem)] flex-col gap-2.5 text-xs">
       <div className="flex min-w-0 flex-col gap-0.5">
@@ -210,8 +211,11 @@ function SegmentPopover({
         {where ? (
           <Row label={account.environments.length > 0 ? t("Signed in") : t("Via")}>{where}</Row>
         ) : null}
+        {account.possibleMatch ? (
+          <Row label={t("Possible match")}>{account.possibleMatch}</Row>
+        ) : null}
         <Row label={t("Checked")}>
-          {formatDayAwareTimestamp(account.limits.checkedAt, timestampFormat, now)}
+          {formatDayAwareTimestamp(checkedAt, timestampFormat, now)}
           {checkedAgo ? ` · ${checkedAgo}` : ""}
         </Row>
         {account.offline ? (
@@ -1154,7 +1158,8 @@ export function UsageLimitsPooled({
     shownCreditTargetsRef.current.has(target),
   );
   const accounts = collectLimitAccounts(presentations, workspaces);
-  const matrices = collectLimitPools(accounts, now).map(limitMatrix);
+  const [showSeparate, setShowSeparate] = useState(false);
+  const matrices = collectLimitPools(accounts, now, showSeparate).map(limitMatrix);
   const shownCreditTargets = new Set(
     matrices.flatMap((matrix) =>
       matrix.rows.flatMap(({ account }) =>
@@ -1230,6 +1235,16 @@ export function UsageLimitsPooled({
       <ResetCreditActivitiesContext value={creditActivities}>
         <TakeCreditFocusContext value={takeCreditFocus}>
           <SegmentPopoverContext value={segmentPopover}>
+            {matrices.some(({ pool }) => pool.hasLikelyDuplicates) ? (
+              <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                {showSeparate
+                  ? t("Showing possible duplicates separately.")
+                  : t("Totals are estimates. Likely duplicate weekly reports are grouped.")}
+                <Button variant="outline" size="xs" onClick={() => setShowSeparate(!showSeparate)}>
+                  {showSeparate ? t("Group likely duplicates") : t("Show all reports")}
+                </Button>
+              </div>
+            ) : null}
             {sections.map((section) => (
               <Fragment key={section.driver}>
                 <ProviderSection

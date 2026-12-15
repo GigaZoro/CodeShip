@@ -8685,6 +8685,7 @@ const catalog: MessageCatalog = {
   "Group by machine": "Групувати за комп’ютером",
   "Group by repository": "Групувати за репозиторієм",
   "Group by repository path": "Групувати за шляхом репозиторію",
+  "Group likely duplicates": "Згрупувати ймовірні дублікати",
   "group projects": "групувати проєкти",
   "group threads": "групувати чати",
   "Group threads": "Групувати чати",
@@ -12396,6 +12397,7 @@ const catalog: MessageCatalog = {
   "Port forwarding needs the desktop app.":
     "Для переадресації портів потрібен настільний застосунок.",
   Portrait: "Портретна",
+  "Possible match": "Можливий збіг",
   "Post comment": "Опублікувати коментар",
   "Posting comment": "Публікація коментаря",
   "Posting...": "Публікація...",
@@ -15285,6 +15287,7 @@ const catalog: MessageCatalog = {
   "Show all in…": "Показувати всі у…",
   "Show all projects": "Показати всі проєкти",
   "Show all providers": "Показати всіх провайдерів",
+  "Show all reports": "Показати всі звіти",
   "Show all threads": "Показати всі чати",
   "Show app": "Показати застосунок",
   "Show Borders": "Показувати межі",
@@ -15408,6 +15411,7 @@ const catalog: MessageCatalog = {
   "Showing diagnostics for": "Показано діагностику для",
   "Showing identical items too.": "Показано й однакові елементи.",
   "Showing latest {count} commits": "Показано останні коміти: {count}",
+  "Showing possible duplicates separately.": "Можливі дублікати показано окремо.",
   "Showing previous monitoring results.": "Показано попередні результати моніторингу.",
   "Showing previous usage for {environments} · {period}":
     "Попередні дані про використання для {environments} · {period}",
@@ -18681,6 +18685,8 @@ const catalog: MessageCatalog = {
     "Сумарна резидентна пам’ять живих дочірніх процесів поточного процесу сервера. Оболонка застосунку для комп’ютера та інші батьківські процеси не враховуються.",
   "Total time": "Загальний час",
   Totals: "Підсумки",
+  "Totals are estimates. Likely duplicate weekly reports are grouped.":
+    "Загальні показники приблизні. Ймовірні дублікати тижневих звітів згруповано.",
   "Totals leave out {count} environments": "Підсумки не враховують середовища: {count}",
   "Totals leave out {environment}": "Підсумки не враховують {environment}",
   "Touch and hold for actions.": "Натисніть і утримуйте для дій.",

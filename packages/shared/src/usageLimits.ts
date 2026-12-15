@@ -437,6 +437,18 @@ export const DEFAULT_SOFT_DRAIN_5H_PERCENT = 88;
 /** Default soft-drain threshold (%) for weekly quota windows. */
 export const DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT = 92;
 
+/** Only an explicit weekly reset can release the reserve. A fallback hold end is not a refill. */
+export function finalDayWeeklyReset(
+  provider: ServerProvider,
+  window: ServerProviderUsageWindow,
+  now: number,
+): number | null {
+  if (window.kind !== "weekly" || window.usedPercent >= 100 || !isSubscriptionAccount(provider))
+    return null;
+  const reset = resetMillis(window);
+  return reset !== null && reset > now && reset - now <= DAY ? reset : null;
+}
+
 /** Headroom penalty applied per active concurrent run on an account to avoid dogpiling. */
 const ACTIVE_RUN_HEADROOM_PENALTY = 6;
 
@@ -478,7 +490,7 @@ export function hasLiveUsageWindows(
 }
 
 /**
- * First live, applicable usage window at or above the soft-drain threshold (88% session / 92% weekly).
+ * First applicable window at the soft-drain threshold, except usable final-day weekly quota.
  * Returns `undefined` while `usageAllowed === true` with no newer reading.
  */
 export function softDrainingUsageWindow(
@@ -497,7 +509,8 @@ export function softDrainingUsageWindow(
   const sessionPercent = thresholds?.sessionPercent ?? DEFAULT_SOFT_DRAIN_5H_PERCENT;
   const weeklyPercent = thresholds?.weeklyPercent ?? DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT;
   const exceedsThreshold = (window: ServerProviderUsageWindow) =>
-    window.usedPercent >= (window.kind === "weekly" ? weeklyPercent : sessionPercent);
+    window.usedPercent >= (window.kind === "weekly" ? weeklyPercent : sessionPercent) &&
+    finalDayWeeklyReset(provider, window, now) === null;
   const accountWide = (window: ServerProviderUsageWindow) =>
     usageWindowAppliesToModel(provider, window, null);
   const overThreshold = live.filter(exceedsThreshold);
@@ -535,6 +548,24 @@ export function softDrainingUsageWindow(
     windows.filter((window) => usageWindowAppliesToModel(provider, window, model)),
     end,
   );
+}
+
+/** Rank only known, usable weekly allowance. Admission and funding checks still apply. */
+export function expiringPlanReset(provider: ServerProvider, now: number, model: string | null) {
+  const rated = liveRateWindows(provider, now);
+  if (!rated || rated.limits.usageAllowed === false || rated.limits.unavailable) return null;
+  let earliest: number | null = null;
+  for (const window of rated.live) {
+    if (!usageWindowAppliesToModel(provider, window, model)) continue;
+    const remaining = rated.room(window);
+    if (remaining === null) continue;
+    const reset = finalDayWeeklyReset(provider, window, now);
+    // A turn is the only way to refresh a stream. Its age discount alone can reach
+    // zero before the final day, even with unused allowance in this same week.
+    if (remaining === 0 && !(rated.limits.streamOnly && reset !== null)) return null;
+    if (reset !== null) earliest = Math.min(earliest ?? reset, reset);
+  }
+  return earliest !== null && !softDrainingUsageWindow(provider, now, model) ? earliest : null;
 }
 
 /**
@@ -1173,6 +1204,14 @@ function hubIdentity(environmentId: EnvironmentId, source: UsageLimitSourceSnaps
 export interface LimitAccount {
   readonly key: string;
   readonly identity?: string | undefined;
+  readonly weeklySource?:
+    | {
+        readonly kind: "setup" | "signed-in";
+        readonly environmentId: EnvironmentId;
+        readonly label: string;
+      }
+    | undefined;
+  readonly possibleMatch?: string;
   readonly driver: ServerProvider["driver"];
   readonly displayName: string | null;
   readonly email: string | undefined;
@@ -1267,6 +1306,7 @@ export function collectLimitAccounts(
     const displayName = previous.displayName ?? next.displayName;
     accounts.set(key, {
       ...previous,
+      weeklySource: winner.weeklySource,
       email: previous.email ?? next.email,
       displayName:
         hubEmail &&
@@ -1294,11 +1334,33 @@ export function collectLimitAccounts(
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       if (!provider.usageLimits || limitsNotice(provider.usageLimits) !== null) continue;
-      const identity = resolveKey(nativeReport(provider)) ?? undefined;
+      const report = nativeReport(provider);
+      const identity = resolveKey(report) ?? undefined;
+      const { profile, subscription, login, workspace } =
+        workspaces.byNative.get(JSON.stringify([environmentId, provider.instanceId])) ??
+        accountIdentity(report);
+      const readable =
+        isConnected(presentation) &&
+        provider.auth.status === "authenticated" &&
+        !provider.usageLimits.unavailable;
+      const kind =
+        profile && identity === profile && !login && !subscription && !workspace
+          ? "setup"
+          : !profile && subscription && identity && !provider.usageLimits.streamOnly
+            ? "signed-in"
+            : undefined;
       const key = identity ?? `${environmentId}:${provider.instanceId}`;
       merge(key, {
         key,
         identity,
+        weeklySource:
+          readable && kind
+            ? {
+                kind,
+                environmentId,
+                label: [provider.displayName, label].filter(Boolean).join(" · "),
+              }
+            : undefined,
         driver: provider.driver,
         displayName: provider.displayName?.trim() || null,
         email: provider.auth.email,
@@ -1505,6 +1567,7 @@ export interface LimitPool {
   readonly driver: ServerProvider["driver"];
   readonly accounts: readonly LimitAccount[];
   readonly windows: readonly LimitPoolWindow[];
+  readonly hasLikelyDuplicates?: boolean;
 }
 
 function hasDuplicateCursorTotal(pool: LimitPool): boolean {
@@ -1566,9 +1629,94 @@ const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
   other: 3,
 };
 
+// A setup token may have no shared login identifier with a full reader. Infer only
+// for display, never for account identity, recovery or a reset-credit target.
+function weeklyMirrors(accounts: readonly LimitAccount[], now: number) {
+  const mirrors = new Map<LimitAccount, LimitAccount | null>();
+  if (!accounts.some((a) => a.weeklySource?.kind === "setup")) return mirrors;
+  const weeks = new Map<
+    number,
+    Array<{ account: LimitAccount; meter: ServerProviderUsageWindow }>
+  >();
+  for (const account of accounts) {
+    for (const meter of account.limits.windows) {
+      if (meter.kind !== "weekly" || usageWindowScope(account.driver, meter) !== "account")
+        continue;
+      const reset = resetMillis(meter);
+      if (reset === null || reset <= now) continue;
+      const entries = weeks.get(reset) ?? [];
+      entries.push({ account, meter });
+      weeks.set(reset, entries);
+    }
+  }
+  const pairs = [];
+  const corroborated = new Map<string, number>();
+  for (const [reset, entries] of weeks) {
+    if (entries.length !== 2) continue;
+    const stream = entries.find(({ account }) => account.weeklySource?.kind === "setup");
+    const full = entries.find(({ account }) => account.weeklySource?.kind === "signed-in");
+    if (
+      !stream ||
+      !full ||
+      !stream.account.limits.streamOnly ||
+      stream.account.limits.resetCredits ||
+      stream.account.limits.windows.length !== 1 ||
+      stream.meter.id !== full.meter.id ||
+      !full.account.limits.windows.some(
+        (w) => w.kind === "weekly" && usageWindowScope(full.account.driver, w) === "model",
+      ) ||
+      (stream.meter.usedPercent === 100) !== (full.meter.usedPercent === 100) ||
+      Math.abs(stream.meter.usedPercent - full.meter.usedPercent) > 1
+    )
+      continue;
+    const streamAge = usageObservationAge(stream.meter.observedAt, now);
+    const fullAge = usageObservationAge(
+      full.meter.observedAt ?? full.account.limits.accountReadAt ?? full.account.limits.checkedAt,
+      now,
+    );
+    if (
+      streamAge === null ||
+      fullAge === null ||
+      Math.max(streamAge, fullAge) > DAY ||
+      reset - now + Math.max(streamAge, fullAge) > defaultDurationMs.weekly ||
+      (streamAge === fullAge && stream.meter.usedPercent !== full.meter.usedPercent) ||
+      entries.some(
+        ({ meter }) =>
+          meter.windowDurationMins !== undefined &&
+          meter.windowDurationMins * MINUTE !== defaultDurationMs.weekly,
+      )
+    )
+      continue;
+    const sources = stream.account.environments.map((e) => e.environmentId);
+    if (full.account.environments.some((e) => sources.includes(e.environmentId))) continue;
+    // One coincidentally similar reset is not enough. Require a second distinct
+    // weekly reset matching between the same two machines.
+    const link = JSON.stringify([
+      stream.account.weeklySource!.environmentId,
+      full.account.weeklySource!.environmentId,
+    ]);
+    corroborated.set(link, (corroborated.get(link) ?? 0) + 1);
+    pairs.push({ stream, full, link, latest: streamAge < fullAge ? stream.meter : full.meter });
+  }
+  for (const { stream, full, link, latest } of pairs) {
+    if ((corroborated.get(link) ?? 0) < 2) continue;
+    mirrors.set(full.account, {
+      ...full.account,
+      possibleMatch: stream.account.weeklySource!.label,
+      limits: {
+        ...full.account.limits,
+        windows: full.account.limits.windows.map((w) => (w === full.meter ? latest : w)),
+      },
+    });
+    mirrors.set(stream.account, null);
+  }
+  return mirrors;
+}
+
 export function collectLimitPools(
   accounts: readonly LimitAccount[],
   now: number,
+  showSeparate = false,
 ): readonly LimitPool[] {
   const byDriver = new Map<ServerProvider["driver"], LimitAccount[]>();
   for (const account of accounts) {
@@ -1577,12 +1725,25 @@ export function collectLimitPools(
     else byDriver.set(account.driver, [account]);
   }
   return [...byDriver].map(([driver, members]) => {
-    const sorted = [...members].sort(
+    const mirrors = weeklyMirrors(members, now);
+    const visible =
+      showSeparate || !mirrors.size
+        ? members
+        : members.flatMap((account) => {
+            const match = mirrors.get(account);
+            return match === null ? [] : [match ?? account];
+          });
+    const sorted = [...visible].sort(
       (left, right) =>
         accountSortName(left).localeCompare(accountSortName(right)) ||
         left.key.localeCompare(right.key),
     );
-    return { driver, accounts: sorted, windows: poolWindows(sorted, now) };
+    return {
+      driver,
+      accounts: sorted,
+      windows: poolWindows(sorted, now),
+      ...(mirrors.size > 0 ? { hasLikelyDuplicates: true } : {}),
+    };
   });
 }
 
@@ -2522,17 +2683,27 @@ export function accountFailoverStatus(input: {
   if (expiryOrder) planAccounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
+  let active: ServerProvider | undefined;
+  let firstReset = Infinity;
   for (const account of planAccounts) {
     if (!isAccountReady(account)) continue;
     const until = limitedUntil(account, input.now);
-    if (until === undefined) {
-      return limited.length === 0
-        ? { kind: "ready", active: account }
-        : { kind: "switched", active: account, limited, until: earliest(returns) };
+    if (until !== undefined) {
+      if (!active) {
+        limited.push(account);
+        returns.push(until);
+      }
+      continue;
     }
-    limited.push(account);
-    returns.push(until);
+    if (!limited.length) return { kind: "ready", active: account };
+    const reset = expiringPlanReset(account, input.now, null) ?? Infinity;
+    if (!active || reset < firstReset) {
+      active = account;
+      firstReset = reset;
+    }
+    if (expiryOrder) break;
   }
+  if (active) return { kind: "switched", active, limited, until: earliest(returns) };
   return limited.length === 0 ? null : { kind: "exhausted", until: earliest(returns) };
 }
 

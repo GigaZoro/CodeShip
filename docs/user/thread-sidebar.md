@@ -848,11 +848,11 @@ With two or more accounts for one provider, choose **Switch to another account,
 else resume when the limit resets** in **Settings → Threads → When a thread hits
 a usage limit**. Arrange the tie-break account order in **Settings → Providers & models**. When
 an account stops a turn on a limit with a reset time, or Claude holds the turn
-open until that reset, the thread avoids accounts near their limit (soft-draining)
-and continues on the other signed-in account of that provider with the most
-remaining quota headroom (preferring accounts with a live usage reading over
-unread ones, and breaking ties by soonest weekly reset and then the saved account
-order). A reset less than
+open until that reset, the thread prefers another signed-in account of that provider
+with a live reading and room to run. It avoids accounts near their limit (soft-draining)
+except for weekly allowances in their last 24 hours. Those get priority in reset order
+while they still have room. Otherwise it prefers the most remaining quota, breaking
+ties by soonest weekly reset and then the saved account order. A reset less than
 five minutes away is waited out instead. An account that hit a limit is skipped
 until it resets. When the provider gives no reset, CodeShip holds the account for five
 hours from the refusal, or for its shortest reported usage window when that is shorter.
@@ -884,9 +884,8 @@ account a limited thread continues on right now. When no other account has room,
 thread waiting on an account whose banked reset was just redeemed continues there; see
 [Track subscription limits](usage.md#track-subscription-limits). When an
 account's login is rejected before the agent does any work, the thread sends its message
-again on the healthiest other signed-in account with usage left (avoiding soft-draining
-accounts and preferring the most remaining headroom, then soonest weekly reset and
-the saved order), right away or as soon as one gets usage back within a day.
+again on the healthiest other signed-in account with usage left, in the same order as
+for a usage limit, right away or as soon as one gets usage back within a day.
 
 An account that must sign in to an MCP server again (such as ThreadPage, shown as a
 manual step on the provider) would start the chat without that server's tools. With
@@ -920,7 +919,8 @@ from their own catalog. Naming a model or effort keeps that requirement.
 
 Auto reads the usage left and reset times of each account. It spends allowance that
 resets soonest first, so usage does not expire unused, and balances new work so providers
-run out together. It keeps room for required workflow participants. With too little usage
+run out together. In the last 24 hours before a weekly reset, even a partial reading
+can give that subscription priority. It keeps room for required workflow participants. With too little usage
 data to compare providers, it rotates through the eligible ones. The composer shows
 **Auto**, and **Auto · model** once Auto has chosen. The conversation shows the reason
 for the choice and, when a reset affected it, the reset time. The thread keeps its

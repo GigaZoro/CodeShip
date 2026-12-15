@@ -951,6 +951,98 @@ describe("pools", () => {
     },
   );
 
+  it("counts four likely weekly mirrors once in the pool without linking logins or reset targets", () => {
+    const report = (index: number, left: number, stream: boolean) => {
+      const resetsAt = `2026-09-0${4 + index}T12:00:00.000Z`;
+      const meter = { ...weekly, resetsAt, usedPercent: 100 - left };
+      return provider({
+        driver: claude,
+        instanceId: ProviderInstanceId.make(`${stream ? "stream" : "browser"}-${index}`),
+        auth: stream
+          ? { status: "authenticated", profileId: `oauth-token:000000000000000${index}` }
+          : { status: "authenticated", email: `user${index}@example.com` },
+        usageLimits: stream
+          ? { checkedAt, streamOnly: true, windows: [{ ...meter, observedAt: checkedAt }] }
+          : {
+              checkedAt: "2026-09-03T11:30:00.000Z",
+              accountKey: `member-${index}`,
+              windows: [meter, { ...meter, id: "seven_day_fable", usedPercent: 4 }],
+              resetCredits: { availableCount: 1 },
+            },
+      });
+    };
+    const streams = [0, 10, 35, 58, 32].map((left, i) => report(i, left, true));
+    const full = [0, 10, 35, 57].map((left, i) => report(i, left, false));
+    full.push(report(5, 98, false));
+    const pool = (first: ServerProvider[], second: ServerProvider[], phase = "connected") => {
+      const presentations = new Map([
+        [
+          EnvironmentId.make("a"),
+          { ...laptop, connection: { phase }, serverConfig: { providers: first } },
+        ],
+        [EnvironmentId.make("b"), { ...laptop, serverConfig: { providers: second } }],
+      ]);
+      const accounts = collectLimitAccounts(presentations);
+      expect(accounts).toHaveLength(first.length + second.length);
+      expect(collectLimitPools(accounts, now, true)[0]?.accounts).toHaveLength(accounts.length);
+      return collectLimitPools(accounts, now)[0]!;
+    };
+    for (const result of [pool(streams, full), pool(full, streams)]) {
+      expect(result.accounts).toHaveLength(6);
+      expect(result.windows.find((w) => w.id === "seven_day")?.remainingPercent).toBe(39);
+      expect(result.windows.find((w) => w.id === "seven_day_fable")?.members).toHaveLength(5);
+      expect(
+        result.accounts.filter((a) => a.limits.resetCredits).map((a) => a.redeem?.input),
+      ).toEqual(full.map(({ instanceId }) => ({ instanceId })));
+    }
+    // Neither an isolated coincidence nor an ambiguous reset establishes a mirror.
+    expect(pool(streams.slice(0, 1), full.slice(0, 1)).accounts).toHaveLength(2);
+    const collision = {
+      ...report(2, 35, false),
+      instanceId: ProviderInstanceId.make("other"),
+      usageLimits: { ...full[2]!.usageLimits!, accountKey: "different" },
+    };
+    expect(pool(streams, [...full, collision]).accounts).toHaveLength(8);
+    expect(pool([...streams, ...full], []).accounts).toHaveLength(10);
+    expect(pool(streams, [report(0, 30, false), ...full.slice(1)]).accounts).toHaveLength(7);
+    expect(pool(streams, [report(0, 1, false), ...full.slice(1)]).accounts).toHaveLength(7);
+    expect(pool([report(0, 1, true), ...streams.slice(1)], full).accounts).toHaveLength(7);
+    expect(pool(streams, full, "disconnected").accounts).toHaveLength(10);
+    const old = streams.map((stream) => ({
+      ...stream,
+      usageLimits: {
+        ...stream.usageLimits!,
+        windows: stream.usageLimits!.windows.map((meter) => ({
+          ...meter,
+          observedAt: "2026-08-25T12:00:00.000Z",
+        })),
+      },
+    }));
+    expect(pool(old, full).accounts).toHaveLength(10);
+    // The same setup logins also exist on a sleeping laptop. Its older cached
+    // readings neither count a second time nor invalidate the connected sources.
+    const withLaptop = collectLimitAccounts(
+      new Map([
+        [
+          EnvironmentId.make("laptop"),
+          {
+            ...laptop,
+            connection: { phase: "disconnected" },
+            serverConfig: {
+              providers: old.map((p) => ({
+                ...p,
+                usageLimits: { ...p.usageLimits!, checkedAt: "2026-08-25T12:00:00.000Z" },
+              })),
+            },
+          },
+        ],
+        [EnvironmentId.make("a"), { ...laptop, serverConfig: { providers: streams } }],
+        [EnvironmentId.make("b"), { ...laptop, serverConfig: { providers: full } }],
+      ]),
+    );
+    expect(collectLimitPools(withLaptop, now)[0]?.accounts).toHaveLength(6);
+  });
+
   it("counts one Claude setup token once when only older machines report an account ID", () => {
     const profileId = "oauth-token:0123456789abcdef";
     const older = provider({
@@ -3416,6 +3508,23 @@ describe("accountFailoverStatus", () => {
             : {}),
           ...("until" in result ? { until: result.until } : {}),
         };
+
+  it("shows a final-day plan as the next switch after a limited account", () => {
+    const expiring = account("soon", {
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [
+          { ...window, id: "week", kind: "weekly", windowDurationMins: 10080, usedPercent: 95 },
+        ],
+      },
+    });
+    const spent = account("spent", { usageLimits: limitedUntil(window.resetsAt) });
+    expect(ids(status([spent, account("later"), expiring]))).toMatchObject({
+      kind: "switched",
+      active: "soon",
+      limited: ["spent"],
+    });
+  });
 
   it("never reports a pay-per-use account as a switching target", () => {
     const driver = ProviderDriverKind.make("claudeAgent");

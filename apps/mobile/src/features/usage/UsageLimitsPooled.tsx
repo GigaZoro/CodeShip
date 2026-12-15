@@ -381,6 +381,7 @@ function AccountSegment({
 
 function PoolWindowCard({
   pool,
+  showSeparate,
   color,
   now,
   environmentIds,
@@ -389,6 +390,7 @@ function PoolWindowCard({
   wide,
 }: {
   readonly pool: LimitPoolWindow;
+  readonly showSeparate: boolean;
   readonly color: string;
   readonly now: number;
   readonly environmentIds: readonly string[] | null;
@@ -408,6 +410,7 @@ function PoolWindowCard({
       accountKey: account.key,
       windowId: pool.id,
       windowKind: pool.kind,
+      showSeparate,
       environmentIds,
     });
   const summary = (
@@ -670,7 +673,8 @@ export function UsageLimitsSection({
   const workspaces = useAtomValue(accountWorkspacesAtom);
   const accounts = collectLimitAccounts(selected, workspaces);
   const now = useUsageLimitNow(() => showsRelativeLimitTimes(accounts));
-  const pools = collectLimitPools(accounts, now);
+  const [showSeparate, setShowSeparate] = useState(false);
+  const pools = collectLimitPools(accounts, now, showSeparate);
   const failover = collectAccountFailover(selected, now);
   const notices = collectLimitNotices(selected);
   const externalLinks = collectExternalUsageLinks(selected);
@@ -722,6 +726,24 @@ export function UsageLimitsSection({
           ))}
         </View>
       ))}
+      {pools.some((pool) => pool.hasLikelyDuplicates) ? (
+        <View className="px-1">
+          <Text className="text-sm text-foreground-muted">
+            {showSeparate
+              ? t("Showing possible duplicates separately.")
+              : t("Totals are estimates. Likely duplicate weekly reports are grouped.")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            className="min-h-[44px] justify-center"
+            onPress={() => setShowSeparate(!showSeparate)}
+          >
+            <Text className="text-sm font-t3-medium text-foreground">
+              {showSeparate ? t("Group likely duplicates") : t("Show all reports")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
       {sections.map(({ driver, pool }) => (
         <Fragment key={driver}>
           <View className="gap-3">
@@ -756,6 +778,7 @@ export function UsageLimitsSection({
                     <PoolWindowCard
                       key={`${window.kind}:${window.id}`}
                       pool={window}
+                      showSeparate={showSeparate}
                       color={colors[usageProviderKind(driver) ?? "codex"]}
                       now={now}
                       environmentIds={
@@ -815,6 +838,7 @@ export function UsageLimitsSection({
 
 type AccountScreenProps = StaticScreenProps<{
   accountKey: string;
+  showSeparate?: boolean;
   windowId: string;
   windowKind: LimitPoolWindow["kind"];
   environmentIds: readonly string[] | null;
@@ -832,14 +856,22 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
       : new Map([...presentations].filter(([id]) => selectedIds.has(id)));
   const workspaces = useAtomValue(accountWorkspacesAtom);
   const accounts = collectLimitAccounts(selected, workspaces);
-  const nowMinute = useNowMinuteMs();
-  const nowAtReset = useUsageLimitNow((at) => {
-    const reading = findLimitAccountWindow(
-      collectLimitPools(accounts, at),
+  // A refresh can group the report while its detail screen is still open.
+  const readingAt = (at: number) => {
+    const pools = collectLimitPools(accounts, at, route.params.showSeparate);
+    const reading = findLimitAccountWindow(pools, accountKey, windowId, windowKind);
+    if (reading || route.params.showSeparate || !pools.some((pool) => pool.hasLikelyDuplicates))
+      return reading;
+    return findLimitAccountWindow(
+      collectLimitPools(accounts, at, true),
       accountKey,
       windowId,
       windowKind,
     );
+  };
+  const nowMinute = useNowMinuteMs();
+  const nowAtReset = useUsageLimitNow((at) => {
+    const reading = readingAt(at);
     const expires = reading?.account.redeem
       ? reading.account.limits.resetCredits?.nextExpiresAt
       : undefined;
@@ -848,12 +880,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
     );
   });
   const now = Math.max(nowMinute, nowAtReset);
-  const detail = findLimitAccountWindow(
-    collectLimitPools(accounts, now),
-    accountKey,
-    windowId,
-    windowKind,
-  );
+  const detail = readingAt(now);
   const account = detail?.account;
   const window = detail?.window;
   const evenPace = window ? paceRemainingPercent(window, now) : null;
@@ -928,10 +955,13 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
               ) : null}
               <Text selectable className="text-sm text-foreground-muted">
                 {t("Checked at {time}", {
-                  time: new Date(account.limits.checkedAt).toLocaleString(getFormattingLocale(), {
-                    dateStyle: "medium",
-                    timeStyle: "short",
-                  }),
+                  time: new Date(window.observedAt ?? account.limits.checkedAt).toLocaleString(
+                    getFormattingLocale(),
+                    {
+                      dateStyle: "medium",
+                      timeStyle: "short",
+                    },
+                  ),
                 })}
               </Text>
             </View>
@@ -948,6 +978,14 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
               ) : (
                 <Text className="text-sm text-foreground-muted">{account.sourceLabel}</Text>
               )}
+              {account.possibleMatch ? (
+                <View className="gap-1">
+                  <Text className="text-sm font-t3-medium text-foreground">
+                    {t("Possible match")}
+                  </Text>
+                  <Text className="text-sm text-foreground-muted">{account.possibleMatch}</Text>
+                </View>
+              ) : null}
             </View>
             {account.redeem && account.limits.resetCredits ? (
               <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">

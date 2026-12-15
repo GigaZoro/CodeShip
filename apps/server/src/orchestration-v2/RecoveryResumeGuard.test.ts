@@ -659,6 +659,40 @@ describe("RecoveryResumeGuard pure policy", () => {
     // A turn is the only way to refresh this reading. Its routing estimate is below 15%.
     assert.equal(decide(weeklyStream(60), fourDaysLater).kind, "allow");
     const low = weeklyStream(12);
+    const finalDay = {
+      ...low,
+      usageLimits: {
+        ...low.usageLimits!,
+        windows: [
+          {
+            ...low.usageLimits!.windows[0]!,
+            resetsAt: DateTime.formatIso(DateTime.add(T0, { hours: 24 })),
+          },
+        ],
+      },
+    };
+    assert.equal(decide(finalDay, T0_MS).kind, "allow");
+    assert.equal(
+      decide({ ...finalDay, usageLimits: { ...finalDay.usageLimits, usageAllowed: false } }, T0_MS)
+        .kind,
+      "defer",
+    );
+    assert.equal(
+      decide(
+        {
+          ...finalDay,
+          usageLimits: {
+            ...finalDay.usageLimits,
+            windows: [
+              ...finalDay.usageLimits.windows,
+              { ...finalDay.usageLimits.windows[0]!, id: "session", kind: "session" },
+            ],
+          },
+        },
+        T0_MS,
+      ).kind,
+      "defer",
+    );
     assert.deepEqual(decide(low, T0_MS + 10 * 60_000), {
       kind: "defer",
       reason: "low_remaining_headroom",

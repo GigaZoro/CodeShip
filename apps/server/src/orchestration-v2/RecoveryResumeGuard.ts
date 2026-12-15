@@ -13,6 +13,7 @@ import { resolveSelectableModel } from "@t3tools/shared/model";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   exhaustedUsageWindow,
+  finalDayWeeklyReset,
   usageObservationFresh,
   usageWindowAppliesToModel,
   usageWindowLimitEnd,
@@ -405,6 +406,7 @@ export function evaluateRecoveryScarcity(input: {
     // The exhaustion check above already accounts for banked resets and pooled limits.
     if (
       window.usedPercent >= 100 ||
+      finalDayWeeklyReset(target, window, input.nowMs) !== null ||
       !usageWindowAppliesToModel(target, window, canonicalTargetModel) ||
       !usageObservationFresh(window.observedAt ?? readAt, input.nowMs) ||
       usageWindowLimitEnd(limits, window) <= input.nowMs

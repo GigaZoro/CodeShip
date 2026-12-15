@@ -216,6 +216,11 @@ terminal at most every six hours and again when the account reaches a limit, and
 a reset.
 
 The same account signed in on more than one environment, or reported by a hub as well, counts once.
+Claude setup tokens can report a weekly limit without identifying the login. When several of
+these readings closely match sign-ins on another machine and their reset times agree, Limits
+groups the likely duplicates and marks totals as estimates. Open a reading to see its **Possible match**. Choose **Show all
+reports** to check them separately, including their effect on the totals. Grouping leaves your
+sign-ins and reset credits alone.
 Filter with the environment dropdown to see what a single machine has.
 
 Each provider says when its limits were last checked, going by its oldest reading; on web, hover
@@ -250,6 +255,11 @@ Auto uses the quota windows that apply to the selected model. A shared window ca
 several models or sign-ins. When Auto selects a model for new work, the conversation
 shows its reason and any reset that affected the decision. A partial or unknown reading
 means the provider did not supply enough current information to measure all its limits.
+
+The low-balance warning at 10% still lets you use your subscription. In the last 24 hours
+before a weekly reset, Auto and account switching favor eligible work on that allowance,
+even when only a weekly reading is available. Session limits, provider holds and API credit
+spending limits still apply. CodeShip only uses the allowance when you have work to run.
 
 Pick `/usage-limits` from the composer's command menu, or send it as a message, to check the
 current model's limits without leaving the conversation. The result opens above the composer and

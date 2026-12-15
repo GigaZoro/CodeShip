@@ -11,6 +11,7 @@ import {
 } from "@t3tools/provider-core/server/usageLimits";
 import * as Schema from "effect/Schema";
 import {
+  expiringPlanReset,
   refusalScopeCoversModel,
   remainingUsagePercent,
   shouldUseClaudeApiCredits,
@@ -27,6 +28,7 @@ export type AutoQuotaRecovery =
 export interface AutoQuotaRoute {
   readonly selection: ModelSelection;
   readonly onCredits: boolean;
+  readonly expiringPlanResetMs?: number;
   readonly recovery: AutoQuotaRecovery;
   readonly inventory: "measured" | "partial" | "unknown";
   readonly windows: ReadonlyArray<
@@ -329,9 +331,14 @@ export function autoQuotaCapacities(
               ? "measured"
               : "partial";
         }
+        const expiring =
+          admission.onCredits || usingIncludedApiCredits
+            ? null
+            : expiringPlanReset(observed, input.nowMs, admission.model);
         routes.push({
           selection: { ...selection, model: admission.model },
           onCredits: admission.onCredits,
+          ...(expiring !== null ? { expiringPlanResetMs: expiring } : {}),
           recovery: recoveryOf(admission, input.nowMs),
           inventory,
           windows,

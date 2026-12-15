@@ -72,6 +72,7 @@ import {
   hasUsableApiCredit,
   isPayPerUseAccount,
   exhaustedUsageWindow,
+  expiringPlanReset,
   hasLiveUsageWindows,
   isCodexCloudAccount,
   isSubscriptionAccount,
@@ -815,11 +816,6 @@ export type AccountEligibility =
   | "usage_limited";
 
 /**
- * Accounts of `driver` that can run `model` now: plan usage before prepaid credits, signed-in MCP
- * before pending sign-in, then healthy with live usage, unread, and soft-draining. Within each
- * tier: headroom (or earliest weekly reset with `preferEarliestReset`), weekly reset, saved order.
- */
-/**
  * Whether T3 can tell an account's room for `model`: either the driver reports usage resets and
  * rejected logins directly, or this account already carries live usage windows or active usage
  * refusals covering `model` (AB#7597).
@@ -900,6 +896,8 @@ function scheduledAccountScore(provider: ServerProvider, nowMs: number, model: s
     accountHeadroomPercent(provider, nowMs, model) / Math.max(hours, SCHEDULED_MIN_RESET_HOURS)
   );
 }
+
+/** Eligible accounts by funding, tool access and health, then final-day allowance and headroom. */
 export function accountsWithRoom(
   input: AccountSearch & McpSignIns,
   observe?: ObserveAccount,
@@ -926,6 +924,10 @@ export function accountsWithRoom(
         instanceId: provider.instanceId,
         model: admission.model,
         onCredits: admission.onCredits,
+        expiringReset:
+          admission.onCredits || softDraining
+            ? null
+            : expiringPlanReset(provider, input.nowMs, admission.model),
         healthTier: softDraining
           ? 2
           : hasLiveUsageWindows(provider, input.nowMs, admission.model)
@@ -951,6 +953,8 @@ export function accountsWithRoom(
       if (needsSignIn(a) !== needsSignIn(b)) return Number(needsSignIn(a)) - Number(needsSignIn(b));
       // Keep known-healthy > unread > soft-draining ahead of preferEarliestReset so scheduled runs avoid soft-draining accounts.
       if (a.healthTier !== b.healthTier) return a.healthTier - b.healthTier;
+      if (a.expiringReset !== b.expiringReset)
+        return (a.expiringReset ?? Infinity) - (b.expiringReset ?? Infinity);
       if (input.preferEarliestReset && a.score !== b.score) return b.score - a.score;
       return compareAccountsByHeadroom(a, b, input.nowMs);
     })
@@ -2444,7 +2448,7 @@ export class AccountRouting extends Context.Service<
     /**
      * Subscription accounts that can run this model: plan usage before prepaid credits, signed-in
      * MCP before pending sign-in, then healthy with live usage, unread, and soft-draining; within
-     * each tier, remaining headroom, soonest weekly reset, and saved failover order. Lists MCP first.
+     * each tier, final-day weekly reset, headroom, next weekly reset, then saved failover order.
      */
     readonly accountsWithRoom: (
       input: {

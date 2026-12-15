@@ -412,6 +412,78 @@ function MatrixLimits({ presentations = matrixReadings() } = {}) {
 }
 
 describe("UsageLimitsPooled table", () => {
+  it("can show and regroup weekly reports without losing the source of a possible match", async () => {
+    await page.viewport(1280, 900);
+    const reading = (stream: boolean, index: number, left: number): ServerProvider => {
+      const name = `${stream ? "Token" : "Plan"} ${index}`;
+      const weekly = {
+        ...MATRIX_WINDOWS[1],
+        id: "seven_day",
+        usedPercent: 100 - left,
+        resetsAt: `2026-10-${26 + index}T16:00:00.000Z`,
+      };
+      return {
+        ...managedChatGpt(`claude_${stream}_${index}`, name),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        auth: stream
+          ? { status: "authenticated", profileId: `oauth-token:000000000000000${index}` }
+          : { status: "authenticated", email: `plan${index}@example.com` },
+        usageLimits: stream
+          ? {
+              checkedAt,
+              streamOnly: true,
+              windows: [{ ...weekly, observedAt: "2026-10-25T15:50:00.000Z" }],
+            }
+          : {
+              checkedAt,
+              accountKey: `plan-${index}`,
+              windows: [
+                weekly,
+                { ...weekly, id: "seven_day_fable", label: "Weekly · Fable", usedPercent: 4 },
+              ],
+            },
+      };
+    };
+    const sources = (label: string, providers: ServerProvider[]) => ({
+      entry: { target: { label } },
+      serverConfig: { providers },
+    });
+    const presentations = new Map([
+      [
+        EnvironmentId.make("desk"),
+        sources(
+          "Desk",
+          [0, 10, 35, 57].map((left, i) => reading(false, i, left)).concat(reading(false, 5, 98)),
+        ),
+      ],
+      [
+        EnvironmentId.make("server"),
+        sources(
+          "Server",
+          [0, 10, 35, 58, 32].map((left, i) => reading(true, i, left)),
+        ),
+      ],
+    ]);
+    await using screen = await render(
+      <div className="bg-background text-foreground">
+        <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />
+      </div>,
+    );
+    const expand = screen.getByRole("button", { name: "Show all reports" });
+    await expect.element(expand).toBeVisible();
+    const rows = screen.getByRole("rowheader");
+    expect(rows.elements()).toHaveLength(7);
+    expect(screen.container.textContent).toContain("39% left");
+    expect(await axeViolations(screen.container)).toEqual([]);
+    await expand.click();
+    expect(rows.elements()).toHaveLength(11);
+    expect(screen.container.textContent).toContain("34% left");
+    await screen.getByRole("button", { name: "Group likely duplicates" }).click();
+    expect(rows.elements()).toHaveLength(7);
+    await screen.getByRole("button", { name: /^Plan 1: 10% left/ }).click();
+    await expect.element(page.getByRole("dialog").getByText("Token 1 · Server")).toBeVisible();
+  });
+
   it("shows one table per provider and each account's reset credits only once", async () => {
     await page.viewport(1280, 900);
     await using screen = await render(<MatrixLimits />);

@@ -159,6 +159,30 @@ function replayStarts(initial: AutoQuotaCandidate[], count: number) {
 }
 
 describe("Auto quota routing", () => {
+  it("uses a declared weekly deadline without a refill history only when the charge fits", () => {
+    const other = candidate("a");
+    const pick = (meter: Partial<Meter>, known = true) => {
+      const plan = candidate("b", [{ jobs: 5, resetMinutes: 45, refill: null, ...meter }], {
+        known,
+      });
+      return chooseAutoQuotaRoute(
+        [
+          other,
+          {
+            ...plan,
+            route: { ...plan.route, expiringPlanResetMs: now + 45 * min },
+          },
+        ],
+        time,
+      )!;
+    };
+    expect(pick({}).reason).toBe("upcoming_reset");
+    expect(pick({ delay: 46 * min }).effectiveResetAtMs).toBeNull();
+    expect(pick({ reserved: 5 }).effectiveResetAtMs).toBeNull();
+    expect(pick({ pending: 1 }, false).effectiveResetAtMs).toBeNull();
+    expect(pick({}, false).reason).toBe("upcoming_reset");
+  });
+
   it("gives near expiry priority only when charging before it preserves effective room after every required pool and workflow", () => {
     const other = candidate("healthy");
     const expiring = (

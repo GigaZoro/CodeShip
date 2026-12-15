@@ -101,8 +101,9 @@ policy. Approving without a code starts at **Read only**:
   Named targets, including targets supplied in Auto's brief, obey the same hold as
   Auto and inherited targets.
   Provider-only targets keep the parent's account and effort while it can run the
-  model on plan usage with MCP signed in; otherwise they avoid soft-draining accounts
-  and pick the healthy account with the most remaining headroom (preferring accounts
+  model on plan usage with MCP signed in. Otherwise they favor usable weekly allowances
+  that reset in the next 24 hours, soonest first. Outside that window they avoid soft-draining
+  accounts and pick the healthy account with the most remaining headroom (preferring accounts
   with a live usage reading over unread ones, and breaking ties by soonest weekly
   reset and then the saved account order). A provider-attributed limit on
   one model family is marked with `usageLimited: true` on that family's models alone.

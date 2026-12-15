@@ -125,8 +125,21 @@ function usefulAutoQuotaReset(
   time: AutoQuotaPolicyTime,
 ): number | null {
   const windows = candidate.budgets;
-  if (!windows?.length || windows.some((w) => w.chargeDelayMs === null || w.fixedPerHour === null))
-    return null;
+  const reset = candidate.route.expiringPlanResetMs;
+  const weekly =
+    reset !== undefined && reset > time.nowMs && reset - time.nowMs <= time.expiryHorizonMs
+      ? reset
+      : null;
+  if (!windows) {
+    // A stream can name the deadline before we have a cost history. Don't
+    // keep sending turns against the same unrefreshed balance.
+    if (weekly === null || !candidate.facts.knownChargePath) return null;
+    for (const pool of candidate.facts.pools.values()) {
+      if (pool.outstandingTurns !== 0 || (pool.protectedTurns ?? 0) > 0) return null;
+    }
+    return weekly;
+  }
+  if (windows.some((w) => w.chargeDelayMs === null || w.fixedPerHour === null)) return null;
   const chargeBy = time.nowMs + Math.max(...windows.map((w) => w.chargeDelayMs!));
   if (windows.some((w) => w.resetAtMs !== null && w.resetAtMs <= chargeBy)) return null;
   if (
@@ -175,6 +188,15 @@ function usefulAutoQuotaReset(
     const served = room(1);
     if (served >= 1 && Math.abs(served - room(0)) <= 1e-8) return deadline;
   }
+  // The provider can report a weekly reset before we have observed a refill.
+  // Keep the charge-time check above and leave all reserved and fixed work room.
+  if (
+    weekly !== null &&
+    windows.every(
+      (w) => w.remaining - w.reserved - w.fixedPerHour! * ((weekly - time.nowMs) / HOUR) >= 1,
+    )
+  )
+    return weekly;
   return null;
 }
 
@@ -316,8 +338,11 @@ export function chooseAutoQuotaRoute(
   if (tierDistance) {
     routes = minimum(routes, tierDistance);
   }
-  if (!workflowFailure) {
-    for (const route of routes) expiry.set(route, usefulAutoQuotaReset(route, time));
+  if (workflowFailure !== "accepted_workflow") {
+    for (const candidate of routes) {
+      if (!workflowFailure || !candidate.budgets)
+        expiry.set(candidate, usefulAutoQuotaReset(candidate, time));
+    }
     narrow(
       minimum(routes, (r) => expiry.get(r) ?? Infinity),
       "upcoming_reset",

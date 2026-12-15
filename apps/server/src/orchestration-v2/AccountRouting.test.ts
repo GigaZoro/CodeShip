@@ -443,11 +443,11 @@ describe("pay-per-use account priority", () => {
       },
     ],
   ])("ranks plan accounts as usual when the API account %s", (_, account, overrides) => {
-    // Expiry order would pick the third account. Without it, the second has more headroom.
+    // Outside the final day, only API billing order would pick the third account.
     const search = input([
       { ...api("available"), ...account },
       plan(second, "2026-11-06T12:00:00.000Z"),
-      plan(third, "2026-11-04T12:00:00.000Z", 60),
+      plan(third, "2026-11-04T13:00:00.000Z", 60),
     ]);
     const context = {
       ...search,
@@ -5898,7 +5898,31 @@ describe("soft-drain avoidance and headroom spreading", () => {
     );
   });
 
-  it("avoids soft-draining accounts on scheduled runs, then prefers earliest weekly reset, headroom, and saved order", () => {
+  it("uses the last weekly allowance on its final day for new and scheduled work", () => {
+    const lastDay = "2026-11-04T12:00:00.000Z";
+    for (const preferEarliestReset of [false, true]) {
+      const pick = (first: ServerProvider) =>
+        accountsWithRoom({
+          projectId,
+          settings: settings([primary, second]),
+          providers: [first, withUsage(second, [weekly(20)])],
+          recordedLimits: new Map(),
+          mcpSignInsNeeded: signIns(),
+          driver: claude,
+          model: "claude-opus-5-5",
+          nowMs,
+          preferEarliestReset,
+        })[0]?.instanceId;
+      assert.equal(pick(withUsage(primary, [weekly(95, lastDay)])), primary);
+      assert.equal(pick(withUsage(primary, [weekly(90, "2026-11-04T00:00:00.000Z")])), primary);
+      assert.equal(pick(withUsage(primary, [weekly(95, "2026-11-04T12:00:00.001Z")])), second);
+      assert.equal(pick(withUsage(primary, [weekly(100, lastDay)])), second);
+      assert.equal(pick(withUsage(primary, [session(95), weekly(95, lastDay)])), second);
+      assert.equal(pick(withUsage(primary, [weekly(95, lastDay, "seven_day_sonnet")])), second);
+    }
+  });
+
+  it("avoids soft-draining accounts before their final day on scheduled runs, then prefers earliest weekly reset, headroom, and saved order", () => {
     const base = {
       projectId,
       settings: settings([primary, second, third]),
@@ -5915,7 +5939,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
       accountsWithRoom({
         ...base,
         providers: [
-          withUsage(primary, [weekly(93, "2026-11-04T00:00:00.000Z")]),
+          withUsage(primary, [weekly(93, "2026-11-04T13:00:00.000Z")]),
           withUsage(second, [weekly(20, "2026-11-08T00:00:00.000Z")]),
           withUsage(third, [weekly(50, "2026-11-06T00:00:00.000Z")]),
         ],
@@ -6273,7 +6297,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
         preferEarliestReset: true,
         providers: [
           provider(primary),
-          withUsage(second, [weekly(93, "2026-11-04T00:00:00.000Z")]),
+          withUsage(second, [weekly(93, "2026-11-04T13:00:00.000Z")]),
           withUsage(third, [weekly(30, "2026-11-08T00:00:00.000Z")]),
         ],
       }).map((account) => account.instanceId),
