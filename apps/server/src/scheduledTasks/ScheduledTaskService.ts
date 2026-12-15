@@ -7838,7 +7838,7 @@ export const layer = Layer.effect(
       }
       if (prior.result_json === null) {
         return yield* taskError(
-          "This request was accepted. Check the task's runs before retrying.",
+          "This request was accepted but the result is unknown. Check list_scheduled_tasks. Use a new clientRequestId only if you confirm the task never started and is no longer pending.",
           { taskId: task.id },
         );
       }

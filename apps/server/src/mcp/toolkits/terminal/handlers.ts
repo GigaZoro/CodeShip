@@ -381,7 +381,7 @@ export const layer = McpToolAccess.toLayer(TerminalToolkit, {
         }
         if (request?.kind === "pending") {
           return yield* invalid(
-            "This input may already have reached the terminal. Check terminal_read before retrying.",
+            "This clientRequestId is reserved. Check terminal_read. Use a new clientRequestId only if you confirm the write failed before any input reached the terminal.",
           );
         }
         const sessions = yield* terminals.readThread(thread.id);

@@ -2641,6 +2641,26 @@ it.effect("a manual retry replays its first dispatch even after another run", ()
   ),
 );
 
+it.effect("an accepted manual request without a result stays reserved", () =>
+  withRunConditions(
+    () => Effect.succeed(NO_WORK),
+    ({ service, launches, sql }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          conditionTask(),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* sql`INSERT INTO scheduled_task_manual_requests (run_id, task_id)
+          VALUES ('manual:pending', ${task.id})`;
+        const refusal = yield* service
+          .runNow({ id: task.id, requestKey: "pending" })
+          .pipe(Effect.flip);
+        assert.match(refusal.message, /list_scheduled_tasks.*new clientRequestId only if/);
+        assert.equal(yield* Queue.size(launches), 0);
+      }),
+  ),
+);
+
 it.effect("run now starts the chat without running the check", () =>
   withRunConditions(
     () => Effect.succeed(NO_WORK),

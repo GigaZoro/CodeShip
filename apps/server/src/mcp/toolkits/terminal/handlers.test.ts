@@ -354,7 +354,7 @@ it.effect("an interrupted terminal write with an unknown outcome stays reserved"
     const { result } = yield* callTool(retry, world);
     expect(result).toMatchObject({
       code: "invalid_request",
-      message: expect.stringContaining("terminal_read"),
+      message: expect.stringMatching(/terminal_read.*new clientRequestId only if/),
     });
     expect(terminal.writes).toEqual(["build\r"]);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
