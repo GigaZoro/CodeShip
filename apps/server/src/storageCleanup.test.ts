@@ -3399,7 +3399,7 @@ it.effect("requires the approved child's result and a completed parent run that 
     yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed', payload_json = '{"userMessageId":"started-earlier"}' WHERE run_id = 'reader'`;
     expect(yield* consumed()).toBe(true);
     yield* setWake(oldWake);
-    expect(yield* consumed()).toBe(false);
+    expect(yield* consumed()).toBe(true);
     yield* setWake(wake);
     yield* sql`UPDATE orchestration_v2_projection_context_transfers SET target_thread_id = 'elsewhere'`;
     expect(yield* consumed()).toBe(false);
@@ -3456,6 +3456,18 @@ it.effect("requires the approved child's result and a completed parent run that 
     expect(yield* consumed()).toBe(true);
     yield* batch([siblingId, taskId]);
     expect(yield* consumed()).toBe(false);
+    const unlabelled = members.map((row) => ({ ...row, childThreadId: null }));
+    const olderBatch = (taskIds: NodeId[]) =>
+      setWake({
+        ...wake,
+        delegatedCompletion: { parentRunId: "spawner", taskIds },
+        text: Orchestrator.delegatedCompletionWakeDetail(taskIds, unlabelled),
+      });
+    yield* olderBatch([taskId, siblingId]);
+    expect(yield* consumed()).toBe(true);
+    yield* olderBatch([siblingId, taskId]);
+    expect(yield* consumed()).toBe(false);
+    yield* batch([siblingId, taskId]);
     // A Stop closes the spawning run's delivery, which ends a wake already delivered.
     yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json,
       '$.delegatedCompletion', json('{"disposition":"stopped","nextGeneration":2,"delivery":null}'))
@@ -3530,6 +3542,17 @@ it.effect("binds explicit reads and inline wakes to the saved child's published 
         ),
         delegatedCompletion: { parentRunId: "spawner", taskIds: [task] },
       })})`;
+    expect(yield* consumed(continuation)).toBe(false);
+    // A result that completes while the wake run is queued is appended to that wake.
+    const readerStarted = (startedAt: string) =>
+      sql`UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.startedAt',${startedAt}) WHERE run_id=${reader}`;
+    yield* readerStarted(observed);
+    expect(yield* consumed(continuation)).toBe(false);
+    yield* sql`UPDATE orchestration_v2_projection_messages SET updated_at=${observed} WHERE message_id='wake'`;
+    expect(yield* consumed(continuation)).toBe(true);
+    yield* readerStarted(published);
+    expect(yield* consumed(continuation)).toBe(false);
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json=json_remove(payload_json,'$.startedAt') WHERE run_id=${reader}`;
     expect(yield* consumed(continuation)).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_messages SET created_at=${observed}, updated_at=${observed} WHERE message_id='wake'`;
     expect(yield* consumed(original)).toBe(false);
