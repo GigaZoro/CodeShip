@@ -29,11 +29,11 @@ export async function confirmTerminalClose(
     return await localApi.dialogs.confirm(
       labels.length === 1
         ? [
-            t('Close terminal "{label}"?', { label: labels[0] }),
+            t('End session in "{label}"?', { label: labels[0] }),
             t("This stops the running process and clears its history."),
           ].join("\n")
         : [
-            tn(labels.length, "Close {count} terminal?", "Close {count} terminals?"),
+            tn(labels.length, "End {count} terminal session?", "End {count} terminal sessions?"),
             t("This stops their running processes and clears their histories: {labels}.", {
               labels: labels.map((label) => `"${label}"`).join(", "),
             }),

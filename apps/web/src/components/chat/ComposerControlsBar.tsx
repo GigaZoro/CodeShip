@@ -272,7 +272,6 @@ function useNonPrimaryMachineLabel(environmentId: EnvironmentId): string | null 
   return machines.find((machine) => machine.environmentId === environmentId)?.label ?? null;
 }
 
-/** A run chip part after model and effort; risky ones carry an icon and the warning color. */
 function RunChipSegment({ segment }: { segment: ComposerRunChipSegment }) {
   const Icon = segment.kind === "mode" ? runtimeModeConfig[segment.mode].icon : ServerIcon;
   const label = segment.kind === "mode" ? t(runtimeModeConfig[segment.mode].label) : segment.label;

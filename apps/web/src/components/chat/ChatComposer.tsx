@@ -3729,7 +3729,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       />
     ) : null;
   const footerTools = (
-    <div className="flex items-center gap-2 pe-2">
+    <div className="flex items-center gap-2 pe-2 empty:pe-0">
       {showComposerAttachAction && !dictationTakesFooter ? (
         <ComposerAttachButton onOpenPicker={() => composerAttachInputRef.current?.click()} />
       ) : null}

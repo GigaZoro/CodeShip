@@ -38,6 +38,20 @@ describe("terminal close confirmation", () => {
     readLocalApiMock.mockReturnValue({ dialogs: { confirm: confirmMock } });
   });
 
+  it("names the session being ended and warns about process and history loss", async () => {
+    confirmMock.mockResolvedValue(false);
+    await expect(confirmTerminalClose(["Terminal 2"])).resolves.toBe(false);
+    expect(confirmMock).toHaveBeenLastCalledWith(
+      'End session in "Terminal 2"?\nThis stops the running process and clears its history.',
+      { variant: "destructive" },
+    );
+    await expect(confirmTerminalClose(["Build", "Logs"])).resolves.toBe(false);
+    expect(confirmMock).toHaveBeenLastCalledWith(
+      'End 2 terminal sessions?\nThis stops their running processes and clears their histories: "Build", "Logs".',
+      { variant: "destructive" },
+    );
+  });
+
   it("closes single and multiple terminals immediately when confirmation is disabled", async () => {
     settingsMock.confirmTerminalClose = false;
 

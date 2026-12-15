@@ -991,11 +991,11 @@ export function GeneralSettingsPanel() {
       <SettingsSection id="confirmations" title={t("Confirmations")}>
         <SettingsRow
           {...searchableSetting("terminal-close-confirmation")}
-          description={t("Ask before closing terminals and stopping their running processes.")}
+          description={t("Ending a session stops its running process and clears its history.")}
           resetAction={
             settings.confirmTerminalClose !== DEFAULT_UNIFIED_SETTINGS.confirmTerminalClose ? (
               <SettingResetButton
-                label={t("terminal close confirmation")}
+                label={t("confirmation before ending terminal sessions")}
                 onClick={() =>
                   updateSettings({
                     confirmTerminalClose: DEFAULT_UNIFIED_SETTINGS.confirmTerminalClose,
@@ -1010,7 +1010,7 @@ export function GeneralSettingsPanel() {
               onCheckedChange={(checked) =>
                 updateSettings({ confirmTerminalClose: Boolean(checked) })
               }
-              aria-label={t("Confirm terminal closing")}
+              aria-label={t("Confirm before ending terminal sessions")}
             />
           }
         />

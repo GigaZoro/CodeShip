@@ -492,6 +492,7 @@ export function buildKeybindingCommandOptions(
 }
 
 export function commandLabel(command: KeybindingCommand): string {
+  if (command === "terminal.close") return t("Terminal: End Session");
   if (command === "workspace.focusNext") return t("Focus Next Workspace Area");
   if (command === "workspace.focusPrevious") return t("Focus Previous Workspace Area");
   if (command === "composer.sendAlternate") return t("Composer: Opposite Queue or Steer Action");
