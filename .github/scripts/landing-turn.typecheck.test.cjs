@@ -16,12 +16,19 @@ const { readLandings } = require("./landing-turn.records.testkit.cjs");
 
 const STEPS = "early-steps.log";
 
+// The committed lockfile, which starts with the document that sets up pnpm itself, and pnpm's copy of what it installed.
+const LOCKED = "---\npackageManagerDependencies: {}\n\n---\nlockfileVersion: '9.0'\n";
+const INSTALLED = "lockfileVersion: '9.0'\n";
+
 // Stands in for the worktree's `vp`, whose `fmt` finds every file formatted. In `run --cache --filter <package>
-// typecheck`, a package with a file that holds "type error" fails, and "hung up" kills the typecheck. It logs each
-// package it typechecks, and each install, which a landing must not run: release holds a worktree reinstalled after setup.
+// typecheck`, a package with a file that holds "type error" fails, "hung up" kills the typecheck, "takes long" keeps it
+// running and "saved meanwhile" stands for an edit saved while it runs, which fixes the file. It logs each package it
+// typechecks, and each install, which a landing must not run: release holds a worktree reinstalled after setup.
 function installTypechecker(dir, version = "1.0.0") {
   const install = path.join(dir, "node_modules", "vite-plus");
   fs.mkdirSync(path.join(install, "bin"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "node_modules", ".pnpm"));
+  fs.writeFileSync(path.join(dir, "node_modules", ".pnpm", "lock.yaml"), INSTALLED);
   fs.writeFileSync(path.join(install, "package.json"), JSON.stringify({ version }));
   fs.writeFileSync(
     path.join(install, "bin", "vp"),
@@ -39,8 +46,14 @@ function installTypechecker(dir, version = "1.0.0") {
       '  .find((each) => JSON.parse(fs.readFileSync(path.join(each, "package.json"), "utf8")).name === name);',
       "const sources = fs.readdirSync(dir, { recursive: true }).map((file) => path.join(dir, file));",
       'const holds = (text) => sources.some((file) => fs.statSync(file).isFile() && fs.readFileSync(file, "utf8").includes(text));',
+      "for (const file of sources) {",
+      '  if (fs.statSync(file).isFile() && fs.readFileSync(file, "utf8").includes("saved meanwhile")) {',
+      '    fs.writeFileSync(file, "export const value = 4;\\n");',
+      "  }",
+      "}",
       'if (holds("hung up")) process.kill(process.pid, "SIGKILL");',
-      'if (holds("type error")) { console.error(`${dir}: error TS2322`); process.exit(2); }',
+      'if (holds("takes long")) setInterval(() => {}, 1000);',
+      'else if (holds("type error")) { console.error(`${dir}: error TS2322`); process.exit(2); }',
     ].join("\n"),
   );
   fs.appendFileSync(path.join(dir, ".git", "info", "exclude"), `node_modules/\n${STEPS}\n`);
@@ -61,6 +74,7 @@ function workspace() {
     fs.writeFileSync(path.join(dir, file), text);
   };
   write("pnpm-workspace.yaml", 'packages:\n  - "packages/*"\n');
+  write("pnpm-lock.yaml", LOCKED);
   for (const name of ["app", "other"]) {
     write(`packages/${name}/package.json`, JSON.stringify({ name: `@fixture/${name}` }));
     write(`packages/${name}/src/${name}.ts`, "export const value = 1;\n");
@@ -241,7 +255,7 @@ test("a rebase that brings a lockfile this worktree has not installed leaves the
     edit("packages/app/src/app.ts", "export const value = 2;\n");
     // Main adds a dependency and code that needs it, which only a fresh install has.
     const mover = clone("mover");
-    fs.writeFileSync(path.join(mover, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    fs.writeFileSync(path.join(mover, "pnpm-lock.yaml"), `${LOCKED}\npackages: {}\n`);
     fs.writeFileSync(path.join(mover, "packages/app/src/needs.ts"), BROKEN);
     git(mover, "add", ".");
     git(mover, "commit", "-qm", "main adds a dependency");
@@ -257,17 +271,82 @@ test("a rebase that brings a lockfile this worktree has not installed leaves the
 
     const first = await land(options);
     assert.equal(first.status, "rebased");
-    const landed = await land({
-      ...options,
-      rebased: { base: first.base, head: first.head },
-      // What the first process found: the branch has no lockfile.
-      installedLock: null,
-    });
+    const landed = await land({ ...options, rebased: { base: first.base, head: first.head } });
 
     assert.equal(landed.status, "landed");
     assert.equal(checked, true);
     assert.deepEqual(steps(dir), []);
-    assert.match(reports.join("\n"), /install predates the pnpm-lock\.yaml of /);
+    assert.match(reports.join("\n"), /install is not the one the pnpm-lock\.yaml of \w+ describes/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a branch whose lockfile this worktree has not installed leaves the typecheck to check:changed", async () => {
+  const { root, origin, dir, edit } = workspace();
+  try {
+    // As a rebase onto main made by hand, with no install after it.
+    edit("pnpm-lock.yaml", `${LOCKED}\npackages: {}\n`);
+    edit("packages/app/src/app.ts", BROKEN);
+    let checked = false;
+
+    const landed = await land({ cwd: dir, remote: origin, check: () => (checked = true) });
+
+    assert.equal(landed.status, "landed");
+    assert.equal(checked, true);
+    assert.deepEqual(steps(dir), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an edit saved while the early typecheck runs stops the landing, so a fix it read cannot pass a broken commit", async () => {
+  const { root, origin, git, dir, edit } = workspace();
+  try {
+    edit("packages/app/src/app.ts", `// saved meanwhile\n${BROKEN}`);
+    const before = git(origin, "rev-parse", "main");
+
+    const refused = await land({
+      cwd: dir,
+      remote: origin,
+      check: () => assert.fail("checked a commit whose typecheck read another tree"),
+      waitSlot: () => assert.fail("waited for a checkout"),
+    });
+    assert.equal(refused.status, "uncommitted");
+    assert.match(refused.files.join("\n"), /M packages\/app\/src\/app\.ts$/);
+    assert.equal(git(origin, "rev-parse", "main"), before);
+
+    git(dir, "restore", ".");
+    const offloaded = await offload(dir);
+    assert.equal(offloaded.status, "uncommitted");
+    assert.deepEqual(steps(dir), ["@fixture/app", "@fixture/app"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the early typecheck has one time limit for all its packages", async () => {
+  const { root, origin, dir, edit } = workspace();
+  try {
+    edit("packages/app/src/app.ts", "// takes long\n");
+    edit("packages/other/src/other.ts", BROKEN);
+    const reports = [];
+    let checked = false;
+
+    const landed = await land({
+      cwd: dir,
+      remote: origin,
+      earlyTypecheckMs: 500,
+      check: () => (checked = true),
+      report: (line) => reports.push(line),
+    });
+
+    assert.equal(landed.status, "landed");
+    assert.equal(checked, true);
+    // The package after the one that used the time up is left to check:changed.
+    assert.deepEqual(steps(dir), ["@fixture/app"]);
+    assert.match(reports.join("\n"), /typecheck of @fixture\/app did not finish \(it ran out of/);
+    assert.match(reports.join("\n"), /ran out of time before @fixture\/other/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -365,7 +444,10 @@ test("a typecheck that cannot finish leaves the landing to check:changed", POSIX
 });
 
 test("a run its time limit stopped did not finish, whatever exit code Windows gave it", () => {
-  assert.match(unfinishedCause({ code: 1, signal: null, stopped: true }), /ran past 10 minutes/);
+  assert.match(
+    unfinishedCause({ code: 1, signal: null, stopped: true }),
+    /ran out of the early typecheck's time/,
+  );
   assert.equal(
     unfinishedCause({ code: null, signal: "SIGKILL", stopped: false }),
     "stopped by SIGKILL",
