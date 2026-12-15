@@ -951,7 +951,9 @@ describe("AB#7416 pre-send model and effort verification", () => {
       answer:
         | {
             readonly models: ReadonlyArray<ServerProviderModel>;
-            readonly staleCatalog?: boolean;
+            /** Every listed model when omitted. */
+            readonly liveSlugs?: ReadonlyArray<string>;
+            readonly credentialsChanged?: boolean;
             readonly signedOut?: boolean;
           }
         | undefined,
@@ -960,7 +962,13 @@ describe("AB#7416 pre-send model and effort verification", () => {
       const calls = { count: 0 };
       const rediscover = Effect.sync(() => {
         calls.count += 1;
-        return answer === undefined ? undefined : { auth: { status }, ...answer };
+        return answer === undefined
+          ? undefined
+          : {
+              auth: { status },
+              ...answer,
+              liveSlugs: new Set(answer.liveSlugs ?? answer.models.map((model) => model.slug)),
+            };
       });
       return { calls, rediscover };
     };
@@ -1087,14 +1095,38 @@ describe("AB#7416 pre-send model and effort verification", () => {
         case: "a probe that listed Codex's saved catalog",
         fresh: withoutPersistent,
         status: "authenticated",
-        staleCatalog: true,
+        liveSlugs: [],
+      },
+      {
+        case: "a probe that listed only another model live",
+        fresh: [...withoutPersistent, discovered("gpt-6-luna", ["low"])],
+        status: "authenticated",
+        liveSlugs: ["gpt-6-luna"],
+      },
+      {
+        case: "a probe the sign-in changed under",
+        fresh: withPersistent,
+        status: "authenticated",
+        credentialsChanged: true,
+      },
+      {
+        case: "a signed-out probe the sign-in changed under",
+        fresh: [],
+        status: "unauthenticated",
+        credentialsChanged: true,
+        signedOut: true,
       },
     ] as const)("leaves the prompt unsent for a retry after $case", (row) =>
       Effect.gen(function* () {
         const { calls, rediscover } = probe(
           row.fresh === undefined
             ? undefined
-            : { models: row.fresh, ...("staleCatalog" in row ? { staleCatalog: true } : {}) },
+            : {
+                models: row.fresh,
+                ...("liveSlugs" in row ? { liveSlugs: row.liveSlugs } : {}),
+                ...("credentialsChanged" in row ? { credentialsChanged: true } : {}),
+                ...("signedOut" in row ? { signedOut: true } : {}),
+              },
           row.status,
         );
         const failure = refusal(

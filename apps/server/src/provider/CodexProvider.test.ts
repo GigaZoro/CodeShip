@@ -390,7 +390,7 @@ it("reports native quota only for an OpenAI login on a native route", () => {
 });
 
 const probedSnapshot = (
-  listing: Pick<CodexAppServerProviderSnapshot, "models" | "modelsCached">,
+  listing: Pick<CodexAppServerProviderSnapshot, "models" | "liveModelSlugs">,
   signedIn = true,
 ): CodexAppServerProviderSnapshot => ({
   account: decodeAccount(
@@ -403,38 +403,50 @@ const probedSnapshot = (
   ...listing,
 });
 
+const ASTRA = "gpt-6.3-astra";
+const nothingProven = { liveSlugs: [], credentialsChanged: false, signedOut: false };
+const proven = (fresh: {
+  readonly liveSlugs: ReadonlySet<string>;
+  readonly credentialsChanged: boolean;
+  readonly signedOut: boolean;
+}) => ({
+  liveSlugs: [...fresh.liveSlugs],
+  credentialsChanged: fresh.credentialsChanged,
+  signedOut: fresh.signedOut,
+});
+
 it.effect.each([
   {
     listing: "Codex's live catalog",
-    snapshot: probedSnapshot({ models: [] }),
-    expected: { staleCatalog: false, signedOut: false },
+    snapshot: probedSnapshot({ models: [], liveModelSlugs: new Set([ASTRA]) }),
+    expected: { ...nothingProven, liveSlugs: [ASTRA] },
   },
   {
     listing: "the catalog Codex saved earlier",
-    snapshot: probedSnapshot({ models: [], modelsCached: true }),
-    expected: { staleCatalog: true, signedOut: false },
+    snapshot: probedSnapshot({ models: [], liveModelSlugs: new Set() }),
+    expected: nothingProven,
   },
   {
     listing: "no catalog",
     snapshot: probedSnapshot({ models: undefined }),
-    expected: { staleCatalog: true, signedOut: false },
+    expected: nothingProven,
   },
   {
     listing: "a signed-out account",
     snapshot: probedSnapshot({ models: [] }, false),
-    expected: { staleCatalog: false, signedOut: true },
+    expected: { ...nothingProven, signedOut: true },
   },
   {
     listing: "Codex's live catalog while the sign-in changed",
-    snapshot: probedSnapshot({ models: [] }),
+    snapshot: probedSnapshot({ models: [], liveModelSlugs: new Set([ASTRA]) }),
     credentialsChange: true,
-    expected: { staleCatalog: true, signedOut: false },
+    expected: { ...nothingProven, credentialsChanged: true },
   },
   {
     listing: "a signed-out account while the sign-in changed",
     snapshot: probedSnapshot({ models: [] }, false),
     credentialsChange: true,
-    expected: { staleCatalog: true, signedOut: false },
+    expected: { ...nothingProven, credentialsChanged: true },
   },
 ])("reports what a rediscovery that probed $listing proves", (row) =>
   Effect.gen(function* () {
@@ -444,10 +456,7 @@ it.effect.each([
     const fresh = yield* catalog.rediscover(
       checkCodexProviderStatus(decodeSettings({}), catalog.probe, {}),
     );
-    assert.deepEqual(
-      { staleCatalog: fresh.staleCatalog, signedOut: fresh.signedOut },
-      row.expected,
-    );
+    assert.deepEqual(proven(fresh), row.expected);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -470,13 +479,7 @@ it.effect("reports a sign-out when Codex rejects the account's login", () =>
           Effect.as({ auth: { status: "unauthenticated" as const }, models: [] }),
         ),
     );
-    assert.deepEqual(
-      { staleCatalog: fresh.staleCatalog, signedOut: fresh.signedOut },
-      {
-        staleCatalog: true,
-        signedOut: true,
-      },
-    );
+    assert.deepEqual(proven(fresh), { ...nothingProven, signedOut: true });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -486,70 +489,73 @@ it.effect.each([
 ])("proves nothing when the account check $check", ({ status }) =>
   Effect.gen(function* () {
     const catalog = yield* makeCodexCatalogProbe(() =>
-      Effect.succeed(probedSnapshot({ models: [] }, false)),
+      Effect.succeed(probedSnapshot({ models: [], liveModelSlugs: new Set([ASTRA]) }, false)),
     );
     yield* checkCodexProviderStatus(decodeSettings({}), catalog.probe, {});
     const fresh = yield* catalog.rediscover(Effect.succeed({ auth: { status }, models: [] }));
-    assert.deepEqual(
-      { staleCatalog: fresh.staleCatalog, signedOut: fresh.signedOut },
-      {
-        staleCatalog: true,
-        signedOut: false,
-      },
-    );
+    assert.deepEqual(proven(fresh), nothingProven);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-const listedAstra = (efforts: ReadonlyArray<string>) => ({
+const listedModels = (astraEfforts: ReadonlyArray<string>) => ({
   data: [
-    {
-      model: "gpt-6.3-astra",
-      displayName: "GPT-6.3 Astra",
-      isDefault: true,
-      defaultReasoningEffort: efforts[0],
-      supportedReasoningEfforts: efforts.map((reasoningEffort) => ({
-        reasoningEffort,
-        description: "",
-      })),
-    },
-  ],
+    { model: ASTRA, efforts: astraEfforts },
+    { model: "gpt-6-luna", efforts: ["low"] },
+  ].map(({ model, efforts }) => ({
+    model,
+    displayName: model,
+    isDefault: model === ASTRA,
+    defaultReasoningEffort: efforts[0],
+    supportedReasoningEfforts: efforts.map((reasoningEffort) => ({
+      reasoningEffort,
+      description: "",
+    })),
+  })),
   nextCursor: null,
 });
+const savedAstra = { slug: ASTRA, efforts: ["high", "persistent"] };
 
 it.effect.each([
   {
     refresh: "lands and the listing offers what it saved",
     fetchedAt: "1970-01-01T00:00:00.000Z",
     relists: [["high", "persistent"]],
-    expected: { cached: false, efforts: ["high", "persistent"] },
+    expected: { liveSlugs: [ASTRA], efforts: ["high", "persistent"] },
   },
   {
     refresh: "does not land",
     fetchedAt: "1969-12-31T23:59:59.000Z",
     relists: [["high", "persistent"]],
-    expected: { cached: true, efforts: ["high"] },
+    expected: { liveSlugs: [], efforts: ["high"] },
   },
   {
     refresh: "lands from another client before this app-server's own",
     fetchedAt: "1970-01-01T00:00:00.000Z",
     relists: [["high"], ["high", "persistent"]],
-    expected: { cached: false, efforts: ["high", "persistent"] },
+    expected: { liveSlugs: [ASTRA], efforts: ["high", "persistent"] },
   },
   {
     refresh: "lands from another client and this app-server keeps its old listing",
     fetchedAt: "1970-01-01T00:00:00.000Z",
     relists: [["high"]],
-    expected: { cached: true, efforts: ["high"] },
+    expected: { liveSlugs: [], efforts: ["high"] },
+  },
+  {
+    refresh: "saves only another model",
+    fetchedAt: "1970-01-01T00:00:00.000Z",
+    saved: [{ slug: "gpt-6-luna", efforts: ["low"] }],
+    relists: [["high"]],
+    expected: { liveSlugs: ["gpt-6-luna"], efforts: ["high"] },
   },
 ])(
-  "reports the ChatGPT catalog as live only when its online refresh $refresh",
-  ({ fetchedAt, relists, expected }) =>
+  "reports a ChatGPT model as live only when its online refresh $refresh",
+  ({ fetchedAt, relists, expected, ...row }) =>
     Effect.gen(function* () {
       const listings = [["high"], ...relists];
       let requests = 0;
       const client = {
         request: () =>
-          Effect.sync(() => listedAstra(listings[Math.min(requests++, listings.length - 1)]!)),
+          Effect.sync(() => listedModels(listings[Math.min(requests++, listings.length - 1)]!)),
       } as unknown as CodexClient.CodexAppServerClient["Service"];
       const listing = yield* requestCodexChatGptModels({
         client,
@@ -559,12 +565,12 @@ it.effect.each([
       }).pipe(Effect.forkChild({ startImmediately: true }));
       yield* TestClock.adjust("3 seconds");
       const result = yield* Fiber.join(listing);
-      const descriptor = result?.models[0]?.capabilities?.optionDescriptors?.find(
-        (option) => option.id === "reasoningEffort",
-      );
+      const descriptor = result?.models
+        .find((model) => model.slug === ASTRA)
+        ?.capabilities?.optionDescriptors?.find((option) => option.id === "reasoningEffort");
       assert.deepEqual(
         {
-          cached: result?.cached,
+          liveSlugs: [...(result?.liveSlugs ?? [])],
           efforts:
             descriptor?.type === "select" ? descriptor.options.map((option) => option.id) : [],
         },
@@ -578,12 +584,10 @@ it.effect.each([
               Effect.succeed(
                 JSON.stringify({
                   fetched_at: fetchedAt,
-                  models: [
-                    {
-                      slug: "gpt-6.3-astra",
-                      supported_reasoning_levels: [{ effort: "high" }, { effort: "persistent" }],
-                    },
-                  ],
+                  models: (row.saved ?? [savedAstra]).map((model) => ({
+                    slug: model.slug,
+                    supported_reasoning_levels: model.efforts.map((effort) => ({ effort })),
+                  })),
                 }),
               ),
           }),

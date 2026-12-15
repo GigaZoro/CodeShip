@@ -46,6 +46,7 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { OPTION_NOT_SUPPORTED_FAILURE_CODE } from "@t3tools/provider-core/server/failure";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 
@@ -1341,7 +1342,11 @@ it("backs off twice from a continuation the provider never took, then lets it fa
   const first = failedStart("run:retry-1", runId);
   const second = failedStart("run:retry-2", first.id);
   const third = failedStart("run:retry-3", second.id);
-  const projection = (failureClass = "provider_error", providerTurns = base.providerTurns) =>
+  const projection = (
+    failureClass = "provider_error",
+    providerTurns = base.providerTurns,
+    refusal: { readonly code?: string; readonly catalogAdvertised?: boolean } = {},
+  ) =>
     ({
       runs: [{ ...base.runs[0]!, status: "cancelled" }, first, second, third],
       providerTurns,
@@ -1353,7 +1358,13 @@ it("backs off twice from a continuation the provider never took, then lets it fa
         nodeId: run.rootNodeId,
         ordinal: 1,
         updatedAt: now,
-        failure: { class: failureClass, message: "Failed.", code: null, retryable: null },
+        failure: {
+          class: failureClass,
+          message: "Failed.",
+          code: null,
+          retryable: null,
+          ...refusal,
+        },
       })),
     }) as unknown as Parameters<typeof continuationStartRetryDelayMs>[1];
   assert.deepEqual(
@@ -1362,6 +1373,16 @@ it("backs off twice from a continuation the provider never took, then lets it fa
   );
   for (const failureClass of ["usage_limit", "permission_error", "validation_error"])
     assert.isUndefined(continuationStartRetryDelayMs(first, projection(failureClass)));
+  const refused = (catalogAdvertised?: boolean) =>
+    continuationStartRetryDelayMs(
+      first,
+      projection("provider_error", base.providerTurns, {
+        code: OPTION_NOT_SUPPORTED_FAILURE_CODE,
+        ...(catalogAdvertised === undefined ? {} : { catalogAdvertised }),
+      }),
+    );
+  // Only an option its catalog lacks refuses again; one the provider rejected on request can pass.
+  assert.deepEqual([refused(false), refused()], [undefined, 60_000]);
   // Once the provider took the prompt, starting again would repeat the turn.
   assert.isUndefined(
     continuationStartRetryDelayMs(

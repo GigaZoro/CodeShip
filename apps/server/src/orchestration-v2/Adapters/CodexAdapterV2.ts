@@ -1060,7 +1060,7 @@ const decodeTurnReasoningEffort = Schema.decodeUnknownEffect(
 function advertisedCodexReasoningEfforts(
   model: string,
   models: ReadonlyArray<ServerProviderModel>,
-): ReadonlyArray<string> | undefined {
+): { readonly slug: string; readonly efforts: ReadonlyArray<string> } | undefined {
   // A custom model copies another model's capabilities, so only discovered models are evidence.
   const discoveredModels = models.filter((candidate) => !candidate.isCustom);
   const slug = model.trim();
@@ -1080,15 +1080,19 @@ function advertisedCodexReasoningEfforts(
       (candidate) => codexModelFamily(candidate.slug) === codexModelFamily(slug),
     );
   const descriptors = matched?.capabilities?.optionDescriptors;
-  if (descriptors === undefined) {
+  if (matched === undefined || descriptors === undefined) {
     return undefined;
   }
   const reasoningDescriptor = descriptors.find(
     (descriptor) => descriptor.id === "reasoningEffort" && descriptor.type === "select",
   );
-  return reasoningDescriptor?.type === "select"
-    ? reasoningDescriptor.options.map((option) => option.id)
-    : [];
+  return {
+    slug: matched.slug,
+    efforts:
+      reasoningDescriptor?.type === "select"
+        ? reasoningDescriptor.options.map((option) => option.id)
+        : [],
+  };
 }
 
 function explicitCodexReasoningEffort(modelSelection: ModelSelection): string | undefined {
@@ -1101,7 +1105,7 @@ function explicitCodexReasoningEffort(modelSelection: ModelSelection): string | 
 
 /**
  * `unlisted`: Codex lists other models but not this one, so only Codex can judge its effort.
- * `unavailable`: nothing was discovered yet, or the probe failed.
+ * `unavailable`: nothing was discovered yet, the probe failed, or the model was not listed live.
  */
 type CodexEffortEvidence = "advertised" | "refused" | "unlisted" | "unavailable";
 
@@ -1109,23 +1113,28 @@ function codexEffortEvidence(
   model: string,
   effort: string,
   models: ReadonlyArray<ServerProviderModel>,
+  /** The models a refusal can come from; any when undefined. */
+  liveSlugs?: ReadonlySet<string>,
 ): CodexEffortEvidence {
   // Before discovery the list holds only the custom models from settings.
   if (!models.some((candidate) => !candidate.isCustom)) return "unavailable";
   const advertised = advertisedCodexReasoningEfforts(model, models);
   if (advertised === undefined) return "unlisted";
-  return advertised.includes(effort) ? "advertised" : "refused";
+  if (advertised.efforts.includes(effort)) return "advertised";
+  return liveSlugs === undefined || liveSlugs.has(advertised.slug) ? "refused" : "unavailable";
 }
 
 // A probe can queue behind one already running, and each includes a 20 s sign-in check.
 const CODEX_MODEL_REDISCOVERY_TIMEOUT = "60 seconds";
 
 /**
- * The account probed again. `staleCatalog`: the models are not a live listing from this probe.
- * `signedOut`: Codex itself reported the account signed out.
+ * The account probed again. `liveSlugs`: the models this probe listed live, the only ones whose
+ * efforts can refuse one. `credentialsChanged`: the sign-in changed while it ran, so it proves
+ * nothing. `signedOut`: Codex or its sign-in store reported the account signed out.
  */
 export type CodexModelRediscovery = Pick<ServerProvider, "auth" | "models"> & {
-  readonly staleCatalog?: boolean;
+  readonly liveSlugs: ReadonlySet<string>;
+  readonly credentialsChanged?: boolean;
   readonly signedOut?: boolean;
 };
 
@@ -1148,8 +1157,11 @@ export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexMo
     let evidence = codexEffortEvidence(modelSelection.model, effort, models);
     if ((evidence === "refused" || evidence === "unavailable") && rediscover !== undefined) {
       const fresh = yield* rediscover;
+      if (fresh?.credentialsChanged === true) {
+        return yield* new AcpCatalogUnavailableError({ model: modelSelection.model });
+      }
       if (fresh?.auth.status === "unauthenticated") {
-        // Without Codex's own word, as when managed Codex is not installed, the session says why.
+        // Not signed out by Codex or its sign-in store, as when Codex is outdated: the session says why.
         if (fresh.signedOut !== true) return publishedModels;
         return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
           driver: CODEX_PROVIDER,
@@ -1159,9 +1171,13 @@ export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexMo
         });
       }
       models = fresh?.models ?? [];
-      evidence = codexEffortEvidence(modelSelection.model, effort, models);
-      // A catalog Codex did not list live can predate the effort, so it cannot refuse one.
-      if (evidence === "refused" && fresh?.staleCatalog === true) evidence = "unavailable";
+      // A model Codex did not list live can predate the effort, so it cannot refuse one.
+      evidence = codexEffortEvidence(
+        modelSelection.model,
+        effort,
+        models,
+        fresh?.liveSlugs ?? new Set(),
+      );
     }
     switch (evidence) {
       case "advertised":
@@ -2737,6 +2753,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
       ? undefined
       : yield* Effect.cachedWithTTL(
           adapterOptions.rediscoverModels.pipe(
+            // Managed Codex can sign the account out without a probe that says so.
+            Effect.filterOrElse(
+              (fresh) =>
+                fresh.auth.status !== "unauthenticated" ||
+                fresh.signedOut === true ||
+                fresh.credentialsChanged === true,
+              (fresh) => Effect.map(readSignedOut, (signedOut) => ({ ...fresh, signedOut })),
+            ),
             Effect.timeoutOption(CODEX_MODEL_REDISCOVERY_TIMEOUT),
             Effect.flatMap(
               Option.match({
@@ -2877,25 +2901,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     }),
     openSession: Effect.fn("CodexAdapterV2.openSession")(
       function* (input) {
-        // A taken-over process already runs its turn with the effort it was started with.
-        if (input.adoptRunningProcess !== true) {
-          yield* verifyModelSelection(input.modelSelection, input.providerSessionId).pipe(
-            Effect.mapError((cause) =>
-              isOpenSessionError(cause)
-                ? cause
-                : new ProviderAdapter.ProviderAdapterOpenSessionError({
-                    driver: CODEX_PROVIDER,
-                    providerSessionId: input.providerSessionId,
-                    cause,
-                  }),
-            ),
-          );
-        }
-        // After the check: a probe that finds the account signed in would drop an earlier binding.
-        const onUsageLimits = adapterOptions.bindUsageLimits
-          ? yield* adapterOptions.bindUsageLimits
-          : undefined;
         const scope = yield* Scope.Scope;
+        // A missing install says so before an effort the catalog cannot confirm.
         const resolvedRuntime =
           adapterOptions.resolveRuntime === undefined
             ? undefined
@@ -2922,6 +2929,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        // A taken-over process already runs its turn with the effort it was started with.
+        if (input.adoptRunningProcess !== true) {
+          yield* verifyModelSelection(input.modelSelection, input.providerSessionId).pipe(
+            Effect.mapError((cause) =>
+              isOpenSessionError(cause)
+                ? cause
+                : new ProviderAdapter.ProviderAdapterOpenSessionError({
+                    driver: CODEX_PROVIDER,
+                    providerSessionId: input.providerSessionId,
+                    cause,
+                  }),
+            ),
+          );
+        }
+        // After the check: a probe that finds the account signed in would drop an earlier binding.
+        const onUsageLimits = adapterOptions.bindUsageLimits
+          ? yield* adapterOptions.bindUsageLimits
+          : undefined;
         // A taken-over app server's buffered output waits until adoptTurn has registered every
         // running turn: notifications for a turn this adapter does not know are dropped.
         const adoptedOutput =

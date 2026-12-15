@@ -22,6 +22,7 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 import * as DateTime from "effect/DateTime";
 import { latestRootProviderFailure, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import { isCatalogRefusedOption } from "@t3tools/provider-core/server/failure";
 
 type Work = OrchestrationV2RestartCancelledBackgroundWork;
 type Attempt = Pick<OrchestrationV2RunAttempt, "id" | "runId" | "backgroundWorkNote">;
@@ -881,11 +882,12 @@ export function continuationStartRetryDelayMs(
 ): number | undefined {
   if (!continuationFailedBeforePrompt(run, projection.providerTurns)) return;
   // These fail the same way however often they start.
-  const failureClass = latestRootProviderFailure(run, projection.turnItems)?.class;
+  const failure = latestRootProviderFailure(run, projection.turnItems);
   if (
-    failureClass === "usage_limit" ||
-    failureClass === "permission_error" ||
-    failureClass === "validation_error"
+    failure?.class === "usage_limit" ||
+    failure?.class === "permission_error" ||
+    failure?.class === "validation_error" ||
+    isCatalogRefusedOption(failure)
   )
     return;
   let failedStarts = 0;

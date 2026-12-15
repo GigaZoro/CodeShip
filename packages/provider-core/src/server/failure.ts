@@ -100,11 +100,7 @@ export class ProviderOptionSelectionError extends Schema.TaggedError<ProviderOpt
   }
 }
 
-/**
- * True only when the error chain proves the provider rejected a requested model or binding option
- * strictly before a prompt was sent. Never matches timeouts or ambiguous transport errors.
- */
-export function isConfirmedPreSendOptionOrModelRejection(cause: unknown): boolean {
+function* errorChain(cause: unknown): Generator<Record<string, unknown>> {
   const seen = new Set<unknown>();
   let current: unknown = cause;
   for (let depth = 0; depth < 16 && current != null && !seen.has(current); depth++) {
@@ -113,8 +109,19 @@ export function isConfirmedPreSendOptionOrModelRejection(cause: unknown): boolea
       current = Cause.squash(current);
       continue;
     }
-    if (typeof current !== "object") break;
+    if (typeof current !== "object") return;
     const record = current as Record<string, unknown>;
+    yield record;
+    current = record.cause;
+  }
+}
+
+/**
+ * True only when the error chain proves the provider rejected a requested model or binding option
+ * strictly before a prompt was sent. Never matches timeouts or ambiguous transport errors.
+ */
+export function isConfirmedPreSendOptionOrModelRejection(cause: unknown): boolean {
+  for (const record of errorChain(cause)) {
     const tag = record._tag;
     if (tag === "ProviderStartStepTimeoutError" || tag === "AcpProcessExitedError") {
       return false;
@@ -127,15 +134,28 @@ export function isConfirmedPreSendOptionOrModelRejection(cause: unknown): boolea
       return true;
     }
     const failure = record.failure;
-    if (isProviderFailure(failure)) {
-      if (
-        failure.code === OPTION_NOT_SUPPORTED_FAILURE_CODE ||
-        failure.code === MODEL_NOT_SUPPORTED_FAILURE_CODE
-      ) {
-        return true;
-      }
+    if (
+      isProviderFailure(failure) &&
+      (failure.code === OPTION_NOT_SUPPORTED_FAILURE_CODE ||
+        failure.code === MODEL_NOT_SUPPORTED_FAILURE_CODE)
+    ) {
+      return true;
     }
-    current = record.cause;
+  }
+  return false;
+}
+
+/**
+ * A binding option the model's catalog does not offer: no retry changes it. An option the provider
+ * rejected on request can be a passing error, so it does not count.
+ */
+export function isCatalogRefusedOption(cause: unknown): boolean {
+  for (const record of errorChain(cause)) {
+    if (record._tag === "ProviderOptionSelectionError") return record.catalogAdvertised === false;
+    const failure = isProviderFailure(record) ? record : record.failure;
+    if (isProviderFailure(failure) && failure.code === OPTION_NOT_SUPPORTED_FAILURE_CODE) {
+      return failure.catalogAdvertised === false;
+    }
   }
   return false;
 }

@@ -144,6 +144,7 @@ import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2M
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
   ContextHandoffBackgroundWorkError,
+  isCatalogRefusedOption,
   isConfirmedPreSendOptionOrModelRejection,
   knownProviderFailureMessage,
   makeProviderFailure,
@@ -504,8 +505,8 @@ const isRetryableSetupError = (cause: object) =>
   cause.retryable === true;
 
 /**
- * A sign-in, an account the provider turns away (HTTP 401 or 403), a setup refusal, or a model
- * or option the provider refused before sending: no retry fixes it.
+ * A sign-in, an account the provider turns away (HTTP 401 or 403), a setup refusal, or an option
+ * the model's catalog does not offer: no retry fixes it.
  */
 const refusedUntilChanged = (error: unknown): boolean =>
   causedBy(
@@ -518,7 +519,7 @@ const refusedUntilChanged = (error: unknown): boolean =>
         !isClaudeSettingsTimeout(cause) &&
         !isRetryableSetupError(cause)) ||
       (Predicate.hasProperty(cause, "status") && (cause.status === 401 || cause.status === 403)),
-  ) || isConfirmedPreSendOptionOrModelRejection(error);
+  ) || isCatalogRefusedOption(error);
 
 // Starts fail for a while after a wake, as the network, DNS and sign-ins come back.
 const AFTER_WAKE_START_MS = 2 * 60_000;

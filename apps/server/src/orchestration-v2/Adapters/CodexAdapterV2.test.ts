@@ -2616,6 +2616,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                       status: signedOut ? ("unauthenticated" as const) : ("authenticated" as const),
                     },
                     models: signedOut ? [] : effortCatalog(fresh),
+                    liveSlugs: new Set(signedOut ? [] : [CODEX_TEST_MODEL_SELECTION.model]),
                     ...(signedOut ? { signedOut } : {}),
                   }),
             ),
@@ -17179,7 +17180,7 @@ describe("CodexAdapterV2 effort check at session open", () => {
   const makeAdapter = (
     hooks: Pick<
       CodexAdapterV2.CodexAdapterV2Options,
-      "models" | "rediscoverModels" | "bindUsageLimits"
+      "models" | "rediscoverModels" | "bindUsageLimits" | "readSignedOut" | "resolveBinaryPath"
     >,
   ) =>
     Effect.gen(function* () {
@@ -17235,7 +17236,11 @@ describe("CodexAdapterV2 effort check at session open", () => {
       const { open, opens } = yield* makeAdapter({
         models: Effect.succeed([]),
         rediscoverModels: Effect.sync(() => probes++).pipe(
-          Effect.as({ auth: { status: "authenticated" as const }, models: [] }),
+          Effect.as({
+            auth: { status: "authenticated" as const },
+            models: [],
+            liveSlugs: new Set(),
+          }),
         ),
       });
       const error = yield* open("adopted", { adoptRunningProcess: true });
@@ -17251,7 +17256,11 @@ describe("CodexAdapterV2 effort check at session open", () => {
       const { open } = yield* makeAdapter({
         models: Effect.succeed([]),
         rediscoverModels: Effect.sync(() => steps.push("probe")).pipe(
-          Effect.as({ auth: { status: "authenticated" as const }, models: persistentCatalog }),
+          Effect.as({
+            auth: { status: "authenticated" as const },
+            models: persistentCatalog,
+            liveSlugs: new Set(),
+          }),
         ),
         bindUsageLimits: Effect.sync(() => steps.push("bind")).pipe(Effect.as(() => Effect.void)),
       });
@@ -17260,15 +17269,20 @@ describe("CodexAdapterV2 effort check at session open", () => {
     }).pipe(Effect.provide(services)),
   );
 
-  it.effect("asks for a sign-in before starting Codex when the probe finds it signed out", () =>
+  it.effect.each([
+    { source: "the probe", signedOut: true, storeSignedOut: false },
+    { source: "Codex's sign-in store", signedOut: undefined, storeSignedOut: true },
+  ])("asks for a sign-in before starting Codex when $source finds it signed out", (row) =>
     Effect.gen(function* () {
       const { open, opens } = yield* makeAdapter({
         models: Effect.succeed([]),
         rediscoverModels: Effect.succeed({
           auth: { status: "unauthenticated" as const },
           models: [],
-          signedOut: true,
+          liveSlugs: new Set(),
+          ...(row.signedOut === undefined ? {} : { signedOut: row.signedOut }),
         }),
+        readSignedOut: Effect.succeed(row.storeSignedOut),
       });
       const error = yield* open("signed-out");
       assert.equal(opens.count, 0);
@@ -17277,6 +17291,46 @@ describe("CodexAdapterV2 effort check at session open", () => {
       }
       assert.isTrue(error.requiresSignIn);
       assert.equal(error.failure?.code, AUTHENTICATION_FAILED_FAILURE_CODE);
+    }).pipe(Effect.provide(services)),
+  );
+
+  it.effect("starts Codex when neither the probe nor the sign-in store finds it signed out", () =>
+    Effect.gen(function* () {
+      const { open, opens } = yield* makeAdapter({
+        models: Effect.succeed([]),
+        rediscoverModels: Effect.succeed({
+          auth: { status: "unauthenticated" as const },
+          models: [],
+          liveSlugs: new Set(),
+        }),
+        readSignedOut: Effect.succeed(false),
+      });
+      const error = yield* open("not-signed-out");
+      assert.equal(opens.count, 1);
+      assert.strictEqual(error.cause, notStarted);
+    }).pipe(Effect.provide(services)),
+  );
+
+  it.effect("reports a missing Codex install before an effort it cannot check", () =>
+    Effect.gen(function* () {
+      let probes = 0;
+      const missing = new ProviderSetupError({
+        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        operation: "install",
+        detail: "Codex is not installed.",
+        retryable: false,
+      });
+      const { open, opens } = yield* makeAdapter({
+        models: Effect.succeed([]),
+        rediscoverModels: Effect.sync(() => probes++).pipe(
+          Effect.as({ auth: { status: "unknown" as const }, models: [], liveSlugs: new Set() }),
+        ),
+        resolveBinaryPath: Effect.fail(missing),
+      });
+      const error = yield* open("missing-install");
+      assert.equal(probes, 0);
+      assert.equal(opens.count, 0);
+      assert.strictEqual(error.cause, missing);
     }).pipe(Effect.provide(services)),
   );
 
@@ -17294,7 +17348,11 @@ describe("CodexAdapterV2 effort check at session open", () => {
         ),
         rediscoverModels: Effect.sync(() => probes++).pipe(
           Effect.andThen(Deferred.await(answer)),
-          Effect.as({ auth: { status: "authenticated" as const }, models: persistentCatalog }),
+          Effect.as({
+            auth: { status: "authenticated" as const },
+            models: persistentCatalog,
+            liveSlugs: new Set(),
+          }),
         ),
       });
       const first = yield* open("shared-a").pipe(Effect.forkChild({ startImmediately: true }));

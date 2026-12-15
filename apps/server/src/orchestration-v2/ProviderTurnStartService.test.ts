@@ -8676,9 +8676,30 @@ effectIt.effect(
     }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
-effectIt.effect.each([{ worker: "settles" }, { worker: "would retry", willRetry: true }])(
-  "AB#7416: manual named effort stays binding on confirmed pre-send option rejection and never retries or sends a prompt when the worker $worker",
-  ({ willRetry }) =>
+effectIt.effect.each<{
+  worker: string;
+  reason: "rejected" | "unsupported_value";
+  catalogAdvertised?: false;
+  willRetry?: true;
+  settles: boolean;
+}>([
+  { worker: "settles", reason: "rejected", settles: true },
+  {
+    worker: "would retry an option the catalog lacks",
+    reason: "unsupported_value",
+    catalogAdvertised: false,
+    willRetry: true,
+    settles: true,
+  },
+  {
+    worker: "would retry an option the provider rejected on request",
+    reason: "rejected",
+    willRetry: true,
+    settles: false,
+  },
+])(
+  "AB#7416: manual named effort stays binding on a pre-send option refusal and never fails over or sends a prompt when the worker $worker",
+  ({ reason, catalogAdvertised, willRetry, settles }) =>
     Effect.gen(function* () {
       const accountA = ProviderInstanceId.make("codex-account-a");
       const accountB = ProviderInstanceId.make("codex-account-b");
@@ -8699,20 +8720,23 @@ effectIt.effect.each([{ worker: "settles" }, { worker: "would retry", willRetry:
               model: "gemini-4-neon",
               optionId: "thought_level",
               value: "xhigh",
-              reason: "rejected",
+              reason,
+              ...(catalogAdvertised === undefined ? {} : { catalogAdvertised }),
             }),
           ],
         ]),
       });
 
-      yield* harness.start;
+      // A rejection on request can pass, so the start fails for the worker to retry it.
+      const exit = yield* Effect.exit(harness.start);
 
+      expect(exit._tag).toBe(settles ? "Success" : "Failure");
       expect(failoverLaunch).not.toHaveBeenCalled();
       expect(harness.openedInstances).toEqual([accountA]);
       expect(harness.startedTurns).toEqual([]);
       const errorItem = harness.projection().turnItems.find((item) => item.type === "error");
       expect(errorItem?.type === "error" ? errorItem.failure.code : undefined).toBe(
-        OPTION_NOT_SUPPORTED_FAILURE_CODE,
+        settles ? OPTION_NOT_SUPPORTED_FAILURE_CODE : undefined,
       );
     }),
 );

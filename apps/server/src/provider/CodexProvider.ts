@@ -194,8 +194,8 @@ export interface CodexAppServerProviderSnapshot {
   readonly rateLimits?: CodexRateLimitsProbe;
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
-  /** Codex listed the catalog it saved earlier, because its online refresh did not land in time. */
-  readonly modelsCached?: boolean;
+  /** The models Codex listed from its online catalog; the rest may come from one saved earlier. */
+  readonly liveModelSlugs?: ReadonlySet<string>;
   readonly serviceTier?: string | undefined;
   /** Undefined when `config/read` failed, so T3 cannot know Codex's default program. */
   readonly daybreakEnabled?: boolean | undefined;
@@ -691,13 +691,13 @@ const codexReasoningEffortIds = (model: ServerProviderModel): ReadonlyArray<stri
   return descriptor?.type === "select" ? descriptor.options.map((option) => option.id) : [];
 };
 
-/** The models both list, at least one, offer the same efforts in each. */
-const listingMatchesSavedCatalog = (
+/** The models both list, when there is one and each offers the same efforts in both. */
+const modelsMatchingSavedCatalog = (
   models: ReadonlyArray<ServerProviderModel>,
   saved: ReadonlyMap<string, ReadonlyArray<string>>,
-) => {
+): ReadonlySet<string> | undefined => {
   const shared = models.filter((model) => saved.has(model.slug));
-  return (
+  const matches =
     shared.length > 0 &&
     shared.every((model) => {
       const listed = codexReasoningEffortIds(model);
@@ -706,8 +706,8 @@ const listingMatchesSavedCatalog = (
         listed.length === savedEfforts.length &&
         listed.every((effort) => savedEfforts.includes(effort))
       );
-    })
-  );
+    });
+  return matches ? new Set(shared.map((model) => model.slug)) : undefined;
 };
 
 const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
@@ -724,9 +724,9 @@ const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
 });
 
 /**
- * Every Codex client shares models_cache.json, and the backend tailors it to each client's
- * originator. App-server refreshes it online at startup, so a listing is live once a write newer
- * than this spawn lands and the listing offers the efforts it saved: another client may write first.
+ * Every Codex client shares models_cache.json, tailored to each client's originator. App-server
+ * refreshes it online at startup, so a listed model is live once a write newer than this spawn
+ * saves it with the efforts listed: another client may write first, and Codex adds bundled models.
  */
 export const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(function* (input: {
   readonly client: CodexClient.CodexAppServerClient["Service"];
@@ -740,28 +740,28 @@ export const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(
   );
   if (models === undefined) return undefined;
   let latest = models;
-  const live = yield* withCodexDiscoveryDeadline(
+  const liveSlugs = yield* withCodexDiscoveryDeadline(
     Effect.gen(function* () {
       const saved = yield* readCodexSavedCatalog(input.codexHome);
       if (saved === undefined || !(saved.fetchedAtMs >= input.spawnedAtMs)) return undefined;
       latest = yield* requestAllCodexModels(input.client);
-      return listingMatchesSavedCatalog(latest, saved.efforts) ? latest : undefined;
+      return modelsMatchingSavedCatalog(latest, saved.efforts);
     }).pipe(
       Effect.repeat({
         schedule: Schedule.spaced(CODEX_CATALOG_REFRESH_POLL),
-        until: (listed) => listed !== undefined,
+        until: (matched) => matched !== undefined,
       }),
     ),
     input.deadlineMs,
     CODEX_CATALOG_REFRESH_TIMEOUT_MS,
   );
-  if (live === undefined) {
+  if (liveSlugs === undefined) {
     yield* Effect.logWarning(
       "Codex did not refresh its model catalog in time; using the cached catalog.",
     );
-    return { models: latest, cached: true };
+    return { models: latest, liveSlugs: new Set<string>() };
   }
-  return { models: live, cached: false };
+  return { models: latest, liveSlugs };
 });
 
 /** Set originator at spawn; the pre-initialize refresh otherwise overwrites shared cache with plain-CLI models. */
@@ -960,7 +960,11 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
             deadlineMs,
           })
         : withCodexDiscoveryDeadline(requestAllCodexModels(client), deadlineMs).pipe(
-            Effect.map((models) => (models === undefined ? undefined : { models, cached: false })),
+            Effect.map((models) =>
+              models === undefined
+                ? undefined
+                : { models, liveSlugs: new Set(models.map((model) => model.slug)) },
+            ),
           ),
       // The shared catalog must exclude config from the server's launch project.
       withCodexDiscoveryDeadline(
@@ -1010,7 +1014,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     ...(rateLimits ? { rateLimits } : {}),
     version,
     models: listing?.models,
-    ...(listing?.cached === true ? { modelsCached: true } : {}),
+    ...(listing === undefined ? {} : { liveModelSlugs: listing.liveSlugs }),
     serviceTier: config?.service_tier ?? undefined,
     daybreakEnabled: config === undefined ? undefined : cyberAccess?.daybreak === true,
     // An unread config cannot rule out an API key with the programs turned off.
@@ -1039,13 +1043,13 @@ export type CodexAppServerProbe = (input: {
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path | Scope.Scope
 >;
 
-const NO_PROBE_EVIDENCE = { listedLive: false, signedOut: false };
+const NO_PROBE_EVIDENCE: { readonly liveSlugs: ReadonlySet<string>; readonly signedOut: boolean } =
+  { liveSlugs: new Set(), signedOut: false };
 
 /**
- * Tracks what the latest probe saw. A rediscovery is `staleCatalog` unless its probe listed
- * Codex's live catalog under credentials that did not change meanwhile, since a saved catalog,
- * no listing, or another account's listing can predate an effort. It is `signedOut` only when
- * Codex itself reported the account signed out.
+ * Tracks what the latest probe saw. A rediscovery's `liveSlugs` are the models its probe listed
+ * live, since a saved catalog or none can predate an effort; `signedOut` only when Codex itself
+ * said so. A sign-in that changed meanwhile sets `credentialsChanged` and voids both.
  */
 export const makeCodexCatalogProbe = Effect.fn("makeCodexCatalogProbe")(function* (
   probe: CodexAppServerProbe = probeCodexAppServerProvider,
@@ -1057,13 +1061,13 @@ export const makeCodexCatalogProbe = Effect.fn("makeCodexCatalogProbe")(function
       Effect.andThen(probe(input)),
       Effect.tap((snapshot) =>
         Ref.set(evidence, {
-          listedLive: snapshot.models !== undefined && snapshot.modelsCached !== true,
+          liveSlugs: snapshot.liveModelSlugs ?? NO_PROBE_EVIDENCE.liveSlugs,
           signedOut: !snapshot.account.account && snapshot.account.requiresOpenaiAuth,
         }),
       ),
       Effect.tapError((error) =>
         Ref.set(evidence, {
-          listedLive: false,
+          ...NO_PROBE_EVIDENCE,
           signedOut: isCodexLoginRejected({ message: error.message }),
         }),
       ),
@@ -1079,12 +1083,14 @@ export const makeCodexCatalogProbe = Effect.fn("makeCodexCatalogProbe")(function
       yield* Ref.set(evidence, NO_PROBE_EVIDENCE);
       const provider = yield* refresh;
       const seen = yield* Ref.get(evidence);
-      const sameCredentials = (yield* Ref.get(credentials)) === generation;
+      const credentialsChanged = (yield* Ref.get(credentials)) !== generation;
       return {
         auth: provider.auth,
         models: provider.models,
-        staleCatalog: !(seen.listedLive && sameCredentials),
-        signedOut: sameCredentials && provider.auth.status === "unauthenticated" && seen.signedOut,
+        liveSlugs: credentialsChanged ? NO_PROBE_EVIDENCE.liveSlugs : seen.liveSlugs,
+        credentialsChanged,
+        signedOut:
+          !credentialsChanged && provider.auth.status === "unauthenticated" && seen.signedOut,
       };
     }),
   };

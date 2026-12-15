@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import {
+  isCatalogRefusedOption,
   knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderFailureTurnItem,
@@ -22,9 +23,36 @@ import {
   ContextHandoffBackgroundWorkError,
   providerErrorClass,
   providerFailureDiagnostic,
+  ProviderOptionSelectionError,
 } from "./failure.ts";
 import * as IdAllocator from "./IdAllocator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+
+it("counts as refused for good only an option the model's catalog lacks", () => {
+  const refusal = (reason: "unsupported_value" | "rejected", catalogAdvertised?: boolean) =>
+    new ProviderOptionSelectionError({
+      model: "gemini-4-neon",
+      optionId: "thought_level",
+      value: "xhigh",
+      reason,
+      ...(catalogAdvertised === undefined ? {} : { catalogAdvertised }),
+    });
+  const lacked = refusal("unsupported_value", false);
+  const rejected = refusal("rejected", true);
+  assert.deepEqual(
+    [
+      lacked,
+      Cause.fail(new Error("Open failed.", { cause: lacked })),
+      makeProviderFailure({ cause: lacked }),
+      { _tag: "ProviderAdapterOpenSessionError", failure: makeProviderFailure({ cause: lacked }) },
+      rejected,
+      refusal("rejected"),
+      makeProviderFailure({ cause: rejected }),
+      null,
+    ].map(isCatalogRefusedOption),
+    [true, true, true, true, false, false, false, false],
+  );
+});
 
 it("keeps catalog verdicts out of unrelated failure codes", () => {
   const failure = makeProviderFailure({
