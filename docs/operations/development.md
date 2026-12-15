@@ -163,12 +163,13 @@ Its Other packages job also checks that related chats can release and resume a s
 Each of its jobs compares every test case's first attempt with that case's own median from earlier
 runs, and its last job, First-attempt test timings, gives the run's verdict: `stall` when a first
 attempt took more than 15 s over its median, `clean` only when every job reported its start and a
-complete record of every case and every first attempt had a median to compare with, `incomplete`
-otherwise. Only a run in which every job reported each of its test runs complete, with every case
-under its own identity and every first attempt started within its job, adds to the history, which
-the Actions cache keeps; that is how a case with no median yet gets one. A first attempt whose
-`beforeEach` or `afterEach` failed timed the hook instead of the test, so it is never compared and
-keeps the run from adding to the history. Summaries name cases and files by digest;
+complete record of every case and every first attempt passed within its own median, `incomplete`
+otherwise. A failed first attempt may have timed a hook that failed before the test's body ran, so
+it can show a stall but never a clean run; an expected failure (`test.fails`, `expectFailure`)
+passes on such a hook too, so its time is never compared. Only a run in which every job reported
+each of its test runs complete, with every case under its own identity and every first attempt
+timed within its job, adds its passed first attempts to the history, which the Actions cache keeps;
+that is how a case with no median yet gets one. Summaries name cases and files by digest;
 `node .github/scripts/windows-case-timings.cjs locate <file digest>` prints the file.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls

@@ -88,7 +88,7 @@ test("environment is cleared", () => {
       ranFrom: run.scope === runScope("node", repoPath(space.work)),
       clocks: [...new Set(run.cases.map(({ clock }) => clock))],
       distinct: new Set(run.cases.map(({ id }) => id)).size,
-      twin: run.cases.some(({ id }) => id === caseDigest("node", file, "skipped twin", 1)),
+      twin: run.cases.some(({ id }) => id === caseDigest("node", file, "skipped twin", [1])),
       end: run.end,
       leaks: ["SECRET", "same name", "a.test.cjs", "skipped"].filter((raw) => text.includes(raw)),
     },
@@ -188,7 +188,12 @@ describe("each", () => {
     "each > sibling": "each.test.cjs",
   }).map(([name, file]) => [
     name,
-    caseDigest("node", repoPath(path.join(space.work, file)), name, 0),
+    caseDigest(
+      "node",
+      repoPath(path.join(space.work, file)),
+      name,
+      name.split(" > ").map(() => 0),
+    ),
   ]);
   // With a median for every test, nothing but the hooks' failures can keep the run from qualifying.
   const history = parseHistory(
@@ -248,6 +253,94 @@ describe("each", () => {
   );
 });
 
+test("node --test records an expected failure with no time, as a failed hook passes it too, and an aborted test as failed", (t) => {
+  const space = workspace(t);
+  // A fixed start before any real run, as a job's start precedes its tests.
+  const jobStart = Date.UTC(2020, 0, 1);
+  const { result, text, run } = nodeTest(space, {
+    "expects.test.cjs": `const { beforeEach, describe, test } = require("node:test");
+describe("expected", () => {
+  beforeEach((t) => { if (t.name === "setup fails") throw new Error("SETUP SECRET"); });
+  test("setup fails", { expectFailure: true }, () => { throw new Error("BODY SECRET"); });
+  test("body fails", { expectFailure: true }, () => { throw new Error("BODY SECRET"); });
+});
+test("aborted", { signal: AbortSignal.abort() }, () => {});
+test("passes", () => {});
+`,
+  });
+  // With a median for every test, only how its first attempts ended can keep the run from qualifying.
+  const history = {
+    runs: 3,
+    cases: new Map(run.cases.map(({ id }) => [id, { durations: [0, 0, 0], seen: 3 }])),
+  };
+  const assessment = assessTimings(
+    [jobTimings("Other packages", [run.scope], jobStart, EXACT, [run])],
+    ["Other packages"],
+    history,
+  );
+
+  assert.deepEqual(
+    {
+      status: result.status,
+      cases: run.cases.map(({ state, durationMs }) => ({
+        state,
+        timed: Number.isFinite(durationMs),
+      })),
+      end: run.end,
+      verdict: assessment.verdict,
+      reasons: assessment.reasons,
+      history: updateHistory(history, assessment),
+      leaks: ["SECRET", "setup", "aborted"].filter((raw) => text.includes(raw)),
+    },
+    {
+      status: 1,
+      cases: [
+        { state: "passed", timed: false },
+        { state: "passed", timed: false },
+        { state: "failed", timed: true },
+        { state: "passed", timed: true },
+      ],
+      end: {
+        files: 1,
+        executed: 4,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      verdict: "incomplete",
+      reasons: [
+        "1 first attempts failed within their median",
+        "2 first attempts without a valid start or duration",
+      ],
+      history: undefined,
+      leaks: [],
+    },
+  );
+});
+
+test("node --test keeps a test's identity when a same-named suite before it is skipped", (t) => {
+  const space = workspace(t);
+  const twins = (skipFirst) => ({
+    "twins.test.cjs": `const { describe, test } = require("node:test");
+describe("twin", { skip: ${skipFirst} }, () => { test("case", () => {}); });
+describe("twin", () => { test("case", () => {}); });
+`,
+  });
+  const both = nodeTest(space, twins(false), { records: path.join(space.temp, "both") }).run;
+  const skipped = nodeTest(space, twins(true), { records: path.join(space.temp, "skipped") }).run;
+
+  assert.deepEqual(
+    {
+      distinct: new Set(both.cases.map(({ id }) => id)).size,
+      second: skipped.cases.map(({ id }) => id),
+    },
+    { distinct: 2, second: [both.cases[1]?.id] },
+  );
+});
+
 test("node --test counts a file whose worker exited mid-test as unfinished, though its totals leave it out", (t) => {
   const space = workspace(t);
   const { result, run } = nodeTest(space, {
@@ -304,8 +397,8 @@ group("helper group", () => { test("inside", () => {}); });
     {
       status: 0,
       ids: [
-        caseDigest("node", file, "outer > via helper", 0),
-        caseDigest("node", file, "helper group > inside", 0),
+        caseDigest("node", file, "outer > via helper", [0, 0]),
+        caseDigest("node", file, "helper group > inside", [0, 0]),
       ].toSorted(),
       files: [fileDigest(file)],
       end: {

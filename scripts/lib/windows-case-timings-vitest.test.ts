@@ -161,37 +161,43 @@ describe("setup fails", () => {
     });
   });
 
-  it("records a first attempt whose own beforeEach or afterEach failed with no time, so it cannot qualify the run", () => {
+  it("times a first attempt as Vitest ran it, hooks included, but an expected failure's pass not at all", () => {
     // A fixed start before any real run, as a job's start precedes its tests.
     const jobStart = Date.UTC(2020, 0, 1);
     const { status, text } = fixtureFolder({
       "hooks.test.js": `
 const attempts = new Map();
-describe("outer", () => {
+const attempt = (name) => {
+  attempts.set(name, (attempts.get(name) ?? 0) + 1);
+  return attempts.get(name);
+};
+describe("lifecycle", () => {
   beforeEach((context) => {
     const name = context.task.name;
-    attempts.set(name, (attempts.get(name) ?? 0) + 1);
-    if (name === "setup fails") throw new Error("HOOK SECRET");
-    if (name === "setup fails once" && attempts.get(name) === 1) throw new Error("HOOK SECRET");
+    const count = attempt(name);
+    if (name === "setup fails" || name === "expected failure whose setup fails") {
+      throw new Error("HOOK SECRET");
+    }
+    if (name === "body fails, then its retry's setup" && count === 2) throw new Error("HOOK SECRET");
+    if (name === "cleanup fails") return () => { throw new Error("HOOK SECRET"); };
   });
-  afterEach((context) => {
-    if (context.task.name === "teardown fails") throw new Error("HOOK SECRET");
+  aroundEach(async (runTest, context) => {
+    if (context.task.name === "around fails") throw new Error("HOOK SECRET");
+    await runTest();
   });
-  describe("inner", () => {
-    beforeEach(() => {});
-    test("setup fails", () => {});
-    test("setup fails once", () => {});
-    test("teardown fails", () => {});
-    test("body fails once", () => {
-      if (attempts.get("body fails once") === 1) throw new Error("BODY SECRET");
-    });
-    test("passes", () => {});
+  test("setup fails", () => {});
+  test("body fails, then its retry's setup", () => {
+    if (attempts.get("body fails, then its retry's setup") === 1) throw new Error("BODY SECRET");
   });
+  test("cleanup fails", () => {});
+  test("around fails", () => {});
+  test.fails("expected failure whose setup fails", () => { throw new Error("BODY SECRET"); });
+  test("passes", () => {});
 });
 `,
     })();
     const run = readCaseRun(text);
-    // With a median for every case, nothing but the hooks' failures can keep the run from qualifying.
+    // With a median for every case, only how its first attempts ended can keep the run from qualifying.
     const history = {
       runs: 3,
       cases: new Map(run.cases.map(({ id }) => [id, { durations: [0, 0, 0], seen: 3 }])),
@@ -209,34 +215,31 @@ describe("outer", () => {
         retried,
         timed: Number.isFinite(durationMs),
       })),
-      end: run.end,
       problems: runProblems(run),
       verdict: assessment.verdict,
+      reasons: assessment.reasons,
       counts: assessment.counts,
       history: updateHistory(history, assessment),
-      leaks: ["SECRET", "setup", "passes"].filter((raw) => text.includes(raw)),
+      leaks: ["SECRET", "setup", "passes", "lifecycle"].filter((raw) => text.includes(raw)),
     }).toEqual({
       status: 1,
       cases: [
-        { state: "failed", retried: true, timed: false },
-        { state: "failed", retried: true, timed: false },
-        { state: "failed", retried: true, timed: false },
         { state: "failed", retried: true, timed: true },
+        // Its retry's failed setup leaves the first attempt's own time.
+        { state: "failed", retried: true, timed: true },
+        { state: "failed", retried: true, timed: true },
+        { state: "failed", retried: true, timed: true },
+        // A throwing hook passes an expected failure as its body does, so its time is unknown.
+        { state: "passed", retried: false, timed: false },
         { state: "passed", retried: false, timed: true },
       ],
-      end: {
-        files: 1,
-        executed: 5,
-        missing: 0,
-        unfinished: 0,
-        moduleErrors: 1,
-        errors: 0,
-        dropped: 0,
-        interrupted: false,
-      },
-      problems: ["1 test files reported errors outside their tests"],
+      problems: [],
       verdict: "incomplete",
-      counts: { flagged: 0, within: 2, unmeasured: 0, unknown: 3, ambiguous: 0 },
+      reasons: [
+        "4 first attempts failed within their median",
+        "1 first attempts without a valid start or duration",
+      ],
+      counts: { flagged: 0, within: 5, unmeasured: 0, unknown: 1, ambiguous: 0 },
       history: undefined,
       leaks: [],
     });

@@ -22,12 +22,20 @@ const SUITE_RESULTS_OF_ITS_TESTS = new Set<unknown>(["subtestsFailed", "cancelle
 const testFile = (data: { readonly file?: string | undefined }) =>
   (data as { readonly entryFile?: string }).entryFile ?? data.file;
 
+// A test that started and has not ended yet: its ordinal among its same-named siblings, and how
+// many of each name its own children have had.
+interface Level {
+  readonly name: string;
+  readonly ordinal: number;
+  readonly children: Map<string, number>;
+}
+
 // node --test reports no start times: a start is when the result arrived minus its duration.
 // oxlint-disable-next-line require-yield -- node --test takes a generator; this one writes its own file.
 export default async function* caseTimings(source: AsyncIterable<NodeTestReporters.TestEvent>) {
   const records = directory ? openCaseRecords(directory, "node") : undefined;
-  const names = new Map<string, string[]>();
-  const ordinals = new Map<string, number>();
+  // Per file, its root and then each open test, outermost first.
+  const levels = new Map<string, Level[]>();
   let recorded = 0;
   let fileTests = 0;
   const erroredFiles = new Set<string>();
@@ -50,10 +58,15 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     } else if (type === "test:start") {
       const file = testFile(data);
       if (!file) continue;
-      const stack = names.get(file) ?? [];
-      stack.length = data.nesting;
-      stack.push(data.name);
-      names.set(file, stack);
+      const open = levels.get(file) ?? [{ name: "", ordinal: 0, children: new Map() }];
+      open.splice(data.nesting + 1);
+      // Counted at the start, which node reports for a skipped test or suite too, whose own tests it
+      // leaves out: skipping one leaves the identities of the same-named ones after it.
+      const siblings = open.at(-1)!.children;
+      const ordinal = siblings.get(data.name) ?? 0;
+      siblings.set(data.name, ordinal + 1);
+      open.push({ name: data.name, ordinal, children: new Map() });
+      levels.set(file, open);
     } else if (type === "test:pass" || type === "test:fail") {
       const testPath = testFile(data);
       if (!testPath) continue;
@@ -75,25 +88,28 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         }
         continue;
       }
-      const file = repoPath(testPath);
-      const fullName = [...(names.get(testPath) ?? []).slice(0, data.nesting), data.name].join(
-        " > ",
-      );
-      // Counted before skips, so skipping one of two same-named tests leaves the other's identity.
-      const key = JSON.stringify([file, fullName]);
-      const ordinal = ordinals.get(key) ?? 0;
-      ordinals.set(key, ordinal + 1);
       if (data.skip || data.todo) continue;
       if (failureType === "cancelledByParent") continue;
+      const file = repoPath(testPath);
+      // The test and each suite or test around it, outermost first.
+      const lineage = (levels.get(testPath) ?? []).slice(1, data.nesting + 2);
       // A failed before, beforeEach or afterEach hook fails the test outside its body, which may
       // never have run. The totals still count it, so it is recorded, without the hook's time, and
       // its file marked.
       const hookFailed = failureType === "hookFailed";
       if (hookFailed) erroredFiles.add(testPath);
-      const durationMs = hookFailed ? Number.NaN : data.details.duration_ms;
+      // A throwing hook passes an expected failure as its throwing body does, so its time may not be
+      // the test's; @types/node does not declare the option yet.
+      const expectedFailure = (data as { readonly expectFailure?: boolean }).expectFailure === true;
+      const durationMs = hookFailed || expectedFailure ? Number.NaN : data.details.duration_ms;
       recorded++;
       records.case({
-        id: caseDigest("node", file, fullName, ordinal),
+        id: caseDigest(
+          "node",
+          file,
+          lineage.map(({ name }) => name).join(" > "),
+          lineage.map(({ ordinal }) => ordinal),
+        ),
         file: fileDigest(file),
         state: type === "test:pass" ? "passed" : "failed",
         startTime: Date.now() - durationMs,

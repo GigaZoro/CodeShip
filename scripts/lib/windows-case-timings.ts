@@ -58,9 +58,14 @@ const digest = (parts: ReadonlyArray<string | number>) =>
 
 export const repoPath = (file: string) => NodePath.relative(REPO_ROOT, file).replaceAll("\\", "/");
 export const fileDigest = (file: string) => digest([file]);
-// Same-named cases in one file are told apart by their definition order.
-export const caseDigest = (project: string, file: string, fullName: string, ordinal: number) =>
-  digest([project, file, fullName, ordinal]);
+// The ordinals tell apart same-named cases: Vitest numbers a case among its file's cases of the
+// same full name, node --test each level of the name among its same-named siblings.
+export const caseDigest = (
+  project: string,
+  file: string,
+  fullName: string,
+  ordinals: ReadonlyArray<number>,
+) => digest([project, file, fullName, ...ordinals]);
 // A test run is named by its runner and the folder it ran from, so a job can list the runs it
 // expects and a report from elsewhere cannot take the place of one that never came.
 export const runScope = (runner: Runner, folder: string) =>
@@ -469,6 +474,12 @@ export function assessTimings(
   };
   for (const { status } of cases) counts[status]++;
   if (counts.unmeasured) reasons.push(`${counts.unmeasured} first attempts without a median yet`);
+  // A failed attempt's time may be a hook's that failed before the test's body ran, so staying
+  // within the median shows no stall-free run. Over it, the attempt still took that long.
+  const failedWithin = cases.filter(
+    ({ status, record }) => status === "within" && record.state !== "passed",
+  ).length;
+  if (failedWithin) reasons.push(`${failedWithin} first attempts failed within their median`);
   if (counts.unknown)
     uncovered(`${counts.unknown} first attempts without a valid start or duration`);
   if (counts.ambiguous) uncovered(`${counts.ambiguous} cases share an identity`);

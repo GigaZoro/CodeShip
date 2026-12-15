@@ -506,7 +506,7 @@ test("a run is clean only when every job's runs are complete, and its first atte
     {
       job: "Other packages",
       runs: [
-        { cases: [attempt(3, 10, { state: "failed" })], run: "vitest:packages/a" },
+        { cases: [attempt(3, 10)], run: "vitest:packages/a" },
         { cases: [attempt(4, 20)], run: "node:." },
       ],
     },
@@ -532,11 +532,35 @@ test("a run is clean only when every job's runs are complete, and its first atte
         cases: {
           [id(1)]: { durations: [100, 100, 100, 140.4], seen: 6 },
           [id(2)]: { durations: [3_000, 3_000, 3_000, 3_000], seen: 6 },
+          [id(3)]: { durations: [10, 10, 10, 10], seen: 6 },
           [id(4)]: { durations: [20, 20, 20, 20], seen: 6 },
-          // A failed first attempt adds nothing.
-          [id(3)]: { durations: [10, 10, 10], seen: 5 },
         },
       },
+    },
+  );
+});
+
+test("a failed first attempt within its median leaves the run incomplete and adds nothing to the history", (t) => {
+  const space = workspace(t);
+  writeHistory(space.history, { 1: [10, 10, 10], 2: [20, 20, 20] });
+  // Its time may be a hook's that failed before its body ran, so it shows no stall-free run.
+  const artifacts = artifactsOf(space, [
+    { job: "Web", runs: [{ cases: [attempt(1, 10, { state: "failed" }), attempt(2, 20)] }] },
+  ]);
+
+  const output = compareRun(space, artifacts, ["Web"]);
+  const { cases } = JSON.parse(fs.readFileSync(space.history, "utf8"));
+
+  assert.deepEqual(
+    { notice: noticeLines(output), stored: [cases[id(1)].durations, cases[id(2)].durations] },
+    {
+      notice: [
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 2 of 2 first attempts compared with their own median, 1 of 1 test runs complete (1 first attempts failed within their median)",
+      ],
+      stored: [
+        [10, 10, 10],
+        [20, 20, 20, 20],
+      ],
     },
   );
 });
