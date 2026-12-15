@@ -10233,6 +10233,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     // A deleted chat's purge erases what a later send would start, and with it the proof of use.
     if (projection.thread.deletedAt !== null) {
+      // A message the chat already holds is a redelivery, such as a steer that missed its turn: it
+      // ends like other stale automatic deliveries, so its effect neither retries nor fails.
+      if (projection.messages.some((message) => message.id === command.messageId)) {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          occurredAt: yield* DateTime.now,
+          payload: projection.thread,
+        });
+        return;
+      }
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
