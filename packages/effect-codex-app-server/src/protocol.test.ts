@@ -1,5 +1,6 @@
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -7,6 +8,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
@@ -1141,6 +1143,63 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       }).pipe(Effect.scoped);
       assert.equal(terminations, 0);
     }),
+  );
+
+  it.effect("rejects pending and later requests at once when its scope closes", () =>
+    Effect.gen(function* () {
+      let terminations = 0;
+      const protocolScope = yield* Scope.make();
+      const { stdio, output } = yield* makeInMemoryStdio();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        onTermination: () =>
+          Effect.sync(() => {
+            terminations++;
+          }),
+      }).pipe(Scope.provide(protocolScope));
+      const pending = yield* transport.request("config/read", {}).pipe(Effect.forkScoped);
+      yield* Queue.take(output);
+
+      yield* Scope.close(protocolScope, Exit.void);
+
+      for (const request of [Fiber.join(pending), transport.request("config/read", {})]) {
+        const failure = yield* request.pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () => assert.fail("Expected the closed transport to reject the request"),
+          }),
+        );
+        assert.instanceOf(failure, CodexError.CodexAppServerTransportClosedError);
+      }
+      assert.equal(terminations, 0);
+    }),
+  );
+
+  it.effect(
+    "rejects pending requests when its scope closes while it waits for the exit status",
+    () =>
+      Effect.gen(function* () {
+        const protocolScope = yield* Scope.make();
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+          stdio,
+          terminationError: Effect.never,
+        }).pipe(Scope.provide(protocolScope));
+        const pending = yield* transport.request("config/read", {}).pipe(Effect.forkScoped);
+        yield* Queue.take(output);
+        yield* Queue.end(input);
+        yield* Effect.yieldNow;
+
+        yield* Scope.close(protocolScope, Exit.void);
+
+        const failure = yield* Fiber.join(pending).pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () => assert.fail("Expected the closed transport to reject the request"),
+          }),
+        );
+        assert.instanceOf(failure, CodexError.CodexAppServerTransportClosedError);
+      }),
   );
 
   it.effect("fails pending requests when a write fails while input stays open", () =>

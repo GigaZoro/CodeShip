@@ -2150,16 +2150,72 @@ describe("CodexAdapterV2 session initialize", () => {
     ) =>
       entry.label === "request-written" ? Deferred.succeed(written, undefined) : Effect.void;
   const UNANSWERED_REQUEST_BUDGET = "5 minutes";
-  // ProviderTurnStartService skips retries and fresh-thread fallback on this tag.
-  const failedOnDeadline = (exit: Exit.Exit<unknown, unknown>): boolean => {
+  const failedWith = (tag: string, exit: Exit.Exit<unknown, unknown>): boolean => {
     if (!Exit.isFailure(exit)) return false;
     let error: unknown = Cause.squash(exit.cause);
     while (Predicate.hasProperty(error, "cause")) {
-      if (Predicate.isTagged(error, "CodexAppServerUnresponsiveError")) return true;
+      if (Predicate.isTagged(error, tag)) return true;
       error = error.cause;
     }
-    return Predicate.isTagged(error, "CodexAppServerUnresponsiveError");
+    return Predicate.isTagged(error, tag);
   };
+  // ProviderTurnStartService skips retries and fresh-thread fallback on this tag.
+  const failedOnDeadline = (exit: Exit.Exit<unknown, unknown>): boolean =>
+    failedWith("CodexAppServerUnresponsiveError", exit);
+
+  // regression: AB#12148 releasing a shared app-server left ensureThread's config/read pending
+  // until the 2-minute deadline, whose unknown outcome kept the start from being retried
+  it.effect("fails a thread start at once when its session closes under a pending request", () =>
+    Effect.gen(function* () {
+      const written = yield* Deferred.make<void>();
+      const sessionScope = yield* Scope.make();
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario: "config-read-session-closed",
+          entries: [
+            ...replayPreamble("config-read-session-closed").slice(0, 3),
+            {
+              type: "expect_outbound",
+              label: "config/read",
+              frame: { id: 2, method: "config/read", params: { includeLayers: false } },
+            },
+            requestWritten,
+          ],
+        }),
+        awaitRequestWritten(written),
+      ).pipe(Scope.provide(sessionScope));
+      const ensured = yield* session
+        .ensureThread("config-read-session-closed")
+        .pipe(
+          Effect.exit,
+          Effect.timeoutOption("1 second"),
+          Effect.forkChild({ startImmediately: true }),
+        );
+      yield* Deferred.await(written);
+
+      yield* Scope.close(sessionScope, Exit.void);
+      yield* TestClock.adjust("1 second");
+
+      const settled = yield* Fiber.join(ensured);
+      assert.isTrue(Option.isSome(settled), "ensureThread waited on a closed app-server");
+      if (Option.isSome(settled)) {
+        assert.isTrue(
+          failedWith("CodexAppServerTransportClosedError", settled.value),
+          "ensureThread did not fail with the closed transport",
+        );
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
 
   // regression: #24300 a wedged shared app-server left thread/start pending and stayed ready
   it.effect("fails and retires a shared app-server that never answers thread/start", () =>

@@ -237,6 +237,16 @@ it("preserves T3.CodeShip's own actionable errors wrapped by turn startup", () =
     }).message,
     unanswered.message,
   );
+  const closed = {
+    _tag: "CodexAppServerTransportClosedError",
+    message: "The Codex App Server connection was closed.",
+  };
+  assert.equal(
+    makeProviderFailure({
+      cause: Cause.fail({ _tag: "ProviderAdapterEventStreamError", cause: closed }),
+    }).message,
+    closed.message,
+  );
 });
 
 it("names how the provider process exited and the stage it failed in, without its output", () => {
