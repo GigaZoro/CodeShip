@@ -12,6 +12,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
+  OrchestrationV2RunAbort,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -25,10 +26,10 @@ import { stableStringify } from "@t3tools/shared/relaySigning";
 import { commandIndicatesFailure, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
 
-export type RunLoopAbortReasonCode =
-  | "turn_cap_exceeded"
-  | "tool_call_cap_exceeded"
-  | "thrash_circuit_breaker";
+type RunLoopAbortReasonCode = Extract<
+  OrchestrationV2RunAbort["cause"],
+  { kind: "loop_guard" }
+>["code"];
 
 export interface RunLoopAbortDecision {
   readonly code: RunLoopAbortReasonCode;

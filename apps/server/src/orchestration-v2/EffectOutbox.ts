@@ -113,6 +113,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     checkpointId: CheckpointId,
     scopeId: CheckpointScopeId,
   }),
+  Schema.Struct({ type: Schema.Literal("run.abort-notify"), runId: RunId }),
   Schema.Struct({
     type: Schema.Literal("checkpoint.capture"),
     runId: RunId,
@@ -158,6 +159,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "provider-runtime.continue",
   "provider-session.detach",
   "provider-thread.rollback",
+  "run.abort-notify",
   "checkpoint.capture",
   "scheduled-tasks.cleanup",
   "terminal.cleanup",

@@ -38,6 +38,52 @@ export interface ClassifiedRecoverySend {
   readonly explicitContinuation: boolean;
 }
 
+/** The run created under the thread lock is also the durable receipt for this abort. */
+export function abortRecoveryAdmission(
+  command: Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  nowMs: number,
+) {
+  if (
+    command.createdBy === "user" ||
+    command.scheduledTaskId !== undefined ||
+    command.notification !== undefined ||
+    command.delegatedCompletion !== undefined ||
+    command.steerFollowUpOfRunId !== undefined ||
+    command.restartContinuationOfRunId !== undefined ||
+    (command.creationSource !== "mcp" &&
+      command.automaticContinuationOfRunId === undefined &&
+      command.usageLimitContinuationOfRunId === undefined &&
+      command.manualContinuationOfRunId === undefined)
+  )
+    return;
+  const named =
+    command.manualContinuationOfRunId ??
+    command.automaticContinuationOfRunId ??
+    command.usageLimitContinuationOfRunId;
+  const latest = latestExecutedRun(runs);
+  const target = named === undefined ? latest : runs.find((run) => run.id === named);
+  if (!target) return;
+  const lease = target.abortRecovery;
+  if (lease && lease.expiresAtMs > nowMs) {
+    if (target.abort) return { kind: "limit", runId: target.id } as const;
+    if (target.completedAt === null) return { kind: "handled", owner: lease.owner } as const;
+  }
+  if (!target.abort) return;
+  const taken = runs.find(
+    (run) => run.abortRecovery?.runId === target.id && run.abortRecovery.expiresAtMs > nowMs,
+  );
+  if (taken?.abortRecovery) return { kind: "handled", owner: taken.abortRecovery.owner } as const;
+  if (latest?.id !== target.id) return;
+  const owner = command.linkedSender
+    ? `${command.linkedSender.environmentId}/${command.linkedSender.threadId}`
+    : (command.senderThreadId ?? "recovery automation");
+  return {
+    kind: "admit",
+    lease: { runId: target.id, owner, expiresAtMs: nowMs + 30 * 60_000 },
+  } as const;
+}
+
 function isSentByThreadDelegator(
   thread: Pick<OrchestrationV2ThreadProjection["thread"], "lineage" | "delegatedFrom">,
   sender: {
@@ -243,7 +289,10 @@ export function evaluateRecoveryResumeGuard(input: {
 }): RecoveryResumeGuardDecision {
   const maxResumes = input.maxResumes ?? MAX_AUTOMATIC_RESUMES_PER_DEMAND;
   const demandKey = demandKeyForRun(input.targetRun, input.projection);
-  const priorResumes = countRecoveryResumesForDemand(input.projection, demandKey);
+  // Abort continuations use their own expiring lineage budget, including sends with a new demand.
+  const priorResumes = input.targetRun.abort
+    ? 0
+    : countRecoveryResumesForDemand(input.projection, demandKey);
   if (priorResumes >= maxResumes) {
     return { kind: "cap_reached", demandKey, priorResumes, maxResumes };
   }

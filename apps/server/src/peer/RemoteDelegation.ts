@@ -1,3 +1,4 @@
+import { runAbortReport } from "@t3tools/provider-core/server/subagentProjection";
 import { threadWork } from "@t3tools/contracts/orchestrationV2";
 import type { QuotaProfileBinding, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
@@ -1728,13 +1729,26 @@ const make = Effect.gen(function* () {
       waited.resultRun !== undefined && !sharedThread
         ? waited.resultRun
         : { runId: waited.runId, status: waited.status };
-    const result = yield* lastReply(
-      scope,
-      remote,
-      resultRun.runId,
-      resultRun.status === "failed",
-      resultRun.status === "completed",
-    );
+    const result =
+      waited.abort &&
+      resultRun.runId !== null &&
+      resultRun.runId === (waited.resultRun?.runId ?? waited.runId)
+        ? {
+            text: runAbortReport(
+              remote.threadId,
+              resultRun.runId,
+              waited.abort,
+              remote.environmentId,
+            ),
+            executedModel: undefined,
+          }
+        : yield* lastReply(
+            scope,
+            remote,
+            resultRun.runId,
+            resultRun.status === "failed",
+            resultRun.status === "completed",
+          );
     // A pinned review's verdict counts only from the run its launch started, as its one turn, on
     // the instruction sent from here.
     const opening = waited.openingTurn;

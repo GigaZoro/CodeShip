@@ -3236,8 +3236,10 @@ export const layer = Layer.effect(
         messages.find((message) => message.id === messageId)?.runId !== run.id
       )
         return;
-      const error =
-        latestRootProviderFailure(run, turnItems)?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
+      const error = run.abort
+        ? `Run aborted (${run.abort.cause.kind}, ${run.abort.cause.code})`
+        : (latestRootProviderFailure(run, turnItems)?.message ??
+          UNSUCCESSFUL_RUN_ERRORS[run.status]);
       const updated = yield* sql.withTransaction(
         Effect.gen(function* () {
           const rows = yield* sql`

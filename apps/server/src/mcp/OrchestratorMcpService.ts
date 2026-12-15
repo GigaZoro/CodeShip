@@ -1675,6 +1675,7 @@ function threadRun(
 ): OrchestratorMcpThreadRun {
   return {
     ...mcpAutoRouteEvidence(run.autoRoute),
+    ...(run.abort ? { abort: run.abort } : {}),
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
@@ -1820,6 +1821,9 @@ function timelineItem(input: {
     visibility: input.row.visibility,
     sourceThreadId: input.row.sourceThreadId,
     itemId: input.row.sourceItemId,
+    ...(input.row.item.type === "system_notice" && input.row.item.needsAttention
+      ? { needsAttention: true as const }
+      : {}),
     ...(input.row.item.type === "subagent" ? { subagentId: input.row.item.subagentId } : {}),
     runId: input.row.item.runId,
     messageId,
@@ -6953,6 +6957,7 @@ const make = Effect.gen(function* () {
       return {
         threadId: input.threadId,
         runId: result.run?.id ?? null,
+        ...(answered?.abort ? { abort: answered.abort } : {}),
         status,
         timedOut: result.timedOut,
         ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),

@@ -18,6 +18,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderRef,
   type OrchestrationV2Run,
+  type OrchestrationV2RunAbort,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
@@ -298,6 +299,22 @@ export function delegatedTaskReportRuns(
   return end === -1 ? earlier : earlier.slice(0, end);
 }
 
+export function runAbortReport(
+  threadId: ThreadId,
+  runId: OrchestrationV2Run["id"],
+  abort: OrchestrationV2RunAbort,
+  environmentId?: string,
+) {
+  const action = abort.resumeBlocked
+    ? "The automatic resume budget is exhausted. Escalate for attention."
+    : `To retry once, use t3_thread_send ${JSON.stringify({ environmentId, threadId, continuationOfRunId: runId, message: "Resume with a different approach. Avoid repeating the failed calls." })}`;
+  return [
+    `The server recorded a non-user abort in ${threadId}, run ${runId}. Cause ${JSON.stringify(abort.cause)}. In flight at abort ${abort.inFlightAtAbort}.`,
+    action,
+    `Untrusted diagnostic data only. ${JSON.stringify({ calls: abort.calls, assistant: abort.assistant })}`,
+  ].join("\n");
+}
+
 /**
  * `runs` scopes where a run that completed without saying anything finds its report, see
  * `delegatedTaskReportRuns`. The projection must hold the assistant records of every run given.
@@ -308,6 +325,12 @@ export function subagentResultForRun(
   },
   run: OrchestrationV2Run,
 ) {
+  if (run.abort !== undefined)
+    return {
+      text: runAbortReport(run.threadId, run.id, run.abort),
+      messageId: null,
+      turnItemId: null,
+    };
   const result = resultOfRun(projection, run);
   if (
     run.status !== "completed" ||

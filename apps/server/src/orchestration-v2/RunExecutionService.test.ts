@@ -1,3 +1,4 @@
+import { subagentResultForRun } from "@t3tools/provider-core/server/subagentProjection";
 import {
   CheckpointScopeId,
   CommandId,
@@ -3888,18 +3889,26 @@ it.effect.each([
   "emits run_interrupt_result with $expected when finalizing the active attempt",
   ({ providerReason, requestReason, expected }) =>
     Effect.gen(function* () {
-      const { written, observed, committedEffects } = yield* captureRootRunTermination({
-        key: "hard-stop",
-        shouldFinalizeRun: () => Effect.succeed(true),
-        loadRunInterruptReason: () => Effect.succeed(requestReason),
-        events: (ids) =>
-          Stream.make({ ...rootTerminalEvent(ids, "interrupted"), reason: providerReason }),
-      });
+      const { written, observed, committedEffects, finalEvents } = yield* captureRootRunTermination(
+        {
+          key: "hard-stop",
+          shouldFinalizeRun: () => Effect.succeed(true),
+          loadRunInterruptReason: () => Effect.succeed(requestReason),
+          events: (ids) =>
+            Stream.make({ ...rootTerminalEvent(ids, "interrupted"), reason: providerReason }),
+        },
+      );
       assert.deepEqual(
         written.map((item) => item.type),
         ["run_interrupt_result"],
       );
       assert.deepEqual(observed, ["run:interrupted", "pull-requests-refreshed"]);
+      const terminal = finalEvents.find((event) => event.type === "run.updated");
+      assert.isDefined(terminal);
+      assert.equal(
+        terminal.payload.abort?.cause.kind,
+        requestReason ? undefined : "provider_fault",
+      );
       assert.equal(
         written[0]?.type === "run_interrupt_result" ? written[0].message : undefined,
         expected,
@@ -4411,7 +4420,7 @@ it.effect("does not interrupt an ended provider when its terminal write fails", 
 it.effect("ends a running root command when the provider stream fails mid-turn", () =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
-    const { written, observed } = yield* captureRootRunTermination({
+    const { written, observed, finalEvents } = yield* captureRootRunTermination({
       key: "stream-error-running-command",
       shouldFinalizeRun: () => Effect.succeed(true),
       events: (ids) =>
@@ -4455,6 +4464,9 @@ it.effect("ends a running root command when the provider stream fails mid-turn",
         ),
     });
     assert.deepEqual(observed, ["run:failed", "pull-requests-refreshed"]);
+    const abort = finalEvents.find((event) => event.type === "run.updated")?.payload.abort;
+    assert.equal(abort?.cause.code, "provider_stream_lost");
+    assert.equal(abort?.inFlightAtAbort, 1);
     const ids = backgroundScenarioIds("stream-error-running-command");
     const endedCommand = written.find(
       (item) => item.id === ids.itemId && item.status !== "running",
@@ -6250,6 +6262,10 @@ function runLoopGuardIntegrationScenario(input: {
     readonly providerTurnId: ProviderTurnId;
   }) => ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
   readonly waitForInterruptToCloseStream?: boolean;
+  readonly starter?: "launched" | "delegated";
+  readonly neverClose?: boolean;
+  readonly stoppedByUser?: boolean;
+  readonly priorRecovery?: OrchestrationV2Run["abortRecovery"];
 }) {
   return Effect.gen(function* () {
     const threadId = ThreadId.make(`thread:${input.key}`);
@@ -6259,6 +6275,7 @@ function runLoopGuardIntegrationScenario(input: {
     const providerThreadId = ProviderThreadId.make(`provider-thread:${input.key}`);
     const providerTurnId = ProviderTurnId.make(`provider-turn:${input.key}`);
     const providerInstanceId = ProviderInstanceId.make("codex");
+    const effects: string[] = [];
     const written = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
     const interruptCalls = yield* Ref.make<ReadonlyArray<ProviderTurnId>>([]);
     const streamClosedOnInterrupt = yield* Deferred.make<void>();
@@ -6276,8 +6293,12 @@ function runLoopGuardIntegrationScenario(input: {
           layerTurnItemPositionsTest,
           mockEventSink({
             write: () => Effect.succeed([]),
-            writeWithEffects: (batch) =>
-              Ref.update(written, (current) => [...current, ...batch.events]).pipe(Effect.as([])),
+            writeWithEffects: (batch) => {
+              effects.push(...batch.effects.map((effect) => effect.request.type));
+              return Ref.update(written, (current) => [...current, ...batch.events]).pipe(
+                Effect.as([]),
+              );
+            },
             writeIfRunCurrent: (batch) =>
               Ref.update(written, (current) => [...current, ...batch.events]).pipe(
                 Effect.as({ committed: true, storedEvents: [] }),
@@ -6312,8 +6333,9 @@ function runLoopGuardIntegrationScenario(input: {
       providerThreadId,
       providerTurnId,
     });
-    const eventStream =
-      input.waitForInterruptToCloseStream === true
+    const eventStream = input.neverClose
+      ? Stream.fromIterable(baseEvents).pipe(Stream.concat(Stream.never))
+      : input.waitForInterruptToCloseStream === true
         ? Stream.fromIterable(baseEvents).pipe(
             Stream.concat(
               Stream.fromEffect(Deferred.await(streamClosedOnInterrupt)).pipe(Stream.drain),
@@ -6325,7 +6347,19 @@ function runLoopGuardIntegrationScenario(input: {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       yield* runExecution.startRootRun({
         commandId: CommandId.make(`command:${input.key}`),
-        appThread: rootAppThread(threadId),
+        appThread: {
+          ...rootAppThread(threadId),
+          ...(input.starter ? { launchedFrom: { threadId: ThreadId.make("launcher") } } : {}),
+          ...(input.starter === "delegated"
+            ? {
+                lineage: {
+                  relationshipToParent: "subagent" as const,
+                  parentThreadId: ThreadId.make("parent"),
+                  rootThreadId: ThreadId.make("parent"),
+                },
+              }
+            : {}),
+        },
         providerSessionId: ProviderSessionId.make(`session:${input.key}`),
         session: {
           events: Stream.empty,
@@ -6340,9 +6374,17 @@ function runLoopGuardIntegrationScenario(input: {
               Effect.andThen(Deferred.succeed(streamClosedOnInterrupt, undefined)),
             ),
         } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        ...(input.stoppedByUser
+          ? {
+              hasUnpairedRunInterruptRequest: () => Effect.succeed(true),
+              loadRunInterruptReason: () => Effect.succeed("Stopped by the user"),
+            }
+          : {}),
         run: {
+          ...(input.priorRecovery ? { abortRecovery: input.priorRecovery } : {}),
           id: runId,
           threadId,
+          rootNodeId: nodeId,
           ordinal: 1,
           providerInstanceId,
         } as OrchestrationV2Run,
@@ -6388,8 +6430,13 @@ function runLoopGuardIntegrationScenario(input: {
           },
         },
       });
+      if (input.neverClose) {
+        yield* Deferred.await(streamClosedOnInterrupt);
+        yield* TestClock.adjust("4 seconds");
+      }
       yield* Deferred.await(ingestionDone);
       return {
+        effects,
         events: yield* Ref.get(written),
         interruptCalls: yield* Ref.get(interruptCalls),
       };
@@ -6462,6 +6509,134 @@ function successfulCommands(
   ];
 }
 
+it.effect.each(["launched", "delegated"] as const)(
+  "drains a silent %s provider within four seconds and reports only to its starter",
+  (starter) =>
+    Effect.gen(function* () {
+      const key = `abort-${starter}`;
+      const now = yield* DateTime.now;
+      const { events, effects } = yield* runLoopGuardIntegrationScenario({
+        key,
+        starter,
+        neverClose: true,
+        runLoopGuardSettings: {
+          limits: {
+            interactive: { maxTurns: 10, maxToolCalls: 3 },
+            delegated: { maxTurns: 10, maxToolCalls: 3 },
+          },
+        },
+        events: (ids) => [
+          streamedMessageEvent({
+            id: "progress",
+            threadId: ids.threadId,
+            runId: ids.runId,
+            role: "assistant",
+            streaming: false,
+            text: "Checking output. Authorization: Bearer abcdefghijklmnopqrstuvwxyz",
+          }),
+          ...successfulCommands(
+            key,
+            now,
+            4,
+            false,
+          )(ids).map((event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "command_execution" &&
+            event.turnItem.ordinal === 4
+              ? {
+                  ...event,
+                  turnItem: {
+                    ...event.turnItem,
+                    input: "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz'",
+                  },
+                }
+              : event,
+          ),
+        ],
+      });
+      const run = events.find((event) => event.type === "run.updated")?.payload;
+      assert.isDefined(run);
+      assert.deepEqual(
+        effects,
+        starter === "launched"
+          ? ["run.abort-notify", "checkpoint.capture"]
+          : ["checkpoint.capture"],
+      );
+      assert.equal(run.abort?.cause.kind, "loop_guard");
+      assert.isUndefined(run.abort?.needsAttention);
+      assert.include(run.abort?.assistant, "Checking output.");
+      assert.isDefined(run.completedAt);
+      assert.isNotNull(run.completedAt);
+      assert.isBelow(DateTime.toEpochMillis(run.completedAt) - DateTime.toEpochMillis(now), 5000);
+      assert.lengthOf(run.abort?.calls ?? [], 3);
+      assert.equal(run.abort?.calls?.[0]?.input, "echo 1");
+      assert.notInclude(JSON.stringify(run.abort), "abcdefghijklmnopqrstuvwxyz");
+      if (starter === "delegated") {
+        const result = subagentResultForRun(
+          { messages: [], turnItems: [], providerTurns: [] },
+          run,
+        );
+        assert.include(result.text, "tool_call_cap_exceeded");
+        assert.include(result.text, "t3_thread_send");
+      }
+    }),
+);
+
+it.effect("does not issue a guard wake when Stop won or the launched run completed", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    for (const stoppedByUser of [true, false]) {
+      const key = `launched-stop-${stoppedByUser}`;
+      const { events, effects, interruptCalls } = yield* runLoopGuardIntegrationScenario({
+        key,
+        starter: "launched",
+        stoppedByUser,
+        runLoopGuardSettings: { limits: { interactive: { maxTurns: 10, maxToolCalls: 2 } } },
+        events: (ids) =>
+          successfulCommands(
+            key,
+            now,
+            stoppedByUser ? 3 : 1,
+            true,
+          )(ids).map((event) =>
+            stoppedByUser && event.type === "turn.terminal"
+              ? { ...event, status: "interrupted" as const, failure: null }
+              : event,
+          ),
+      });
+      const run = events.find((event) => event.type === "run.updated")?.payload;
+      assert.equal(run?.status, stoppedByUser ? "interrupted" : "completed");
+      assert.isUndefined(run?.abort);
+      assert.deepEqual(effects, ["checkpoint.capture"]);
+      assert.isEmpty(interruptCalls);
+    }
+  }),
+);
+
+it.effect("escalates a repeated guard stop without offering another automatic send", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const key = "guard-retry";
+    const { events } = yield* runLoopGuardIntegrationScenario({
+      key,
+      starter: "delegated",
+      priorRecovery: {
+        runId: RunId.make("previous"),
+        owner: "launcher",
+        expiresAtMs: DateTime.toEpochMillis(now) + 60_000,
+      },
+      runLoopGuardSettings: { limits: { delegated: { maxTurns: 10, maxToolCalls: 2 } } },
+      events: successfulCommands(key, now, 3, true),
+    });
+    const run = events.find((event) => event.type === "run.updated")?.payload;
+    assert.isDefined(run);
+    assert.isTrue(run.abort?.needsAttention);
+    const result = subagentResultForRun({ messages: [], turnItems: [], providerTurns: [] }, run);
+    assert.include(result.text, "Escalate");
+    assert.notInclude(result.text, "t3_thread_send");
+  }),
+);
+
 it.effect.each(["scheduled", "interactive"] as const)(
   "aborts %s run hitting configured tool-call cap with structured reason",
   (role) =>
@@ -6484,6 +6659,22 @@ it.effect.each(["scheduled", "interactive"] as const)(
       const runEvent = events.find((event) => event.type === "run.updated");
       assert.isDefined(runEvent);
       assert.equal(runEvent.payload.status, "interrupted");
+      assert.deepEqual(runEvent.payload.abort?.cause, {
+        kind: "loop_guard",
+        code: "tool_call_cap_exceeded",
+        role,
+        observedCount: 3,
+        limit: 2,
+      });
+      assert.equal(runEvent.payload.abort?.inFlightAtAbort, 0);
+      assert.deepEqual(
+        runEvent.payload.abort?.calls?.map((call) => call.input),
+        ["echo 0", "echo 1", "echo 2"],
+      );
+      assert.equal(
+        runEvent.payload.abort?.needsAttention,
+        role === "interactive" ? true : undefined,
+      );
       assert.equal(
         runEvent.payload.interruptedAtToolLimit,
         role === "interactive" ? true : undefined,
@@ -6586,6 +6777,7 @@ it.effect("trips thrash circuit breaker on 3rd identical normalized tool error i
     const runEvent = events.find((event) => event.type === "run.updated");
     assert.isDefined(runEvent);
     assert.equal(runEvent.payload.status, "interrupted");
+    assert.equal(runEvent.payload.abort?.cause.code, "thrash_circuit_breaker");
     const interruptResult = events.find(
       (event) =>
         event.type === "turn-item.updated" && event.payload.type === "run_interrupt_result",

@@ -1826,8 +1826,11 @@ export const layer: Layer.Layer<
         });
         if (!retired.committed) return;
       }
+      // An abort retry names the run for stale-send protection and carries fresh guidance.
       const manualResume =
-        run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
+        run.manualContinuationOfRunId !== undefined &&
+        run.abortRecovery === undefined &&
+        attempt.reason !== "steering_restart";
       const resumeSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;

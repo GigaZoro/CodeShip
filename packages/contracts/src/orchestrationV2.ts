@@ -1,6 +1,7 @@
 import { ClientKind } from "./background.ts";
 import { ProviderWorkflowParticipation } from "./providerWorkflow.ts";
 import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
+import { RunLoopRole } from "./runLoopGuard.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import * as DateTime from "effect/DateTime";
@@ -1146,6 +1147,46 @@ const AutoRouteRefusals = Schema.Array(AutoRouteDecision)
   )
   .check(Schema.isMaxLength(MAX_AUTO_ROUTE_REFUSALS));
 
+export const OrchestrationV2RunAbort = Schema.Struct({
+  cause: Schema.Union([
+    Schema.Struct({
+      kind: Schema.Literal("loop_guard"),
+      code: Schema.Literals([
+        "turn_cap_exceeded",
+        "tool_call_cap_exceeded",
+        "thrash_circuit_breaker",
+      ]),
+      role: RunLoopRole,
+      observedCount: NonNegativeInt,
+      limit: PositiveInt,
+    }),
+    Schema.Struct({
+      kind: Schema.Literal("provider_fault"),
+      detail: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+      code: Schema.Literals([
+        "provider_error",
+        "transport_error",
+        "provider_interrupted",
+        "provider_stream_lost",
+      ]),
+    }),
+  ]),
+  inFlightAtAbort: NonNegativeInt,
+  calls: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        tool: Schema.String.check(Schema.isMaxLength(80)),
+        input: Schema.String.check(Schema.isMaxLength(160)),
+        error: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+      }),
+    ).check(Schema.isMaxLength(3)),
+  ),
+  assistant: Schema.optional(Schema.String.check(Schema.isMaxLength(400))),
+  resumeBlocked: Schema.optional(Schema.Literal(true)),
+  needsAttention: Schema.optional(Schema.Literal(true)),
+});
+export type OrchestrationV2RunAbort = typeof OrchestrationV2RunAbort.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   /** The original demand for this work. Historical runs can omit it. */
   demandId: Schema.optional(Schema.NullOr(DemandId)),
@@ -1164,6 +1205,15 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   /** Keep an interactive tool-limit stop resumable ahead of unattended queue work. */
   interruptedAtToolLimit: Schema.optional(Schema.Literal(true)),
+  abort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
+  /** Admitted with the continuation, under the target thread's command lock. */
+  abortRecovery: Schema.optional(
+    Schema.Struct({
+      runId: RunId,
+      owner: Schema.String,
+      expiresAtMs: NonNegativeInt,
+    }),
+  ),
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
   queueHeldByFailure: Schema.optional(RunId),
@@ -2536,6 +2586,7 @@ const OrchestrationV2FeedbackRequestFields = {
 
 const OrchestrationV2SystemNoticeFields = {
   type: Schema.Literal("system_notice"),
+  needsAttention: Schema.optional(Schema.Literal(true)),
   message: Schema.String,
   level: Schema.optional(OrchestrationV2SystemNoticeLevel),
   mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
@@ -5152,6 +5203,8 @@ type LaunchCommand =
       readonly demandSourceRunId?: RunId;
       /** Server-only: a recovery send without a native continuation target. */
       readonly agentRecovery?: true;
+      /** Only the server can wake the chat which launched a stopped run. */
+      readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;

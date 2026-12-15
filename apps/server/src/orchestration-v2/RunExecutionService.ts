@@ -28,7 +28,9 @@ import {
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2RunAbort,
 } from "@t3tools/contracts/orchestrationV2";
+import { abortNotification, makeAbortContext, terminalAbortCause } from "./RunAbort.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { executionTurnItemTypes } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -853,6 +855,10 @@ export const layer: Layer.Layer<
         readonly planFailureRecovery?: RunExecutionServiceV2StartRootRunInput["planFailureRecovery"];
         readonly terminal: ProviderTerminalEvent;
         readonly guardAbort?: RunLoopAbortDecision | null;
+        readonly abortContext?: ReturnType<typeof makeAbortContext>;
+        readonly starter?: Pick<RunExecutionServiceV2StartRootRunInput, "appThread" | "message">;
+        readonly openToolCount?: number;
+        readonly providerStreamLost?: boolean;
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
@@ -927,11 +933,14 @@ export const layer: Layer.Layer<
           }
           return Effect.succeed(false);
         }
+        const requestedReason =
+          (input.terminal.status === "interrupted" || input.terminal.status === "failed") &&
+          input.loadRunInterruptReason
+            ? yield* input.loadRunInterruptReason()
+            : undefined;
         const reason =
           input.terminal.status === "interrupted"
-            ? ((input.loadRunInterruptReason === undefined
-                ? undefined
-                : yield* input.loadRunInterruptReason()) ?? input.terminal.reason)
+            ? (requestedReason ?? input.terminal.reason)
             : undefined;
         const open = input.openRunOwnedSubagents ?? emptyOpenRunOwnedSubagentProjection();
         const hasOpenSubagentProjection =
@@ -954,9 +963,53 @@ export const layer: Layer.Layer<
             : [];
         // The run settles now; turn-end checkpoint capture follows on this thread's effect lane.
         const persistedStatus = input.terminal.status;
+        const recovery =
+          input.terminal.status === "failed" &&
+          input.terminal.failure !== null &&
+          input.planFailureRecovery !== undefined
+            ? yield* input.planFailureRecovery(input.terminal.failure, completedAt)
+            : undefined;
+        const cause = terminalAbortCause({
+          terminal: input.terminal,
+          guard: input.guardAbort,
+          requestedReason,
+          pendingStop:
+            input.guardAbort == null &&
+            requestedReason === undefined &&
+            (persistedStatus === "interrupted" || persistedStatus === "failed") &&
+            input.hasUnpairedRunInterruptRequest !== undefined &&
+            (yield* input.hasUnpairedRunInterruptRequest()),
+          recovering: recovery !== undefined,
+          providerStreamLost: input.providerStreamLost === true,
+        });
+        const appThread = input.starter?.appThread;
+        const owned =
+          input.starter?.message.scheduledTaskId !== undefined ||
+          (appThread !== undefined && isDelegatedAppThread(appThread));
+        const wakeLauncher = !owned && appThread?.launchedFrom !== undefined;
+        const blocked =
+          (input.run.abortRecovery?.expiresAtMs ?? 0) > DateTime.toEpochMillis(completedAt);
+        const abort: OrchestrationV2RunAbort | undefined =
+          cause === undefined
+            ? undefined
+            : {
+                cause,
+                inFlightAtAbort: Math.max(
+                  input.openToolCount ?? 0,
+                  new Set(
+                    [...(input.abandonedTurnItems ?? []), ...(input.lostToolCalls ?? [])].map(
+                      (item) => item.id,
+                    ),
+                  ).size,
+                ),
+                ...input.abortContext?.snapshot(),
+                ...(blocked ? { resumeBlocked: true } : {}),
+                ...(blocked || (!owned && !wakeLauncher) ? { needsAttention: true } : {}),
+              };
         const finalizedRun: OrchestrationV2Run = {
           ...input.run,
           status: persistedStatus,
+          ...(abort === undefined ? {} : { abort }),
           ...(persistedStatus === "interrupted" &&
           input.guardAbort?.role === "interactive" &&
           input.guardAbort.code === "tool_call_cap_exceeded" &&
@@ -983,16 +1036,11 @@ export const layer: Layer.Layer<
         const checkpointCaptureCommandId = CommandId.make(
           `command:effect:checkpoint.capture:${input.run.id}`,
         );
-        const recovery =
-          input.terminal.status === "failed" &&
-          input.terminal.failure !== null &&
-          input.planFailureRecovery !== undefined
-            ? yield* input.planFailureRecovery(input.terminal.failure, completedAt)
-            : undefined;
         // Stopped runs capture rollback points for the next message; enqueue before later starts on this effect lane.
         const finalization = {
-          effects:
-            input.terminal.status === "completed" ||
+          effects: [
+            ...(abort && wakeLauncher ? [abortNotification(input.run)] : []),
+            ...(input.terminal.status === "completed" ||
             input.terminal.status === "interrupted" ||
             input.terminal.status === "cancelled"
               ? [
@@ -1007,7 +1055,8 @@ export const layer: Layer.Layer<
                     },
                   },
                 ]
-              : (recovery?.effects ?? []),
+              : (recovery?.effects ?? [])),
+          ],
           events: [
             ...(recovery?.events ?? []),
             ...cascadedSubagentEvents,
@@ -1361,10 +1410,13 @@ export const layer: Layer.Layer<
           settings: runConfig.runLoopGuardSettings,
         });
         const guardAbortRef = yield* Ref.make<RunLoopAbortDecision | null>(null);
+        const guardRequested = yield* Deferred.make<void>();
+        const abortContext = makeAbortContext(input.run);
         const guardInterruptSentRef = yield* Ref.make(false);
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
         const adopted = input.adoptRunningTurn;
         if (adopted !== undefined) {
+          for (const item of adopted.runTurnItems ?? adopted.turnItems) abortContext.observe(item);
           seedRunLoopGuardState(runLoopGuardState, {
             attemptId: input.attempt.id,
             rootThreadId: input.run.threadId,
@@ -1506,8 +1558,7 @@ export const layer: Layer.Layer<
           }
           const guardAbort = yield* Ref.get(guardAbortRef);
           const effectiveTerminal: ProviderTerminalEvent =
-            guardAbort !== null &&
-            (terminal.status === "completed" || terminal.status === "interrupted")
+            guardAbort !== null
               ? {
                   ...terminal,
                   status: "interrupted",
@@ -1583,6 +1634,9 @@ export const layer: Layer.Layer<
                 ...(restoredHandoffs === undefined ? {} : { restoredHandoffs }),
                 terminal: settledTerminal,
                 guardAbort,
+                abortContext,
+                starter: input,
+                openToolCount: openToolItems.size,
                 planFailureRecovery: input.planFailureRecovery,
                 completedAt,
                 failureItemPersisted: settledTerminal.status === "failed",
@@ -1777,6 +1831,53 @@ export const layer: Layer.Layer<
         });
         const requestGuardInterrupt = Effect.fn("RunExecutionService.requestGuardInterrupt")(
           function* (decision: RunLoopAbortDecision) {
+            const alreadyRequested =
+              input.hasUnpairedRunInterruptRequest === undefined
+                ? false
+                : yield* input.hasUnpairedRunInterruptRequest();
+            if (alreadyRequested) return;
+            const now = yield* DateTime.now;
+            const routing = yield* Ref.get(eventRouting);
+            const providerThread = yield* Ref.get(latestProviderThread);
+            const itemOrdinal = (yield* Ref.get(latestTurnItemOrdinal)) + 1;
+            const requestEventId = yield* idAllocator.allocate.event();
+            const interruptRequestEvent: OrchestrationV2DomainEvent = {
+              id: requestEventId,
+              type: "turn-item.updated",
+              threadId: input.run.threadId,
+              runId: input.run.id,
+              nodeId: input.rootNode.id,
+              providerInstanceId: input.run.providerInstanceId,
+              occurredAt: now,
+              payload: makeInterruptRequestTurnItem({
+                idAllocator,
+                run: input.run,
+                rootNode: input.rootNode,
+                providerThread,
+                providerTurnId: routing.rootProviderTurnId ?? input.attempt.providerTurnId,
+                ordinal: itemOrdinal,
+                reason: decision.reason,
+                occurredAt: now,
+              }),
+            };
+            const batch = { events: [interruptRequestEvent], effects: [] };
+            if (input.shouldFinalizeRun !== undefined) {
+              const result = yield* eventSink.writeIfRunCurrent({
+                ...batch,
+                threadId: input.run.threadId,
+                runId: input.run.id,
+                activeAttemptId: input.attempt.id,
+                expectedStatus: "running",
+                unlessInterruptRequested: {
+                  requestId: interruptRequestEvent.payload.id,
+                  resultId: idAllocator.derive.runSignalTurnItem({
+                    runId: input.run.id,
+                    signal: "interrupt-result",
+                  }),
+                },
+              });
+              if (!result.committed) return;
+            } else yield* eventSink.writeWithEffects(batch);
             yield* Ref.set(guardAbortRef, decision);
             yield* Effect.logWarning("orchestration-v2.run-loop-guard.aborted", {
               runId: input.run.id,
@@ -1791,55 +1892,7 @@ export const layer: Layer.Layer<
                 : { errorSignature: decision.errorSignature }),
               reason: decision.reason,
             });
-            const alreadyRequested =
-              input.hasUnpairedRunInterruptRequest === undefined
-                ? false
-                : yield* input.hasUnpairedRunInterruptRequest();
-            if (!alreadyRequested) {
-              const now = yield* DateTime.now;
-              const routing = yield* Ref.get(eventRouting);
-              const providerThread = yield* Ref.get(latestProviderThread);
-              const itemOrdinal = (yield* Ref.get(latestTurnItemOrdinal)) + 1;
-              const requestEventId = yield* idAllocator.allocate.event();
-              const interruptRequestEvent: OrchestrationV2DomainEvent = {
-                id: requestEventId,
-                type: "turn-item.updated",
-                threadId: input.run.threadId,
-                runId: input.run.id,
-                nodeId: input.rootNode.id,
-                providerInstanceId: input.run.providerInstanceId,
-                occurredAt: now,
-                payload: makeInterruptRequestTurnItem({
-                  idAllocator,
-                  run: input.run,
-                  rootNode: input.rootNode,
-                  providerThread,
-                  providerTurnId: routing.rootProviderTurnId ?? input.attempt.providerTurnId,
-                  ordinal: itemOrdinal,
-                  reason: decision.reason,
-                  occurredAt: now,
-                }),
-              };
-              yield* Effect.suspend(() =>
-                input.shouldFinalizeRun !== undefined
-                  ? eventSink
-                      .writeIfRunCurrent({
-                        threadId: input.run.threadId,
-                        runId: input.run.id,
-                        activeAttemptId: input.attempt.id,
-                        expectedStatus: "running",
-                        events: [interruptRequestEvent],
-                        effects: [],
-                      })
-                      .pipe(Effect.asVoid)
-                  : eventSink
-                      .writeWithEffects({
-                        events: [interruptRequestEvent],
-                        effects: [],
-                      })
-                      .pipe(Effect.asVoid),
-              ).pipe(Effect.ignoreCause);
-            }
+            yield* Deferred.succeed(guardRequested, undefined);
             yield* dispatchGuardInterruptTurn(decision.reason);
           },
         );
@@ -2282,6 +2335,14 @@ export const layer: Layer.Layer<
           accepted: boolean;
         }) {
           if (!accepted) return;
+          if (event.type === "turn_item.updated") abortContext.observe(event.turnItem);
+          if (
+            event.type === "message.updated" &&
+            event.message.runId === input.run.id &&
+            event.message.threadId === input.run.threadId &&
+            event.message.role === "assistant"
+          )
+            abortContext.message(event.message.text);
           if (
             event.type === "provider_turn.updated" &&
             event.providerTurn.runAttemptId === input.attempt.id &&
@@ -2435,6 +2496,10 @@ export const layer: Layer.Layer<
         const providerEventFiber = yield* eventSink
           .consumeProviderEvents(
             (eventSubscription.withBarriers?.events ?? eventSubscription.events).pipe(
+              // Give providers time to settle their open calls, even if they never acknowledge the interrupt.
+              Stream.interruptWhen(
+                Deferred.await(guardRequested).pipe(Effect.andThen(Effect.sleep("4 seconds"))),
+              ),
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
             (event) =>
@@ -2686,7 +2751,19 @@ export const layer: Layer.Layer<
                     lostToolCalls,
                     completedAt,
                     terminal: recoveryTerminal,
+                    providerStreamLost:
+                      isRunExecutionIngestError(squashed) &&
+                      isProviderEventStreamError(squashed.cause),
                     guardAbort,
+                    abortContext,
+                    starter: input,
+                    openToolCount: openToolItems.size,
+                    ...(input.loadRunInterruptReason
+                      ? { loadRunInterruptReason: input.loadRunInterruptReason }
+                      : {}),
+                    ...(input.hasUnpairedRunInterruptRequest
+                      ? { hasUnpairedRunInterruptRequest: input.hasUnpairedRunInterruptRequest }
+                      : {}),
                     failureItemPersisted: false,
                     refreshAfterTurn,
                   }).pipe(

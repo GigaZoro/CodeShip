@@ -44,6 +44,7 @@ import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { deliverContextHandoffs } from "./ContextHandoffDelivery.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { abortNotification } from "./RunAbort.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -958,6 +959,213 @@ describe("RecoveryResumeGuard pure policy", () => {
 });
 
 describe("Orchestrator recovery guards end-to-end", () => {
+  const guardHarness = (name: string) =>
+    makeMultiProviderHarness(name, [
+      makeProvider({
+        instanceId: CLAUDE_A,
+        driver: CLAUDE_DRIVER,
+        model: "claude-opus-4-6",
+        remainingPercent: 80,
+      }),
+    ]);
+
+  const guardFixture = (cwd: string, siblings: ReadonlyArray<ThreadId> = []) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const events = yield* EventSink.EventSinkV2;
+      const launcher = ThreadId.make("thread:launcher");
+      const threadId = ThreadId.make("thread:guarded");
+
+      for (const id of [launcher, threadId, ...siblings]) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${id}`),
+          projectId: ProjectId.make("project:guarded"),
+          threadId: id,
+          title: id,
+          modelSelection: { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          ...(id === launcher ? {} : { launchedFrom: { threadId: launcher } }),
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+      }
+      const send = (key: string) => ({
+        type: "message.dispatch" as const,
+        commandId: CommandId.make(`send:${key}`),
+        messageId: MessageId.make(`message:${key}`),
+        threadId,
+        senderThreadId: launcher,
+        text: "Use a different approach.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" as const },
+        createdBy: "agent" as const,
+        creationSource: "mcp" as const,
+      });
+      yield* orchestrator.dispatch({ ...send("start"), dispatchMode: { type: "defer_start" } });
+      const abort = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+        const now = yield* DateTime.now;
+        yield* events.writeWithEffects({
+          effects: [abortNotification(run)],
+          events: [
+            {
+              id: EventId.make(`abort:${run.id}`),
+              type: "run.updated",
+              threadId: run.threadId,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status: "interrupted",
+                startedAt: now,
+                completedAt: now,
+                abort: {
+                  cause: {
+                    kind: "loop_guard",
+                    code: "thrash_circuit_breaker",
+                    role: "interactive",
+                    observedCount: 3,
+                    limit: 3,
+                  },
+                  inFlightAtAbort: 0,
+                },
+              },
+            },
+          ],
+        });
+      });
+
+      const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      return {
+        orchestrator,
+        launcher,
+        threadId,
+        first,
+        send,
+        abort,
+        worker: yield* EffectWorker.OrchestrationEffectWorkerV2,
+      };
+    });
+
+  it.effect("wakes a launcher once per abort, combining reports queued while it works", () =>
+    Effect.gen(function* () {
+      const harness = yield* guardHarness("guard-abort-wake");
+      yield* Effect.gen(function* () {
+        const siblings = [
+          ThreadId.make("thread:second-child"),
+          ThreadId.make("thread:third-child"),
+        ];
+        const { orchestrator, launcher, threadId, first, worker, send, abort } =
+          yield* guardFixture(harness.cwd, siblings);
+        const runId = first.id;
+        yield* abort(first);
+        yield* worker.drain();
+        assert.lengthOf((yield* orchestrator.getThreadProjection(launcher)).runs, 1);
+        yield* orchestrator.deliverRunAbort(threadId, runId);
+        const woke = yield* orchestrator.getThreadProjection(launcher);
+        assert.lengthOf(woke.runs, 1);
+        assert.include(woke.messages[0]!.text, "thrash_circuit_breaker");
+        assert.include(woke.messages[0]!.text, "t3_thread_send");
+        assert.include(woke.messages[0]!.text, runId);
+        assert.lengthOf(harness.turns, 1);
+        assert.include(harness.turns[0]!.turn.message.text, runId);
+        for (const id of siblings) {
+          yield* orchestrator.dispatch({
+            ...send(id),
+            threadId: id,
+            dispatchMode: { type: "defer_start" },
+          });
+          const run = (yield* orchestrator.getThreadProjection(id)).runs[0]!;
+          yield* abort(run);
+        }
+        yield* worker.drain();
+        const burst = yield* orchestrator.getThreadProjection(launcher);
+        const queued = burst.runs.filter((run) => run.status === "queued");
+        assert.lengthOf(queued, 1);
+        const combined = burst.messages.find((message) => message.id === queued[0]!.userMessageId);
+        assert.lengthOf(combined?.notification?.wakeEventIds ?? [], 2);
+        for (const id of siblings) assert.include(combined?.text, id);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("marks the child for attention once when its launcher was archived", () =>
+    Effect.gen(function* () {
+      const harness = yield* guardHarness("guard-abort-archived");
+      yield* Effect.gen(function* () {
+        const { orchestrator, launcher, threadId, first, worker, abort } = yield* guardFixture(
+          harness.cwd,
+        );
+        const runId = first.id;
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("archive:launcher"),
+          threadId: launcher,
+        });
+        yield* abort(first);
+        yield* worker.drain();
+        yield* orchestrator.deliverRunAbort(threadId, runId);
+        assert.isEmpty((yield* orchestrator.getThreadProjection(launcher)).runs);
+        const escalated = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(
+          escalated.turnItems.filter(
+            (item) => item.type === "system_notice" && item.needsAttention,
+          ),
+          1,
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect(
+    "admits one owner for a guard abort even when the launcher sends fresh instructions",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* guardHarness("guard-abort-owners");
+        yield* Effect.gen(function* () {
+          const { orchestrator, threadId, first, send, abort } = yield* guardFixture(harness.cwd);
+          yield* abort(first);
+          const attempts = yield* Effect.all(
+            [
+              Effect.result(orchestrator.dispatch(send("launcher"))),
+              Effect.result(
+                orchestrator.dispatch({
+                  ...send("doctor"),
+                  senderThreadId: ThreadId.make("thread:doctor"),
+                  agentRecovery: true,
+                }),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.lengthOf(after.runs, 2);
+          const loser = attempts.find((attempt) => attempt._tag === "Failure");
+          assert.isDefined(loser);
+          assert.match(loser.failure.message, /already handled by/i);
+          yield* abort(after.runs[1]!);
+          const retry = yield* orchestrator.dispatch(send("fresh")).pipe(Effect.flip);
+          assert.equal(retry._tag, "OrchestratorRecoveryLimitReachedError");
+          yield* TestClock.adjust("30 minutes");
+          yield* orchestrator.dispatch({
+            ...send("after-window"),
+            manualContinuationOfRunId: after.runs[1]!.id,
+          });
+          const third = yield* orchestrator.getThreadProjection(threadId);
+          assert.lengthOf(third.runs, 3);
+          assert.equal(
+            third.messages.find((message) => message.id === third.runs[2]?.userMessageId)?.text,
+            "Use a different approach.",
+          );
+          yield* abort(third.runs[2]!);
+          const blocked = yield* orchestrator.dispatch(send("third-retry")).pipe(Effect.flip);
+          assert.equal(blocked._tag, "OrchestratorRecoveryLimitReachedError");
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
   it.effect.each(["failed", "interrupted"] as const)(
     "delivers a new MCP demand after a capped %s run without reopening recovery",
     (status) =>
