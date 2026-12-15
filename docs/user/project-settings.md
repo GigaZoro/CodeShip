@@ -813,6 +813,9 @@ Backups require hard-link support and a T3 home on the checkout's filesystem.
 When preserving a regular file would exhaust its hard links, CodeShip saves an
 independent copy and keeps its other names linked together inside the backup.
 If the file changes or the copy cannot be verified, CodeShip keeps the checkout.
+Linux and Windows also check for open writers. On macOS an open file can be
+copied before a writer makes its first change. CodeShip checks for changes
+again before removal, so finish any writes before requesting release.
 Stop any writers, check free space and rerun the release command with `--save-ignored`
 to capture the current files. Leave earlier backups intact.
 

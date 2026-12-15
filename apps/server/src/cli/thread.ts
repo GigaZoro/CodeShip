@@ -1176,14 +1176,14 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
         }),
         reportThreadErrors,
       );
-      if (request.independentCopies)
+      if (request.savedFiles) {
+        const summary = request.independentCopies
+          ? "To avoid the hard-link limit, CodeShip saved independent copies."
+          : "CodeShip preserved ignored files.";
         yield* Console.log(
-          `To avoid the hard-link limit, CodeShip saved independent copies. The backup retains ${request.savedAllocatedBytes} allocated bytes. Use t3 thread backups to find it.`,
+          `${summary} The backup retains ${request.savedAllocatedBytes} allocated bytes. Use t3 thread backups to find it.`,
         );
-      else if (request.savedFiles)
-        yield* Console.log(
-          `Preserved ignored files in ${request.savedFiles} (${request.savedAllocatedBytes} allocated bytes).`,
-        );
+      }
       if (request.linkedOwner)
         yield* Console.log(
           "The launching peer must confirm this run's result before release. Check thread show or release-queue for holds.",

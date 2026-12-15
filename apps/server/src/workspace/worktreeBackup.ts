@@ -72,7 +72,12 @@ const regular = async (file: string) => {
   return st;
 };
 
-export async function verifySavedPair(source: string, target: string, copy?: SavedCopy) {
+export async function verifySavedPair(
+  source: string,
+  target: string,
+  copy?: SavedCopy,
+  expectedLinks?: number,
+) {
   const [a, b] = await Promise.all([
     NodeFSP.lstat(source, { bigint: true }),
     NodeFSP.lstat(target, { bigint: true }),
@@ -87,7 +92,7 @@ export async function verifySavedPair(source: string, target: string, copy?: Sav
       a.ino === b.ino ||
       stamp(a) !== copy.source ||
       stamp(b) !== copy.saved ||
-      b.nlink !== BigInt(copy.names.length)
+      b.nlink !== BigInt(expectedLinks ?? copy.names.length)
     )
       throw new Error("Independent backup identity changed");
   } else if (
@@ -200,7 +205,40 @@ export type BackupGroup = {
 
 export const inodeKey = (st: NodeFS.BigIntStats) => `${st.dev}/${st.ino}`;
 
-const copyGroup = async (cwd: string, saved: string, group: BackupGroup, signal: AbortSignal) => {
+// A failed publication can leave the backup as the only surviving version. Verify both
+// versions before removing even one alias, then account for each unlink in the group.
+export async function discardCopies(
+  cwd: string,
+  saved: string,
+  copies: readonly SavedCopy[],
+  signal: AbortSignal,
+) {
+  for (const copy of copies) {
+    await verifyCopies(cwd, saved, [copy], signal);
+    let remaining = copy.names.length;
+    for (const name of copy.names) {
+      const source = NodePath.join(cwd, name);
+      const target = NodePath.join(saved, name);
+      await checkParent(source);
+      await checkParent(target);
+      await verifySavedPair(source, target, copy, remaining);
+      if (remaining === 1) {
+        await verifyContents(source, copy.source, copy, signal);
+        await verifyContents(target, copy.saved, copy, signal);
+      }
+      await NodeFSP.unlink(target);
+      remaining--;
+    }
+  }
+}
+
+const copyGroup = async (
+  cwd: string,
+  saved: string,
+  group: BackupGroup,
+  copies: SavedCopy[],
+  signal: AbortSignal,
+) => {
   const { names } = group;
   const source = NodePath.join(cwd, names[0]);
   const target = NodePath.join(saved, names[0]);
@@ -225,16 +263,17 @@ const copyGroup = async (cwd: string, saved: string, group: BackupGroup, signal:
     retained.mtimeNs !== stat.mtimeNs
   )
     throw new Error("Independent file backup lost metadata");
+  // Keep the rollback inventory current even if creating a later alias fails.
+  const placed: [string, ...string[]] = [names[0]];
+  copies.push({ names: placed, source: stamp(stat), saved: stamp(retained), digest });
   for (const name of names.slice(1)) {
     signal.throwIfAborted();
     const alias = NodePath.join(saved, name);
     await checkParent(alias);
     await NodeFSP.link(target, alias);
+    placed.push(name);
   }
-  return {
-    copy: { names, source: stamp(stat), saved: stamp(retained), digest },
-    bytes: Number(retained.blocks * 512n),
-  };
+  return Number(retained.blocks * 512n);
 };
 
 export async function preserveGroup(
@@ -242,12 +281,19 @@ export async function preserveGroup(
   saved: string,
   group: BackupGroup,
   links: { limit: bigint; link: typeof NodeFSP.link },
+  copies: SavedCopy[],
   signal: AbortSignal,
 ) {
   const { names } = group;
   const original = await regular(NodePath.join(cwd, names[0]));
   if (inodeKey(original) !== group.inode) throw new Error("File changed before backup");
-  if (original.nlink + BigInt(names.length) < links.limit) {
+  // libc may report only the POSIX minimum (musl) or a generic bound (glibc).
+  // On these mounts let the kernel decide and handle EMLINK as for a concurrent install.
+  if (
+    links.limit === 8n ||
+    links.limit === 127n ||
+    original.nlink + BigInt(names.length) < links.limit
+  ) {
     let linked = 0;
     for (const name of names) {
       signal.throwIfAborted();
@@ -265,7 +311,7 @@ export async function preserveGroup(
       await verifySavedPair(source, target);
       linked++;
     }
-    if (linked === names.length) return { bytes: Number(original.blocks * 512n), copy: undefined };
+    if (linked === names.length) return Number(original.blocks * 512n);
     // A competing install spent the available links. Never mix live links and a snapshot.
     for (const name of names.slice(0, linked)) {
       const target = NodePath.join(saved, name);
@@ -274,5 +320,5 @@ export async function preserveGroup(
       await NodeFSP.unlink(target);
     }
   }
-  return copyGroup(cwd, saved, group, signal);
+  return copyGroup(cwd, saved, group, copies, signal);
 }

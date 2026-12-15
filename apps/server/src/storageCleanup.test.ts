@@ -1297,6 +1297,83 @@ const packageRelease = Effect.fn("test.packageRelease")(function* () {
 const withLinkLimit = (limit: bigint, link = NodeFSP.link) =>
   Effect.provideService(BackupLinks, { limit: async () => limit, link });
 
+it.live("releases linked and copied package aliases together during Windows removal", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, modules, store, input, service, worktree } = yield* packageRelease();
+      yield* fs.link(store, NodePath.join(modules, "linked"));
+      const busy = NodePath.join(modules, "busy");
+      yield* fs.writeFileString(busy, "busy package");
+      yield* fs.link(busy, NodePath.join(modules, "busy-2"));
+      yield* fs.link(busy, NodePath.join(modules, "busy-3"));
+      const capture = yield* queueWorktreeRelease(input).pipe(withLinkLimit(6n));
+      expect(capture.independentCopies).toBe(1);
+      const release = (yield* service.runNow).entries[0];
+      expect(release?.outcome, release?.reason).toBe("removed");
+      expect(yield* fs.exists(worktree)).toBe(false);
+      for (const name of ["linked", "package", "busy", "busy-2", "busy-3"]) {
+        expect(
+          yield* fs.readFileString(NodePath.join(capture.savedFiles!, "node_modules", name)),
+        ).toBe(name.startsWith("busy") ? "busy package" : "local edits");
+      }
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  ),
+);
+
+it.live.each([8, 127])("keeps linking when LINK_MAX is the generic value %i", (limit) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, repo, input, store } = yield* packageRelease();
+      for (let i = 2; i < limit; i++) yield* fs.link(store, NodePath.join(repo, String(i)));
+      const capture = yield* queueWorktreeRelease(input).pipe(withLinkLimit(BigInt(limit)));
+      expect(capture.independentCopies).toBe(0);
+      expect((yield* Effect.promise(() => NodeFSP.lstat(store))).nlink).toBe(limit + 1);
+    }),
+  ),
+);
+
+it.live.each(["unchanged", "changed"] as const)(
+  "rolls back only redundant independent package aliases after publication fails (%s)",
+  (kind) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, input, ownershipStore, modules, store, worktree } = yield* packageRelease();
+        yield* fs.link(store, NodePath.join(modules, "alias"));
+        yield* fs.writeFileString(NodePath.join(modules, "other"), "linked");
+        const previous = yield* ownershipStore.getWorkspace(worktree);
+        let saved: string | undefined;
+        yield* queueWorktreeRelease(input).pipe(
+          withLinkLimit(4n),
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...ownershipStore,
+            queueRelease: ({ request }) =>
+              Effect.gen(function* () {
+                saved = request.savedFiles;
+                if (kind === "changed")
+                  yield* fs.writeFileString(store, "later edits").pipe(Effect.orDie);
+                return yield* new WorktreeOwnershipError({
+                  operation: "queueRelease",
+                  detail: "simulated publication failure",
+                });
+              }),
+          }),
+          Effect.flip,
+        );
+        expect(saved).toBeDefined();
+        expect((yield* ownershipStore.getWorkspace(worktree))?.requestJson).toBe(
+          previous?.requestJson,
+        );
+        expect(yield* fs.exists(saved!)).toBe(kind === "changed");
+        if (kind === "changed") {
+          expect(yield* fs.readFileString(NodePath.join(saved!, "node_modules", "alias"))).toBe(
+            "local edits",
+          );
+          expect(yield* fs.readFileString(store)).toBe("later edits");
+        }
+      }),
+    ),
+);
+
 it.live.each(["last free link", "two names", "mid-capture EMLINK"] as const)(
   "keeps independent package backups through owner release and retry (%s)",
   (scenario) =>

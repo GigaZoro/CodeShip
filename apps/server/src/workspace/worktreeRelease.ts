@@ -55,6 +55,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { matchesSavedCaches, savedCacheDigest } from "./setupCacheBackup.ts";
 import {
   BackupLinks,
+  discardCopies,
   inodeKey,
   preserveGroup,
   verifyCopies,
@@ -863,8 +864,7 @@ async function saveGroups(
   const worker = async () => {
     for (const group of pending) {
       signal.throwIfAborted();
-      const { copy, bytes } = await preserveGroup(cwd, saved, group, capacity, signal);
-      if (copy) capture.copies.push(copy);
+      const bytes = await preserveGroup(cwd, saved, group, capacity, capture.copies, signal);
       capture.allocatedBytes += bytes;
     }
   };
@@ -1171,8 +1171,8 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
         return work;
       },
       catch: (cause) =>
-        copies
-          ? new BackupError({ operation: "verification", cause })
+        capture || copies
+          ? new BackupError({ operation: capture ? "capture" : "verification", cause })
           : releaseIoError("save ignored files", saved)(cause),
     }).pipe(Effect.timeout("30 seconds"));
     for (const children of results) {
@@ -1585,7 +1585,10 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
                   Effect.timeout("30 seconds"),
                   Effect.andThen(
                     Effect.tryPromise({
-                      try: () => discardUnpublished(cwd, saved),
+                      try: async (signal) => {
+                        await discardCopies(cwd, saved, capture.copies, signal);
+                        await discardUnpublished(cwd, saved);
+                      },
                       catch: releaseIoError("discard the unpublished backup", saved),
                     }),
                   ),
@@ -1601,11 +1604,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   if (savedFiles) {
     const records = extras?.records ?? (yield* worktreeStatus(cwd));
     if (!(yield* inspectIgnored(cwd, savedFiles, records, capture)))
-      return yield* new GitCommandError({
-        operation: "WorktreeRelease.queue",
-        command: "save ignored files",
-        cwd,
-        detail: `Could not preserve all ignored files in ${savedFiles}.`,
+      return yield* new BackupError({
+        operation: "capture",
+        cause: new Error("Incomplete ignored file inventory"),
       });
   }
   const savedSetupCaches =

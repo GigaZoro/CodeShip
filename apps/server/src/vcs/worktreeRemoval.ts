@@ -357,7 +357,7 @@ const listRemovalEntries = async (
   device: bigint,
   signal: AbortSignal,
   ignored: ReadonlySet<string>,
-  captureHardlinks: boolean | ReadonlySet<string>,
+  captureHardlinks: boolean,
   approved?: RemovalPlan,
 ): Promise<RemovalEntry[]> => {
   const entries: RemovalEntry[] = [];
@@ -375,9 +375,7 @@ const listRemovalEntries = async (
       const expected = approved && Object.getOwnPropertyDescriptor(approved, relative)?.value;
       const hardlink = approved
         ? typeof expected === "string" && expected.startsWith("linked/")
-        : (typeof captureHardlinks === "boolean"
-            ? captureHardlinks
-            : captureHardlinks.has(relative)) && "capture";
+        : captureHardlinks && "capture";
       const info = await entryIdentity(target, device, hardlink, signal);
       if (approved && !matchesFilesystemIdentity(info.identity, expected))
         throw new Error(`Checkout entry changed during removal: ${relative}`);
@@ -823,7 +821,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       device,
       signal,
       checkoutIgnored,
-      setupReceiptHash !== undefined || new Set(copies.keys()),
+      setupReceiptHash !== undefined || savedRoot !== undefined,
       plan?.checkout,
     ),
   );

@@ -260,6 +260,11 @@ def scan(fd, st, path, is_dir, skipped, depth):
             with opened(child, fd, directory) as (child_fd, info):
                 scan(child_fd, info, path + b"/" + child, directory, (), depth + 1)
 
+if spec.get("copyTo"):
+    def cancelled(signum, frame):
+        raise InterruptedError()
+    signal.signal(signal.SIGTERM, cancelled)
+
 def copy_file(source, st, parent, name):
     # Node's utimes loses sub-microsecond precision. Create exclusively under pinned directories
     # and set the original timestamp through the descriptor, never through a replaceable name.
@@ -281,6 +286,14 @@ def copy_file(source, st, parent, name):
         os.fsync(target)
         require(os.fstat(source).st_ctime_ns == st.st_ctime_ns)
         require(os.path.samestat(os.fstat(target), os.stat(name, dir_fd=parent, follow_symlinks=False)))
+    except BaseException:
+        # A short write can leave an unrecorded exclusive target. Keep a replacement
+        # or a possible last copy if the source changed while we were writing.
+        partial = os.fstat(target)
+        if (partial.st_nlink == 1 and os.fstat(source).st_ctime_ns == st.st_ctime_ns and
+                os.path.samestat(partial, os.stat(name, dir_fd=parent, follow_symlinks=False))):
+            os.unlink(name, dir_fd=parent)
+        raise
     finally:
         os.close(target)
 
