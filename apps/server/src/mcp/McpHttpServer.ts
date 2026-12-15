@@ -297,9 +297,18 @@ const withSenderThread = (
   } catch {
     return invocation;
   }
-  return Option.isNone(decoded)
-    ? invocation
-    : { ...invocation, client: { ...invocation.client, senderThread: decoded.value } };
+  if (Option.isNone(decoded)) return invocation;
+  const receipt = request.headers[McpInvocationContext.DELEGATE_RECEIPT_HEADER];
+  return {
+    ...invocation,
+    client: {
+      ...invocation.client,
+      senderThread: decoded.value,
+      ...(receipt !== undefined && /^[a-f0-9]{64}$/.test(receipt)
+        ? { delegateReceipt: receipt }
+        : {}),
+    },
+  };
 };
 
 // The Linked environments beta is off here: links wait until it is on again.

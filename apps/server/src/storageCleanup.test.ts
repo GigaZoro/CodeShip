@@ -1,5 +1,6 @@
 import {
   CheckpointScopeId,
+  EnvironmentId,
   EventId,
   NodeId,
   ProjectId,
@@ -100,6 +101,7 @@ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManag
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import { resultFingerprint } from "./orchestration-v2/taskResultReadEvidence.ts";
+import { recordDelegateReceipt } from "./peer/DelegateResultReceipt.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
@@ -3811,6 +3813,113 @@ it.effect("requires the native delegate response for the exact approved child ru
   }).pipe(
     Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
   ),
+);
+
+it.effect(
+  "only the launching peer's exact confirmed result releases a remote delegate's checkout",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const run = RunId.make("remote-run");
+        const atEnd = DateTime.formatIso(at(-DAY_MS));
+        const origin = {
+          environmentId: EnvironmentId.make("laptop"),
+          threadId: ThreadId.make("parent"),
+          title: "Parent",
+        };
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: run,
+          latestRunCompletedAt: at(-DAY_MS),
+          delegatedFrom: origin,
+          linkOrigin: { sessionId: "link", label: "Laptop", access: "full-access" },
+        });
+        fixture.setThreads([owner]);
+        const text = "Delivered the revision.";
+        const fingerprint = resultFingerprint(
+          JSON.stringify([origin.environmentId, origin.threadId, owner.id, run, text]),
+        );
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES (${owner.id},${owner.projectId},'Delegate','codex','full-access','default',${atEnd},${atEnd},${JSON.stringify(owner)})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+        VALUES (${run},${owner.id},1,'codex','completed',${atEnd},${atEnd},'{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,ordinal,type,status,updated_at,payload_json)
+        VALUES ('answer',${owner.id},${run},'root','provider-thread','turn',1,'assistant_message','completed',${atEnd},${JSON.stringify({ text })})`;
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: run,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const held = Effect.gen(function* () {
+          const entry = (yield* fixture.service.runNow).entries.find(
+            (row) => row.threadId === owner.id,
+          );
+          expect(entry?.outcome).toBe("kept");
+          expect(entry?.reason).toMatch(/peer/i);
+          expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "active",
+            releaseStage: "queued",
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        });
+        yield* held;
+        yield* sql`INSERT INTO delegate_result_receipts
+        (thread_id,run_id,project_id,worktree_path,branch,session_id,parent_environment_id,parent_thread_id,fingerprint)
+        VALUES (${owner.id},${run},${owner.projectId},${fixture.worktree},'feature','link','other','parent',${fingerprint})`;
+        yield* held;
+        yield* sql`DELETE FROM delegate_result_receipts WHERE thread_id=${owner.id}`;
+        const confirm = (sessionId: string) =>
+          recordDelegateReceipt(
+            sql,
+            {
+              environmentId: EnvironmentId.make("box"),
+              requestNamespace: "client:" + sessionId,
+              thread: undefined,
+              client: {
+                sessionId,
+                label: "Laptop",
+                access: "full-access",
+                linked: true,
+                linkedFrom: origin.environmentId,
+                senderThread: origin,
+                delegateReceipt: fingerprint,
+              },
+              capabilities: new Set(["orchestration", "worktree"]),
+              issuedAt: 0,
+            },
+            owner,
+          );
+        yield* confirm("other-link");
+        yield* held;
+        yield* confirm("link");
+        yield* sql`UPDATE delegate_result_receipts SET worktree_path=worktree_path || '-other'`;
+        yield* held;
+        yield* sql`UPDATE delegate_result_receipts SET worktree_path=${fixture.worktree}`;
+        yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = '{"text":"Different reply"}' WHERE turn_item_id='answer'`;
+        yield* held;
+        yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = ${JSON.stringify({ text })} WHERE turn_item_id='answer'`;
+        const entry = (yield* fixture.service.runNow).entries.find(
+          (row) => row.threadId === owner.id,
+        );
+        expect(entry?.outcome, entry?.reason).toBe("removed");
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
 );
 
 const resultConsumerCheckouts = [

@@ -288,10 +288,14 @@ const refusal = new OrchestratorMcpFailure({
   gateFailure: "machine_full",
 });
 
+const senderResult = Schema.Struct({
+  senderThread: Schema.NullOr(OrchestrationV2LinkedSender),
+  receipt: Schema.NullOr(Schema.String),
+});
 const senderToolkit = Toolkit.make(
   Tool.make("sender", {
     description: "Returns the thread this request is made for.",
-    success: Schema.Struct({ senderThread: Schema.NullOr(OrchestrationV2LinkedSender) }),
+    success: senderResult,
     failure: OrchestratorMcpFailure,
     dependencies: [
       McpInvocationContext.McpInvocationContext,
@@ -306,7 +310,10 @@ it.effect("tells the peer which thread a call is made for", () =>
       const handlers = McpToolAccess.toLayer(senderToolkit, {
         sender: McpToolAccess.reads(() =>
           McpInvocationContext.McpInvocationContext.pipe(
-            Effect.map((scope) => ({ senderThread: scope.client?.senderThread ?? null })),
+            Effect.map((scope) => ({
+              senderThread: scope.client?.senderThread ?? null,
+              receipt: scope.client?.delegateReceipt ?? null,
+            })),
           ),
         ),
       });
@@ -324,17 +331,25 @@ it.effect("tells the peer which thread a call is made for", () =>
         threadId: ThreadId.make("import:claude/orc lead"),
         title: "orc lead / opus → fable",
       };
-      const call = (input: { readonly sender?: typeof sender }) =>
+      const call = (input: {
+        readonly sender?: typeof sender;
+        readonly delegateReceipt?: string;
+      }) =>
         client.call({
           environmentId: box.environmentId,
           tool: "sender",
           arguments: {},
           limits: { runtimeMode: "full-access", interactionMode: "default" },
           ...input,
-          success: Schema.Struct({ senderThread: Schema.NullOr(OrchestrationV2LinkedSender) }),
+          success: senderResult,
         });
-      expect(yield* call({ sender })).toEqual({ senderThread: sender });
-      expect(yield* call({})).toEqual({ senderThread: null });
+      expect(yield* call({ sender })).toEqual({ senderThread: sender, receipt: null });
+      expect(yield* call({})).toEqual({ senderThread: null, receipt: null });
+      const receipt = "a".repeat(64);
+      expect((yield* call({ sender, delegateReceipt: receipt })).receipt).toBe(receipt);
+      expect((yield* call({ delegateReceipt: receipt })).receipt).toBeNull();
+      expect((yield* call({ sender, delegateReceipt: "malformed" })).receipt).toBeNull();
+      expect((yield* call({ sender })).receipt).toBeNull();
       // A long title is cut to whole characters rather than breaking the call.
       const long = yield* call({ sender: { ...sender, title: "🧵".repeat(5000) } });
       expect(long.senderThread?.title).toBe("🧵".repeat(200));

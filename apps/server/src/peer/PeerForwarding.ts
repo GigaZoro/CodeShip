@@ -95,6 +95,7 @@ export class PeerForwarding extends Context.Service<
       scope: Scope,
       environmentId: EnvironmentId,
       input: OrchestratorMcpThreadReadInput,
+      delegateReceipt?: string,
     ) => Effect.Effect<OrchestratorMcpThreadReadResult, OrchestratorMcpFailure>;
     /** `t3_thread_interrupt` there. */
     readonly interruptThread: (
@@ -262,10 +263,12 @@ const make = Effect.gen(function* () {
     extra: {
       readonly ignorableArguments?: ReadonlyArray<string> | undefined;
       readonly demandId?: string | undefined;
+      readonly delegateReceipt?: string | undefined;
     } = {},
   ) {
     const { ignorableArguments, demandId } = extra;
     const { caller, limits } = yield* forwardingCaller(scope);
+    if (extra.delegateReceipt && !caller) return yield* unavailable();
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
       params,
     ).pipe(Effect.mapError(unavailable))) as Record<string, unknown>;
@@ -297,6 +300,9 @@ const make = Effect.gen(function* () {
       arguments: args,
       limits,
       ...(sender === undefined ? {} : { sender }),
+      ...(sender === undefined || extra.delegateReceipt === undefined
+        ? {}
+        : { delegateReceipt: extra.delegateReceipt }),
       ...(demandId === undefined ? {} : { demandId }),
       success: success as Schema.Decoder<A>,
       ...(ignorableArguments === undefined ? {} : { ignorableArguments }),
@@ -306,7 +312,12 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const readThread: PeerForwarding["Service"]["readThread"] = (scope, environmentId, input) =>
+  const readThread: PeerForwarding["Service"]["readThread"] = (
+    scope,
+    environmentId,
+    input,
+    delegateReceipt,
+  ) =>
     forward<OrchestratorMcpThreadReadResult>(
       scope,
       "t3_thread_read",
@@ -314,6 +325,7 @@ const make = Effect.gen(function* () {
       OrchestratorMcpThreadReadResult,
       environmentId,
       input,
+      { delegateReceipt },
     );
 
   const interruptThread: PeerForwarding["Service"]["interruptThread"] = (

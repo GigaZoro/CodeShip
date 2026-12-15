@@ -769,6 +769,17 @@ Run `t3 thread release-queue` on the server machine to see pending requests and 
 known hold reasons. Requests pending for at least 24 hours are marked stale. Use `--json`
 for scripting.
 
+For a delegate on another machine, queue the request there with the delegate's own
+thread and run IDs. The launching machine confirms the result over the original link
+after it saves the full reply. The checkout stays queued without that confirmation.
+Use `t3 thread show --json --messages 0 "$thread_id"` there or read the delegate from
+the parent with `t3_thread_read`. For a completed linked run,
+`thread.delegateResultDelivery` shows the run ID, confirmation and any delivery hold.
+An older server may omit it. Confirmation covers only delivery. The server still checks
+the owners, sessions, Git history and local files. Check removal with `t3_worktree_list`
+on the delegate's machine. Sending another message starts a new run and can supersede
+the queued request.
+
 When a root chat shares the exact checkout and branch with its subagents or side chats, pass
 the root chat's IDs. The command records each member and its current run. The root must
 settle after the work finishes. A parent must receive each delegate's result in a

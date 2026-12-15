@@ -1199,6 +1199,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
               .prepare(`
         SELECT t.thread_id AS threadId, t.project_id AS projectId,
           json_extract(t.payload_json, '$.lineage') AS lineage,
+          json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL AS linkedOwner,
           json_extract(t.payload_json, '$.branch') AS branch,
           (SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
            ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runId
@@ -1234,11 +1235,12 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
   );
   if (rows.length === 0)
     return yield* hold("No thread in this server owns the requested checkout.");
+  const linkedOwner = rows.some((row) => row.linkedOwner === 1);
   if (rows.length === 1) {
     const sole = rows[0]!;
     if (sole.threadId !== threadId || sole.runId !== runId || sole.branch !== branch)
       return yield* hold("Only the current owner can release its checkout and run.");
-    return undefined;
+    return { family: undefined, linkedOwner };
   }
   const membersById = new Map(rows.map((row) => [row.threadId, row]));
   const inheritedRunIds = new Map<unknown, unknown>();
@@ -1298,7 +1300,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
   ) {
     return yield* hold("Only the root of the exact checkout family can release its current run.");
   }
-  return family;
+  return { family, linkedOwner };
 });
 
 type SetupProof = NonNullable<Awaited<ReturnType<typeof readSetupProof>>>;
@@ -1432,9 +1434,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   const directory = path.join(input.stateDir, WORKTREE_RELEASE_DIRECTORY);
   yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
   const branch = branchRef.slice("refs/heads/".length);
-  const family = input.dbPath
+  const { family, linkedOwner } = input.dbPath
     ? yield* observeFamily(input.dbPath, cwd, input.threadId, input.runId, branch)
-    : undefined;
+    : { family: undefined, linkedOwner: false };
   const branchBase = yield* readReleasedBranchBase(cwd, branch);
   for (const [property, value, reference] of [
     ["t3-merge-base", branchBase.name, branchBase.name && "refs/heads/" + branchBase.name],
@@ -1565,6 +1567,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   );
   return {
     file: worktreeReleaseName(cwd),
+    linkedOwner,
     savedFiles,
     savedAllocatedBytes: capture.allocatedBytes,
   };

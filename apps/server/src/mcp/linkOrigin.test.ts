@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import type { OrchestratorMcpThreadReadResult } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -18,6 +19,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import { delegateResultReceipt } from "../peer/DelegateResultReceipt.ts";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as TestClock from "effect/testing/TestClock";
 import * as DateTime from "effect/DateTime";
@@ -315,6 +318,153 @@ const usersOwnThread = Effect.gen(function* () {
 });
 
 it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts", (it) => {
+  it.effect("only the original linked parent can confirm a delegate's final reply", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sender = {
+        environmentId: EnvironmentId.make("laptop"),
+        threadId: ThreadId.make("parent"),
+        title: "Laptop",
+      };
+      const child = yield* launch(trusted, "Linked helper", { delegatedFrom: sender });
+      yield* threads.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("checkout"),
+        threadId: child,
+        branch: "topic",
+        worktreePath: "/p/checkout",
+      });
+      const now = "2026-12-10T00:00:00.000Z";
+      const plan = "The final plan";
+      const run = RunId.make("remote-run");
+      const completed = {
+        id: run,
+        threadId: child,
+        ordinal: 1,
+        providerInstanceId: instanceId,
+        modelSelection: { instanceId, model: "gpt-5" },
+        providerThreadId: null,
+        userMessageId: "request",
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "completed",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: now,
+        checkpointId: null,
+        contextHandoffId: null,
+      };
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+        VALUES (${run},${child},1,'codex','completed',${now},${now},${JSON.stringify(completed)})`;
+      const answer = {
+        markdown: plan,
+        planId: "plan",
+        streaming: false,
+        nativeItemRef: null,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+      };
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,ordinal,type,status,updated_at,payload_json)
+        VALUES ('answer',${child},${run},'root','provider','turn',1,'proposed_plan','completed',${now},${JSON.stringify(answer)})`;
+      yield* threads.getThreadProjection(child);
+      const readDelivery = Effect.gen(function* () {
+        const info = yield* call(trusted, "t3_thread_read", { threadId: child, limit: 1 });
+        assert.isFalse(info.isError, JSON.stringify(info.content));
+        return (info.structuredContent as OrchestratorMcpThreadReadResult).thread
+          .delegateResultDelivery;
+      });
+      const receipt = delegateResultReceipt(
+        sender.environmentId,
+        sender.threadId,
+        child,
+        run,
+        plan,
+      );
+      const confirm = (extra: Partial<McpInvocationContext.McpClientCaller>) =>
+        Effect.gen(function* () {
+          const scope = {
+            ...trusted,
+            client: {
+              ...trusted.client!,
+              linkedFrom: sender.environmentId,
+              senderThread: sender,
+              delegateReceipt: receipt,
+              ...extra,
+            },
+          };
+          const result = yield* call(scope, "t3_thread_read", {
+            threadId: child,
+            limit: 1,
+          });
+          assert.isFalse(result.isError, JSON.stringify(result.content));
+          return yield* sql`SELECT run_id, fingerprint FROM delegate_result_receipts`;
+        });
+      for (const mismatch of [
+        { linked: false },
+        { access: "read-only" as const },
+        {
+          narrowedTo: {
+            runtimeMode: "approval-required" as const,
+            interactionMode: "plan" as const,
+          },
+        },
+        { sessionId: "other-link" },
+        { linkedFrom: EnvironmentId.make("other-origin") },
+        { senderThread: { ...sender, threadId: ThreadId.make("other-parent") } },
+        { senderThread: { ...sender, environmentId: EnvironmentId.make("other-machine") } },
+        { senderThread: undefined },
+        { delegateReceipt: undefined },
+        {
+          delegateReceipt: delegateResultReceipt(
+            sender.environmentId,
+            sender.threadId,
+            child,
+            "earlier",
+            plan,
+          ),
+        },
+        {
+          delegateReceipt: delegateResultReceipt(
+            sender.environmentId,
+            sender.threadId,
+            child,
+            run,
+            plan + " changed",
+          ),
+        },
+      ])
+        assert.deepEqual(yield* confirm(mismatch), []);
+      assert.deepEqual(yield* readDelivery, {
+        runId: run,
+        confirmed: false,
+        holdReason: "Remote delegate is waiting for its peer to confirm the result of this run",
+      });
+      const sequence = yield* threads.getThreadEventSequence(child);
+      assert.deepEqual(yield* confirm({}), [{ run_id: run, fingerprint: receipt }]);
+      assert.deepEqual(yield* confirm({}), [{ run_id: run, fingerprint: receipt }]);
+      assert.equal(yield* threads.getThreadEventSequence(child), sequence);
+      assert.deepEqual(yield* readDelivery, { runId: run, confirmed: true });
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        SET payload_json=json_set(payload_json,'$.streaming',json('true')) WHERE thread_id=${child}`;
+      assert.isFalse((yield* readDelivery)?.confirmed);
+      // Another acknowledgement must leave a reopened thread active.
+      yield* threads.dispatch({
+        type: "thread.unsettle",
+        reason: "user",
+        commandId: CommandId.make("unsettle"),
+        threadId: child,
+      });
+      const reopened = yield* threads.getThreadEventSequence(child);
+      yield* confirm({});
+      assert.equal(yield* threads.getThreadEventSequence(child), reopened);
+      assert.isNull((yield* threads.getThreadProjection(child)).thread.settledAt);
+    }),
+  );
+
   it.effect("is stamped, and so is the work it derives", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;

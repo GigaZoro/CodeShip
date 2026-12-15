@@ -478,6 +478,7 @@ export const readLatestMessages = Effect.fn("cli.thread.readLatestMessages")(fun
     OrchestratorMcpThreadReadResult,
   );
   let messages: Array<OrchestratorMcpThreadTimelineItem> = [];
+  if (count === 0) return { thread, messages };
   // The newest window has no upper bound, so items added since the first
   // read are still shown.
   let before: number | undefined;
@@ -511,7 +512,17 @@ export const readLatestMessages = Effect.fn("cli.thread.readLatestMessages")(fun
       );
       afterPosition = page.nextPosition ?? Number.POSITIVE_INFINITY;
     } while (page.hasMore && afterPosition < (end ?? Number.POSITIVE_INFINITY) - 1);
-    // Only the first read carries pull request previews; later pages omit them.
+    // Keep first-page previews, but never carry a receipt over a run or checkout change.
+    if (
+      thread.delegateResultDelivery &&
+      (page.thread.latestRunId !== thread.delegateResultDelivery.runId ||
+        page.thread.status !== "completed" ||
+        page.thread.worktreePath !== thread.worktreePath ||
+        page.thread.branch !== thread.branch)
+    ) {
+      const { delegateResultDelivery: _stale, ...rest } = thread;
+      thread = rest;
+    }
     thread = Object.assign({}, thread, page.thread);
     // A window can hold the whole --messages count, too many to spread as arguments.
     messages = window.concat(messages);
@@ -1110,6 +1121,8 @@ const threadShowCommand = Command.make("show", {
           );
           if (thread.worktreePath !== null) {
             yield* Console.log(`${thread.branch ?? "(no branch)"}  ${thread.worktreePath}`);
+            if (thread.delegateResultDelivery?.holdReason)
+              yield* Console.log(thread.delegateResultDelivery.holdReason);
           }
           if (thread.pendingRequestCount > 0) {
             yield* Console.log(`Waiting for ${thread.pendingRequestCount} answer(s).`);
@@ -1159,6 +1172,10 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
       if (request.savedFiles)
         yield* Console.log(
           `Preserved ignored files in ${request.savedFiles} (${request.savedAllocatedBytes} allocated bytes).`,
+        );
+      if (request.linkedOwner)
+        yield* Console.log(
+          "The launching peer must confirm this run's result before release. Check thread show or release-queue for holds.",
         );
       yield* Console.log(`Queued worktree release in ${request.file}`);
     }),

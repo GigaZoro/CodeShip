@@ -47,6 +47,14 @@ side lists and revokes it in Machines & access like any other session, and owns 
   ([`McpHttpServer.ts`](../../apps/server/src/mcp/McpHttpServer.ts)), so a call is bounded only by
   its own deadline. A peer on an older version sends none, so forwarded waits still go out in
   pieces shorter than the drop.
+- **A linked checkout needs a receipt for its own run.** After storing the full reply,
+  the parent includes a digest on the existing authenticated status read before
+  settlement. The original link session, sender and launch must agree. A missing
+  header leaves delivery unconfirmed. Recording delivery never settles a chat. The server records
+  the run and checkout binding with the digest and rechecks them against the current
+  reply at release. The receipt contains no message text. A normal settlement, earlier
+  run or different link cannot supply this evidence. See
+  [DelegateResultReceipt](../../apps/server/src/peer/DelegateResultReceipt.ts).
 - **Clients read linked threads as standard thread streams.**
   [`PeerThreadRelay`](../../apps/server/src/peer/PeerThreadRelay.ts) proxies the same stream format
   read-only so there is no second transcript schema to maintain.

@@ -71,6 +71,7 @@ const PEER_REQUEST_DEADLINE = Duration.millis(FORWARDED_WAIT_CHUNK_MS + PEER_REQ
 const CLOSE_SESSIONS_TIMEOUT = Duration.seconds(2);
 
 interface PeerRequestOptions {
+  readonly delegateReceipt?: string;
   /** Tool-specific budget when the receiving handler can legitimately outlast the default. */
   readonly deadline?: Duration.Duration | undefined;
   /** The most the tool's result may take as JSON; a larger answer is refused, never read whole. */
@@ -631,6 +632,9 @@ const make = Effect.gen(function* () {
         body,
         {
           ...peer.callHeaders,
+          ...(options?.delegateReceipt === undefined
+            ? {}
+            : { [McpInvocationContext.DELEGATE_RECEIPT_HEADER]: options.delegateReceipt }),
           "mcp-session-id": sessionId,
           "mcp-protocol-version": PROTOCOL_VERSION,
         },

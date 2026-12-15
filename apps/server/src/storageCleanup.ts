@@ -99,6 +99,7 @@ import {
   type ReleaseRequest,
 } from "./workspace/worktreeRelease.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { peerReceivedResult, peerResultHold } from "./peer/DelegateResultReceipt.ts";
 import {
   WorktreeOwnershipStore,
   directoryEntryExists,
@@ -1634,7 +1635,8 @@ const make = Effect.gen(function* () {
       `.pipe(NodeSqliteClient.readOnly);
       if (changed.length) return "latest family run changed or did not complete";
     }
-    if (shell.delegatedFrom) return "remote delegate ownership requires its peer";
+    if (shell.delegatedFrom && !(yield* peerReceivedResult(sql, shell, request.runId)))
+      return peerResultHold;
     if (yield* engine.delegatedTaskResultPending(shell.id))
       return "run result or restart continuation is pending";
     const pending = yield* sql`

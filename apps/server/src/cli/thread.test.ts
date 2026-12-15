@@ -379,6 +379,22 @@ it.live("release-worktree queues an ordinary request when --save-ignored is omit
   }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
+it.live("release-worktree explains the linked result check and keeps the receipt last", () =>
+  Effect.gen(function* () {
+    const { checkout, db, bind, release, request } = yield* releaseCliFixture;
+    bind("owner", checkout);
+    db.prepare(`UPDATE orchestration_v2_projection_threads
+      SET payload_json=json_set(payload_json,'$.delegatedFrom',json(?)) WHERE thread_id='owner'`).run(
+      JSON.stringify({ environmentId: "laptop", threadId: "parent" }),
+    );
+    yield* release("owner", checkout);
+    const lines = yield* TestConsole.logLines;
+    assert.match(String(lines.at(-2)), /peer.*confirm.*result/);
+    assert.match(String(lines.at(-1)), /^Queued worktree release in /);
+    assert.strictEqual((yield* request).runId, "owner-run");
+  }).pipe(Effect.provide(Layer.mergeAll(releaseCliLayer, TestConsole.layer)), Effect.scoped),
+);
+
 it.live("release-worktree binds every owner across aliased checkout parents", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -733,6 +749,25 @@ const timelineTools = (types: ReadonlyArray<string>) => {
 
 const tail = (tools: number) => [...Array<string>(tools).fill("tool_call"), "assistant_message"];
 
+it.effect("a status-only read keeps the exact peer receipt without loading history", () =>
+  Effect.gen(function* () {
+    let calls = 0;
+    const delivery = { runId: "first", confirmed: true };
+    const call = (() => {
+      calls++;
+      return Effect.succeed({
+        thread: { itemCount: 500, latestRunId: "first", delegateResultDelivery: delivery },
+        items: [],
+        hasMore: false,
+      });
+    }) as ThreadTools["call"];
+    const { thread, messages } = yield* readLatestMessages({ call }, threadId, 0);
+    assert.deepEqual(thread.delegateResultDelivery, delivery);
+    assert.deepEqual(messages, []);
+    assert.equal(calls, 1);
+  }),
+);
+
 it.effect("show retains pull request metadata when reading a later message window", () =>
   Effect.gen(function* () {
     const link = {
@@ -751,7 +786,9 @@ it.effect("show retains pull request metadata when reading a later message windo
       return Effect.succeed({
         thread: {
           itemCount: 200,
-          status: first ? "running" : "completed",
+          latestRunId: first ? "prior" : "later",
+          ...(first ? { delegateResultDelivery: { runId: "prior", confirmed: true } } : {}),
+          status: first ? "completed" : "running",
           pullRequestCount: 1,
           ...(first ? { pullRequests: [link], openPullRequestCount: 1 } : {}),
         },
@@ -761,7 +798,8 @@ it.effect("show retains pull request metadata when reading a later message windo
       });
     }) as ThreadTools["call"];
     const { thread } = yield* readLatestMessages({ call }, threadId, 1);
-    assert.strictEqual(thread.status, "completed");
+    assert.strictEqual(thread.status, "running");
+    assert.isUndefined(thread.delegateResultDelivery);
     assert.deepStrictEqual(thread.pullRequests, [link]);
     assert.strictEqual(thread.openPullRequestCount, 1);
   }),

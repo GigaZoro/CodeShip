@@ -76,6 +76,7 @@ export interface McpClientCaller {
   readonly narrowedTo?: ClientModes | undefined;
   /** A linked environment's thread this request is made for (`T3-Sender-Thread`). */
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
+  readonly delegateReceipt?: string | undefined;
   /** An outside client's thread links go through this hosted app, as Copy thread's do. */
   readonly hostedAppUrl?: string | undefined;
   /** The demand a peer link's calling agent serves (`T3-Demand`); what it starts here serves it too. */
@@ -102,6 +103,9 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+
+/** A linked parent confirms its saved reply on the status read after storing the result. */
+export const DELEGATE_RECEIPT_HEADER = "t3-delegate-receipt";
 
 /**
  * `T3-Sender-Drains: 1` says the `T3-Sender-Thread` thread moves finished changes on, judged from

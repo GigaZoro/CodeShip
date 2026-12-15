@@ -96,6 +96,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { classifyPeerFailure } from "./PeerFailure.ts";
+import { delegateResultReceipt } from "./DelegateResultReceipt.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import { isPeerRefused, linkedEnvironmentsOffThere, type PeerRefused } from "./PeerMcpClient.ts";
@@ -1459,6 +1460,7 @@ const make = Effect.gen(function* () {
       remainingItems = read.thread.itemCount - afterPosition - 1;
     }
     const describe = (text: string) => ({
+      reply: text,
       text: run === undefined ? text : withExecutedModelNote(text, run.model, run.executedModel),
       executedModel: run?.executedModel ?? undefined,
     });
@@ -1468,7 +1470,7 @@ const make = Effect.gen(function* () {
       if (text.trim().length > 0) return describe(text);
     }
     return replies.reply === undefined
-      ? { text: undefined, executedModel: run?.executedModel ?? undefined }
+      ? { reply: undefined, text: undefined, executedModel: run?.executedModel ?? undefined }
       : describe(yield* readWholeText(scope, remote, replies.reply));
   });
 
@@ -1515,6 +1517,7 @@ const make = Effect.gen(function* () {
     parentThreadId: ThreadId,
     taskId: NodeId,
     runId: RunId,
+    result: { readonly reply: string | undefined; readonly text: string | undefined },
   ) {
     const givenUp = yield* Deferred.make<void>();
     const sending = yield* Semaphore.make(1);
@@ -1523,44 +1526,61 @@ const make = Effect.gen(function* () {
       settling.set(taskId, givenUp);
       return readTask(parentThreadId, taskId);
     }).pipe(
-      Effect.flatMap(({ task }) =>
-        task?.status !== "completed" || task.remoteChild?.stoppedThere !== true
-          ? Effect.void
-          : forwarding
-              .readThread(scope, remote.environmentId, {
-                threadId: remote.threadId,
-                limit: 1,
-                runLimit: 1,
-                maxCharsPerItem: 1,
-              })
-              .pipe(
-                Effect.flatMap(({ thread }) =>
-                  restsOn(thread, runId)
-                    ? sending.withPermits(1)(
-                        forwarding.settleThread(scope, remote.environmentId, remote.threadId),
-                      )
-                    : Effect.void,
-                ),
-                Effect.retry({
-                  schedule: settleRetry,
-                  while: (error) =>
-                    isModeRefusal(error)
-                      ? false
-                      : finalReason(parentThreadId, taskId, error).pipe(
-                          Effect.map((reason) => reason === undefined),
-                        ),
-                }),
-                Effect.catch((error) =>
-                  Effect.logWarning(
-                    "A linked environment kept a finished delegated task's thread active",
-                    { taskId, reason: error.message },
-                  ),
-                ),
-                // Given up, it waits for a settle request already sent and keeps the permit,
-                // so no settle reaches there after the stop.
-                Effect.raceFirst(Deferred.await(givenUp).pipe(Effect.andThen(sending.take(1)))),
+      Effect.flatMap(({ task }) => {
+        if (task?.status !== "completed" || task.remoteChild?.stoppedThere !== true)
+          return Effect.void;
+        // A stop or competing completion can win before this read. Confirm only the saved reply
+        // from the run this task actually launched, never a fallback summary or a later turn.
+        const receipt =
+          task.result === result.text &&
+          result.reply?.trim() &&
+          task.remoteChild.environmentId === remote.environmentId &&
+          task.remoteChild.threadId === remote.threadId &&
+          task.remoteChild.runId === runId
+            ? delegateResultReceipt(hereId, parentThreadId, remote.threadId, runId, result.reply)
+            : undefined;
+        // This read already follows durable storage. Losing the optional header must never
+        // turn an acknowledgement into a second settlement of a reopened thread.
+        return forwarding
+          .readThread(
+            scope,
+            remote.environmentId,
+            {
+              threadId: remote.threadId,
+              limit: 1,
+              runLimit: 1,
+              maxCharsPerItem: 1,
+            },
+            receipt,
+          )
+          .pipe(
+            Effect.flatMap(({ thread }) =>
+              restsOn(thread, runId)
+                ? sending.withPermits(1)(
+                    forwarding.settleThread(scope, remote.environmentId, remote.threadId),
+                  )
+                : Effect.void,
+            ),
+            Effect.retry({
+              schedule: settleRetry,
+              while: (error) =>
+                isModeRefusal(error)
+                  ? false
+                  : finalReason(parentThreadId, taskId, error).pipe(
+                      Effect.map((reason) => reason === undefined),
+                    ),
+            }),
+            Effect.catch((error) =>
+              Effect.logWarning(
+                "A linked environment kept a finished delegated task's thread active",
+                { taskId, reason: error.message },
               ),
-      ),
+            ),
+            // Given up, it waits for a settle request already sent and keeps the permit,
+            // so no settle reaches there after the stop.
+            Effect.raceFirst(Deferred.await(givenUp).pipe(Effect.andThen(sending.take(1)))),
+          );
+      }),
       Effect.ensuring(
         Effect.sync(() => {
           if (settling.get(taskId) === givenUp) settling.delete(taskId);
@@ -1776,7 +1796,7 @@ const make = Effect.gen(function* () {
       },
     );
     if (resultRun.status === "completed") {
-      yield* settleThere(scope, remote, parentThreadId, taskId, resultRun.runId);
+      yield* settleThere(scope, remote, parentThreadId, taskId, resultRun.runId, result);
     }
     return yield* settled(parentThreadId, taskId);
   });

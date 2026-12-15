@@ -893,6 +893,14 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
   /** The linked environment's thread that delegated this one; absent otherwise. */
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  /** Receipt for the completed run only. The checkout still has to pass every local check. */
+  delegateResultDelivery: Schema.optional(
+    Schema.Struct({
+      runId: RunId,
+      confirmed: Schema.Boolean,
+      holdReason: Schema.optional(Schema.String),
+    }),
+  ),
   /** The chat whose agent launched this one, only when one did. */
   launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   runCount: NonNegativeInt,

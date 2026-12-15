@@ -230,6 +230,7 @@ import CodeShipMigration0090 from "./CodeShipMigrations/090_CommandFailureOwners
 import CodeShipMigration0091 from "./CodeShipMigrations/091_NativeCommandFailures.ts";
 import CodeShipMigration0092 from "./CodeShipMigrations/092_LinkedToolRequests.ts";
 import CodeShipMigration0093 from "./CodeShipMigrations/093_UnusedSideChatReceipts.ts";
+import CodeShipMigration0094 from "./CodeShipMigrations/094_DelegateResultReceipts.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -447,6 +448,7 @@ const codeShipMigrationEntries = [
   [91, "NativeCommandFailures", CodeShipMigration0091],
   [92, "LinkedToolRequests", CodeShipMigration0092],
   [93, "UnusedSideChatReceipts", CodeShipMigration0093],
+  [94, "DelegateResultReceipts", CodeShipMigration0094],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

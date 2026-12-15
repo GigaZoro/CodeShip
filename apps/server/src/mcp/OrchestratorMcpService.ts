@@ -165,6 +165,12 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import {
+  peerReceivedResult,
+  peerResultHold,
+  recordDelegateReceipt,
+} from "../peer/DelegateResultReceipt.ts";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
@@ -6697,7 +6703,7 @@ const make = Effect.gen(function* () {
         { concurrency: 1 },
       );
       const messagesByThreadId = new Map(sourceMessages);
-      const thread = threadDetail(
+      const detail = threadDetail(
         scope,
         target,
         runCount,
@@ -6708,6 +6714,45 @@ const make = Effect.gen(function* () {
           input.itemId === undefined &&
           (input.beforePosition === undefined || input.beforePosition >= timeline.totalItems),
       );
+      let thread = detail;
+      if (
+        detail.delegatedFrom &&
+        detail.worktreePath &&
+        detail.status === "completed" &&
+        detail.latestRunId &&
+        input.itemId === undefined &&
+        input.afterPosition === undefined
+      ) {
+        const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
+        if (sql) {
+          const runId = detail.latestRunId;
+          // A receipt on the follower's read records delivery only. Apply the same mode ceiling
+          // as an explicit action, without changing ordinary clients' ability to read status.
+          if (
+            scope.client?.delegateReceipt &&
+            Option.isSome(
+              yield* Effect.option(
+                assertTargetWithinLimits(clientModeCeiling(scope.client), target.thread),
+              ),
+            )
+          ) {
+            yield* recordDelegateReceipt(sql, scope, target.thread).pipe(
+              Effect.mapError(threadManagementFailure),
+            );
+          }
+          const confirmed = yield* peerReceivedResult(sql, target.thread, runId).pipe(
+            Effect.mapError(threadManagementFailure),
+          );
+          thread = {
+            ...detail,
+            delegateResultDelivery: {
+              runId,
+              confirmed,
+              ...(confirmed ? {} : { holdReason: peerResultHold }),
+            },
+          };
+        }
+      }
       const includeRuns =
         input.runLimit !== undefined ||
         (input.afterPosition === undefined &&

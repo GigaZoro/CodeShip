@@ -384,6 +384,7 @@ const laptopProviders = [
 
 /** What the box offers: its providers, its project tools and its settings. */
 interface BoxSetup {
+  readonly settledCheckout?: Context.Context<SqlClient.SqlClient>;
   readonly previewQuotaRoute?: NonNullable<
     ThreadManagement.ThreadManagementService["Service"]["previewQuotaRoute"]
   >;
@@ -470,6 +471,7 @@ const boxToolkitLayer = (
     previewQuotaRoute,
     beforeLaunch,
     projectRegistration = McpHttpServer.layerProjectRegistration,
+    settledCheckout,
     settings = {},
     checkWorktreeBase = () => Effect.void,
     repositoryLookupFailure,
@@ -493,6 +495,14 @@ const boxToolkitLayer = (
             creationSource: input.creationSource,
             ...(input.linkOrigin && { linkOrigin: input.linkOrigin }),
             ...(input.delegatedFrom && { delegatedFrom: input.delegatedFrom }),
+            ...(settledCheckout
+              ? {
+                  settledOverride: "settled" as const,
+                  settledAt: DateTime.makeUnsafe(0),
+                  worktreePath: "/box/checkout",
+                  branch: "topic",
+                }
+              : {}),
           }
         : null,
     );
@@ -991,7 +1001,13 @@ const boxToolkitLayer = (
     ),
     Layer.provide(NodeServices.layer),
   );
-  return { tools, threads: layerBoxThreads };
+  // The receiving server has a receipt table. The other fake peers predate that feature.
+  return {
+    tools: settledCheckout
+      ? tools.pipe(Layer.provide(Layer.succeedContext(settledCheckout)))
+      : tools,
+    threads: layerBoxThreads,
+  };
 };
 
 const mcpClient = McpSchema.McpServerClient.of({
@@ -6350,6 +6366,105 @@ it.effect.each([
         expect(yield* Ref.get(thread.settles)).toEqual(
           settled ? [delegated.remoteChild.threadId] : [],
         );
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { settledCheckout: false, strip: false },
+  { settledCheckout: true, strip: false },
+  { settledCheckout: true, strip: true },
+])(
+  "confirms the saved reply without a second settlement, even if a proxy drops the receipt %j",
+  ({ settledCheckout, strip }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const nativeFetch = yield* FetchHttpClient.Fetch;
+        const seen: Array<[string | undefined, string]> = [];
+        const receiptSent = yield* Deferred.make<void>();
+        const fetch: typeof globalThis.fetch = async (input, init) => {
+          const body =
+            init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+          const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
+          const headers = new Headers(init?.headers);
+          const receipt = headers.get("t3-delegate-receipt");
+          if (receipt === null) return nativeFetch(input, init);
+          seen.push([rpc.params?.name, receipt]);
+          if (strip) headers.delete("t3-delegate-receipt");
+          const response = await nativeFetch(input, { ...init, headers });
+          Deferred.doneUnsafe(receiptSent, Effect.void);
+          return response;
+        };
+        return yield* Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const remoteDatabase = settledCheckout
+            ? yield* SqlitePersistence.layerMemory.pipe(Layer.build)
+            : undefined;
+          const b = yield* serveBox(
+            thread,
+            boxProjects,
+            remoteDatabase ? { settledCheckout: remoteDatabase } : {},
+          );
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const a = yield* makeLaptop(database, offers);
+          yield* a.remote.start();
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const delegated = yield* delegateToBox(a);
+          const result = "Checked the actual checkout.\n" + "x".repeat(22_000);
+          const child = delegated.remoteChild.threadId;
+          const sql = remoteDatabase && Context.get(remoteDatabase, SqlClient.SqlClient);
+          if (sql) {
+            const at = "2026-12-10T00:00:00.000Z";
+            yield* sql`INSERT INTO orchestration_v2_projection_threads
+              (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+              VALUES (${child},${boxProject},'Delegate','codex','full-access','default',${at},${at},'{}')`;
+            yield* sql`INSERT INTO orchestration_v2_projection_runs
+              (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+              VALUES (${boxRunId},${child},1,'codex','completed',${at},${at},'{}')`;
+            yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+              (turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,ordinal,type,status,updated_at,payload_json)
+              VALUES ('answer',${child},${boxRunId},'node','provider','turn',1,'assistant_message','completed',${at},${JSON.stringify({ text: result, streaming: false })})`;
+          }
+          yield* Ref.set(thread.reply, result);
+          yield* Ref.set(thread.status, "completed");
+          yield* Deferred.succeed(thread.finished, undefined);
+          expect((yield* taskResult(a, delegated.taskId))?.result).toBe(result);
+          yield* Deferred.await(settledCheckout ? receiptSent : thread.settledOnce);
+          expect(yield* Ref.get(thread.settles)).toHaveLength(settledCheckout ? 0 : 1);
+          if (sql) {
+            expect(
+              yield* sql`SELECT run_id, parent_thread_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${child}`,
+            ).toEqual(
+              strip
+                ? []
+                : [
+                    {
+                      run_id: boxRunId,
+                      parent_thread_id: parentThreadId,
+                      fingerprint: seen[0]?.[1],
+                    },
+                  ],
+            );
+          }
+          expect(seen).toEqual([
+            [
+              "t3_thread_read",
+              resultFingerprint(
+                JSON.stringify([
+                  laptop.environmentId,
+                  parentThreadId,
+                  delegated.remoteChild.threadId,
+                  boxRunId,
+                  result,
+                ]),
+              ),
+            ],
+          ]);
+        }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
