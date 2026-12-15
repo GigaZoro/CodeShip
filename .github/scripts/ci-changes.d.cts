@@ -6,7 +6,12 @@ interface WorkspacePackage {
   readonly exports: unknown;
 }
 
-export function readWorkspace(): Array<WorkspacePackage>;
+export function readWorkspace(dir?: string): Array<WorkspacePackage>;
+
+export function packageOf(
+  file: string,
+  packages: ReadonlyArray<WorkspacePackage>,
+): WorkspacePackage | undefined;
 
 export function decide(
   files: ReadonlyArray<string> | null,

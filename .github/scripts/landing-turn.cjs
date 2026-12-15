@@ -28,6 +28,7 @@ const {
 const { awakeNow } = require("./awake-clock.cjs");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
+const { packageOf, readWorkspace } = require("./ci-changes.cjs");
 const {
   REMOTE_FALLBACKS,
   checkFailureOf,
@@ -3282,21 +3283,30 @@ const FORMAT_CHECK_TIMEOUT_MS = 60 * 1000;
 // Windows caps a command line at 32,767 characters.
 const FORMAT_BATCH_FILES = 100;
 
-// Best effort before a landing queues, since `git rebase --continue` runs no pre-commit hook. It installs nothing: a
-// worktree without the gate's formatter, or one that cannot run, is left to check:changed. Returns `format-failed`, or
-// null.
-function formatFailure(cwd, base, head, report) {
+/**
+ * The worktree's own `vp`, when it is the vite-plus the gate installs, for a check run before the landing queues; else
+ * null, and the `check` named is left to check:changed. Early checks install nothing.
+ */
+function gateVitePlus(cwd, check, report) {
   const installed = installedVitePlus(cwd);
   const locked = lockedVitePlus(cwd);
-  if (!installed || (locked && installed !== locked)) {
-    // Silent for a repository that locks no formatter: there is nothing it could have run.
-    if (locked) {
-      report(
-        `landing: skipped the early format check, since vite-plus here is ${installed ?? "missing"} and the gate's is ${locked}; check:changed still checks the format`,
-      );
-    }
-    return null;
+  if (installed && (!locked || installed === locked)) {
+    return path.join(cwd, "node_modules", "vite-plus", "bin", "vp");
   }
+  // Silent for a repository that locks no vite-plus: there is nothing it could have run.
+  if (locked) {
+    report(
+      `landing: skipped the early ${check}, since vite-plus here is ${installed ?? "missing"} and the gate's is ${locked}; check:changed still runs it`,
+    );
+  }
+  return null;
+}
+
+// Best effort before a landing queues, since `git rebase --continue` runs no pre-commit hook. A worktree without the
+// gate's formatter, or one that cannot run, is left to check:changed. Returns `format-failed`, or null.
+function formatFailure(cwd, base, head, report) {
+  const bin = gateVitePlus(cwd, "format check", report);
+  if (!bin) return null;
   const changed = git(
     cwd,
     ["diff", "--no-relative", "--name-only", "--diff-filter=ACMRT", "-z", `${base}...HEAD`],
@@ -3307,7 +3317,6 @@ function formatFailure(cwd, base, head, report) {
     .filter(
       (file) => file && fs.lstatSync(path.join(cwd, file), { throwIfNoEntry: false })?.isFile(),
     );
-  const bin = path.join(cwd, "node_modules", "vite-plus", "bin", "vp");
   const files = [];
   for (let at = 0; at < changed.length; at += FORMAT_BATCH_FILES) {
     const batch = changed.slice(at, at + FORMAT_BATCH_FILES);
@@ -3361,6 +3370,80 @@ function releaseNotesFailure(cwd, base, head, report) {
       `landing: the release notes would fail check:changed: ${error.message}\nFix them, commit and land again.`,
     );
     return { status: "release-notes-failed", head, reason: error.message };
+  }
+}
+
+// A typecheck that runs longer than this is left to check:changed: the early one must not hold a landing up.
+const EARLY_TYPECHECK_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * Typechecks each package the branch changes in the clean worktree, which holds the commit that lands, before a check
+ * slot or a landing host: a typecheck run before the last edit says nothing about it (AB#11971). What cannot run here
+ * is left to check:changed. Returns `typecheck-failed`, or null.
+ */
+async function typecheckFailure(cwd, base, head, report, record) {
+  const bin = gateVitePlus(cwd, "typecheck", report);
+  if (!bin) return null;
+  let workspace;
+  try {
+    workspace = readWorkspace(cwd);
+  } catch (error) {
+    // A repository with no workspace has no package to typecheck.
+    if (error?.code !== "ENOENT") {
+      report(`landing: skipped the early typecheck (${String(error.message).split("\n")[0]})`);
+    }
+    return null;
+  }
+  const changed = git(
+    cwd,
+    ["diff", "--no-relative", "--no-renames", "--name-only", "-z", `${base}...${head}`],
+    { trimOutput: false },
+  ).stdout.split("\0");
+  const packages = [
+    ...new Set(changed.flatMap((file) => packageOf(file, workspace)?.name ?? [])),
+  ].sort();
+  if (packages.length === 0) return null;
+  const failed = await record.time("earlyTypecheck", async () => {
+    const failing = [];
+    for (const name of packages) {
+      report(`landing: typechecking ${name} on this commit first`);
+      const { code, signal, stopped, error } = await runEarlyTypecheck(bin, name, cwd);
+      if (code === 0) continue;
+      if (code === null) {
+        const cause =
+          error?.message ??
+          (stopped
+            ? `it ran past ${EARLY_TYPECHECK_TIMEOUT_MS / 60_000} minutes`
+            : `stopped by ${signal}`);
+        report(
+          `landing: the early typecheck of ${name} did not finish (${cause}); check:changed still runs it`,
+        );
+        continue;
+      }
+      failing.push(name);
+    }
+    return failing;
+  });
+  if (failed.length === 0) return null;
+  report(
+    `landing: the typecheck of ${failed.join(", ")} fails on ${head.slice(0, 12)}, so check:changed would fail.\nFix the errors above, commit and land again; if they name a module this worktree has not installed, run \`vp i\` first.`,
+  );
+  return { status: "typecheck-failed", head, packages: failed };
+}
+
+async function runEarlyTypecheck(bin, name, cwd) {
+  // stderr, so the CLI's last stdout line stays its JSON result.
+  const tree = spawnTree(process.execPath, [bin, "run", "--cache", "--filter", name, "typecheck"], {
+    cwd,
+    stdio: ["ignore", 2, 2],
+  });
+  const cancelTimer = runAfter(EARLY_TYPECHECK_TIMEOUT_MS, tree.stop);
+  try {
+    return await tree.done;
+  } catch (error) {
+    return { code: null, error };
+  } finally {
+    cancelTimer();
   }
 }
 
@@ -3813,6 +3896,9 @@ async function runLanding(
     if (!rebased) {
       const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked }));
       if (overlap) report(overlap);
+      // On the branch's own commit, which this worktree's install was made for; a rebase can bring a lockfile it is not.
+      const typecheckIssue = await typecheckFailure(cwd, checked, tip, report, record);
+      if (typecheckIssue) return typecheckIssue;
     }
     // Another process can move the checkout at any moment; each check below covers what it is now.
     if (movedFrom(tip)) return { status: "head-moved" };
@@ -5599,6 +5685,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "sync-lease",
   "format-failed",
   "release-notes-failed",
+  "typecheck-failed",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -6226,6 +6313,25 @@ async function landRemote({
     }
     const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
     try {
+      const { stdout: localBase } = git(
+        cwd,
+        ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
+        { allowFailure: true },
+      );
+      // Here, since the host lands from a worktree with nothing installed to typecheck with.
+      if (localBase) {
+        const typecheckIssue = await typecheckFailure(
+          cwd,
+          localBase,
+          tip,
+          (line) => process.stderr.write(`${line}\n`),
+          record,
+        );
+        if (typecheckIssue) {
+          status = typecheckIssue.status;
+          return typecheckIssue;
+        }
+      }
       const rawOriginUrl = git(cwd, ["remote", "get-url", remote], {
         allowFailure: true,
       }).stdout;
@@ -6283,11 +6389,6 @@ async function landRemote({
         );
       }
       try {
-        const { stdout: localBase } = git(
-          cwd,
-          ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
-          { allowFailure: true },
-        );
         if (localBase) {
           const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase }));
           if (overlap) process.stderr.write(`${overlap}\n`);

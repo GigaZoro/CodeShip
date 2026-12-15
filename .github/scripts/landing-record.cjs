@@ -119,6 +119,7 @@ const STATUS_STEPS = Object.freeze({
   "lost-turn": "push",
   "format-failed": "format",
   "release-notes-failed": "release-notes",
+  "typecheck-failed": "typecheck",
   "head-moved": "guard",
   "base-moved": "guard",
   "sync-lease": "guard",
@@ -136,6 +137,7 @@ const STATUS_STEPS = Object.freeze({
 // The step an exception inside a timed phase failed at.
 const PHASE_STEPS = Object.freeze({
   rebase: "rebase",
+  earlyTypecheck: "typecheck",
   localSlotWait: "slot",
   preWaitWindowsCheck: "windows-check",
   windowsCheck: "windows-check",
