@@ -1202,6 +1202,60 @@ describe("Orchestrator recovery guards end-to-end", () => {
     }),
   );
 
+  it.effect("carries the guard retry budget through a server restart mid-retry", () =>
+    Effect.gen(function* () {
+      const harness = yield* guardHarness("guard-retry-restart");
+      yield* Effect.gen(function* () {
+        const { orchestrator, threadId, first, send, abort } = yield* guardFixture(harness.cwd);
+        yield* abort(first);
+        yield* orchestrator.dispatch(send("owner"));
+        const retry = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+        assert.isDefined(retry.abortRecovery);
+        const now = yield* DateTime.now;
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.writeWithEffects({
+          events: [
+            {
+              type: "run.updated",
+              threadId,
+              runId: retry.id,
+              id: EventId.make("event:cut-retry"),
+              occurredAt: now,
+              payload: { ...retry, status: "cancelled", startedAt: now, completedAt: now },
+            },
+          ],
+          effects: [],
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("command:restart-retry"),
+          messageId: MessageId.make("message:restart-retry"),
+          threadId,
+          text: "Continue the interrupted work.",
+          attachments: [],
+          notification: {
+            source: { kind: "system" },
+            outcome: "updated",
+            summary: "Resumed after restart",
+          },
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "agent",
+          creationSource: "server",
+          restartContinuationOfRunId: retry.id,
+        });
+        const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs[2]!;
+        assert.equal(resumed.restartContinuationOfRunId, retry.id);
+        assert.deepEqual(resumed.abortRecovery, retry.abortRecovery);
+        assert.isUndefined(resumed.recoveryOrigin);
+        yield* abort(resumed);
+        const stopped = (yield* orchestrator.getThreadProjection(threadId)).runs[2]!;
+        assert.isTrue(stopped.abort?.resumeBlocked);
+        const refusal = yield* orchestrator.dispatch(send("again")).pipe(Effect.flip);
+        assert.equal(refusal._tag, "OrchestratorRecoveryLimitReachedError");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
   it.effect("keeps an escalated guard abort blocked after its lease expires", () =>
     Effect.gen(function* () {
       const harness = yield* guardHarness("guard-escalation");

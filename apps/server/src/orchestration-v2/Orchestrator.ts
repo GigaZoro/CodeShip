@@ -10141,17 +10141,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         priorResumes: 1,
         maxResumes: 1,
       });
-    const abortRecovery = admission?.lease;
     const recoveryOrigin =
       classifyRecoverySend({
         command,
         projection,
         hasDelegatedCompletion: command.delegatedCompletion !== undefined,
       }) ??
-      (abortRecovery
+      (admission
         ? {
             kind: "external_agent" as const,
-            targetRunId: abortRecovery.runId,
+            targetRunId: admission.lease.runId,
             explicitContinuation: command.manualContinuationOfRunId !== undefined,
           }
         : null);
@@ -10497,6 +10496,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       projection = applyToProjection(projection, event);
     }
+
+    // A server continuation replaces an attempt without granting another retry or extending its lease.
+    const abortRecovery =
+      admission?.lease ??
+      (automaticSourceRunId === undefined
+        ? undefined
+        : projection.runs.find((run) => run.id === automaticSourceRunId)?.abortRecovery);
 
     // A run the thread queues for itself continues the task of the run that sent it.
     const continuedTaskId = projection.runs.find((run) =>

@@ -1432,10 +1432,7 @@ export const layer: Layer.Layer<
         const abortContext = makeAbortContext(input.run, priorAbort);
         const guardInterruptSentRef = yield* Ref.make(false);
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
-        if (priorRequest && priorDecision) {
-          runLoopGuardState.abortedDecision = priorDecision;
-          yield* Deferred.succeed(guardRequested, DateTime.toEpochMillis(priorRequest.updatedAt));
-        }
+        if (priorDecision) runLoopGuardState.abortedDecision = priorDecision;
         if (adopted !== undefined) {
           for (const item of adopted.runTurnItems ?? adopted.turnItems) abortContext.observe(item);
           seedRunLoopGuardState(runLoopGuardState, {
@@ -1505,7 +1502,7 @@ export const layer: Layer.Layer<
           makeProviderEventRoutingState({
             identity: routeIdentity,
             inheritedBackgroundTurnItems,
-            providerTurnId: input.attempt.providerTurnId,
+            providerTurnId: adopted?.providerTurn.id ?? input.attempt.providerTurnId,
             ...(input.relatedThreadIds === undefined
               ? {}
               : { relatedThreadIds: input.relatedThreadIds }),
@@ -2886,7 +2883,20 @@ export const layer: Layer.Layer<
                     providerTurn: adopted.providerTurn,
                     turnItems: adopted.turnItems,
                     runtimeRequests: adopted.runtimeRequests,
-                  });
+                  }).pipe(
+                    Effect.tap(() =>
+                      Effect.gen(function* () {
+                        if (!priorRequest) return;
+                        // The old server may have committed the request without interrupting the provider.
+                        if (!(yield* Ref.get(rootTerminalSeen)))
+                          yield* dispatchGuardInterruptTurn(priorRequest.message);
+                        yield* Deferred.succeed(
+                          guardRequested,
+                          DateTime.toEpochMillis(priorRequest.updatedAt),
+                        );
+                      }),
+                    ),
+                  );
         // Ingestion can settle the run while the context read or the preparation awaits, so ownership
         // is checked after each. A failed ownership read fails the start below like a failed preparation.
         const stillOwned = Effect.exit(
