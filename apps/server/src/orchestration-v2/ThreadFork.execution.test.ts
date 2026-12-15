@@ -1308,6 +1308,10 @@ it.effect("closing a side chat deletes it only while unused; a deleted parent ta
     yield* close(used);
     assert.isNotNull((yield* orchestrator.getThreadProjection(unused)).thread.deletedAt);
     assert.isNull((yield* orchestrator.getThreadProjection(used)).thread.deletedAt);
+    // Its purge would erase a late send's run along with the proof that the chat was used.
+    const late = yield* askSideChat(unused, "side-chat-close-late-message").pipe(Effect.flip);
+    assert.include(String(late.cause), "is deleted");
+    assert.deepEqual((yield* orchestrator.getThreadProjection(unused)).runs, []);
 
     yield* orchestrator.dispatch({
       type: "thread.delete",

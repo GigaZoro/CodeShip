@@ -568,7 +568,7 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
           json_extract(m.payload_json, '$.delegatedCompletion.taskIds') AS taskIds,
           json_array_length(m.payload_json, '$.delegatedCompletion.taskIds') AS taskCount,
           consumer.status, (json_extract(consumer.payload_json, '$.userMessageId') = m.message_id) AS primaryInput,
-          (${childRunId} IS NULL OR m.created_at >= ${task.completedAt}
+          (m.created_at >= ${task.completedAt}
             -- A result that completes while the wake run is queued is appended to its wake.
             OR (m.updated_at >= ${task.completedAt}
               AND json_extract(consumer.payload_json, '$.startedAt') >= m.updated_at)) AS afterPublication
@@ -647,26 +647,25 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
 });
 
 /** Every app-owned result belongs to its parent, including commands with no child thread. */
-const ownerTaskResultsConsumed = Effect.fn("StorageCleanup.ownerTaskResultsConsumed")(function* (
-  sql: SqlClient.SqlClient,
-  parentId: OrchestrationV2ThreadShell["id"],
-) {
-  let after = "";
-  for (;;) {
-    const tasks = yield* sql<TaskResultCandidate>`
+export const ownerTaskResultsConsumed = Effect.fn("StorageCleanup.ownerTaskResultsConsumed")(
+  function* (sql: SqlClient.SqlClient, parentId: OrchestrationV2ThreadShell["id"]) {
+    let after = "";
+    for (;;) {
+      const tasks = yield* sql<TaskResultCandidate>`
       SELECT ${taskResultCandidate(sql)}
       FROM orchestration_v2_projection_subagents t
       WHERE t.thread_id = ${parentId} AND t.subagent_id > ${after}
         AND t.origin = 'app_owned' AND ${taskRequiresResultCheck(sql)}
       ORDER BY t.subagent_id LIMIT ${RESULT_CHECK_PAGE_SIZE}
     `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-    for (const task of tasks) {
-      if (!(yield* taskWakeConsumed(sql, task))) return false;
+      for (const task of tasks) {
+        if (!(yield* taskWakeConsumed(sql, task))) return false;
+      }
+      if (tasks.length < RESULT_CHECK_PAGE_SIZE) return true;
+      after = tasks.at(-1)!.id;
     }
-    if (tasks.length < RESULT_CHECK_PAGE_SIZE) return true;
-    after = tasks.at(-1)!.id;
-  }
-});
+  },
+);
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;

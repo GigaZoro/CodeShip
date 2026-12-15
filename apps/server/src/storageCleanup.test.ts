@@ -3499,6 +3499,7 @@ it.effect("binds explicit reads and inline wakes to the saved child's published 
       forkedFrom: { type: "node", nodeId: task },
     });
     const consumed = (run: RunId) => StorageCleanup.familyDelegateResultConsumed(sql, child, run);
+    const parentConsumed = () => StorageCleanup.ownerTaskResultsConsumed(sql, parent);
     const first = DateTime.formatIso(at(-2 * DAY_MS));
     const published = DateTime.formatIso(at(-DAY_MS - 1000));
     const observed = DateTime.formatIso(at(-DAY_MS));
@@ -3543,6 +3544,8 @@ it.effect("binds explicit reads and inline wakes to the saved child's published 
         delegatedCompletion: { parentRunId: "spawner", taskIds: [task] },
       })})`;
     expect(yield* consumed(continuation)).toBe(false);
+    // The parent's own release must not count a wake sent before the result was published either.
+    expect(yield* parentConsumed()).toBe(false);
     // A result that completes while the wake run is queued is appended to that wake.
     const readerStarted = (startedAt: string) =>
       sql`UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.startedAt',${startedAt}) WHERE run_id=${reader}`;
@@ -3550,6 +3553,7 @@ it.effect("binds explicit reads and inline wakes to the saved child's published 
     expect(yield* consumed(continuation)).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_messages SET updated_at=${observed} WHERE message_id='wake'`;
     expect(yield* consumed(continuation)).toBe(true);
+    expect(yield* parentConsumed()).toBe(true);
     yield* readerStarted(published);
     expect(yield* consumed(continuation)).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json=json_remove(payload_json,'$.startedAt') WHERE run_id=${reader}`;
