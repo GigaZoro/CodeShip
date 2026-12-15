@@ -10321,6 +10321,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
+    // A deleted chat's purge erases what a later send would start, and with it the proof of use.
+    if (projection.thread.deletedAt !== null) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Thread ${command.threadId} is deleted.`,
+      });
+    }
+
     if (recoveryOrigin !== null && recoveryOrigin.targetRunId !== undefined) {
       // Compacted projections keep only recent runs' messages; reload full history if the first
       // run's message or any legacy manual-continuation run's message is missing.

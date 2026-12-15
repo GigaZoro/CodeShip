@@ -712,10 +712,16 @@ it.effect("only the checked empty side chat keeps release evidence across purges
       WHERE thread_id = 'interrupted' AND effect_type = 'thread-content.purge'`;
     yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE status='succeeded'`;
     yield* maintenance.pruneEventStore();
-    assert.deepEqual(
-      yield* sql`SELECT thread_id FROM worktree_unused_side_chats WHERE state = 'completed' ORDER BY thread_id`,
-      [{ thread_id: "empty" }, { thread_id: "interrupted" }],
-    );
+    const completedInOrder = sql`SELECT thread_id FROM worktree_unused_side_chats WHERE state = 'completed' ORDER BY thread_id`;
+    assert.deepEqual(yield* completedInOrder, [
+      { thread_id: "empty" },
+      { thread_id: "interrupted" },
+    ]);
+    // Usage that reaches the chat after its purge finished still revokes the release evidence.
+    yield* sink.write({ events: [messageUpdated(ThreadId.make("empty"), now, "late send")] });
+    yield* maintenance.pruneEventStore();
+    assert.equal(yield* contentRowCount(ThreadId.make("empty")), 0);
+    assert.deepEqual(yield* completedInOrder, [{ thread_id: "interrupted" }]);
   }).pipe(Effect.provide(layerTest)),
 );
 
