@@ -365,7 +365,7 @@ describe("GitCafePullRequestProvider source contents", () => {
     { ...snapshot, version: 5 },
     { ...snapshot, headOid: baseOid },
     { ...snapshot, comparisonBaseOid: "main" },
-  ])("refuses a changed or nonimmutable comparison snapshot", (response) => {
+  ])("refuses a changed or nonimmutable comparison snapshot (row %#)", (response) => {
     const server = fakeGitCafe({ ...routes, "GET /repos/owner/repo/pulls/7/changes": response });
     return Effect.gen(function* () {
       const provider = yield* GitCafePullRequestProvider.make;
@@ -384,7 +384,7 @@ describe("GitCafePullRequestProvider source contents", () => {
     { commit: baseOid },
     { path: "another.ts" },
     { content: null },
-  ])("refuses unavailable, oversized, binary, or mismatched blobs", (fields) => {
+  ])("refuses unavailable, oversized, binary, or mismatched blobs (row %#)", (fields) => {
     const server = fakeGitCafe({
       ...routes,
       "GET /repos/owner/repo/blob": (request: SentRequest) => ({ ...blob(request), ...fields }),

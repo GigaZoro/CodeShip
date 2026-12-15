@@ -571,7 +571,7 @@ describe("resolveDefaultProviderModelSelection", () => {
 
   // regression: #4117 users without Codex got a broken default provider
   it.each([{ enabled: false }, { availability: "unavailable" as const }])(
-    "preserves an explicit default when its provider becomes unavailable",
+    "preserves an explicit default when its provider becomes unavailable: %j",
     (requestedState) => {
       const providers = [
         provider({

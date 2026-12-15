@@ -25,23 +25,24 @@ const CANCELLED = new Set<unknown>(["cancelledByParent", "testAborted", "testTim
 const testFile = (data: { readonly file?: string | undefined }) =>
   (data as { readonly entryFile?: string }).entryFile ?? data.file;
 
-// A test that started: its place among the tests and suites of its name started beside it, and
-// how many tests and suites of each name it has had.
-interface Level {
-  readonly name: string;
-  readonly place: number;
-  readonly children: Map<string, number>;
+// Per file, the names of the open suites and tests, outermost first, and how many tests and suites
+// with each list of names have started.
+interface FileNames {
+  readonly open: string[];
+  readonly started: Map<string, number>;
 }
 
 // node --test reports no start times: a start is when the result arrived minus its duration.
 // oxlint-disable-next-line require-yield -- node --test takes a generator; this one writes its own file.
 export default async function* caseTimings(source: AsyncIterable<NodeTestReporters.TestEvent>) {
   const records = directory ? openCaseRecords(directory, "node") : undefined;
-  // Per file, its root and then each open test, outermost first.
-  const levels = new Map<string, Level[]>();
-  // A test or suite beside a case can start after the case's result, so a file's records wait
-  // for the file to end before they are named.
-  const pending = new Map<string, Array<[Omit<CaseRecord, "id">, ReadonlyArray<Level>]>>();
+  const names = new Map<string, FileNames>();
+  // A test or suite of a case's names can start after the case's result, so a file's records wait
+  // for its summary, after every start, to tell whether they share their names.
+  const pending = new Map<
+    string,
+    Array<[Omit<CaseRecord, "id" | "distinct">, ReadonlyArray<string>]>
+  >();
   let recorded = 0;
   let fileTests = 0;
   let stopped = 0;
@@ -49,18 +50,18 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
   const files = new Set<string>();
   // A worker that exits mid-file reports neither its summary nor a result for the file.
   const endedFiles = new Set<string>();
-  const flush = (file: string) => {
+  // Only a file's summary shows every test in it started: without it, a test that shares a case's
+  // names may never have, so none of the file's cases has an identity of its own.
+  const flush = (file: string, summarized: boolean) => {
+    const started = names.get(file)?.started;
     for (const [record, path] of pending.get(file) ?? []) {
-      const lineage = path
-        .slice(1)
-        .map(({ name, place }, at) => [name, place, path[at]!.children.get(name)!] as const);
-      records?.case({ id: caseDigest("node", repoPath(file), lineage), ...record });
+      records?.case({
+        id: caseDigest("node", repoPath(file), path),
+        ...record,
+        distinct: summarized && started?.get(JSON.stringify(path)) === 1,
+      });
     }
     pending.delete(file);
-  };
-  const end = (file: string) => {
-    endedFiles.add(file);
-    flush(file);
   };
   let totals:
     | {
@@ -78,15 +79,14 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     } else if (type === "test:start") {
       const file = testFile(data);
       if (!file) continue;
-      const open = levels.get(file) ?? [{ name: "", place: 0, children: new Map() }];
-      open.splice(data.nesting + 1);
+      const known: FileNames = names.get(file) ?? { open: [], started: new Map() };
+      known.open.length = data.nesting;
+      known.open.push(data.name);
       // Counted at the start, which node reports for a skipped test or suite too, though not for
       // the tests of a skipped suite.
-      const siblings = open.at(-1)!.children;
-      const place = siblings.get(data.name) ?? 0;
-      siblings.set(data.name, place + 1);
-      open.push({ name: data.name, place, children: new Map() });
-      levels.set(file, open);
+      const key = JSON.stringify(known.open);
+      known.started.set(key, (known.started.get(key) ?? 0) + 1);
+      names.set(file, known);
     } else if (type === "test:pass" || type === "test:fail") {
       const testPath = testFile(data);
       if (!testPath) continue;
@@ -104,7 +104,7 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
       ) {
         if (!CANCELLED.has(failureType)) fileTests++;
         erroredFiles.add(testPath);
-        end(testPath);
+        endedFiles.add(testPath);
         continue;
       }
       if (data.details.type === "suite") {
@@ -126,8 +126,8 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
       // the totals count it as cancelled.
       if (CANCELLED.has(failureType)) stopped++;
       const file = repoPath(testPath);
-      // The file's root, then each suite or test around the test, then the test itself.
-      const path = (levels.get(testPath) ?? []).slice(0, data.nesting + 2);
+      // Each suite or test around the test, then the test itself.
+      const path = [...(names.get(testPath)?.open ?? []).slice(0, data.nesting), data.name];
       // A failed before, beforeEach or afterEach hook fails the test outside its body, which may
       // never have run. The totals still count it, so it is recorded, without the hook's time, and
       // its file marked.
@@ -140,7 +140,7 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         (data as { readonly expectFailure?: unknown }).expectFailure !== undefined;
       const durationMs = hookFailed || expectedFailure ? Number.NaN : data.details.duration_ms;
       recorded++;
-      const record: Omit<CaseRecord, "id"> = {
+      const record: Omit<CaseRecord, "id" | "distinct"> = {
         file: fileDigest(file),
         state: type === "test:pass" ? "passed" : "failed",
         startTime: Date.now() - durationMs,
@@ -155,11 +155,14 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     } else if (type === "test:summary") {
       const file = testFile(data);
       if (file === undefined) totals = data.counts;
-      else end(file);
+      else {
+        endedFiles.add(file);
+        flush(file, true);
+      }
     }
   }
   if (records === undefined) return;
-  for (const file of pending.keys()) flush(file);
+  for (const file of pending.keys()) flush(file, false);
   // Every test that ran passed, failed or was stopped; the totals count each result of a file's
   // own as one.
   const executed = totals

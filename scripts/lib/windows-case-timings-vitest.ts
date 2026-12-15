@@ -16,26 +16,19 @@ import {
   repoPath,
 } from "./windows-case-timings.ts";
 
-// Each level of a case's name, outermost first, with its place among the cases and suites of that
-// name beside it and how many of them there are. Vitest collects a file before it runs it, so
-// skipped ones count too.
-const lineage = (entity: TestCase | TestSuite): Array<readonly [string, number, number]> => {
-  const { parent } = entity;
-  let place = 0;
-  let namesakes = 0;
-  for (const sibling of parent.children) {
-    if (sibling.name !== entity.name) continue;
-    if (sibling.id === entity.id) place = namesakes;
-    namesakes++;
-  }
-  const level = [entity.name, place, namesakes] as const;
-  return parent.type === "module" ? [level] : [...lineage(parent), level];
-};
+// Each suite around a case or suite, outermost first, then its own name.
+const names = (entity: TestCase | TestSuite): string[] =>
+  entity.parent.type === "module" ? [entity.name] : [...names(entity.parent), entity.name];
+
+const moduleKey = ({ project, moduleId }: TestModule | TestSpecification) =>
+  JSON.stringify([project.name, moduleId]);
 
 export class CaseTimingReporter implements Reporter {
   readonly #directory: string;
   #records: ReturnType<typeof openCaseRecords> | undefined;
   readonly #recorded = new Set<string>();
+  // Per file, how many of its tests and suites have each list of names.
+  readonly #named = new Map<string, Map<string, number>>();
   #specifications: ReadonlyArray<TestSpecification> = [];
 
   constructor(directory: string) {
@@ -63,8 +56,9 @@ export class CaseTimingReporter implements Reporter {
     const expectedFailure = Boolean(test.options.fails);
     this.#recorded.add(test.id);
     const file = repoPath(test.module.moduleId);
+    const path = names(test);
     this.#records.case({
-      id: caseDigest(test.project.name, file, lineage(test)),
+      id: caseDigest(test.project.name, file, path),
       file: fileDigest(file),
       state: first.state,
       startTime: expectedFailure ? Number.NaN : first.startTime,
@@ -72,7 +66,23 @@ export class CaseTimingReporter implements Reporter {
       clock: "exact",
       retried: attempts.some(({ retryIndex }) => retryIndex > 0),
       repeated: attempts.some(({ repeatIndex }) => repeatIndex > 0),
+      distinct: this.#namedIn(test.module).get(JSON.stringify(path)) === 1,
     });
+  }
+
+  // Vitest collects a file before it runs it, so skipped tests and suites count too.
+  #namedIn(module: TestModule) {
+    const key = moduleKey(module);
+    let named = this.#named.get(key);
+    if (!named) {
+      named = new Map();
+      for (const entity of [...module.children.allSuites(), ...module.children.allTests()]) {
+        const path = JSON.stringify(names(entity));
+        named.set(path, (named.get(path) ?? 0) + 1);
+      }
+      this.#named.set(key, named);
+    }
+    return named;
   }
 
   onTestRunEnd(
@@ -98,10 +108,8 @@ export class CaseTimingReporter implements Reporter {
       }
     }
     // A file the run started with but that never reported has no module at the end.
-    const key = ({ project, moduleId }: TestModule | TestSpecification) =>
-      JSON.stringify([project.name, moduleId]);
-    const ended = new Set(modules.map(key));
-    unfinished += this.#specifications.filter((each) => !ended.has(key(each))).length;
+    const ended = new Set(modules.map(moduleKey));
+    unfinished += this.#specifications.filter((each) => !ended.has(moduleKey(each))).length;
     this.#records?.end({
       files: this.#specifications.length,
       executed,

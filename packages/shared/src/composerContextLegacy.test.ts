@@ -84,7 +84,7 @@ describe("upgradeLegacyContextMessage", () => {
     `- Build line 1:\n  ${"x".repeat(64_001)}`,
     "- Build lines 9-1:\n  output",
     Array.from({ length: 201 }, () => "- Build line 1:\n  output").join("\n"),
-  ])("keeps terminal source when conversion exceeds the wire contract", (body) => {
+  ])("keeps terminal source when conversion exceeds the wire contract (row %#)", (body) => {
     const text = `Prompt\n<terminal_context>\n${body}\n</terminal_context>`;
     expect(upgradeLegacyContextMessage(text)).toEqual({ text, records: [] });
   });
@@ -131,7 +131,7 @@ describe("upgradeLegacyContextMessage", () => {
   );
 
   it.each(["x".repeat(16_001), `note\n\`\`\`diff\n${"+x".repeat(16_001)}\n\`\`\``])(
-    "preserves oversized legacy reviews instead of creating dangling references",
+    "preserves oversized legacy reviews instead of creating dangling references (row %#)",
     (body) => {
       const text = `<review_comment sectionId="s" filePath="f.ts" startIndex="1" endIndex="1">${body}</review_comment>`;
       expect(upgradeLegacyContextMessage(text)).toEqual({ text, records: [] });

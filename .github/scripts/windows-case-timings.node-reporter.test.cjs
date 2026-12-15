@@ -104,7 +104,8 @@ test("environment is cleared", () => {
       ranFrom: run.scope === runScope("node", repoPath(space.work)),
       clocks: [...new Set(run.cases.map(({ clock }) => clock))],
       distinct: new Set(run.cases.map(({ id }) => id)).size,
-      twin: run.cases.some(({ id }) => id === caseDigest("node", file, [["skipped twin", 1, 2]])),
+      alike: run.cases.filter(({ distinct }) => !distinct).length,
+      twin: run.cases.find(({ id }) => id === caseDigest("node", file, ["skipped twin"]))?.distinct,
       end: run.end,
       leaks: ["SECRET", "same name", "a.test.cjs", "skipped"].filter((raw) => text.includes(raw)),
     },
@@ -126,8 +127,9 @@ test("environment is cleared", () => {
       ],
       ranFrom: true,
       clocks: ["approximate"],
-      distinct: 9,
-      twin: true,
+      distinct: 8,
+      alike: 3,
+      twin: false,
       end: {
         files: 2,
         executed: 9,
@@ -202,11 +204,7 @@ describe("each", () => {
     "each > sibling": "each.test.cjs",
   }).map(([name, file]) => [
     name,
-    caseDigest(
-      "node",
-      repoPath(path.join(space.work, file)),
-      name.split(" > ").map((level) => [level, 0, 1]),
-    ),
+    caseDigest("node", repoPath(path.join(space.work, file)), name.split(" > ")),
   ]);
   // With a median for every test, nothing but the hooks' failures can keep the run from qualifying.
   const history = parseHistory(
@@ -440,10 +438,10 @@ test("skips, then fails", (t) => { t.skip(); throw new Error("BODY SECRET"); });
   ]);
 });
 
-test("node --test gives each test or suite named like another beside it a new identity when one of them is registered or dropped, and keeps it when one is skipped", (t) => {
+test("node --test gives no identity of its own to a test whose names another test or suite in its file shares, and keeps no history for it", (t) => {
   const space = workspace(t);
-  // A platform or a flag can register or skip a test with the name of another, and real suites
-  // name tests alike too, as `it.each` without a placeholder or a suite declared twice does.
+  // A platform or a flag can register or skip a test with the names of another, and real suites
+  // name tests alike too, as `it.each` without a placeholder does.
   const runWith = (records, extra) =>
     nodeTest(
       space,
@@ -467,43 +465,34 @@ describe("X", () => { test("Y > Z", () => {}); });
     "skipped",
     'test.skip("sync", () => {});\ndescribe.skip("group", () => { test("inner", () => {}); });',
   ).run;
-  const outcome = (run, earlier) => {
-    const history = mediansFor(earlier.cases);
-    const assessment = assessRun(run, history);
-    return {
-      distinct: new Set(run.cases.map(({ id }) => id)).size,
-      counts: assessment.counts,
-      verdict: assessment.verdict,
-      extends: updateHistory(history, assessment) !== undefined,
-    };
-  };
+  const history = mediansFor(single.cases);
+  const together = assessRun(doubled.run, history);
+  const after = updateHistory(history, together) ?? history;
+  const outcome = ({ counts, verdict }) => ({ counts, verdict });
 
   assert.deepEqual(
     {
-      doubledAfterSingle: outcome(doubled.run, single),
-      skippedAfterSingle: outcome(skipped, single),
-      skippedAfterDoubled: outcome(skipped, doubled.run),
+      doubled: outcome(together),
+      kept: single.cases.filter(({ id }) => after.cases.has(id)).length,
+      singleAgain: outcome(assessRun(single, after)),
+      skipped: outcome(assessRun(skipped, history)),
       leaks: ["sync", "group", "inner"].filter((raw) => doubled.text.includes(raw)),
     },
     {
-      // Only the two cases whose names nothing beside them shares keep their medians.
-      doubledAfterSingle: {
-        distinct: 6,
-        counts: { flagged: 0, within: 2, unmeasured: 4, unknown: 0, ambiguous: 0 },
+      doubled: {
+        counts: { flagged: 0, within: 2, unmeasured: 0, unknown: 0, ambiguous: 4 },
         verdict: "incomplete",
-        extends: true,
       },
-      skippedAfterSingle: {
-        distinct: 4,
+      // The two whose names nothing else shares keep their medians; the others start new ones.
+      kept: 2,
+      singleAgain: {
         counts: { flagged: 0, within: 2, unmeasured: 2, unknown: 0, ambiguous: 0 },
         verdict: "incomplete",
-        extends: true,
       },
-      skippedAfterDoubled: {
-        distinct: 4,
-        counts: { flagged: 0, within: 4, unmeasured: 0, unknown: 0, ambiguous: 0 },
-        verdict: "clean",
-        extends: true,
+      // node reports no start for the tests of a skipped suite, so only the skipped test counts.
+      skipped: {
+        counts: { flagged: 0, within: 3, unmeasured: 0, unknown: 0, ambiguous: 1 },
+        verdict: "incomplete",
       },
       leaks: [],
     },
@@ -723,6 +712,37 @@ test("exits", async () => { await new Promise((resolve) => setImmediate(resolve)
   );
 });
 
+test("node --test gives no identity of its own to a test in a file that ended before its summary, where a test of its name may never have started", (t) => {
+  const space = workspace(t);
+  const { run } = nodeTest(space, {
+    "exits.test.cjs": `const { test } = require("node:test");
+test("named alike", () => {});
+test("exits", async () => { await new Promise((resolve) => setImmediate(resolve)); process.exit(0); });
+test("named alike", () => {});
+`,
+  });
+  // Its identity had a 200 ms median, and this first attempt took 15.4 s.
+  const history = {
+    runs: 3,
+    cases: new Map(run.cases.map(({ id }) => [id, { durations: [200, 200, 200], seen: 3 }])),
+  };
+  const slow = { ...run, cases: run.cases.map((record) => ({ ...record, durationMs: 15_400 })) };
+  const assessment = assessRun(slow, history);
+
+  assert.deepEqual(
+    {
+      distinct: run.cases.map(({ distinct }) => distinct),
+      counts: assessment.counts,
+      verdict: assessment.verdict,
+    },
+    {
+      distinct: [false],
+      counts: { flagged: 0, within: 0, unmeasured: 0, unknown: 0, ambiguous: 1 },
+      verdict: "incomplete",
+    },
+  );
+});
+
 test("node --test gives a test that a helper module registers to the test file that ran it", (t) => {
   const space = workspace(t);
   const { result, run } = nodeTest(space, {
@@ -749,14 +769,8 @@ group("helper group", () => { test("inside", () => {}); });
     {
       status: 0,
       ids: [
-        caseDigest("node", file, [
-          ["outer", 0, 1],
-          ["via helper", 0, 1],
-        ]),
-        caseDigest("node", file, [
-          ["helper group", 0, 1],
-          ["inside", 0, 1],
-        ]),
+        caseDigest("node", file, ["outer", "via helper"]),
+        caseDigest("node", file, ["helper group", "inside"]),
       ].toSorted(),
       files: [fileDigest(file)],
       end: {

@@ -40,6 +40,9 @@ export interface CaseRecord {
   readonly clock: CaseClock;
   readonly retried: boolean;
   readonly repeated: boolean;
+  // False when another test or suite in the file has the same names, skipped ones included, or the
+  // runner ended the file before it could tell.
+  readonly distinct: boolean;
 }
 
 export interface EndRecord {
@@ -58,15 +61,10 @@ const digest = (parts: ReadonlyArray<string | number>) =>
 
 export const repoPath = (file: string) => NodePath.relative(REPO_ROOT, file).replaceAll("\\", "/");
 export const fileDigest = (file: string) => digest([file]);
-// A case is named by each suite around it and its own name, each with its place among the tests
-// and suites of that name beside it and how many of them there are, skipped ones included: one of
-// them registered or dropped gives all of them new identities, never another's history. Levels stay
-// apart: a suite `X > Y` holding `Z` is not `X` holding `Y > Z`.
-export const caseDigest = (
-  project: string,
-  file: string,
-  lineage: ReadonlyArray<readonly [name: string, place: number, namesakes: number]>,
-) => digest([project, file, ...lineage.flat()]);
+// A case is named by each suite around it and its own name. Levels stay apart: a suite `X > Y`
+// holding `Z` is not `X` holding `Y > Z`.
+export const caseDigest = (project: string, file: string, names: ReadonlyArray<string>) =>
+  digest([project, file, ...names]);
 // A test run is named by its runner and the folder it ran from, so a job can list the runs it
 // expects and a report from elsewhere cannot take the place of one that never came.
 export const runScope = (runner: Runner, folder: string) =>
@@ -144,7 +142,7 @@ const count = (value: unknown) => Number.isSafeInteger(value) && (value as numbe
 const time = (value: unknown) => typeof value === "number" && Number.isFinite(value);
 
 function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
-  const { id, file, state, startTime, durationMs, clock, retried, repeated } = value;
+  const { id, file, state, startTime, durationMs, clock, retried, repeated, distinct } = value;
   if (
     typeof id !== "string" ||
     !DIGEST.test(id) ||
@@ -153,7 +151,8 @@ function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
     (state !== "passed" && state !== "failed") ||
     (clock !== "exact" && clock !== "approximate") ||
     typeof retried !== "boolean" ||
-    typeof repeated !== "boolean"
+    typeof repeated !== "boolean" ||
+    typeof distinct !== "boolean"
   ) {
     return undefined;
   }
@@ -168,6 +167,7 @@ function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
     clock,
     retried,
     repeated,
+    distinct,
   };
 }
 
@@ -390,8 +390,8 @@ export function assessTimings(
 ) {
   const reasons: string[] = [];
   // Only a fully reconciled run can extend the history: every job reported each of its test runs
-  // complete, and every case has its own identity and a valid start and duration. A run can still
-  // extend it without being clean, by measuring cases with no median yet or with no job start.
+  // complete, and every case has a valid start and duration. A run can still extend it without being
+  // clean, by measuring cases with no median yet, with no job start or with no identity of their own.
   let covered = true;
   const uncovered = (reason: string) => {
     covered = false;
@@ -443,7 +443,7 @@ export function assessTimings(
         // A case cannot start before its job, so such a start is no time on the job's clock.
         const beforeJob = jobStart !== undefined && record.startTime < jobStart;
         const result =
-          (seen.get(record.id) ?? 0) > 1
+          !record.distinct || (seen.get(record.id) ?? 0) > 1
             ? { status: "ambiguous" as const }
             : beforeJob
               ? { status: "unknown" as const }
@@ -486,7 +486,9 @@ export function assessTimings(
   if (failedWithin) reasons.push(`${failedWithin} first attempts failed within their median`);
   if (counts.unknown)
     uncovered(`${counts.unknown} first attempts without a valid start or duration`);
-  if (counts.ambiguous) uncovered(`${counts.ambiguous} cases share an identity`);
+  if (counts.ambiguous) {
+    reasons.push(`${counts.ambiguous} first attempts without an identity of their own`);
+  }
   const verdict: Verdict = counts.flagged ? "stall" : reasons.length ? "incomplete" : "clean";
   return {
     verdict,
@@ -506,7 +508,8 @@ export type TimingAssessment = ReturnType<typeof assessTimings>;
 
 // A stall stays out of its case's history, where it would move a short median toward the next
 // stall; a case that stays slow adds nothing, so its history expires and its new times form one.
-// Durations are kept as measured, since a rounded median moves the 15 s boundary.
+// Either of two cases of one name may be the one the history timed, so it goes. Durations are kept
+// as measured, since a rounded median moves the 15 s boundary.
 export function updateHistory(
   history: CaseHistory,
   { covered, cases }: Pick<TimingAssessment, "covered" | "cases">,
@@ -515,7 +518,9 @@ export function updateHistory(
   const runs = history.runs + 1;
   const next = new Map(history.cases);
   for (const { record, status } of cases) {
-    if (status === "flagged" || record.state !== "passed" || !observed(record)) continue;
+    if (status === "ambiguous") next.delete(record.id);
+    if (status !== "within" && status !== "unmeasured") continue;
+    if (record.state !== "passed" || !observed(record)) continue;
     const previous = next.get(record.id)?.durations ?? [];
     next.set(record.id, {
       durations: [...previous, record.durationMs].slice(-HISTORY_SIZE),
@@ -563,7 +568,7 @@ export function formatAssessment(
     `| Within 15 s of their own median | ${counts.within} |`,
     `| No median yet | ${counts.unmeasured} |`,
     `| No valid start or duration | ${counts.unknown} |`,
-    `| Same identity recorded twice | ${counts.ambiguous} |`,
+    `| Without an identity of their own | ${counts.ambiguous} |`,
     "",
     `Test runs: ${runs.complete} of ${runs.reported} complete. Job minutes: ${exactMinutes} exact, ${cases.length - exactMinutes} approximate or missing. Cases are named by digest: \`node .github/scripts/windows-case-timings.cjs locate <file digest>\` finds the file.`,
   ];

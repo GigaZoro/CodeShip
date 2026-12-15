@@ -2099,7 +2099,7 @@ layer("GitLabPullRequestCli.layer", (it) => {
     },
     { answer: JSON.stringify({ errors: [{ message: "Field unknown" }] }), expected: false },
   ])(
-    "reads merge and label permissions without reading the trigger jobs or fork settings",
+    "reads merge and label permissions without reading the trigger jobs or fork settings (permitted: $expected)",
     ({ answer, expected }) =>
       Effect.gen(function* () {
         mockedExecute.mockImplementation(({ args }) =>
@@ -2260,23 +2260,25 @@ layer("GitLabPullRequestCli.layer", (it) => {
   it.effect.each([
     { answer: sourceBranchJson({}), expected: true },
     { answer: "not json", expected: false },
-  ])("asks GitLab whether a merged merge request's branch can be deleted", ({ answer, expected }) =>
-    Effect.gen(function* () {
-      mockedExecute
-        .mockReturnValueOnce(Effect.succeed(output(mergeRequestJson({ state: "merged" }))))
-        .mockReturnValueOnce(Effect.succeed(labelPermission))
-        .mockReturnValueOnce(Effect.succeed(output(answer)));
-      const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
+  ])(
+    "asks GitLab whether a merged merge request's branch can be deleted (deletable: $expected)",
+    ({ answer, expected }) =>
+      Effect.gen(function* () {
+        mockedExecute
+          .mockReturnValueOnce(Effect.succeed(output(mergeRequestJson({ state: "merged" }))))
+          .mockReturnValueOnce(Effect.succeed(labelPermission))
+          .mockReturnValueOnce(Effect.succeed(output(answer)));
+        const cli = yield* GitLabPullRequestCli.GitLabPullRequestCli;
 
-      const detail = yield* cli.getMergeRequestDetail({
-        cwd: "/w",
-        repository: "acme/web",
-        number: 7,
-      });
+        const detail = yield* cli.getMergeRequestDetail({
+          cwd: "/w",
+          repository: "acme/web",
+          number: 7,
+        });
 
-      expect(detail.viewerCanDeleteBranch).toBe(expected);
-      expect(argsOfCall(2)).toContain("graphql");
-    }),
+        expect(detail.viewerCanDeleteBranch).toBe(expected);
+        expect(argsOfCall(2)).toContain("graphql");
+      }),
   );
 
   it.effect("deletes the source branch in the source project once its head is the merged one", () =>

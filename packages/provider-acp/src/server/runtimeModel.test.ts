@@ -1911,7 +1911,7 @@ describe("extractMcpToolCallIdentity", () => {
   it.each([
     { _meta: { claudeCode: { toolName: "mcp__weather__get_weather" } } },
     { _meta: { toolName: "mcp::weather::get_weather", serverId: "weather" } },
-  ])("recovers external MCP identity from provider metadata", (metadata) => {
+  ])("recovers external MCP identity from provider metadata (row %#)", (metadata) => {
     const toolCall = toolCallFromUpdate({
       sessionUpdate: "tool_call",
       toolCallId: "weather-call",

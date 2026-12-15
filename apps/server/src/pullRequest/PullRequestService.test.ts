@@ -1023,7 +1023,7 @@ it.effect.each([
     remoteUrl: "http://forge.example:3000/team/repo.git",
   },
 ])(
-  "identifies every worktree behind an unavailable refined Forgejo authority",
+  "identifies every worktree behind an unavailable refined Forgejo authority ($provider)",
   ({ provider, host, remoteUrl }) =>
     Effect.gen(function* () {
       const service = yield* makeService({

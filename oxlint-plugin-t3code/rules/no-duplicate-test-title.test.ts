@@ -128,14 +128,103 @@ describe("t3code/no-duplicate-test-title", () => {
   );
 
   rule.valid(
-    "ignores dynamic titles and .each cases",
+    "ignores dynamic titles and .each titles that name each row",
     `
-      import { it } from "@effect/vitest";
+      import { describe, it } from "@effect/vitest";
+      import * as Effect from "effect/Effect";
 
       it(\`handles \${1}\`, () => {});
       it(\`handles \${2}\`, () => {});
+      it.each([1, 2])("same %s", () => {});
+      it.each([3, 4])("same %s", () => {});
+      it.effect.each([{ name: "a" }])("named $name", () => Effect.void);
+      describe.for([1, 2])("row %#", () => {});
+      it.each([1])("100%% of %i", () => {});
+    `,
+  );
+
+  rule.invalid(
+    "reports an .each title every row shares",
+    `
+      import { it } from "vitest";
+
       it.each([1, 2])("same", () => {});
-      it.each([3, 4])("same", () => {});
+    `,
+  );
+
+  rule.invalid(
+    "reports an it.effect.each, a describe.for and a conditional .each title every row shares",
+    `
+      import { describe, it } from "@effect/vitest";
+      import * as Effect from "effect/Effect";
+
+      it.effect.each([1, 2])("same", () => Effect.void);
+      describe.for([1, 2])("rows", () => {});
+      it.skipIf(false).each([1, 2])("all 100%%", () => {});
+    `,
+    (output) => {
+      assert.equal(output.match(/no-duplicate-test-title/g)?.length, 3);
+    },
+  );
+
+  rule.invalid(
+    "reports one test name under two suites of one name",
+    `
+      import { describe, it } from "vitest";
+
+      describe("same", () => {
+        it("runs", () => {});
+      });
+      describe("same", () => {
+        it("runs", () => {});
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports a test named like a suite beside it, whichever comes first",
+    `
+      import { describe, it } from "vitest";
+
+      describe("first", () => {
+        it("runs", () => {});
+      });
+      it("first", () => {});
+      it("second", () => {});
+      describe("second", () => {});
+    `,
+    (output) => {
+      assert.equal(output.match(/no-duplicate-test-title/g)?.length, 2);
+    },
+  );
+
+  rule.valid(
+    "allows one test name in suites a condition or a row names",
+    `
+      import { describe, it } from "vitest";
+
+      describe.skipIf(false)("a", () => {
+        it("runs", () => {});
+      });
+      describe.skipIf(false)("b", () => {
+        it("runs", () => {});
+      });
+      describe.each([1, 2])("row %s", () => {
+        it("runs", () => {});
+      });
+      it("runs", () => {});
+    `,
+  );
+
+  rule.invalid(
+    "reports a title repeated in a suite a condition opens",
+    `
+      import { describe, it } from "vitest";
+
+      describe.runIf(true)("a", () => {
+        it("runs", () => {});
+        it.skipIf(false)("runs", () => {});
+      });
     `,
   );
 

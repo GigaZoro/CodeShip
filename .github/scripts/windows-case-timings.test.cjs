@@ -32,6 +32,7 @@ const attempt = (n, durationMs, extra = {}) => ({
   clock: "exact",
   retried: false,
   repeated: false,
+  distinct: true,
   ...extra,
 });
 
@@ -608,7 +609,47 @@ test("a stalled first attempt stays out of its case's history, so the next stall
   );
 });
 
-test("missing jobs, missing runs, unrecorded cases and shared identities keep a run from qualifying or adding to the history", (t) => {
+test("cases named alike are never compared and drop their history, so neither inherits a median once the other is gone", () => {
+  // Case 1 alone had a 200 ms median. Then a slow case of its name joined it, and later the first
+  // was removed, leaving the newcomer alone under that name.
+  const history = parseHistory(
+    JSON.stringify({
+      version: 1,
+      runs: 5,
+      cases: {
+        [id(1)]: { durations: [200, 200, 200], seen: 5 },
+        [id(2)]: { durations: [20, 20, 20], seen: 5 },
+      },
+    }),
+  );
+  const alike = { distinct: false };
+  const together = assessWeb(history, [
+    attempt(1, 150, alike),
+    attempt(1, 20_000, alike),
+    attempt(2, 20),
+  ]);
+  const after = updateHistory(history, together);
+  const alone = assessWeb(after ?? history, [attempt(1, 20_000), attempt(2, 20)]);
+
+  assert.deepEqual(
+    {
+      together: [together.verdict, together.reasons, together.counts],
+      kept: [after?.cases.has(id(1)), after?.cases.get(id(2))?.durations],
+      alone: [alone.verdict, alone.counts],
+    },
+    {
+      together: [
+        "incomplete",
+        ["2 first attempts without an identity of their own"],
+        { flagged: 0, within: 1, unmeasured: 0, unknown: 0, ambiguous: 2 },
+      ],
+      kept: [false, [20, 20, 20, 20]],
+      alone: ["incomplete", { flagged: 0, within: 1, unmeasured: 1, unknown: 0, ambiguous: 0 }],
+    },
+  );
+});
+
+test("missing jobs, missing runs and unrecorded cases keep a run from qualifying or adding to the history, and shared identities from qualifying", (t) => {
   const space = workspace(t);
   const artifacts = artifactsOf(space, [
     {
@@ -630,7 +671,7 @@ test("missing jobs, missing runs, unrecorded cases and shared identities keep a 
     },
     {
       notice: [
-        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 4 first attempts compared with their own median, 2 of 3 test runs complete (3 of 4 jobs reported timings; Server 1: 1 of 2 test runs reported; Web: 2 of 3 executed cases recorded; 2 first attempts without a median yet; 2 cases share an identity)",
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 4 first attempts compared with their own median, 2 of 3 test runs complete (3 of 4 jobs reported timings; Server 1: 1 of 2 test runs reported; Web: 2 of 3 executed cases recorded; 2 first attempts without a median yet; 2 first attempts without an identity of their own)",
       ],
       history: false,
       output: false,
@@ -652,11 +693,6 @@ for (const [name, last, reasons] of [
     "a test run that did not record every case it executed",
     { cases: [attempt(4, 20)], end: { executed: 2, missing: 1 } },
     "4 of 4 first attempts compared with their own median, 3 of 4 test runs complete (Other packages: 1 executed cases were not recorded; 1 of 2 executed cases recorded)",
-  ],
-  [
-    "a case recorded under another case's identity",
-    { cases: [attempt(2, 10)] },
-    "2 of 4 first attempts compared with their own median, 4 of 4 test runs complete (2 cases share an identity)",
   ],
   [
     "a case without its start",

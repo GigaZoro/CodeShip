@@ -200,7 +200,7 @@ describe("normalizeDesktopUpdateReleaseNotes", () => {
   it.each([
     "**v1.2.4** · 3 changes from 2 contributors\n- **One-time tasks.** Pick a date.\n\n### Plus 2 more bug fixes and performance improvements.",
     "<p><strong>v1.2.4</strong> · 3 changes from 2 contributors</p><ul><li><strong>One-time tasks.</strong> Pick a date.</li></ul><h3>Plus 2 more bug fixes and performance improvements.</h3>",
-  ])("keeps highlight labels and the remaining change count from the feed", (summary) => {
+  ])("keeps highlight labels and the remaining change count from the feed (row %#)", (summary) => {
     const { releaseNotes } = normalizeDesktopUpdateReleaseNotes(
       summary + "\n<details><summary>Full changelog</summary>raw list</details>",
       "1.2.4",

@@ -166,14 +166,16 @@ attempt took more than 15 s over its median, `clean` only when every job reporte
 complete record of every case and every first attempt passed within its own median, `incomplete`
 otherwise. A failed first attempt may have timed a hook that failed before the test's body ran, so
 it can show a stall but never a clean run; an expected failure (`test.fails`, `expectFailure`)
-passes on such a hook too, so its time is never compared. A case is known by its file, the names of
-its suites and its own, and at each level its place among the tests and suites of that name beside
-it and how many there are, skipped ones included. A renamed test starts a new history, as do all
-tests of one name when a test or suite of that name is added beside them or removed; two different
+passes on such a hook too, so its time is never compared. A case is known by its file and the names
+of its suites and its own. One whose names another test or suite in its file shares, skipped ones
+included, or whose file node --test ended without its summary, has no identity of its own: its time
+is never compared, its history is dropped, and its run cannot read clean. The
+`t3code/no-duplicate-test-title` lint rule refuses such a test, and an `.each` title without a
+placeholder, which gives every row one name. A renamed test starts a new history; two different
 tests that one name stands for in different runs share one. Only a run in which every job recorded
-first attempts and reported each of its test runs complete, with every case under its own identity
-and every first attempt timed within its job, adds to the history, which the Actions cache keeps:
-each passed first attempt that was no stall. That is how a case with no median yet gets one; a case
+first attempts and reported each of its test runs complete, with every first attempt timed within
+its job, adds to the history, which the Actions cache keeps: each passed first attempt that was no
+stall and has an identity of its own. That is how a case with no median yet gets one; a case
 that stays more than 15 s over its median adds nothing, so its median expires after 30 such runs
 and its new times form another. Summaries name cases and files by digest;
 `node .github/scripts/windows-case-timings.cjs locate <file digest>` prints the file.

@@ -370,7 +370,7 @@ describe("UsageResetRedeemer", () => {
 
   it.effect.each([{ availability: "unavailable" }, { billingKind: "payPerUse" }] satisfies Array<
     Partial<ServerProvider>
-  >)("skips accounts unavailable for plan reset redemption", (overrides) =>
+  >)("skips accounts unavailable for plan reset redemption: %j", (overrides) =>
     Effect.gen(function* () {
       const { claims, sweeps, layer } = yield* harness({
         provider: account("claudeAgent", 100, overrides),

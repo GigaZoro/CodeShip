@@ -114,6 +114,7 @@ describe("the Vitest case timing reporter", () => {
       ranFrom: run.scope === runScope("vitest", repoPath(folder)),
       cases: run.cases.map(({ state, retried, clock }) => ({ state, retried, clock })),
       distinct: new Set(run.cases.map(({ id }) => id)).size,
+      alike: run.cases.filter(({ distinct }) => !distinct).length,
       end: run.end,
       problems: runProblems(run),
       leaks: ["SECRET", "same name", "a.test.js", "skipped"].filter((raw) => text.includes(raw)),
@@ -130,7 +131,8 @@ describe("the Vitest case timing reporter", () => {
         { state: "failed", retried: true, clock: "exact" },
         { state: "passed", retried: false, clock: "exact" },
       ],
-      distinct: 5,
+      distinct: 4,
+      alike: 2,
       end: {
         files: 2,
         executed: 5,
@@ -372,7 +374,7 @@ test("skips its retry", (context) => {
     });
   });
 
-  it("gives each case or suite named like another beside it a new identity when one of them is registered or dropped, and keeps it when one is skipped", () => {
+  it("gives no identity of its own to a case whose names another case or suite in its file shares, skipped ones included, and keeps no history for it", () => {
     const base = `test("sync", () => {});
 describe("group", () => { test("inner", () => {}); });
 test("unique", () => {});
@@ -380,7 +382,7 @@ test("unique", () => {});
     const run = fixtureFolder({ "names.test.js": base });
     const first = run();
     const single = readCaseRun(first.text);
-    // A platform or a flag can register or skip a case with the name of another before it.
+    // A platform or a flag can register or skip a case with the names of another.
     const runWith = (extra: string) => {
       NodeFS.writeFileSync(NodePath.join(first.folder, "names.test.js"), extra + base);
       return run().text;
@@ -388,47 +390,36 @@ test("unique", () => {});
     const doubledText = runWith(
       'test("sync", () => {});\ndescribe("group", () => { test("inner", () => {}); });\n',
     );
-    const doubled = readCaseRun(doubledText);
     const skipped = readCaseRun(
       runWith(
         'test.skip("sync", () => {});\ndescribe.skip("group", () => { test("inner", () => {}); });\n',
       ),
     );
-    const outcome = (each: CaseRun, earlier: CaseRun) => {
-      const history = mediansFor(earlier);
-      const assessment = assessWeb(each, history);
-      return {
-        distinct: new Set(each.cases.map(({ id }) => id)).size,
-        counts: assessment.counts,
-        verdict: assessment.verdict,
-        extends: updateHistory(history, assessment) !== undefined,
-      };
-    };
+    const history = mediansFor(single);
+    const together = assessWeb(readCaseRun(doubledText), history);
+    const after = updateHistory(history, together) ?? history;
+    const outcome = ({ counts, verdict }: ReturnType<typeof assessWeb>) => ({ counts, verdict });
 
     expect({
-      doubledAfterSingle: outcome(doubled, single),
-      skippedAfterSingle: outcome(skipped, single),
-      skippedAfterDoubled: outcome(skipped, doubled),
+      doubled: outcome(together),
+      kept: single.cases.filter(({ id }) => after.cases.has(id)).length,
+      singleAgain: outcome(assessWeb(single, after)),
+      skipped: outcome(assessWeb(skipped, history)),
       leaks: ["sync", "group", "inner"].filter((raw) => doubledText.includes(raw)),
     }).toEqual({
-      // Only the case whose name nothing beside it shares keeps its median.
-      doubledAfterSingle: {
-        distinct: 5,
-        counts: { flagged: 0, within: 1, unmeasured: 4, unknown: 0, ambiguous: 0 },
+      doubled: {
+        counts: { flagged: 0, within: 1, unmeasured: 0, unknown: 0, ambiguous: 4 },
         verdict: "incomplete",
-        extends: true,
       },
-      skippedAfterSingle: {
-        distinct: 3,
+      // Only the case whose names nothing else shares keeps its median; the others start new ones.
+      kept: 1,
+      singleAgain: {
         counts: { flagged: 0, within: 1, unmeasured: 2, unknown: 0, ambiguous: 0 },
         verdict: "incomplete",
-        extends: true,
       },
-      skippedAfterDoubled: {
-        distinct: 3,
-        counts: { flagged: 0, within: 3, unmeasured: 0, unknown: 0, ambiguous: 0 },
-        verdict: "clean",
-        extends: true,
+      skipped: {
+        counts: { flagged: 0, within: 1, unmeasured: 0, unknown: 0, ambiguous: 2 },
+        verdict: "incomplete",
       },
       leaks: [],
     });

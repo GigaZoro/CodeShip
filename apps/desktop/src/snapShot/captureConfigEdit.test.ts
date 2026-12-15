@@ -106,7 +106,7 @@ describe("Hyprland capture config edits", () => {
     "return {}",
     "local M = {}\n  return M",
     '--[[\nhl.bind("CTRL + SHIFT + 2", hl.dsp.global("com.t3tools.T3Code:capture-window"))\n]]',
-  ])("does not guess how to edit complex Lua", (source) => {
+  ])("does not guess how to edit complex Lua (row %#)", (source) => {
     expect(() => editCaptureConfig(source, "hyprland-lua", app, "install")).toThrow("manual edit");
   });
   it("edits Lua that returns early inside a function", () => {

@@ -46,16 +46,19 @@ describe("filesystem read access", () => {
   it.each([
     { authenticated: true, scopes: [AuthOrchestrationReadScope], auth: SPLIT_SCOPES_SERVER },
     { authenticated: false, scopes: [AuthFilesystemReadScope], auth: SPLIT_SCOPES_SERVER },
-  ] as const)("does not infer file access from an ungranted session", (session) => {
-    expect(
-      resolveFilesystemReadAccess({
-        isCatalogReady: true,
-        connection: { phase: "connected", error: null },
-        session,
-        sessionError: null,
-      }),
-    ).toEqual({ canReadFiles: false, isPending: false, error: null });
-  });
+  ] as const)(
+    "does not infer file access from an ungranted session (authenticated: $authenticated)",
+    (session) => {
+      expect(
+        resolveFilesystemReadAccess({
+          isCatalogReady: true,
+          connection: { phase: "connected", error: null },
+          session,
+          sessionError: null,
+        }),
+      ).toEqual({ canReadFiles: false, isPending: false, error: null });
+    },
+  );
 
   it("falls back to the orchestration grant on a server that predates filesystem:read", () => {
     expect(

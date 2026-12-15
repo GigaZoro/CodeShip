@@ -1246,7 +1246,7 @@ describe("decodeMergeRequestGraphqlListJson", () => {
   });
 
   it.each(["", " "])(
-    "keeps a blank GraphQL avatarUrl as null, not the merge request page",
+    "keeps a blank GraphQL avatarUrl %j as null, not the merge request page",
     (avatarUrl) => {
       const page = expectSuccess(
         decodeMergeRequestGraphqlListJson(

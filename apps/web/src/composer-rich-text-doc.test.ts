@@ -239,7 +239,7 @@ describe("literal editor answers", () => {
     "  - [X] done\n\n**keep** €my-skill @README.md  \n",
     "line one\r\nline two\r\n",
     `- [X] done\n${"  detail €my-skill @README.md\n".repeat(100)}`,
-  ])("preserves the complete answer through selection and serialization", (value) => {
+  ])("preserves the complete answer through selection and serialization (row %#)", (value) => {
     const doc = makeDoc(value);
     doc.check();
     const serialized = serializeEditorDoc(doc);

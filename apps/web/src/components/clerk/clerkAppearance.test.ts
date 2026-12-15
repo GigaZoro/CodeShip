@@ -51,24 +51,27 @@ const builtInThemeModes = [
 );
 
 describe("clerkAppearance", () => {
-  it.each(builtInThemeModes)("keeps Clerk text readable across a built-in palette", (colors) => {
-    expect(clerkAppearance.variables).toMatchObject({
-      colorForeground: "var(--contrast-foreground)",
-      colorBackground: "var(--card)",
-      colorMutedForeground: "var(--contrast-muted-foreground)",
-      colorMuted: "color-mix(in srgb, var(--card) 98%, var(--contrast-foreground))",
-      colorInputForeground: "var(--contrast-foreground)",
-      colorInput: "var(--secondary)",
-      colorPrimary: "var(--update-foreground)",
-      colorPrimaryForeground: "var(--card)",
-    });
-    const mutedSurface = mixThemeColors(colors.surface, colors.text, 0.98);
+  it.each(builtInThemeModes)(
+    "keeps Clerk text readable across a built-in palette (row %#)",
+    (colors) => {
+      expect(clerkAppearance.variables).toMatchObject({
+        colorForeground: "var(--contrast-foreground)",
+        colorBackground: "var(--card)",
+        colorMutedForeground: "var(--contrast-muted-foreground)",
+        colorMuted: "color-mix(in srgb, var(--card) 98%, var(--contrast-foreground))",
+        colorInputForeground: "var(--contrast-foreground)",
+        colorInput: "var(--secondary)",
+        colorPrimary: "var(--update-foreground)",
+        colorPrimaryForeground: "var(--card)",
+      });
+      const mutedSurface = mixThemeColors(colors.surface, colors.text, 0.98);
 
-    expect(contrastRatio(colors.text, colors.surface)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(colors.mutedForeground, mutedSurface)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(colors.text, colors.secondary)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(colors.updateForeground, colors.surface)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(colors.errorForeground, colors.surface)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(colors.warningForeground, colors.surface)).toBeGreaterThanOrEqual(4.5);
-  });
+      expect(contrastRatio(colors.text, colors.surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(colors.mutedForeground, mutedSurface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(colors.text, colors.secondary)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(colors.updateForeground, colors.surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(colors.errorForeground, colors.surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(colors.warningForeground, colors.surface)).toBeGreaterThanOrEqual(4.5);
+    },
+  );
 });

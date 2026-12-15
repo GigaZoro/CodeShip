@@ -539,7 +539,7 @@ describe("applyUsageLimitsUpdate", () => {
   });
 
   it.each([{ model: "a" }, { scope: { models: ["a", "c"] as const } }])(
-    "limits newly exhausted models under an earlier account permission",
+    "limits newly exhausted models under an earlier account permission: %j",
     (membership) => {
       const pool = { ...weekly, id: "shared", ...membership };
       const initial = {
