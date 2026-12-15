@@ -28,6 +28,7 @@ import {
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
 import { matchesSavedCaches } from "../workspace/setupCacheBackup.ts";
+import { verifyCopies, verifySavedPair, type SavedCopy } from "../workspace/worktreeBackup.ts";
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
 import type { ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
@@ -218,6 +219,7 @@ const verifyBackupPair = async (
   savedRoot: string,
   checkoutRelative: string,
   savedRelative: string,
+  copy: SavedCopy | undefined,
 ) => {
   if (NodePath.relative(await NodeFSP.realpath(savedRoot), savedRoot) !== "")
     throw new Error("Saved backup root changed during removal");
@@ -238,22 +240,7 @@ const verifyBackupPair = async (
   const backupParent = NodePath.dirname(backup);
   if (NodePath.relative(backupParent, await NodeFSP.realpath(backupParent)) !== "")
     throw new Error("Saved backup directory changed during removal");
-  const [original, copy] = await Promise.all([
-    NodeFSP.lstat(source, { bigint: true }),
-    NodeFSP.lstat(backup, { bigint: true }),
-  ]);
-  if (
-    !(
-      (original.isFile() && copy.isFile()) ||
-      (original.isSymbolicLink() && copy.isSymbolicLink())
-    ) ||
-    original.ino === 0n ||
-    original.ino !== copy.ino ||
-    original.dev !== copy.dev ||
-    original.nlink < 2n ||
-    copy.nlink < 2n
-  )
-    throw new Error(`Saved file backup link is missing or changed: ${checkoutRelative}`);
+  await verifySavedPair(source, backup, copy);
 };
 
 const collectSavedFiles = async (
@@ -262,6 +249,7 @@ const collectSavedFiles = async (
   stageRoot: string,
   signal: AbortSignal,
   savedOnly: ReadonlySet<string>,
+  copies: ReadonlyMap<string, SavedCopy>,
 ): Promise<string[]> => {
   if (NodePath.relative(await NodeFSP.realpath(savedRoot), savedRoot) !== "")
     throw new Error("Saved backup root is not a canonical directory");
@@ -281,12 +269,11 @@ const collectSavedFiles = async (
       const relative = parent ? parent + "/" + name : name;
       const stat = await NodeFSP.lstat(target, { bigint: true });
       if (stat.isDirectory()) {
-        // A verified, expired cache has no source left to unlink. Every live
-        // saved file still needs a matching hard link, including on resume.
+        // A verified, expired cache has no source left to unlink.
         if (savedOnly.has(relative)) continue;
         await visit(target, relative, depth + 1);
       } else if (stat.isFile() || stat.isSymbolicLink()) {
-        await verifyBackupPair(checkoutRoot, savedRoot, relative, relative);
+        await verifyBackupPair(checkoutRoot, savedRoot, relative, relative, copies.get(relative));
         saved.push(relative);
       } else {
         throw new Error(`Unsupported entry in saved backup: ${relative}`);
@@ -370,7 +357,7 @@ const listRemovalEntries = async (
   device: bigint,
   signal: AbortSignal,
   ignored: ReadonlySet<string>,
-  captureHardlinks: boolean,
+  captureHardlinks: boolean | ReadonlySet<string>,
   approved?: RemovalPlan,
 ): Promise<RemovalEntry[]> => {
   const entries: RemovalEntry[] = [];
@@ -388,7 +375,9 @@ const listRemovalEntries = async (
       const expected = approved && Object.getOwnPropertyDescriptor(approved, relative)?.value;
       const hardlink = approved
         ? typeof expected === "string" && expected.startsWith("linked/")
-        : captureHardlinks && "capture";
+        : (typeof captureHardlinks === "boolean"
+            ? captureHardlinks
+            : captureHardlinks.has(relative)) && "capture";
       const info = await entryIdentity(target, device, hardlink, signal);
       if (approved && !matchesFilesystemIdentity(info.identity, expected))
         throw new Error(`Checkout entry changed during removal: ${relative}`);
@@ -521,6 +510,7 @@ interface PrepareLinkedWorktreeRemovalInput<A, E, R, VE = never> {
     | "branch"
     | "directoryIdentity"
     | "savedFiles"
+    | "savedCopiesV1"
     | "savedSetupExtras"
     | "savedSetupCaches"
   > & {
@@ -811,6 +801,9 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       Effect.mapError((error) => (error._tag === "GitCommandError" ? error : inspectError(error))),
     );
   const savedRoot = approved.savedFiles;
+  const copies = new Map<string, SavedCopy>();
+  for (const copy of approved.savedCopiesV1 ?? [])
+    for (const name of copy.names) copies.set(name, copy);
   const plan = resuming
     ? yield* inspect(() =>
         readRemovalPlan(planFile, approved.identity, setupReceiptHash, savedRoot !== undefined),
@@ -830,7 +823,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       device,
       signal,
       checkoutIgnored,
-      setupReceiptHash !== undefined,
+      setupReceiptHash !== undefined || new Set(copies.keys()),
       plan?.checkout,
     ),
   );
@@ -864,7 +857,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     ? plan?.saved
     : savedRoot !== undefined
       ? yield* inspect((signal) =>
-          collectSavedFiles(savedRoot, worktreePath, stage, signal, savedOnly),
+          collectSavedFiles(savedRoot, worktreePath, stage, signal, savedOnly, copies),
         )
       : undefined;
   const savedMap = new Map<string, string>(
@@ -930,6 +923,20 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       return yield* changed;
     if (input.verifyReleaseHistory) yield* input.verifyReleaseHistory;
     yield* verifyAdmin;
+    if (savedRoot && approved.savedCopiesV1) {
+      const live = new Set(entries.map((entry) => entry.relative));
+      yield* inspect((signal) =>
+        verifyCopies(
+          stage,
+          savedRoot,
+          approved.savedCopiesV1!,
+          signal,
+          (name) =>
+            live.has(name) ||
+            (!plan && ![...savedOnly].some((root) => name.startsWith(root + "/"))),
+        ),
+      );
+    }
     if (setupReceiptHash && admin) {
       // Recheck metadata whose contents are outside Node's timestamps and primary data stream.
       if (windowsSetupHost)
@@ -993,7 +1000,14 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
             : undefined;
         if (savedRoot !== undefined && savedRelative !== undefined) {
           yield* Effect.tryPromise({
-            try: () => verifyBackupPair(stage, savedRoot, entry.relative, savedRelative),
+            try: () =>
+              verifyBackupPair(
+                stage,
+                savedRoot,
+                entry.relative,
+                savedRelative,
+                copies.get(savedRelative),
+              ),
             catch: () => changed,
           });
         }

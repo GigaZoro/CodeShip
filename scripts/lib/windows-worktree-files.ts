@@ -79,12 +79,12 @@ public static class WorktreeFiles {
     if (!ok) throw new Refusal(check, code);
   }
 
-  public static string Check(string root, string[] links, string[] modules, bool privateStage, string[] targets) {
+  public static string Check(string root, string[] links, string[] modules, bool privateStage, string[] targets, bool noWriters) {
     try {
       var drive = new DriveInfo(Path.GetPathRoot(root));
       Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
       using (var user = WindowsIdentity.GetCurrent()) {
-        var scan = new Scan(links, modules, privateStage, targets, user);
+        var scan = new Scan(links, modules, privateStage, targets, user, noWriters);
         try { scan.Root(root); }
         finally { Marshal.FreeHGlobal(scan.Status); }
       }
@@ -99,14 +99,15 @@ public static class WorktreeFiles {
   sealed class Scan {
     readonly HashSet<string> Links, Modules;
     readonly HashSet<string> Targets, Ancestors;
-    readonly bool PrivateStage;
+    readonly bool PrivateStage, NoWriters;
     readonly SecurityIdentifier Owner;
     readonly IntPtr Token;
     readonly byte[] Buffer = new byte[65536];
     public readonly IntPtr Status = Marshal.AllocHGlobal(2 * IntPtr.Size);
     int Count;
 
-    public Scan(string[] links, string[] modules, bool privateStage, string[] targets, WindowsIdentity user) {
+    public Scan(string[] links, string[] modules, bool privateStage, string[] targets, WindowsIdentity user, bool noWriters) {
+      NoWriters = noWriters;
       Links = new HashSet<string>(links, StringComparer.Ordinal);
       Modules = new HashSet<string>(modules, StringComparer.Ordinal);
       PrivateStage = privateStage;
@@ -122,8 +123,8 @@ public static class WorktreeFiles {
       Token = user.Token;
     }
 
-    SafeFileHandle Open(string path, uint access) {
-      var handle = CreateFileW(path, access, ShareReadWrite, IntPtr.Zero, OpenExisting,
+    SafeFileHandle Open(string path, uint access, bool readOnly = false) {
+      var handle = CreateFileW(path, readOnly ? access | 1u : access, readOnly ? 1u : ShareReadWrite, IntPtr.Zero, OpenExisting,
         BackupSemanticsAndOpenReparse, IntPtr.Zero);
       if (handle.IsInvalid) {
         int error = Marshal.GetLastWin32Error();
@@ -193,7 +194,7 @@ public static class WorktreeFiles {
 
     void Entry(string path, string relative, bool insideModules, bool selected, int depth, RawSecurityDescriptor parent) {
       Require(depth < 128 && ++Count <= 2000000, "inspection-limit");
-      using (var handle = Open(path, ReadControl | ReadAttributes | ReadEa)) {
+      using (var handle = Open(path, ReadControl | ReadAttributes | ReadEa, NoWriters && Targets.Contains(relative))) {
         uint tag;
         uint attrs = ReadAttributesAndTag(handle, out tag);
         bool directory = (attrs & Directory) != 0, reparse = (attrs & Reparse) != 0;
@@ -253,7 +254,7 @@ public static class WorktreeFiles {
 [Console]::Out.Flush()
 $inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$inputData.targets) }
-[Console]::Write([WorktreeFiles]::Check($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, $inputData.privateStage, $targets))
+[Console]::Write([WorktreeFiles]::Check($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, $inputData.privateStage, $targets, $inputData.noWriters))
 } catch {
   [Console]::Write('powershell-bootstrap')
 }
@@ -276,6 +277,7 @@ export const checkWindowsWorktreeFiles = (
     modules?: readonly string[];
     privateStage?: boolean;
     targets?: readonly string[];
+    noWriters?: boolean;
     scanTimeoutMs?: number;
     signal?: AbortSignal;
   } = {},
@@ -314,7 +316,14 @@ export const checkWindowsWorktreeFiles = (
     );
     const { links = [], modules = [], privateStage = false, targets } = options;
     // PowerShell 5.1 can read redirected stdin in the console codepage.
-    const payload = JSON.stringify({ root, links, modules, privateStage, targets }).replace(
+    const payload = JSON.stringify({
+      root,
+      links,
+      modules,
+      privateStage,
+      targets,
+      noWriters: options.noWriters,
+    }).replace(
       /[^\x20-\x7e]/g,
       (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
     );

@@ -26,6 +26,9 @@ import {
 import type { TerminalMetadataStreamEvent, TerminalSummary } from "@t3tools/contracts/terminal";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Exercises the real setup script in a linked Git checkout.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Only ext4 fixtures exercise its real link ceiling.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Link identity requires native lstat, including dangling links.
 import * as NodeFSP from "node:fs/promises";
@@ -52,7 +55,7 @@ import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Sqlite from "./persistence/Sqlite.ts";
 import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointService.ts";
-import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { compactLegacyIdsInJson } from "@t3tools/provider-core/server/compactId";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -61,6 +64,7 @@ import * as ServerConfig from "./config.ts";
 import { countSpans } from "./observability/spanCounts.testkit.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
+import { BackupLinks } from "./workspace/worktreeBackup.ts";
 import * as ParkedWork from "./orchestration-v2/ParkedWork.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import {
@@ -1257,6 +1261,251 @@ it.live.each(["repository", "uppercase", "bare"] as const)(
             "--is-bare-repository",
           ])).stdout.trim(),
         ).toBe(String(kind === "bare"));
+      }),
+    ),
+);
+
+const packageRelease = Effect.fn("test.packageRelease")(function* () {
+  const fixture = yield* cleanupFixture(undefined, true);
+  fixture.disable();
+  const runId = RunId.make("delivered");
+  const owner = shell({
+    branch: "feature",
+    worktreePath: fixture.worktree,
+    status: "completed",
+    latestRunId: runId,
+    latestRunCompletedAt: at(0),
+  });
+  fixture.setThreads([owner]);
+  const modules = NodePath.join(fixture.worktree, "node_modules");
+  yield* fixture.fs.makeDirectory(modules);
+  const source = NodePath.join(modules, "package");
+  const store = NodePath.join(fixture.repo, "store");
+  yield* fixture.fs.writeFileString(store, "local edits");
+  yield* fixture.fs.link(store, source);
+  const input = {
+    stateDir: fixture.config.stateDir,
+    threadId: owner.id,
+    runId,
+    worktreePath: fixture.worktree,
+    durableRef: "refs/heads/main",
+  };
+  yield* queueWorktreeRelease(input);
+  return { ...fixture, source, store, modules, input: { ...input, saveIgnored: true } };
+});
+
+const withLinkLimit = (limit: bigint, link = NodeFSP.link) =>
+  Effect.provideService(BackupLinks, { limit: async () => limit, link });
+
+it.live.each(["last free link", "two names", "mid-capture EMLINK"] as const)(
+  "keeps independent package backups through owner release and retry (%s)",
+  (scenario) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* packageRelease();
+        const { fs, modules, source, store, input, worktree } = fixture;
+        const aliases = scenario === "last free link" ? 1 : 2;
+        if (aliases === 2) {
+          yield* fs.makeDirectory(NodePath.join(modules, "nested"));
+          yield* fs.link(store, NodePath.join(modules, "nested", "second"));
+        }
+        let attempts = 0;
+        const racing = scenario === "mid-capture EMLINK";
+        const capture = queueWorktreeRelease(input).pipe(
+          withLinkLimit(racing ? 10n : BigInt(aliases + 2), async (from, to) => {
+            if (++attempts === 2)
+              throw Object.assign(new Error("concurrent install"), { code: "EMLINK" });
+            await NodeFSP.link(from, to);
+          }),
+        );
+        const first = yield* capture;
+        expect(attempts).toBe(racing ? 2 : 0);
+        expect(first.independentCopies).toBe(1);
+        const saved = NodePath.join(first.savedFiles!, "node_modules", "package");
+        expect((yield* Effect.promise(() => NodeFSP.lstat(saved))).nlink).toBe(aliases);
+        expect((yield* Effect.promise(() => NodeFSP.lstat(store))).nlink).toBe(aliases + 1);
+        fixture.setOpenSessionCwd(worktree);
+        expect((yield* fixture.service.runNow).entries[0]?.reason).toMatch(
+          /session is still open/i,
+        );
+        fixture.setOpenSessionCwd(null);
+        yield* fs.writeFileString(store, "later edits");
+        const held = (yield* fixture.service.runNow).entries[0];
+        expect(held?.outcome).toBe("kept");
+        expect(held?.reason).not.toContain(worktree);
+        expect(held?.reason).toContain("--save-ignored");
+        expect(yield* fs.readFileString(source)).toBe("later edits");
+        expect(yield* fs.readFileString(saved)).toBe("local edits");
+        const retry = yield* queueWorktreeRelease(input).pipe(withLinkLimit(3n));
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect(yield* fs.readFileString(saved)).toBe("local edits");
+        const recovered = NodePath.join(fixture.repo, "restored");
+        yield* fs.copy(NodePath.join(retry.savedFiles!, "node_modules"), recovered);
+        expect(yield* fs.readFileString(NodePath.join(recovered, "package"))).toBe("later edits");
+        if (aliases === 2)
+          expect(yield* fs.readFileString(NodePath.join(recovered, "nested", "second"))).toBe(
+            "later edits",
+          );
+      }),
+    ),
+);
+
+it.live("rolls back a failed package capture without replacing the prior owner request", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, worktree, input, ownershipStore, modules, store } = yield* packageRelease();
+      yield* fs.link(store, NodePath.join(modules, "alias"));
+      const previous = yield* ownershipStore.getWorkspace(worktree);
+      let linked = false;
+      const failure = yield* queueWorktreeRelease(input).pipe(
+        withLinkLimit(10n, async (from, to) => {
+          if (linked) throw Object.assign(new Error(String(from)), { code: "ENOSPC" });
+          await NodeFSP.link(from, to);
+          linked = true;
+        }),
+        Effect.flip,
+      );
+      expect(failure.message).toMatch(/disk space.*--save-ignored/);
+      expect(failure.message).not.toContain(worktree);
+      expect((yield* ownershipStore.getWorkspace(worktree))?.requestJson).toBe(
+        previous?.requestJson,
+      );
+      expect(yield* ownershipStore.listBackups()).toEqual([]);
+      expect((yield* Effect.promise(() => NodeFSP.lstat(store))).nlink).toBe(3);
+      expect(yield* fs.readFileString(store)).toBe("local edits");
+    }),
+  ),
+);
+
+it.live("keeps the previous request when package backup is interrupted", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, worktree, input, ownershipStore, source } = yield* packageRelease();
+      const previous = yield* ownershipStore.getWorkspace(worktree);
+      const start = Promise.withResolvers<void>();
+      const saving = yield* queueWorktreeRelease(input).pipe(
+        Effect.provideService(BackupLinks, {
+          link: NodeFSP.link,
+          limit: async (_, signal) => {
+            start.resolve();
+            return new Promise<bigint>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            });
+          },
+        }),
+        Effect.forkChild,
+      );
+      yield* Effect.promise(() => start.promise);
+      yield* Fiber.interrupt(saving);
+      expect((yield* ownershipStore.getWorkspace(worktree))?.requestJson).toBe(
+        previous?.requestJson,
+      );
+      expect(yield* ownershipStore.listBackups()).toEqual([]);
+      expect(yield* fs.readFileString(source)).toBe("local edits");
+    }),
+  ),
+);
+
+it.live("rechecks copied bytes even when size and modification time match", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* packageRelease();
+      const { input, store, fs, source } = fixture;
+      const time = 1700000000;
+      yield* Effect.promise(() => NodeFSP.utimes(store, time, time));
+      const result = yield* queueWorktreeRelease(input).pipe(withLinkLimit(2n));
+      const saved = NodePath.join(result.savedFiles!, "node_modules", "package");
+      yield* fs.writeFileString(saved, "other edits");
+      yield* Effect.promise(() => NodeFSP.utimes(saved, time, time));
+      expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+      expect(yield* fs.readFileString(source)).toBe("local edits");
+    }),
+  ),
+);
+
+it.live.skipIf(!isLinuxHost && !isWindowsHost)(
+  "keeps a copied package while a writer holds an external alias",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* packageRelease();
+        yield* queueWorktreeRelease(fixture.input).pipe(withLinkLimit(2n));
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* fixture.fs.open(fixture.store, { flag: "r+" });
+            expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+            expect(yield* fixture.fs.exists(fixture.source)).toBe(true);
+          }),
+        );
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
+      }),
+    ),
+);
+
+it.live.skipIf(isWindowsHost)("preserves permissions and holds a changed package mode", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* packageRelease();
+      const { input, source, fs } = fixture;
+      yield* fs.chmod(source, 0o750);
+      const result = yield* queueWorktreeRelease(input).pipe(withLinkLimit(2n));
+      const saved = NodePath.join(result.savedFiles!, "node_modules", "package");
+      expect((yield* fs.stat(saved)).mode & 0o777).toBe(0o750);
+      yield* fs.chmod(source, 0o700);
+      expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+      expect((yield* fs.stat(source)).mode & 0o777).toBe(0o700);
+    }),
+  ),
+);
+
+it.live.skipIf(!symlinksSupported)("refuses a symlink substituted for a package backup", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* packageRelease();
+      const { input, store, fs, source } = fixture;
+      const result = yield* queueWorktreeRelease(input).pipe(withLinkLimit(2n));
+      const saved = NodePath.join(result.savedFiles!, "node_modules", "package");
+      yield* fs.remove(saved);
+      yield* fs.symlink(store, saved);
+      expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+      expect(yield* fs.readFileString(source)).toBe("local edits");
+    }),
+  ),
+);
+
+it.live.skipIf(!isLinuxHost || NodeFS.statfsSync(NodeOS.tmpdir()).type !== 0xef53)(
+  "releases a package at the ext4 hard-link limit and restores independent aliases",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* packageRelease();
+        const { fs, modules, store, repo, input } = fixture;
+        yield* fs.link(store, NodePath.join(modules, "alias"));
+        const links = yield* fs.makeTempDirectoryScoped({ directory: repo });
+        const ceiling = 65_000;
+        yield* Effect.sync(() => {
+          for (let i = 3; i < ceiling; i++) NodeFS.linkSync(store, NodePath.join(links, String(i)));
+        });
+        yield* Effect.promise(() =>
+          expect(NodeFSP.link(store, NodePath.join(links, "more"))).rejects.toMatchObject({
+            code: "EMLINK",
+          }),
+        );
+        const result = yield* queueWorktreeRelease(input);
+        const backup = NodePath.join(result.savedFiles!, "node_modules");
+        const saved = NodePath.join(backup, "package");
+        const copy = yield* Effect.promise(() => NodeFSP.lstat(saved, { bigint: true }));
+        expect(copy.nlink).toBe(2n);
+        expect(result.savedAllocatedBytes).toBe(Number(copy.blocks * 512n));
+        expect((yield* Effect.promise(() => NodeFSP.lstat(store))).nlink).toBe(ceiling);
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
+        expect(yield* fs.exists(fixture.worktree)).toBe(false);
+        yield* fs.writeFileString(store, "store changed");
+        const restored = NodePath.join(repo, "recovered");
+        yield* fs.copy(backup, restored);
+        for (const name of ["package", "alias"])
+          expect(yield* fs.readFileString(NodePath.join(restored, name))).toBe("local edits");
       }),
     ),
 );

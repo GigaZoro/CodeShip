@@ -1148,7 +1148,7 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
   alsoDurable: Flag.String("also-durable-ref").pipe(Flag.atLeast(0)),
   saveIgnored: Flag.Boolean("save-ignored").pipe(
     Flag.withDescription(
-      "Keep every ignored file, including verified setup output, in a private hard-link backup.",
+      "Keep every ignored file, including verified setup output, in a private backup.",
     ),
     Flag.withDefault(false),
   ),
@@ -1168,8 +1168,19 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
         durableRef: flags.durableRef,
         alsoDurable: flags.alsoDurable,
         saveIgnored: flags.saveIgnored,
-      }).pipe(Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))));
-      if (request.savedFiles)
+      }).pipe(
+        Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))),
+        Effect.catchTags({
+          WorktreeBackupError: (error) =>
+            Effect.fail(new ThreadUsageError({ detail: error.message })),
+        }),
+        reportThreadErrors,
+      );
+      if (request.independentCopies)
+        yield* Console.log(
+          `To avoid the hard-link limit, CodeShip saved independent copies. The backup retains ${request.savedAllocatedBytes} allocated bytes. Use t3 thread backups to find it.`,
+        );
+      else if (request.savedFiles)
         yield* Console.log(
           `Preserved ignored files in ${request.savedFiles} (${request.savedAllocatedBytes} allocated bytes).`,
         );

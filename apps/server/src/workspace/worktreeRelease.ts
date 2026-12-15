@@ -53,6 +53,15 @@ export {
 } from "./WorktreeOwnershipStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { matchesSavedCaches, savedCacheDigest } from "./setupCacheBackup.ts";
+import {
+  BackupLinks,
+  inodeKey,
+  preserveGroup,
+  verifyCopies,
+  verifySavedPair,
+  type BackupGroup,
+  type SavedCopy,
+} from "./worktreeBackup.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
 import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
@@ -125,6 +134,7 @@ export interface CheckoutRecoveryOptions {
     | "identity"
     | "directoryIdentity"
     | "savedFiles"
+    | "savedCopiesV1"
     | "savedSetupExtras"
     | "savedSetupCaches"
     | "requiresSetupProof"
@@ -816,7 +826,7 @@ const worktreeStatus = (cwd: string) =>
 const runFile = NodeUtil.promisify(NodeChildProcess.execFile);
 type BackupCapture = {
   pending: Promise<void>;
-  inodes: Set<string>;
+  copies: SavedCopy[];
   allocatedBytes: number;
 };
 
@@ -828,20 +838,44 @@ async function allCompleted<A>(tasks: Promise<A>[]) {
   });
 }
 
-async function verifySavedLink(source: string, target: string) {
-  const [original, copy] = await Promise.all([
-    NodeFSP.lstat(source, { bigint: true }),
-    NodeFSP.lstat(target, { bigint: true }),
-  ]);
-  if (
-    (!original.isFile() && !original.isSymbolicLink()) ||
-    original.ino === 0n ||
-    original.ino !== copy.ino ||
-    original.dev !== copy.dev ||
-    original.nlink < 2n ||
-    copy.nlink < 2n
-  )
-    throw new Error("Ignored file has no matching retained link");
+class BackupError extends Schema.TaggedError<BackupError>()("WorktreeBackupError", {
+  operation: Schema.Literals(["capture", "verification"]),
+  cause: Schema.Defect(),
+}) {
+  override get message() {
+    return this.operation === "capture"
+      ? "Could not preserve ignored files within the hard-link limit. Check disk space and file permissions, stop writers and retry release-worktree with --save-ignored."
+      : "Independent backup no longer matches the original files. Stop writers and retry release-worktree with --save-ignored.";
+  }
+}
+const isBackupError = Schema.is(BackupError);
+
+async function saveGroups(
+  cwd: string,
+  saved: string,
+  groups: Map<string, BackupGroup>,
+  links: typeof BackupLinks.Service,
+  capture: BackupCapture,
+  signal: AbortSignal,
+) {
+  const capacity = { limit: await links.limit(cwd, signal), link: links.link };
+  const pending = groups.values();
+  const worker = async () => {
+    for (const group of pending) {
+      signal.throwIfAborted();
+      const { copy, bytes } = await preserveGroup(cwd, saved, group, capacity, signal);
+      if (copy) capture.copies.push(copy);
+      capture.allocatedBytes += bytes;
+    }
+  };
+  await allCompleted(
+    Array.from({ length: Math.min(groups.size, 16) }, () =>
+      worker().catch((error: unknown) => {
+        groups.clear();
+        throw error;
+      }),
+    ),
+  );
 }
 
 async function verifySavedDirectories(
@@ -943,7 +977,7 @@ async function discardUnpublished(source: string, saved: string): Promise<void> 
     const target = NodePath.join(saved, entry.name);
     if (entry.isDirectory()) await discardUnpublished(original, target);
     else {
-      await verifySavedLink(original, target);
+      await verifySavedPair(original, target);
       await NodeFSP.unlink(target);
     }
   }
@@ -961,20 +995,23 @@ type IdleBackup = {
   caches: ReleaseRequest["savedSetupCaches"];
 };
 
-// A second hard link preserves the file itself, including its metadata and alternate streams.
-// Capture never opens file contents or follows directory symlinks.
+// Regular files are grouped across directory and batch boundaries before spending any links.
 const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
   cwd: string,
   savedFiles: string,
   status: string,
   operation?: BackupCapture | "verify-original",
   idle?: IdleBackup,
+  copies?: readonly SavedCopy[],
 ) {
   const capture = typeof operation === "object" ? operation : undefined;
   const platform = yield* HostProcess.Platform;
   const saved = yield* existingWorkspacePath(savedFiles);
   if (saved !== savedFiles || saved === cwd || saved.startsWith(cwd + NodePath.sep)) return false;
   const pending: string[] = [];
+  const groups = new Map<string, BackupGroup>();
+  const symlinkInodes = new Set<string>();
+  const independent = new Set(copies?.flatMap((copy) => copy.names));
   for (const record of status.split("\0").filter(Boolean)) {
     if (!record.startsWith("!! ")) continue;
     const name = record.slice(3).replace(/\/$/, "");
@@ -1068,12 +1105,18 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
             }
             if (!original.isFile() && !original.isSymbolicLink())
               throw new Error("Special file requires its owner");
-            if (capture) {
-              const inode = `${original.dev}/${original.ino}`;
-              if (!capture.inodes.has(inode)) {
-                capture.inodes.add(inode);
-                capture.allocatedBytes += Number(original.blocks * 512n);
-              }
+            const relative = name.split(NodePath.sep).join("/");
+            if (capture && original.isFile()) {
+              const inode = inodeKey(original);
+              const group = groups.get(inode);
+              if (group) group.names.push(relative);
+              else groups.set(inode, { inode, names: [relative] });
+              return [];
+            }
+            if (independent.delete(relative)) return [];
+            if (capture && !symlinkInodes.has(inodeKey(original))) {
+              symlinkInodes.add(inodeKey(original));
+              capture.allocatedBytes += Number(original.blocks * 512n);
             }
             if (capture && platform === "darwin" && original.isSymbolicLink()) {
               const siblings = symlinks.get(targetParent) ?? [];
@@ -1081,7 +1124,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
               symlinks.set(targetParent, siblings);
             } else {
               if (capture) await NodeFSP.link(source, target);
-              await verifySavedLink(source, target);
+              await verifySavedPair(source, target);
             }
             return [];
           }),
@@ -1114,7 +1157,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
             await runFile("/bin/ln", ["-P", ...sources, parent], { signal, timeout: 30_000 });
             await allCompleted(
               sources.map((source) =>
-                verifySavedLink(source, NodePath.join(parent, NodePath.basename(source))),
+                verifySavedPair(source, NodePath.join(parent, NodePath.basename(source))),
               ),
             );
           }
@@ -1127,13 +1170,39 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
           );
         return work;
       },
-      catch: releaseIoError("save ignored files", saved),
+      catch: (cause) =>
+        copies
+          ? new BackupError({ operation: "verification", cause })
+          : releaseIoError("save ignored files", saved)(cause),
     }).pipe(Effect.timeout("30 seconds"));
     for (const children of results) {
       for (const child of children) pending.push(child);
     }
     count += batch.length;
     if (count + pending.length > 2_000_000) return false;
+  }
+  if (capture && groups.size) {
+    const links = yield* BackupLinks;
+    yield* Effect.tryPromise({
+      try: (signal) => {
+        const work = saveGroups(cwd, saved, groups, links, capture, signal);
+        capture.pending = work.then(
+          () => undefined,
+          () => undefined,
+        );
+        return work;
+      },
+      catch: (cause) => new BackupError({ operation: "capture", cause }),
+    });
+  }
+  const retained = capture?.copies ?? copies;
+  if (retained?.length) {
+    const live = (name: string) => !idle?.caches?.roots.some((root) => name.startsWith(root + "/"));
+    if ([...independent].some(live)) return false;
+    yield* Effect.tryPromise({
+      try: (signal) => verifyCopies(cwd, saved, retained, signal, live),
+      catch: (cause) => new BackupError({ operation: "verification", cause }),
+    });
   }
   return true;
 }, Effect.timeout("10 minutes"));
@@ -1327,6 +1396,7 @@ const boundedLine = (line: string) =>
     : `${line.slice(0, FAILURE_LINE_HEAD)}…${line.slice(line.length - (FAILURE_LINE_LIMIT - FAILURE_LINE_HEAD - 1))}`;
 
 export const failureText = (error: unknown) => {
+  if (isBackupError(error)) return error.message;
   const parts: string[] = [];
   const add = (text: unknown) => {
     const first = (Buffer.isBuffer(text) ? text.toString() : typeof text === "string" ? text : "")
@@ -1497,7 +1567,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       );
   const capture: BackupCapture = {
     pending: Promise.resolve(),
-    inodes: new Set(),
+    copies: [],
     allocatedBytes: 0,
   };
   let unpublished = true;
@@ -1520,7 +1590,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
                     }),
                   ),
                   Effect.catch(() =>
-                    Effect.logWarning("Retained unpublished worktree backup", { saved }),
+                    Effect.logWarning("Retained unpublished worktree backup", {
+                      threadId: input.threadId,
+                    }),
                   ),
                 )
               : Effect.void,
@@ -1548,6 +1620,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   const savedRequest = {
     ...request,
     ...(savedFiles ? { savedFiles, savedAllocatedBytes: capture.allocatedBytes } : {}),
+    ...(capture.copies.length ? { savedCopiesV1: capture.copies } : {}),
     ...(extras?.records ? { savedSetupExtras: true as const } : {}),
     ...(savedSetupCaches ? { savedSetupCaches } : {}),
     ...(extras?.records === "" ? { requiresSetupProof: true as const } : {}),
@@ -1569,6 +1642,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     file: worktreeReleaseName(cwd),
     linkedOwner,
     savedFiles,
+    independentCopies: capture.copies.length,
     savedAllocatedBytes: capture.allocatedBytes,
   };
 }, Effect.scoped);
@@ -1830,7 +1904,17 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
         if (extras.absent && proof) idle = { proof, caches: original.savedSetupCaches };
         if (records && !saved) return yield* refuse("The original checkout has new ignored files.");
       }
-      if (saved && !(yield* inspectIgnored(cwd, saved, records, "verify-original", idle)))
+      if (
+        saved &&
+        !(yield* inspectIgnored(
+          cwd,
+          saved,
+          records,
+          "verify-original",
+          idle,
+          original.savedCopiesV1,
+        ))
+      )
         return yield* refuse("The original checkout no longer matches its saved files.");
     }
   }
@@ -2094,7 +2178,14 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
     if (hold) return hold;
   }
   const ignoredCopyHold = (savedFiles: string, records: string, idle?: IdleBackup) =>
-    inspectIgnored(cwd, savedFiles, records, idle ? "verify-original" : undefined, idle).pipe(
+    inspectIgnored(
+      cwd,
+      savedFiles,
+      records,
+      idle ? "verify-original" : undefined,
+      idle,
+      request.savedCopiesV1,
+    ).pipe(
       Effect.map((matches) => (matches ? null : IGNORED_COPY_HOLD)),
       Effect.catch((error) =>
         Effect.succeed(
@@ -2107,7 +2198,8 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
       ),
     );
   if (request.savedFiles && !request.savedSetupExtras) {
-    const hold = status ? yield* ignoredCopyHold(request.savedFiles, status) : null;
+    const hold =
+      status || request.savedCopiesV1 ? yield* ignoredCopyHold(request.savedFiles, status) : null;
     if (hold) return hold;
   } else if (status || setupProof || request.savedSetupExtras) {
     // An in-place receipt only authorizes a setup retry. It never vouches for the installed files.
@@ -2120,7 +2212,7 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
       return failedCheckHold(SETUP_OUTPUT_HOLD, "verifying standard setup output", checked.failure);
     const extras = checked.success;
     if (extras === null) return SETUP_OUTPUT_HOLD;
-    if (extras.records || (extras.absent && request.savedSetupExtras)) {
+    if (extras.records || request.savedCopiesV1 || (extras.absent && request.savedSetupExtras)) {
       const hold = request.savedFiles
         ? yield* ignoredCopyHold(
             request.savedFiles,

@@ -799,7 +799,7 @@ additional local branch, remote-tracking branch or archive ref that covers them.
 
 For a checkout with verified CodeShip setup, the release command can recreate the verified
 dependencies and environment links. It keeps additional ignored files in a private backup
-and prints the location and retained file allocation. A checkout whose installed files
+and reports the retained file allocation. A checkout whose installed files
 cannot be verified is kept. On macOS and Linux this includes installed files with
 custom extended attributes or access control lists, and checkouts set up before
 CodeShip recorded that metadata. Add `--save-ignored` to preserve every ignored file.
@@ -809,8 +809,14 @@ folders after you committed your work. Keep the setup marker, environment links
 and saved backups intact. CodeShip keeps partial installations and any checkout
 whose original setup or backups it cannot verify. A fresh setup reinstalls missing dependencies.
 
-Backups require hard-link support and a T3 home on the checkout's filesystem. Run
-`t3 thread backups <thread-id>` on the server machine to find the original paths and
+Backups require hard-link support and a T3 home on the checkout's filesystem.
+When preserving a regular file would exhaust its hard links, CodeShip saves an
+independent copy and keeps its other names linked together inside the backup.
+If the file changes or the copy cannot be verified, CodeShip keeps the checkout.
+Stop any writers, check free space and rerun the release command with `--save-ignored`
+to capture the current files. Leave earlier backups intact.
+
+Run `t3 thread backups <thread-id>` on the server machine to find the original paths and
 retained file allocation for each release. For a shared checkout, use the root thread ID that
 queued the release. Use `--json` for scripting or omit the thread ID to list all backups,
 including older folders whose release receipt is missing.

@@ -29,6 +29,7 @@ import { makeDriverHoldingIndexRefresh } from "../vcs/GitVcsDriverCore.testkit.t
 import { workspacePathOverlaps } from "./workspaceLease.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
+import { BackupLinks } from "./worktreeBackup.ts";
 import {
   WorktreeOwnershipStore,
   layer as WorktreeOwnershipStoreLayer,
@@ -937,7 +938,7 @@ it.live("releases a delivered commit made after setup when idle dependencies exp
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
-it.live.each(["cache", "cache and dist", "dist"] as const)(
+it.live.each(["cache", "cache and dist", "copied cache and dist", "dist"] as const)(
   "verifies saved %s on release and recovery after idle packages disappear",
   (kind) =>
     Effect.gen(function* () {
@@ -950,8 +951,20 @@ it.live.each(["cache", "cache and dist", "dist"] as const)(
         yield* fs.makeDirectory(path.dirname(path.join(checkout, name)), { recursive: true });
         yield* fs.writeFileString(path.join(checkout, name), "preserve");
       }
-      yield* queueRelease(fixture);
+      if (kind === "copied cache and dist") {
+        yield* fs.remove(path.join(checkout, output));
+        yield* fs.link(path.join(checkout, cache), path.join(checkout, output));
+        yield* queueRelease(fixture).pipe(
+          Effect.provideService(BackupLinks, { limit: async () => 2n, link: NodeFSP.link }),
+        );
+      } else yield* queueRelease(fixture);
       const request = yield* readQueuedRequest(checkout);
+      if (kind === "copied cache and dist")
+        expect(
+          request.savedCopiesV1?.some(
+            (copy) => copy.names.includes(cache) && copy.names.includes(output),
+          ),
+        ).toBe(true);
       expect(request.savedSetupExtras).toBe(true);
       expect(request.savedFiles).toBeDefined();
       yield* fs.remove(modules, { recursive: true });

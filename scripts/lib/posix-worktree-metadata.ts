@@ -260,9 +260,57 @@ def scan(fd, st, path, is_dir, skipped, depth):
             with opened(child, fd, directory) as (child_fd, info):
                 scan(child_fd, info, path + b"/" + child, directory, (), depth + 1)
 
+def copy_file(source, st, parent, name):
+    # Node's utimes loses sub-microsecond precision. Create exclusively under pinned directories
+    # and set the original timestamp through the descriptor, never through a replaceable name.
+    require(st.st_uid == os.geteuid() and not (st.st_mode & 0o7000))
+    target = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+    try:
+        remaining = st.st_size
+        while remaining:
+            data = os.read(source, min(remaining, 128 * 1024))
+            require(data)
+            remaining -= len(data)
+            if not data.strip(b"\0"):
+                os.lseek(target, len(data), os.SEEK_CUR)
+            else:
+                require(os.write(target, data) == len(data))
+        os.ftruncate(target, st.st_size)
+        os.fchmod(target, stat.S_IMODE(st.st_mode))
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.fsync(target)
+        require(os.fstat(source).st_ctime_ns == st.st_ctime_ns)
+        require(os.path.samestat(os.fstat(target), os.stat(name, dir_fd=parent, follow_symlinks=False)))
+    finally:
+        os.close(target)
+
+def inspect_files(root, destination):
+    data = sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
+    require(len(data) <= 64 * 1024 * 1024 and data.endswith(b"\0"))
+    for path in data[:-1].split(b"\0"):
+        parts = path.split(b"/")
+        require(len(parts) <= 128 and all(p and p not in (b".", b"..") and p.lower() != b".git" for p in parts))
+        with contextlib.ExitStack() as stack:
+            def parent(fd):
+                for part in parts[:-1]:
+                    fd, _ = stack.enter_context(opened(part, fd, True))
+                return fd
+            with opened(parts[-1], parent(root), False) as (fd, st):
+                if sys.platform == "linux":
+                    # A read lease fails if a writer has any alias open, even before its first write.
+                    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+                    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+                require(not stable_metadata(fd, st), "extended file metadata")
+                if destination:
+                    saved, ds = stack.enter_context(opened(destination, None, True))
+                    require(ds.st_dev == root_st.st_dev and not os.path.samestat(ds, root_st))
+                    copy_file(fd, st, parent(saved), parts[-1])
+
 with opened(".", None, True) as (root, root_st):
     if spec.get("tracked"):
         inspect_tracked(root, root_st)
+    elif spec.get("files"):
+        inspect_files(root, spec.get("copyTo"))
     elif "modules" in spec:
         for name, skipped in sorted(spec["modules"].items()):
             with contextlib.ExitStack() as stack:
@@ -333,6 +381,7 @@ export async function inspectPosixMetadata(
   cwd: string,
   selection:
     | { modules: Record<string, string[]> }
+    | { files: readonly string[]; copyTo?: string }
     | { marker: "setup-running" | "setup-done" }
     | { tracked: string; allowFlagged?: boolean; symlinks?: boolean },
   signal: AbortSignal,
@@ -353,7 +402,9 @@ export async function inspectPosixMetadata(
                 ...(selection.allowFlagged ? { allowFlagged: true } : {}),
                 ...(selection.symlinks === undefined ? {} : { symlinks: selection.symlinks }),
               }
-            : { ...selection, legacyDevice },
+            : "files" in selection
+              ? { files: true, copyTo: selection.copyTo }
+              : { ...selection, legacyDevice },
         ),
         String(inspectorTimeoutMs / 1000 - 1),
       ],
@@ -363,7 +414,9 @@ export async function inspectPosixMetadata(
       command,
       "tracked" in selection
         ? NodeStreamPromises.pipeline([selection.tracked], command.child.stdin!)
-        : undefined,
+        : "files" in selection
+          ? NodeStreamPromises.pipeline([selection.files.join("\0") + "\0"], command.child.stdin!)
+          : undefined,
     ]);
     if (processResult.status === "rejected") throw processResult.reason;
     if (inputResult.status === "rejected") throw inputResult.reason;

@@ -23,6 +23,7 @@ import {
   workspaceIdForPath,
 } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import { foldedWorkspacePath, resolveWorkspacePath } from "./workspaceLease.ts";
+import { SavedCopy } from "./worktreeBackup.ts";
 import { missingSetupPath, sameSetupFile } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
 export const CODESHIP_WORKTREE_OWNERS_V1 = "codeship_worktree_owners_v1" as const;
@@ -64,6 +65,7 @@ export const ReleaseRequest = Schema.Struct({
   durableRef: durableRefSchema,
   alsoDurable: Schema.optional(Schema.Array(durableRefSchema)),
   savedFiles: Schema.optional(Schema.String),
+  savedCopiesV1: Schema.optional(Schema.Array(SavedCopy).check(Schema.isMinLength(1))),
   savedSetupExtras: Schema.optional(Schema.Literal(true)),
   savedSetupCaches: Schema.optional(
     Schema.Struct({
@@ -77,6 +79,10 @@ export const ReleaseRequest = Schema.Struct({
   identity: Schema.String,
   directoryIdentity: Schema.optional(Schema.String),
 }).check(
+  Schema.makeFilter(
+    ({ savedCopiesV1, savedFiles }) =>
+      !savedCopiesV1 || !!savedFiles || "Independent copies require a backup directory.",
+  ),
   Schema.makeFilter(({ identity, directoryIdentity }) => {
     if (directoryIdentity === undefined) return true;
     const scope = /^(v2|0|[1-9]\d*)\//.exec(identity)?.[0];
