@@ -32,7 +32,6 @@ const attempt = (n, durationMs, extra = {}) => ({
   clock: "exact",
   retried: false,
   repeated: false,
-  shared: false,
   ...extra,
 });
 
@@ -213,25 +212,16 @@ test("a minute from an estimated start is labelled approximate wherever the stal
   );
 });
 
-test("a history kept as measured leaves the 15 s boundary where the median puts it", () => {
-  // Three clean runs of 200.4 ms: a rounded median of 200 would flag 15,200.3 ms.
-  const observation = {
-    job: "Web",
-    record: attempt(1, 200.4),
-    status: "unmeasured",
-  };
-  const history = [1, 2, 3].reduce(
-    (current) => updateHistory(current, { covered: true, cases: [observation] }),
-    parseHistory(JSON.stringify({ version: 1, runs: 0, cases: {} })),
-  );
-  const run = readCaseRun(
+// One complete Vitest test run with these first attempts.
+const webRun = (cases) =>
+  readCaseRun(
     [
       { type: "start", runner: "vitest", scope: SCOPE },
-      { type: "case", ...attempt(1, 15_200.3) },
+      ...cases.map((record) => ({ type: "case", ...record })),
       {
         type: "end",
         files: 1,
-        executed: 1,
+        executed: cases.length,
         missing: 0,
         unfinished: 0,
         moduleErrors: 0,
@@ -244,11 +234,22 @@ test("a history kept as measured leaves the 15 s boundary where the median puts 
       .join("\n"),
   );
 
-  const { verdict, counts } = assessTimings(
-    [jobTimings("Web", [SCOPE], started, EXACT, [run])],
-    ["Web"],
-    history,
+const assessWeb = (history, cases) =>
+  assessTimings([jobTimings("Web", [SCOPE], started, EXACT, [webRun(cases)])], ["Web"], history);
+
+test("a history kept as measured leaves the 15 s boundary where the median puts it", () => {
+  // Three clean runs of 200.4 ms: a rounded median of 200 would flag 15,200.3 ms.
+  const observation = {
+    job: "Web",
+    record: attempt(1, 200.4),
+    status: "unmeasured",
+  };
+  const history = [1, 2, 3].reduce(
+    (current) => updateHistory(current, { covered: true, cases: [observation] }),
+    parseHistory(JSON.stringify({ version: 1, runs: 0, cases: {} })),
   );
+
+  const { verdict, counts } = assessWeb(history, [attempt(1, 15_200.3)]);
 
   assert.deepEqual(
     { stored: history.cases.get(id(1))?.durations, verdict, within: counts.within },
@@ -430,29 +431,13 @@ test("a fast sibling, missing history and incomplete records manufacture no stal
       cases: { [id(1)]: { durations: [100, 100, 100], seen: 3 } },
     }),
   );
-  const complete = readCaseRun(
-    [
-      { type: "start", runner: "vitest", scope: SCOPE },
-      { type: "case", ...attempt(1, 140) },
-      { type: "case", ...attempt(2, 15_201) },
-      { type: "case", ...attempt(3, 900) },
-      { type: "case", ...attempt(4, 0), durationMs: null },
-      { type: "case", ...attempt(5, 50), startTime: null },
-      {
-        type: "end",
-        files: 1,
-        executed: 5,
-        missing: 0,
-        unfinished: 0,
-        moduleErrors: 0,
-        errors: 0,
-        dropped: 0,
-        interrupted: false,
-      },
-    ]
-      .map((record) => JSON.stringify(record))
-      .join("\n"),
-  );
+  const complete = webRun([
+    attempt(1, 140),
+    attempt(2, 15_201),
+    attempt(3, 900),
+    attempt(4, 0, { durationMs: null }),
+    attempt(5, 50, { startTime: null }),
+  ]);
   const nodeScope = runScope("node", ".");
   const cut = readCaseRun(
     JSON.stringify({ type: "start", runner: "node", scope: nodeScope }) + '\n{"type":"ca',
@@ -566,6 +551,63 @@ test("a failed first attempt within its median leaves the run incomplete and add
   );
 });
 
+test("a stalled first attempt stays out of its case's history, so the next stall still shows, and a case that stays slow gets a new median once its old one expires", () => {
+  const step = (history, cases) => {
+    const assessment = assessWeb(history, cases);
+    return { verdict: assessment.verdict, history: updateHistory(history, assessment) };
+  };
+  // One value of this short history is already high, so a stall stored beside it would move the
+  // median by the gap between them.
+  const short = parseHistory(
+    JSON.stringify({
+      version: 1,
+      runs: 5,
+      cases: {
+        [id(1)]: { durations: [100, 100, 500], seen: 5 },
+        [id(2)]: { durations: [20, 20, 20], seen: 5 },
+      },
+    }),
+  );
+  const first = step(short, [attempt(1, 15_500), attempt(2, 20)]);
+  const second = step(first.history, [attempt(1, 15_200), attempt(2, 20)]);
+  // Its last value is 29 covered runs old, so one more covered run that adds none expires it.
+  const old = parseHistory(
+    JSON.stringify({
+      version: 1,
+      runs: 30,
+      cases: { [id(1)]: { durations: [100, 100, 100], seen: 1 } },
+    }),
+  );
+  const expired = step(old, [attempt(1, 20_000)]);
+  const renewed = [1, 2, 3].reduce(
+    (current) => step(current.history, [attempt(1, 20_000)]),
+    expired,
+  );
+
+  assert.deepEqual(
+    {
+      first: first.verdict,
+      kept: [first.history.cases.get(id(1)), first.history.cases.get(id(2))],
+      second: second.verdict,
+      expired: [expired.verdict, expired.history.cases.has(id(1))],
+      renewed: [
+        renewed.history.cases.get(id(1))?.durations,
+        assessWeb(renewed.history, [attempt(1, 20_000)]).verdict,
+      ],
+    },
+    {
+      first: "stall",
+      kept: [
+        { durations: [100, 100, 500], seen: 5 },
+        { durations: [20, 20, 20, 20], seen: 6 },
+      ],
+      second: "stall",
+      expired: ["stall", false],
+      renewed: [[20_000, 20_000, 20_000], "clean"],
+    },
+  );
+});
+
 test("missing jobs, missing runs, unrecorded cases and shared identities keep a run from qualifying or adding to the history", (t) => {
   const space = workspace(t);
   const artifacts = artifactsOf(space, [
@@ -615,11 +657,6 @@ for (const [name, last, reasons] of [
     "a case recorded under another case's identity",
     { cases: [attempt(2, 10)] },
     "2 of 4 first attempts compared with their own median, 4 of 4 test runs complete (2 cases share an identity)",
-  ],
-  [
-    "a case whose name a test or suite beside it shares",
-    { cases: [attempt(4, 20, { shared: true })] },
-    "3 of 4 first attempts compared with their own median, 4 of 4 test runs complete (1 cases share an identity)",
   ],
   [
     "a case without its start",

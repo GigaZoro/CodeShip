@@ -25,9 +25,11 @@ const CANCELLED = new Set<unknown>(["cancelledByParent", "testAborted", "testTim
 const testFile = (data: { readonly file?: string | undefined }) =>
   (data as { readonly entryFile?: string }).entryFile ?? data.file;
 
-// A test that started, and how many tests and suites of each name it has had.
+// A test that started: its place among the tests and suites of its name started beside it, and
+// how many tests and suites of each name it has had.
 interface Level {
   readonly name: string;
+  readonly place: number;
   readonly children: Map<string, number>;
 }
 
@@ -38,8 +40,8 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
   // Per file, its root and then each open test, outermost first.
   const levels = new Map<string, Level[]>();
   // A test or suite beside a case can start after the case's result, so a file's records wait
-  // for the file to end.
-  const pending = new Map<string, Array<[Omit<CaseRecord, "shared">, ReadonlyArray<Level>]>>();
+  // for the file to end before they are named.
+  const pending = new Map<string, Array<[Omit<CaseRecord, "id">, ReadonlyArray<Level>]>>();
   let recorded = 0;
   let fileTests = 0;
   let stopped = 0;
@@ -49,10 +51,10 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
   const endedFiles = new Set<string>();
   const flush = (file: string) => {
     for (const [record, path] of pending.get(file) ?? []) {
-      records?.case({
-        ...record,
-        shared: path.slice(1).some(({ name }, at) => path[at]!.children.get(name)! > 1),
-      });
+      const lineage = path
+        .slice(1)
+        .map(({ name, place }, at) => [name, place, path[at]!.children.get(name)!] as const);
+      records?.case({ id: caseDigest("node", repoPath(file), lineage), ...record });
     }
     pending.delete(file);
   };
@@ -76,13 +78,14 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     } else if (type === "test:start") {
       const file = testFile(data);
       if (!file) continue;
-      const open = levels.get(file) ?? [{ name: "", children: new Map() }];
+      const open = levels.get(file) ?? [{ name: "", place: 0, children: new Map() }];
       open.splice(data.nesting + 1);
       // Counted at the start, which node reports for a skipped test or suite too, though not for
       // the tests of a skipped suite.
       const siblings = open.at(-1)!.children;
-      siblings.set(data.name, (siblings.get(data.name) ?? 0) + 1);
-      open.push({ name: data.name, children: new Map() });
+      const place = siblings.get(data.name) ?? 0;
+      siblings.set(data.name, place + 1);
+      open.push({ name: data.name, place, children: new Map() });
       levels.set(file, open);
     } else if (type === "test:pass" || type === "test:fail") {
       const testPath = testFile(data);
@@ -137,12 +140,7 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         (data as { readonly expectFailure?: unknown }).expectFailure !== undefined;
       const durationMs = hookFailed || expectedFailure ? Number.NaN : data.details.duration_ms;
       recorded++;
-      const record: Omit<CaseRecord, "shared"> = {
-        id: caseDigest(
-          "node",
-          file,
-          path.slice(1).map(({ name }) => name),
-        ),
+      const record: Omit<CaseRecord, "id"> = {
         file: fileDigest(file),
         state: type === "test:pass" ? "passed" : "failed",
         startTime: Date.now() - durationMs,

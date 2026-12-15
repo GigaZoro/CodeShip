@@ -166,13 +166,16 @@ attempt took more than 15 s over its median, `clean` only when every job reporte
 complete record of every case and every first attempt passed within its own median, `incomplete`
 otherwise. A failed first attempt may have timed a hook that failed before the test's body ran, so
 it can show a stall but never a clean run; an expected failure (`test.fails`, `expectFailure`)
-passes on such a hook too, so its time is never compared. A case is known by its file and the names
-of its suites and its own, so a renamed test starts a new history, and a test is never compared
-while a test or suite beside it, or beside a suite around it, has its name, even a skipped one.
-Only a run in which every job recorded first attempts and reported each of its test runs complete,
-with no such shared name and every first attempt timed within its job, adds its passed first
-attempts to the history, which the Actions cache keeps; that is how a case with no median yet gets
-one. Summaries name cases and files by digest;
+passes on such a hook too, so its time is never compared. A case is known by its file, the names of
+its suites and its own, and at each level its place among the tests and suites of that name beside
+it and how many there are, skipped ones included. A renamed test starts a new history, as do all
+tests of one name when a test or suite of that name is added beside them or removed; two different
+tests that one name stands for in different runs share one. Only a run in which every job recorded
+first attempts and reported each of its test runs complete, with every case under its own identity
+and every first attempt timed within its job, adds to the history, which the Actions cache keeps:
+each passed first attempt that was no stall. That is how a case with no median yet gets one; a case
+that stays more than 15 s over its median adds nothing, so its median expires after 30 such runs
+and its new times form another. Summaries name cases and files by digest;
 `node .github/scripts/windows-case-timings.cjs locate <file digest>` prints the file.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls

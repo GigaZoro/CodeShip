@@ -40,9 +40,6 @@ export interface CaseRecord {
   readonly clock: CaseClock;
   readonly retried: boolean;
   readonly repeated: boolean;
-  // A test or suite beside it, or beside a suite around it, has its name, run or skipped, so its
-  // name cannot tell which of them a median belongs to.
-  readonly shared: boolean;
 }
 
 export interface EndRecord {
@@ -61,10 +58,15 @@ const digest = (parts: ReadonlyArray<string | number>) =>
 
 export const repoPath = (file: string) => NodePath.relative(REPO_ROOT, file).replaceAll("\\", "/");
 export const fileDigest = (file: string) => digest([file]);
-// A case is named by each suite around it and its own name. Levels stay apart: a suite `X > Y`
-// holding `Z` is not `X` holding `Y > Z`.
-export const caseDigest = (project: string, file: string, names: ReadonlyArray<string>) =>
-  digest([project, file, ...names]);
+// A case is named by each suite around it and its own name, each with its place among the tests
+// and suites of that name beside it and how many of them there are, skipped ones included: one of
+// them registered or dropped gives all of them new identities, never another's history. Levels stay
+// apart: a suite `X > Y` holding `Z` is not `X` holding `Y > Z`.
+export const caseDigest = (
+  project: string,
+  file: string,
+  lineage: ReadonlyArray<readonly [name: string, place: number, namesakes: number]>,
+) => digest([project, file, ...lineage.flat()]);
 // A test run is named by its runner and the folder it ran from, so a job can list the runs it
 // expects and a report from elsewhere cannot take the place of one that never came.
 export const runScope = (runner: Runner, folder: string) =>
@@ -142,7 +144,7 @@ const count = (value: unknown) => Number.isSafeInteger(value) && (value as numbe
 const time = (value: unknown) => typeof value === "number" && Number.isFinite(value);
 
 function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
-  const { id, file, state, startTime, durationMs, clock, retried, repeated, shared } = value;
+  const { id, file, state, startTime, durationMs, clock, retried, repeated } = value;
   if (
     typeof id !== "string" ||
     !DIGEST.test(id) ||
@@ -151,8 +153,7 @@ function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
     (state !== "passed" && state !== "failed") ||
     (clock !== "exact" && clock !== "approximate") ||
     typeof retried !== "boolean" ||
-    typeof repeated !== "boolean" ||
-    typeof shared !== "boolean"
+    typeof repeated !== "boolean"
   ) {
     return undefined;
   }
@@ -167,7 +168,6 @@ function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
     clock,
     retried,
     repeated,
-    shared,
   };
 }
 
@@ -443,7 +443,7 @@ export function assessTimings(
         // A case cannot start before its job, so such a start is no time on the job's clock.
         const beforeJob = jobStart !== undefined && record.startTime < jobStart;
         const result =
-          record.shared || (seen.get(record.id) ?? 0) > 1
+          (seen.get(record.id) ?? 0) > 1
             ? { status: "ambiguous" as const }
             : beforeJob
               ? { status: "unknown" as const }
@@ -504,8 +504,8 @@ export function assessTimings(
 
 export type TimingAssessment = ReturnType<typeof assessTimings>;
 
-// Every passed first attempt of a covered run counts, slow ones included: the median absorbs a
-// stall, and leaving stalls out would bias the baseline the way a threshold-censored log does.
+// A stall stays out of its case's history, where it would move a short median toward the next
+// stall; a case that stays slow adds nothing, so its history expires and its new times form one.
 // Durations are kept as measured, since a rounded median moves the 15 s boundary.
 export function updateHistory(
   history: CaseHistory,
@@ -514,8 +514,8 @@ export function updateHistory(
   if (!covered) return undefined;
   const runs = history.runs + 1;
   const next = new Map(history.cases);
-  for (const { record } of cases) {
-    if (record.state !== "passed" || !observed(record)) continue;
+  for (const { record, status } of cases) {
+    if (status === "flagged" || record.state !== "passed" || !observed(record)) continue;
     const previous = next.get(record.id)?.durations ?? [];
     next.set(record.id, {
       durations: [...previous, record.durationMs].slice(-HISTORY_SIZE),
@@ -563,7 +563,7 @@ export function formatAssessment(
     `| Within 15 s of their own median | ${counts.within} |`,
     `| No median yet | ${counts.unmeasured} |`,
     `| No valid start or duration | ${counts.unknown} |`,
-    `| Named like another test or suite | ${counts.ambiguous} |`,
+    `| Same identity recorded twice | ${counts.ambiguous} |`,
     "",
     `Test runs: ${runs.complete} of ${runs.reported} complete. Job minutes: ${exactMinutes} exact, ${cases.length - exactMinutes} approximate or missing. Cases are named by digest: \`node .github/scripts/windows-case-timings.cjs locate <file digest>\` finds the file.`,
   ];

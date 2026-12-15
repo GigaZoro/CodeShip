@@ -104,8 +104,7 @@ test("environment is cleared", () => {
       ranFrom: run.scope === runScope("node", repoPath(space.work)),
       clocks: [...new Set(run.cases.map(({ clock }) => clock))],
       distinct: new Set(run.cases.map(({ id }) => id)).size,
-      shared: run.cases.filter(({ shared }) => shared).length,
-      twin: run.cases.find(({ id }) => id === caseDigest("node", file, ["skipped twin"]))?.shared,
+      twin: run.cases.some(({ id }) => id === caseDigest("node", file, [["skipped twin", 1, 2]])),
       end: run.end,
       leaks: ["SECRET", "same name", "a.test.cjs", "skipped"].filter((raw) => text.includes(raw)),
     },
@@ -127,8 +126,7 @@ test("environment is cleared", () => {
       ],
       ranFrom: true,
       clocks: ["approximate"],
-      distinct: 8,
-      shared: 3,
+      distinct: 9,
       twin: true,
       end: {
         files: 2,
@@ -204,7 +202,11 @@ describe("each", () => {
     "each > sibling": "each.test.cjs",
   }).map(([name, file]) => [
     name,
-    caseDigest("node", repoPath(path.join(space.work, file)), name.split(" > ")),
+    caseDigest(
+      "node",
+      repoPath(path.join(space.work, file)),
+      name.split(" > ").map((level) => [level, 0, 1]),
+    ),
   ]);
   // With a median for every test, nothing but the hooks' failures can keep the run from qualifying.
   const history = parseHistory(
@@ -438,10 +440,10 @@ test("skips, then fails", (t) => { t.skip(); throw new Error("BODY SECRET"); });
   ]);
 });
 
-test("node --test leaves a test unmeasured while a test or suite beside it or around it shares its name, whichever of them a run registers or skips", (t) => {
+test("node --test gives each test or suite named like another beside it a new identity when one of them is registered or dropped, and keeps it when one is skipped", (t) => {
   const space = workspace(t);
-  // A platform or a flag can register or skip a test with the name of another, so a name tells a
-  // case apart only while no test or suite beside it, or beside a suite around it, shares it.
+  // A platform or a flag can register or skip a test with the name of another, and real suites
+  // name tests alike too, as `it.each` without a placeholder or a suite declared twice does.
   const runWith = (records, extra) =>
     nodeTest(
       space,
@@ -465,12 +467,11 @@ describe("X", () => { test("Y > Z", () => {}); });
     "skipped",
     'test.skip("sync", () => {});\ndescribe.skip("group", () => { test("inner", () => {}); });',
   ).run;
-  const history = mediansFor(single.cases);
-  const ids = (run) => [...new Set(run.cases.map(({ id }) => id))].toSorted();
-  const outcome = (run) => {
+  const outcome = (run, earlier) => {
+    const history = mediansFor(earlier.cases);
     const assessment = assessRun(run, history);
     return {
-      cases: run.cases.length,
+      distinct: new Set(run.cases.map(({ id }) => id)).size,
       counts: assessment.counts,
       verdict: assessment.verdict,
       extends: updateHistory(history, assessment) !== undefined,
@@ -479,32 +480,31 @@ describe("X", () => { test("Y > Z", () => {}); });
 
   assert.deepEqual(
     {
-      single: outcome(single),
-      doubled: outcome(doubled.run),
-      skipped: outcome(skipped),
-      sameIdentities: [ids(doubled.run), ids(skipped)],
+      doubledAfterSingle: outcome(doubled.run, single),
+      skippedAfterSingle: outcome(skipped, single),
+      skippedAfterDoubled: outcome(skipped, doubled.run),
       leaks: ["sync", "group", "inner"].filter((raw) => doubled.text.includes(raw)),
     },
     {
-      single: {
-        cases: 4,
+      // Only the two cases whose names nothing beside them shares keep their medians.
+      doubledAfterSingle: {
+        distinct: 6,
+        counts: { flagged: 0, within: 2, unmeasured: 4, unknown: 0, ambiguous: 0 },
+        verdict: "incomplete",
+        extends: true,
+      },
+      skippedAfterSingle: {
+        distinct: 4,
+        counts: { flagged: 0, within: 2, unmeasured: 2, unknown: 0, ambiguous: 0 },
+        verdict: "incomplete",
+        extends: true,
+      },
+      skippedAfterDoubled: {
+        distinct: 4,
         counts: { flagged: 0, within: 4, unmeasured: 0, unknown: 0, ambiguous: 0 },
         verdict: "clean",
         extends: true,
       },
-      doubled: {
-        cases: 6,
-        counts: { flagged: 0, within: 2, unmeasured: 0, unknown: 0, ambiguous: 4 },
-        verdict: "incomplete",
-        extends: false,
-      },
-      skipped: {
-        cases: 4,
-        counts: { flagged: 0, within: 2, unmeasured: 0, unknown: 0, ambiguous: 2 },
-        verdict: "incomplete",
-        extends: false,
-      },
-      sameIdentities: [ids(single), ids(single)],
       leaks: [],
     },
   );
@@ -749,8 +749,14 @@ group("helper group", () => { test("inside", () => {}); });
     {
       status: 0,
       ids: [
-        caseDigest("node", file, ["outer", "via helper"]),
-        caseDigest("node", file, ["helper group", "inside"]),
+        caseDigest("node", file, [
+          ["outer", 0, 1],
+          ["via helper", 0, 1],
+        ]),
+        caseDigest("node", file, [
+          ["helper group", 0, 1],
+          ["inside", 0, 1],
+        ]),
       ].toSorted(),
       files: [fileDigest(file)],
       end: {
