@@ -71,6 +71,7 @@ function writeRun(directory, cases, end = {}) {
   const records = openCaseRecords(directory, "vitest");
   for (const record of cases) records.case(record);
   records.end({
+    files: 1,
     executed: cases.length,
     missing: 0,
     unfinished: 0,
@@ -249,6 +250,7 @@ test("a history kept as measured leaves the 15 s boundary where the median puts 
       { type: "case", ...attempt(1, 15_200.3) },
       {
         type: "end",
+        files: 1,
         executed: 1,
         missing: 0,
         unfinished: 0,
@@ -353,6 +355,53 @@ test("a job's timings artifact carries validated values, never the text of its v
   ]);
 });
 
+test("a job outside the workflow's names, or with no test runs expected, cannot qualify the run", (t) => {
+  const space = workspace(t);
+  const artifacts = path.join(space.root, "artifacts");
+  // Unchecked, the first job's name reached every summary and the two empty jobs read as complete.
+  const jobs = [
+    { job: "Error SECRET clock failure", runs: "1", cases: [attempt(1, 10)] },
+    { job: "Web", runs: " " },
+    { job: "Server 1", runs: "0" },
+  ];
+  const outputs = jobs.map(({ job, runs, cases }, index) => {
+    const folder = path.join(artifacts, `job-${index}`);
+    if (cases) writeRun(folder, cases);
+    return execFileSync(process.execPath, [script, "job"], {
+      encoding: "utf8",
+      env: childEnv({
+        [CASE_TIMINGS_ENV]: folder,
+        WINDOWS_CASE_TIMINGS_JOB: job,
+        WINDOWS_CASE_TIMINGS_RUNS: runs,
+        T3_TEST_WINDOWS_JOB_START: String(started),
+        T3_WINDOWS_DIAGNOSTICS_CLOCK: EXACT,
+        GITHUB_WORKSPACE: space.work,
+        GITHUB_STEP_SUMMARY: path.join(space.temp, "job-summary.md"),
+      }),
+    });
+  });
+
+  const output = compareRun(space, artifacts, jobs.length);
+  const summaries = ["job-summary.md", "run-summary.md"].map((name) =>
+    fs.readFileSync(path.join(space.temp, name), "utf8"),
+  );
+
+  assert.deepEqual(
+    {
+      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      leaks: [...outputs, output, ...summaries].filter((each) => each.includes("SECRET")).length,
+      history: fs.existsSync(space.history),
+    },
+    {
+      notice: [
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (unlabeled timings 1: expected test run count missing; Web: expected test run count missing; Server 1: expected test run count missing)",
+      ],
+      leaks: 0,
+      history: false,
+    },
+  );
+});
+
 test("a fast sibling, missing history and incomplete records manufacture no stall and no clean run", () => {
   const history = parseHistory(
     JSON.stringify({
@@ -371,6 +420,7 @@ test("a fast sibling, missing history and incomplete records manufacture no stal
       { type: "case", ...attempt(5, 50), startTime: null },
       {
         type: "end",
+        files: 1,
         executed: 5,
         missing: 0,
         unfinished: 0,
@@ -556,6 +606,7 @@ test("environment is cleared", () => {
       distinct: 9,
       twin: true,
       end: {
+        files: 2,
         executed: 9,
         missing: 0,
         unfinished: 0,
@@ -612,6 +663,7 @@ describe("plain", () => { test("fails in a suite", () => { throw new Error("x");
     {
       status: 1,
       end: {
+        files: 2,
         executed: 2,
         missing: 0,
         unfinished: 0,
@@ -621,6 +673,60 @@ describe("plain", () => { test("fails in a suite", () => { throw new Error("x");
         interrupted: false,
       },
       problems: ["1 test files reported errors outside their tests"],
+    },
+  );
+});
+
+test("node --test counts a file whose worker exited mid-test as unfinished, though its totals leave it out", (t) => {
+  const space = workspace(t);
+  const records = path.join(space.temp, "windows-case-timings");
+  fs.writeFileSync(
+    path.join(space.work, "exits.test.cjs"),
+    `const { test } = require("node:test");
+test("passes", () => {});
+test("fails", () => { throw new Error("x"); });
+test("exits", async () => { await new Promise((resolve) => setImmediate(resolve)); process.exit(0); });
+`,
+  );
+  fs.writeFileSync(
+    path.join(space.work, "fine.test.cjs"),
+    'require("node:test").test("fine", () => {});\n',
+  );
+
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--test",
+      `--test-reporter=${nodeReporter}`,
+      "--test-reporter-destination=stdout",
+      "exits.test.cjs",
+      "fine.test.cjs",
+    ],
+    {
+      cwd: space.work,
+      encoding: "utf8",
+      env: childEnv({ [CASE_TIMINGS_ENV]: records }),
+      timeout: 120_000,
+    },
+  );
+  const [name] = fs.readdirSync(records);
+  const run = readCaseRun(fs.readFileSync(path.join(records, name), "utf8"));
+
+  assert.deepEqual(
+    { status: result.status, end: run.end, problems: runProblems(run) },
+    {
+      status: 1,
+      end: {
+        files: 2,
+        executed: 3,
+        missing: 0,
+        unfinished: 1,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 cases or test files did not finish"],
     },
   );
 });

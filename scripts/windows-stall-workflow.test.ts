@@ -5,7 +5,7 @@ import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { CASE_HISTORY_DIR, CASE_TIMINGS_ENV } from "./lib/windows-case-timings.ts";
+import { CASE_HISTORY_DIR, CASE_TIMINGS_ENV, JOB_NAME } from "./lib/windows-case-timings.ts";
 
 // Unnamed keys are kept, so an exact comparison also sees an added `if:`, `with:` or `env:`.
 const withRest = <Fields extends Schema.Struct.Fields>(fields: Fields) =>
@@ -335,6 +335,7 @@ describe("first-attempt test timings in the full suite", () => {
       download: step("Download first-attempt test timings")?.with,
       compare: step("Compare first-attempt test timings")?.env,
       save: step("Save first-attempt test timing history"),
+      unnamed: expectedJobs.filter((name) => !JOB_NAME.test(name)),
     }).toEqual({
       needs: windows.map(([key]) => key),
       if: "${{ !cancelled() && github.repository != 'pingdotgg/t3code' }}",
@@ -350,6 +351,7 @@ describe("first-attempt test timings in the full suite", () => {
         uses: "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
         with: historyCache,
       },
+      unnamed: [],
     });
   });
 });

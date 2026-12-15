@@ -12,6 +12,7 @@ const {
   CASE_TIMINGS_ENV,
   EXACT_ORIGIN,
   JOB_FILE,
+  JOB_NAME,
   MIN_HISTORY,
   assessTimings,
   caseOutlier,
@@ -26,7 +27,6 @@ const {
 } = require("../../scripts/lib/windows-case-timings.ts");
 
 const TITLE = "First-attempt test timings";
-const JOB_NAME = /^[\w .-]{1,60}$/;
 
 const historyFile = (env) =>
   path.resolve(env.GITHUB_WORKSPACE || process.cwd(), CASE_HISTORY_DIR, CASE_HISTORY_FILE);

@@ -22,6 +22,8 @@ const HISTORY_RETENTION_RUNS = 30;
 const MAX_HISTORY_CASES = 100_000;
 const MAX_CASES_PER_RUN = 25_000;
 export const EXACT_ORIGIN = "GitHub job started_at";
+// The Windows jobs of windows-suite-fork.yml; a summary prints only these names.
+export const JOB_NAME = /^(?:Server [1-9]|Web|Other packages)$/;
 const REPO_ROOT = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../..");
 const DIGEST = /^[0-9a-f]{16}$/;
 
@@ -41,6 +43,7 @@ export interface CaseRecord {
 }
 
 export interface EndRecord {
+  readonly files: number;
   readonly executed: number;
   readonly missing: number;
   readonly unfinished: number;
@@ -146,6 +149,7 @@ function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
 
 function endRecord(value: Record<string, unknown>): EndRecord | undefined {
   const fields = [
+    "files",
     "executed",
     "missing",
     "unfinished",
@@ -157,6 +161,7 @@ function endRecord(value: Record<string, unknown>): EndRecord | undefined {
     return undefined;
   }
   return {
+    files: value.files as number,
     executed: value.executed as number,
     missing: value.missing as number,
     unfinished: value.unfinished as number,
@@ -208,8 +213,9 @@ export function runProblems({ runner, cases, end, unreadable }: CaseRun): string
   if (end === undefined) return ["ended before reporting its totals"];
   const problems = [
     end.interrupted && "interrupted",
+    end.files === 0 && "found no test files",
     end.moduleErrors > 0 && `${end.moduleErrors} test files reported errors outside their tests`,
-    end.unfinished > 0 && `${end.unfinished} cases did not finish`,
+    end.unfinished > 0 && `${end.unfinished} cases or test files did not finish`,
     end.errors > 0 && `${end.errors} errors outside tests`,
     end.missing > 0 && `${end.missing} executed cases were not recorded`,
     end.dropped > 0 && `${end.dropped} cases over the record limit`,
@@ -243,7 +249,7 @@ export function jobTimings(
   const started = time(start) ? (start as number) : undefined;
   return {
     job,
-    expectedRuns: count(runCount) ? (runCount as number) : undefined,
+    expectedRuns: count(runCount) && (runCount as number) > 0 ? (runCount as number) : undefined,
     jobStart: started,
     origin: started === undefined ? "missing" : clock === EXACT_ORIGIN ? "exact" : "approximate",
     runs,

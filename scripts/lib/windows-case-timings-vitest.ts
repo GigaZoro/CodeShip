@@ -81,6 +81,7 @@ export class CaseTimingReporter implements Reporter {
       }
     }
     this.#records?.end({
+      files: modules.length,
       executed,
       missing,
       unfinished,
@@ -90,8 +91,7 @@ export class CaseTimingReporter implements Reporter {
           module.errors().length > 0 ||
           [...module.children.allSuites()].some((suite) => suite.errors().length > 0),
       ).length,
-      // A run that finds no test files fails with no module and no error of its own.
-      errors: errors.length + (reason === "failed" && modules.length === 0 ? 1 : 0),
+      errors: errors.length,
       interrupted: reason === "interrupted",
     });
   }

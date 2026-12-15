@@ -26,6 +26,9 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
   let recorded = 0;
   let fileTests = 0;
   const erroredFiles = new Set<string>();
+  const files = new Set<string>();
+  // A worker that exits mid-file reports neither its summary nor a result for the file.
+  const endedFiles = new Set<string>();
   let totals:
     | {
         readonly tests: number;
@@ -36,7 +39,8 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     | undefined;
   for await (const { type, data } of source) {
     if (records === undefined) continue;
-    if (type === "test:start" && data.file) {
+    if (type === "test:enqueue" && data.file) files.add(data.file);
+    else if (type === "test:start" && data.file) {
       const stack = names.get(data.file) ?? [];
       stack.length = data.nesting;
       stack.push(data.name);
@@ -46,6 +50,7 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
       if (NodePath.resolve(data.name) === NodePath.resolve(data.file)) {
         fileTests++;
         erroredFiles.add(data.file);
+        endedFiles.add(data.file);
         continue;
       }
       const failureType =
@@ -81,8 +86,9 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         retried: false,
         repeated: false,
       });
-    } else if (type === "test:summary" && data.file === undefined) {
-      totals = data.counts;
+    } else if (type === "test:summary") {
+      if (data.file === undefined) totals = data.counts;
+      else endedFiles.add(data.file);
     }
   }
   if (records === undefined) return;
@@ -91,9 +97,11 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     ? totals.tests - totals.skipped - totals.todo - totals.cancelled - fileTests
     : recorded;
   records.end({
+    files: files.size,
     executed,
     missing: Math.max(0, executed - recorded),
-    unfinished: totals?.cancelled ?? 0,
+    unfinished:
+      (totals?.cancelled ?? 0) + [...files].filter((each) => !endedFiles.has(each)).length,
     moduleErrors: erroredFiles.size,
     errors: 0,
     interrupted: totals === undefined,

@@ -37,14 +37,14 @@ export default { test: { globals: true, retry: 1, include: ["*.test.js"], ...cas
   for (const [name, text] of Object.entries(files)) {
     NodeFS.writeFileSync(NodePath.join(directory, name), text);
   }
-  return (enabled = true) => {
+  return (enabled = true, args: ReadonlyArray<string> = []) => {
     NodeFS.rmSync(records, { recursive: true, force: true });
     const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: "", CI: "", GITHUB_ACTIONS: "" };
     delete env[CASE_TIMINGS_ENV];
     if (enabled) env[CASE_TIMINGS_ENV] = records;
     const result = NodeChildProcess.spawnSync(
       process.execPath,
-      [NodePath.join(root, "node_modules/vite-plus/dist/bin.js"), "test", "run"],
+      [NodePath.join(root, "node_modules/vite-plus/dist/bin.js"), "test", "run", ...args],
       { cwd: directory, env, encoding: "utf8", timeout: 120_000 },
     );
     const names = NodeFS.existsSync(records) ? NodeFS.readdirSync(records) : [];
@@ -104,6 +104,7 @@ describe("the Vitest case timing reporter", () => {
       ],
       distinct: 5,
       end: {
+        files: 2,
         executed: 5,
         missing: 0,
         unfinished: 0,
@@ -131,6 +132,7 @@ describe("setup fails", () => {
 
     expect({ end: run.end, problems: runProblems(run) }).toEqual({
       end: {
+        files: 2,
         executed: 1,
         missing: 0,
         unfinished: 0,
@@ -143,23 +145,18 @@ describe("setup fails", () => {
     });
   });
 
-  it("counts a run that found no test files against the run", () => {
-    const { status, text } = fixtureFolder({ "notes.txt": "no tests here" })();
-    const run = readCaseRun(text);
-
-    expect({ status, end: run.end, problems: runProblems(run) }).toEqual({
-      status: 1,
-      end: {
-        executed: 0,
-        missing: 0,
-        unfinished: 0,
-        moduleErrors: 0,
-        errors: 1,
-        dropped: 0,
-        interrupted: false,
-      },
-      problems: ["1 errors outside tests"],
+  it("counts a run that found no test files against the run, whether Vitest passes it or not", () => {
+    const run = fixtureFolder({ "notes.txt": "no tests here" });
+    // Web and Desktop pass --passWithNoTests, so an empty discovery there exits 0.
+    const outcomes = [run(), run(true, ["--passWithNoTests"])].map(({ status, text }) => {
+      const parsed = readCaseRun(text);
+      return { status, files: parsed.end?.files, problems: runProblems(parsed) };
     });
+
+    expect(outcomes).toEqual([
+      { status: 1, files: 0, problems: ["found no test files"] },
+      { status: 0, files: 0, problems: ["found no test files"] },
+    ]);
   });
 
   it("gives a case the same identity in every run and leaves timings off without the variable", () => {
