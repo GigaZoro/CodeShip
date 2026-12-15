@@ -9,6 +9,7 @@ const { isIP } = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { StringDecoder } = require("node:string_decoder");
+const { stripVTControlCharacters } = require("node:util");
 const {
   CHECKOUTS_FOLDER,
   DEFAULT_WARM_CHECKOUTS: KEPT_CHECKOUTS,
@@ -3380,8 +3381,8 @@ function releaseNotesFailure(cwd, base, head, report) {
 
 // The early typecheck's packages that have not run within this are left to check:changed: it must not hold a landing up.
 const EARLY_TYPECHECK_TIMEOUT_MS = 10 * 60 * 1000;
-// `vp --version` loads all of vite-plus that `vp run` does, within a second.
-const RUNNER_PROBE_TIMEOUT_MS = 60 * 1000;
+// A type error as tsgo (`error TS2322`) and `astro check` (`error ts(2322)`) print it.
+const TYPE_ERROR = /\berror (?:TS\d+|ts\(\d+\))/;
 // pnpm's copy of the lockfile it installed: the last document of the committed one.
 const INSTALLED_LOCKFILE = "node_modules/.pnpm/lock.yaml";
 
@@ -3443,11 +3444,17 @@ function changedPackages(cwd, base, head, report) {
     }
     return [];
   }
-  const changed = git(
+  const diff = git(
     cwd,
     ["diff", "--no-relative", "--no-renames", "--name-only", "-z", `${base}...${head}`],
-    { trimOutput: false },
-  ).stdout.split("\0");
+    { trimOutput: false, allowFailure: true },
+  );
+  // As in a shallow clone that lacks the commit main and the branch share.
+  if (!diff.ok) {
+    report(`landing: skipped the early typecheck (${diff.stderr.split("\n")[0]})`);
+    return [];
+  }
+  const changed = diff.stdout.split("\0");
   return [...new Set(changed.flatMap((file) => packageOf(file, workspace)?.name ?? []))].sort();
 }
 
@@ -3471,20 +3478,6 @@ async function firstFailingTypecheck(
     return null;
   }
   return record.time("earlyTypecheck", async () => {
-    // A vite-plus whose own modules are missing exits 1 too, which is no fault of the commit.
-    const probe = await runVitePlus(bin, ["--version"], {
-      cwd,
-      timeoutMs: RUNNER_PROBE_TIMEOUT_MS,
-      stdio: ["ignore", "ignore", 2],
-    });
-    const unstarted =
-      unfinishedCause(probe) ?? (probe.code === 0 ? null : `exit code ${probe.code}`);
-    if (unstarted) {
-      report(
-        `landing: skipped the early typecheck, since this worktree's vite-plus does not start (${unstarted}); check:changed still runs it`,
-      );
-      return null;
-    }
     const deadline = performance.now() + timeoutMs;
     for (const name of packages) {
       const left = deadline - performance.now();
@@ -3495,16 +3488,11 @@ async function firstFailingTypecheck(
         break;
       }
       report(`landing: typechecking ${name} on this commit first`);
-      const result = await runVitePlus(bin, ["run", "--cache", "--filter", name, "typecheck"], {
-        cwd,
-        timeoutMs: left,
-        // stderr, so the CLI's last stdout line stays its JSON result.
-        stdio: ["ignore", 2, 2],
-      });
-      const unfinished = unfinishedCause(result);
-      if (unfinished) {
+      const result = await runEarlyTypecheck(bin, name, cwd, left);
+      const unanswered = unansweredCause(result);
+      if (unanswered) {
         report(
-          `landing: the early typecheck of ${name} did not finish (${unfinished}); check:changed still runs it`,
+          `landing: the early typecheck of ${name} gave no answer (${unanswered}); check:changed still runs it`,
         );
         continue;
       }
@@ -3515,24 +3503,42 @@ async function firstFailingTypecheck(
   });
 }
 
-async function runVitePlus(bin, args, { cwd, timeoutMs, stdio }) {
-  const tree = spawnTree(process.execPath, [bin, ...args], { cwd, stdio });
+/** Runs the typecheck of package `name`; `typeError` says whether its output reported one. */
+async function runEarlyTypecheck(bin, name, cwd, timeoutMs) {
+  const tree = spawnTree(process.execPath, [bin, "run", "--cache", "--filter", name, "typecheck"], {
+    cwd,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let typeError = false;
+  for (const stream of [tree.child.stdout, tree.child.stderr]) {
+    let tail = "";
+    stream.setEncoding("utf8");
+    stream.on("data", (chunk) => {
+      // To stderr, so the CLI's last stdout line stays its JSON result.
+      process.stderr.write(chunk);
+      const text = tail + stripVTControlCharacters(chunk);
+      typeError ||= TYPE_ERROR.test(text);
+      tail = text.slice(-32);
+    });
+  }
   const cancelTimer = runAfter(timeoutMs, tree.stop);
   try {
-    return await tree.done;
+    return { ...(await tree.done), typeError };
   } catch (error) {
-    return { code: null, error };
+    return { code: null, error, typeError };
   } finally {
     cancelTimer();
   }
 }
 
-/** Why an early run ended before it could answer, or null when its exit code is its answer. */
-function unfinishedCause({ code, signal, stopped, error }) {
+/** Why an early typecheck says nothing about the commit, or null when its exit code is its answer. */
+function unansweredCause({ code, signal, stopped, error, typeError }) {
   if (error) return error.message;
   // Before the code: Windows gives a process tree it ends exit code 1.
   if (stopped) return "it ran out of the early typecheck's time";
-  return code === null ? `stopped by ${signal}` : null;
+  if (code === null) return `stopped by ${signal}`;
+  // As when the install lacks the compiler: only a type error is the commit's fault.
+  return code === 0 || typeError ? null : `exit code ${code} with no type error`;
 }
 
 // Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
@@ -7102,7 +7108,7 @@ module.exports = {
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
     dropTransientRef,
-    unfinishedCause,
+    unansweredCause,
     fetchMain,
     rebaseOnto,
     refreshRebasedDependencies,

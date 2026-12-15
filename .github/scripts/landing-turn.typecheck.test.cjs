@@ -7,7 +7,7 @@ const path = require("node:path");
 const {
   land,
   landRemote,
-  testing: { acquireCheckoutSlot, unfinishedCause },
+  testing: { acquireCheckoutSlot, unansweredCause },
 } = require("./landing-turn.cjs");
 const { recordLandingPass } = require("./landing-record.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -20,10 +20,10 @@ const STEPS = "early-steps.log";
 const LOCKED = "---\npackageManagerDependencies: {}\n\n---\nlockfileVersion: '9.0'\n";
 const INSTALLED = "lockfileVersion: '9.0'\n";
 
-// Stands in for the worktree's `vp`, which starts and finds every file formatted. In `run --cache --filter <package>
-// typecheck`, a package with a file that holds "type error" fails, "hung up" kills the typecheck, "takes long" keeps it
-// running and "saved meanwhile" stands for an edit saved while it runs, which fixes the file. It logs each package it
-// typechecks, and each install, which a landing must not run: release holds a worktree reinstalled after setup.
+// Stands in for the worktree's `vp`, whose `fmt` finds every file formatted. In `run --cache --filter <package> typecheck`,
+// a package with a file that holds "type error" fails, "compiler missing" fails with no type error, "hung up" is killed,
+// "takes long" keeps running and "saved meanwhile" is an edit saved while it runs, which fixes the file. It logs each
+// package it typechecks, and each install, which a landing must not run: release holds a worktree reinstalled after setup.
 function installTypechecker(dir, version = "1.0.0") {
   const install = path.join(dir, "node_modules", "vite-plus");
   fs.mkdirSync(path.join(install, "bin"), { recursive: true });
@@ -37,7 +37,7 @@ function installTypechecker(dir, version = "1.0.0") {
       'const path = require("node:path");',
       "const args = process.argv.slice(2);",
       `const log = (line) => fs.appendFileSync(${JSON.stringify(STEPS)}, line + "\\n");`,
-      'if (args[0] === "fmt" || args[0] === "--version") process.exit(0);',
+      'if (args[0] === "fmt") process.exit(0);',
       'if (args[0] === "i" || args[0] === "install") { log("install"); process.exit(0); }',
       "const [run, cache, filter, name, task] = args;",
       'if (`${run} ${cache} ${filter} ${task}` !== "run --cache --filter typecheck") process.exit(9);',
@@ -53,6 +53,7 @@ function installTypechecker(dir, version = "1.0.0") {
       "}",
       'if (holds("hung up")) process.kill(process.pid, "SIGKILL");',
       'if (holds("takes long")) setInterval(() => {}, 1000);',
+      'else if (holds("compiler missing")) { console.error("Error: Cannot find module \'@effect/tsgo-linux-x64\'"); process.exit(1); }',
       'else if (holds("type error")) { console.error(`${dir}: error TS2322`); process.exit(2); }',
     ].join("\n"),
   );
@@ -385,13 +386,11 @@ test("an untracked file git is set not to show still stops the landing, since a 
   }
 });
 
-test("a vite-plus that does not start leaves the typecheck to check:changed", async () => {
+test("a typecheck that fails with no type error leaves the landing to check:changed", async () => {
   const { root, origin, dir, edit } = workspace();
   try {
-    edit("packages/app/src/app.ts", "export const value = 2;\n");
-    // As an install missing vite-plus's own modules: every command, `--version` too, exits 1 before it runs.
-    const bin = path.join(dir, "node_modules", "vite-plus", "bin", "vp");
-    fs.writeFileSync(bin, `require("./missing-binding");\n${fs.readFileSync(bin, "utf8")}`);
+    // As an install that lacks the compiler: the commit's code is not what failed.
+    edit("packages/app/src/app.ts", "// compiler missing\nexport const value = 2;\n");
     const reports = [];
     let checked = false;
 
@@ -404,8 +403,36 @@ test("a vite-plus that does not start leaves the typecheck to check:changed", as
 
     assert.equal(landed.status, "landed");
     assert.equal(checked, true);
+    assert.deepEqual(steps(dir), ["@fixture/app"]);
+    assert.match(
+      reports.join("\n"),
+      /@fixture\/app gave no answer \(exit code 1 with no type error\)/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a shallow clone that lacks the commit main and the branch share still offloads, with the drift check", async () => {
+  const { root, git, dir, edit } = workspace();
+  try {
+    edit("packages/app/src/app.ts", BROKEN);
+    // The branch's own commit stands in for the clone's depth: what it shares with main is beyond it.
+    fs.writeFileSync(path.join(dir, ".git", "shallow"), `${git(dir, "rev-parse", "HEAD")}\n`);
+    let asked = false;
+
+    const refused = await landRemote({
+      cwd: dir,
+      hosts: "vps-box",
+      remoteDir: "/opt/CodeShip",
+      localHostname: "lander-host",
+      probeHost: async ({ host }) => ((asked = true), { host, ok: false, reason: "no host here" }),
+      runRemote: () => assert.fail("offloaded to a host this test has not got"),
+    });
+
+    assert.equal(refused.status, "remote-refused");
+    assert.equal(asked, true);
     assert.deepEqual(steps(dir), []);
-    assert.match(reports.join("\n"), /vite-plus does not start \(exit code 1\)/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -431,7 +458,7 @@ test("the early typecheck has one time limit for all its packages", async () => 
     assert.equal(checked, true);
     // The package after the one that used the time up is left to check:changed.
     assert.deepEqual(steps(dir), ["@fixture/app"]);
-    assert.match(reports.join("\n"), /typecheck of @fixture\/app did not finish \(it ran out of/);
+    assert.match(reports.join("\n"), /typecheck of @fixture\/app gave no answer \(it ran out of/);
     assert.match(reports.join("\n"), /ran out of time before @fixture\/other/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -523,20 +550,26 @@ test("a typecheck that cannot finish leaves the landing to check:changed", POSIX
 
     assert.equal(landed.status, "landed");
     assert.equal(checked, true);
-    assert.match(reports.join("\n"), /early typecheck of @fixture\/app did not finish/);
+    assert.match(reports.join("\n"), /early typecheck of @fixture\/app gave no answer/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("a run its time limit stopped did not finish, whatever exit code Windows gave it", () => {
+test("only a typecheck that ran to a type error, or passed, answers for the commit", () => {
+  // Whatever exit code Windows gave a process tree the time limit stopped.
   assert.match(
-    unfinishedCause({ code: 1, signal: null, stopped: true }),
+    unansweredCause({ code: 1, signal: null, stopped: true, typeError: true }),
     /ran out of the early typecheck's time/,
   );
   assert.equal(
-    unfinishedCause({ code: null, signal: "SIGKILL", stopped: false }),
+    unansweredCause({ code: null, signal: "SIGKILL", stopped: false, typeError: false }),
     "stopped by SIGKILL",
   );
-  assert.equal(unfinishedCause({ code: 2, signal: null, stopped: false }), null);
+  assert.equal(
+    unansweredCause({ code: 1, signal: null, stopped: false, typeError: false }),
+    "exit code 1 with no type error",
+  );
+  assert.equal(unansweredCause({ code: 2, signal: null, stopped: false, typeError: true }), null);
+  assert.equal(unansweredCause({ code: 0, signal: null, stopped: false, typeError: false }), null);
 });
