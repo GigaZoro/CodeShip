@@ -645,23 +645,70 @@ const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
   return models;
 });
 
-const decodeCodexModelsCacheStamp = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ fetched_at: Schema.String })),
+const decodeCodexSavedCatalog = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      fetched_at: Schema.String,
+      models: Schema.Array(
+        Schema.Struct({
+          slug: Schema.String,
+          supported_reasoning_levels: Schema.optionalKey(
+            Schema.NullOr(Schema.Array(Schema.Struct({ effort: Schema.String }))),
+          ),
+        }),
+      ),
+    }),
+  ),
 );
 
-const readCodexModelsCacheFetchedAt = Effect.fn("readCodexModelsCacheFetchedAt")(function* (
-  codexHome: string,
-) {
+/** Codex's saved catalog: when it was fetched, and the reasoning efforts of each model. */
+const readCodexSavedCatalog = Effect.fn("readCodexSavedCatalog")(function* (codexHome: string) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const text = yield* fileSystem
     .readFileString(path.join(codexHome, "models_cache.json"))
     .pipe(Effect.option);
-  return Option.flatMap(text, decodeCodexModelsCacheStamp).pipe(
-    Option.flatMap((stamp) => DateTime.make(stamp.fetched_at)),
-    Option.match({ onNone: () => Number.NaN, onSome: DateTime.toEpochMillis }),
+  return Option.flatMap(text, decodeCodexSavedCatalog).pipe(
+    Option.flatMap((saved) =>
+      Option.map(DateTime.make(saved.fetched_at), (fetchedAt) => ({
+        fetchedAtMs: DateTime.toEpochMillis(fetchedAt),
+        efforts: new Map(
+          saved.models.map((model) => [
+            model.slug,
+            (model.supported_reasoning_levels ?? []).map((level) => level.effort),
+          ]),
+        ),
+      })),
+    ),
+    Option.getOrUndefined,
   );
 });
+
+const codexReasoningEffortIds = (model: ServerProviderModel): ReadonlyArray<string> => {
+  const descriptor = model.capabilities?.optionDescriptors?.find(
+    (candidate) => candidate.id === "reasoningEffort",
+  );
+  return descriptor?.type === "select" ? descriptor.options.map((option) => option.id) : [];
+};
+
+/** The models both list, at least one, offer the same efforts in each. */
+const listingMatchesSavedCatalog = (
+  models: ReadonlyArray<ServerProviderModel>,
+  saved: ReadonlyMap<string, ReadonlyArray<string>>,
+) => {
+  const shared = models.filter((model) => saved.has(model.slug));
+  return (
+    shared.length > 0 &&
+    shared.every((model) => {
+      const listed = codexReasoningEffortIds(model);
+      const savedEfforts = saved.get(model.slug) ?? [];
+      return (
+        listed.length === savedEfforts.length &&
+        listed.every((effort) => savedEfforts.includes(effort))
+      );
+    })
+  );
+};
 
 const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
   effect: Effect.Effect<A, E, R>,
@@ -677,10 +724,9 @@ const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
 });
 
 /**
- * Every Codex client on the machine shares that file, and the backend tailors
- * the catalog to each client's originator: the plain CLI does not get Sol
- * Ultrafast. App-server refreshes the catalog online at startup, so wait until
- * a write newer than this process's spawn lands, then list again.
+ * Every Codex client shares models_cache.json, and the backend tailors it to each client's
+ * originator. App-server refreshes it online at startup, so a listing is live once a write newer
+ * than this spawn lands and the listing offers the efforts it saved: another client may write first.
  */
 export const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(function* (input: {
   readonly client: CodexClient.CodexAppServerClient["Service"];
@@ -693,27 +739,29 @@ export const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(
     input.deadlineMs,
   );
   if (models === undefined) return undefined;
-  const refreshed = yield* withCodexDiscoveryDeadline(
-    readCodexModelsCacheFetchedAt(input.codexHome).pipe(
+  let latest = models;
+  const live = yield* withCodexDiscoveryDeadline(
+    Effect.gen(function* () {
+      const saved = yield* readCodexSavedCatalog(input.codexHome);
+      if (saved === undefined || !(saved.fetchedAtMs >= input.spawnedAtMs)) return undefined;
+      latest = yield* requestAllCodexModels(input.client);
+      return listingMatchesSavedCatalog(latest, saved.efforts) ? latest : undefined;
+    }).pipe(
       Effect.repeat({
         schedule: Schedule.spaced(CODEX_CATALOG_REFRESH_POLL),
-        until: (fetchedAtMs) => fetchedAtMs >= input.spawnedAtMs,
+        until: (listed) => listed !== undefined,
       }),
     ),
     input.deadlineMs,
     CODEX_CATALOG_REFRESH_TIMEOUT_MS,
   );
-  if (refreshed === undefined) {
+  if (live === undefined) {
     yield* Effect.logWarning(
       "Codex did not refresh its model catalog in time; using the cached catalog.",
     );
-    return { models, cached: true };
+    return { models: latest, cached: true };
   }
-  const relisted = yield* withCodexDiscoveryDeadline(
-    requestAllCodexModels(input.client),
-    input.deadlineMs,
-  );
-  return relisted === undefined ? { models, cached: true } : { models: relisted, cached: false };
+  return { models: live, cached: false };
 });
 
 /** Set originator at spawn; the pre-initialize refresh otherwise overwrites shared cache with plain-CLI models. */
@@ -991,36 +1039,54 @@ export type CodexAppServerProbe = (input: {
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path | Scope.Scope
 >;
 
+const NO_PROBE_EVIDENCE = { listedLive: false, signedOut: false };
+
 /**
- * Tracks whether the latest probe listed Codex's live catalog. A rediscovery that lacks one
- * (Codex's saved catalog, or no listing) is marked stale, since it can predate an effort.
+ * Tracks what the latest probe saw. A rediscovery is `staleCatalog` unless its probe listed
+ * Codex's live catalog under credentials that did not change meanwhile, since a saved catalog,
+ * no listing, or another account's listing can predate an effort. It is `signedOut` only when
+ * Codex itself reported the account signed out.
  */
 export const makeCodexCatalogProbe = Effect.fn("makeCodexCatalogProbe")(function* (
   probe: CodexAppServerProbe = probeCodexAppServerProvider,
 ) {
-  const listedLive = yield* Ref.make(false);
+  const evidence = yield* Ref.make(NO_PROBE_EVIDENCE);
+  const credentials = yield* Ref.make(0);
   const trackedProbe: CodexAppServerProbe = (input) =>
-    Ref.set(listedLive, false).pipe(
+    Ref.set(evidence, NO_PROBE_EVIDENCE).pipe(
       Effect.andThen(probe(input)),
       Effect.tap((snapshot) =>
-        Ref.set(listedLive, snapshot.models !== undefined && snapshot.modelsCached !== true),
+        Ref.set(evidence, {
+          listedLive: snapshot.models !== undefined && snapshot.modelsCached !== true,
+          signedOut: !snapshot.account.account && snapshot.account.requiresOpenaiAuth,
+        }),
+      ),
+      Effect.tapError((error) =>
+        Ref.set(evidence, {
+          listedLive: false,
+          signedOut: isCodexLoginRejected({ message: error.message }),
+        }),
       ),
     );
   return {
     probe: trackedProbe,
-    rediscover: <E, R>(refresh: Effect.Effect<Pick<ServerProvider, "auth" | "models">, E, R>) =>
-      Ref.set(listedLive, false).pipe(
-        Effect.andThen(refresh),
-        Effect.flatMap((provider) =>
-          Ref.get(listedLive).pipe(
-            Effect.map((live) => ({
-              auth: provider.auth,
-              models: provider.models,
-              staleCatalog: !live,
-            })),
-          ),
-        ),
-      ),
+    /** Call when the account's saved sign-in changes outside T3. */
+    credentialsChanged: Ref.update(credentials, (generation) => generation + 1),
+    rediscover: Effect.fn("CodexCatalogProbe.rediscover")(function* <E, R>(
+      refresh: Effect.Effect<Pick<ServerProvider, "auth" | "models">, E, R>,
+    ) {
+      const generation = yield* Ref.get(credentials);
+      yield* Ref.set(evidence, NO_PROBE_EVIDENCE);
+      const provider = yield* refresh;
+      const seen = yield* Ref.get(evidence);
+      const sameCredentials = (yield* Ref.get(credentials)) === generation;
+      return {
+        auth: provider.auth,
+        models: provider.models,
+        staleCatalog: !(seen.listedLive && sameCredentials),
+        signedOut: sameCredentials && provider.auth.status === "unauthenticated" && seen.signedOut,
+      };
+    }),
   };
 });
 

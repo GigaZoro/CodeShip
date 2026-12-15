@@ -2616,6 +2616,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                       status: signedOut ? ("unauthenticated" as const) : ("authenticated" as const),
                     },
                     models: signedOut ? [] : effortCatalog(fresh),
+                    ...(signedOut ? { signedOut } : {}),
                   }),
             ),
           ),
@@ -17266,6 +17267,7 @@ describe("CodexAdapterV2 effort check at session open", () => {
         rediscoverModels: Effect.succeed({
           auth: { status: "unauthenticated" as const },
           models: [],
+          signedOut: true,
         }),
       });
       const error = yield* open("signed-out");

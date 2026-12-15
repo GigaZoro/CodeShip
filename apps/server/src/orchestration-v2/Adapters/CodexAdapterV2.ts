@@ -1063,13 +1063,21 @@ function advertisedCodexReasoningEfforts(
 ): ReadonlyArray<string> | undefined {
   // A custom model copies another model's capabilities, so only discovered models are evidence.
   const discoveredModels = models.filter((candidate) => !candidate.isCustom);
+  const slug = model.trim();
+  // Resolving a custom slug among discovered models would judge it by another model's efforts.
+  if (
+    models.some((candidate) => candidate.isCustom && candidate.slug === slug) &&
+    !discoveredModels.some((candidate) => candidate.slug === slug)
+  ) {
+    return undefined;
+  }
   const resolvedSlug = resolveSelectableModel(CODEX_PROVIDER, model, discoveredModels);
   const matched =
     (resolvedSlug !== null
       ? discoveredModels.find((candidate) => candidate.slug === resolvedSlug)
       : undefined) ??
     discoveredModels.find(
-      (candidate) => codexModelFamily(candidate.slug) === codexModelFamily(model.trim()),
+      (candidate) => codexModelFamily(candidate.slug) === codexModelFamily(slug),
     );
   const descriptors = matched?.capabilities?.optionDescriptors;
   if (descriptors === undefined) {
@@ -1112,9 +1120,13 @@ function codexEffortEvidence(
 // A probe can queue behind one already running, and each includes a 20 s sign-in check.
 const CODEX_MODEL_REDISCOVERY_TIMEOUT = "60 seconds";
 
-/** The account probed again. `staleCatalog`: the models are not a live listing from this probe. */
+/**
+ * The account probed again. `staleCatalog`: the models are not a live listing from this probe.
+ * `signedOut`: Codex itself reported the account signed out.
+ */
 export type CodexModelRediscovery = Pick<ServerProvider, "auth" | "models"> & {
   readonly staleCatalog?: boolean;
+  readonly signedOut?: boolean;
 };
 
 /**
@@ -1137,6 +1149,8 @@ export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexMo
     if ((evidence === "refused" || evidence === "unavailable") && rediscover !== undefined) {
       const fresh = yield* rediscover;
       if (fresh?.auth.status === "unauthenticated") {
+        // Without Codex's own word, as when managed Codex is not installed, the session says why.
+        if (fresh.signedOut !== true) return publishedModels;
         return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
           driver: CODEX_PROVIDER,
           providerSessionId: input.providerSessionId,

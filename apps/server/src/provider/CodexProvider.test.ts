@@ -17,6 +17,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import type * as CodexClient from "effect-codex-app-server/client";
+import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
 import { V2GetAccountResponse } from "effect-codex-app-server/schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -27,7 +28,6 @@ import {
   codexRoutesSpendNativeQuota,
   makeCodexCatalogProbe,
   makeCodexSkillsProbe,
-  makeUnavailableCodexProvider,
   mapCodexModelCapabilities,
   requestCodexChatGptModels,
   type CodexAppServerProviderSnapshot,
@@ -391,53 +391,165 @@ it("reports native quota only for an OpenAI login on a native route", () => {
 
 const probedSnapshot = (
   listing: Pick<CodexAppServerProviderSnapshot, "models" | "modelsCached">,
+  signedIn = true,
 ): CodexAppServerProviderSnapshot => ({
-  account: decodeAccount({ account: { type: "gcp" }, requiresOpenaiAuth: false }),
+  account: decodeAccount(
+    signedIn
+      ? { account: { type: "gcp" }, requiresOpenaiAuth: false }
+      : { account: null, requiresOpenaiAuth: true },
+  ),
   version: "0.172.0",
   skills: [],
   ...listing,
 });
 
 it.effect.each([
-  { listing: "Codex's live catalog", snapshot: probedSnapshot({ models: [] }), stale: false },
+  {
+    listing: "Codex's live catalog",
+    snapshot: probedSnapshot({ models: [] }),
+    expected: { staleCatalog: false, signedOut: false },
+  },
   {
     listing: "the catalog Codex saved earlier",
     snapshot: probedSnapshot({ models: [], modelsCached: true }),
-    stale: true,
+    expected: { staleCatalog: true, signedOut: false },
   },
-  { listing: "no catalog", snapshot: probedSnapshot({ models: undefined }), stale: true },
-])("marks a rediscovery that probed $listing as stale: $stale", ({ snapshot, stale }) =>
+  {
+    listing: "no catalog",
+    snapshot: probedSnapshot({ models: undefined }),
+    expected: { staleCatalog: true, signedOut: false },
+  },
+  {
+    listing: "a signed-out account",
+    snapshot: probedSnapshot({ models: [] }, false),
+    expected: { staleCatalog: false, signedOut: true },
+  },
+  {
+    listing: "Codex's live catalog while the sign-in changed",
+    snapshot: probedSnapshot({ models: [] }),
+    credentialsChange: true,
+    expected: { staleCatalog: true, signedOut: false },
+  },
+  {
+    listing: "a signed-out account while the sign-in changed",
+    snapshot: probedSnapshot({ models: [] }, false),
+    credentialsChange: true,
+    expected: { staleCatalog: true, signedOut: false },
+  },
+])("reports what a rediscovery that probed $listing proves", (row) =>
   Effect.gen(function* () {
-    const catalog = yield* makeCodexCatalogProbe(() => Effect.succeed(snapshot));
+    let duringProbe: Effect.Effect<void> = Effect.void;
+    const catalog = yield* makeCodexCatalogProbe(() => duringProbe.pipe(Effect.as(row.snapshot)));
+    if (row.credentialsChange === true) duringProbe = catalog.credentialsChanged;
     const fresh = yield* catalog.rediscover(
       checkCodexProviderStatus(decodeSettings({}), catalog.probe, {}),
     );
-    assert.strictEqual(fresh.staleCatalog, stale);
+    assert.deepEqual(
+      { staleCatalog: fresh.staleCatalog, signedOut: fresh.signedOut },
+      row.expected,
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("marks a rediscovery stale when its refresh never reached a probe", () =>
+it.effect("reports a sign-out when Codex rejects the account's login", () =>
   Effect.gen(function* () {
-    const settings = decodeSettings({});
     const catalog = yield* makeCodexCatalogProbe(() =>
-      Effect.succeed(probedSnapshot({ models: [] })),
+      Effect.fail(
+        new CodexAppServerRequestError({
+          code: -32603,
+          errorMessage: "workspace routing discovery unauthorized (401)",
+        }),
+      ),
     );
-    yield* checkCodexProviderStatus(settings, catalog.probe, {});
-    const fresh = yield* catalog.rediscover(makeUnavailableCodexProvider(settings, null));
-    assert.isTrue(fresh.staleCatalog);
+    const fresh = yield* catalog.rediscover(
+      catalog
+        .probe({ probeTimeoutMs: 1_000, binaryPath: "codex", cwd: "/" })
+        .pipe(
+          Effect.scoped,
+          Effect.exit,
+          Effect.as({ auth: { status: "unauthenticated" as const }, models: [] }),
+        ),
+    );
+    assert.deepEqual(
+      { staleCatalog: fresh.staleCatalog, signedOut: fresh.signedOut },
+      {
+        staleCatalog: true,
+        signedOut: true,
+      },
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect.each([
-  { refresh: "lands", fetchedAt: "1970-01-01T00:00:00.000Z", cached: false, listings: 2 },
-  { refresh: "does not land", fetchedAt: "1969-12-31T23:59:59.000Z", cached: true, listings: 1 },
+  { check: "never reached a probe", status: "unknown" as const },
+  { check: "found no saved sign-in without asking Codex", status: "unauthenticated" as const },
+])("proves nothing when the account check $check", ({ status }) =>
+  Effect.gen(function* () {
+    const catalog = yield* makeCodexCatalogProbe(() =>
+      Effect.succeed(probedSnapshot({ models: [] }, false)),
+    );
+    yield* checkCodexProviderStatus(decodeSettings({}), catalog.probe, {});
+    const fresh = yield* catalog.rediscover(Effect.succeed({ auth: { status }, models: [] }));
+    assert.deepEqual(
+      { staleCatalog: fresh.staleCatalog, signedOut: fresh.signedOut },
+      {
+        staleCatalog: true,
+        signedOut: false,
+      },
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const listedAstra = (efforts: ReadonlyArray<string>) => ({
+  data: [
+    {
+      model: "gpt-6.3-astra",
+      displayName: "GPT-6.3 Astra",
+      isDefault: true,
+      defaultReasoningEffort: efforts[0],
+      supportedReasoningEfforts: efforts.map((reasoningEffort) => ({
+        reasoningEffort,
+        description: "",
+      })),
+    },
+  ],
+  nextCursor: null,
+});
+
+it.effect.each([
+  {
+    refresh: "lands and the listing offers what it saved",
+    fetchedAt: "1970-01-01T00:00:00.000Z",
+    relists: [["high", "persistent"]],
+    expected: { cached: false, efforts: ["high", "persistent"] },
+  },
+  {
+    refresh: "does not land",
+    fetchedAt: "1969-12-31T23:59:59.000Z",
+    relists: [["high", "persistent"]],
+    expected: { cached: true, efforts: ["high"] },
+  },
+  {
+    refresh: "lands from another client before this app-server's own",
+    fetchedAt: "1970-01-01T00:00:00.000Z",
+    relists: [["high"], ["high", "persistent"]],
+    expected: { cached: false, efforts: ["high", "persistent"] },
+  },
+  {
+    refresh: "lands from another client and this app-server keeps its old listing",
+    fetchedAt: "1970-01-01T00:00:00.000Z",
+    relists: [["high"]],
+    expected: { cached: true, efforts: ["high"] },
+  },
 ])(
-  "reports the ChatGPT catalog as Codex's saved one when its online refresh $refresh",
-  ({ fetchedAt, cached, listings }) =>
+  "reports the ChatGPT catalog as live only when its online refresh $refresh",
+  ({ fetchedAt, relists, expected }) =>
     Effect.gen(function* () {
+      const listings = [["high"], ...relists];
       let requests = 0;
       const client = {
-        request: () => Effect.sync(() => (requests++, { data: [], nextCursor: null })),
+        request: () =>
+          Effect.sync(() => listedAstra(listings[Math.min(requests++, listings.length - 1)]!)),
       } as unknown as CodexClient.CodexAppServerClient["Service"];
       const listing = yield* requestCodexChatGptModels({
         client,
@@ -447,12 +559,33 @@ it.effect.each([
       }).pipe(Effect.forkChild({ startImmediately: true }));
       yield* TestClock.adjust("3 seconds");
       const result = yield* Fiber.join(listing);
-      assert.deepEqual({ cached: result?.cached, requests }, { cached, requests: listings });
+      const descriptor = result?.models[0]?.capabilities?.optionDescriptors?.find(
+        (option) => option.id === "reasoningEffort",
+      );
+      assert.deepEqual(
+        {
+          cached: result?.cached,
+          efforts:
+            descriptor?.type === "select" ? descriptor.options.map((option) => option.id) : [],
+        },
+        expected,
+      );
     }).pipe(
       Effect.provide(
         Layer.merge(
           FileSystem.layerNoop({
-            readFileString: () => Effect.succeed(JSON.stringify({ fetched_at: fetchedAt })),
+            readFileString: () =>
+              Effect.succeed(
+                JSON.stringify({
+                  fetched_at: fetchedAt,
+                  models: [
+                    {
+                      slug: "gpt-6.3-astra",
+                      supported_reasoning_levels: [{ effort: "high" }, { effort: "persistent" }],
+                    },
+                  ],
+                }),
+              ),
           }),
           Path.layer,
         ),

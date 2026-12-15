@@ -949,7 +949,11 @@ describe("AB#7416 pre-send model and effort verification", () => {
     ];
     const probe = (
       answer:
-        | { readonly models: ReadonlyArray<ServerProviderModel>; readonly staleCatalog?: boolean }
+        | {
+            readonly models: ReadonlyArray<ServerProviderModel>;
+            readonly staleCatalog?: boolean;
+            readonly signedOut?: boolean;
+          }
         | undefined,
       status: "authenticated" | "unauthenticated" | "unknown" = "authenticated",
     ) => {
@@ -1030,6 +1034,21 @@ describe("AB#7416 pre-send model and effort verification", () => {
         }),
     );
 
+    it.effect(
+      "leaves a custom model's effort to Codex when its slug resolves to another model",
+      () =>
+        Effect.gen(function* () {
+          const published: ReadonlyArray<ServerProviderModel> = [
+            discovered("gpt-5.4", ["low"]),
+            { slug: "gpt-5-codex", name: "gpt-5-codex", isCustom: true, capabilities: null },
+          ];
+          const { calls, rediscover } = probe({ models: published });
+          const models = yield* verify(select("gpt-5-codex", "persistent"), published, rediscover);
+          assert.strictEqual(models, published);
+          assert.equal(calls.count, 0);
+        }),
+    );
+
     it.effect("accepts an effort a fresh catalog advertises for a future tier", () =>
       Effect.gen(function* () {
         const models = [discovered("gpt-6.2-sol", ["low", "ultra", "super-high"])];
@@ -1101,7 +1120,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
 
     it.effect("stops a signed-out account before sending, as a sign-in failure", () =>
       Effect.gen(function* () {
-        const { calls, rediscover } = probe({ models: [] }, "unauthenticated");
+        const { calls, rediscover } = probe({ models: [], signedOut: true }, "unauthenticated");
         const exit = yield* Effect.exit(verify(select(ASTRA, "persistent"), [], rediscover));
         if (!Exit.isFailure(exit)) throw new Error("expected the signed-out start to stop");
         const error = Cause.squash(exit.cause);
@@ -1110,6 +1129,14 @@ describe("AB#7416 pre-send model and effort verification", () => {
           makeProviderFailure({ cause: error }).code,
           AUTHENTICATION_FAILED_FAILURE_CODE,
         );
+        assert.equal(calls.count, 1);
+      }),
+    );
+
+    it.effect("leaves a sign-out Codex did not report to the session to explain", () =>
+      Effect.gen(function* () {
+        const { calls, rediscover } = probe({ models: [] }, "unauthenticated");
+        assert.deepEqual(yield* verify(select(ASTRA, "persistent"), [], rediscover), []);
         assert.equal(calls.count, 1);
       }),
     );

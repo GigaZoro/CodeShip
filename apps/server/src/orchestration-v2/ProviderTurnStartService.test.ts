@@ -8676,9 +8676,9 @@ effectIt.effect(
     }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
-effectIt.effect(
-  "AB#7416: manual named effort stays binding on confirmed pre-send option rejection and never retries or sends a prompt",
-  () =>
+effectIt.effect.each([{ worker: "settles" }, { worker: "would retry", willRetry: true }])(
+  "AB#7416: manual named effort stays binding on confirmed pre-send option rejection and never retries or sends a prompt when the worker $worker",
+  ({ willRetry }) =>
     Effect.gen(function* () {
       const accountA = ProviderInstanceId.make("codex-account-a");
       const accountB = ProviderInstanceId.make("codex-account-b");
@@ -8691,6 +8691,7 @@ effectIt.effect(
       const harness = makeUsageLimitFailoverHarness({
         prompt: "Binding named effort request",
         failoverLaunch,
+        ...(willRetry === undefined ? {} : { willRetry }),
         openNonLimitErrors: new Map([
           [
             accountA,

@@ -589,6 +589,8 @@ export const CodexDriver: ProviderDriver<
     if (effectiveConfig.enabled) {
       yield* fileSystem.watch(accountKey).pipe(
         Stream.filter((event) => pathService.basename(event.path) === "auth.json"),
+        // Before the debounce: a probe that ends meanwhile must not refuse for the new account.
+        Stream.tap(() => catalogProbe.credentialsChanged),
         Stream.debounce(Duration.millis(250)),
         Stream.runForEach(() => snapshot.refresh.pipe(Effect.ignoreCause({ log: true }))),
         Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
