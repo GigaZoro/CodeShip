@@ -17,6 +17,7 @@ import {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTHENTICATION_FAILED_FAILURE_CODE,
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
@@ -34,6 +35,7 @@ import { CodexSettings } from "@t3tools/contracts/settings";
 import {
   MODEL_NOT_SUPPORTED_FAILURE_CODE,
   makeProviderFailure,
+  OPTION_NOT_SUPPORTED_FAILURE_CODE,
 } from "@t3tools/provider-core/server/failure";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -2530,6 +2532,145 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
+  // AB#12351: a resumed delegated run asked for an advertised effort before the catalog loaded.
+  it.effect.each<{ case: string; outcome: string; fresh: ReadonlyArray<string> | undefined }>([
+    {
+      case: "a catalog that loads after the session opened",
+      outcome: "sends the turn once",
+      fresh: ["low", "persistent"],
+    },
+    {
+      case: "a fresh catalog without the effort",
+      outcome: "refuses it before sending",
+      fresh: ["low", "high"],
+    },
+    {
+      case: "a probe that never answers",
+      outcome: "holds the prompt for a retry",
+      fresh: undefined,
+    },
+  ])("probes once for a persistent-effort turn and $outcome on $case", ({ fresh }) =>
+    Effect.gen(function* () {
+      const nativeThreadId = "thread-late-catalog";
+      const prompt = "Resume the delegated task.";
+      const methods: string[] = [];
+      const effortCatalog = (
+        efforts: ReadonlyArray<string>,
+      ): ReadonlyArray<ServerProviderModel> => [
+        {
+          slug: CODEX_TEST_MODEL_SELECTION.model,
+          name: CODEX_TEST_MODEL_SELECTION.model,
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                options: efforts.map((id) => ({ id, label: id })),
+              },
+            ],
+          },
+        },
+      ];
+      let rediscoveries = 0;
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "late-catalog",
+          entries: codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: "turn-late",
+            prompt,
+            effort: "persistent",
+          }),
+        }),
+        undefined,
+        (method) => Effect.sync(() => methods.push(method)),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          models: Effect.succeed([]),
+          rediscoverModels: Effect.sync(() => rediscoveries++).pipe(
+            Effect.andThen(
+              fresh === undefined
+                ? Effect.never
+                : Effect.succeed({
+                    auth: { status: "authenticated" as const },
+                    models: effortCatalog(fresh),
+                  }),
+            ),
+          ),
+        },
+      );
+      const turn = yield* harness.runtime
+        .startTurn({
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-late-catalog"),
+            text: prompt,
+          }),
+          modelSelection: {
+            ...CODEX_TEST_MODEL_SELECTION,
+            options: [{ id: "reasoningEffort", value: "persistent" }],
+          },
+        })
+        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
+      if (fresh === undefined) yield* TestClock.adjust("60 seconds");
+      const exit = yield* Fiber.join(turn);
+      // The session opened without an effort, so only the turn probed again, and only once.
+      assert.equal(rediscoveries, 1);
+      if (fresh?.includes("persistent")) {
+        assert.isTrue(Exit.isSuccess(exit));
+        assert.deepEqual(
+          methods.filter((method) => method === "turn/start"),
+          ["turn/start"],
+        );
+        return;
+      }
+      assert.notInclude(methods, "turn/start");
+      if (!Exit.isFailure(exit)) return yield* Effect.die("expected the turn to stay unsent");
+      // The turn-start service looks through the cause chain for a start refused before the prompt.
+      const causes: Array<unknown> = [];
+      for (
+        let cause: unknown = Cause.squash(exit.cause);
+        Predicate.isObject(cause) && !causes.includes(cause);
+        cause = Predicate.hasProperty(cause, "cause") ? cause.cause : undefined
+      )
+        causes.push(cause);
+      assert.isTrue(
+        causes.some(
+          (cause) => ProviderAdapter.isTurnStartError(cause) && cause.beforePrompt === true,
+        ),
+      );
+      const failure = makeProviderFailure({ cause: exit.cause });
+      if (fresh === undefined) {
+        assert.equal(failure.code, ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
+        assert.isTrue(failure.retryable);
+      } else {
+        assert.equal(failure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
+        assert.strictEqual(failure.catalogAdvertised, false);
+      }
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+      Effect.scoped,
+    ),
+  );
+
   const makeCodexReplayHarness = (
     transcript: CodexReplay.CodexAppServerReplayTranscript,
     onEvent: (event: ProviderAdapter.ProviderAdapterV2Event) => Effect.Effect<unknown> = () =>
@@ -2549,7 +2690,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       "onAuthenticationFailed" | "readSignedOut"
     > = {},
     promptSuggestions: Effect.Effect<boolean> = Effect.succeed(false),
-    models?: CodexAdapterV2.CodexAdapterV2Options["models"],
+    catalog: Pick<CodexAdapterV2.CodexAdapterV2Options, "models" | "rediscoverModels"> = {},
   ) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2627,7 +2768,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ...(onUsageLimits ? { bindUsageLimits: Effect.succeed(onUsageLimits) } : {}),
         ...(chatGptSharingLimitReading ? { chatGptSharingLimitReading } : {}),
         ...signInHooks,
-        ...(models ? { models } : {}),
+        ...catalog,
         digest: yield* Digest.Digest,
         fileSystem,
         idAllocator,
@@ -5947,27 +6088,29 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         undefined,
         undefined,
         undefined,
-        Effect.succeed<ReadonlyArray<ServerProviderModel>>([
-          {
-            slug: modelSelection.model,
-            name: modelSelection.model,
-            isCustom: false,
-            capabilities: {
-              optionDescriptors: [
-                {
-                  id: "cyberAccessProgram",
-                  label: "Cyber Access",
-                  type: "select",
-                  options: [
-                    { id: "standard", label: "Standard" },
-                    { id: "daybreakBlue", label: "Daybreak Blue", isDefault: true },
-                  ],
-                  currentValue: "daybreakBlue",
-                },
-              ],
+        {
+          models: Effect.succeed<ReadonlyArray<ServerProviderModel>>([
+            {
+              slug: modelSelection.model,
+              name: modelSelection.model,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "cyberAccessProgram",
+                    label: "Cyber Access",
+                    type: "select",
+                    options: [
+                      { id: "standard", label: "Standard" },
+                      { id: "daybreakBlue", label: "Daybreak Blue", isDefault: true },
+                    ],
+                    currentValue: "daybreakBlue",
+                  },
+                ],
+              },
             },
-          },
-        ]),
+          ]),
+        },
       );
       yield* (yield* McpProviderSessions.McpProviderSessions).set({
         environmentId: EnvironmentId.make("test"),

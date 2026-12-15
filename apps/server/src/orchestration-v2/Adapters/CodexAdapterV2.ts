@@ -44,7 +44,10 @@ import type {
   RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
-import type { ServerProviderCompatibilityAdvisory } from "@t3tools/contracts/server";
+import type {
+  ServerProvider,
+  ServerProviderCompatibilityAdvisory,
+} from "@t3tools/contracts/server";
 import { type AgentFeedbackMode, CodexSettings } from "@t3tools/contracts/settings";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
@@ -85,7 +88,6 @@ import {
 } from "../../provider/CodexWorkspaceRouting.ts";
 import {
   buildCodexInitializeParams,
-  CODEX_KNOWN_REASONING_EFFORTS,
   codexAppServerEnvironment,
   codexDefaultReasoningEffortOverride,
   codexWorkspaceFunding,
@@ -192,6 +194,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import { countAcceptedEvents } from "@t3tools/provider-core/server/countedEvents";
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import {
+  AcpCatalogUnavailableError,
   MODEL_NOT_SUPPORTED_FAILURE_CODE,
   makeProviderFailure,
   modelHoldScope,
@@ -1056,11 +1059,8 @@ const decodeTurnReasoningEffort = Schema.decodeUnknownEffect(
 
 function advertisedCodexReasoningEfforts(
   model: string,
-  discoveredModels?: ReadonlyArray<ServerProviderModel>,
+  discoveredModels: ReadonlyArray<ServerProviderModel>,
 ): ReadonlyArray<string> | undefined {
-  if (!discoveredModels || discoveredModels.length === 0) {
-    return undefined;
-  }
   const resolvedSlug = resolveSelectableModel(CODEX_PROVIDER, model, discoveredModels);
   const matched =
     (resolvedSlug !== null
@@ -1081,53 +1081,77 @@ function advertisedCodexReasoningEfforts(
     : [];
 }
 
+function explicitCodexReasoningEffort(modelSelection: ModelSelection): string | undefined {
+  const effort = (
+    getModelSelectionStringOptionValue(modelSelection, "reasoningEffort") ??
+    getModelSelectionStringOptionValue(modelSelection, "effort")
+  )?.trim();
+  return effort === "" ? undefined : effort;
+}
+
 /**
- * Verifies an explicitly requested Codex reasoning effort before opening a session or sending a turn.
- * Validates against the live discovered model capabilities when available and falls back to the
- * known Codex effort set when the catalog has not loaded the model yet. Selections without an
- * explicit effort option remain eligible without restriction.
+ * `unlisted`: Codex lists other models but not this one, so only Codex can judge its effort.
+ * `unavailable`: nothing was discovered yet, or the probe failed.
+ */
+type CodexEffortEvidence = "advertised" | "refused" | "unlisted" | "unavailable";
+
+function codexEffortEvidence(
+  model: string,
+  effort: string,
+  models: ReadonlyArray<ServerProviderModel>,
+): CodexEffortEvidence {
+  // Before discovery the list holds only the custom models from settings.
+  if (!models.some((candidate) => !candidate.isCustom)) return "unavailable";
+  const advertised = advertisedCodexReasoningEfforts(model, models);
+  if (advertised === undefined) return "unlisted";
+  return advertised.includes(effort) ? "advertised" : "refused";
+}
+
+// A probe can queue behind one already running, and each includes a 20 s sign-in check.
+const CODEX_MODEL_REDISCOVERY_TIMEOUT = "60 seconds";
+
+/** Probes the account again; undefined when the probe failed or timed out. */
+export type CodexModelRediscovery = Effect.Effect<
+  Pick<ServerProvider, "auth" | "models"> | undefined
+>;
+
+/**
+ * A catalog still loading, or listed before an update, must not refuse an effort the account
+ * offers: only a fresh listing refuses, and with none the prompt stays unsent for a retry.
  */
 export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexModelSelection")(
   function* (
     modelSelection: ModelSelection,
-    discoveredModels?: ReadonlyArray<ServerProviderModel>,
+    publishedModels: ReadonlyArray<ServerProviderModel>,
+    rediscover?: CodexModelRediscovery,
   ) {
-    const explicitEffort =
-      getModelSelectionStringOptionValue(modelSelection, "reasoningEffort") ??
-      getModelSelectionStringOptionValue(modelSelection, "effort");
-    if (explicitEffort === undefined || explicitEffort.trim().length === 0) {
-      return undefined;
+    const effort = explicitCodexReasoningEffort(modelSelection);
+    if (effort === undefined) return publishedModels;
+    let models = publishedModels;
+    let evidence = codexEffortEvidence(modelSelection.model, effort, models);
+    if ((evidence === "refused" || evidence === "unavailable") && rediscover !== undefined) {
+      const fresh = yield* rediscover;
+      // Signed out, Codex lists no models, and its own sign-in check stops the run before a prompt.
+      if (fresh?.auth.status === "unauthenticated") return publishedModels;
+      models = fresh?.models ?? [];
+      evidence = codexEffortEvidence(modelSelection.model, effort, models);
     }
-    const normalized = explicitEffort.trim();
-    const advertisedEfforts = advertisedCodexReasoningEfforts(
-      modelSelection.model,
-      discoveredModels,
-    );
-    const supported =
-      advertisedEfforts !== undefined
-        ? advertisedEfforts.includes(normalized)
-        : CODEX_KNOWN_REASONING_EFFORTS.has(normalized);
-    if (!supported) {
-      return yield* new ProviderOptionSelectionError({
-        model: modelSelection.model,
-        optionId: "reasoningEffort",
-        value: normalized,
-        reason: "unsupported_value",
-        ...(advertisedEfforts === undefined ? {} : { catalogAdvertised: false }),
-      });
+    switch (evidence) {
+      case "advertised":
+      case "unlisted":
+        return models;
+      case "refused":
+        return yield* new ProviderOptionSelectionError({
+          model: modelSelection.model,
+          optionId: "reasoningEffort",
+          value: effort,
+          reason: "unsupported_value",
+          catalogAdvertised: false,
+        });
+      case "unavailable":
+        // The retryable failure ACP providers raise for a missing catalog: the prompt was not sent.
+        return yield* new AcpCatalogUnavailableError({ model: modelSelection.model });
     }
-    return yield* decodeTurnReasoningEffort(normalized).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderOptionSelectionError({
-            model: modelSelection.model,
-            optionId: "reasoningEffort",
-            value: normalized,
-            reason: "unsupported_value",
-            cause,
-          }),
-      ),
-    );
   },
 );
 
@@ -1218,7 +1242,6 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
-    readonly discoveredModels?: ReadonlyArray<ServerProviderModel>;
   }) {
     const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
     const approvalPolicy =
@@ -1239,20 +1262,11 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
             ],
           }
         : baseSandboxPolicy;
-    const verifiedExplicitEffort = yield* verifyCodexModelSelection(
-      input.modelSelection,
-      input.discoveredModels,
-    );
-    const defaultEffort =
-      verifiedExplicitEffort === undefined
-        ? codexDefaultReasoningEffortOverride(input.modelSelection.model)
-        : undefined;
+    const requestedEffort =
+      explicitCodexReasoningEffort(input.modelSelection) ??
+      codexDefaultReasoningEffortOverride(input.modelSelection.model);
     const effort =
-      verifiedExplicitEffort !== undefined
-        ? verifiedExplicitEffort
-        : defaultEffort === undefined
-          ? undefined
-          : yield* decodeTurnReasoningEffort(defaultEffort);
+      requestedEffort === undefined ? undefined : yield* decodeTurnReasoningEffort(requestedEffort);
     const serviceTier =
       input.omitServiceTier === true
         ? undefined
@@ -2568,6 +2582,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     | "onAuthenticationFailed"
     | "readSignedOut"
     | "models"
+    | "rediscoverModels"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2630,6 +2645,8 @@ export interface CodexAdapterV2Options {
   readonly readSignedOut?: Effect.Effect<boolean>;
   /** The provider's published models, read per session and turn for capability checks and catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+  /** Probes the account again when its published models cannot confirm a requested effort. */
+  readonly rediscoverModels?: Effect.Effect<Pick<ServerProvider, "auth" | "models">>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
   /** The program a session starts when no runtime is resolved; absent, `settings.binaryPath`. */
   readonly resolveBinaryPath?: Effect.Effect<string, ProviderSetupError, Scope.Scope>;
@@ -2687,6 +2704,28 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
   const onAuthenticationFailed = adapterOptions.onAuthenticationFailed ?? Effect.void;
   const readSignedOut = adapterOptions.readSignedOut ?? Effect.succeed(false);
+  const rediscoverModels = adapterOptions.rediscoverModels?.pipe(
+    Effect.timeoutOption(CODEX_MODEL_REDISCOVERY_TIMEOUT),
+    Effect.flatMap(
+      Option.match({
+        onNone: () =>
+          Effect.logWarning("Codex model rediscovery timed out.").pipe(Effect.as(undefined)),
+        onSome: Effect.succeed,
+      }),
+    ),
+    Effect.catchDefect((cause) =>
+      Effect.logWarning("Codex model rediscovery failed.", { cause }).pipe(Effect.as(undefined)),
+    ),
+  );
+  /** Without a model source, as in replays, the requested effort goes to Codex unchecked. */
+  const verifyModelSelection = (modelSelection: ModelSelection) =>
+    adapterOptions.models === undefined
+      ? Effect.succeed<ReadonlyArray<ServerProviderModel>>([])
+      : adapterOptions.models.pipe(
+          Effect.flatMap((models) =>
+            verifyCodexModelSelection(modelSelection, models, rediscoverModels),
+          ),
+        );
 
   const startupFailure = Effect.fn("CodexAdapterV2.startupFailure")(function* <E>(
     providerSessionId: OrchestrationV2ProviderSession["id"],
@@ -2795,9 +2834,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const onUsageLimits = adapterOptions.bindUsageLimits
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
-        const discoveredModels =
-          adapterOptions.models === undefined ? undefined : yield* adapterOptions.models;
-        yield* verifyCodexModelSelection(input.modelSelection, discoveredModels).pipe(
+        yield* verifyModelSelection(input.modelSelection).pipe(
           Effect.mapError(
             (cause) =>
               new ProviderAdapter.ProviderAdapterOpenSessionError({
@@ -9054,7 +9091,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* reportStartupPhase();
             }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
-            const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
+            const models = yield* verifyModelSelection(turnInput.modelSelection).pipe(
+              Effect.mapError((cause) =>
+                ProviderAdapter.executionProfileRefusal(CODEX_PROVIDER, turnInput, cause),
+              ),
+            );
             const configuredReasoningSummary = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
               .pipe(
@@ -9080,7 +9121,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ? {}
                 : { autoModeInstructions: turnInput.autoModeInstructions }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
-              discoveredModels: models,
             });
             const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0 };
             yield* Ref.update(pendingRootTurns, (current) => {

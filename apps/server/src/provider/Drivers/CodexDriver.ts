@@ -371,6 +371,7 @@ export const CodexDriver: ProviderDriver<
         models: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((value) => value.models),
         ),
+        rediscoverModels: Effect.suspend(() => snapshot.refresh),
         compatibility: installation.compatibility,
         resolveBinaryPath: acquireBinaryPath,
       },

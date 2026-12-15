@@ -488,6 +488,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
       ),
     ),
     models,
+    rediscoverModels: snapshot.refresh,
     resolveRuntime: runtime.resolve,
     // Reading now also shows the stop on the Limits bar.
     chatGptSharingLimitReading: snapshot.refresh.pipe(

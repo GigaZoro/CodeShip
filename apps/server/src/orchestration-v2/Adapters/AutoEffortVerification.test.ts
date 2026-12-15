@@ -13,7 +13,10 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import {
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  type OrchestrationV2AppThread,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderModel } from "@t3tools/contracts/provider";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -37,10 +40,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import { verifyClaudeModelSelection } from "../../claudeModelOptions.ts";
-import {
-  CODEX_KNOWN_REASONING_EFFORTS,
-  mapCodexModelCapabilities,
-} from "../../provider/CodexProvider.ts";
+import { mapCodexModelCapabilities } from "../../provider/CodexProvider.ts";
 import { buildCodexTurnStartParams, verifyCodexModelSelection } from "./CodexAdapterV2.ts";
 
 const NEON_DRIVER = ProviderDriverKind.make("antigravity");
@@ -879,26 +879,120 @@ describe("AB#7416 pre-send model and effort verification", () => {
     }),
   );
 
-  it.effect(
-    "Codex Astra verifies exact model and xhigh effort in turn/start params and rejects invalid effort pre-send",
-    () =>
-      Effect.gen(function* () {
-        const codexId = ProviderInstanceId.make("codex_1");
-        for (const [model, effort] of [
-          ["gpt-6.2-astra", "xhigh"],
-          ["gpt-6.2-sol", "max"],
-          ["gpt-6.2-sol", "ultra"],
-        ] as const) {
-          const selection = {
+  it.effect("Codex Astra keeps the exact model and requested effort in turn/start params", () =>
+    Effect.gen(function* () {
+      const codexId = ProviderInstanceId.make("codex_1");
+      for (const [model, effort] of [
+        ["gpt-6.2-astra", "xhigh"],
+        ["gpt-6.2-sol", "max"],
+        ["gpt-6.3-astra", "persistent"],
+      ] as const) {
+        const turnParams = yield* buildCodexTurnStartParams({
+          nativeThreadId: "codex-thread-1",
+          codexInput: [{ type: "text", text: `Verify ${effort}.` }],
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          }),
+          modelSelection: {
             instanceId: codexId,
             model,
             options: [{ id: "reasoningEffort", value: effort }],
-          } as const;
-          assert.equal(yield* verifyCodexModelSelection(selection), effort);
+          },
+        });
+        assert.equal(turnParams.model, model);
+        assert.equal(turnParams.effort, effort);
+      }
+    }),
+  );
 
-          const turnParams = yield* buildCodexTurnStartParams({
+  describe("Codex effort evidence (AB#9409, AB#12351)", () => {
+    const codexId = ProviderInstanceId.make("codex_1");
+    const select = (model: string, effort?: string): ModelSelection => ({
+      instanceId: codexId,
+      model,
+      ...(effort === undefined ? {} : { options: [{ id: "reasoningEffort", value: effort }] }),
+    });
+    const discovered = (slug: string, efforts: ReadonlyArray<string>): ServerProviderModel => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: mapCodexModelCapabilities({
+        additionalSpeedTiers: [],
+        defaultReasoningEffort: efforts[0] ?? "low",
+        description: slug,
+        displayName: slug,
+        hidden: false,
+        id: slug,
+        isDefault: false,
+        model: slug,
+        supportedReasoningEfforts: efforts.map((reasoningEffort) => ({
+          description: reasoningEffort,
+          reasoningEffort,
+        })),
+      }),
+    });
+    const ASTRA = "gpt-6.3-astra";
+    const withPersistent = [
+      discovered(ASTRA, ["low", "medium", "high", "xhigh", "persistent"]),
+      discovered("gpt-6-luna", ["low", "medium", "high", "xhigh", "max"]),
+      discovered("gpt-no-reasoning", []),
+    ];
+    const withoutPersistent = [discovered(ASTRA, ["low", "medium", "high", "xhigh", "ultra"])];
+    const customOnly: ReadonlyArray<ServerProviderModel> = [
+      { slug: "my-codex", name: "my-codex", isCustom: true, capabilities: null },
+    ];
+    const probe = (
+      answer: { readonly models: ReadonlyArray<ServerProviderModel> } | undefined,
+      status: "authenticated" | "unauthenticated" | "unknown" = "authenticated",
+    ) => {
+      const calls = { count: 0 };
+      const rediscover = Effect.sync(() => {
+        calls.count += 1;
+        return answer === undefined ? undefined : { auth: { status }, models: answer.models };
+      });
+      return { calls, rediscover };
+    };
+    const refusal = (exit: Exit.Exit<unknown, unknown>) => {
+      if (!Exit.isFailure(exit))
+        throw new Error("expected the effort to be refused before sending");
+      return makeProviderFailure({ cause: exit.cause });
+    };
+
+    it.effect.each([
+      { case: "a warm catalog", published: withPersistent, fresh: undefined, probes: 0 },
+      { case: "a catalog that loads late", published: [], fresh: withPersistent, probes: 1 },
+      {
+        case: "a catalog before custom models",
+        published: customOnly,
+        fresh: withPersistent,
+        probes: 1,
+      },
+      {
+        case: "a snapshot from before an update or account switch",
+        published: withoutPersistent,
+        fresh: withPersistent,
+        probes: 1,
+      },
+      {
+        case: "a catalog listing only another model",
+        published: [discovered("gpt-6-luna", ["low"])],
+        fresh: undefined,
+        probes: 0,
+      },
+    ])(
+      "accepts an advertised effort from $case and keeps it exactly",
+      ({ published, fresh, probes }) =>
+        Effect.gen(function* () {
+          const { calls, rediscover } = probe(fresh === undefined ? undefined : { models: fresh });
+          const selection = select(ASTRA, "persistent");
+          const models = yield* verifyCodexModelSelection(selection, published, rediscover);
+          assert.equal(calls.count, probes);
+          assert.strictEqual(models, fresh ?? published);
+          const params = yield* buildCodexTurnStartParams({
             nativeThreadId: "codex-thread-1",
-            codexInput: [{ type: "text", text: `Verify ${effort}.` }],
+            codexInput: [{ type: "text", text: "Resume." }],
             runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
               runtimeMode: "full-access",
               interactionMode: "default",
@@ -906,142 +1000,101 @@ describe("AB#7416 pre-send model and effort verification", () => {
             }),
             modelSelection: selection,
           });
-          assert.equal(turnParams.model, model);
-          assert.equal(turnParams.effort, effort);
-        }
+          assert.equal(params.effort, "persistent");
+        }),
+    );
 
-        // Unsupported explicit effort fails pre-send with ProviderOptionSelectionError
-        const badExit = yield* Effect.exit(
-          verifyCodexModelSelection({
-            instanceId: codexId,
-            model: "gpt-6.2-astra",
-            options: [{ id: "reasoningEffort", value: "turbo-bogus" }],
-          }),
-        );
-        if (!Exit.isFailure(badExit)) {
-          throw new Error("expected invalid Codex effort to fail");
-        }
-        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(badExit.cause));
-        assert.isUndefined(makeProviderFailure({ cause: badExit.cause }).catalogAdvertised);
-
-        // Effort-free selection remains eligible
-        assert.isUndefined(
-          yield* verifyCodexModelSelection({
-            instanceId: codexId,
-            model: "gpt-6.2-astra",
-          }),
-        );
-
-        // Every known fallback effort in CodexProvider is accepted without a live catalog
-        for (const knownEffort of CODEX_KNOWN_REASONING_EFFORTS) {
-          assert.equal(
-            yield* verifyCodexModelSelection({
-              instanceId: codexId,
-              model: "gpt-6.2-sol",
-              options: [{ id: "reasoningEffort", value: knownEffort }],
-            }),
-            knownEffort,
-          );
-        }
-
-        // Live discovered catalog drives verification: future advertised efforts pass,
-        // while efforts omitted by a model fail pre-send instead of drifting against a static set.
-        const makeDiscoveredCodexModel = (
-          slug: string,
-          efforts: ReadonlyArray<string>,
-        ): ServerProviderModel => ({
-          slug,
-          name: slug,
-          isCustom: false,
-          capabilities: mapCodexModelCapabilities({
-            additionalSpeedTiers: [],
-            defaultReasoningEffort: efforts[0] ?? "low",
-            description: slug,
-            displayName: slug,
-            hidden: false,
-            id: slug,
-            isDefault: false,
-            model: slug,
-            supportedReasoningEfforts: efforts.map((reasoningEffort) => ({
-              description: reasoningEffort,
-              reasoningEffort,
-            })),
-          }),
-        });
-        const discoveredModels: ReadonlyArray<ServerProviderModel> = [
-          makeDiscoveredCodexModel("gpt-6.2-sol", [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max",
-            "ultra",
-            "super-high",
-          ]),
-          makeDiscoveredCodexModel("gpt-6-luna", ["low", "medium", "high", "xhigh", "max"]),
-          makeDiscoveredCodexModel("gpt-no-reasoning", []),
-        ];
-
-        assert.equal(
-          yield* verifyCodexModelSelection(
-            {
-              instanceId: codexId,
-              model: "gpt-6.2-sol",
-              options: [{ id: "reasoningEffort", value: "super-high" }],
-            },
-            discoveredModels,
-          ),
-          "super-high",
-        );
-
-        const lunaUltraExit = yield* Effect.exit(
-          verifyCodexModelSelection(
-            {
-              instanceId: codexId,
-              model: "gpt-6-luna",
-              options: [{ id: "reasoningEffort", value: "ultra" }],
-            },
-            discoveredModels,
-          ),
-        );
-        if (!Exit.isFailure(lunaUltraExit)) {
-          throw new Error("expected unadvertised ultra effort on gpt-6-luna to fail");
-        }
-        assert.equal(
-          makeProviderFailure({ cause: lunaUltraExit.cause }).code,
-          OPTION_NOT_SUPPORTED_FAILURE_CODE,
-        );
-        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(lunaUltraExit.cause));
+    it.effect("accepts an effort a fresh catalog advertises for a future tier", () =>
+      Effect.gen(function* () {
+        const models = [discovered("gpt-6.2-sol", ["low", "ultra", "super-high"])];
         assert.strictEqual(
-          makeProviderFailure({ cause: lunaUltraExit.cause }).catalogAdvertised,
-          false,
-        );
-
-        const nonReasoningExit = yield* Effect.exit(
-          verifyCodexModelSelection(
-            {
-              instanceId: codexId,
-              model: "gpt-no-reasoning",
-              options: [{ id: "reasoningEffort", value: "high" }],
-            },
-            discoveredModels,
-          ),
-        );
-        if (!Exit.isFailure(nonReasoningExit)) {
-          throw new Error("expected explicit effort on model without reasoningEffort to fail");
-        }
-        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(nonReasoningExit.cause));
-        assert.isUndefined(
-          yield* verifyCodexModelSelection(
-            {
-              instanceId: codexId,
-              model: "gpt-no-reasoning",
-            },
-            discoveredModels,
-          ),
+          yield* verifyCodexModelSelection(select("gpt-6.2-sol", "super-high"), models),
+          models,
         );
       }),
-  );
+    );
+
+    it.effect.each([
+      { case: "an unadvertised tier", model: "gpt-6-luna", effort: "ultra" },
+      { case: "a bogus value", model: ASTRA, effort: "turbo-bogus" },
+      { case: "a model without reasoning", model: "gpt-no-reasoning", effort: "high" },
+    ])("refuses $case only after a fresh catalog confirms it", ({ model, effort }) =>
+      Effect.gen(function* () {
+        const { calls, rediscover } = probe({ models: withPersistent });
+        const failure = refusal(
+          yield* Effect.exit(verifyCodexModelSelection(select(model, effort), [], rediscover)),
+        );
+        assert.equal(calls.count, 1);
+        assert.equal(failure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
+        assert.strictEqual(failure.catalogAdvertised, false);
+        assert.isFalse(failure.retryable);
+      }),
+    );
+
+    it.effect("refuses from published models when no probe is configured", () =>
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          verifyCodexModelSelection(select("gpt-6-luna", "ultra"), withPersistent),
+        );
+        if (!Exit.isFailure(exit)) throw new Error("expected the effort to be refused");
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(exit.cause));
+        assert.strictEqual(makeProviderFailure({ cause: exit.cause }).catalogAdvertised, false);
+      }),
+    );
+
+    it.effect.each([
+      { case: "a probe that failed or timed out", fresh: undefined, status: "authenticated" },
+      { case: "a probe that still lists nothing", fresh: [], status: "unknown" },
+    ] as const)("leaves the prompt unsent for a retry after $case", ({ fresh, status }) =>
+      Effect.gen(function* () {
+        const { calls, rediscover } = probe(
+          fresh === undefined ? undefined : { models: fresh },
+          status,
+        );
+        const failure = refusal(
+          yield* Effect.exit(
+            verifyCodexModelSelection(select(ASTRA, "persistent"), [], rediscover),
+          ),
+        );
+        assert.equal(calls.count, 1);
+        assert.equal(failure.code, ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
+        assert.isTrue(failure.retryable);
+        assert.isUndefined(failure.catalogAdvertised);
+      }),
+    );
+
+    it.effect("never refuses a stale listing when the probe cannot answer", () =>
+      Effect.gen(function* () {
+        const { rediscover } = probe(undefined);
+        const failure = refusal(
+          yield* Effect.exit(
+            verifyCodexModelSelection(select(ASTRA, "persistent"), withoutPersistent, rediscover),
+          ),
+        );
+        assert.equal(failure.code, ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
+        assert.isTrue(failure.retryable);
+      }),
+    );
+
+    it.effect("leaves a signed-out account to its sign-in check", () =>
+      Effect.gen(function* () {
+        const { calls, rediscover } = probe({ models: [] }, "unauthenticated");
+        assert.deepEqual(
+          yield* verifyCodexModelSelection(select(ASTRA, "persistent"), [], rediscover),
+          [],
+        );
+        assert.equal(calls.count, 1);
+      }),
+    );
+
+    it.effect("checks nothing when no effort is requested", () =>
+      Effect.gen(function* () {
+        const { calls, rediscover } = probe({ models: withPersistent });
+        assert.deepEqual(yield* verifyCodexModelSelection(select(ASTRA), [], rediscover), []);
+        assert.equal(calls.count, 0);
+      }),
+    );
+  });
 
   it("confirms an option rejection pre-send and never an ambiguous timeout", () => {
     assert.isTrue(
