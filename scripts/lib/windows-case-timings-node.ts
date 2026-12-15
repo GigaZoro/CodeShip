@@ -94,8 +94,12 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         continue;
       }
       // node --test reports a directive as true or its label, which may be empty, and a directive
-      // not given not at all.
-      if (data.skip !== undefined || data.todo !== undefined) continue;
+      // not given not at all. Its totals count a skipped or todo test as neither passed nor failed,
+      // so its time is not compared, but a hook or its own body can still fail it.
+      if (data.skip !== undefined || data.todo !== undefined) {
+        if (type === "test:fail") erroredFiles.add(testPath);
+        continue;
+      }
       if (failureType === "cancelledByParent") continue;
       const file = repoPath(testPath);
       // The test and each suite or test around it, outermost first.

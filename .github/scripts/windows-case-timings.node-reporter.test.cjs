@@ -375,6 +375,71 @@ test("passes", () => {});
   );
 });
 
+test("node --test counts a skipped or todo test that failed, by a hook or its own body, against the run without timing it", (t) => {
+  // Its totals count such a test as neither passed nor failed, and only a failed hook fails the run.
+  const files = {
+    "control.test.cjs": `const { test } = require("node:test");
+test("passes", () => {});
+test.skip("skipped", () => {});
+test("skips itself", (t) => t.skip());
+test("todo passes", { todo: true }, () => {});
+`,
+    "hook.test.cjs": `const { afterEach, describe, test } = require("node:test");
+test("passes", () => {});
+describe("cleanup", () => {
+  afterEach(() => { throw new Error("HOOK SECRET"); });
+  test("skips itself", (t) => t.skip());
+  test("marks itself todo", (t) => t.todo());
+});
+`,
+    "body.test.cjs": `const { test } = require("node:test");
+test("passes", () => {});
+test("todo fails", { todo: true }, () => { throw new Error("BODY SECRET"); });
+test("skips, then fails", (t) => { t.skip(); throw new Error("BODY SECRET"); });
+`,
+  };
+  const outcomes = Object.entries(files).map(([name, source]) => {
+    const { result, text, run } = nodeTest(workspace(t), { [name]: source });
+    const history = mediansFor(run.cases);
+    const assessment = assessRun(run, history);
+    return {
+      status: result.status,
+      recorded: run.cases.length,
+      moduleErrors: run.end?.moduleErrors,
+      verdict: assessment.verdict,
+      extendsHistory: updateHistory(history, assessment) !== undefined,
+      leaks: ["SECRET", "passes", "skip", "todo", "cleanup"].filter((raw) => text.includes(raw)),
+    };
+  });
+
+  assert.deepEqual(outcomes, [
+    {
+      status: 0,
+      recorded: 1,
+      moduleErrors: 0,
+      verdict: "clean",
+      extendsHistory: true,
+      leaks: [],
+    },
+    {
+      status: 1,
+      recorded: 1,
+      moduleErrors: 1,
+      verdict: "incomplete",
+      extendsHistory: false,
+      leaks: [],
+    },
+    {
+      status: 0,
+      recorded: 1,
+      moduleErrors: 1,
+      verdict: "incomplete",
+      extendsHistory: false,
+      leaks: [],
+    },
+  ]);
+});
+
 test("node --test keeps each test's identity whichever suites before or around it are skipped", (t) => {
   const space = workspace(t);
   // Each run skips other suites, as a platform or an option can; a test keeps its identity in
