@@ -59,7 +59,7 @@ test("the report publishes bounded diagnostics from the default and outlier wind
         RUNNER_TEMP: root,
         GITHUB_STEP_SUMMARY: summary,
         T3_TEST_WINDOWS_JOB_START: String(started),
-        T3_WINDOWS_DIAGNOSTICS_CLOCK: "fixture clock",
+        T3_WINDOWS_DIAGNOSTICS_CLOCK: "GitHub job started_at",
       },
       encoding: "utf8",
       timeout: 15_000,
@@ -79,7 +79,7 @@ test("the report publishes bounded diagnostics from the default and outlier wind
   );
   assert.equal(warnings.length, 8);
   assert.match(warnings[0], /100%25 ::error::text/);
-  assert.match(output, /job minutes 3–10 and duration outlier windows · fixture clock/);
+  assert.match(output, /job minutes 3–10 and duration outlier windows · GitHub job started_at/);
   assert.match(output, /Showing 120 of 121 samples/);
   const rows = lines.filter((line) => /^2026-.*Z \| /.test(line));
   assert.equal(rows.length, 120);
@@ -95,4 +95,30 @@ test("the report publishes bounded diagnostics from the default and outlier wind
   );
   assert.equal(markdown.match(/^- Job minute /gm).length, 120);
   assert.match(markdown, /- 2 additional outliers/);
+});
+
+test("the report prints only a known clock description and reads a blank job start as missing", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stall-report-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "windows-stall"));
+  const started = String(Date.UTC(2026, 11, 11, 17));
+  const firstLine = (env) =>
+    execFileSync(process.execPath, [path.join(__dirname, "windows-stall-report.cjs")], {
+      env: { ...process.env, RUNNER_TEMP: root, GITHUB_STEP_SUMMARY: "", ...env },
+      encoding: "utf8",
+      timeout: 15_000,
+    }).split("\n")[0];
+
+  assert.deepEqual(
+    [
+      { T3_TEST_WINDOWS_JOB_START: started, T3_WINDOWS_DIAGNOSTICS_CLOCK: "GitHub job started_at" },
+      { T3_TEST_WINDOWS_JOB_START: started, T3_WINDOWS_DIAGNOSTICS_CLOCK: "Error: SECRET clock" },
+      { T3_TEST_WINDOWS_JOB_START: " ", T3_WINDOWS_DIAGNOSTICS_CLOCK: "GitHub job started_at" },
+    ].map(firstLine),
+    [
+      "Windows stall sampler · job minutes 3–10 · GitHub job started_at",
+      "Windows stall sampler · job minutes 3–10 · approximate job start",
+      "Windows diagnostics did not receive a job start timestamp.",
+    ],
+  );
 });

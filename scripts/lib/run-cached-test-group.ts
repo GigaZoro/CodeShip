@@ -16,7 +16,7 @@ import {
 } from "vite-plus/test/node";
 import { CHECKOUT_HEAD_ENV, loadServerTestWeightsMs, relativeTestPath } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
-import { testDurationOutlier } from "./windows-stall.ts";
+import { jobStartTime, testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
 
 export const SLOW_TEST_TIMEOUT_RATIO = 0.25;
@@ -560,7 +560,7 @@ async function runCachedTestGroup(args: string[]) {
   const finished = new Set<string>();
   const slowTests = new Map<string, SlowPassingTest>();
   const outliersPath = allowExcluded ? process.env.T3_TEST_WINDOWS_OUTLIERS : undefined;
-  const jobStarted = Number(process.env.T3_TEST_WINDOWS_JOB_START);
+  const jobStarted = jobStartTime(process.env.T3_TEST_WINDOWS_JOB_START) ?? Number.NaN;
   const serverWeights =
     outliersPath && Number.isFinite(jobStarted) ? loadServerTestWeightsMs(checkout) : undefined;
   const serverPrefix = "apps/server/";

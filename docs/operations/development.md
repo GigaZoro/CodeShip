@@ -165,9 +165,11 @@ runs, and its last job, First-attempt test timings, gives the run's verdict: `st
 attempt took more than 15 s over its median, `clean` only when every job reported its start and a
 complete record of every case and every first attempt had a median to compare with, `incomplete`
 otherwise. Only a run in which every job reported each of its test runs complete, with every case
-under its own identity and with a valid start and duration, adds to the history, which the Actions
-cache keeps; that is how a case with no median yet gets one. Summaries name cases and files by
-digest; `node .github/scripts/windows-case-timings.cjs locate <file digest>` prints the file.
+under its own identity and every first attempt started within its job, adds to the history, which
+the Actions cache keeps; that is how a case with no median yet gets one. A first attempt whose
+`beforeEach` or `afterEach` failed timed the hook instead of the test, so it is never compared and
+keeps the run from adding to the history. Summaries name cases and files by digest;
+`node .github/scripts/windows-case-timings.cjs locate <file digest>` prints the file.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
 [desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages

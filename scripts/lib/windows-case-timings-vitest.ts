@@ -1,5 +1,6 @@
 import { configDefaults } from "vite-plus";
 import type {
+  ReportedHookContext,
   Reporter,
   TestCase,
   TestModule,
@@ -20,6 +21,11 @@ export class CaseTimingReporter implements Reporter {
   #records: ReturnType<typeof openCaseRecords> | undefined;
   readonly #recorded = new Set<string>();
   readonly #ordinals = new Map<string, Map<string, number>>();
+  // Vitest reports no end for a beforeEach or afterEach that threw, so a test's hook that starts
+  // while another is open, or is open when the test ends, failed.
+  readonly #openHooks = new Set<string>();
+  readonly #failedHooks = new Set<string>();
+  readonly #hookFailedModules = new Set<string>();
   #specifications: ReadonlyArray<TestSpecification> = [];
 
   constructor(directory: string) {
@@ -51,20 +57,36 @@ export class CaseTimingReporter implements Reporter {
     return ordinals.get(test.id) ?? 0;
   }
 
+  onHookStart({ entity }: ReportedHookContext) {
+    if (entity.type !== "test") return;
+    if (this.#openHooks.has(entity.id)) this.#failedHooks.add(entity.id);
+    this.#openHooks.add(entity.id);
+  }
+
+  onHookEnd({ entity }: ReportedHookContext) {
+    if (entity.type === "test") this.#openHooks.delete(entity.id);
+  }
+
   onTestCaseResult(test: TestCase) {
+    const open = this.#openHooks.delete(test.id);
+    const hooksFailed = this.#failedHooks.delete(test.id) || open;
     const attempts = test.attempts();
     const first = attempts[0];
     if (!this.#records || !first || first.state === "skipped") return;
     // Anything else is not the first try; the case then counts as executed but not recorded.
     if (first.retryIndex !== 0 || first.repeatIndex !== 0) return;
+    // Only a failed attempt can hold a failed hook; of several, the first is taken to hold it. Its
+    // time is then the hook's, so it is recorded without one, and its file marked.
+    const hookFailed = hooksFailed && first.state === "failed";
+    if (hookFailed) this.#hookFailedModules.add(test.module.id);
     this.#recorded.add(test.id);
     const file = repoPath(test.module.moduleId);
     this.#records.case({
       id: caseDigest(test.project.name, file, test.fullName, this.#ordinal(test)),
       file: fileDigest(file),
       state: first.state,
-      startTime: first.startTime,
-      durationMs: first.duration,
+      startTime: hookFailed ? Number.NaN : first.startTime,
+      durationMs: hookFailed ? Number.NaN : first.duration,
       clock: "exact",
       retried: attempts.some(({ retryIndex }) => retryIndex > 0),
       repeated: attempts.some(({ repeatIndex }) => repeatIndex > 0),
@@ -103,11 +125,13 @@ export class CaseTimingReporter implements Reporter {
       executed,
       missing,
       unfinished,
-      // A failed beforeAll or afterAll is an error of its suite, outside every test.
+      // A failed beforeAll or afterAll is an error of its suite, outside every test, and a failed
+      // beforeEach or afterEach one of its test, outside the test's body.
       moduleErrors: modules.filter(
         (module) =>
           module.errors().length > 0 ||
-          [...module.children.allSuites()].some((suite) => suite.errors().length > 0),
+          [...module.children.allSuites()].some((suite) => suite.errors().length > 0) ||
+          this.#hookFailedModules.has(module.id),
       ).length,
       errors: errors.length,
       interrupted: reason === "interrupted",

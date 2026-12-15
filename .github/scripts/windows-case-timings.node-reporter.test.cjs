@@ -15,8 +15,9 @@ const {
   repoPath,
   runProblems,
   runScope,
+  updateHistory,
 } = require("../../scripts/lib/windows-case-timings.ts");
-const { EXACT, childEnv, started, workspace } = require("./windows-case-timings.testkit.cjs");
+const { EXACT, childEnv, workspace } = require("./windows-case-timings.testkit.cjs");
 
 // node --test imports a reporter path as a URL, and reads a Windows drive letter as its scheme.
 const nodeReporter = pathToFileURL(
@@ -159,52 +160,90 @@ describe("plain", () => { test("fails in a suite", () => { throw new Error("x");
   );
 });
 
-test("node --test counts a failed file-level setup hook against the run, so its unrun tests cannot qualify it", (t) => {
+test("node --test records a test whose own hook failed with no time, so the hook can neither flag it nor qualify the run", (t) => {
   const space = workspace(t);
-  const { result, run } = nodeTest(space, {
+  // A fixed start before any real run, as a job's start precedes its tests.
+  const jobStart = Date.UTC(2020, 0, 1);
+  const { result, text, run } = nodeTest(space, {
     "setup.test.cjs": `const { before, test } = require("node:test");
 before(() => { throw new Error("SETUP SECRET"); });
 test("first", () => {});
 test("second", () => {});
 `,
+    "each.test.cjs": `const { afterEach, beforeEach, describe, test } = require("node:test");
+describe("each", () => {
+  beforeEach((t) => { if (t.name === "setup fails") throw new Error("SETUP SECRET"); });
+  afterEach((t) => { if (t.name === "teardown fails") throw new Error("TEARDOWN SECRET"); });
+  test("setup fails", () => {});
+  test("teardown fails", () => {});
+  test("sibling", () => {});
+});
+`,
   });
-  const file = repoPath(path.join(space.work, "setup.test.cjs"));
-  // With medians for both tests, nothing but the hook's failure can keep the run from qualifying.
+  const cases = Object.entries({
+    first: "setup.test.cjs",
+    second: "setup.test.cjs",
+    "each > setup fails": "each.test.cjs",
+    "each > teardown fails": "each.test.cjs",
+    "each > sibling": "each.test.cjs",
+  }).map(([name, file]) => [
+    name,
+    caseDigest("node", repoPath(path.join(space.work, file)), name, 0),
+  ]);
+  // With a median for every test, nothing but the hooks' failures can keep the run from qualifying.
   const history = parseHistory(
     JSON.stringify({
       version: 1,
       runs: 3,
-      cases: Object.fromEntries(
-        ["first", "second"].map((name) => [
-          caseDigest("node", file, name, 0),
-          { durations: [0, 0, 0], seen: 3 },
-        ]),
-      ),
+      cases: Object.fromEntries(cases.map(([, id]) => [id, { durations: [0, 0, 0], seen: 3 }])),
     }),
   );
-  const { verdict, covered } = assessTimings(
-    [jobTimings("Other packages", [run.scope], started, EXACT, [run])],
+  const assessment = assessTimings(
+    [jobTimings("Other packages", [run.scope], jobStart, EXACT, [run])],
     ["Other packages"],
     history,
   );
 
   assert.deepEqual(
-    { status: result.status, end: run.end, problems: runProblems(run), verdict, covered },
+    {
+      status: result.status,
+      timed: Object.fromEntries(
+        cases.map(([name, id]) => [
+          name,
+          Number.isFinite(run.cases.find((record) => record.id === id)?.durationMs),
+        ]),
+      ),
+      end: run.end,
+      problems: runProblems(run),
+      verdict: assessment.verdict,
+      counts: assessment.counts,
+      history: updateHistory(history, assessment),
+      leaks: ["SECRET", "setup", "sibling"].filter((raw) => text.includes(raw)),
+    },
     {
       status: 1,
+      timed: {
+        first: false,
+        second: false,
+        "each > setup fails": false,
+        "each > teardown fails": false,
+        "each > sibling": true,
+      },
       end: {
-        files: 1,
-        executed: 2,
+        files: 2,
+        executed: 5,
         missing: 0,
         unfinished: 0,
-        moduleErrors: 1,
+        moduleErrors: 2,
         errors: 0,
         dropped: 0,
         interrupted: false,
       },
-      problems: ["1 test files reported errors outside their tests"],
+      problems: ["2 test files reported errors outside their tests"],
       verdict: "incomplete",
-      covered: false,
+      counts: { flagged: 0, within: 1, unmeasured: 0, unknown: 4, ambiguous: 0 },
+      history: undefined,
+      leaks: [],
     },
   );
 });

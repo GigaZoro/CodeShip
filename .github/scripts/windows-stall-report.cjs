@@ -3,9 +3,10 @@ const path = require("node:path");
 const {
   FAILED_OUTLIERS_TITLE,
   jobMinute,
+  jobStartTime,
   selectStallSamples,
 } = require("../../scripts/lib/windows-stall.ts");
-const { CASE_MEDIAN_BASELINE } = require("../../scripts/lib/windows-case-timings.ts");
+const { CASE_MEDIAN_BASELINE, EXACT_ORIGIN } = require("../../scripts/lib/windows-case-timings.ts");
 
 const MAX_NOTICES = 8;
 const MAX_ROWS = 120;
@@ -60,8 +61,8 @@ function publishOutliers(outliers, summary) {
 function main(env) {
   const directory = path.join(env.RUNNER_TEMP, "windows-stall");
   if (fs.existsSync(directory)) fs.writeFileSync(path.join(directory, "stop"), "");
-  const started = Number(env.T3_TEST_WINDOWS_JOB_START);
-  if (!Number.isFinite(started)) {
+  const started = jobStartTime(env.T3_TEST_WINDOWS_JOB_START);
+  if (started === undefined) {
     console.log("Windows diagnostics did not receive a job start timestamp.");
     return;
   }
@@ -86,8 +87,11 @@ function main(env) {
   publishOutliers(outliers, env.GITHUB_STEP_SUMMARY);
   const samples = readRecords(path.join(directory, "samples.jsonl"));
   const window = selectStallSamples(samples, outliers, started);
+  // The variable's own text never reaches the log: any start but GitHub's is approximate.
+  const clock =
+    env.T3_WINDOWS_DIAGNOSTICS_CLOCK === EXACT_ORIGIN ? EXACT_ORIGIN : "approximate job start";
   console.log(
-    `Windows stall sampler · ${outliers.length ? "job minutes 3–10 and duration outlier windows" : "job minutes 3–10"} · ${env.T3_WINDOWS_DIAGNOSTICS_CLOCK}`,
+    `Windows stall sampler · ${outliers.length ? "job minutes 3–10 and duration outlier windows" : "job minutes 3–10"} · ${clock}`,
   );
   if (fs.existsSync(path.join(directory, "sampler-error.txt"))) {
     console.log("Process sampling stopped after a Windows counter or file error.");

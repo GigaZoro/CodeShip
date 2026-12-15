@@ -9,10 +9,14 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
   CASE_TIMINGS_ENV,
+  EXACT_ORIGIN,
+  assessTimings,
+  jobTimings,
   readCaseRun,
   repoPath,
   runProblems,
   runScope,
+  updateHistory,
 } from "./windows-case-timings.ts";
 
 const root = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../..");
@@ -154,6 +158,87 @@ describe("setup fails", () => {
         interrupted: false,
       },
       problems: ["1 test files reported errors outside their tests"],
+    });
+  });
+
+  it("records a first attempt whose own beforeEach or afterEach failed with no time, so it cannot qualify the run", () => {
+    // A fixed start before any real run, as a job's start precedes its tests.
+    const jobStart = Date.UTC(2020, 0, 1);
+    const { status, text } = fixtureFolder({
+      "hooks.test.js": `
+const attempts = new Map();
+describe("outer", () => {
+  beforeEach((context) => {
+    const name = context.task.name;
+    attempts.set(name, (attempts.get(name) ?? 0) + 1);
+    if (name === "setup fails") throw new Error("HOOK SECRET");
+    if (name === "setup fails once" && attempts.get(name) === 1) throw new Error("HOOK SECRET");
+  });
+  afterEach((context) => {
+    if (context.task.name === "teardown fails") throw new Error("HOOK SECRET");
+  });
+  describe("inner", () => {
+    beforeEach(() => {});
+    test("setup fails", () => {});
+    test("setup fails once", () => {});
+    test("teardown fails", () => {});
+    test("body fails once", () => {
+      if (attempts.get("body fails once") === 1) throw new Error("BODY SECRET");
+    });
+    test("passes", () => {});
+  });
+});
+`,
+    })();
+    const run = readCaseRun(text);
+    // With a median for every case, nothing but the hooks' failures can keep the run from qualifying.
+    const history = {
+      runs: 3,
+      cases: new Map(run.cases.map(({ id }) => [id, { durations: [0, 0, 0], seen: 3 }])),
+    };
+    const assessment = assessTimings(
+      [jobTimings("Web", [run.scope], jobStart, EXACT_ORIGIN, [run])],
+      ["Web"],
+      history,
+    );
+
+    expect({
+      status,
+      cases: run.cases.map(({ state, retried, durationMs }) => ({
+        state,
+        retried,
+        timed: Number.isFinite(durationMs),
+      })),
+      end: run.end,
+      problems: runProblems(run),
+      verdict: assessment.verdict,
+      counts: assessment.counts,
+      history: updateHistory(history, assessment),
+      leaks: ["SECRET", "setup", "passes"].filter((raw) => text.includes(raw)),
+    }).toEqual({
+      status: 1,
+      cases: [
+        { state: "failed", retried: true, timed: false },
+        { state: "failed", retried: true, timed: false },
+        { state: "failed", retried: true, timed: false },
+        { state: "failed", retried: true, timed: true },
+        { state: "passed", retried: false, timed: true },
+      ],
+      end: {
+        files: 1,
+        executed: 5,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 1,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 test files reported errors outside their tests"],
+      verdict: "incomplete",
+      counts: { flagged: 0, within: 2, unmeasured: 0, unknown: 3, ambiguous: 0 },
+      history: undefined,
+      leaks: [],
     });
   });
 

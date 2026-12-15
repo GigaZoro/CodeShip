@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import { jobMinute, OUTLIER_EXCESS_MS } from "./windows-stall.ts";
+import { isTimestamp, jobMinute, jobStartTime, OUTLIER_EXCESS_MS } from "./windows-stall.ts";
 
 // The full Windows suite sets this on its test steps. Records carry digests and numbers only:
 // test names, paths and errors can hold anything a test prints, so they never leave the runner.
@@ -156,7 +156,7 @@ function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
     id,
     file,
     state,
-    startTime: time(startTime) ? (startTime as number) : Number.NaN,
+    startTime: isTimestamp(startTime) ? startTime : Number.NaN,
     durationMs:
       time(durationMs) && (durationMs as number) >= 0 ? (durationMs as number) : Number.NaN,
     clock,
@@ -267,8 +267,7 @@ export function jobTimings(
   clock: unknown,
   runs: ReadonlyArray<CaseRun>,
 ): JobTimings {
-  const start = typeof jobStart === "string" && jobStart ? Number(jobStart) : jobStart;
-  const started = time(start) ? (start as number) : undefined;
+  const started = jobStartTime(jobStart);
   const scopes =
     Array.isArray(expectedRuns) &&
     expectedRuns.length > 0 &&
@@ -434,12 +433,16 @@ export function assessTimings(
       for (const problem of runIssues) problems.add(problem);
       if (runIssues.length === 0) completeRuns++;
       for (const record of run.cases) {
+        // A case cannot start before its job, so such a start is no time on the job's clock.
+        const beforeJob = jobStart !== undefined && record.startTime < jobStart;
         const result =
           (seen.get(record.id) ?? 0) > 1
             ? { status: "ambiguous" as const }
-            : classifyCase(record, history.cases.get(record.id)?.durations);
+            : beforeJob
+              ? { status: "unknown" as const }
+              : classifyCase(record, history.cases.get(record.id)?.durations);
         const minute =
-          jobStart !== undefined && Number.isFinite(record.startTime)
+          jobStart !== undefined && record.startTime >= jobStart
             ? jobMinute(jobStart, record.startTime)
             : undefined;
         cases.push({

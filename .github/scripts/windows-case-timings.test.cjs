@@ -278,29 +278,51 @@ test("first attempts with no median yet leave the run incomplete, however quick,
   );
 });
 
-test("a job without its start leaves the run incomplete, though its first attempts still join the history", (t) => {
+for (const [name, jobStart] of [
+  ["without its start", ""],
+  ["whose start is blank", " \t "],
+]) {
+  test(`a job ${name} leaves the run incomplete, though its first attempts still join the history`, (t) => {
+    const space = workspace(t);
+    writeHistory(space.history, { 1: [100, 100, 100] });
+    const artifacts = path.join(space.root, "artifacts");
+    const folder = path.join(artifacts, "job-0");
+    writeRun(folder, [attempt(1, 120)]);
+
+    const job = compareJob(space, folder, "Web", "vitest:.", {
+      T3_TEST_WINDOWS_JOB_START: jobStart,
+    });
+    const output = compareRun(space, artifacts, ["Web"]);
+
+    assert.deepEqual(
+      {
+        job: job.trim(),
+        notice: noticeLines(output),
+        stored: JSON.parse(fs.readFileSync(space.history, "utf8")).cases[id(1)].durations,
+      },
+      {
+        job: "First-attempt test timings · Web: incomplete · 0 of 1 first attempts flagged",
+        notice: [
+          "::notice title=First-attempt test timings::incomplete: 0 flagged, 1 of 1 first attempts compared with their own median, 1 of 1 test runs complete (Web: job start missing)",
+        ],
+        stored: [100, 100, 100, 120],
+      },
+    );
+  });
+}
+
+test("a job's first attempts timed before the job started leave it incomplete", (t) => {
   const space = workspace(t);
-  writeHistory(space.history, { 1: [100, 100, 100] });
-  const artifacts = path.join(space.root, "artifacts");
-  const folder = path.join(artifacts, "job-0");
-  writeRun(folder, [attempt(1, 120)]);
+  writeHistory(space.history, { 1: [20, 20, 20], 2: [20, 20, 20] });
+  const records = path.join(space.temp, "windows-case-timings");
+  writeRun(records, [
+    attempt(1, 20, { startTime: -1 }),
+    attempt(2, 20, { startTime: started - 1 }),
+  ]);
 
-  const job = compareJob(space, folder, "Web", "vitest:.", { T3_TEST_WINDOWS_JOB_START: "" });
-  const output = compareRun(space, artifacts, ["Web"]);
-
-  assert.deepEqual(
-    {
-      job: job.trim(),
-      notice: noticeLines(output),
-      stored: JSON.parse(fs.readFileSync(space.history, "utf8")).cases[id(1)].durations,
-    },
-    {
-      job: "First-attempt test timings · Web: incomplete · 0 of 1 first attempts flagged",
-      notice: [
-        "::notice title=First-attempt test timings::incomplete: 0 flagged, 1 of 1 first attempts compared with their own median, 1 of 1 test runs complete (Web: job start missing)",
-      ],
-      stored: [100, 100, 100, 120],
-    },
+  assert.equal(
+    compareJob(space, records, "Web").trim(),
+    "First-attempt test timings · Web: incomplete · 0 of 2 first attempts flagged",
   );
 });
 
@@ -582,6 +604,16 @@ for (const [name, last, reasons] of [
   [
     "a case with a negative duration",
     { cases: [attempt(4, -1)] },
+    `3 of 4 first attempts compared with their own median, 4 of 4 test runs complete (${INVALID_TIMING})`,
+  ],
+  [
+    "a case with a start before 1970",
+    { cases: [attempt(4, 20, { startTime: -1 })] },
+    `3 of 4 first attempts compared with their own median, 4 of 4 test runs complete (${INVALID_TIMING})`,
+  ],
+  [
+    "a case with a start before its job's",
+    { cases: [attempt(4, 20, { startTime: started - 1 })] },
     `3 of 4 first attempts compared with their own median, 4 of 4 test runs complete (${INVALID_TIMING})`,
   ],
 ]) {
