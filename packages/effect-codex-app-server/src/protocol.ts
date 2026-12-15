@@ -355,6 +355,8 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         return next;
       });
 
+    // Closing the scope between taking a request out of the map and answering it would leave
+    // its caller waiting forever, since the close finalizer only fails requests still mapped.
     const resolvePending = (
       requestId: string,
       handler: (pendingRequest: CodexAppServerPendingRequest) => Effect.Effect<void>,
@@ -367,7 +369,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         const next = new Map(current);
         next.delete(requestId);
         return [handler(pendingRequest), next] as const;
-      }).pipe(Effect.flatten);
+      }).pipe(Effect.flatten, Effect.uninterruptible);
 
     const respond = (requestId: string | number, result: unknown) =>
       offerOutgoing(toProtocolMessage(requestId, { result }));
