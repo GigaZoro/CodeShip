@@ -2192,12 +2192,14 @@ function ScheduledTaskEditorForm({
                             kind={resolveEnvironmentMachineKind(entry.serverConfig)}
                             className="size-4"
                           />
-                          <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-                          {draft.sharedRunOn === "one" && waitingMachines.includes(machineId) ? (
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              {t("Waiting to confirm the witness")}
-                            </span>
-                          ) : null}
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate">{entry.label}</span>
+                            {draft.sharedRunOn === "one" && waitingMachines.includes(machineId) ? (
+                              <span className="block text-xs text-muted-foreground">
+                                {t("Waiting to confirm the witness")}
+                              </span>
+                            ) : null}
+                          </span>
                           {draft.sharedRunOn === "one" ? (
                             <>
                               <Button
@@ -2237,13 +2239,13 @@ function ScheduledTaskEditorForm({
                   {draft.sharedRunOn === "one"
                     ? disconnectedMachines.map((machineId) => (
                         <li key={machineId} className="flex items-center gap-2 text-sm">
-                          <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                            {machineLabel(machineId)}
-                          </span>
-                          <span className="shrink-0 text-xs text-muted-foreground">
-                            {waitingMachines.includes(machineId)
-                              ? t("Not connected here, waiting to confirm the witness")
-                              : t("Not connected here")}
+                          <span className="min-w-0 flex-1 text-muted-foreground">
+                            <span className="block truncate">{machineLabel(machineId)}</span>
+                            <span className="block text-xs">
+                              {waitingMachines.includes(machineId)
+                                ? t("Not connected here, waiting to confirm the witness")
+                                : t("Not connected here")}
+                            </span>
                           </span>
                           <Button
                             size="xs"
