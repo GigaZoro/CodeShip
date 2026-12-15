@@ -1,0 +1,133 @@
+// @effect-diagnostics nodeBuiltinImport:off - Runs a real Vitest process on a fixture folder.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+import { afterEach, describe, expect, it } from "vite-plus/test";
+
+import { CASE_TIMINGS_ENV, readCaseRun, runProblems } from "./windows-case-timings.ts";
+
+const root = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../..");
+const reporterModule = NodeURL.pathToFileURL(
+  NodePath.join(root, "scripts/lib/windows-case-timings-vitest.ts"),
+).href;
+const folders: string[] = [];
+afterEach(() => {
+  for (const folder of folders.splice(0)) NodeFS.rmSync(folder, { recursive: true, force: true });
+});
+
+function fixtureFolder(files: Record<string, string>) {
+  const directory = NodeFS.realpathSync(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "case-timings-vitest-")),
+  );
+  folders.push(directory);
+  const records = NodePath.join(directory, "records");
+  // vp runs only inside a package.
+  NodeFS.writeFileSync(
+    NodePath.join(directory, "package.json"),
+    JSON.stringify({ name: "fixture", private: true, type: "module" }),
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(directory, "vite.config.mjs"),
+    `import { caseTimingReporters } from ${JSON.stringify(reporterModule)};
+export default { test: { globals: true, retry: 1, include: ["*.test.js"], ...caseTimingReporters() } };`,
+  );
+  for (const [name, text] of Object.entries(files)) {
+    NodeFS.writeFileSync(NodePath.join(directory, name), text);
+  }
+  return (enabled = true) => {
+    NodeFS.rmSync(records, { recursive: true, force: true });
+    const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: "", CI: "", GITHUB_ACTIONS: "" };
+    delete env[CASE_TIMINGS_ENV];
+    if (enabled) env[CASE_TIMINGS_ENV] = records;
+    const result = NodeChildProcess.spawnSync(
+      process.execPath,
+      [NodePath.join(root, "node_modules/vite-plus/dist/bin.js"), "test", "run"],
+      { cwd: directory, env, encoding: "utf8", timeout: 120_000 },
+    );
+    const names = NodeFS.existsSync(records) ? NodeFS.readdirSync(records) : [];
+    return {
+      status: result.status,
+      output: result.stdout + result.stderr,
+      names,
+      text: names.map((name) => NodeFS.readFileSync(NodePath.join(records, name), "utf8")).join(""),
+    };
+  };
+}
+
+const fixture = {
+  "a.test.js": `
+let attempts = 0;
+test("flaky first attempt", () => {
+  attempts++;
+  if (attempts === 1) throw new Error("FIRST ATTEMPT SECRET");
+});
+test("same name", () => {});
+test("same name", () => {});
+test.skip("skipped case", () => {});
+test("fails", () => { throw new Error("FAILURE SECRET"); });
+test("environment is cleared", () => {
+  if (process.env.${CASE_TIMINGS_ENV} !== undefined) throw new Error("records leaked into tests");
+});
+`,
+  "b.test.js": `throw new Error("LOAD SECRET");`,
+};
+
+describe("the Vitest case timing reporter", () => {
+  it("records each executed case's first attempt without names, paths or errors", () => {
+    const { status, output, names, text } = fixtureFolder(fixture)();
+    const run = readCaseRun(text);
+
+    expect({
+      status,
+      defaultReport: output.includes("FAILURE SECRET"),
+      files: names.length,
+      runner: run.runner,
+      cases: run.cases.map(({ state, retried, clock }) => ({ state, retried, clock })),
+      distinct: new Set(run.cases.map(({ id }) => id)).size,
+      end: run.end,
+      problems: runProblems(run),
+      leaks: ["SECRET", "same name", "a.test.js", "skipped"].filter((raw) => text.includes(raw)),
+    }).toEqual({
+      status: 1,
+      defaultReport: true,
+      files: 1,
+      runner: "vitest",
+      cases: [
+        { state: "failed", retried: true, clock: "exact" },
+        { state: "passed", retried: false, clock: "exact" },
+        { state: "passed", retried: false, clock: "exact" },
+        { state: "failed", retried: true, clock: "exact" },
+        { state: "passed", retried: false, clock: "exact" },
+      ],
+      distinct: 5,
+      end: {
+        executed: 5,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 1,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 test files reported errors outside their tests"],
+      leaks: [],
+    });
+  });
+
+  it("gives a case the same identity in every run and leaves timings off without the variable", () => {
+    const run = fixtureFolder({ "a.test.js": fixture["a.test.js"] });
+    const ids = () => readCaseRun(run().text).cases.map(({ id }) => id);
+    const first = ids();
+    const second = ids();
+    const off = run(false);
+
+    expect({ same: second, records: off.names, status: off.status }).toEqual({
+      same: first,
+      records: [],
+      status: 1,
+    });
+  });
+});

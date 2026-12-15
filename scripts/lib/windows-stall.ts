@@ -1,5 +1,5 @@
 export const MINUTE_MS = 60_000;
-const OUTLIER_EXCESS_MS = 15_000;
+export const OUTLIER_EXCESS_MS = 15_000;
 const WINDOW_PADDING_MS = 10_000;
 export const FAILED_OUTLIERS_TITLE = "Windows failed test outliers";
 

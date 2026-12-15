@@ -4,6 +4,7 @@ import * as NodeURL from "node:url";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
 import { cachedTestTasks, repositoryCheckTasks } from "./scripts/lib/cached-tests.ts";
 import { TEST_MAX_WORKERS } from "./scripts/lib/test-workers.ts";
+import { caseTimingReporters } from "./scripts/lib/windows-case-timings-vitest.ts";
 
 const TEST_EXCLUDE = [
   "**/.repos/**",
@@ -142,6 +143,7 @@ export default defineConfig({
     },
   },
   test: {
+    ...caseTimingReporters(),
     environment: "node",
     maxWorkers: TEST_MAX_WORKERS,
     // Fixture subprocesses must not inherit the outer task runner’s cache policy.

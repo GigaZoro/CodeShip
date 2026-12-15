@@ -5,6 +5,8 @@ import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
+import { CASE_HISTORY_DIR, CASE_TIMINGS_ENV } from "./lib/windows-case-timings.ts";
+
 // Unnamed keys are kept, so an exact comparison also sees an added `if:`, `with:` or `env:`.
 const withRest = <Fields extends Schema.Struct.Fields>(fields: Fields) =>
   Schema.StructWithRest(Schema.Struct(fields), [Schema.Record(Schema.String, Schema.Unknown)]);
@@ -27,11 +29,15 @@ const decodeWorkflow = Schema.decodeUnknownSync(
               ),
             }),
           ),
+          needs: Schema.optional(Schema.Array(Schema.String)),
           steps: Schema.optional(
             Schema.Array(
               withRest({
                 name: Schema.optional(Schema.String),
                 uses: Schema.optional(Schema.String),
+                run: Schema.optional(Schema.String),
+                env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+                with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
               }),
             ),
           ),
@@ -235,6 +241,113 @@ describe("Windows stall diagnostics", () => {
       const cpu = process.cpuUsage();
       expect(contextReads({ steps: [{ run: `\${{ ${"'a' ".repeat(19)}` }] })).toEqual([]);
       expect(process.cpuUsage(cpu).user).toBeLessThan(100_000);
+    });
+  });
+});
+
+describe("first-attempt test timings in the full suite", () => {
+  const { jobs } = workflows["full suite"];
+  const windows = Object.entries(jobs).filter(([, job]) => job["runs-on"]?.startsWith("windows"));
+  const records = "${{ runner.temp }}/windows-case-timings";
+  const historyCache = {
+    path: CASE_HISTORY_DIR,
+    key: "windows-case-history-v1-${{ github.run_id }}-${{ github.run_attempt }}",
+    enableCrossOsArchive: true,
+  };
+  const artifact = "windows-case-timings-${{ github.run_attempt }}-";
+  const comparison = ["Restore", "Compare", "Upload"].map(
+    (verb) => `${verb} first-attempt test timing${verb === "Restore" ? " history" : "s"}`,
+  );
+
+  describe.each(windows)("job %s", (key, job) => {
+    const steps = job.steps ?? [];
+    const test = steps.find((step) => step.name === "Test");
+    const [restore, compare, upload] = comparison.map((name) =>
+      steps.find((step) => step.name === name),
+    );
+
+    it("records the Test step and compares it after, before the diagnostics publish", () => {
+      expect(test?.env?.[CASE_TIMINGS_ENV]).toBe(records);
+      expect(steps.slice(steps.indexOf(test!) + 1).map(({ name }) => name)).toEqual([
+        ...comparison,
+        "Publish Windows stall diagnostics",
+      ]);
+    });
+
+    it("compares whatever the tests did, under the job's own name and test run count", () => {
+      expect([restore, compare, upload].map((step) => step?.if)).toEqual([
+        "always()",
+        "always()",
+        "always()",
+      ]);
+      expect(restore?.with).toEqual({
+        ...historyCache,
+        "restore-keys": "windows-case-history-v1-",
+      });
+      expect(compare?.run).toBe("node .github/scripts/windows-case-timings.cjs job");
+      expect(compare?.env).toEqual({
+        [CASE_TIMINGS_ENV]: records,
+        WINDOWS_CASE_TIMINGS_JOB: job.name,
+        WINDOWS_CASE_TIMINGS_RUNS: key === "packages" ? "${{ steps.test.outputs.runs }}" : 1,
+      });
+      expect(upload?.with).toMatchObject({ path: records, "if-no-files-found": "ignore" });
+      expect(String(upload?.with?.name).startsWith(artifact)).toBe(true);
+    });
+  });
+
+  it("counts every test runner the Other packages job starts", () => {
+    const run = jobs.packages?.steps?.find((step) => step.name === "Test")?.run ?? "";
+    const loop = run.slice(run.indexOf("foreach"), run.indexOf("Pop-Location"));
+
+    expect({
+      output: run.includes('"runs=$(@($packages).Count + 2)" >> $env:GITHUB_OUTPUT'),
+      perPackage: loop.match(/^\s*vp run test$/gm)?.length,
+      afterLoop: run.slice(run.indexOf("Pop-Location")).match(/^\s*(?:vp test run|node --test)\b/gm)
+        ?.length,
+      nodeReporter: run.includes(
+        "--test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/lib/windows-case-timings-node.ts --test-reporter-destination=stdout",
+      ),
+    }).toEqual({ output: true, perPackage: 1, afterLoop: 2, nodeReporter: true });
+  });
+
+  it("names each job's artifact once, so the run reads every job", () => {
+    const names = windows.map(
+      ([, job]) => job.steps?.find((step) => step.name === comparison[2])?.with?.name,
+    );
+    expect(new Set(names).size).toBe(windows.length);
+  });
+
+  it("judges the whole run after every Windows job, from all of their artifacts", () => {
+    const timings = jobs.timings;
+    const steps = timings?.steps ?? [];
+    const step = (name: string) => steps.find((each) => each.name === name);
+    const expectedJobs = windows.flatMap(([, job]) =>
+      jobNames(job as (typeof windowsJobs)[number]),
+    );
+
+    expect({
+      needs: timings?.needs,
+      if: timings?.if,
+      permissions: timings?.permissions,
+      tokenReads: contextReads({ ...timings, steps }),
+      restore: step("Restore first-attempt test timing history")?.with,
+      download: step("Download first-attempt test timings")?.with,
+      compare: step("Compare first-attempt test timings")?.env,
+      save: step("Save first-attempt test timing history"),
+    }).toEqual({
+      needs: windows.map(([key]) => key),
+      if: "${{ !cancelled() && github.repository != 'pingdotgg/t3code' }}",
+      permissions: { contents: "read" },
+      tokenReads: [],
+      restore: { ...historyCache, "restore-keys": "windows-case-history-v1-" },
+      download: { pattern: `${artifact}*`, path: records },
+      compare: { [CASE_TIMINGS_ENV]: records, WINDOWS_CASE_TIMINGS_JOBS: expectedJobs.length },
+      save: {
+        name: "Save first-attempt test timing history",
+        if: "steps.compare.outputs.history == 'updated'",
+        uses: "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+        with: historyCache,
+      },
     });
   });
 });

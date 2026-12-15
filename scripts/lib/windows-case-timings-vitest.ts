@@ -1,0 +1,98 @@
+import { configDefaults } from "vite-plus";
+import type { Reporter, TestCase, TestModule, TestRunEndReason } from "vite-plus/test/node";
+
+import {
+  CASE_TIMINGS_ENV,
+  caseDigest,
+  fileDigest,
+  openCaseRecords,
+  repoPath,
+} from "./windows-case-timings.ts";
+
+export class CaseTimingReporter implements Reporter {
+  readonly #directory: string;
+  #records: ReturnType<typeof openCaseRecords> | undefined;
+  readonly #recorded = new Set<string>();
+  readonly #ordinals = new Map<string, Map<string, number>>();
+
+  constructor(directory: string) {
+    this.#directory = directory;
+  }
+
+  onInit() {
+    // Test runs that tests start themselves would otherwise add records to this job.
+    delete process.env[CASE_TIMINGS_ENV];
+    this.#records = openCaseRecords(this.#directory, "vitest");
+  }
+
+  #ordinal(test: TestCase) {
+    let ordinals = this.#ordinals.get(test.module.id);
+    if (!ordinals?.has(test.id)) {
+      ordinals = new Map();
+      const names = new Map<string, number>();
+      for (const each of test.module.children.allTests()) {
+        const index = names.get(each.fullName) ?? 0;
+        names.set(each.fullName, index + 1);
+        ordinals.set(each.id, index);
+      }
+      this.#ordinals.set(test.module.id, ordinals);
+    }
+    return ordinals.get(test.id) ?? 0;
+  }
+
+  onTestCaseResult(test: TestCase) {
+    const attempts = test.attempts();
+    const first = attempts[0];
+    if (!this.#records || !first || first.state === "skipped") return;
+    this.#recorded.add(test.id);
+    const file = repoPath(test.module.moduleId);
+    this.#records.case({
+      id: caseDigest(test.project.name, file, test.fullName, this.#ordinal(test)),
+      file: fileDigest(file),
+      state: first.state,
+      startTime: first.startTime,
+      durationMs: first.duration,
+      clock: "exact",
+      retried: attempts.some(({ retryIndex }) => retryIndex > 0),
+      repeated: attempts.some(({ repeatIndex }) => repeatIndex > 0),
+    });
+  }
+
+  onTestRunEnd(
+    modules: ReadonlyArray<TestModule>,
+    errors: ReadonlyArray<unknown>,
+    reason: TestRunEndReason,
+  ) {
+    let executed = 0;
+    let missing = 0;
+    let unfinished = 0;
+    for (const module of modules) {
+      if (module.state() === "queued" || module.state() === "pending") unfinished++;
+      for (const test of module.children.allTests()) {
+        const first = test.attempts()[0];
+        if (test.result().state === "pending") unfinished++;
+        else if (first !== undefined && first.state !== "skipped") {
+          executed++;
+          if (!this.#recorded.has(test.id)) missing++;
+        }
+      }
+    }
+    this.#records?.end({
+      executed,
+      missing,
+      unfinished,
+      moduleErrors: modules.filter((module) => module.errors().length > 0).length,
+      errors: errors.length,
+      interrupted: reason === "interrupted",
+    });
+  }
+}
+
+// Spread into a config's top-level `test`. Vitest's defaults stay first, so its usual output and
+// GitHub annotations are unchanged.
+export const caseTimingReporters = () => {
+  const directory = process.env[CASE_TIMINGS_ENV];
+  return directory
+    ? { reporters: [...configDefaults.reporters, new CaseTimingReporter(directory)] }
+    : {};
+};

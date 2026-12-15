@@ -3,6 +3,7 @@ import * as NodeURL from "node:url";
 import { defineConfig, normalizePath } from "vite-plus";
 import "vite-plus/test/config";
 import { TEST_MAX_WORKERS } from "../../scripts/lib/test-workers.ts";
+import { caseTimingReporters } from "../../scripts/lib/windows-case-timings-vitest.ts";
 
 const reactTests = [
   "src/features/files/SourceFileSurface.test.tsx",
@@ -92,6 +93,7 @@ const testPlatform = process.env.T3_MOBILE_TEST_PLATFORM === "android" ? "androi
 
 export default defineConfig({
   test: {
+    ...caseTimingReporters(),
     maxWorkers: TEST_MAX_WORKERS,
     hookTimeout: 60_000,
     testTimeout: 60_000,

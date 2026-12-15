@@ -7,6 +7,7 @@ import { Rolldown } from "vite-plus/pack";
 import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { TEST_MAX_WORKERS } from "../../scripts/lib/test-workers.ts";
+import { caseTimingReporters } from "../../scripts/lib/windows-case-timings-vitest.ts";
 
 const repoEnv = loadRepoEnv();
 const domTests = ["src/preview/PickPreload.test.ts"];
@@ -190,6 +191,7 @@ export default defineConfig({
     },
   ],
   test: {
+    ...caseTimingReporters(),
     maxWorkers: TEST_MAX_WORKERS,
     // The Windows lane runs workspace suites concurrently; filesystem-heavy
     // desktop integration tests can exceed Vitest's 5 second default there.

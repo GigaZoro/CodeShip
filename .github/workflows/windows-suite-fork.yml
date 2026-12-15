@@ -82,7 +82,39 @@ jobs:
 
       - name: Test
         working-directory: apps/server
+        env:
+          T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
         run: vp test run --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+      - name: Restore first-attempt test timing history
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../windows-case-history
+          key: windows-case-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-case-history-v1-
+          enableCrossOsArchive: true
+
+      - name: Compare first-attempt test timings
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
+          WINDOWS_CASE_TIMINGS_JOB: Server ${{ matrix.shard }}
+          WINDOWS_CASE_TIMINGS_RUNS: 1
+        run: node .github/scripts/windows-case-timings.cjs job
+
+      - name: Upload first-attempt test timings
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-case-timings-${{ github.run_attempt }}-server-${{ matrix.shard }}
+          path: ${{ runner.temp }}/windows-case-timings
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Publish Windows stall diagnostics
         if: always()
@@ -143,7 +175,39 @@ jobs:
         run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
 
       - name: Test
+        env:
+          T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
         run: vp run --filter @t3tools/web test
+
+      - name: Restore first-attempt test timing history
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../windows-case-history
+          key: windows-case-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-case-history-v1-
+          enableCrossOsArchive: true
+
+      - name: Compare first-attempt test timings
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
+          WINDOWS_CASE_TIMINGS_JOB: Web
+          WINDOWS_CASE_TIMINGS_RUNS: 1
+        run: node .github/scripts/windows-case-timings.cjs job
+
+      - name: Upload first-attempt test timings
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-case-timings-${{ github.run_attempt }}-web
+          path: ${{ runner.temp }}/windows-case-timings
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Publish Windows stall diagnostics
         if: always()
@@ -207,13 +271,18 @@ jobs:
       # the other packages once one fails, which would hide their failures, so
       # this runs them one at a time and fails at the end.
       - name: Test
+        id: test
         shell: pwsh
+        env:
+          T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
         run: |
           $failed = @()
           $packages = Get-ChildItem apps/*/package.json, evals/package.json, infra/*/package.json, oxlint-plugin-t3code/package.json, packages/*/package.json, scripts/package.json |
             Where-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).scripts.test } |
             ForEach-Object { Resolve-Path -Relative $_.DirectoryName } |
             Where-Object { $_ -notin '.\apps\server', '.\apps\web' }
+          # One Vitest run per package, then the root project's and node --test's, below.
+          "runs=$(@($packages).Count + 2)" >> $env:GITHUB_OUTPUT
           foreach ($package in $packages) {
             Push-Location $package
             vp run test
@@ -224,13 +293,43 @@ jobs:
           vp test run --project root integration/
           if ($LASTEXITCODE -ne 0) { $failed += 'integration' }
           # check:changed runs these with node --test, which vitest cannot.
-          node --test (Get-ChildItem .github/scripts -Filter *.test.cjs).FullName
+          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/lib/windows-case-timings-node.ts --test-reporter-destination=stdout (Get-ChildItem .github/scripts -Filter *.test.cjs).FullName
           if ($LASTEXITCODE -ne 0) { $failed += '.github/scripts' }
           Push-Location scripts
           vp run prove:family-release
           if ($LASTEXITCODE -ne 0) { $failed += 'prove:family-release' }
           Pop-Location
           if ($failed.Count -gt 0) { throw "Tests failed on Windows in: $($failed -join ', ')" }
+
+      - name: Restore first-attempt test timing history
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../windows-case-history
+          key: windows-case-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-case-history-v1-
+          enableCrossOsArchive: true
+
+      - name: Compare first-attempt test timings
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
+          WINDOWS_CASE_TIMINGS_JOB: Other packages
+          WINDOWS_CASE_TIMINGS_RUNS: ${{ steps.test.outputs.runs }}
+        run: node .github/scripts/windows-case-timings.cjs job
+
+      - name: Upload first-attempt test timings
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-case-timings-${{ github.run_attempt }}-packages
+          path: ${{ runner.temp }}/windows-case-timings
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Publish Windows stall diagnostics
         if: always()
@@ -240,3 +339,58 @@ jobs:
         run: |
           node .github/scripts/windows-stall-report.cjs
           ./.github/scripts/windows-stall-sampler.ps1 -Mode Diagnostics
+
+  # Each Windows job compares its own cases; only the whole run can say whether every case of the
+  # suite had its first attempt measured, and only a complete run adds to the history.
+  timings:
+    name: First-attempt test timings
+    needs: [server, web, packages]
+    if: ${{ !cancelled() && github.repository != 'pingdotgg/t3code' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: package.json
+
+      - name: Restore first-attempt test timing history
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../windows-case-history
+          key: windows-case-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-case-history-v1-
+          enableCrossOsArchive: true
+
+      - name: Download first-attempt test timings
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-case-timings-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/windows-case-timings
+
+      - name: Compare first-attempt test timings
+        id: compare
+        timeout-minutes: 2
+        env:
+          T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
+          WINDOWS_CASE_TIMINGS_JOBS: 10
+        run: node .github/scripts/windows-case-timings.cjs run
+
+      - name: Save first-attempt test timing history
+        if: steps.compare.outputs.history == 'updated'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../windows-case-history
+          key: windows-case-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true

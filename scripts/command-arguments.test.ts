@@ -159,6 +159,17 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["HEAD", UNREAD], 2, "usage: windows-check.cjs <commit>"],
     [[UNREAD], 2, "usage: windows-check.cjs <commit>"],
   ],
+  "../.github/scripts/windows-case-timings.cjs": [
+    [["job", UNREAD], 2, "Usage: windows-case-timings.cjs job | run | locate <file digest>"],
+    [["run", UNREAD], 2, "Usage: windows-case-timings.cjs job | run | locate <file digest>"],
+    [
+      ["locate", "0000000000000000", UNREAD],
+      2,
+      "Usage: windows-case-timings.cjs job | run | locate <file digest>",
+    ],
+    [["locate", UNREAD], 2, "Usage: windows-case-timings.cjs job | run | locate <file digest>"],
+    [[UNREAD], 2, "Usage: windows-case-timings.cjs job | run | locate <file digest>"],
+  ],
   "../.github/scripts/windows-shadow.cjs": [
     [["collect", "sample.json", UNREAD], 2, "usage: windows-shadow.cjs collect|replay <file>"],
     [["replay", UNREAD], 2, "usage: windows-shadow.cjs collect|replay <file>"],

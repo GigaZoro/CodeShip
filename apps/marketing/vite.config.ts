@@ -1,7 +1,11 @@
+import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 
-// Astro reads astro.config.mjs. This file only configures `vp run` tasks.
+import { caseTimingReporters } from "../../scripts/lib/windows-case-timings-vitest.ts";
+
+// Astro reads astro.config.mjs. This file configures `vp run` tasks and test reporters.
 export default defineConfig({
+  test: { ...caseTimingReporters() },
   run: {
     tasks: {
       // `astro check` regenerates .astro/*.d.ts and then reads them, which

@@ -160,6 +160,12 @@ on Windows for every push to `main`, because the push gate runs it only on the m
 [windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
 tests on Windows after each push to `main`, which catches a test that a landing left red there.
 Its Other packages job also checks that related chats can release and resume a shared checkout.
+Each of its jobs compares every test case's first attempt with that case's own median from earlier
+runs, and its last job, First-attempt test timings, gives the run's verdict: `stall` when a first
+attempt took more than 15 s over its median, `clean` only when every job reported a complete record
+of every case, `incomplete` otherwise. Only complete runs add to the history, which the Actions cache
+keeps. Summaries name cases and files by digest; `node .github/scripts/windows-case-timings.cjs
+locate <file digest>` prints the file.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
 [desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages

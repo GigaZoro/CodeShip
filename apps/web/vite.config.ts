@@ -18,6 +18,7 @@ import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { TEST_MAX_WORKERS } from "../../scripts/lib/test-workers";
+import { caseTimingReporters } from "../../scripts/lib/windows-case-timings-vitest";
 import {
   shippedThirdPartyLicenses,
   thirdPartyLicensesPlugin,
@@ -456,6 +457,7 @@ export default defineConfig(({ command }) => {
     },
     worker: { format: "es" },
     test: {
+      ...caseTimingReporters(),
       maxWorkers: TEST_MAX_WORKERS,
       projects: [
         defineProject(unitTestProject),

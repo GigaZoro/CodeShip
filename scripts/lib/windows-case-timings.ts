@@ -1,0 +1,498 @@
+// @effect-diagnostics nodeBuiltinImport:off - Test reporters and the CI consumer run outside the Effect runtime.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+import { jobMinute, OUTLIER_EXCESS_MS } from "./windows-stall.ts";
+
+// The full Windows suite sets this on its test steps. Records carry digests and numbers only:
+// test names, paths and errors can hold anything a test prints, so they never leave the runner.
+export const CASE_TIMINGS_ENV = "T3_TEST_WINDOWS_CASE_TIMINGS";
+// Relative to the workspace, so the Linux job that saves the history and the Windows jobs that
+// restore it name the same cache path.
+export const CASE_HISTORY_DIR = "../windows-case-history";
+export const CASE_HISTORY_FILE = "history.json";
+export const JOB_FILE = "job.json";
+export const CASE_MEDIAN_BASELINE = "case median";
+
+const HISTORY_SIZE = 9;
+export const MIN_HISTORY = 3;
+const HISTORY_RETENTION_RUNS = 30;
+const MAX_HISTORY_CASES = 100_000;
+const MAX_CASES_PER_RUN = 25_000;
+const EXACT_ORIGIN = "GitHub job started_at";
+const REPO_ROOT = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../..");
+const DIGEST = /^[0-9a-f]{16}$/;
+
+export type Runner = "vitest" | "node";
+export type CaseClock = "exact" | "approximate";
+export type CaseState = "passed" | "failed";
+
+export interface CaseRecord {
+  readonly id: string;
+  readonly file: string;
+  readonly state: CaseState;
+  readonly startTime: number;
+  readonly durationMs: number;
+  readonly clock: CaseClock;
+  readonly retried: boolean;
+  readonly repeated: boolean;
+}
+
+export interface EndRecord {
+  readonly executed: number;
+  readonly missing: number;
+  readonly unfinished: number;
+  readonly moduleErrors: number;
+  readonly errors: number;
+  readonly dropped: number;
+  readonly interrupted: boolean;
+}
+
+const digest = (parts: ReadonlyArray<string | number>) =>
+  NodeCrypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+
+export const repoPath = (file: string) => NodePath.relative(REPO_ROOT, file).replaceAll("\\", "/");
+export const fileDigest = (file: string) => digest([file]);
+// Same-named cases in one file are told apart by their definition order.
+export const caseDigest = (project: string, file: string, fullName: string, ordinal: number) =>
+  digest([project, file, fullName, ordinal]);
+
+export function openCaseRecords(directory: string, runner: Runner) {
+  let fd: number | undefined;
+  let cases = 0;
+  let dropped = 0;
+  const fail = () => {
+    fd = undefined;
+    process.stderr.write("Windows case timings could not record this test run.\n");
+  };
+  try {
+    NodeFS.mkdirSync(directory, { recursive: true });
+    fd = NodeFS.openSync(
+      NodePath.join(directory, `${runner}-${process.pid}-${NodeCrypto.randomUUID()}.jsonl`),
+      "a",
+    );
+  } catch {
+    fail();
+  }
+  const write = (record: object) => {
+    if (fd === undefined) return;
+    try {
+      NodeFS.writeSync(fd, JSON.stringify(record) + "\n");
+    } catch {
+      fail();
+    }
+  };
+  write({ type: "start", runner });
+  return {
+    case(record: CaseRecord) {
+      if (cases >= MAX_CASES_PER_RUN) dropped++;
+      else {
+        cases++;
+        write({ type: "case", ...record });
+      }
+    },
+    end(record: Omit<EndRecord, "dropped">) {
+      write({ type: "end", ...record, dropped });
+      if (fd !== undefined) NodeFS.closeSync(fd);
+      fd = undefined;
+    },
+  };
+}
+
+export interface CaseRun {
+  readonly runner: Runner | undefined;
+  readonly cases: ReadonlyArray<CaseRecord>;
+  readonly end: EndRecord | undefined;
+  readonly unreadable: number;
+}
+
+const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
+const time = (value: unknown) => typeof value === "number" && Number.isFinite(value);
+
+function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
+  const { id, file, state, startTime, durationMs, clock, retried, repeated } = value;
+  if (
+    typeof id !== "string" ||
+    !DIGEST.test(id) ||
+    typeof file !== "string" ||
+    !DIGEST.test(file) ||
+    (state !== "passed" && state !== "failed") ||
+    (clock !== "exact" && clock !== "approximate") ||
+    typeof retried !== "boolean" ||
+    typeof repeated !== "boolean"
+  ) {
+    return undefined;
+  }
+  // A record without a start or duration stays in the run, as an incomplete observation.
+  return {
+    id,
+    file,
+    state,
+    startTime: time(startTime) ? (startTime as number) : Number.NaN,
+    durationMs:
+      time(durationMs) && (durationMs as number) >= 0 ? (durationMs as number) : Number.NaN,
+    clock,
+    retried,
+    repeated,
+  };
+}
+
+function endRecord(value: Record<string, unknown>): EndRecord | undefined {
+  const fields = [
+    "executed",
+    "missing",
+    "unfinished",
+    "moduleErrors",
+    "errors",
+    "dropped",
+  ] as const;
+  if (!fields.every((field) => count(value[field])) || typeof value.interrupted !== "boolean") {
+    return undefined;
+  }
+  return {
+    executed: value.executed as number,
+    missing: value.missing as number,
+    unfinished: value.unfinished as number,
+    moduleErrors: value.moduleErrors as number,
+    errors: value.errors as number,
+    dropped: value.dropped as number,
+    interrupted: value.interrupted,
+  };
+}
+
+export function readCaseRun(text: string): CaseRun {
+  let runner: Runner | undefined;
+  let end: EndRecord | undefined;
+  let unreadable = 0;
+  const cases: CaseRecord[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line) continue;
+    let record: Record<string, unknown> = {};
+    try {
+      const value: unknown = JSON.parse(line);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        record = value as Record<string, unknown>;
+      }
+    } catch {
+      // A killed process can leave a partial last line; the run then counts as incomplete.
+    }
+    if (record.type === "start" && runner === undefined) {
+      if (record.runner === "vitest" || record.runner === "node") {
+        runner = record.runner;
+        continue;
+      }
+    } else if (record.type === "case" && end === undefined && cases.length < MAX_CASES_PER_RUN) {
+      const parsed = caseRecord(record);
+      if (parsed) {
+        cases.push(parsed);
+        continue;
+      }
+    } else if (record.type === "end" && end === undefined) {
+      end = endRecord(record);
+      if (end) continue;
+    }
+    unreadable++;
+  }
+  return { runner, cases, end, unreadable };
+}
+
+export function runProblems({ runner, cases, end, unreadable }: CaseRun): string[] {
+  if (runner === undefined) return ["no start record"];
+  if (end === undefined) return ["ended before reporting its totals"];
+  const problems = [
+    end.interrupted && "interrupted",
+    end.moduleErrors > 0 && `${end.moduleErrors} test files reported errors outside their tests`,
+    end.unfinished > 0 && `${end.unfinished} cases did not finish`,
+    end.errors > 0 && `${end.errors} errors outside tests`,
+    end.missing > 0 && `${end.missing} executed cases were not recorded`,
+    end.dropped > 0 && `${end.dropped} cases over the record limit`,
+    unreadable > 0 && `${unreadable} unreadable records`,
+    end.executed !== cases.length + end.dropped &&
+      `${cases.length} of ${end.executed} executed cases recorded`,
+  ];
+  return problems.filter((problem): problem is string => typeof problem === "string");
+}
+
+export type OriginClock = "exact" | "approximate" | "missing";
+
+export interface JobTimings {
+  readonly job: string;
+  readonly expectedRuns: number | undefined;
+  readonly jobStart: number | undefined;
+  readonly origin: OriginClock;
+  readonly runs: ReadonlyArray<CaseRun>;
+}
+
+export function jobTimings(
+  job: string,
+  expectedRuns: unknown,
+  jobStart: unknown,
+  clock: unknown,
+  runs: ReadonlyArray<CaseRun>,
+): JobTimings {
+  const start = typeof jobStart === "string" && jobStart ? Number(jobStart) : jobStart;
+  const runCount =
+    typeof expectedRuns === "string" && expectedRuns ? Number(expectedRuns) : expectedRuns;
+  const started = time(start) ? (start as number) : undefined;
+  return {
+    job,
+    expectedRuns: count(runCount) ? (runCount as number) : undefined,
+    jobStart: started,
+    origin: started === undefined ? "missing" : clock === EXACT_ORIGIN ? "exact" : "approximate",
+    runs,
+  };
+}
+
+export function readJobRuns(directory: string): CaseRun[] {
+  let names: string[];
+  try {
+    names = NodeFS.readdirSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  return names
+    .filter((name) => name.endsWith(".jsonl"))
+    .toSorted()
+    .map((name) => readCaseRun(NodeFS.readFileSync(NodePath.join(directory, name), "utf8")));
+}
+
+export interface CaseHistory {
+  readonly runs: number;
+  readonly cases: ReadonlyMap<
+    string,
+    { readonly durations: ReadonlyArray<number>; readonly seen: number }
+  >;
+}
+
+export const emptyHistory = (): CaseHistory => ({ runs: 0, cases: new Map() });
+
+export function parseHistory(text: string): CaseHistory | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!value || typeof value !== "object") return undefined;
+  const { version, runs, cases } = value as Record<string, unknown>;
+  if (version !== 1 || !count(runs) || !cases || typeof cases !== "object") return undefined;
+  const entries = new Map<string, { durations: number[]; seen: number }>();
+  for (const [id, entry] of Object.entries(cases)) {
+    const { durations, seen } = (entry ?? {}) as Record<string, unknown>;
+    if (
+      DIGEST.test(id) &&
+      count(seen) &&
+      Array.isArray(durations) &&
+      durations.length <= HISTORY_SIZE &&
+      durations.every((each) => time(each) && each >= 0)
+    ) {
+      entries.set(id, { durations: durations as number[], seen: seen as number });
+    }
+  }
+  return { runs: runs as number, cases: entries };
+}
+
+export function serializeHistory(history: CaseHistory) {
+  return JSON.stringify({
+    version: 1,
+    runs: history.runs,
+    cases: Object.fromEntries(history.cases),
+  });
+}
+
+export function median(values: ReadonlyArray<number>) {
+  const sorted = values.toSorted((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
+}
+
+export type CaseStatus = "flagged" | "within" | "unmeasured" | "unknown" | "ambiguous";
+
+export function classifyCase(durationMs: number, history: ReadonlyArray<number> | undefined) {
+  if (!Number.isFinite(durationMs)) return { status: "unknown" as const };
+  if (history !== undefined && history.length >= MIN_HISTORY) {
+    const medianMs = median(history);
+    return {
+      status:
+        durationMs - medianMs > OUTLIER_EXCESS_MS ? ("flagged" as const) : ("within" as const),
+      medianMs,
+    };
+  }
+  // A median is never negative, so an attempt inside the margin cannot exceed its median by more.
+  return {
+    status: durationMs <= OUTLIER_EXCESS_MS ? ("unmeasured" as const) : ("unknown" as const),
+  };
+}
+
+export interface AssessedCase {
+  readonly job: string;
+  readonly record: CaseRecord;
+  readonly complete: boolean;
+  readonly status: CaseStatus;
+  readonly medianMs: number | undefined;
+  readonly minute: number | undefined;
+  readonly exactMinute: boolean;
+}
+
+export type Verdict = "clean" | "stall" | "incomplete";
+
+export function assessTimings(
+  jobs: ReadonlyArray<JobTimings>,
+  expectedJobs: number,
+  history: CaseHistory,
+) {
+  const reasons: string[] = [];
+  const names = new Set(jobs.map(({ job }) => job));
+  if (!Number.isSafeInteger(expectedJobs) || expectedJobs < 1) {
+    reasons.push("expected job count missing");
+  } else if (names.size !== expectedJobs) {
+    reasons.push(`${names.size} of ${expectedJobs} jobs reported timings`);
+  }
+  if (names.size !== jobs.length) reasons.push("a job reported its timings twice");
+  const seen = new Map<string, number>();
+  for (const { runs } of jobs)
+    for (const { cases } of runs) for (const { id } of cases) seen.set(id, (seen.get(id) ?? 0) + 1);
+
+  const cases: AssessedCase[] = [];
+  let completeRuns = 0;
+  let reportedRuns = 0;
+  for (const { job, expectedRuns, jobStart, origin, runs } of jobs) {
+    if (expectedRuns === undefined) reasons.push(`${job}: expected test run count missing`);
+    else if (runs.length !== expectedRuns) {
+      reasons.push(`${job}: ${runs.length} of ${expectedRuns} test runs reported`);
+    }
+    const problems = new Set<string>();
+    for (const run of runs) {
+      reportedRuns++;
+      const runIssues = runProblems(run);
+      for (const problem of runIssues) problems.add(problem);
+      if (runIssues.length === 0) completeRuns++;
+      for (const record of run.cases) {
+        const result =
+          (seen.get(record.id) ?? 0) > 1
+            ? { status: "ambiguous" as const }
+            : classifyCase(record.durationMs, history.cases.get(record.id)?.durations);
+        const minute =
+          jobStart !== undefined && Number.isFinite(record.startTime)
+            ? jobMinute(jobStart, record.startTime)
+            : undefined;
+        cases.push({
+          job,
+          record,
+          complete: runIssues.length === 0,
+          status: result.status,
+          medianMs: "medianMs" in result ? result.medianMs : undefined,
+          minute,
+          exactMinute: minute !== undefined && origin === "exact" && record.clock === "exact",
+        });
+      }
+    }
+    if (problems.size) reasons.push(`${job}: ${[...problems].join("; ")}`);
+  }
+
+  const counts: Record<CaseStatus, number> = {
+    flagged: 0,
+    within: 0,
+    unmeasured: 0,
+    unknown: 0,
+    ambiguous: 0,
+  };
+  for (const { status } of cases) counts[status]++;
+  if (counts.unknown) reasons.push(`${counts.unknown} cases without a measurable excess`);
+  if (counts.ambiguous) reasons.push(`${counts.ambiguous} cases share an identity`);
+  const verdict: Verdict = counts.flagged ? "stall" : reasons.length ? "incomplete" : "clean";
+  return {
+    verdict,
+    reasons,
+    counts,
+    cases,
+    runs: { reported: reportedRuns, complete: completeRuns },
+    exactMinutes: cases.filter(({ exactMinute }) => exactMinute).length,
+    flagged: cases
+      .filter(({ status }) => status === "flagged")
+      .toSorted((a, b) => a.record.startTime - b.record.startTime),
+  };
+}
+
+export type TimingAssessment = ReturnType<typeof assessTimings>;
+
+// Every passed first attempt of a complete run counts, slow ones included: the median absorbs a
+// stall, and leaving stalls out would bias the baseline the way a threshold-censored log does.
+export function updateHistory(
+  history: CaseHistory,
+  cases: ReadonlyArray<AssessedCase>,
+): CaseHistory {
+  const runs = history.runs + 1;
+  const next = new Map(history.cases);
+  for (const { record, complete, status } of cases) {
+    if (!complete || status === "ambiguous" || record.state !== "passed") continue;
+    if (!Number.isFinite(record.durationMs)) continue;
+    const previous = next.get(record.id)?.durations ?? [];
+    next.set(record.id, {
+      durations: [...previous, Math.round(record.durationMs)].slice(-HISTORY_SIZE),
+      seen: runs,
+    });
+  }
+  const kept = [...next]
+    .filter(([, { seen }]) => seen > runs - HISTORY_RETENTION_RUNS)
+    .toSorted(([, a], [, b]) => b.seen - a.seen)
+    .slice(0, MAX_HISTORY_CASES);
+  return { runs, cases: new Map(kept) };
+}
+
+export function caseOutlier({ record, medianMs, minute }: AssessedCase) {
+  return {
+    file: record.file,
+    name: record.id,
+    failed: record.state === "failed",
+    startTime: record.startTime,
+    durationMs: record.durationMs,
+    recordedMs: medianMs,
+    minute,
+    baseline: CASE_MEDIAN_BASELINE,
+  };
+}
+
+const seconds = (ms: number | undefined) =>
+  ms === undefined ? "–" : `${(ms / 1000).toFixed(1)} s`;
+const MAX_ROWS = 120;
+
+export function formatAssessment(
+  title: string,
+  { verdict, reasons, counts, runs, cases, exactMinutes, flagged }: TimingAssessment,
+) {
+  const lines = [
+    "",
+    `### ${title}`,
+    "",
+    `Verdict: **${verdict}**${reasons.length ? ` (${reasons.join(" · ")})` : ""}`,
+    "",
+    "| First attempts | Cases |",
+    "| --- | ---: |",
+    `| More than 15 s over their own median | ${counts.flagged} |`,
+    `| Within 15 s of their own median | ${counts.within} |`,
+    `| No median yet, at most 15 s (cannot exceed it) | ${counts.unmeasured} |`,
+    `| No median yet, over 15 s, or incomplete | ${counts.unknown} |`,
+    `| Same identity recorded twice | ${counts.ambiguous} |`,
+    "",
+    `Test runs: ${runs.complete} of ${runs.reported} complete. Job minutes: ${exactMinutes} exact, ${cases.length - exactMinutes} approximate or missing. Cases are named by digest: \`node .github/scripts/windows-case-timings.cjs locate <file digest>\` finds the file.`,
+  ];
+  if (flagged.length) {
+    lines.push(
+      "",
+      "| Job | Minute | File | Case | First attempt | Median | State |",
+      "| --- | ---: | --- | --- | ---: | ---: | --- |",
+    );
+    for (const { job, record, medianMs, minute, exactMinute } of flagged.slice(0, MAX_ROWS)) {
+      lines.push(
+        `| ${job} | ${minute ?? "–"}${minute !== undefined && !exactMinute ? " (approx.)" : ""} | ${record.file} | ${record.id} | ${seconds(record.durationMs)} | ${seconds(medianMs)} | ${record.state}${record.retried ? ", retried" : ""} |`,
+      );
+    }
+    if (flagged.length > MAX_ROWS)
+      lines.push("", `${flagged.length - MAX_ROWS} more flagged cases.`);
+  }
+  return lines.join("\n") + "\n";
+}
