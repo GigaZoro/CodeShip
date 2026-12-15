@@ -346,6 +346,8 @@ jobs:
     name: First-attempt test timings
     needs: [server, web, packages]
     if: ${{ !cancelled() && github.repository != 'pingdotgg/t3code' }}
+    # A measurement: whatever happens here, the run's result stays the tests' own.
+    continue-on-error: true
     permissions:
       contents: read
     runs-on: ubuntu-24.04

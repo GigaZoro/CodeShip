@@ -4,19 +4,26 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
+const { pathToFileURL } = require("node:url");
 const {
   CASE_TIMINGS_ENV,
   assessTimings,
+  caseDigest,
   jobTimings,
   openCaseRecords,
   parseHistory,
   readCaseRun,
+  repoPath,
+  updateHistory,
 } = require("../../scripts/lib/windows-case-timings.ts");
 const { testDurationOutlier } = require("../../scripts/lib/windows-stall.ts");
 
 const script = path.join(__dirname, "windows-case-timings.cjs");
 const stallReport = path.join(__dirname, "windows-stall-report.cjs");
-const nodeReporter = path.join(__dirname, "../../scripts/lib/windows-case-timings-node.ts");
+// node --test imports a reporter path as a URL, and reads a Windows drive letter as its scheme.
+const nodeReporter = pathToFileURL(
+  path.join(__dirname, "../../scripts/lib/windows-case-timings-node.ts"),
+).href;
 const started = Date.UTC(2026, 11, 15, 12);
 const EXACT = "GitHub job started_at";
 const FILE = "00000000000000f0";
@@ -80,6 +87,16 @@ function writeHistory(file, medians) {
   fs.writeFileSync(file, JSON.stringify({ version: 1, runs: 5, cases }));
 }
 
+const stallReportLines = ({ temp }) =>
+  execFileSync(process.execPath, [stallReport], {
+    encoding: "utf8",
+    env: childEnv({
+      RUNNER_TEMP: temp,
+      T3_TEST_WINDOWS_JOB_START: String(started),
+      T3_WINDOWS_DIAGNOSTICS_CLOCK: EXACT,
+    }),
+  }).split("\n");
+
 const readLines = (file) =>
   fs.existsSync(file)
     ? fs
@@ -89,7 +106,7 @@ const readLines = (file) =>
         .map((line) => JSON.parse(line))
     : [];
 
-function compareJob({ work, temp }, records, job, runs = 1) {
+function compareJob({ work, temp }, records, job, runs = 1, clock = EXACT) {
   return execFileSync(process.execPath, [script, "job"], {
     encoding: "utf8",
     env: childEnv({
@@ -97,7 +114,7 @@ function compareJob({ work, temp }, records, job, runs = 1) {
       WINDOWS_CASE_TIMINGS_JOB: job,
       WINDOWS_CASE_TIMINGS_RUNS: String(runs),
       T3_TEST_WINDOWS_JOB_START: String(started),
-      T3_WINDOWS_DIAGNOSTICS_CLOCK: EXACT,
+      T3_WINDOWS_DIAGNOSTICS_CLOCK: clock,
       RUNNER_TEMP: temp,
       GITHUB_WORKSPACE: work,
       GITHUB_STEP_SUMMARY: path.join(temp, "job-summary.md"),
@@ -130,16 +147,7 @@ test("a first attempt over 15 s past its own median flags its job minute, though
   ]);
 
   compareJob(space, records, "Server 1");
-  const warnings = execFileSync(process.execPath, [stallReport], {
-    encoding: "utf8",
-    env: childEnv({
-      RUNNER_TEMP: space.temp,
-      T3_TEST_WINDOWS_JOB_START: String(started),
-      T3_WINDOWS_DIAGNOSTICS_CLOCK: EXACT,
-    }),
-  })
-    .split("\n")
-    .filter((line) => line.startsWith("::warning"));
+  const warnings = stallReportLines(space).filter((line) => line.startsWith("::warning"));
 
   assert.deepEqual(
     {
@@ -172,6 +180,7 @@ test("a first attempt over 15 s past its own median flags its job minute, though
           durationMs: 15_201,
           recordedMs: 200,
           minute: 5,
+          approximate: false,
           baseline: "case median",
         },
       ],
@@ -183,6 +192,83 @@ test("a first attempt over 15 s past its own median flags its job minute, though
         `| Server 1 | 5 | ${FILE} | ${id(1)} | 15.2 s | 0.2 s | failed, retried |`,
       ],
     },
+  );
+});
+
+test("a minute from an estimated start is labelled approximate wherever the stall report prints it", (t) => {
+  const space = workspace(t);
+  const records = path.join(space.temp, "windows-case-timings");
+  writeHistory(space.history, { 1: [200, 200, 200], 2: [200, 200, 200] });
+  writeRun(records, [
+    attempt(1, 15_201, { startTime: started + 359_999, state: "failed", clock: "approximate" }),
+  ]);
+  compareJob(space, records, "Other packages");
+  // An exact case start still gives an estimated minute when the job's own start was estimated.
+  const second = path.join(space.temp, "second-job");
+  writeRun(second, [attempt(2, 15_201, { startTime: started + 400_000 })]);
+  compareJob(space, second, "Web", 1, "runner clock");
+
+  const lines = stallReportLines(space);
+
+  assert.deepEqual(
+    {
+      warnings: lines.filter((line) => line.startsWith("::warning")),
+      failed: lines.filter((line) =>
+        line.startsWith("::notice title=Windows failed test outliers"),
+      ),
+    },
+    {
+      warnings: [
+        `::warning title=Windows test duration outlier::Job minute 5 (approx.) · ${FILE} :: ${id(1)} · 15.2 s (case median 0.2 s)`,
+        `::warning title=Windows test duration outlier::Job minute 6 (approx.) · ${FILE} :: ${id(2)} · 15.2 s (case median 0.2 s)`,
+      ],
+      failed: [
+        `::notice title=Windows failed test outliers::${JSON.stringify([{ file: FILE, name: id(1), minute: 5, approximate: true }])}`,
+      ],
+    },
+  );
+});
+
+test("a history kept as measured leaves the 15 s boundary where the median puts it", () => {
+  // Three clean runs of 200.4 ms: a rounded median of 200 would flag 15,200.3 ms.
+  const observation = {
+    job: "Web",
+    record: attempt(1, 200.4),
+    complete: true,
+    status: "unmeasured",
+  };
+  const history = [1, 2, 3].reduce(
+    (current) => updateHistory(current, [observation]),
+    parseHistory(JSON.stringify({ version: 1, runs: 0, cases: {} })),
+  );
+  const run = readCaseRun(
+    [
+      { type: "start", runner: "vitest" },
+      { type: "case", ...attempt(1, 15_200.3) },
+      {
+        type: "end",
+        executed: 1,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+    ]
+      .map((record) => JSON.stringify(record))
+      .join("\n"),
+  );
+
+  const { verdict, counts } = assessTimings(
+    [jobTimings("Web", 1, started, EXACT, [run])],
+    1,
+    history,
+  );
+
+  assert.deepEqual(
+    { stored: history.cases.get(id(1))?.durations, verdict, within: counts.within },
+    { stored: [200.4, 200.4, 200.4], verdict: "clean", within: 1 },
   );
 });
 
@@ -201,9 +287,10 @@ test("a fast sibling, missing history and incomplete records manufacture no stal
       { type: "case", ...attempt(2, 15_201) },
       { type: "case", ...attempt(3, 900) },
       { type: "case", ...attempt(4, 0), durationMs: null },
+      { type: "case", ...attempt(5, 50), startTime: null },
       {
         type: "end",
-        executed: 4,
+        executed: 5,
         missing: 0,
         unfinished: 0,
         moduleErrors: 0,
@@ -227,9 +314,9 @@ test("a fast sibling, missing history and incomplete records manufacture no stal
     { verdict, counts, flagged, reasons },
     {
       verdict: "incomplete",
-      counts: { flagged: 0, within: 1, unmeasured: 1, unknown: 2, ambiguous: 0 },
+      counts: { flagged: 0, within: 1, unmeasured: 1, unknown: 3, ambiguous: 0 },
       flagged: [],
-      reasons: ["Web: ended before reporting its totals", "2 cases without a measurable excess"],
+      reasons: ["Web: ended before reporting its totals", "3 cases without a measurable excess"],
     },
   );
 });
@@ -267,14 +354,14 @@ test("a run is clean only when every job's runs are complete, and its first atte
     },
     {
       notice: [
-        "::notice title=First-attempt test timings::clean: 0 flagged, 4 of 4 test runs complete",
+        "::notice title=First-attempt test timings::clean: 0 flagged, 1 of 4 first attempts compared with their own median, 4 of 4 test runs complete",
       ],
       output: "history=updated\n",
       history: {
         version: 1,
         runs: 6,
         cases: {
-          [id(1)]: { durations: [100, 100, 100, 140], seen: 6 },
+          [id(1)]: { durations: [100, 100, 100, 140.4], seen: 6 },
           [id(2)]: { durations: [3_000], seen: 6 },
           [id(4)]: { durations: [20], seen: 6 },
         },
@@ -283,23 +370,28 @@ test("a run is clean only when every job's runs are complete, and its first atte
   );
 });
 
-test("missing jobs, missing runs, unrecorded cases and shared identities keep a run from qualifying", (t) => {
+test("missing jobs, missing runs, unrecorded cases and shared identities keep a run from qualifying or adding to the history", (t) => {
   const space = workspace(t);
   const artifacts = artifactsOf(space, [
     { job: "Server 1", runs: [{ cases: [attempt(1, 10)] }], expectedRuns: 2 },
     { job: "Web", runs: [{ cases: [attempt(1, 10), attempt(2, 10)], end: { executed: 3 } }] },
+    { job: "Other packages", runs: [{ cases: [attempt(3, 10)] }] },
   ]);
 
-  const output = compareRun(space, artifacts, 3);
-  const history = JSON.parse(fs.readFileSync(space.history, "utf8"));
+  const output = compareRun(space, artifacts, 4);
 
   assert.deepEqual(
-    { notice: output.split("\n").filter((line) => line.startsWith("::notice")), history },
+    {
+      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      history: fs.existsSync(space.history),
+      output: fs.existsSync(path.join(space.temp, "output.txt")),
+    },
     {
       notice: [
-        "::notice title=First-attempt test timings::incomplete: 0 flagged, 1 of 2 test runs complete (2 of 3 jobs reported timings; Server 1: 1 of 2 test runs reported; Web: 2 of 3 executed cases recorded; 2 cases share an identity)",
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 4 first attempts compared with their own median, 2 of 3 test runs complete (3 of 4 jobs reported timings; Server 1: 1 of 2 test runs reported; Web: 2 of 3 executed cases recorded; 2 cases share an identity)",
       ],
-      history: { version: 1, runs: 1, cases: {} },
+      history: false,
+      output: false,
     },
   );
 });
@@ -316,6 +408,8 @@ test.skip("skipped case", () => {});
 test.todo("todo case");
 test("same name", () => {});
 test("same name", () => {});
+test.skip("skipped twin", () => {});
+test("skipped twin", () => {});
 describe("suite", () => { test("inner", () => {}); });
 test("parent", async (t) => { await t.test("child", () => {}); });
 test("environment is cleared", () => {
@@ -346,6 +440,7 @@ test("environment is cleared", () => {
   const files = fs.readdirSync(records);
   const text = fs.readFileSync(path.join(records, files[0]), "utf8");
   const run = readCaseRun(text);
+  const file = repoPath(path.join(space.work, "a.test.cjs"));
 
   assert.deepEqual(
     {
@@ -356,6 +451,7 @@ test("environment is cleared", () => {
       states: run.cases.map(({ state }) => state).toSorted(),
       clocks: [...new Set(run.cases.map(({ clock }) => clock))],
       distinct: new Set(run.cases.map(({ id }) => id)).size,
+      twin: run.cases.some(({ id }) => id === caseDigest("node", file, "skipped twin", 1)),
       end: run.end,
       leaks: ["SECRET", "same name", "a.test.cjs", "skipped"].filter((raw) => text.includes(raw)),
     },
@@ -364,11 +460,22 @@ test("environment is cleared", () => {
       spec: true,
       files: 1,
       runner: "node",
-      states: ["failed", "passed", "passed", "passed", "passed", "passed", "passed", "passed"],
+      states: [
+        "failed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+      ],
       clocks: ["approximate"],
-      distinct: 8,
+      distinct: 9,
+      twin: true,
       end: {
-        executed: 8,
+        executed: 9,
         missing: 0,
         unfinished: 0,
         moduleErrors: 1,
@@ -378,5 +485,36 @@ test("environment is cleared", () => {
       },
       leaks: [],
     },
+  );
+});
+
+test("a reporter that cannot write its records stays silent and leaves the exit status", (t) => {
+  const space = workspace(t);
+  const blocked = path.join(space.temp, "not-a-folder");
+  fs.writeFileSync(blocked, "");
+  fs.writeFileSync(
+    path.join(space.work, "c.test.cjs"),
+    'require("node:test").test("passes", () => {});\n',
+  );
+
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--test",
+      `--test-reporter=${nodeReporter}`,
+      "--test-reporter-destination=stdout",
+      "c.test.cjs",
+    ],
+    {
+      cwd: space.work,
+      encoding: "utf8",
+      env: childEnv({ [CASE_TIMINGS_ENV]: path.join(blocked, "records") }),
+      timeout: 120_000,
+    },
+  );
+
+  assert.deepEqual(
+    { status: result.status, stdout: result.stdout, stderr: result.stderr },
+    { status: 0, stdout: "", stderr: "" },
   );
 });

@@ -117,6 +117,32 @@ describe("the Vitest case timing reporter", () => {
     });
   });
 
+  it("counts a suite whose hook failed against the run, though Vitest skips its cases", () => {
+    const { text } = fixtureFolder({
+      "c.test.js": `
+describe("setup fails", () => {
+  beforeAll(() => { throw new Error("HOOK SECRET"); });
+  test("never runs", () => {});
+});
+`,
+      "d.test.js": `describe("plain", () => { test("fails in a suite", () => { throw new Error("x"); }); });`,
+    })();
+    const run = readCaseRun(text);
+
+    expect({ end: run.end, problems: runProblems(run) }).toEqual({
+      end: {
+        executed: 1,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 1,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 test files reported errors outside their tests"],
+    });
+  });
+
   it("gives a case the same identity in every run and leaves timings off without the variable", () => {
     const run = fixtureFolder({ "a.test.js": fixture["a.test.js"] });
     const ids = () => readCaseRun(run().text).cases.map(({ id }) => id);

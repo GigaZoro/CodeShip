@@ -63,9 +63,10 @@ export function openCaseRecords(directory: string, runner: Runner) {
   let fd: number | undefined;
   let cases = 0;
   let dropped = 0;
+  // Nothing is printed, so the tests' own output stays as it was: a run that stops recording has no
+  // totals or too few cases, and the comparison reports it as incomplete.
   const fail = () => {
     fd = undefined;
-    process.stderr.write("Windows case timings could not record this test run.\n");
   };
   try {
     NodeFS.mkdirSync(directory, { recursive: true });
@@ -95,7 +96,11 @@ export function openCaseRecords(directory: string, runner: Runner) {
     },
     end(record: Omit<EndRecord, "dropped">) {
       write({ type: "end", ...record, dropped });
-      if (fd !== undefined) NodeFS.closeSync(fd);
+      try {
+        if (fd !== undefined) NodeFS.closeSync(fd);
+      } catch {
+        // writeSync has already handed every record to the system.
+      }
       fd = undefined;
     },
   };
@@ -311,8 +316,14 @@ export function median(values: ReadonlyArray<number>) {
 
 export type CaseStatus = "flagged" | "within" | "unmeasured" | "unknown" | "ambiguous";
 
-export function classifyCase(durationMs: number, history: ReadonlyArray<number> | undefined) {
-  if (!Number.isFinite(durationMs)) return { status: "unknown" as const };
+export function classifyCase(
+  { startTime, durationMs }: CaseRecord,
+  history: ReadonlyArray<number> | undefined,
+) {
+  // Without its start a case has no job minute, so the observation is incomplete.
+  if (!Number.isFinite(durationMs) || !Number.isFinite(startTime)) {
+    return { status: "unknown" as const };
+  }
   if (history !== undefined && history.length >= MIN_HISTORY) {
     const medianMs = median(history);
     return {
@@ -345,13 +356,19 @@ export function assessTimings(
   history: CaseHistory,
 ) {
   const reasons: string[] = [];
+  // Only a run in which every job reported each of its test runs can extend the history.
+  let covered = true;
+  const uncovered = (reason: string) => {
+    covered = false;
+    reasons.push(reason);
+  };
   const names = new Set(jobs.map(({ job }) => job));
   if (!Number.isSafeInteger(expectedJobs) || expectedJobs < 1) {
-    reasons.push("expected job count missing");
+    uncovered("expected job count missing");
   } else if (names.size !== expectedJobs) {
-    reasons.push(`${names.size} of ${expectedJobs} jobs reported timings`);
+    uncovered(`${names.size} of ${expectedJobs} jobs reported timings`);
   }
-  if (names.size !== jobs.length) reasons.push("a job reported its timings twice");
+  if (names.size !== jobs.length) uncovered("a job reported its timings twice");
   const seen = new Map<string, number>();
   for (const { runs } of jobs)
     for (const { cases } of runs) for (const { id } of cases) seen.set(id, (seen.get(id) ?? 0) + 1);
@@ -360,9 +377,9 @@ export function assessTimings(
   let completeRuns = 0;
   let reportedRuns = 0;
   for (const { job, expectedRuns, jobStart, origin, runs } of jobs) {
-    if (expectedRuns === undefined) reasons.push(`${job}: expected test run count missing`);
+    if (expectedRuns === undefined) uncovered(`${job}: expected test run count missing`);
     else if (runs.length !== expectedRuns) {
-      reasons.push(`${job}: ${runs.length} of ${expectedRuns} test runs reported`);
+      uncovered(`${job}: ${runs.length} of ${expectedRuns} test runs reported`);
     }
     const problems = new Set<string>();
     for (const run of runs) {
@@ -374,7 +391,7 @@ export function assessTimings(
         const result =
           (seen.get(record.id) ?? 0) > 1
             ? { status: "ambiguous" as const }
-            : classifyCase(record.durationMs, history.cases.get(record.id)?.durations);
+            : classifyCase(record, history.cases.get(record.id)?.durations);
         const minute =
           jobStart !== undefined && Number.isFinite(record.startTime)
             ? jobMinute(jobStart, record.startTime)
@@ -407,6 +424,7 @@ export function assessTimings(
   return {
     verdict,
     reasons,
+    covered,
     counts,
     cases,
     runs: { reported: reportedRuns, complete: completeRuns },
@@ -421,6 +439,7 @@ export type TimingAssessment = ReturnType<typeof assessTimings>;
 
 // Every passed first attempt of a complete run counts, slow ones included: the median absorbs a
 // stall, and leaving stalls out would bias the baseline the way a threshold-censored log does.
+// Durations are kept as measured, since a rounded median moves the 15 s boundary.
 export function updateHistory(
   history: CaseHistory,
   cases: ReadonlyArray<AssessedCase>,
@@ -432,7 +451,7 @@ export function updateHistory(
     if (!Number.isFinite(record.durationMs)) continue;
     const previous = next.get(record.id)?.durations ?? [];
     next.set(record.id, {
-      durations: [...previous, Math.round(record.durationMs)].slice(-HISTORY_SIZE),
+      durations: [...previous, record.durationMs].slice(-HISTORY_SIZE),
       seen: runs,
     });
   }
@@ -443,8 +462,9 @@ export function updateHistory(
   return { runs, cases: new Map(kept) };
 }
 
-export function caseOutlier({ record, medianMs, minute }: AssessedCase) {
+export function caseOutlier({ record, medianMs, minute, exactMinute }: AssessedCase) {
   return {
+    approximate: !exactMinute,
     file: record.file,
     name: record.id,
     failed: record.state === "failed",

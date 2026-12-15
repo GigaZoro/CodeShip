@@ -38,11 +38,16 @@ const label = (text) => text.replace(/\s+/g, " ").slice(0, 300);
 function publishOutliers(outliers, summary) {
   if (!outliers.length) return;
   const lines = ["", "### Windows test duration warnings", ""];
-  for (const { file, name, minute, durationMs, recordedMs, baseline } of outliers.slice(
-    0,
-    MAX_ROWS,
-  )) {
-    const line = `Job minute ${minute} · ${label(file)} :: ${label(name)} · ${(durationMs / 1000).toFixed(1)} s (${baseline === CASE_MEDIAN_BASELINE ? baseline : "recorded file duration"} ${(recordedMs / 1000).toFixed(1)} s)`;
+  for (const {
+    file,
+    name,
+    minute,
+    approximate,
+    durationMs,
+    recordedMs,
+    baseline,
+  } of outliers.slice(0, MAX_ROWS)) {
+    const line = `Job minute ${minute}${approximate === true ? " (approx.)" : ""} · ${label(file)} :: ${label(name)} · ${(durationMs / 1000).toFixed(1)} s (${baseline === CASE_MEDIAN_BASELINE ? baseline : "recorded file duration"} ${(recordedMs / 1000).toFixed(1)} s)`;
     if (lines.length < 3 + MAX_NOTICES) {
       console.log(`::warning title=Windows test duration outlier::${escapeCommand(line)}`);
     }
@@ -67,7 +72,12 @@ function main(env) {
   const failed = outliers
     .filter((entry) => entry.failed)
     .slice(0, MAX_NOTICES)
-    .map(({ file, name, minute }) => ({ file: label(file), name: label(name), minute }));
+    .map(({ file, name, minute, approximate }) => ({
+      file: label(file),
+      name: label(name),
+      minute,
+      ...(approximate === true ? { approximate } : {}),
+    }));
   if (failed.length) {
     console.log(
       `::notice title=${FAILED_OUTLIERS_TITLE}::${escapeCommand(JSON.stringify(failed))}`,

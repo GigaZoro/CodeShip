@@ -43,18 +43,20 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         moduleErrors++;
         continue;
       }
-      if (data.details.type === "suite" || data.skip || data.todo) continue;
-      const failure = type === "test:fail" ? data.details.error : undefined;
-      if ((failure as { failureType?: unknown } | undefined)?.failureType === "cancelledByParent") {
-        continue;
-      }
+      if (data.details.type === "suite") continue;
       const file = repoPath(data.file);
       const fullName = [...(names.get(data.file) ?? []).slice(0, data.nesting), data.name].join(
         " > ",
       );
+      // Counted before skips, so skipping one of two same-named tests leaves the other's identity.
       const key = JSON.stringify([file, fullName]);
       const ordinal = ordinals.get(key) ?? 0;
       ordinals.set(key, ordinal + 1);
+      if (data.skip || data.todo) continue;
+      const failure = type === "test:fail" ? data.details.error : undefined;
+      if ((failure as { failureType?: unknown } | undefined)?.failureType === "cancelledByParent") {
+        continue;
+      }
       const durationMs = data.details.duration_ms;
       recorded++;
       records.case({

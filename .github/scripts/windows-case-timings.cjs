@@ -130,11 +130,11 @@ function run(env) {
   const { history, note } = loadHistory(file);
   const assessment = assessTimings(jobs, Number(env.WINDOWS_CASE_TIMINGS_JOBS), history);
   report(TITLE, assessment, note, env);
-  const { verdict, reasons, counts, runs } = assessment;
+  const { verdict, reasons, covered, counts, cases, runs } = assessment;
   console.log(
-    `::notice title=${TITLE}::${verdict}: ${counts.flagged} flagged, ${runs.complete} of ${runs.reported} test runs complete${reasons.length ? ` (${reasons.join("; ")})` : ""}`,
+    `::notice title=${TITLE}::${verdict}: ${counts.flagged} flagged, ${counts.flagged + counts.within} of ${cases.length} first attempts compared with their own median, ${runs.complete} of ${runs.reported} test runs complete${reasons.length ? ` (${reasons.join("; ")})` : ""}`,
   );
-  if (runs.complete === 0) return;
+  if (!covered || runs.complete === 0) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, serializeHistory(updateHistory(history, assessment.cases)));
   if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, "history=updated\n");

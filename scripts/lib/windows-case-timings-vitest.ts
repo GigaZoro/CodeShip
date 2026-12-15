@@ -44,6 +44,8 @@ export class CaseTimingReporter implements Reporter {
     const attempts = test.attempts();
     const first = attempts[0];
     if (!this.#records || !first || first.state === "skipped") return;
+    // Anything else is not the first try; the case then counts as executed but not recorded.
+    if (first.retryIndex !== 0 || first.repeatIndex !== 0) return;
     this.#recorded.add(test.id);
     const file = repoPath(test.module.moduleId);
     this.#records.case({
@@ -68,10 +70,11 @@ export class CaseTimingReporter implements Reporter {
     let unfinished = 0;
     for (const module of modules) {
       if (module.state() === "queued" || module.state() === "pending") unfinished++;
+      // Counted from each case's result, apart from the attempts that recorded it.
       for (const test of module.children.allTests()) {
-        const first = test.attempts()[0];
-        if (test.result().state === "pending") unfinished++;
-        else if (first !== undefined && first.state !== "skipped") {
+        const { state } = test.result();
+        if (state === "pending") unfinished++;
+        else if (state !== "skipped") {
           executed++;
           if (!this.#recorded.has(test.id)) missing++;
         }
@@ -81,7 +84,12 @@ export class CaseTimingReporter implements Reporter {
       executed,
       missing,
       unfinished,
-      moduleErrors: modules.filter((module) => module.errors().length > 0).length,
+      // A failed beforeAll or afterAll is an error of its suite, outside every test.
+      moduleErrors: modules.filter(
+        (module) =>
+          module.errors().length > 0 ||
+          [...module.children.allSuites()].some((suite) => suite.errors().length > 0),
+      ).length,
       errors: errors.length,
       interrupted: reason === "interrupted",
     });

@@ -328,6 +328,7 @@ describe("first-attempt test timings in the full suite", () => {
     expect({
       needs: timings?.needs,
       if: timings?.if,
+      continueOnError: timings?.["continue-on-error"],
       permissions: timings?.permissions,
       tokenReads: contextReads({ ...timings, steps }),
       restore: step("Restore first-attempt test timing history")?.with,
@@ -337,6 +338,7 @@ describe("first-attempt test timings in the full suite", () => {
     }).toEqual({
       needs: windows.map(([key]) => key),
       if: "${{ !cancelled() && github.repository != 'pingdotgg/t3code' }}",
+      continueOnError: true,
       permissions: { contents: "read" },
       tokenReads: [],
       restore: { ...historyCache, "restore-keys": "windows-case-history-v1-" },
