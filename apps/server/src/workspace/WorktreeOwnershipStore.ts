@@ -65,6 +65,12 @@ export const ReleaseRequest = Schema.Struct({
   alsoDurable: Schema.optional(Schema.Array(durableRefSchema)),
   savedFiles: Schema.optional(Schema.String),
   savedSetupExtras: Schema.optional(Schema.Literal(true)),
+  savedSetupCaches: Schema.optional(
+    Schema.Struct({
+      roots: Schema.Array(Schema.String),
+      digest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+    }),
+  ),
   requiresSetupProof: Schema.optional(Schema.Literal(true)),
   savedAllocatedBytes: Schema.optional(Schema.Number),
   head: Schema.String.check(Schema.isPattern(gitObjectIdPattern)),

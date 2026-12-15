@@ -144,7 +144,7 @@ it("reports a whole added cache subtree and rejects simultaneous edits to instal
   }
 });
 
-it("accepts absent module roots only for release at the sealed commit", async () => {
+it("accepts absent module roots only for release and keeps setup reuse strict", async () => {
   const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "idle-setup-"));
   try {
     const root = await NodeFSP.realpath(temp);
@@ -169,19 +169,18 @@ it("accepts absent module roots only for release at the sealed commit", async ()
       markerMetadataV1: await setup.sealSetupMarkers(root, "setup-done", signal),
     };
     const status = "!! .t3/\0";
-    const inspect = (head?: string) =>
-      setup.inspectSetupProof(proof, root, status, signal, head).catch(setup.missingSetupPath);
+    const inspect = (purpose?: "release") =>
+      setup.inspectSetupProof(proof, root, status, signal, purpose).catch(setup.missingSetupPath);
     await NodeFSP.rm(top, { recursive: true });
-    expect(await inspect(proof.head)).toBeNull();
+    expect(await inspect("release")).toBeNull();
     await NodeFSP.rm(nested, { recursive: true });
-    expect(await inspect(proof.head)).toEqual([]);
-    expect(await inspect("b".repeat(40))).toBeUndefined();
+    expect(await inspect("release")).toBe("absent");
     expect(await inspect()).toBeUndefined();
     expect(
       await setup.matchesSetupFiles(proof, root, signal).catch(setup.missingSetupPath),
     ).toBeUndefined();
     await NodeFSP.symlink(NodePath.join(root, "missing"), top, "junction");
-    expect(await inspect(proof.head)).toBeNull();
+    expect(await inspect("release")).toBeNull();
     await NodeFSP.unlink(top);
     await NodeFSP.rename(NodePath.join(root, "nested"), NodePath.join(root, "outside"));
     await NodeFSP.symlink(
@@ -189,7 +188,7 @@ it("accepts absent module roots only for release at the sealed commit", async ()
       NodePath.join(root, "nested"),
       "junction",
     );
-    expect(await inspect(proof.head)).toBeNull();
+    expect(await inspect("release")).toBeNull();
   } finally {
     await NodeFSP.rm(temp, { recursive: true, force: true });
   }

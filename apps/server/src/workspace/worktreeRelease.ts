@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
@@ -60,6 +61,7 @@ import {
   inspectSetupProof,
   readSetupProof,
   sameSetupFile,
+  setupCacheRoots,
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import {
@@ -125,6 +127,7 @@ export interface CheckoutRecoveryOptions {
     | "directoryIdentity"
     | "savedFiles"
     | "savedSetupExtras"
+    | "savedSetupCaches"
     | "requiresSetupProof"
   > & {
     readonly backupDirectory: string;
@@ -948,6 +951,59 @@ async function discardUnpublished(source: string, saved: string): Promise<void> 
   await NodeFSP.rmdir(saved);
 }
 
+// Idle cleanup removes the other hard link, changing ctime and the link count. Bind the
+// retained cache names and identities while the originals are still available.
+const savedCacheDigest = (saved: string, roots: readonly string[]) =>
+  Effect.tryPromise({
+    try: async (signal) => {
+      const digest = NodeCrypto.createHash("sha256");
+      const pending = [...roots].sort();
+      const device = (await NodeFSP.lstat(saved, { bigint: true })).dev;
+      let count = 0;
+      while (pending.length) {
+        signal.throwIfAborted();
+        const batch = pending.splice(-64);
+        const entries = await Promise.all(
+          batch.map(async (name) => {
+            const file = NodePath.join(saved, name);
+            const parent = NodePath.dirname(file);
+            if ((await NodeFSP.realpath(parent)) !== parent)
+              throw new Error("Redirected cache directory");
+            const stat = await NodeFSP.lstat(file, { bigint: true });
+            if (
+              stat.dev !== device ||
+              !stat.ino ||
+              (!stat.isDirectory() && !stat.isFile() && !stat.isSymbolicLink())
+            )
+              throw new Error("Uninspectable saved cache");
+            const children = stat.isDirectory() ? (await NodeFSP.readdir(file)).sort() : [];
+            const stamp = [stat.ino, stat.birthtimeNs, stat.mode, stat.size, stat.mtimeNs].join(
+              "/",
+            );
+            return { name, children, stamp };
+          }),
+        );
+        for (const { name, children, stamp } of entries) {
+          digest.update(name).update("\0").update(stamp).update("\0");
+          for (const child of children) {
+            if (child.includes("\uFFFD") || child.toLowerCase() === ".git")
+              throw new Error("Uninspectable saved cache name");
+            pending.push(name + "/" + child);
+          }
+        }
+        count += entries.length;
+        if (count + pending.length > 2_000_000) throw new Error("Saved cache exceeds entry limit");
+      }
+      return digest.digest("hex");
+    },
+    catch: releaseIoError("check preserved setup caches", saved),
+  }).pipe(Effect.timeout("10 minutes"));
+
+type IdleBackup = {
+  proof: SetupProof;
+  caches: ReleaseRequest["savedSetupCaches"];
+};
+
 // A second hard link preserves the file itself, including its metadata and alternate streams.
 // Capture never opens file contents or follows directory symlinks.
 const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
@@ -955,6 +1011,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
   savedFiles: string,
   status: string,
   operation?: BackupCapture | "verify-original",
+  idle?: IdleBackup,
 ) {
   const capture = typeof operation === "object" ? operation : undefined;
   const platform = yield* HostProcess.Platform;
@@ -975,10 +1032,21 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
     pending.push(name);
   }
   if (operation === "verify-original") {
+    const caches = idle?.caches;
+    if (idle && !pending.length && !caches?.roots.length) return false;
+    if (idle && caches) {
+      const allowed = new Set(setupCacheRoots(idle.proof.cacheSlots ?? {}));
+      if (
+        !caches.roots.length ||
+        caches.roots.some((name) => !allowed.delete(name)) ||
+        (yield* savedCacheDigest(saved, caches.roots)) !== caches.digest
+      )
+        return false;
+    }
     // A whole captured root can disappear before Git removes its registration. Only compare
     // backup names here: a parent created to hold a nested cache also contains installed files in cwd.
     const parents = new Map<string, Set<string>>([[saved, new Set()]]);
-    for (const name of pending) {
+    for (const name of [...pending, ...(caches?.roots ?? [])]) {
       let item = NodePath.join(saved, name);
       while (item !== saved) {
         const parent = NodePath.dirname(item);
@@ -1328,40 +1396,39 @@ const failedCheckHold = (reason: string, check: string, error: unknown) =>
   Cause.isTimeoutError(error) ? `${check} timed out` : `${reason} (${failureText(error)})`;
 
 // A later cleanup cannot turn an unverified installation into an approved one.
-const verifiedSetupHead = (
-  request: Pick<ReleaseRequest, "head" | "requiresSetupProof" | "savedFiles" | "savedSetupExtras">,
+const verifiedSetup = (
+  request: Pick<ReleaseRequest, "requiresSetupProof" | "savedFiles" | "savedSetupExtras">,
 ) =>
-  request.requiresSetupProof && !request.savedFiles && !request.savedSetupExtras
-    ? request.head
-    : undefined;
+  request.savedSetupExtras
+    ? request.savedFiles !== undefined && !request.requiresSetupProof
+    : request.requiresSetupProof === true && request.savedFiles === undefined;
 
 const setupExtras = Effect.fn("WorktreeRelease.setupExtras")(function* (
   proof: SetupProof,
   cwd: string,
   status: string,
-  releaseHead?: string,
+  allowAbsent: boolean,
 ) {
   const records = status.split("\0").filter(Boolean);
   if (records.some((record) => !record.startsWith("!! "))) return null;
   const setup = records.filter((record) => hasSetupOnlyStatus(proof, record));
   const additions = yield* Effect.tryPromise({
     try: (signal) =>
-      inspectSetupProof(
-        proof,
-        cwd,
-        setup.join("\0"),
-        signal,
-        setup.length === records.length ? releaseHead : undefined,
-      ),
+      inspectSetupProof(proof, cwd, setup.join("\0"), signal, allowAbsent ? "release" : undefined),
     catch: releaseIoError("inspect setup proof", cwd),
   }).pipe(Effect.timeout("10 minutes"));
   if (additions === null) return null;
   const owned = new Set(setup);
   // Git collapses these roots into the ignored node_modules entry.
-  return [
-    ...records.filter((record) => !owned.has(record)),
-    ...additions.map((name) => `!! ${name}/`),
-  ].join("\0");
+  const caches = additions === "absent" ? [] : additions;
+  return {
+    records: [
+      ...records.filter((record) => !owned.has(record)),
+      ...caches.map((name) => `!! ${name}/`),
+    ].join("\0"),
+    caches,
+    absent: additions === "absent",
+  };
 });
 
 const setupAdditionsInside = (proof: SetupProof, extras: string) =>
@@ -1370,10 +1437,7 @@ const setupAdditionsInside = (proof: SetupProof, extras: string) =>
     return Object.keys(proof.modules).some((root) => name.startsWith(root + "/")) ? [name] : [];
   });
 
-const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(function* (
-  cwd: string,
-  head: string,
-) {
+const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(function* (cwd: string) {
   const admin = gitOutputLine(yield* readGit(cwd, ["rev-parse", "--absolute-git-dir"]));
   const fs = yield* FileSystem.FileSystem;
   if (!(yield* fs.exists(NodePath.join(admin, setupProofName)))) return null;
@@ -1382,7 +1446,7 @@ const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(funct
   if (!main?.startsWith("worktree ")) return null;
   const proof = yield* readCheckoutSetupProof(cwd, admin, main.slice("worktree ".length));
   return proof && !proof.inPlace
-    ? yield* setupExtras(proof, cwd, yield* worktreeStatus(cwd), head)
+    ? yield* setupExtras(proof, cwd, yield* worktreeStatus(cwd), true)
     : null;
 });
 
@@ -1464,7 +1528,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   });
   const extras = input.saveIgnored
     ? null
-    : yield* captureSetupExtras(cwd, request.head).pipe(
+    : yield* captureSetupExtras(cwd).pipe(
         // Without the setup baseline nothing is preserved, so ignored output keeps the checkout.
         Effect.catch((cause) =>
           Effect.logError("Setup output could not be captured for a worktree release", {
@@ -1480,7 +1544,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   };
   let unpublished = true;
   const savedFiles =
-    input.saveIgnored || extras
+    input.saveIgnored || extras?.records
       ? yield* Effect.acquireRelease(
           existingWorkspacePath(directory).pipe(
             Effect.flatMap((parent) =>
@@ -1505,7 +1569,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
         )
       : undefined;
   if (savedFiles) {
-    const records = extras ?? (yield* worktreeStatus(cwd));
+    const records = extras?.records ?? (yield* worktreeStatus(cwd));
     if (!(yield* inspectIgnored(cwd, savedFiles, records, capture)))
       return yield* new GitCommandError({
         operation: "WorktreeRelease.queue",
@@ -1514,11 +1578,16 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
         detail: `Could not preserve all ignored files in ${savedFiles}.`,
       });
   }
+  const savedSetupCaches =
+    savedFiles && extras?.caches.length
+      ? { roots: extras.caches, digest: yield* savedCacheDigest(savedFiles, extras.caches) }
+      : undefined;
   const savedRequest = {
     ...request,
     ...(savedFiles ? { savedFiles, savedAllocatedBytes: capture.allocatedBytes } : {}),
-    ...(extras ? { savedSetupExtras: true as const } : {}),
-    ...(extras === "" ? { requiresSetupProof: true as const } : {}),
+    ...(extras?.records ? { savedSetupExtras: true as const } : {}),
+    ...(savedSetupCaches ? { savedSetupCaches } : {}),
+    ...(extras?.records === "" ? { requiresSetupProof: true as const } : {}),
   };
   const body = yield* encodeRequest(savedRequest);
   const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
@@ -1777,6 +1846,7 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
         .filter((entry) => entry.startsWith("!! "))
         .join("\0");
       let records = ignored;
+      let idle: IdleBackup | undefined;
       if (verifySetup) {
         const unverified = (error: unknown) =>
           refuse(
@@ -1787,14 +1857,16 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
         );
         const extras =
           proof &&
-          (yield* setupExtras(proof, cwd, ignored, verifiedSetupHead(original)).pipe(
+          (yield* setupExtras(proof, cwd, ignored, verifiedSetup(original)).pipe(
             Effect.mapError(unverified),
           ));
         if (extras === null)
           return yield* refuse("The original checkout lost or changed its setup files.");
-        records = extras;
+        records = extras.records;
+        if (extras.absent && proof) idle = { proof, caches: original.savedSetupCaches };
+        if (records && !saved) return yield* refuse("The original checkout has new ignored files.");
       }
-      if (saved && !(yield* inspectIgnored(cwd, saved, records, "verify-original")))
+      if (saved && !(yield* inspectIgnored(cwd, saved, records, "verify-original", idle)))
         return yield* refuse("The original checkout no longer matches its saved files.");
     }
   }
@@ -2057,8 +2129,8 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
     );
     if (hold) return hold;
   }
-  const ignoredCopyHold = (savedFiles: string, records: string) =>
-    inspectIgnored(cwd, savedFiles, records).pipe(
+  const ignoredCopyHold = (savedFiles: string, records: string, idle?: IdleBackup) =>
+    inspectIgnored(cwd, savedFiles, records, idle ? "verify-original" : undefined, idle).pipe(
       Effect.map((matches) => (matches ? null : IGNORED_COPY_HOLD)),
       Effect.catch((error) =>
         Effect.succeed(
@@ -2078,20 +2150,24 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
     if (!setupProof || setupProof.inPlace)
       return "worktree contains tracked, untracked or ignored local data";
     const checked = yield* Effect.result(
-      setupExtras(setupProof, cwd, status, verifiedSetupHead(request)),
+      setupExtras(setupProof, cwd, status, verifiedSetup(request)),
     );
     if (Result.isFailure(checked))
       return failedCheckHold(SETUP_OUTPUT_HOLD, "verifying standard setup output", checked.failure);
     const extras = checked.success;
     if (extras === null) return SETUP_OUTPUT_HOLD;
-    if (extras) {
+    if (extras.records || (extras.absent && request.savedSetupExtras)) {
       const hold = request.savedFiles
-        ? yield* ignoredCopyHold(request.savedFiles, extras)
+        ? yield* ignoredCopyHold(
+            request.savedFiles,
+            extras.records,
+            extras.absent ? { proof: setupProof, caches: request.savedSetupCaches } : undefined,
+          )
         : IGNORED_COPY_HOLD;
       if (hold) return hold;
       if (windowsSetupHost) {
         // Setup output is vouched for by the receipt. Anything added inside it is ordinary data.
-        const additions = setupAdditionsInside(setupProof, extras);
+        const additions = setupAdditionsInside(setupProof, extras.records);
         if (additions.length) {
           const hold = yield* windowsInspectionHold(
             cwd,

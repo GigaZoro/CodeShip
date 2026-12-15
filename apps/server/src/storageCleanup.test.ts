@@ -2078,6 +2078,7 @@ describe("owned setup output", () => {
   const scenarios = [
     "standard setup only",
     "idle dependencies removed after queueing",
+    "idle dependencies removed after saving a build cache",
     "a locked installed file during release",
     "an added dependency file",
     "an edited dependency file",
@@ -2137,6 +2138,7 @@ describe("owned setup output", () => {
     const windowsWithPosix = [
       "standard setup only",
       "idle dependencies removed after queueing",
+      "idle dependencies removed after saving a build cache",
       "a locked installed file during release",
       "an edited dependency file",
       "a dirty install input",
@@ -2638,6 +2640,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             case "a private directory stream":
               yield* Effect.promise(() => NodeFSP.writeFile(privateStream, "keep"));
               break;
+            case "idle dependencies removed after saving a build cache":
             case "a build cache added after setup": {
               const cache = NodePath.join(worktree, "node_modules/.vite-temp");
               yield* fs.makeDirectory(cache);
@@ -2742,10 +2745,17 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               ? { saveIgnored: true }
               : {}),
           });
-          if (scenario === "idle dependencies removed after queueing") {
+          const expiredCache = scenario === "idle dependencies removed after saving a build cache";
+          if (scenario === "idle dependencies removed after queueing" || expiredCache) {
             const receipt = (yield* fixture.ownershipStore.getWorkspace(worktree))!.requestJson!;
-            expect((yield* decodeReleaseRequest(receipt)).requiresSetupProof).toBe(true);
-            expect(savedFiles).toBeUndefined();
+            const request = yield* decodeReleaseRequest(receipt);
+            if (expiredCache) {
+              expect(request.savedSetupExtras).toBe(true);
+              expect(savedFiles).toBeDefined();
+            } else {
+              expect(request.requiresSetupProof).toBe(true);
+              expect(savedFiles).toBeUndefined();
+            }
             for (const directory of ignoredDirectories)
               yield* fs.remove(NodePath.join(worktree, directory), { recursive: true });
           }
@@ -2785,6 +2795,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           }
           const released =
             scenario === "standard setup only" ||
+            expiredCache ||
             scenario === "idle dependencies removed after queueing" ||
             scenario === "a dead setup owner" ||
             scenario === "a reused setup owner pid" ||
@@ -2829,7 +2840,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           if (!isWindowsHost && scenario !== "a missing dotenv source") {
             expect(yield* fs.readFileString(mainEnv)).toBe("example-main-value");
           }
-          if (scenario === "a build cache added after setup")
+          if (scenario === "a build cache added after setup" || expiredCache)
             expect(
               yield* fs.readFileString(
                 NodePath.join(savedFiles!, "node_modules/.vite-temp/bundle.txt"),
@@ -2837,6 +2848,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             ).toBe("built after setup");
           if (
             scenario === "standard setup only" ||
+            expiredCache ||
             scenario === "idle dependencies removed after queueing" ||
             scenario === "a build cache added after setup"
           ) {

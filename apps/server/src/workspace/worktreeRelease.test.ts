@@ -893,6 +893,107 @@ it.live.each(["before", "after"] as const)(
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+it.live("releases a delivered commit made after setup when idle dependencies expire", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, modules, git, head } = fixture;
+    yield* fs.writeFileString(path.join(checkout, "work.txt"), "delivered");
+    yield* git(checkout, "add", "work.txt");
+    const commit = (subject: string) =>
+      git(
+        checkout,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        subject,
+      );
+    yield* commit("delivered work");
+    yield* git(project, "merge", "--ff-only", "feature");
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+    expect(request.head).not.toBe(head);
+    expect(request.requiresSetupProof).toBe(true);
+    yield* fs.remove(modules, { recursive: true });
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* fs.makeDirectory(modules);
+    expect(yield* releaseHold(request, project)).not.toBeNull();
+    yield* fs.remove(modules, { recursive: true });
+    yield* commit("later work");
+    expect(yield* releaseHold(request, project)).not.toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each(["cache", "cache and dist", "dist"] as const)(
+  "verifies saved %s on release and recovery after idle packages disappear",
+  (kind) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, modules } = fixture;
+      const cache = "node_modules/.vite/private.txt";
+      const output = "dist/out.js";
+      const files = kind === "cache" ? [cache] : kind === "dist" ? [output] : [cache, output];
+      for (const name of files) {
+        yield* fs.makeDirectory(path.dirname(path.join(checkout, name)), { recursive: true });
+        yield* fs.writeFileString(path.join(checkout, name), "preserve");
+      }
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      expect(request.savedSetupExtras).toBe(true);
+      expect(request.savedFiles).toBeDefined();
+      yield* fs.remove(modules, { recursive: true });
+      expect(yield* releaseHold(request, project)).toBeNull();
+      if (kind !== "dist") {
+        expect(request.savedSetupCaches?.roots).toEqual(["node_modules/.vite"]);
+        const { savedSetupCaches, ...legacy } = request;
+        expect(yield* releaseHold(legacy, project)).not.toBeNull();
+        for (const roots of [["../outside"], ["node_modules/.vite", "node_modules/.vite"]]) {
+          expect(
+            yield* releaseHold(
+              {
+                ...request,
+                savedSetupCaches: { roots, digest: savedSetupCaches!.digest },
+              },
+              project,
+            ),
+          ).not.toBeNull();
+        }
+      }
+      const store = yield* WorktreeOwnershipStore;
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
+      const verify = recoverInterruptedWorktree(checkout, project, "feature", {
+        original: { ...request, backupDirectory },
+      });
+      yield* verify;
+      for (const name of files)
+        expect(yield* fs.readFileString(path.join(request.savedFiles!, name))).toBe("preserve");
+      const late = path.join(checkout, "dist/late.txt");
+      yield* fs.makeDirectory(path.dirname(late), { recursive: true });
+      yield* fs.writeFileString(late, "new work");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* Effect.isFailure(verify)).toBe(true);
+      expect(yield* fs.readFileString(late)).toBe("new work");
+      yield* fs.remove(late);
+      if (kind === "cache") yield* fs.remove(path.dirname(late), { recursive: true });
+      yield* verify;
+      const saved = path.join(request.savedFiles!, files[0]!);
+      yield* fs.remove(saved);
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* Effect.isFailure(verify)).toBe(true);
+      yield* fs.writeFileString(saved, "replaced");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* Effect.isFailure(verify)).toBe(true);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
 it.live("retains a checkout if the release never verified the setup before idle cleanup", () =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout();

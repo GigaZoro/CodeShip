@@ -1,5 +1,5 @@
 ## 2026-12-15 — Release checkouts after idle dependency cleanup
 
 - CodeShip can release a finished checkout after idle cleanup removes all its
-  dependency folders. It still verifies the setup marker and environment links
-  at the original commit. A partial installation or changed setup keeps the checkout.
+  dependency folders, including after a commit or a build. A partial install,
+  changed setup marker or unverified cache backup keeps the checkout.

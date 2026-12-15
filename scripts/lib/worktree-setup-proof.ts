@@ -306,6 +306,14 @@ const scanSetupTrees = (
     });
   });
 
+const reservedCaches = (mask: number) =>
+  cacheNames.filter((_, index) => (mask & (1 << index)) !== 0);
+
+export const setupCacheRoots = (slots: CacheSlots) =>
+  Object.entries(slots).flatMap(([name, mask]) =>
+    reservedCaches(mask).map((cache) => name + "/" + cache),
+  );
+
 const inspectModuleMetadata = (
   root: string,
   slots: CacheSlots,
@@ -316,10 +324,7 @@ const inspectModuleMetadata = (
     root,
     {
       modules: Object.fromEntries(
-        Object.entries(slots).map(([name, mask]) => [
-          name,
-          cacheNames.filter((_, index) => (mask & (1 << index)) !== 0),
-        ]),
+        Object.entries(slots).map(([name, mask]) => [name, reservedCaches(mask)]),
       ),
     },
     signal,
@@ -575,8 +580,8 @@ export const inspectSetupProof = async (
   cwd: string,
   status: string,
   signal: AbortSignal,
-  releaseHead?: string,
-): Promise<readonly string[] | null> => {
+  purpose?: "release",
+): Promise<readonly string[] | "absent" | null> => {
   if (proof.inPlace || !hasSetupOnlyStatus(proof, status)) return null;
   const markerDir = NodePath.join(cwd, ".t3");
   const rootDevice = (await NodeFSP.lstat(cwd, { bigint: true })).dev;
@@ -607,14 +612,14 @@ export const inspectSetupProof = async (
   const entries = status.split("\0").filter(Boolean);
   const isMarker = (entry: string) => entry === "!! .t3/" || entry === "!! .t3/setup-done";
   const markerOnly =
-    releaseHead !== undefined &&
-    releaseHead === proof.head &&
+    purpose === "release" &&
     proof.cacheSlots !== undefined &&
     entries.some(isMarker) &&
     entries.every(
       (entry) => isMarker(entry) || proof.links.some((link) => entry === "!! " + link.name),
     );
-  return inspectSetupFiles(proof, cwd, signal, markerOnly);
+  const additions = await inspectSetupFiles(proof, cwd, signal, markerOnly);
+  return additions && markerOnly ? "absent" : additions;
 };
 
 export const matchesSetupProof = async (
