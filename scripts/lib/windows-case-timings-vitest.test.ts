@@ -13,12 +13,15 @@ const root = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../.."
 const reporterModule = NodeURL.pathToFileURL(
   NodePath.join(root, "scripts/lib/windows-case-timings-vitest.ts"),
 ).href;
+const vitestNodeModule = NodeURL.pathToFileURL(
+  NodePath.join(root, "node_modules/vite-plus/dist/test/node.js"),
+).href;
 const folders: string[] = [];
 afterEach(() => {
   for (const folder of folders.splice(0)) NodeFS.rmSync(folder, { recursive: true, force: true });
 });
 
-function fixtureFolder(files: Record<string, string>) {
+function fixtureFolder(files: Record<string, string>, config = "") {
   const directory = NodeFS.realpathSync(
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "case-timings-vitest-")),
   );
@@ -32,7 +35,7 @@ function fixtureFolder(files: Record<string, string>) {
   NodeFS.writeFileSync(
     NodePath.join(directory, "vite.config.mjs"),
     `import { caseTimingReporters } from ${JSON.stringify(reporterModule)};
-export default { test: { globals: true, retry: 1, include: ["*.test.js"], ...caseTimingReporters() } };`,
+export default { test: { globals: true, retry: 1, include: ["*.test.js"], ${config}...caseTimingReporters() } };`,
   );
   for (const [name, text] of Object.entries(files)) {
     NodeFS.writeFileSync(NodePath.join(directory, name), text);
@@ -157,6 +160,40 @@ describe("setup fails", () => {
       { status: 1, files: 0, problems: ["found no test files"] },
       { status: 0, files: 0, problems: ["found no test files"] },
     ]);
+  });
+
+  it("counts a test file the run found but never reported as unfinished, though Vitest passes the run", () => {
+    // Stands in for a pool that loses a file: the run started with it, and it never reports.
+    const { status, text } = fixtureFolder(
+      {
+        "kept.test.js": 'test("kept", () => {});',
+        "dropped.test.js": 'test("dropped", () => {});',
+        "sequencer.mjs": `import { BaseSequencer } from ${JSON.stringify(vitestNodeModule)};
+export default class extends BaseSequencer {
+  async sort(files) {
+    return super.sort(files.filter((file) => !file.moduleId.endsWith("dropped.test.js")));
+  }
+}
+`,
+      },
+      'sequence: { sequencer: (await import("./sequencer.mjs")).default }, ',
+    )();
+    const run = readCaseRun(text);
+
+    expect({ status, end: run.end, problems: runProblems(run) }).toEqual({
+      status: 0,
+      end: {
+        files: 2,
+        executed: 1,
+        missing: 0,
+        unfinished: 1,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 cases or test files did not finish"],
+    });
   });
 
   it("gives a case the same identity in every run and leaves timings off without the variable", () => {

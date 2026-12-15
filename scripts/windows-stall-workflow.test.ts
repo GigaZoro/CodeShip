@@ -344,7 +344,7 @@ describe("first-attempt test timings in the full suite", () => {
       tokenReads: [],
       restore: { ...historyCache, "restore-keys": "windows-case-history-v1-" },
       download: { pattern: `${artifact}*`, path: records },
-      compare: { [CASE_TIMINGS_ENV]: records, WINDOWS_CASE_TIMINGS_JOBS: expectedJobs.length },
+      compare: { [CASE_TIMINGS_ENV]: records, WINDOWS_CASE_TIMINGS_JOBS: expectedJobs.join(",") },
       save: {
         name: "Save first-attempt test timing history",
         if: "steps.compare.outputs.history == 'updated'",

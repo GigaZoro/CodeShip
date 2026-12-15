@@ -10,6 +10,7 @@ const {
   JOB_FILE,
   assessTimings,
   caseDigest,
+  fileDigest,
   jobTimings,
   openCaseRecords,
   parseHistory,
@@ -130,7 +131,7 @@ function compareRun({ work, temp }, artifacts, jobs) {
     encoding: "utf8",
     env: childEnv({
       [CASE_TIMINGS_ENV]: artifacts,
-      WINDOWS_CASE_TIMINGS_JOBS: String(jobs),
+      WINDOWS_CASE_TIMINGS_JOBS: jobs.join(","),
       GITHUB_WORKSPACE: work,
       GITHUB_STEP_SUMMARY: path.join(temp, "run-summary.md"),
       GITHUB_OUTPUT: path.join(temp, "output.txt"),
@@ -266,7 +267,7 @@ test("a history kept as measured leaves the 15 s boundary where the median puts 
 
   const { verdict, counts } = assessTimings(
     [jobTimings("Web", 1, started, EXACT, [run])],
-    1,
+    ["Web"],
     history,
   );
 
@@ -284,7 +285,7 @@ test("a case without its start leaves the median alone, so the next run's stall 
     const folder = path.join(artifacts, "job-0");
     writeRun(folder, [record]);
     compareJob(space, folder, "Web");
-    return compareRun(space, artifacts, 1)
+    return compareRun(space, artifacts, ["Web"])
       .split("\n")
       .filter((line) => line.startsWith("::notice"));
   };
@@ -381,7 +382,7 @@ test("a job outside the workflow's names, or with no test runs expected, cannot 
     });
   });
 
-  const output = compareRun(space, artifacts, jobs.length);
+  const output = compareRun(space, artifacts, ["Other packages", "Web", "Server 1"]);
   const summaries = ["job-summary.md", "run-summary.md"].map((name) =>
     fs.readFileSync(path.join(space.temp, name), "utf8"),
   );
@@ -394,7 +395,7 @@ test("a job outside the workflow's names, or with no test runs expected, cannot 
     },
     {
       notice: [
-        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (unlabeled timings 1: expected test run count missing; Web: expected test run count missing; Server 1: expected test run count missing)",
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (2 of 3 jobs reported timings; 1 unexpected jobs reported timings; unlabeled timings 1: expected test run count missing; Web: expected test run count missing; Server 1: expected test run count missing)",
       ],
       leaks: 0,
       history: false,
@@ -437,7 +438,7 @@ test("a fast sibling, missing history and incomplete records manufacture no stal
 
   const { verdict, counts, flagged, reasons } = assessTimings(
     [jobTimings("Web", 2, started, EXACT, [complete, cut])],
-    1,
+    ["Web"],
     history,
   );
 
@@ -474,7 +475,7 @@ test("a run is clean only when every job's runs are complete, and its first atte
     },
   ]);
 
-  const output = compareRun(space, artifacts, 3);
+  const output = compareRun(space, artifacts, ["Server 1", "Web", "Other packages"]);
   const history = JSON.parse(fs.readFileSync(space.history, "utf8"));
 
   assert.deepEqual(
@@ -509,7 +510,7 @@ test("missing jobs, missing runs, unrecorded cases and shared identities keep a 
     { job: "Other packages", runs: [{ cases: [attempt(3, 10)] }] },
   ]);
 
-  const output = compareRun(space, artifacts, 4);
+  const output = compareRun(space, artifacts, ["Server 1", "Server 2", "Web", "Other packages"]);
 
   assert.deepEqual(
     {
@@ -677,6 +678,30 @@ describe("plain", () => { test("fails in a suite", () => { throw new Error("x");
   );
 });
 
+test("a job outside the expected ones cannot stand in for one that reported nothing", (t) => {
+  const space = workspace(t);
+  // Counted rather than named, Server 9's timings once took the place of the missing Web job's.
+  const artifacts = artifactsOf(space, [
+    { job: "Server 1", runs: [{ cases: [attempt(1, 10)] }] },
+    { job: "Server 9", runs: [{ cases: [attempt(2, 10)] }] },
+  ]);
+
+  const output = compareRun(space, artifacts, ["Server 1", "Web"]);
+
+  assert.deepEqual(
+    {
+      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      history: fs.existsSync(space.history),
+    },
+    {
+      notice: [
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 2 first attempts compared with their own median, 2 of 2 test runs complete (1 of 2 jobs reported timings; 1 unexpected jobs reported timings)",
+      ],
+      history: false,
+    },
+  );
+});
+
 test("node --test counts a file whose worker exited mid-test as unfinished, though its totals leave it out", (t) => {
   const space = workspace(t);
   const records = path.join(space.temp, "windows-case-timings");
@@ -727,6 +752,74 @@ test("exits", async () => { await new Promise((resolve) => setImmediate(resolve)
         interrupted: false,
       },
       problems: ["1 cases or test files did not finish"],
+    },
+  );
+});
+
+test("node --test gives a test that a helper module registers to the test file that ran it", (t) => {
+  const space = workspace(t);
+  const records = path.join(space.temp, "windows-case-timings");
+  fs.writeFileSync(
+    path.join(space.work, "helper.cjs"),
+    `const { describe, test } = require("node:test");
+exports.check = (name) => test(name, () => {});
+exports.group = (name, body) => describe(name, body);
+`,
+  );
+  fs.writeFileSync(
+    path.join(space.work, "a.test.cjs"),
+    `const { describe, test } = require("node:test");
+const { check, group } = require("./helper.cjs");
+describe("outer", () => { check("via helper"); });
+group("helper group", () => { test("inside", () => {}); });
+`,
+  );
+
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--test",
+      `--test-reporter=${nodeReporter}`,
+      "--test-reporter-destination=stdout",
+      "a.test.cjs",
+    ],
+    {
+      cwd: space.work,
+      encoding: "utf8",
+      env: childEnv({ [CASE_TIMINGS_ENV]: records }),
+      timeout: 120_000,
+    },
+  );
+  const [name] = fs.readdirSync(records);
+  const run = readCaseRun(fs.readFileSync(path.join(records, name), "utf8"));
+  const file = repoPath(path.join(space.work, "a.test.cjs"));
+
+  assert.deepEqual(
+    {
+      status: result.status,
+      ids: run.cases.map(({ id }) => id).toSorted(),
+      files: [...new Set(run.cases.map((record) => record.file))],
+      end: run.end,
+      problems: runProblems(run),
+    },
+    {
+      status: 0,
+      ids: [
+        caseDigest("node", file, "outer > via helper", 0),
+        caseDigest("node", file, "helper group > inside", 0),
+      ].toSorted(),
+      files: [fileDigest(file)],
+      end: {
+        files: 1,
+        executed: 2,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: [],
     },
   );
 });

@@ -386,7 +386,7 @@ jobs:
         timeout-minutes: 2
         env:
           T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
-          WINDOWS_CASE_TIMINGS_JOBS: 10
+          WINDOWS_CASE_TIMINGS_JOBS: Server 1,Server 2,Server 3,Server 4,Server 5,Server 6,Server 7,Server 8,Web,Other packages
         run: node .github/scripts/windows-case-timings.cjs run
 
       - name: Save first-attempt test timing history

@@ -84,7 +84,7 @@ function job(env) {
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, JOB_FILE), JSON.stringify(meta));
   const { history, note } = loadHistory(historyFile(env));
-  const assessment = assessTimings([timings], 1, history);
+  const assessment = assessTimings([timings], [timings.job], history);
   // windows-stall-report.cjs then prints the stall samples around each flagged case.
   const outliers = assessment.flagged.filter(({ minute }) => minute !== undefined).map(caseOutlier);
   if (outliers.length && env.RUNNER_TEMP) {
@@ -130,7 +130,11 @@ function run(env) {
   });
   const file = historyFile(env);
   const { history, note } = loadHistory(file);
-  const assessment = assessTimings(jobs, Number(env.WINDOWS_CASE_TIMINGS_JOBS), history);
+  const expectedJobs = (env.WINDOWS_CASE_TIMINGS_JOBS ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const assessment = assessTimings(jobs, expectedJobs, history);
   report(TITLE, assessment, note, env);
   const { verdict, reasons, covered, counts, cases, runs } = assessment;
   console.log(

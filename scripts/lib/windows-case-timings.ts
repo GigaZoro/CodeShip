@@ -357,7 +357,7 @@ export type Verdict = "clean" | "stall" | "incomplete";
 
 export function assessTimings(
   jobs: ReadonlyArray<JobTimings>,
-  expectedJobs: number,
+  expectedJobs: ReadonlyArray<string>,
   history: CaseHistory,
 ) {
   const reasons: string[] = [];
@@ -368,11 +368,15 @@ export function assessTimings(
     reasons.push(reason);
   };
   const names = new Set(jobs.map(({ job }) => job));
-  if (!Number.isSafeInteger(expectedJobs) || expectedJobs < 1) {
-    uncovered("expected job count missing");
-  } else if (names.size !== expectedJobs) {
-    uncovered(`${names.size} of ${expectedJobs} jobs reported timings`);
+  // Named, so another job's timings cannot take the place of a job that reported none.
+  const expected = new Set(expectedJobs);
+  const reported = [...expected].filter((name) => names.has(name)).length;
+  const unexpected = names.size - reported;
+  if (expected.size === 0) uncovered("expected jobs missing");
+  else if (reported !== expected.size) {
+    uncovered(`${reported} of ${expected.size} jobs reported timings`);
   }
+  if (unexpected > 0) uncovered(`${unexpected} unexpected jobs reported timings`);
   if (names.size !== jobs.length) uncovered("a job reported its timings twice");
   const seen = new Map<string, number>();
   for (const { runs } of jobs)

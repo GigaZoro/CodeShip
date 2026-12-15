@@ -1,5 +1,11 @@
 import { configDefaults } from "vite-plus";
-import type { Reporter, TestCase, TestModule, TestRunEndReason } from "vite-plus/test/node";
+import type {
+  Reporter,
+  TestCase,
+  TestModule,
+  TestRunEndReason,
+  TestSpecification,
+} from "vite-plus/test/node";
 
 import {
   CASE_TIMINGS_ENV,
@@ -14,6 +20,7 @@ export class CaseTimingReporter implements Reporter {
   #records: ReturnType<typeof openCaseRecords> | undefined;
   readonly #recorded = new Set<string>();
   readonly #ordinals = new Map<string, Map<string, number>>();
+  #specifications: ReadonlyArray<TestSpecification> = [];
 
   constructor(directory: string) {
     this.#directory = directory;
@@ -23,6 +30,10 @@ export class CaseTimingReporter implements Reporter {
     // Test runs that tests start themselves would otherwise add records to this job.
     delete process.env[CASE_TIMINGS_ENV];
     this.#records = openCaseRecords(this.#directory, "vitest");
+  }
+
+  onTestRunStart(specifications: ReadonlyArray<TestSpecification>) {
+    this.#specifications = specifications;
   }
 
   #ordinal(test: TestCase) {
@@ -80,8 +91,13 @@ export class CaseTimingReporter implements Reporter {
         }
       }
     }
+    // A file the run started with but that never reported has no module at the end.
+    const key = ({ project, moduleId }: TestModule | TestSpecification) =>
+      JSON.stringify([project.name, moduleId]);
+    const ended = new Set(modules.map(key));
+    unfinished += this.#specifications.filter((each) => !ended.has(key(each))).length;
     this.#records?.end({
-      files: modules.length,
+      files: this.#specifications.length,
       executed,
       missing,
       unfinished,
