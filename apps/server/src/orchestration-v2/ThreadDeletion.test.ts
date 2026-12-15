@@ -226,6 +226,43 @@ it.effect("cancels active work without reviving a run while disposing delegated 
   }).pipe(Effect.provide(IdAllocator.layer)),
 );
 
+it.effect("only a newly deleted, verified unused side chat can attest to pre-purge non-use", () =>
+  Effect.gen(function* () {
+    const base = makeProjection();
+    const parent = ThreadId.make("root");
+    const side = {
+      ...base.thread,
+      lineage: {
+        rootThreadId: parent,
+        parentThreadId: parent,
+        relationshipToParent: "fork" as const,
+        sideChat: true,
+      },
+    };
+    for (const [thread, checked, expected] of [
+      [side, true, true],
+      [side, false, false],
+      [base.thread, true, false],
+      [{ ...side, deletedAt: createdAt }, true, false],
+    ] as const) {
+      const plan = yield* planThreadDeletion({
+        command: { ...command, onlyIfUnused: checked },
+        projection: { ...base, thread, runs: [] },
+        attachmentIds: [],
+        now: deletedAt,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+      });
+      const purge = plan.effects.find((e) => e.request.type === "thread-content.purge");
+      assert.deepEqual(
+        purge?.request,
+        expected
+          ? { type: "thread-content.purge", unusedSideChat: true }
+          : { type: "thread-content.purge" },
+      );
+    }
+  }).pipe(Effect.provide(IdAllocator.layer)),
+);
+
 it.effect("queues provider and resource cleanup and preserves an earlier deletion timestamp", () =>
   Effect.gen(function* () {
     const base = makeProjection();

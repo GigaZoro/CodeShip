@@ -159,6 +159,8 @@ on Windows for every push to `main`, because the push gate runs it only on the m
 `check:changed` runs only the tests a change selects, so
 [windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
 tests on Windows after each push to `main`, which catches a test that a landing left red there.
+Its Other packages job also checks that related chats can release and resume a shared checkout.
+Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
 [desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages
 and verifies the unsigned Linux (AppImage and deb) and Windows (nsis) apps as a release builds them,

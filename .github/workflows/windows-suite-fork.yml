@@ -228,6 +228,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failed += '.github/scripts' }
           if ($failed.Count -gt 0) { throw "Tests failed on Windows in: $($failed -join ', ')" }
 
+      - name: Prove shared checkout release and recovery
+        working-directory: scripts
+        run: vp run prove:family-release
+
       - name: Publish Windows stall diagnostics
         if: always()
         continue-on-error: true

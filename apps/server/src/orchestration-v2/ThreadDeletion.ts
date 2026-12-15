@@ -237,7 +237,15 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     id: `effect:${command.commandId}:thread-content.purge`,
     commandId: command.commandId,
     threadId: command.threadId,
-    request: { type: "thread-content.purge" },
+    request: {
+      type: "thread-content.purge",
+      ...(command.onlyIfUnused === true &&
+      projection.thread.deletedAt === null &&
+      projection.thread.lineage.sideChat === true &&
+      projection.runs.length === 0
+        ? { unusedSideChat: true as const }
+        : {}),
+    },
   });
   return { events, effects };
 });

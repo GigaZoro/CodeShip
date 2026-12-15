@@ -2701,9 +2701,13 @@ const make = Effect.gen(function* () {
                   AND NOT EXISTS (SELECT 1 FROM command_runs c WHERE c.thread_id = t.thread_id)
                   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e
                     WHERE e.thread_id = t.thread_id AND e.status != 'succeeded')
-                  AND EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e WHERE e.thread_id = t.thread_id
-                    AND e.status = 'succeeded' AND e.effect_type IN ('scheduled-tasks.cleanup','terminal.cleanup','preview.cleanup')
-                    GROUP BY e.command_id HAVING count(DISTINCT e.effect_type) = 3)
+                  AND EXISTS (SELECT 1 FROM worktree_unused_side_chats s
+                    WHERE s.thread_id = t.thread_id AND s.state = 'completed'
+                      AND s.deleted_at = t.deleted_at AND s.project_id = t.project_id
+                      AND s.worktree_path = json_extract(t.payload_json, '$.worktreePath')
+                      AND s.branch = json_extract(t.payload_json, '$.branch')
+                      AND s.root_thread_id = json_extract(t.payload_json, '$.lineage.rootThreadId')
+                      AND s.parent_thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId'))
                   THEN t.payload_json END AS unused
               FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NOT NULL
                 AND substr(json_extract(t.payload_json, '$.worktreePath'), -length(${leafSuffix})) = ${leafSuffix} COLLATE NOCASE
