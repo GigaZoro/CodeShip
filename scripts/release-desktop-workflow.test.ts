@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeVM from "node:vm";
 
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
@@ -11,6 +12,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 const Step = Schema.Record(Schema.String, Schema.Unknown);
 const Job = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  outputs: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   if: Schema.optional(Schema.String),
   needs: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
   "runs-on": Schema.optional(Schema.String),
@@ -22,6 +25,9 @@ const Workflow = Schema.Struct({
     Schema.Struct({
       workflow_call: Schema.optional(
         Schema.Struct({
+          outputs: Schema.optional(
+            Schema.Record(Schema.String, Schema.Struct({ value: Schema.String })),
+          ),
           inputs: Schema.optional(
             Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Unknown)),
           ),
@@ -307,6 +313,115 @@ describe("desktop release build", () => {
     expect(verify["runs-on"]).toBe(
       "${{ inputs.verify_runner != '' && inputs.verify_runner || inputs.runner }}",
     );
+  });
+
+  it("uses the same secret-free ARM runner to build and launch the signed Mac app", () => {
+    const paired = workflow.jobs.build_and_verify!;
+    const ready = workflow.jobs.stage_ready!;
+    expect(paired?.if).toBe("inputs.start_stage == 'build-verify'");
+    expect(paired["runs-on"]).toBe(build["runs-on"]);
+    expect(readsSecrets(paired)).toBe(false);
+    expect(readsSecrets(ready)).toBe(false);
+    expect(ready["runs-on"]).toBe("ubuntu-24.04");
+    expect(ready.if).toBe(paired.if);
+    expect(needsOf(ready)).toEqual([]);
+    expect(needsOf(sign)).toContain("stage_ready");
+    expect(sign.if).toContain(
+      "inputs.start_stage == 'build-verify' && needs.stage_ready.result == 'success'",
+    );
+    expect(verify.if).not.toContain("build-verify");
+
+    const names = paired.steps.map((step) => step.name);
+    const stages = [
+      "Upload staged build output",
+      "Wait for signing",
+      "Download signed Mac app",
+      "Launch check",
+    ];
+    const indexes = stages.map((stage) => names.indexOf(stage));
+    expect(Math.min(...indexes)).toBeGreaterThan(0);
+    expect(indexes).toEqual(indexes.toSorted((a, b) => a - b));
+    for (const index of indexes.slice(1)) expect(paired.steps[index]!.if).toBe(paired.if);
+    const signed = sign.steps.find((step) => step.name === "Upload build artifacts")!;
+    expect(withOf(paired.steps[indexes[2]!]!).name).toBe(withOf(signed).name);
+    const launch = runOf(paired.steps[indexes[3]!]!);
+    expect(launch).toBe(runOf(verify.steps.find((step) => step.name === "Launch check")!));
+    const beforeLaunch = launch.split("node scripts/smoke-desktop-app.ts")[0]!;
+    for (const key of Object.keys(paired.env!)) {
+      expect(beforeLaunch).toMatch(new RegExp(`unset .*\\b${key}\\b`));
+    }
+    for (const job of [paired, verify]) {
+      expect(job.steps.find((step) => step.name === "Launch check")!.id).toBe("launch_check");
+      expect(job.outputs?.launch_result).toBe("${{ steps.launch_check.outcome }}");
+    }
+    expect(workflow.on?.workflow_call?.outputs?.launch_result?.value).toBe(
+      "${{ jobs.build_and_verify.outputs.launch_result || jobs.verify.outputs.launch_result }}",
+    );
+  });
+
+  it("only signals the uploaded stage and successful signer in this attempt", async () => {
+    const paired = workflow.jobs.build_and_verify!;
+    const gate = workflow.jobs.stage_ready!.steps[0]!;
+    const wait = paired.steps.find((step) => step.name === "Wait for signing")!;
+    const upload = paired.steps.find((step) => step.name === "Upload staged build output")!;
+    const stage = { name: upload.name, conclusion: "success" };
+    const staged = { status: "in_progress", steps: [stage] };
+    const failed = { status: "completed", conclusion: "failure" };
+    const signed = { status: "completed", conclusion: "success" };
+    const run = (
+      step: typeof Step.Type,
+      producer: typeof Job.Type,
+      ...events: Array<typeof Step.Type | Error>
+    ) => {
+      const signals = new Set<AbortSignal>();
+      const name =
+        "Desktop macOS arm64 / " + producer.name!.replace("${{ inputs.label }}", "macOS arm64");
+      const request = async (endpoint: string, params: Record<string, unknown>) => {
+        const { signal } = params.request as { signal: AbortSignal };
+        expect(signal).toBeInstanceOf(AbortSignal);
+        expect(signals.has(signal)).toBe(false);
+        signals.add(signal);
+        expect(params).toMatchObject({ run_id: 42, attempt_number: 2 });
+        if (
+          endpoint === "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}"
+        ) {
+          return { data: { run_started_at: "2026-12-13T23:57:59Z" } };
+        }
+        expect(endpoint).toBe(
+          "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
+        );
+        const event = events.shift();
+        if (!event) throw new Error("Unexpected extra wait");
+        if (event instanceof Error) throw event;
+        const stale = { name, run_attempt: 1, ...signed, steps: [stage] };
+        const current = { name, run_attempt: 2, started_at: "2026-12-13T23:58:05Z", ...event };
+        return { data: { jobs: [stale, current] } };
+      };
+      return NodeVM.runInNewContext(`(async () => { ${String(withOf(step).script)} })()`, {
+        AbortSignal,
+        context: { runId: 42 },
+        core: { info: () => undefined, warning: () => undefined },
+        github: { request },
+        process: { env: { GITHUB_RUN_ATTEMPT: "2", ...(step.env as Record<string, string>) } },
+        setTimeout: (resolve: () => void) => resolve(),
+      }) as Promise<void>;
+    };
+
+    await expect(run(gate, paired, { status: "queued" }, staged)).resolves.toBeUndefined();
+    await expect(run(gate, paired, failed)).rejects.toThrow("Upload staged build output");
+    await expect(run(wait, sign, staged, signed)).resolves.toBeUndefined();
+    await expect(run(wait, sign, { ...failed, steps: [stage] })).rejects.toThrow("signing");
+    await expect(run(wait, sign, { ...failed, conclusion: "skipped" })).rejects.toThrow("skipped");
+    const carried = { ...signed, started_at: "2026-12-13T23:50:35Z", steps: [stage] };
+    await expect(run(gate, paired, carried)).rejects.toThrow("earlier attempt");
+    await expect(run(wait, sign, carried)).rejects.toThrow("earlier attempt");
+    const timeout = new DOMException("request timed out", "TimeoutError");
+    const outage = Object.assign(new Error("unavailable"), { status: 503 });
+    const forbidden = Object.assign(new Error("forbidden"), { status: 403 });
+    await expect(run(gate, paired, timeout, staged)).resolves.toBeUndefined();
+    await expect(run(wait, sign, outage, signed)).resolves.toBeUndefined();
+    await expect(run(wait, sign, forbidden, signed)).rejects.toBe(forbidden);
+    await expect(run(wait, sign, timeout, outage, timeout, outage, signed)).rejects.toBe(outage);
   });
 
   it("removes the signing material a step wrote before the next step runs", () => {

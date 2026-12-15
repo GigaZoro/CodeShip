@@ -8,6 +8,9 @@ name: Release desktop build
 
 on:
   workflow_call:
+    outputs:
+      launch_result:
+        value: ${{ jobs.build_and_verify.outputs.launch_result || jobs.verify.outputs.launch_result }}
     secrets:
       CSC_LINK:
         required: false
@@ -148,7 +151,8 @@ on:
         required: false
         default: 0
         type: number
-      # Stage to start from: build (default), sign, or verify. Resuming at sign
+      # Stage to start from: build (default), build-verify (fork Mac with
+      # isolated Intel signing), sign, or verify. Resuming at sign
       # or verify requires the caller to copy the verified prior artifact into
       # this run and is only allowed for trusted desktop-only builds.
       start_stage:
@@ -162,7 +166,7 @@ env:
   UNPACKED_DIR: ${{ inputs.platform }}-${{ inputs.arch != 'x64' && format('{0}-', inputs.arch) || '' }}unpacked
 
 permissions:
-  # Windows builds read this run's artifact list to wait for the Linux CLI archive.
+  # Windows waits for the Linux CLI archive and fork Macs coordinate with Sign.
   actions: read
   contents: read
 
@@ -176,18 +180,17 @@ jobs:
     # Windows waits for the Linux CLI archive inside its own budget (see
     # "Wait for Linux CLI archive"), so it gets that wait on top of the usual 30.
     timeout-minutes: ${{ inputs.timeout_minutes || (inputs.platform == 'win' && 70 || 30) }}
-    env:
+    env: &build-env
       T3CODE_CLERK_PUBLISHABLE_KEY: ${{ inputs.clerk_publishable_key }}
       T3CODE_CLERK_JWT_TEMPLATE: ${{ inputs.clerk_jwt_template }}
       T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: ${{ inputs.clerk_cli_oauth_client_id }}
       T3CODE_RELAY_URL: ${{ inputs.relay_url }}
-    steps:
-      # The launch check and the CLI archive smoke test both run the bundle.
+    steps: &build-steps
       - name: Reject running an untrusted bundle
-        if: inputs.untrusted_bundle && (inputs.launch_check || inputs.cli_archive)
+        if: inputs.untrusted_bundle && (inputs.launch_check || inputs.cli_archive || inputs.start_stage == 'build-verify')
         shell: bash
         run: |
-          echo "::error::untrusted_bundle cannot be combined with launch_check or cli_archive, which run the bundle."
+          echo "::error::An untrusted bundle cannot run launch_check, cli_archive or the build-verify stage."
           exit 1
 
       # This repository is public, so Git needs no credentials. checkout's
@@ -758,15 +761,136 @@ jobs:
           path: resource-monitor-publish/${{ inputs.resource_key }}/*
           if-no-files-found: error
 
+      - name: Wait for signing
+        if: inputs.start_stage == 'build-verify'
+        timeout-minutes: 80
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          WAIT_FOR: Sign macOS arm64
+        with: &wait-for-mac
+          script: |
+            const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
+            const peer = "Desktop macOS arm64 / " + process.env.WAIT_FOR;
+            const step = process.env.WAIT_FOR_STEP;
+            core.info(`Waiting for ${peer} (${step || "job success"}) in attempt ${attempt}.`);
+            const route = "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}";
+            const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+            // The action's built-in retries reuse the aborted request signal.
+            const read = async (path, params = {}) => {
+              for (let retry = 0; ; retry++) {
+                try {
+                  const { data } = await github.request(route + path, {
+                    ...context.repo, run_id: context.runId, attempt_number: attempt, ...params,
+                    request: { signal: AbortSignal.timeout(30000) },
+                  });
+                  return data;
+                } catch (error) {
+                  const transient = error.name === "TimeoutError" || error.status >= 500;
+                  if (!transient || retry === 3) throw error;
+                  core.warning(`Could not read the status of ${peer}. Retrying (${retry + 1}/3).`);
+                  await delay(1000 * 2 ** retry);
+                }
+              }
+            };
+            // GitHub gives carried jobs the new attempt number but keeps their original times.
+            const start = attempt === 1 ? 0 : Date.parse((await read("")).run_started_at);
+            for (;;) {
+              const data = await read("/jobs", { per_page: 100 });
+              const job = data.jobs.find(j => j.name === peer && j.run_attempt === attempt);
+              if (job) {
+                if (step ? job.steps?.some(s => s.name === step && s.conclusion === "success")
+                         : job.conclusion === "success") {
+                  if (Date.parse(job.started_at) >= start) return;
+                  throw new Error(`${peer} may be from an earlier attempt. Dispatch a fresh run.`);
+                }
+                if (job.status === "completed") {
+                  throw new Error(`${peer} ended (${job.conclusion}) before ${step || "signing"} succeeded.`);
+                }
+              }
+              await delay(15000);
+            }
+
+      - name: Download signed Mac app
+        if: inputs.start_stage == 'build-verify'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with: &release-download
+          name: desktop-${{ inputs.platform }}-${{ inputs.arch }}
+          path: release
+
+      - name: Launch check
+        id: launch_check
+        if: inputs.start_stage == 'build-verify'
+        shell: bash
+        run: &launch-check |
+          set -euo pipefail
+          # Exercise the shipped config even when launching on the build runner.
+          unset T3CODE_CLERK_PUBLISHABLE_KEY T3CODE_CLERK_JWT_TEMPLATE T3CODE_CLERK_CLI_OAUTH_CLIENT_ID T3CODE_RELAY_URL
+          check=(node scripts/smoke-desktop-app.ts --artifacts-dir "$RUNNER_TEMP/desktop-launch-check")
+          if [[ "${{ inputs.platform }}" == "mac" ]]; then
+            mount="$RUNNER_TEMP/desktop-launch-dmg"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$(ls "$GITHUB_WORKSPACE"/release/*.dmg)"
+            trap 'hdiutil detach "$mount" -force >/dev/null || true' EXIT
+            app=$(ls -d "$mount"/*.app)
+            if [[ -n "${{ inputs.codex_metadata_key }}" ]]; then
+              node scripts/sign-macos.ts --verify-codex-metadata "$app" "$T3CODE_BUILD_CODEX_METADATA_DIR"
+              python3 docs/operations/codex-metadata/smoke.py "$app/Contents/Resources/codex-metadata/bin/codex"
+            fi
+            executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
+            "${check[@]}" --executable "$app/Contents/MacOS/$executable"
+          else
+            sudo apt-get install -y xvfb
+            appimage=$(ls "$GITHUB_WORKSPACE"/release/*.AppImage)
+            chmod +x "$appimage"
+            (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
+            xvfb-run -a "${check[@]}" --executable "$RUNNER_TEMP/squashfs-root/t3code"
+          fi
+
+      - name: Upload launch check output
+        if: failure() && inputs.start_stage == 'build-verify'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with: &launch-output
+          name: desktop-launch-check-${{ inputs.platform }}-${{ inputs.arch }}
+          path: ${{ runner.temp }}/desktop-launch-check
+          if-no-files-found: ignore
+
+  # Returning this runner after staging can strand the signed DMG for hours.
+  # The separate job lets Sign depend on the upload without waiting for launch.
+  build_and_verify:
+    name: Build and verify ${{ inputs.label }}
+    if: inputs.start_stage == 'build-verify'
+    runs-on: ${{ inputs.runner }}
+    # Allow the full build, signer queue and execution, and standalone launch budgets.
+    timeout-minutes: 160
+    outputs:
+      launch_result: ${{ steps.launch_check.outcome }}
+    env: *build-env
+    steps: *build-steps
+
+  stage_ready:
+    name: Wait for Mac stage
+    if: inputs.start_stage == 'build-verify'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - name: Wait for the unsigned app
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          WAIT_FOR: Build and verify macOS arm64
+          WAIT_FOR_STEP: Upload staged build output
+        with: *wait-for-mac
+
   # Isolated signing and packaging job: receives only the staged build output,
   # installs only packaging tooling at the root lockfile's versions with
   # --ignore-scripts, never compiles from source, and never runs packaged code.
   sign:
     name: Sign ${{ inputs.label }}
-    needs: [build]
+    needs: [build, stage_ready]
     if: >-
       always() && !cancelled() && (
         (inputs.start_stage == 'build' && needs.build.result == 'success') ||
+        (inputs.start_stage == 'build-verify' && needs.stage_ready.result == 'success' &&
+          !inputs.untrusted_bundle && !inputs.cli_archive && inputs.verify_runner == '' &&
+          inputs.launch_check && inputs.platform == 'mac' && inputs.arch == 'arm64') ||
         (inputs.start_stage == 'sign' && !inputs.untrusted_bundle && !inputs.cli_archive && inputs.verify_runner == '' && needs.build.result == 'skipped')
       )
     runs-on: ${{ inputs.sign_runner != '' && inputs.sign_runner || inputs.runner }}
@@ -1182,8 +1306,7 @@ jobs:
           # Installers, zips and blockmaps are already compressed; deflating them again saves under 0.3%.
           compression-level: 0
 
-  # Post-signing verification runs in its own job with zero signing secrets:
-  # Windows native checks, CLI archive smoke tests, and desktop launch checks.
+  # Standalone checks for resumed Mac builds and targets that release their build runner.
   verify:
     name: Verify
     needs: [sign]
@@ -1194,6 +1317,8 @@ jobs:
       )
     runs-on: ${{ inputs.verify_runner != '' && inputs.verify_runner || inputs.runner }}
     timeout-minutes: 20
+    outputs:
+      launch_result: ${{ steps.launch_check.outcome }}
     steps:
       - name: Checkout
         if: inputs.launch_check
@@ -1266,9 +1391,7 @@ jobs:
       - name: Download desktop release assets
         if: inputs.launch_check
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          name: desktop-${{ inputs.platform }}-${{ inputs.arch }}
-          path: release
+        with: *release-download
 
       - name: Verify packaged natives
         if: inputs.verify_runner != ''
@@ -1340,34 +1463,12 @@ jobs:
       # backend or the bundle). This launches the signed app from the shipped
       # AppImage or DMG on a runner with no signing secrets.
       - name: Launch check
+        id: launch_check
         if: inputs.launch_check
         shell: bash
-        run: |
-          set -euo pipefail
-          check=(node scripts/smoke-desktop-app.ts --artifacts-dir "$RUNNER_TEMP/desktop-launch-check")
-          if [[ "${{ inputs.platform }}" == "mac" ]]; then
-            mount="$RUNNER_TEMP/desktop-launch-dmg"
-            hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$(ls "$GITHUB_WORKSPACE"/release/*.dmg)"
-            trap 'hdiutil detach "$mount" -force >/dev/null || true' EXIT
-            app=$(ls -d "$mount"/*.app)
-            if [[ -n "${{ inputs.codex_metadata_key }}" ]]; then
-              node scripts/sign-macos.ts --verify-codex-metadata "$app" "$T3CODE_BUILD_CODEX_METADATA_DIR"
-              python3 docs/operations/codex-metadata/smoke.py "$app/Contents/Resources/codex-metadata/bin/codex"
-            fi
-            executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
-            "${check[@]}" --executable "$app/Contents/MacOS/$executable"
-          else
-            sudo apt-get install -y xvfb
-            appimage=$(ls "$GITHUB_WORKSPACE"/release/*.AppImage)
-            chmod +x "$appimage"
-            (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
-            xvfb-run -a "${check[@]}" --executable "$RUNNER_TEMP/squashfs-root/t3code"
-          fi
+        run: *launch-check
 
       - name: Upload launch check output
         if: failure() && inputs.launch_check
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: desktop-launch-check-${{ inputs.platform }}-${{ inputs.arch }}
-          path: ${{ runner.temp }}/desktop-launch-check
-          if-no-files-found: ignore
+        with: *launch-output

@@ -53,7 +53,8 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       runner: ${{ steps.runner.outputs.runner }}
       sign_runner: ${{ steps.runner.outputs.sign_runner }}
-      start_stage: ${{ steps.bundle.outputs.start_stage }}
+      # Keep the ARM64 runner through the launch check when Intel can sign alongside it.
+      start_stage: ${{ steps.bundle.outputs.start_stage == 'build' && endsWith(steps.runner.outputs.sign_runner, '-intel') && 'build-verify' || steps.bundle.outputs.start_stage }}
       clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
       clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ steps.public_config.outputs.clerk_cli_oauth_client_id }}
@@ -226,6 +227,7 @@ jobs:
   attach:
     name: Attach to the release
     needs: [desktop_mac_arm64]
+    if: needs.desktop_mac_arm64.outputs.launch_result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

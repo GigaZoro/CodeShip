@@ -52,11 +52,17 @@ or dispatches a replacement from the published tag. This works even when GitHub 
 standard hosted ARM64 images (`macos-26`, `macos-15`, or `xcode-27`), while `Sign` runs no
 packaged code and uses standard hosted Intel macOS images first (`macos-26-intel` or
 `macos-15-intel`, falling back to the ARM64 pools if both Intel pools miss), keeping signing off
-the congested ARM64 pool. When GitHub gives a job no runner, recovery records the failed label and
+the congested ARM64 pool. On a fresh build with an Intel signer, the ARM64 job keeps its runner
+for the launch check. A Linux job watches the current attempt for the successful stage upload
+and lets the isolated signer start. The ARM64 job waits for signing to succeed, downloads the
+signed DMG and launches it. Attachment requires a successful launch check. Resumed builds and
+ARM64 signing use a separate verification job.
+
+When GitHub gives a job no runner, recovery records the failed label and
 can request the next image for that role. A replacement run checks earlier runs of the same release
 tag and commit and resumes from the furthest verified completed stage (`Sign` from
-`desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`) while keeping `Build`, `Sign`, and
-`Verify` as separate jobs so signing secrets stay isolated from build scripts and packaged code. For
+`desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`). A failed launch rules out
+reusing that signed app. Signing secrets stay isolated from build scripts and packaged code. For
 older tags without stage resume, recovery hands off to the retry workflow to retry a blocked `Sign`
 or `Verify` job once before switching images. Scheduled catch-up covers missed handoffs. The
 recovery job stays red for that attempt even when it queues a replacement. Recovery continues up to

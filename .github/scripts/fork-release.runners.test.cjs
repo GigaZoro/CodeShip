@@ -409,6 +409,32 @@ test("macosRunnerFailure reports unavailable ARM64 and Intel runner images", () 
   );
 });
 
+test("scheduled recovery replays the combined job only before its immutable upload", () => {
+  const combined = { ...failedBuild, name: "Desktop macOS arm64 / Build and verify macOS arm64" };
+  const sign = {
+    id: 103,
+    name: "Desktop macOS arm64 / Sign macOS arm64",
+    conclusion: "success",
+    steps: [ok("Upload build artifacts")],
+  };
+  const retry = (steps, ...jobs) =>
+    recovery({
+      jobs: [preflight([ok("Select build stage")]), { ...combined, steps }, ...jobs],
+      responses: { ...ready(502, "js-bundle"), ...ready(42, "js-bundle") },
+    });
+  const failed = (name) => ({ name, conclusion: "failure" });
+  const upload = "Upload staged build output";
+  assert.deepEqual(retry([ok(upload), ok("Wait for signing"), failed("Launch check")], sign), {
+    action: "dispatch",
+    id: 42,
+  });
+  assert.deepEqual(retry([failed(upload)]), { action: "dispatch", id: 42 });
+  assert.deepEqual(retry([failed("Checkout"), { name: upload, conclusion: "skipped" }]), {
+    action: "rerun",
+    id: 502,
+  });
+});
+
 test("tags with independent signing runners rotate sign_runner on Sign misses and 3-pool ARM64 on Build/Verify misses", () => {
   const splitPreflight = preflight([
     ok("Identify the published tag and runner"),
@@ -432,20 +458,57 @@ test("tags with independent signing runners rotate sign_runner on Sign misses an
     ...ready(502, "desktop-stage-mac-arm64"),
   };
 
-  // 2026-12-08 recurrence: Build succeeds on ARM64, Sign misses -> switch sign_runner only.
-  assert.deepEqual(
+  const waitingForSigner = {
+    ...built,
+    name: "Desktop macOS arm64 / Build and verify macOS arm64",
+    conclusion: "failure",
+    runner_id: 7,
+    steps: [...built.steps, { name: "Wait for signing", conclusion: "failure" }],
+  };
+  for (const builder of [built, waitingForSigner]) {
+    const jobs = [splitPreflight, builder, missedSignIntel];
+    const dispatch = { action: "dispatch", id: 42, signRunner: "macos-15-intel" };
+    assert.deepEqual(
+      recovery({ runs: [asking], fromRun: true, currentJobs: jobs, responses: stageResponses }),
+      dispatch,
+    );
+    assert.deepEqual(recovery({ jobs, responses: stageResponses }), dispatch);
+  }
+
+  const thirdAttempt = (jobs) =>
     recovery({
-      runs: [asking],
+      runs: [{ ...asking, run_attempt: 3 }],
       fromRun: true,
-      currentJobs: [splitPreflight, built, missedSignIntel],
-      responses: stageResponses,
-    }),
-    { action: "dispatch", id: 42, signRunner: "macos-15-intel" },
-  );
-  assert.deepEqual(
-    recovery({ jobs: [splitPreflight, built, missedSignIntel], responses: stageResponses }),
-    { action: "dispatch", id: 42, signRunner: "macos-15-intel" },
-  );
+      currentJobs: [splitPreflight, ...jobs],
+      responses: { ...stageResponses, ...ready(42, "js-bundle") },
+    });
+  const missedBuild = { ...noRunner, name: waitingForSigner.name, labels: ["macos-26"] };
+  const observer = {
+    name: "Desktop macOS arm64 / Wait for Mac stage",
+    conclusion: "failure",
+    runner_id: 8,
+    steps: [{ name: "Wait for the unsigned app", conclusion: "failure" }],
+  };
+  assert.deepEqual(thirdAttempt([missedBuild, observer]), {
+    action: "dispatch",
+    id: 42,
+    runner: "macos-15",
+  });
+  assert.deepEqual(thirdAttempt([waitingForSigner, missedSignIntel]), {
+    action: "dispatch",
+    id: 42,
+    signRunner: "macos-15-intel",
+  });
+  const failedMonitor = {
+    ...waitingForSigner,
+    steps: [...built.steps, { name: "Upload resource monitor", conclusion: "failure" }],
+  };
+  assert.deepEqual(thirdAttempt([failedMonitor, missedSignIntel]), { action: "wait" });
+  const failedSetup = {
+    ...observer,
+    steps: [{ name: "Set up job", conclusion: "failure" }],
+  };
+  assert.deepEqual(thirdAttempt([missedBuild, failedSetup]), { action: "wait" });
 
   // If both Intel pools miss, Sign falls back to ARM64 while still resuming at Sign.
   assert.deepEqual(
