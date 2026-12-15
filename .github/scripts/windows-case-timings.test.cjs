@@ -32,6 +32,7 @@ const attempt = (n, durationMs, extra = {}) => ({
   clock: "exact",
   retried: false,
   repeated: false,
+  shared: false,
   ...extra,
 });
 
@@ -614,6 +615,11 @@ for (const [name, last, reasons] of [
     "a case recorded under another case's identity",
     { cases: [attempt(2, 10)] },
     "2 of 4 first attempts compared with their own median, 4 of 4 test runs complete (2 cases share an identity)",
+  ],
+  [
+    "a case whose name a test or suite beside it shares",
+    { cases: [attempt(4, 20, { shared: true })] },
+    "3 of 4 first attempts compared with their own median, 4 of 4 test runs complete (1 cases share an identity)",
   ],
   [
     "a case without its start",

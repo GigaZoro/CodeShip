@@ -7,6 +7,7 @@ import {
   fileDigest,
   openCaseRecords,
   repoPath,
+  type CaseRecord,
 } from "./windows-case-timings.ts";
 
 // Read before node --test starts the test files, so their own child runs add no records.
@@ -15,17 +16,18 @@ delete process.env[CASE_TIMINGS_ENV];
 
 // A suite fails with these when its tests failed or a parent stopped it; the tests carry the cause.
 const SUITE_RESULTS_OF_ITS_TESTS = new Set<unknown>(["subtestsFailed", "cancelledByParent"]);
+// node --test counts a result that failed with one of these as cancelled, neither passed nor
+// failed, as its runner's kCanceledTests says.
+const CANCELLED = new Set<unknown>(["cancelledByParent", "testAborted", "testTimeoutFailure"]);
 
 // A test that a helper module registers names that module as its file and the test file as its
 // entry; @types/node does not declare the entry yet.
 const testFile = (data: { readonly file?: string | undefined }) =>
   (data as { readonly entryFile?: string }).entryFile ?? data.file;
 
-// A test that started and has not ended yet: its ordinal among its same-named siblings, and how
-// many of each name its own children have had.
+// A test that started, and how many tests and suites of each name it has had.
 interface Level {
   readonly name: string;
-  readonly ordinal: number;
   readonly children: Map<string, number>;
 }
 
@@ -35,12 +37,29 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
   const records = directory ? openCaseRecords(directory, "node") : undefined;
   // Per file, its root and then each open test, outermost first.
   const levels = new Map<string, Level[]>();
+  // A test or suite beside a case can start after the case's result, so a file's records wait
+  // for the file to end.
+  const pending = new Map<string, Array<[Omit<CaseRecord, "shared">, ReadonlyArray<Level>]>>();
   let recorded = 0;
   let fileTests = 0;
+  let stopped = 0;
   const erroredFiles = new Set<string>();
   const files = new Set<string>();
   // A worker that exits mid-file reports neither its summary nor a result for the file.
   const endedFiles = new Set<string>();
+  const flush = (file: string) => {
+    for (const [record, path] of pending.get(file) ?? []) {
+      records?.case({
+        ...record,
+        shared: path.slice(1).some(({ name }, at) => path[at]!.children.get(name)! > 1),
+      });
+    }
+    pending.delete(file);
+  };
+  const end = (file: string) => {
+    endedFiles.add(file);
+    flush(file);
+  };
   let totals:
     | {
         readonly tests: number;
@@ -57,18 +76,21 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     } else if (type === "test:start") {
       const file = testFile(data);
       if (!file) continue;
-      const open = levels.get(file) ?? [{ name: "", ordinal: 0, children: new Map() }];
+      const open = levels.get(file) ?? [{ name: "", children: new Map() }];
       open.splice(data.nesting + 1);
-      // Counted at the start, which node reports for a skipped test or suite too, whose own tests it
-      // leaves out: skipping one leaves the identities of the same-named ones after it.
+      // Counted at the start, which node reports for a skipped test or suite too, though not for
+      // the tests of a skipped suite.
       const siblings = open.at(-1)!.children;
-      const ordinal = siblings.get(data.name) ?? 0;
-      siblings.set(data.name, ordinal + 1);
-      open.push({ name: data.name, ordinal, children: new Map() });
+      siblings.set(data.name, (siblings.get(data.name) ?? 0) + 1);
+      open.push({ name: data.name, children: new Map() });
       levels.set(file, open);
     } else if (type === "test:pass" || type === "test:fail") {
       const testPath = testFile(data);
       if (!testPath) continue;
+      const failureType =
+        type === "test:fail"
+          ? (data.details.error as { failureType?: unknown } | undefined)?.failureType
+          : undefined;
       // Results of the file rather than of a test. Node gives every result from a test file its
       // entry, but not the runner's own result for the file: a file that fails outside its tests or
       // reports none of them, as an empty file and a worker that exits in its first test both do. A
@@ -77,15 +99,11 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         (data as { readonly entryFile?: string }).entryFile === undefined ||
         data.details.type === undefined
       ) {
-        fileTests++;
+        if (!CANCELLED.has(failureType)) fileTests++;
         erroredFiles.add(testPath);
-        endedFiles.add(testPath);
+        end(testPath);
         continue;
       }
-      const failureType =
-        type === "test:fail"
-          ? (data.details.error as { failureType?: unknown } | undefined)?.failureType
-          : undefined;
       if (data.details.type === "suite") {
         // A failed before or after hook fails only its suite: the totals still count its tests as passed.
         if (type === "test:fail" && !SUITE_RESULTS_OF_ITS_TESTS.has(failureType)) {
@@ -101,9 +119,12 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         continue;
       }
       if (failureType === "cancelledByParent") continue;
+      // A time limit or an abort stopped a test that ran, so it is a failed first attempt, though
+      // the totals count it as cancelled.
+      if (CANCELLED.has(failureType)) stopped++;
       const file = repoPath(testPath);
-      // The test and each suite or test around it, outermost first.
-      const lineage = (levels.get(testPath) ?? []).slice(1, data.nesting + 2);
+      // The file's root, then each suite or test around the test, then the test itself.
+      const path = (levels.get(testPath) ?? []).slice(0, data.nesting + 2);
       // A failed before, beforeEach or afterEach hook fails the test outside its body, which may
       // never have run. The totals still count it, so it is recorded, without the hook's time, and
       // its file marked.
@@ -116,11 +137,11 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         (data as { readonly expectFailure?: unknown }).expectFailure !== undefined;
       const durationMs = hookFailed || expectedFailure ? Number.NaN : data.details.duration_ms;
       recorded++;
-      records.case({
+      const record: Omit<CaseRecord, "shared"> = {
         id: caseDigest(
           "node",
           file,
-          lineage.map(({ name, ordinal }) => [name, ordinal] as const),
+          path.slice(1).map(({ name }) => name),
         ),
         file: fileDigest(file),
         state: type === "test:pass" ? "passed" : "failed",
@@ -129,17 +150,22 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         clock: "approximate",
         retried: false,
         repeated: false,
-      });
+      };
+      const waiting = pending.get(testPath) ?? [];
+      waiting.push([record, path]);
+      pending.set(testPath, waiting);
     } else if (type === "test:summary") {
       const file = testFile(data);
       if (file === undefined) totals = data.counts;
-      else endedFiles.add(file);
+      else end(file);
     }
   }
   if (records === undefined) return;
-  // Every test that ran passed or failed; the totals count each result of a file's own as one.
+  for (const file of pending.keys()) flush(file);
+  // Every test that ran passed, failed or was stopped; the totals count each result of a file's
+  // own as one.
   const executed = totals
-    ? totals.tests - totals.skipped - totals.todo - totals.cancelled - fileTests
+    ? totals.tests - totals.skipped - totals.todo - totals.cancelled + stopped - fileTests
     : recorded;
   records.end({
     files: files.size,

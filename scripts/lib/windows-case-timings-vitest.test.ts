@@ -112,7 +112,12 @@ describe("the Vitest case timing reporter", () => {
       files: names.length,
       runner: run.runner,
       ranFrom: run.scope === runScope("vitest", repoPath(folder)),
-      cases: run.cases.map(({ state, retried, clock }) => ({ state, retried, clock })),
+      cases: run.cases.map(({ state, retried, clock, shared }) => ({
+        state,
+        retried,
+        clock,
+        shared,
+      })),
       distinct: new Set(run.cases.map(({ id }) => id)).size,
       end: run.end,
       problems: runProblems(run),
@@ -124,13 +129,13 @@ describe("the Vitest case timing reporter", () => {
       runner: "vitest",
       ranFrom: true,
       cases: [
-        { state: "failed", retried: true, clock: "exact" },
-        { state: "passed", retried: false, clock: "exact" },
-        { state: "passed", retried: false, clock: "exact" },
-        { state: "failed", retried: true, clock: "exact" },
-        { state: "passed", retried: false, clock: "exact" },
+        { state: "failed", retried: true, clock: "exact", shared: false },
+        { state: "passed", retried: false, clock: "exact", shared: true },
+        { state: "passed", retried: false, clock: "exact", shared: true },
+        { state: "failed", retried: true, clock: "exact", shared: false },
+        { state: "passed", retried: false, clock: "exact", shared: false },
       ],
-      distinct: 5,
+      distinct: 4,
       end: {
         files: 2,
         executed: 5,
@@ -369,6 +374,70 @@ test("skips its retry", (context) => {
     }).toEqual({
       cases: [1, 1],
       counts: { flagged: 0, within: 0, unmeasured: 1, unknown: 0, ambiguous: 0 },
+    });
+  });
+
+  it("leaves a case unmeasured while a case or suite beside it or around it shares its name, whichever of them a run registers or skips", () => {
+    const base = `test("sync", () => {});
+describe("group", () => { test("inner", () => {}); });
+test("unique", () => {});
+`;
+    const run = fixtureFolder({ "names.test.js": base });
+    const first = run();
+    const single = readCaseRun(first.text);
+    // A platform or a flag can register or skip a case with the name of another before it.
+    const runWith = (extra: string) => {
+      NodeFS.writeFileSync(NodePath.join(first.folder, "names.test.js"), extra + base);
+      return run().text;
+    };
+    const doubledText = runWith(
+      'test("sync", () => {});\ndescribe("group", () => { test("inner", () => {}); });\n',
+    );
+    const doubled = readCaseRun(doubledText);
+    const skipped = readCaseRun(
+      runWith(
+        'test.skip("sync", () => {});\ndescribe.skip("group", () => { test("inner", () => {}); });\n',
+      ),
+    );
+    const history = mediansFor(single);
+    const ids = (each: CaseRun) => [...new Set(each.cases.map(({ id }) => id))].toSorted();
+    const outcome = (each: CaseRun) => {
+      const assessment = assessWeb(each, history);
+      return {
+        cases: each.cases.length,
+        counts: assessment.counts,
+        verdict: assessment.verdict,
+        extends: updateHistory(history, assessment) !== undefined,
+      };
+    };
+
+    expect({
+      single: outcome(single),
+      doubled: outcome(doubled),
+      skipped: outcome(skipped),
+      sameIdentities: [ids(doubled), ids(skipped)],
+      leaks: ["sync", "group", "inner"].filter((raw) => doubledText.includes(raw)),
+    }).toEqual({
+      single: {
+        cases: 3,
+        counts: { flagged: 0, within: 3, unmeasured: 0, unknown: 0, ambiguous: 0 },
+        verdict: "clean",
+        extends: true,
+      },
+      doubled: {
+        cases: 5,
+        counts: { flagged: 0, within: 1, unmeasured: 0, unknown: 0, ambiguous: 4 },
+        verdict: "incomplete",
+        extends: false,
+      },
+      skipped: {
+        cases: 3,
+        counts: { flagged: 0, within: 1, unmeasured: 0, unknown: 0, ambiguous: 2 },
+        verdict: "incomplete",
+        extends: false,
+      },
+      sameIdentities: [ids(single), ids(single)],
+      leaks: [],
     });
   });
 

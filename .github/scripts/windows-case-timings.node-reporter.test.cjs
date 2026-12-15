@@ -24,8 +24,8 @@ const nodeReporter = pathToFileURL(
   path.join(__dirname, "../../scripts/lib/windows-case-timings-node.ts"),
 ).href;
 
-// Writes the fixture files into the workspace and runs node --test on its *.test.cjs files with
-// the case-timings reporter after any `reporters`, as the Windows workflow runs it.
+// Writes the fixture files into the workspace and runs node --test on its *.test.cjs and *.test.mjs
+// files with the case-timings reporter after any `reporters`, as the Windows workflow runs it.
 function nodeTest(space, files, { reporters = [], records } = {}) {
   const directory = records ?? path.join(space.temp, "windows-case-timings");
   for (const [name, source] of Object.entries(files)) {
@@ -38,7 +38,7 @@ function nodeTest(space, files, { reporters = [], records } = {}) {
       ...reporters,
       `--test-reporter=${nodeReporter}`,
       "--test-reporter-destination=stdout",
-      ...Object.keys(files).filter((name) => name.endsWith(".test.cjs")),
+      ...Object.keys(files).filter((name) => /\.test\.[cm]js$/.test(name)),
     ],
     {
       cwd: space.work,
@@ -104,7 +104,8 @@ test("environment is cleared", () => {
       ranFrom: run.scope === runScope("node", repoPath(space.work)),
       clocks: [...new Set(run.cases.map(({ clock }) => clock))],
       distinct: new Set(run.cases.map(({ id }) => id)).size,
-      twin: run.cases.some(({ id }) => id === caseDigest("node", file, [["skipped twin", 1]])),
+      shared: run.cases.filter(({ shared }) => shared).length,
+      twin: run.cases.find(({ id }) => id === caseDigest("node", file, ["skipped twin"]))?.shared,
       end: run.end,
       leaks: ["SECRET", "same name", "a.test.cjs", "skipped"].filter((raw) => text.includes(raw)),
     },
@@ -126,7 +127,8 @@ test("environment is cleared", () => {
       ],
       ranFrom: true,
       clocks: ["approximate"],
-      distinct: 9,
+      distinct: 8,
+      shared: 3,
       twin: true,
       end: {
         files: 2,
@@ -202,11 +204,7 @@ describe("each", () => {
     "each > sibling": "each.test.cjs",
   }).map(([name, file]) => [
     name,
-    caseDigest(
-      "node",
-      repoPath(path.join(space.work, file)),
-      name.split(" > ").map((level) => [level, 0]),
-    ),
+    caseDigest("node", repoPath(path.join(space.work, file)), name.split(" > ")),
   ]);
   // With a median for every test, nothing but the hooks' failures can keep the run from qualifying.
   const history = parseHistory(
@@ -440,40 +438,129 @@ test("skips, then fails", (t) => { t.skip(); throw new Error("BODY SECRET"); });
   ]);
 });
 
-test("node --test keeps each test's identity whichever suites before or around it are skipped", (t) => {
+test("node --test leaves a test unmeasured while a test or suite beside it or around it shares its name, whichever of them a run registers or skips", (t) => {
   const space = workspace(t);
-  // Each run skips other suites, as a platform or an option can; a test keeps its identity in
-  // every run that runs it, and no other test can take it.
-  const runSkipping = (records, skips) =>
+  // A platform or a flag can register or skip a test with the name of another, so a name tells a
+  // case apart only while no test or suite beside it, or beside a suite around it, shares it.
+  const runWith = (records, extra) =>
     nodeTest(
       space,
       {
-        "twins.test.cjs": `const { describe, test } = require("node:test");
-describe("twin", { skip: ${skips[0]} }, () => { test("case", () => {}); });
-describe("twin", { skip: ${skips[1]} }, () => { test("case", () => {}); });
-describe("X > Y", { skip: ${skips[2]} }, () => { test("Z", () => {}); });
-describe("X", { skip: ${skips[3]} }, () => { test("Y > Z", () => {}); });
+        "names.test.cjs": `const { describe, test } = require("node:test");
+${extra}
+test("sync", () => {});
+describe("group", () => { test("inner", () => {}); });
+describe("X > Y", () => { test("Z", () => {}); });
+describe("X", () => { test("Y > Z", () => {}); });
 `,
       },
       { records: path.join(space.temp, records) },
-    ).run;
-  const all = runSkipping("all", [false, false, false, false]);
-  const odd = runSkipping("odd", [false, true, false, true]);
-  const even = runSkipping("even", [true, false, true, false]);
-  const ids = (run) => run.cases.map(({ id }) => id);
+    );
+  const single = runWith("single", "").run;
+  const doubled = runWith(
+    "doubled",
+    'test("sync", () => {});\ndescribe("group", () => { test("inner", () => {}); });',
+  );
+  const skipped = runWith(
+    "skipped",
+    'test.skip("sync", () => {});\ndescribe.skip("group", () => { test("inner", () => {}); });',
+  ).run;
+  const history = mediansFor(single.cases);
+  const ids = (run) => [...new Set(run.cases.map(({ id }) => id))].toSorted();
+  const outcome = (run) => {
+    const assessment = assessRun(run, history);
+    return {
+      cases: run.cases.length,
+      counts: assessment.counts,
+      verdict: assessment.verdict,
+      extends: updateHistory(history, assessment) !== undefined,
+    };
+  };
 
   assert.deepEqual(
     {
-      distinct: new Set(ids(all)).size,
-      odd: ids(odd),
-      even: ids(even),
-      evenAgainstOdd: assessRun(even, mediansFor(odd.cases)).counts,
+      single: outcome(single),
+      doubled: outcome(doubled.run),
+      skipped: outcome(skipped),
+      sameIdentities: [ids(doubled.run), ids(skipped)],
+      leaks: ["sync", "group", "inner"].filter((raw) => doubled.text.includes(raw)),
     },
     {
-      distinct: 4,
-      odd: [ids(all)[0], ids(all)[2]],
-      even: [ids(all)[1], ids(all)[3]],
-      evenAgainstOdd: { flagged: 0, within: 0, unmeasured: 2, unknown: 0, ambiguous: 0 },
+      single: {
+        cases: 4,
+        counts: { flagged: 0, within: 4, unmeasured: 0, unknown: 0, ambiguous: 0 },
+        verdict: "clean",
+        extends: true,
+      },
+      doubled: {
+        cases: 6,
+        counts: { flagged: 0, within: 2, unmeasured: 0, unknown: 0, ambiguous: 4 },
+        verdict: "incomplete",
+        extends: false,
+      },
+      skipped: {
+        cases: 4,
+        counts: { flagged: 0, within: 2, unmeasured: 0, unknown: 0, ambiguous: 2 },
+        verdict: "incomplete",
+        extends: false,
+      },
+      sameIdentities: [ids(single), ids(single)],
+      leaks: [],
+    },
+  );
+});
+
+test("node --test counts a test that its time limit or an abort stopped as node does: recorded as a failed first attempt that did not finish", (t) => {
+  const space = workspace(t);
+  const { result, text, run } = nodeTest(space, {
+    "stopped.test.cjs": `const { test } = require("node:test");
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+test("times out", { timeout: 5 }, () => wait(50));
+const controller = new AbortController();
+test("aborted", { signal: controller.signal }, () => {
+  setTimeout(() => controller.abort(new Error("ABORT SECRET")), 5);
+  return wait(50);
+});
+test("passes", () => {});
+`,
+  });
+  const history = mediansFor(run.cases);
+  const assessment = assessRun(run, history);
+
+  assert.deepEqual(
+    {
+      status: result.status,
+      cases: run.cases.map(({ state, durationMs }) => ({
+        state,
+        timed: Number.isFinite(durationMs),
+      })),
+      end: run.end,
+      problems: runProblems(run),
+      verdict: assessment.verdict,
+      history: updateHistory(history, assessment),
+      leaks: ["SECRET", "times out", "aborted"].filter((raw) => text.includes(raw)),
+    },
+    {
+      status: 1,
+      cases: [
+        { state: "failed", timed: true },
+        { state: "failed", timed: true },
+        { state: "passed", timed: true },
+      ],
+      end: {
+        files: 1,
+        executed: 3,
+        missing: 0,
+        unfinished: 2,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["2 cases or test files did not finish"],
+      verdict: "incomplete",
+      history: undefined,
+      leaks: [],
     },
   );
 });
@@ -484,10 +571,10 @@ test("node --test tells a test named after its file, even at its first line, fro
     "named.test.cjs": `const { test } = require("node:test");
 test(__filename, () => {});
 test(require("node:path").basename(__filename), () => {});
-require("./hoisted.mjs");
 `,
-    // The import is hoisted, so this test is at the module's first line and column.
-    "hoisted.mjs": `test(process.argv[1], () => {});
+    // The import is hoisted, so this test has its file's name, line and column, as the file's own
+    // result does.
+    "hoisted.test.mjs": `test(process.argv[1], () => {});
 import { test } from "node:test";
 `,
   });
@@ -507,7 +594,7 @@ import { test } from "node:test";
       status: 0,
       states: ["passed", "passed", "passed"],
       end: {
-        files: 1,
+        files: 2,
         executed: 3,
         missing: 0,
         unfinished: 0,
@@ -662,14 +749,8 @@ group("helper group", () => { test("inside", () => {}); });
     {
       status: 0,
       ids: [
-        caseDigest("node", file, [
-          ["outer", 0],
-          ["via helper", 0],
-        ]),
-        caseDigest("node", file, [
-          ["helper group", 0],
-          ["inside", 0],
-        ]),
+        caseDigest("node", file, ["outer", "via helper"]),
+        caseDigest("node", file, ["helper group", "inside"]),
       ].toSorted(),
       files: [fileDigest(file)],
       end: {

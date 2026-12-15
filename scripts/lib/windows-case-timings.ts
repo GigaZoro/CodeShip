@@ -40,6 +40,9 @@ export interface CaseRecord {
   readonly clock: CaseClock;
   readonly retried: boolean;
   readonly repeated: boolean;
+  // A test or suite beside it, or beside a suite around it, has its name, run or skipped, so its
+  // name cannot tell which of them a median belongs to.
+  readonly shared: boolean;
 }
 
 export interface EndRecord {
@@ -58,14 +61,10 @@ const digest = (parts: ReadonlyArray<string | number>) =>
 
 export const repoPath = (file: string) => NodePath.relative(REPO_ROOT, file).replaceAll("\\", "/");
 export const fileDigest = (file: string) => digest([file]);
-// A case is named by each suite around it and its own name, each with its ordinal among the
-// same-named suites and cases beside it. Levels stay apart: a suite `X > Y` holding `Z` is not `X`
-// holding `Y > Z`.
-export const caseDigest = (
-  project: string,
-  file: string,
-  lineage: ReadonlyArray<readonly [name: string, ordinal: number]>,
-) => digest([project, file, ...lineage.flat()]);
+// A case is named by each suite around it and its own name. Levels stay apart: a suite `X > Y`
+// holding `Z` is not `X` holding `Y > Z`.
+export const caseDigest = (project: string, file: string, names: ReadonlyArray<string>) =>
+  digest([project, file, ...names]);
 // A test run is named by its runner and the folder it ran from, so a job can list the runs it
 // expects and a report from elsewhere cannot take the place of one that never came.
 export const runScope = (runner: Runner, folder: string) =>
@@ -143,7 +142,7 @@ const count = (value: unknown) => Number.isSafeInteger(value) && (value as numbe
 const time = (value: unknown) => typeof value === "number" && Number.isFinite(value);
 
 function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
-  const { id, file, state, startTime, durationMs, clock, retried, repeated } = value;
+  const { id, file, state, startTime, durationMs, clock, retried, repeated, shared } = value;
   if (
     typeof id !== "string" ||
     !DIGEST.test(id) ||
@@ -152,7 +151,8 @@ function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
     (state !== "passed" && state !== "failed") ||
     (clock !== "exact" && clock !== "approximate") ||
     typeof retried !== "boolean" ||
-    typeof repeated !== "boolean"
+    typeof repeated !== "boolean" ||
+    typeof shared !== "boolean"
   ) {
     return undefined;
   }
@@ -167,6 +167,7 @@ function caseRecord(value: Record<string, unknown>): CaseRecord | undefined {
     clock,
     retried,
     repeated,
+    shared,
   };
 }
 
@@ -442,7 +443,7 @@ export function assessTimings(
         // A case cannot start before its job, so such a start is no time on the job's clock.
         const beforeJob = jobStart !== undefined && record.startTime < jobStart;
         const result =
-          (seen.get(record.id) ?? 0) > 1
+          record.shared || (seen.get(record.id) ?? 0) > 1
             ? { status: "ambiguous" as const }
             : beforeJob
               ? { status: "unknown" as const }
@@ -562,7 +563,7 @@ export function formatAssessment(
     `| Within 15 s of their own median | ${counts.within} |`,
     `| No median yet | ${counts.unmeasured} |`,
     `| No valid start or duration | ${counts.unknown} |`,
-    `| Same identity recorded twice | ${counts.ambiguous} |`,
+    `| Named like another test or suite | ${counts.ambiguous} |`,
     "",
     `Test runs: ${runs.complete} of ${runs.reported} complete. Job minutes: ${exactMinutes} exact, ${cases.length - exactMinutes} approximate or missing. Cases are named by digest: \`node .github/scripts/windows-case-timings.cjs locate <file digest>\` finds the file.`,
   ];

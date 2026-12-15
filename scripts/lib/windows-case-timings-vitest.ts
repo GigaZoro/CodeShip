@@ -16,17 +16,16 @@ import {
   repoPath,
 } from "./windows-case-timings.ts";
 
-// Each level of a case's name, outermost first, with its ordinal among the same-named cases and
-// suites beside it, as node --test numbers them.
-const lineage = (entity: TestCase | TestSuite): Array<readonly [string, number]> => {
+// Each level of a case's name, outermost first, and whether a case or suite beside any level has
+// its name. Vitest collects a file before it runs it, so every sibling, skipped ones too, is known.
+const lineage = (entity: TestCase | TestSuite): { names: string[]; shared: boolean } => {
   const { parent } = entity;
-  let ordinal = 0;
-  for (const sibling of parent.children) {
-    if (sibling.id === entity.id) break;
-    if (sibling.name === entity.name) ordinal++;
-  }
-  const level = [entity.name, ordinal] as const;
-  return parent.type === "module" ? [level] : [...lineage(parent), level];
+  const shared = [...parent.children].some(
+    (sibling) => sibling.id !== entity.id && sibling.name === entity.name,
+  );
+  if (parent.type === "module") return { names: [entity.name], shared };
+  const outer = lineage(parent);
+  return { names: [...outer.names, entity.name], shared: outer.shared || shared };
 };
 
 export class CaseTimingReporter implements Reporter {
@@ -60,8 +59,9 @@ export class CaseTimingReporter implements Reporter {
     const expectedFailure = Boolean(test.options.fails);
     this.#recorded.add(test.id);
     const file = repoPath(test.module.moduleId);
+    const { names, shared } = lineage(test);
     this.#records.case({
-      id: caseDigest(test.project.name, file, lineage(test)),
+      id: caseDigest(test.project.name, file, names),
       file: fileDigest(file),
       state: first.state,
       startTime: expectedFailure ? Number.NaN : first.startTime,
@@ -69,6 +69,7 @@ export class CaseTimingReporter implements Reporter {
       clock: "exact",
       retried: attempts.some(({ retryIndex }) => retryIndex > 0),
       repeated: attempts.some(({ repeatIndex }) => repeatIndex > 0),
+      shared,
     });
   }
 
