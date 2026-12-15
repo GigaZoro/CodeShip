@@ -460,8 +460,6 @@ describe("AntigravitySessionLogWatcher outcome", () => {
         assert.equal(outcome?.failure.code, "INVALID_THINKING_SIGNATURE");
         assert.equal(outcome?.threadDisposition, "broken");
       }
-      // A proxy's 5xx and Google's outages are transport errors the orchestrator continues, and
-      // any other error keeps its first line.
       const failed = (error: Uint8Array) =>
         turn([
           [USER_INPUT, input],
@@ -494,7 +492,22 @@ describe("AntigravitySessionLogWatcher outcome", () => {
           retryable: true,
         }),
       );
+      for (const message of [
+        'generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent": dial tcp: lookup daily-cloudcode-pa.googleapis.com: i/o timeout',
+        "dial tcp 192.0.2.1:443: connect: network is unreachable",
+      ]) {
+        assert.deepEqual(
+          yield* failed(errorPayload(message)),
+          reusable({ class: "transport_error", message, code: null, retryable: true }),
+        );
+      }
+      assert.deepInclude(
+        (yield* failed(errorPayload("Error 400, Message: no such host, Status: INVALID_ARGUMENT")))
+          ?.failure,
+        { class: "provider_error", code: "INVALID_ARGUMENT", retryable: false },
+      );
       const unknown = (yield* failed(UNKNOWN_ERROR))?.failure;
+      assert.equal(unknown?.class, "provider_error");
       assert.match(unknown!.message, /^trajectory converter lost the cascade/);
       assert.notInclude(unknown!.message, "ghp_abcdefghijklmnopqrstuvwxyz0123456789");
       assert.notInclude(unknown!.message, "stack trace");

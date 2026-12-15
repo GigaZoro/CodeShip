@@ -643,13 +643,17 @@ function boundedText(value: string, maxLength: number): string {
 // clears up on its own, so these turns resume once the network is back. TLS, certificate
 // and proxy sign-in errors are left out: waiting does not fix them.
 const CONNECTION_FAILURE_TEXT =
-  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ENETDOWN|ETIMEDOUT)\b|getaddrinfo|fetch failed|socket hang up|(?:socket|connection|connect) timed out|connection (?:reset|refused)|network is unreachable|error sending request/i;
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ENETDOWN|ETIMEDOUT)\b|getaddrinfo|fetch failed|socket hang up|(?:socket|connection|connect) timed out|connection (?:reset|refused)|error sending request/i;
+// Go reports "i/o timeout" as a cause on its own or after a colon, unlike a "disk I/O timeout".
+const GO_NETWORK_FAILURE_TEXT =
+  /\b(?:no such host|no route to host|network is (?:unreachable|down)|temporary failure in name resolution)\b|(?:^|:)\s*i\/o timeout\b/i;
 
 /** The class of a provider-reported error: a lost connection, or the provider's own error. */
 export function providerErrorClass(
   message: string | null | undefined,
 ): "transport_error" | "provider_error" {
-  return message != null && CONNECTION_FAILURE_TEXT.test(message)
+  return message != null &&
+    (CONNECTION_FAILURE_TEXT.test(message) || GO_NETWORK_FAILURE_TEXT.test(message))
     ? "transport_error"
     : "provider_error";
 }

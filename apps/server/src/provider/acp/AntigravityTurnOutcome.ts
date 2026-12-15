@@ -3,7 +3,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { makeProviderFailure, providerErrorClass } from "@t3tools/provider-core/server/failure";
 import { antigravityQuotaMeter } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -347,10 +347,12 @@ function turnFailure(
   }
   const httpStatus = apiError?.[1] ?? brokenStream?.[1];
   if (httpStatus === undefined) {
+    const failureClass = providerErrorClass(line);
     return reusable(
       makeProviderFailure({
-        class: "provider_error",
+        class: failureClass,
         message: line ?? "Antigravity stopped this turn because of an error.",
+        retryable: failureClass === "transport_error" ? true : null,
       }),
     );
   }
