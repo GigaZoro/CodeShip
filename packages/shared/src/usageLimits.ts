@@ -341,7 +341,7 @@ export function usageWindowAppliesToModel(
 export function nextWeeklyResetMs(
   provider: ServerProvider,
   now: number,
-  model: string,
+  model: string | null,
 ): number | null {
   const resets = (provider.usageLimits?.windows ?? []).flatMap((window) => {
     const reset = resetMillis(window);
@@ -606,15 +606,38 @@ export function accountHeadroomPercent(
   return Math.min(minimum, poolRoom ?? 100);
 }
 
-/**
- * Ranks non-soft-draining accounts first, then highest effective headroom
- * (`accountHeadroomPercent - activeRuns * 6`), breaking ties by soonest weekly reset.
- */
-export function compareAccountsByHeadroom(
-  a: { readonly provider: ServerProvider; readonly activeRuns?: number; readonly model: string },
-  b: { readonly provider: ServerProvider; readonly activeRuns?: number; readonly model: string },
+interface AccountChoice {
+  readonly provider: ServerProvider;
+  readonly model: string | null;
+  readonly activeRuns?: number;
+}
+
+/** Rank live, unread and draining accounts before considering a scheduled run's score. */
+export function accountReadiness(
+  provider: ServerProvider,
   now: number,
-): number {
+  model: string | null,
+  onCredits = false,
+) {
+  const draining = softDrainingUsageWindow(provider, now, model) !== undefined;
+  return {
+    healthTier: draining ? 2 : hasLiveUsageWindows(provider, now, model) ? 0 : 1,
+    expiringReset: onCredits || draining ? null : expiringPlanReset(provider, now, model),
+  };
+}
+
+export function compareAccountReadiness(
+  a: ReturnType<typeof accountReadiness>,
+  b: ReturnType<typeof accountReadiness>,
+) {
+  if (a.healthTier !== b.healthTier) return a.healthTier - b.healthTier;
+  return a.expiringReset === b.expiringReset
+    ? 0
+    : (a.expiringReset ?? Infinity) - (b.expiringReset ?? Infinity);
+}
+
+/** Break ties by effective headroom, then soonest weekly reset. */
+export function compareAccountsByHeadroom(a: AccountChoice, b: AccountChoice, now: number): number {
   const aDraining = softDrainingUsageWindow(a.provider, now, a.model) !== undefined;
   const bDraining = softDrainingUsageWindow(b.provider, now, b.model) !== undefined;
   if (aDraining !== bDraining) return aDraining ? 1 : -1;
@@ -1644,9 +1667,11 @@ function weeklyMirrors(accounts: readonly LimitAccount[], now: number) {
         continue;
       const reset = resetMillis(meter);
       if (reset === null || reset <= now) continue;
-      const entries = weeks.get(reset) ?? [];
+      // The stream reports whole epoch seconds. The API can include milliseconds.
+      const second = Math.floor(reset / 1000) * 1000;
+      const entries = weeks.get(second) ?? [];
       entries.push({ account, meter });
-      weeks.set(reset, entries);
+      weeks.set(second, entries);
     }
   }
   const pairs = [];
@@ -1660,7 +1685,9 @@ function weeklyMirrors(accounts: readonly LimitAccount[], now: number) {
       !full ||
       !stream.account.limits.streamOnly ||
       stream.account.limits.resetCredits ||
-      stream.account.limits.windows.length !== 1 ||
+      stream.account.limits.windows.some(
+        (w) => w !== stream.meter && (resetMillis(w) ?? Infinity) > now,
+      ) ||
       stream.meter.id !== full.meter.id ||
       !full.account.limits.windows.some(
         (w) => w.kind === "weekly" && usageWindowScope(full.account.driver, w) === "model",
@@ -2683,27 +2710,42 @@ export function accountFailoverStatus(input: {
   if (expiryOrder) planAccounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
-  let active: ServerProvider | undefined;
-  let firstReset = Infinity;
+  let best:
+    | (AccountChoice & ReturnType<typeof accountReadiness> & { limitedCount: number })
+    | undefined;
   for (const account of planAccounts) {
     if (!isAccountReady(account)) continue;
     const until = limitedUntil(account, input.now);
     if (until !== undefined) {
-      if (!active) {
-        limited.push(account);
-        returns.push(until);
-      }
+      limited.push(account);
+      returns.push(until);
       continue;
     }
-    if (!limited.length) return { kind: "ready", active: account };
-    const reset = expiringPlanReset(account, input.now, null) ?? Infinity;
-    if (!active || reset < firstReset) {
-      active = account;
-      firstReset = reset;
-    }
-    if (expiryOrder) break;
+    const candidate = {
+      provider: account,
+      model: null,
+      limitedCount: limited.length,
+      ...accountReadiness(account, input.now, null),
+    };
+    if (
+      !best ||
+      ((expiryOrder ? compareAccountUsagePriority(account, best.provider, input.now) : 0) ||
+        compareAccountReadiness(candidate, best) ||
+        compareAccountsByHeadroom(candidate, best, input.now)) < 0
+    )
+      best = candidate;
   }
-  if (active) return { kind: "switched", active, limited, until: earliest(returns) };
+  if (best) {
+    const { provider: active, limitedCount } = best;
+    return limitedCount === 0
+      ? { kind: "ready", active }
+      : {
+          kind: "switched",
+          active,
+          limited: limited.slice(0, limitedCount),
+          until: earliest(returns.slice(0, limitedCount)),
+        };
+  }
   return limited.length === 0 ? null : { kind: "exhausted", until: earliest(returns) };
 }
 

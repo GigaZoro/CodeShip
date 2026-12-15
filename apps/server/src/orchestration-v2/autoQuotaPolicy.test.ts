@@ -159,6 +159,33 @@ function replayStarts(initial: AutoQuotaCandidate[], count: number) {
 }
 
 describe("Auto quota routing", () => {
+  it("does not give uncertain workflow reservations a weekly deadline advantage", () => {
+    const other = candidate("a", [{ jobs: 4 }], { prospective: 1 });
+    const plan = candidate("b", [{ jobs: 4, resetMinutes: 45 }], { known: false });
+    const unpriced = {
+      ...plan,
+      route: { ...plan.route, expiringPlanResetMs: now + 45 * min },
+      facts: {
+        ...plan.facts,
+        prospectiveContributionsLost: null,
+        pools: new Map(
+          [...plan.facts.pools].map(([key, pool]) => [key, { ...pool, protectedTurns: null }]),
+        ),
+      },
+    };
+    expect(chooseAutoQuotaRoute([other, unpriced], time)).toMatchObject({
+      winner: other,
+      reason: "provider_rotation",
+      comparisonFailure: "prospective_workflow",
+    });
+    expect(
+      chooseAutoQuotaRoute(
+        [other, { ...unpriced, facts: { ...unpriced.facts, prospectiveContributionsLost: 1 } }],
+        time,
+      )?.effectiveResetAtMs,
+    ).toBeNull();
+  });
+
   it("uses a declared weekly deadline without a refill history only when the charge fits", () => {
     const other = candidate("a");
     const pick = (meter: Partial<Meter>, known = true) => {

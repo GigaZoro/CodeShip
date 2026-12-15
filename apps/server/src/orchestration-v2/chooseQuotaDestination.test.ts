@@ -1339,7 +1339,12 @@ it.effect(
   () =>
     Effect.gen(function* () {
       yield* runMigrations();
-      const pick = (minutes: number, usedPercent: number, observedAt = time(0)) => {
+      const pick = (
+        minutes: number,
+        usedPercent: number,
+        observedAt = time(0),
+        expiredSession = false,
+      ) => {
         const weekly = {
           ...providers[1]!,
           expectedRateWindows: ["session", "week"],
@@ -1356,6 +1361,18 @@ it.effect(
                 observedAt,
                 resetsAt: time(minutes),
               },
+              ...(expiredSession
+                ? [
+                    {
+                      id: "session",
+                      kind: "session" as const,
+                      label: "Session",
+                      usedPercent: 100,
+                      observedAt: time(-200),
+                      resetsAt: time(-150),
+                    },
+                  ]
+                : []),
             ],
           },
         };
@@ -1388,6 +1405,31 @@ it.effect(
           decision: { driver: a },
         });
       }
+      const first = yield* pick(720, 94, time(-10));
+      if (first.kind !== "selected") return expect.fail("no first turn");
+      expect(first.decision.driver).toBe(b);
+      const sql = yield* SqlClient.SqlClient;
+      const payload = JSON.stringify({
+        modelSelection: first.decision.selection,
+        autoRoute: { ...first.decision, decidedAt: time(-5), workClass: "interactive" },
+      });
+      yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('thread','local','test','b','full-access','default','today','today','{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+        VALUES ('run','thread',1,'b','b','completed',${time(-5)},${time(-1)},${payload})`;
+      yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+        VALUES ('try','thread','run',1,'node','b','remote','completed','{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+        VALUES ('turn','thread','remote','node','try',1,'completed',${time(-4)},${time(-1)},'{}')`;
+      expect(yield* pick(720, 94, time(-10))).toMatchObject({ decision: { driver: a } });
+      expect(yield* pick(720, 95, time(-2))).toMatchObject({
+        decision: { driver: b, reason: "upcoming_reset" },
+      });
+      expect(yield* pick(720, 95, time(-2), true)).toMatchObject({
+        decision: { driver: b, reason: "upcoming_reset" },
+      });
+      yield* sql`UPDATE orchestration_v2_projection_provider_turns SET completed_at = NULL WHERE provider_turn_id = 'turn'`;
+      expect(yield* pick(720, 95, time(-2))).toMatchObject({ decision: { driver: a } });
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 

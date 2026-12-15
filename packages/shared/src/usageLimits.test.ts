@@ -951,7 +951,7 @@ describe("pools", () => {
     },
   );
 
-  it("counts four likely weekly mirrors once in the pool without linking logins or reset targets", () => {
+  describe("weekly mirrors", () => {
     const report = (index: number, left: number, stream: boolean) => {
       const resetsAt = `2026-09-0${4 + index}T12:00:00.000Z`;
       const meter = { ...weekly, resetsAt, usedPercent: 100 - left };
@@ -987,60 +987,92 @@ describe("pools", () => {
       expect(collectLimitPools(accounts, now, true)[0]?.accounts).toHaveLength(accounts.length);
       return collectLimitPools(accounts, now)[0]!;
     };
-    for (const result of [pool(streams, full), pool(full, streams)]) {
-      expect(result.accounts).toHaveLength(6);
-      expect(result.windows.find((w) => w.id === "seven_day")?.remainingPercent).toBe(39);
-      expect(result.windows.find((w) => w.id === "seven_day_fable")?.members).toHaveLength(5);
-      expect(
-        result.accounts.filter((a) => a.limits.resetCredits).map((a) => a.redeem?.input),
-      ).toEqual(full.map(({ instanceId }) => ({ instanceId })));
-    }
-    // Neither an isolated coincidence nor an ambiguous reset establishes a mirror.
-    expect(pool(streams.slice(0, 1), full.slice(0, 1)).accounts).toHaveLength(2);
-    const collision = {
-      ...report(2, 35, false),
-      instanceId: ProviderInstanceId.make("other"),
-      usageLimits: { ...full[2]!.usageLimits!, accountKey: "different" },
-    };
-    expect(pool(streams, [...full, collision]).accounts).toHaveLength(8);
-    expect(pool([...streams, ...full], []).accounts).toHaveLength(10);
-    expect(pool(streams, [report(0, 30, false), ...full.slice(1)]).accounts).toHaveLength(7);
-    expect(pool(streams, [report(0, 1, false), ...full.slice(1)]).accounts).toHaveLength(7);
-    expect(pool([report(0, 1, true), ...streams.slice(1)], full).accounts).toHaveLength(7);
-    expect(pool(streams, full, "disconnected").accounts).toHaveLength(10);
-    const old = streams.map((stream) => ({
-      ...stream,
-      usageLimits: {
-        ...stream.usageLimits!,
-        windows: stream.usageLimits!.windows.map((meter) => ({
-          ...meter,
-          observedAt: "2026-08-25T12:00:00.000Z",
-        })),
-      },
-    }));
-    expect(pool(old, full).accounts).toHaveLength(10);
-    // The same setup logins also exist on a sleeping laptop. Its older cached
-    // readings neither count a second time nor invalidate the connected sources.
-    const withLaptop = collectLimitAccounts(
-      new Map([
-        [
-          EnvironmentId.make("laptop"),
-          {
-            ...laptop,
-            connection: { phase: "disconnected" },
-            serverConfig: {
-              providers: old.map((p) => ({
-                ...p,
-                usageLimits: { ...p.usageLimits!, checkedAt: "2026-08-25T12:00:00.000Z" },
-              })),
-            },
+    it("keeps grouping after session expiry and never hides a live session", () => {
+      const withSession = (resetsAt: string) =>
+        streams.map((p) => ({
+          ...p,
+          usageLimits: {
+            ...p.usageLimits!,
+            windows: [...p.usageLimits!.windows, { ...window, resetsAt }],
           },
-        ],
-        [EnvironmentId.make("a"), { ...laptop, serverConfig: { providers: streams } }],
-        [EnvironmentId.make("b"), { ...laptop, serverConfig: { providers: full } }],
-      ]),
-    );
-    expect(collectLimitPools(withLaptop, now)[0]?.accounts).toHaveLength(6);
+        }));
+      expect(pool(withSession("2026-09-03T11:55:00Z"), full).accounts).toHaveLength(6);
+      expect(
+        pool(withSession("2026-09-03T12:55:00Z"), full).windows.find((w) => w.kind === "session")
+          ?.members,
+      ).toHaveLength(5);
+    });
+    it("compares resets at the precision of the token reports", () => {
+      const shifted = (seconds: string) =>
+        full.map((p) => ({
+          ...p,
+          usageLimits: {
+            ...p.usageLimits!,
+            windows: p.usageLimits!.windows.map((w) => ({
+              ...w,
+              resetsAt: w.resetsAt?.replace("00.000Z", seconds),
+            })),
+          },
+        }));
+      expect(pool(streams, shifted("00.578Z")).accounts).toHaveLength(6);
+      expect(pool(streams, shifted("01.000Z")).accounts).toHaveLength(10);
+    });
+    it("counts four pairs once without linking logins or reset targets", () => {
+      for (const result of [pool(streams, full), pool(full, streams)]) {
+        expect(result.accounts).toHaveLength(6);
+        expect(result.windows.find((w) => w.id === "seven_day")?.remainingPercent).toBe(39);
+        expect(result.windows.find((w) => w.id === "seven_day_fable")?.members).toHaveLength(5);
+        expect(
+          result.accounts.filter((a) => a.limits.resetCredits).map((a) => a.redeem?.input),
+        ).toEqual(full.map(({ instanceId }) => ({ instanceId })));
+      }
+      // Neither an isolated coincidence nor an ambiguous reset establishes a mirror.
+      expect(pool(streams.slice(0, 1), full.slice(0, 1)).accounts).toHaveLength(2);
+      const collision = {
+        ...report(2, 35, false),
+        instanceId: ProviderInstanceId.make("other"),
+        usageLimits: { ...full[2]!.usageLimits!, accountKey: "different" },
+      };
+      expect(pool(streams, [...full, collision]).accounts).toHaveLength(8);
+      expect(pool([...streams, ...full], []).accounts).toHaveLength(10);
+      expect(pool(streams, [report(0, 30, false), ...full.slice(1)]).accounts).toHaveLength(7);
+      expect(pool(streams, [report(0, 1, false), ...full.slice(1)]).accounts).toHaveLength(7);
+      expect(pool([report(0, 1, true), ...streams.slice(1)], full).accounts).toHaveLength(7);
+      expect(pool(streams, full, "disconnected").accounts).toHaveLength(10);
+      const old = streams.map((stream) => ({
+        ...stream,
+        usageLimits: {
+          ...stream.usageLimits!,
+          windows: stream.usageLimits!.windows.map((meter) => ({
+            ...meter,
+            observedAt: "2026-08-25T12:00:00.000Z",
+          })),
+        },
+      }));
+      expect(pool(old, full).accounts).toHaveLength(10);
+      // The same setup logins also exist on a sleeping laptop. Its older cached
+      // readings neither count a second time nor invalidate the connected sources.
+      const withLaptop = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("laptop"),
+            {
+              ...laptop,
+              connection: { phase: "disconnected" },
+              serverConfig: {
+                providers: old.map((p) => ({
+                  ...p,
+                  usageLimits: { ...p.usageLimits!, checkedAt: "2026-08-25T12:00:00.000Z" },
+                })),
+              },
+            },
+          ],
+          [EnvironmentId.make("a"), { ...laptop, serverConfig: { providers: streams } }],
+          [EnvironmentId.make("b"), { ...laptop, serverConfig: { providers: full } }],
+        ]),
+      );
+      expect(collectLimitPools(withLaptop, now)[0]?.accounts).toHaveLength(6);
+    });
   });
 
   it("counts one Claude setup token once when only older machines report an account ID", () => {
@@ -3524,6 +3556,18 @@ describe("accountFailoverStatus", () => {
       active: "soon",
       limited: ["spent"],
     });
+    expect(ids(status([account("later"), expiring]))).toEqual({ kind: "ready", active: "soon" });
+    expect(ids(status([account("later"), spent, expiring]))).toMatchObject({
+      kind: "switched",
+      active: "soon",
+      limited: ["spent"],
+    });
+    expect(
+      ids(status([account("unread", { usageLimits: undefined }), account("healthy")])),
+    ).toEqual({
+      kind: "ready",
+      active: "healthy",
+    });
   });
 
   it("never reports a pay-per-use account as a switching target", () => {
@@ -3594,10 +3638,10 @@ describe("accountFailoverStatus", () => {
       { kind: "ready", active: "b" },
     ],
     [
-      "a window past its reset no longer limits",
+      "a window past its reset no longer limits but an account with a live reading goes first",
       [account("a", { usageLimits: limitedUntil("2026-09-03T11:30:00.000Z") }), account("b")],
       {},
-      { kind: "ready", active: "a" },
+      { kind: "ready", active: "b" },
     ],
     [
       "a limited first account sends threads to the next one",
@@ -3621,12 +3665,12 @@ describe("accountFailoverStatus", () => {
       { kind: "switched", active: "b", limited: ["a"], until: "2026-09-03T16:00:00.000Z" },
     ],
     [
-      "an unknown reset past its hold no longer limits",
+      "an unknown reset past its hold no longer limits when neither account has a live reading",
       [
         account("a", {
           usageLimits: { ...limitedUntil(undefined), checkedAt: "2026-09-03T06:00:00.000Z" },
         }),
-        account("b"),
+        account("b", { usageLimits: undefined }),
       ],
       {},
       { kind: "ready", active: "a" },
@@ -3662,7 +3706,7 @@ describe("accountFailoverStatus", () => {
           driver: ProviderDriverKind.make("claudeAgent"),
           providers: [
             claude("a", limitedUntil("2026-09-05T00:00:00.000Z", "seven_day_opus")),
-            claude("b"),
+            claude("b", limitedUntil("2026-09-05T00:00:00.000Z", "seven_day_sonnet")),
           ],
           settings: { failoverLimitedThreads: true, providerInstanceFailoverOrder: [] },
           now,

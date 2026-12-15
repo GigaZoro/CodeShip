@@ -72,15 +72,14 @@ import {
   hasUsableApiCredit,
   isPayPerUseAccount,
   exhaustedUsageWindow,
-  expiringPlanReset,
-  hasLiveUsageWindows,
+  accountReadiness,
+  compareAccountReadiness,
   isCodexCloudAccount,
   isSubscriptionAccount,
   meterReadingShowsRoom,
   accountHeadroomPercent,
   nextWeeklyResetMs,
   planCapacityExpiresBeforeApiCredit,
-  softDrainingUsageWindow,
   refusalScopeCoversModel,
   usageHoldMs,
   usageObservationFresh,
@@ -916,23 +915,13 @@ export function accountsWithRoom(
     const admission = accountSearchEligibility(provider, input);
     observe?.(provider.instanceId, admission.kind);
     if (admission.kind !== "eligible") return [];
-    const softDraining =
-      softDrainingUsageWindow(provider, input.nowMs, admission.model) !== undefined;
     return [
       {
         provider,
         instanceId: provider.instanceId,
         model: admission.model,
         onCredits: admission.onCredits,
-        expiringReset:
-          admission.onCredits || softDraining
-            ? null
-            : expiringPlanReset(provider, input.nowMs, admission.model),
-        healthTier: softDraining
-          ? 2
-          : hasLiveUsageWindows(provider, input.nowMs, admission.model)
-            ? 0
-            : 1,
+        ...accountReadiness(provider, input.nowMs, admission.model, admission.onCredits),
         score: input.preferEarliestReset
           ? scheduledAccountScore(provider, input.nowMs, admission.model)
           : 0,
@@ -951,10 +940,8 @@ export function accountsWithRoom(
         : 0;
       if (billing !== 0) return billing;
       if (needsSignIn(a) !== needsSignIn(b)) return Number(needsSignIn(a)) - Number(needsSignIn(b));
-      // Keep known-healthy > unread > soft-draining ahead of preferEarliestReset so scheduled runs avoid soft-draining accounts.
-      if (a.healthTier !== b.healthTier) return a.healthTier - b.healthTier;
-      if (a.expiringReset !== b.expiringReset)
-        return (a.expiringReset ?? Infinity) - (b.expiringReset ?? Infinity);
+      const readiness = compareAccountReadiness(a, b);
+      if (readiness) return readiness;
       if (input.preferEarliestReset && a.score !== b.score) return b.score - a.score;
       return compareAccountsByHeadroom(a, b, input.nowMs);
     })

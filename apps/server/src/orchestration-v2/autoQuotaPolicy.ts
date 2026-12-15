@@ -133,9 +133,15 @@ function usefulAutoQuotaReset(
   if (!windows) {
     // A stream can name the deadline before we have a cost history. Don't
     // keep sending turns against the same unrefreshed balance.
-    if (weekly === null || !candidate.facts.knownChargePath) return null;
+    if (
+      weekly === null ||
+      !candidate.facts.knownChargePath ||
+      candidate.facts.acceptedContributionsLost !== 0 ||
+      candidate.facts.prospectiveContributionsLost !== 0
+    )
+      return null;
     for (const pool of candidate.facts.pools.values()) {
-      if (pool.outstandingTurns !== 0 || (pool.protectedTurns ?? 0) > 0) return null;
+      if (pool.outstandingTurns !== 0 || pool.protectedTurns !== 0) return null;
     }
     return weekly;
   }
@@ -338,11 +344,8 @@ export function chooseAutoQuotaRoute(
   if (tierDistance) {
     routes = minimum(routes, tierDistance);
   }
-  if (workflowFailure !== "accepted_workflow") {
-    for (const candidate of routes) {
-      if (!workflowFailure || !candidate.budgets)
-        expiry.set(candidate, usefulAutoQuotaReset(candidate, time));
-    }
+  if (!workflowFailure) {
+    for (const route of routes) expiry.set(route, usefulAutoQuotaReset(route, time));
     narrow(
       minimum(routes, (r) => expiry.get(r) ?? Infinity),
       "upcoming_reset",

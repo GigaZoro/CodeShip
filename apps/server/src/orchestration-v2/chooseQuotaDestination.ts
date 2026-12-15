@@ -363,6 +363,15 @@ function protectQuotaCandidates(
   plans: readonly QuotaWorkflow[],
   claim?: WorkflowQuotaClaim,
 ) {
+  // The hypothetical provider exchange cannot reserve a turn when no route
+  // has a price. Always evaluate real workflows, even with no cost history.
+  if (
+    !plans.length &&
+    !claim &&
+    candidates.every((c) => !c.budgets) &&
+    future.every((r) => !r.meters)
+  )
+    return candidates;
   const charges = candidates.map((c) => chargeRoute(projectId, c));
   const pressure = autoWorkflowPressure(
     charges,
@@ -805,9 +814,19 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       const calibration = estimateAutoQuotaConsumption(series, intervals, since, now);
       const refill = observedAutoQuotaRefill(series, intervals, since, now);
       const measuredAt = Date.parse(window.observedAt ?? "");
+      // Streams update inside turns. Neither an expired meter nor a completed
+      // turn that saw a reading keeps an unpriced weekly balance pending.
+      const streamed = provider.usageLimits?.streamOnly && route.expiringPlanResetMs !== undefined;
       const outstanding = new Set(
         relevant.flatMap((run) => {
           if (run.native_id !== null) {
+            if (
+              streamed &&
+              run.native_end &&
+              (window.timeToResetMs === 0 ||
+                (!calibration && run.native_start && Date.parse(run.native_start) < measuredAt))
+            )
+              return [];
             return run.native_end === null ||
               Date.parse(run.native_end) + (calibration?.chargeDelayMs ?? 0) > measuredAt
               ? [run.native_id]
