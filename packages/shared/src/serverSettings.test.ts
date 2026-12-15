@@ -1327,6 +1327,14 @@ describe("quotaAwareAutoTierDistance", () => {
     ).toBeNull();
   });
 
+  it.each([
+    { slug: "google/gemini-pro-orchestrator-argon", nativeModelFamily: "gemini-4-argon" },
+    { slug: "Gemini Pro Orchestrator" },
+    { slug: "gemini-pro orchestrator" },
+  ])("gives no tier to an orchestrator named by either identity: $slug", (model) => {
+    expect(quotaAwareAutoModelTier(model)).toBeNull();
+  });
+
   it("ranks no model without a requested tier, and still applies the floor", () => {
     for (const constraints of [undefined, {}]) {
       expect(quotaAwareAutoTierDistance(custom!, constraints)).toBe(0);
@@ -1483,7 +1491,7 @@ describe("quotaAwareAutoProfiles", () => {
 
   it("never offers an orchestrator model as an Antigravity profile or tier alternative", () => {
     const thinking = [select("thinking_level", ["xhigh"])];
-    const destination = account(
+    const listed = account(
       "antigravity",
       [
         "gemini-4.1-neon-orchestrator",
@@ -1493,6 +1501,16 @@ describe("quotaAwareAutoProfiles", () => {
         "gemini-4-carbon",
       ].map((slug) => model(slug, thinking)),
     );
+    const destination = {
+      ...listed,
+      models: [
+        ...listed.models,
+        {
+          ...model("google/gemini-pro-orchestrator-argon", thinking),
+          nativeModelFamily: "gemini-4-argon",
+        },
+      ],
+    };
 
     expect(
       resolveQuotaAwareAutoProfiles(destination, () => true, [], true).map((p) => p.model),

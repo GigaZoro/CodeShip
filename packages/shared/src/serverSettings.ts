@@ -312,12 +312,22 @@ const QUOTA_AUTO_TIERS: ReadonlyArray<readonly [AutoCapabilityTier, RegExp]> = [
   ["deep", /^(?:gpt-.*codex|gemini-.*(?:argon|pro))\b/i],
 ];
 
-// Antigravity's orchestrator models run several agents per turn, at many times one model's quota.
-const isMetaOrchestrator = (model: AutoProfileModel) =>
-  /(?:^|-)orchestrator(?:-|$)/i.test(model.nativeModelFamily ?? model.slug);
+const ORCHESTRATOR_NAME = /(?:^|[^a-z0-9])orchestrator(?:[^a-z0-9]|$)/i;
+
+/**
+ * Antigravity's orchestrator models run several agents per turn, at many times one model's quota,
+ * so Auto never picks one. Either identity can name it: a provider family can hide its slug.
+ */
+export const isMetaOrchestratorModel = (
+  model: Pick<AutoProfileModel, "slug" | "nativeModelFamily">,
+): boolean =>
+  [model.slug, model.nativeModelFamily].some(
+    (identity) =>
+      typeof identity === "string" && ORCHESTRATOR_NAME.test(identity.split("/").at(-1)!),
+  );
 
 export function quotaAwareAutoModelTier(model: AutoProfileModel): AutoCapabilityTier | null {
-  if (model.isCustom || isMetaOrchestrator(model)) return null;
+  if (model.isCustom || isMetaOrchestratorModel(model)) return null;
   const slug = (model.nativeModelFamily ?? model.slug).split("/").at(-1)!;
   const family = (antigravityModelFamily(slug) ?? slug).replace(/^openai\./i, "");
   if (CLAUDE_OPUS_FAMILY.test(family)) return "frontier";
@@ -378,7 +388,9 @@ function fallbackAutoProfiles(
   return account.models
     .filter(
       (m) =>
-        !isMetaOrchestrator(m) && acceptsModel(m.slug) && supportsNativeAutoOptions(m, required),
+        !isMetaOrchestratorModel(m) &&
+        acceptsModel(m.slug) &&
+        supportsNativeAutoOptions(m, required),
     )
     .sort((a, b) => preference(a) - preference(b))
     .map((m) => {
@@ -411,7 +423,7 @@ function nativeAutoProfile(
   const requested = required.find((o) => profile.optionIds.includes(o.id));
   if (requested !== undefined && typeof requested.value !== "string") return null;
   const eligible = account.models.flatMap((model) => {
-    if (model.isCustom || isMetaOrchestrator(model) || !acceptsModel(model.slug)) return [];
+    if (model.isCustom || isMetaOrchestratorModel(model) || !acceptsModel(model.slug)) return [];
     const identity =
       account.driver === "antigravity"
         ? (antigravityModelFamily(model.slug) ?? model.nativeModelFamily)
