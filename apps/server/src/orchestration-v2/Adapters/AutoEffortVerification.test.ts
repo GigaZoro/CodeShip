@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  AUTHENTICATION_FAILED_FAILURE_CODE,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2AppThread,
 } from "@t3tools/contracts/orchestrationV2";
@@ -32,9 +33,11 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -43,6 +46,7 @@ import { verifyClaudeModelSelection } from "../../claudeModelOptions.ts";
 import { mapCodexModelCapabilities } from "../../provider/CodexProvider.ts";
 import { buildCodexTurnStartParams, verifyCodexModelSelection } from "./CodexAdapterV2.ts";
 
+const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
 const NEON_DRIVER = ProviderDriverKind.make("antigravity");
 const CUSTOM_DRIVER = ProviderDriverKind.make("custom-acp");
 
@@ -944,16 +948,29 @@ describe("AB#7416 pre-send model and effort verification", () => {
       { slug: "my-codex", name: "my-codex", isCustom: true, capabilities: null },
     ];
     const probe = (
-      answer: { readonly models: ReadonlyArray<ServerProviderModel> } | undefined,
+      answer:
+        | { readonly models: ReadonlyArray<ServerProviderModel>; readonly staleCatalog?: boolean }
+        | undefined,
       status: "authenticated" | "unauthenticated" | "unknown" = "authenticated",
     ) => {
       const calls = { count: 0 };
       const rediscover = Effect.sync(() => {
         calls.count += 1;
-        return answer === undefined ? undefined : { auth: { status }, models: answer.models };
+        return answer === undefined ? undefined : { auth: { status }, ...answer };
       });
       return { calls, rediscover };
     };
+    const verify = (
+      modelSelection: ModelSelection,
+      publishedModels: ReadonlyArray<ServerProviderModel>,
+      rediscover?: ReturnType<typeof probe>["rediscover"],
+    ) =>
+      verifyCodexModelSelection({
+        modelSelection,
+        publishedModels,
+        providerSessionId: ProviderSessionId.make("codex-session-1"),
+        ...(rediscover === undefined ? {} : { rediscover }),
+      });
     const refusal = (exit: Exit.Exit<unknown, unknown>) => {
       if (!Exit.isFailure(exit))
         throw new Error("expected the effort to be refused before sending");
@@ -981,13 +998,22 @@ describe("AB#7416 pre-send model and effort verification", () => {
         fresh: undefined,
         probes: 0,
       },
+      {
+        case: "a custom model that copied another model's efforts",
+        published: [
+          discovered("gpt-6-luna", ["low"]),
+          { ...discovered("gpt-6-luna", ["low"]), slug: ASTRA, name: ASTRA, isCustom: true },
+        ],
+        fresh: undefined,
+        probes: 0,
+      },
     ])(
       "accepts an advertised effort from $case and keeps it exactly",
       ({ published, fresh, probes }) =>
         Effect.gen(function* () {
           const { calls, rediscover } = probe(fresh === undefined ? undefined : { models: fresh });
           const selection = select(ASTRA, "persistent");
-          const models = yield* verifyCodexModelSelection(selection, published, rediscover);
+          const models = yield* verify(selection, published, rediscover);
           assert.equal(calls.count, probes);
           assert.strictEqual(models, fresh ?? published);
           const params = yield* buildCodexTurnStartParams({
@@ -1007,10 +1033,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
     it.effect("accepts an effort a fresh catalog advertises for a future tier", () =>
       Effect.gen(function* () {
         const models = [discovered("gpt-6.2-sol", ["low", "ultra", "super-high"])];
-        assert.strictEqual(
-          yield* verifyCodexModelSelection(select("gpt-6.2-sol", "super-high"), models),
-          models,
-        );
+        assert.strictEqual(yield* verify(select("gpt-6.2-sol", "super-high"), models), models);
       }),
     );
 
@@ -1021,9 +1044,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
     ])("refuses $case only after a fresh catalog confirms it", ({ model, effort }) =>
       Effect.gen(function* () {
         const { calls, rediscover } = probe({ models: withPersistent });
-        const failure = refusal(
-          yield* Effect.exit(verifyCodexModelSelection(select(model, effort), [], rediscover)),
-        );
+        const failure = refusal(yield* Effect.exit(verify(select(model, effort), [], rediscover)));
         assert.equal(calls.count, 1);
         assert.equal(failure.code, OPTION_NOT_SUPPORTED_FAILURE_CODE);
         assert.strictEqual(failure.catalogAdvertised, false);
@@ -1033,9 +1054,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
 
     it.effect("refuses from published models when no probe is configured", () =>
       Effect.gen(function* () {
-        const exit = yield* Effect.exit(
-          verifyCodexModelSelection(select("gpt-6-luna", "ultra"), withPersistent),
-        );
+        const exit = yield* Effect.exit(verify(select("gpt-6-luna", "ultra"), withPersistent));
         if (!Exit.isFailure(exit)) throw new Error("expected the effort to be refused");
         assert.isTrue(isConfirmedPreSendOptionOrModelRejection(exit.cause));
         assert.strictEqual(makeProviderFailure({ cause: exit.cause }).catalogAdvertised, false);
@@ -1045,16 +1064,22 @@ describe("AB#7416 pre-send model and effort verification", () => {
     it.effect.each([
       { case: "a probe that failed or timed out", fresh: undefined, status: "authenticated" },
       { case: "a probe that still lists nothing", fresh: [], status: "unknown" },
-    ] as const)("leaves the prompt unsent for a retry after $case", ({ fresh, status }) =>
+      {
+        case: "a probe that listed Codex's saved catalog",
+        fresh: withoutPersistent,
+        status: "authenticated",
+        staleCatalog: true,
+      },
+    ] as const)("leaves the prompt unsent for a retry after $case", (row) =>
       Effect.gen(function* () {
         const { calls, rediscover } = probe(
-          fresh === undefined ? undefined : { models: fresh },
-          status,
+          row.fresh === undefined
+            ? undefined
+            : { models: row.fresh, ...("staleCatalog" in row ? { staleCatalog: true } : {}) },
+          row.status,
         );
         const failure = refusal(
-          yield* Effect.exit(
-            verifyCodexModelSelection(select(ASTRA, "persistent"), [], rediscover),
-          ),
+          yield* Effect.exit(verify(select(ASTRA, "persistent"), [], rediscover)),
         );
         assert.equal(calls.count, 1);
         assert.equal(failure.code, ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
@@ -1067,21 +1092,23 @@ describe("AB#7416 pre-send model and effort verification", () => {
       Effect.gen(function* () {
         const { rediscover } = probe(undefined);
         const failure = refusal(
-          yield* Effect.exit(
-            verifyCodexModelSelection(select(ASTRA, "persistent"), withoutPersistent, rediscover),
-          ),
+          yield* Effect.exit(verify(select(ASTRA, "persistent"), withoutPersistent, rediscover)),
         );
         assert.equal(failure.code, ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
         assert.isTrue(failure.retryable);
       }),
     );
 
-    it.effect("leaves a signed-out account to its sign-in check", () =>
+    it.effect("stops a signed-out account before sending, as a sign-in failure", () =>
       Effect.gen(function* () {
         const { calls, rediscover } = probe({ models: [] }, "unauthenticated");
-        assert.deepEqual(
-          yield* verifyCodexModelSelection(select(ASTRA, "persistent"), [], rediscover),
-          [],
+        const exit = yield* Effect.exit(verify(select(ASTRA, "persistent"), [], rediscover));
+        if (!Exit.isFailure(exit)) throw new Error("expected the signed-out start to stop");
+        const error = Cause.squash(exit.cause);
+        assert.isTrue(isOpenSessionError(error) && error.requiresSignIn === true);
+        assert.equal(
+          makeProviderFailure({ cause: error }).code,
+          AUTHENTICATION_FAILED_FAILURE_CODE,
         );
         assert.equal(calls.count, 1);
       }),
@@ -1090,7 +1117,7 @@ describe("AB#7416 pre-send model and effort verification", () => {
     it.effect("checks nothing when no effort is requested", () =>
       Effect.gen(function* () {
         const { calls, rediscover } = probe({ models: withPersistent });
-        assert.deepEqual(yield* verifyCodexModelSelection(select(ASTRA), [], rediscover), []);
+        assert.deepEqual(yield* verify(select(ASTRA), [], rediscover), []);
         assert.equal(calls.count, 0);
       }),
     );

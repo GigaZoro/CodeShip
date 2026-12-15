@@ -35,6 +35,7 @@ import { makeCodexShellEnvironment } from "../codexShellEnvironment.ts";
 import {
   makeCodexSetSkillEnabled,
   checkCodexProviderStatus,
+  makeCodexCatalogProbe,
   codexWorkspaceFunding,
   CODEX_NOT_FOUND_MESSAGE,
   makeUnavailableCodexProvider,
@@ -349,6 +350,7 @@ export const CodexDriver: ProviderDriver<
         Effect.map((capabilities) => withCodexNativeLatestVersion(capabilities, httpClient)),
       );
 
+    const catalogProbe = yield* makeCodexCatalogProbe();
     const orchestrationAdapter = yield* createCodexAdapterV2(
       {
         instanceId,
@@ -371,7 +373,7 @@ export const CodexDriver: ProviderDriver<
         models: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((value) => value.models),
         ),
-        rediscoverModels: Effect.suspend(() => snapshot.refresh),
+        rediscoverModels: catalogProbe.rediscover(Effect.suspend(() => snapshot.refresh)),
         compatibility: installation.compatibility,
         resolveBinaryPath: acquireBinaryPath,
       },
@@ -404,12 +406,12 @@ export const CodexDriver: ProviderDriver<
                   onSuccess: (binaryPath) =>
                     checkCodexProviderStatus(
                       { ...effectiveConfig, binaryPath },
-                      undefined,
+                      catalogProbe.probe,
                       processEnv,
                     ),
                 }),
               )
-            : checkCodexProviderStatus(effectiveConfig, undefined, processEnv),
+            : checkCodexProviderStatus(effectiveConfig, catalogProbe.probe, processEnv),
           currentCatalog,
           (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
           { concurrent: true },

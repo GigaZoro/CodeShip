@@ -5,6 +5,10 @@ import * as Deferred from "effect/Deferred";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -12,6 +16,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
+import type * as CodexClient from "effect-codex-app-server/client";
 import { V2GetAccountResponse } from "effect-codex-app-server/schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -20,8 +25,12 @@ import {
   checkCodexProviderStatus,
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
+  makeCodexCatalogProbe,
   makeCodexSkillsProbe,
+  makeUnavailableCodexProvider,
   mapCodexModelCapabilities,
+  requestCodexChatGptModels,
+  type CodexAppServerProviderSnapshot,
 } from "./CodexProvider.ts";
 
 function makeFakeCodexAppServers() {
@@ -379,3 +388,74 @@ it("reports native quota only for an OpenAI login on a native route", () => {
   assert.strictEqual(codexCustomEndpoint({ openai_base_url: "https://chatgpt.com/x" }), undefined);
   assert.strictEqual(codexCustomEndpoint({}), undefined);
 });
+
+const probedSnapshot = (
+  listing: Pick<CodexAppServerProviderSnapshot, "models" | "modelsCached">,
+): CodexAppServerProviderSnapshot => ({
+  account: decodeAccount({ account: { type: "gcp" }, requiresOpenaiAuth: false }),
+  version: "0.172.0",
+  skills: [],
+  ...listing,
+});
+
+it.effect.each([
+  { listing: "Codex's live catalog", snapshot: probedSnapshot({ models: [] }), stale: false },
+  {
+    listing: "the catalog Codex saved earlier",
+    snapshot: probedSnapshot({ models: [], modelsCached: true }),
+    stale: true,
+  },
+  { listing: "no catalog", snapshot: probedSnapshot({ models: undefined }), stale: true },
+])("marks a rediscovery that probed $listing as stale: $stale", ({ snapshot, stale }) =>
+  Effect.gen(function* () {
+    const catalog = yield* makeCodexCatalogProbe(() => Effect.succeed(snapshot));
+    const fresh = yield* catalog.rediscover(
+      checkCodexProviderStatus(decodeSettings({}), catalog.probe, {}),
+    );
+    assert.strictEqual(fresh.staleCatalog, stale);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("marks a rediscovery stale when its refresh never reached a probe", () =>
+  Effect.gen(function* () {
+    const settings = decodeSettings({});
+    const catalog = yield* makeCodexCatalogProbe(() =>
+      Effect.succeed(probedSnapshot({ models: [] })),
+    );
+    yield* checkCodexProviderStatus(settings, catalog.probe, {});
+    const fresh = yield* catalog.rediscover(makeUnavailableCodexProvider(settings, null));
+    assert.isTrue(fresh.staleCatalog);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  { refresh: "lands", fetchedAt: "1970-01-01T00:00:00.000Z", cached: false, listings: 2 },
+  { refresh: "does not land", fetchedAt: "1969-12-31T23:59:59.000Z", cached: true, listings: 1 },
+])(
+  "reports the ChatGPT catalog as Codex's saved one when its online refresh $refresh",
+  ({ fetchedAt, cached, listings }) =>
+    Effect.gen(function* () {
+      let requests = 0;
+      const client = {
+        request: () => Effect.sync(() => (requests++, { data: [], nextCursor: null })),
+      } as unknown as CodexClient.CodexAppServerClient["Service"];
+      const listing = yield* requestCodexChatGptModels({
+        client,
+        codexHome: "/codex-home",
+        spawnedAtMs: 0,
+        deadlineMs: 60_000,
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("3 seconds");
+      const result = yield* Fiber.join(listing);
+      assert.deepEqual({ cached: result?.cached, requests }, { cached, requests: listings });
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          FileSystem.layerNoop({
+            readFileString: () => Effect.succeed(JSON.stringify({ fetched_at: fetchedAt })),
+          }),
+          Path.layer,
+        ),
+      ),
+    ),
+);

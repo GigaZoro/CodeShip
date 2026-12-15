@@ -28,6 +28,7 @@ import {
   CODEX_MANAGED_UPDATE_REQUIRED_MESSAGE,
   checkCodexProviderStatus,
   codexPlanFunding,
+  makeCodexCatalogProbe,
   makePendingCodexProvider,
   probeCodexSkillsForCwd,
   readCodexStoredChatGptLogin,
@@ -158,6 +159,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
       }),
     ),
   );
+  const catalogProbe = yield* makeCodexCatalogProbe();
   const check = Effect.gen(function* () {
     const base = yield* pending;
     if (!enabled) return base;
@@ -227,7 +229,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         Effect.gen(function* () {
           const draft = yield* checkCodexProviderStatus(
             effective.config,
-            undefined,
+            catalogProbe.probe,
             effective.environment,
             managedAuth,
           );
@@ -488,7 +490,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
       ),
     ),
     models,
-    rediscoverModels: snapshot.refresh,
+    rediscoverModels: catalogProbe.rediscover(snapshot.refresh),
     resolveRuntime: runtime.resolve,
     // Reading now also shows the stop on the Limits bar.
     chatGptSharingLimitReading: snapshot.refresh.pipe(

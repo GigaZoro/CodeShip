@@ -2533,7 +2533,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   // AB#12351: a resumed delegated run asked for an advertised effort before the catalog loaded.
-  it.effect.each<{ case: string; outcome: string; fresh: ReadonlyArray<string> | undefined }>([
+  it.effect.each<{
+    case: string;
+    outcome: string;
+    fresh: ReadonlyArray<string> | undefined;
+    signedOut?: true;
+  }>([
     {
       case: "a catalog that loads after the session opened",
       outcome: "sends the turn once",
@@ -2549,7 +2554,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       outcome: "holds the prompt for a retry",
       fresh: undefined,
     },
-  ])("probes once for a persistent-effort turn and $outcome on $case", ({ fresh }) =>
+    {
+      case: "an account the probe finds signed out",
+      outcome: "asks for a sign-in before sending",
+      fresh: [],
+      signedOut: true,
+    },
+  ])("probes once for a persistent-effort turn and $outcome on $case", ({ fresh, signedOut }) =>
     Effect.gen(function* () {
       const nativeThreadId = "thread-late-catalog";
       const prompt = "Resume the delegated task.";
@@ -2601,8 +2612,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               fresh === undefined
                 ? Effect.never
                 : Effect.succeed({
-                    auth: { status: "authenticated" as const },
-                    models: effortCatalog(fresh),
+                    auth: {
+                      status: signedOut ? ("unauthenticated" as const) : ("authenticated" as const),
+                    },
+                    models: signedOut ? [] : effortCatalog(fresh),
                   }),
             ),
           ),
@@ -2637,21 +2650,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       }
       assert.notInclude(methods, "turn/start");
       if (!Exit.isFailure(exit)) return yield* Effect.die("expected the turn to stay unsent");
-      // The turn-start service looks through the cause chain for a start refused before the prompt.
-      const causes: Array<unknown> = [];
-      for (
-        let cause: unknown = Cause.squash(exit.cause);
-        Predicate.isObject(cause) && !causes.includes(cause);
-        cause = Predicate.hasProperty(cause, "cause") ? cause.cause : undefined
-      )
-        causes.push(cause);
-      assert.isTrue(
-        causes.some(
-          (cause) => ProviderAdapter.isTurnStartError(cause) && cause.beforePrompt === true,
-        ),
-      );
+      // Auto reroutes only a start whose own error says the prompt was never sent.
+      const error = Cause.squash(exit.cause);
+      assert.isTrue(ProviderAdapter.isTurnStartError(error) && error.beforePrompt === true);
       const failure = makeProviderFailure({ cause: exit.cause });
-      if (fresh === undefined) {
+      if (signedOut) {
+        assert.equal(failure.code, AUTHENTICATION_FAILED_FAILURE_CODE);
+      } else if (fresh === undefined) {
         assert.equal(failure.code, ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
         assert.isTrue(failure.retryable);
       } else {
@@ -17144,4 +17149,160 @@ describe("CodexAdapterV2 item ordinals after a takeover", () => {
       [["0", pending]],
     );
   });
+});
+
+// AB#12351: the effort check at session open, before any Codex process starts.
+describe("CodexAdapterV2 effort check at session open", () => {
+  const persistentCatalog: ReadonlyArray<ServerProviderModel> = [
+    {
+      slug: CODEX_TEST_MODEL_SELECTION.model,
+      name: CODEX_TEST_MODEL_SELECTION.model,
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "reasoningEffort",
+            label: "Reasoning",
+            type: "select",
+            options: [{ id: "persistent", label: "persistent" }],
+          },
+        ],
+      },
+    },
+  ];
+  const persistent = {
+    ...CODEX_TEST_MODEL_SELECTION,
+    options: [{ id: "reasoningEffort", value: "persistent" }],
+  };
+  const notStarted = "codex process not started in this test";
+  const makeAdapter = (
+    hooks: Pick<
+      CodexAdapterV2.CodexAdapterV2Options,
+      "models" | "rediscoverModels" | "bindUsageLimits"
+    >,
+  ) =>
+    Effect.gen(function* () {
+      const opens = { count: 0 };
+      const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CODEX_SETTINGS,
+        environment: {},
+        ...hooks,
+        clientFactory: {
+          open: (openInput) =>
+            Effect.sync(() => opens.count++).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new ProviderAdapter.ProviderAdapterOpenSessionError({
+                    driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+                    providerSessionId: openInput.providerSessionId,
+                    cause: notStarted,
+                  }),
+                ),
+              ),
+            ),
+        },
+        digest: yield* Digest.Digest,
+        fileSystem: yield* FileSystem.FileSystem,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig("effort-at-open").pipe(
+          Effect.orDie,
+        ),
+      });
+      const open = (session: string, options: { readonly adoptRunningProcess?: true } = {}) =>
+        adapter
+          .openSession({
+            threadId: ThreadId.make(`thread-${session}`),
+            providerSessionId: ProviderSessionId.make(`provider-session-${session}`),
+            modelSelection: persistent,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            ...options,
+          })
+          .pipe(Effect.scoped, Effect.flip);
+      return { open, opens };
+    });
+  const services = Layer.mergeAll(
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    NodeServices.layer,
+    NodeCrypto.layer,
+  );
+
+  it.effect("leaves the effort of a taken-over process unchecked", () =>
+    Effect.gen(function* () {
+      let probes = 0;
+      const { open, opens } = yield* makeAdapter({
+        models: Effect.succeed([]),
+        rediscoverModels: Effect.sync(() => probes++).pipe(
+          Effect.as({ auth: { status: "authenticated" as const }, models: [] }),
+        ),
+      });
+      const error = yield* open("adopted", { adoptRunningProcess: true });
+      assert.equal(probes, 0);
+      assert.equal(opens.count, 1);
+      assert.strictEqual(error.cause, notStarted);
+    }).pipe(Effect.provide(services)),
+  );
+
+  it.effect("binds usage limits only after the probe confirmed the account", () =>
+    Effect.gen(function* () {
+      const steps: Array<string> = [];
+      const { open } = yield* makeAdapter({
+        models: Effect.succeed([]),
+        rediscoverModels: Effect.sync(() => steps.push("probe")).pipe(
+          Effect.as({ auth: { status: "authenticated" as const }, models: persistentCatalog }),
+        ),
+        bindUsageLimits: Effect.sync(() => steps.push("bind")).pipe(Effect.as(() => Effect.void)),
+      });
+      yield* open("bind-order");
+      assert.deepEqual(steps, ["probe", "bind"]);
+    }).pipe(Effect.provide(services)),
+  );
+
+  it.effect("asks for a sign-in before starting Codex when the probe finds it signed out", () =>
+    Effect.gen(function* () {
+      const { open, opens } = yield* makeAdapter({
+        models: Effect.succeed([]),
+        rediscoverModels: Effect.succeed({
+          auth: { status: "unauthenticated" as const },
+          models: [],
+        }),
+      });
+      const error = yield* open("signed-out");
+      assert.equal(opens.count, 0);
+      if (!isOpenSessionError(error)) {
+        throw new Error("expected the signed-out open to fail as an open-session error");
+      }
+      assert.isTrue(error.requiresSignIn);
+      assert.equal(error.failure?.code, AUTHENTICATION_FAILED_FAILURE_CODE);
+    }).pipe(Effect.provide(services)),
+  );
+
+  it.effect("shares one probe between sessions that open while it runs", () =>
+    Effect.gen(function* () {
+      let probes = 0;
+      let reads = 0;
+      const bothRead = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const { open, opens } = yield* makeAdapter({
+        models: Effect.suspend(() =>
+          ++reads === 2
+            ? Deferred.succeed(bothRead, undefined).pipe(Effect.as([]))
+            : Effect.succeed([]),
+        ),
+        rediscoverModels: Effect.sync(() => probes++).pipe(
+          Effect.andThen(Deferred.await(answer)),
+          Effect.as({ auth: { status: "authenticated" as const }, models: persistentCatalog }),
+        ),
+      });
+      const first = yield* open("shared-a").pipe(Effect.forkChild({ startImmediately: true }));
+      const second = yield* open("shared-b").pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(bothRead);
+      yield* Deferred.succeed(answer, undefined);
+      yield* Fiber.join(first);
+      yield* Fiber.join(second);
+      assert.equal(probes, 1);
+      assert.equal(opens.count, 2);
+    }).pipe(Effect.provide(services)),
+  );
 });

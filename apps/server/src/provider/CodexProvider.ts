@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as RcMap from "effect/RcMap";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
@@ -193,6 +194,8 @@ export interface CodexAppServerProviderSnapshot {
   readonly rateLimits?: CodexRateLimitsProbe;
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
+  /** Codex listed the catalog it saved earlier, because its online refresh did not land in time. */
+  readonly modelsCached?: boolean;
   readonly serviceTier?: string | undefined;
   /** Undefined when `config/read` failed, so T3 cannot know Codex's default program. */
   readonly daybreakEnabled?: boolean | undefined;
@@ -679,7 +682,7 @@ const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
  * Ultrafast. App-server refreshes the catalog online at startup, so wait until
  * a write newer than this process's spawn lands, then list again.
  */
-const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(function* (input: {
+export const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(function* (input: {
   readonly client: CodexClient.CodexAppServerClient["Service"];
   readonly codexHome: string;
   readonly spawnedAtMs: number;
@@ -704,12 +707,13 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
     yield* Effect.logWarning(
       "Codex did not refresh its model catalog in time; using the cached catalog.",
     );
-    return models;
+    return { models, cached: true };
   }
-  return (
-    (yield* withCodexDiscoveryDeadline(requestAllCodexModels(input.client), input.deadlineMs)) ??
-    models
+  const relisted = yield* withCodexDiscoveryDeadline(
+    requestAllCodexModels(input.client),
+    input.deadlineMs,
   );
+  return relisted === undefined ? { models, cached: true } : { models: relisted, cached: false };
 });
 
 /** Set originator at spawn; the pre-initialize refresh otherwise overwrites shared cache with plain-CLI models. */
@@ -897,7 +901,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
 
   // Optional discovery must finish before the outer timeout can discard the account result.
   const deadlineMs = spawnedAtMs + input.probeTimeoutMs - CODEX_DISCOVERY_MARGIN_MS;
-  const [skillsResponse, models, { config, nativeUsage, rateLimits }] = yield* Effect.all(
+  const [skillsResponse, listing, { config, nativeUsage, rateLimits }] = yield* Effect.all(
     [
       withCodexDiscoveryDeadline(client.request("skills/list", { cwds: [input.cwd] }), deadlineMs),
       accountResponse.account?.type === "chatgpt"
@@ -907,7 +911,9 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
             spawnedAtMs,
             deadlineMs,
           })
-        : withCodexDiscoveryDeadline(requestAllCodexModels(client), deadlineMs),
+        : withCodexDiscoveryDeadline(requestAllCodexModels(client), deadlineMs).pipe(
+            Effect.map((models) => (models === undefined ? undefined : { models, cached: false })),
+          ),
       // The shared catalog must exclude config from the server's launch project.
       withCodexDiscoveryDeadline(
         client.request("config/read", { includeLayers: false }),
@@ -955,7 +961,8 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     nativeUsage,
     ...(rateLimits ? { rateLimits } : {}),
     version,
-    models,
+    models: listing?.models,
+    ...(listing?.cached === true ? { modelsCached: true } : {}),
     serviceTier: config?.service_tier ?? undefined,
     daybreakEnabled: config === undefined ? undefined : cyberAccess?.daybreak === true,
     // An unread config cannot rule out an API key with the programs turned off.
@@ -967,6 +974,54 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     skills: skillsResponse ? parseCodexSkillsListResponse(skillsResponse, input.cwd) : [],
     ...(storedLogin ? { storedLogin } : {}),
   } satisfies CodexAppServerProviderSnapshot;
+});
+
+/** Reads the account, models and skills from a Codex app server. */
+export type CodexAppServerProbe = (input: {
+  readonly probeTimeoutMs: number;
+  readonly binaryPath: string;
+  readonly homePath?: string;
+  readonly launchArgs?: string;
+  readonly cwd: string;
+  readonly environment?: NodeJS.ProcessEnv;
+  readonly homeLoginUsage?: boolean;
+}) => Effect.Effect<
+  CodexAppServerProviderSnapshot,
+  CodexErrors.CodexAppServerError,
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path | Scope.Scope
+>;
+
+/**
+ * Tracks whether the latest probe listed Codex's live catalog. A rediscovery that lacks one
+ * (Codex's saved catalog, or no listing) is marked stale, since it can predate an effort.
+ */
+export const makeCodexCatalogProbe = Effect.fn("makeCodexCatalogProbe")(function* (
+  probe: CodexAppServerProbe = probeCodexAppServerProvider,
+) {
+  const listedLive = yield* Ref.make(false);
+  const trackedProbe: CodexAppServerProbe = (input) =>
+    Ref.set(listedLive, false).pipe(
+      Effect.andThen(probe(input)),
+      Effect.tap((snapshot) =>
+        Ref.set(listedLive, snapshot.models !== undefined && snapshot.modelsCached !== true),
+      ),
+    );
+  return {
+    probe: trackedProbe,
+    rediscover: <E, R>(refresh: Effect.Effect<Pick<ServerProvider, "auth" | "models">, E, R>) =>
+      Ref.set(listedLive, false).pipe(
+        Effect.andThen(refresh),
+        Effect.flatMap((provider) =>
+          Ref.get(listedLive).pipe(
+            Effect.map((live) => ({
+              auth: provider.auth,
+              models: provider.models,
+              staleCatalog: !live,
+            })),
+          ),
+        ),
+      ),
+  };
 });
 
 /** Runs the Codex CLI against an instance's home, for what the app server has no method for. */
@@ -1286,19 +1341,7 @@ function accountProbeStatus(
 
 export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(function* (
   codexSettings: CodexSettings,
-  probe: (input: {
-    readonly probeTimeoutMs: number;
-    readonly binaryPath: string;
-    readonly homePath?: string;
-    readonly launchArgs?: string;
-    readonly cwd: string;
-    readonly environment?: NodeJS.ProcessEnv;
-    readonly homeLoginUsage?: boolean;
-  }) => Effect.Effect<
-    CodexAppServerProviderSnapshot,
-    CodexErrors.CodexAppServerError,
-    ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path | Scope.Scope
-  > = probeCodexAppServerProvider,
+  probe: CodexAppServerProbe = probeCodexAppServerProvider,
   environment?: NodeJS.ProcessEnv,
   managedAuth?: ServerProvider["auth"],
 ): Effect.fn.Return<

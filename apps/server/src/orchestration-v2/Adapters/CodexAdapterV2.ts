@@ -1059,8 +1059,10 @@ const decodeTurnReasoningEffort = Schema.decodeUnknownEffect(
 
 function advertisedCodexReasoningEfforts(
   model: string,
-  discoveredModels: ReadonlyArray<ServerProviderModel>,
+  models: ReadonlyArray<ServerProviderModel>,
 ): ReadonlyArray<string> | undefined {
+  // A custom model copies another model's capabilities, so only discovered models are evidence.
+  const discoveredModels = models.filter((candidate) => !candidate.isCustom);
   const resolvedSlug = resolveSelectableModel(CODEX_PROVIDER, model, discoveredModels);
   const matched =
     (resolvedSlug !== null
@@ -1110,31 +1112,42 @@ function codexEffortEvidence(
 // A probe can queue behind one already running, and each includes a 20 s sign-in check.
 const CODEX_MODEL_REDISCOVERY_TIMEOUT = "60 seconds";
 
-/** Probes the account again; undefined when the probe failed or timed out. */
-export type CodexModelRediscovery = Effect.Effect<
-  Pick<ServerProvider, "auth" | "models"> | undefined
->;
+/** The account probed again. `staleCatalog`: the models are not a live listing from this probe. */
+export type CodexModelRediscovery = Pick<ServerProvider, "auth" | "models"> & {
+  readonly staleCatalog?: boolean;
+};
 
 /**
  * A catalog still loading, or listed before an update, must not refuse an effort the account
- * offers: only a fresh listing refuses, and with none the prompt stays unsent for a retry.
+ * offers: only a live listing refuses, and with none the prompt stays unsent for a retry.
  */
 export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexModelSelection")(
-  function* (
-    modelSelection: ModelSelection,
-    publishedModels: ReadonlyArray<ServerProviderModel>,
-    rediscover?: CodexModelRediscovery,
-  ) {
+  function* (input: {
+    readonly modelSelection: ModelSelection;
+    readonly publishedModels: ReadonlyArray<ServerProviderModel>;
+    readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+    /** Undefined when the probe failed or timed out. */
+    readonly rediscover?: Effect.Effect<CodexModelRediscovery | undefined>;
+  }) {
+    const { modelSelection, publishedModels, rediscover } = input;
     const effort = explicitCodexReasoningEffort(modelSelection);
     if (effort === undefined) return publishedModels;
     let models = publishedModels;
     let evidence = codexEffortEvidence(modelSelection.model, effort, models);
     if ((evidence === "refused" || evidence === "unavailable") && rediscover !== undefined) {
       const fresh = yield* rediscover;
-      // Signed out, Codex lists no models, and its own sign-in check stops the run before a prompt.
-      if (fresh?.auth.status === "unauthenticated") return publishedModels;
+      if (fresh?.auth.status === "unauthenticated") {
+        return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+          driver: CODEX_PROVIDER,
+          providerSessionId: input.providerSessionId,
+          failure: codexSignedOutFailure(),
+          requiresSignIn: true,
+        });
+      }
       models = fresh?.models ?? [];
       evidence = codexEffortEvidence(modelSelection.model, effort, models);
+      // A catalog Codex did not list live can predate the effort, so it cannot refuse one.
+      if (evidence === "refused" && fresh?.staleCatalog === true) evidence = "unavailable";
     }
     switch (evidence) {
       case "advertised":
@@ -2646,7 +2659,7 @@ export interface CodexAdapterV2Options {
   /** The provider's published models, read per session and turn for capability checks and catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   /** Probes the account again when its published models cannot confirm a requested effort. */
-  readonly rediscoverModels?: Effect.Effect<Pick<ServerProvider, "auth" | "models">>;
+  readonly rediscoverModels?: Effect.Effect<CodexModelRediscovery>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
   /** The program a session starts when no runtime is resolved; absent, `settings.binaryPath`. */
   readonly resolveBinaryPath?: Effect.Effect<string, ProviderSetupError, Scope.Scope>;
@@ -2704,26 +2717,45 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
   const onAuthenticationFailed = adapterOptions.onAuthenticationFailed ?? Effect.void;
   const readSignedOut = adapterOptions.readSignedOut ?? Effect.succeed(false);
-  const rediscoverModels = adapterOptions.rediscoverModels?.pipe(
-    Effect.timeoutOption(CODEX_MODEL_REDISCOVERY_TIMEOUT),
-    Effect.flatMap(
-      Option.match({
-        onNone: () =>
-          Effect.logWarning("Codex model rediscovery timed out.").pipe(Effect.as(undefined)),
-        onSome: Effect.succeed,
-      }),
-    ),
-    Effect.catchDefect((cause) =>
-      Effect.logWarning("Codex model rediscovery failed.", { cause }).pipe(Effect.as(undefined)),
-    ),
-  );
+  // Starts that ask while a probe runs share it: each would otherwise queue a probe of its own.
+  const rediscoverModels =
+    adapterOptions.rediscoverModels === undefined
+      ? undefined
+      : yield* Effect.cachedWithTTL(
+          adapterOptions.rediscoverModels.pipe(
+            Effect.timeoutOption(CODEX_MODEL_REDISCOVERY_TIMEOUT),
+            Effect.flatMap(
+              Option.match({
+                onNone: () =>
+                  Effect.logWarning("Codex model rediscovery timed out.").pipe(
+                    Effect.as(undefined),
+                  ),
+                onSome: Effect.succeed,
+              }),
+            ),
+            Effect.catchDefect((cause) =>
+              Effect.logWarning("Codex model rediscovery failed.", { cause }).pipe(
+                Effect.as(undefined),
+              ),
+            ),
+          ),
+          0,
+        );
   /** Without a model source, as in replays, the requested effort goes to Codex unchecked. */
-  const verifyModelSelection = (modelSelection: ModelSelection) =>
+  const verifyModelSelection = (
+    modelSelection: ModelSelection,
+    providerSessionId: OrchestrationV2ProviderSession["id"],
+  ) =>
     adapterOptions.models === undefined
       ? Effect.succeed<ReadonlyArray<ServerProviderModel>>([])
       : adapterOptions.models.pipe(
-          Effect.flatMap((models) =>
-            verifyCodexModelSelection(modelSelection, models, rediscoverModels),
+          Effect.flatMap((publishedModels) =>
+            verifyCodexModelSelection({
+              modelSelection,
+              publishedModels,
+              providerSessionId,
+              ...(rediscoverModels === undefined ? {} : { rediscover: rediscoverModels }),
+            }),
           ),
         );
 
@@ -2831,19 +2863,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     }),
     openSession: Effect.fn("CodexAdapterV2.openSession")(
       function* (input) {
+        // A taken-over process already runs its turn with the effort it was started with.
+        if (input.adoptRunningProcess !== true) {
+          yield* verifyModelSelection(input.modelSelection, input.providerSessionId).pipe(
+            Effect.mapError((cause) =>
+              isOpenSessionError(cause)
+                ? cause
+                : new ProviderAdapter.ProviderAdapterOpenSessionError({
+                    driver: CODEX_PROVIDER,
+                    providerSessionId: input.providerSessionId,
+                    cause,
+                  }),
+            ),
+          );
+        }
+        // After the check: a probe that finds the account signed in would drop an earlier binding.
         const onUsageLimits = adapterOptions.bindUsageLimits
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
-        yield* verifyModelSelection(input.modelSelection).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapter.ProviderAdapterOpenSessionError({
-                driver: CODEX_PROVIDER,
-                providerSessionId: input.providerSessionId,
-                cause,
-              }),
-          ),
-        );
         const scope = yield* Scope.Scope;
         const resolvedRuntime =
           adapterOptions.resolveRuntime === undefined
@@ -9091,7 +9128,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* reportStartupPhase();
             }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
-            const models = yield* verifyModelSelection(turnInput.modelSelection).pipe(
+            const models = yield* verifyModelSelection(
+              turnInput.modelSelection,
+              input.providerSessionId,
+            ).pipe(
               Effect.mapError((cause) =>
                 ProviderAdapter.executionProfileRefusal(CODEX_PROVIDER, turnInput, cause),
               ),
@@ -9310,15 +9350,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     : releaseGoalUpdates(threadId);
                 }),
               ),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: CODEX_PROVIDER,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                  }),
+              Effect.mapError((cause) =>
+                ProviderAdapter.isTurnStartError(cause)
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: CODEX_PROVIDER,
+                      threadId: turnInput.threadId,
+                      providerThreadId: turnInput.providerThread.id,
+                      runId: turnInput.runId,
+                      cause,
+                    }),
               ),
             ),
         );
@@ -9482,15 +9523,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             yield* startNativeTurn(turnInput, !continuation ? yield* toCodexInput(turnInput) : []);
           }).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: CODEX_PROVIDER,
-                  threadId: turnInput.threadId,
-                  providerThreadId: turnInput.providerThread.id,
-                  runId: turnInput.runId,
-                  cause,
-                }),
+            Effect.mapError((cause) =>
+              ProviderAdapter.isTurnStartError(cause)
+                ? cause
+                : new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: CODEX_PROVIDER,
+                    threadId: turnInput.threadId,
+                    providerThreadId: turnInput.providerThread.id,
+                    runId: turnInput.runId,
+                    cause,
+                  }),
             ),
           );
         };
