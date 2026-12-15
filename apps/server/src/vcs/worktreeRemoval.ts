@@ -299,11 +299,12 @@ const entryIdentity = async (
   // Unlinking a child changes its parent's timestamps, but not its directory identity.
   const fileId = filesystemIdentity(stat.ino, stat.birthtimeNs, stat.mode);
   if (directory) return { directory, identity: fileId };
+  const identity = [fileId, stat.ctimeNs, stat.mtimeNs, stat.size].join("/");
   if (
     retainHardlinkIdentity === false ||
     (retainHardlinkIdentity === "capture" && stat.nlink === 1n)
   ) {
-    return { directory, identity: [fileId, stat.ctimeNs, stat.mtimeNs, stat.size].join("/") };
+    return { directory, identity, sharedInode: stat.nlink > 1n ? stat.ino : undefined };
   }
 
   // Other entries in the plan can alias this inode. Their removal changes its ctime and link count.
@@ -349,7 +350,11 @@ const entryIdentity = async (
   } else throw new Error("Unsupported hardlink in removal plan");
   if (stamp(await NodeFSP.lstat(target, { bigint: true })) !== stamp(stat))
     throw new Error("File changed during removal inspection");
-  return { directory, identity: `linked/${stable.join("/")}/${hash.digest("hex")}` };
+  return {
+    directory,
+    identity: `linked/${stable.join("/")}/${hash.digest("hex")}`,
+    original: identity,
+  };
 };
 
 const listRemovalEntries = async (
@@ -357,10 +362,11 @@ const listRemovalEntries = async (
   device: bigint,
   signal: AbortSignal,
   ignored: ReadonlySet<string>,
-  captureHardlinks: boolean,
+  captureHardlinks: "setup" | "checkout" | false,
   approved?: RemovalPlan,
 ): Promise<RemovalEntry[]> => {
   const entries: RemovalEntry[] = [];
+  const aliases = new Map<bigint, { index: number; identity: string }>();
   if ((await NodeFSP.lstat(root, { bigint: true })).dev !== device)
     throw new Error("Removal root is on a different filesystem");
   let count = 0;
@@ -375,12 +381,31 @@ const listRemovalEntries = async (
       const expected = approved && Object.getOwnPropertyDescriptor(approved, relative)?.value;
       const hardlink = approved
         ? typeof expected === "string" && expected.startsWith("linked/")
-        : captureHardlinks && "capture";
+        : captureHardlinks === "setup" && "capture";
       const info = await entryIdentity(target, device, hardlink, signal);
       if (approved && !matchesFilesystemIdentity(info.identity, expected))
         throw new Error(`Checkout entry changed during removal: ${relative}`);
       if (info.directory) await visit(target, relative, depth + 1);
-      entries.push({ relative, ...info });
+      let identity = info.identity;
+      // Only siblings removed by this walk can change each other's ctime. A single
+      // checkout name can have thousands of external links, including the backup.
+      if (!approved && captureHardlinks === "checkout" && info.sharedInode !== undefined) {
+        const first = aliases.get(info.sharedInode);
+        if (!first) aliases.set(info.sharedInode, { index: entries.length, identity });
+        else {
+          if (first.identity !== identity)
+            throw new Error("Alias changed during removal inspection");
+          const sibling = entries[first.index]!;
+          if (sibling.identity.startsWith("linked/")) identity = sibling.identity;
+          else {
+            const linked = await entryIdentity(target, device, true, signal);
+            if (linked.original !== identity) throw new Error("Alias changed before hashing");
+            identity = linked.identity;
+            entries[first.index] = { ...sibling, identity };
+          }
+        }
+      }
+      entries.push({ relative, directory: info.directory, identity });
     }
   };
   await visit(root, "", 1);
@@ -821,7 +846,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       device,
       signal,
       checkoutIgnored,
-      setupReceiptHash !== undefined || savedRoot !== undefined,
+      setupReceiptHash !== undefined ? "setup" : savedRoot !== undefined && "checkout",
       plan?.checkout,
     ),
   );

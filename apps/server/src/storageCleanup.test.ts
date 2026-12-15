@@ -1320,6 +1320,23 @@ it.live("releases linked and copied package aliases together during Windows remo
   ),
 );
 
+it.live("releases a large package with just one checkout name during Windows removal", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, source, input, service, worktree } = yield* packageRelease();
+      const size = 512 * 1024 ** 2 + 1;
+      yield* Effect.promise(() => NodeFSP.truncate(source, size));
+      const capture = yield* queueWorktreeRelease(input);
+      expect(capture.independentCopies).toBe(0);
+      const release = (yield* service.runNow).entries[0];
+      expect(release?.outcome, release?.reason).toBe("removed");
+      expect(yield* fs.exists(worktree)).toBe(false);
+      const saved = NodePath.join(capture.savedFiles!, "node_modules", "package");
+      expect((yield* Effect.promise(() => NodeFSP.lstat(saved))).size).toBe(size);
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  ),
+);
+
 it.live.each([8, 127])("keeps linking when LINK_MAX is the generic value %i", (limit) =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -1663,8 +1680,10 @@ it.live("disposes partial capture after a sibling directory fails inspection", (
         worktreePath: fixture.worktree,
         durableRef: "refs/heads/main",
         saveIgnored: true,
-      }).pipe(Effect.result);
-      expect(result._tag).toBe("Failure");
+      }).pipe(Effect.flip);
+      expect(result.message).toMatch(/nested repositor.*--save-ignored/i);
+      expect(result.message).not.toContain(fixture.worktree);
+      expect(result.message).not.toContain(fixture.config.stateDir);
       expect(
         yield* fixture.fs.readDirectory(
           NodePath.join(fixture.config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY),

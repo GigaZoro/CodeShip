@@ -840,12 +840,14 @@ async function allCompleted<A>(tasks: Promise<A>[]) {
 }
 
 class BackupError extends Schema.TaggedError<BackupError>()("WorktreeBackupError", {
-  operation: Schema.Literals(["capture", "verification"]),
+  operation: Schema.Literals(["inventory", "capture", "verification"]),
   cause: Schema.Defect(),
 }) {
   override get message() {
+    if (this.operation === "inventory")
+      return "Could not safely inspect all ignored files. Move any nested repositories or special files outside the checkout, check permissions and retry release-worktree with --save-ignored.";
     return this.operation === "capture"
-      ? "Could not preserve ignored files within the hard-link limit. Check disk space and file permissions, stop writers and retry release-worktree with --save-ignored."
+      ? "Could not preserve ignored files by hard link or independent copy. Check disk space and file permissions, stop writers and retry release-worktree with --save-ignored."
       : "Independent backup no longer matches the original files. Stop writers and retry release-worktree with --save-ignored.";
   }
 }
@@ -1172,7 +1174,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
       },
       catch: (cause) =>
         capture || copies
-          ? new BackupError({ operation: capture ? "capture" : "verification", cause })
+          ? new BackupError({ operation: capture ? "inventory" : "verification", cause })
           : releaseIoError("save ignored files", saved)(cause),
     }).pipe(Effect.timeout("30 seconds"));
     for (const children of results) {
@@ -1605,7 +1607,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     const records = extras?.records ?? (yield* worktreeStatus(cwd));
     if (!(yield* inspectIgnored(cwd, savedFiles, records, capture)))
       return yield* new BackupError({
-        operation: "capture",
+        operation: "inventory",
         cause: new Error("Incomplete ignored file inventory"),
       });
   }
