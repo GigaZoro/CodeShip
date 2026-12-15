@@ -8071,7 +8071,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ORDER BY message.created_at ASC, message.message_id ASC
             `,
             turnItems: sql<PayloadRow>`
-              SELECT ${sql.literal(turnItemPayloadSql("item"))} AS payload_json FROM orchestration_v2_projection_turn_items AS item
+              SELECT ${sql.literal(turnItemPayloadSql("item"))} AS payload_json, item.ordinal, item.turn_item_id
+              FROM orchestration_v2_projection_turn_items AS item
               WHERE item.thread_id = ${threadId}
                 AND item.status IN ('pending', 'running', 'waiting')
                 AND (
@@ -8099,7 +8100,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     )
                   )
                 )
-              ORDER BY item.ordinal ASC, item.turn_item_id ASC
+              UNION ALL
+              -- Guard requests are completed records. Read only the live runs, keeping the active-item index above.
+              SELECT ${sql.literal(turnItemPayloadSql("item"))} AS payload_json, item.ordinal, item.turn_item_id
+              FROM orchestration_v2_projection_runs AS live
+              CROSS JOIN orchestration_v2_projection_turn_items AS item
+                INDEXED BY orchestration_v2_projection_turn_items_run_ordinal_idx ON item.run_id = live.run_id
+              WHERE live.thread_id = ${threadId}
+                AND live.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                AND item.thread_id = live.thread_id AND item.type = 'run_interrupt_request'
+                AND item.status = 'completed' AND json_type(item.payload_json, '$.guardAbort') = 'object'
+              ORDER BY ordinal ASC, turn_item_id ASC
             `,
           };
           const sections = Object.entries(queries).map(

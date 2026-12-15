@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import {
   isAppOwnedTaskWork,
+  isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2RestartCancelledBackgroundWork,
@@ -29,6 +30,8 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
+import { abortDisposition, abortNotification, storedGuardRequest } from "./RunAbort.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -768,13 +771,21 @@ export const make = Effect.gen(function* () {
       // Cut work stopped with the server, not when this pass noticed; scheduled recovery reads it.
       const stoppedAt = lastCommittedAt === null ? now : DateTime.min(lastCommittedAt, now);
       let runs = yield* cutRuns(projection);
-      const continuationRun =
+      const pendingGuards = new Map(
+        runs.flatMap((run) => {
+          const guard = storedGuardRequest(projection.turnItems ?? [], run);
+          return guard ? [[run.id, guard] as const] : [];
+        }),
+      );
+      const restartCandidate =
         continueAfterRestart && trigger === "startup"
           ? restartResumeRun(
               { ...rewound, providerSessions: sessionsLiveAtStart(rewound, stoppedThisPass) },
               now,
             )
           : undefined;
+      const continuationRun =
+        restartCandidate && pendingGuards.has(restartCandidate.id) ? undefined : restartCandidate;
       const { questions, messageRequestNodeIds, requests } = pendingRequestRecovery(projection);
       const cancelledBackgroundWork = restartCancelledBackgroundWork(
         projection,
@@ -1151,7 +1162,50 @@ export const make = Effect.gen(function* () {
           },
         });
       }
+      const guardWakes: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of runs) {
+        const request = pendingGuards.get(run.id);
+        const guard = request?.guardAbort;
+        const status = guard ? ("interrupted" as const) : ("cancelled" as const);
+        const scheduled = guard?.cause.kind === "loop_guard" && guard.cause.role === "scheduled";
+        const owned = guard && (scheduled || isDelegatedAppThread(projection.thread));
+        const wake = guard && !owned && projection.thread.launchedFrom !== undefined;
+        if (wake) guardWakes.push(abortNotification(run));
+        if (request) {
+          const rootNode = projection.nodes.find((node) => node.id === run.rootNodeId);
+          const providerThread = projection.providerThreads.find(
+            (thread) => thread.id === run.providerThreadId,
+          );
+          if (rootNode && providerThread)
+            events.push({
+              id: yield* allocateEventId(),
+              type: "turn-item.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: makeInterruptResultTurnItem({
+                idAllocator: ids,
+                run,
+                rootNode,
+                providerThread,
+                reason: request.message,
+                completedAt: stoppedAt,
+              }),
+            });
+        }
+        const abort = guard
+          ? {
+              ...guard,
+              ...abortDisposition(
+                run,
+                guard.cause,
+                DateTime.toEpochMillis(stoppedAt),
+                !wake && !owned,
+              ),
+            }
+          : undefined;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -1159,7 +1213,13 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, status: "cancelled", queuePosition: null, completedAt: stoppedAt },
+          payload: {
+            ...run,
+            status,
+            ...(abort ? { abort } : {}),
+            queuePosition: null,
+            completedAt: stoppedAt,
+          },
         });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
@@ -1174,7 +1234,7 @@ export const make = Effect.gen(function* () {
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "cancelled", completedAt: stoppedAt },
+            payload: { ...attempt, status, completedAt: stoppedAt },
           });
         }
         for (const node of projection.nodes.filter(
@@ -1194,7 +1254,7 @@ export const make = Effect.gen(function* () {
             nodeId: node.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: stoppedAt },
+            payload: { ...node, status, completedAt: stoppedAt },
           });
         }
         for (const providerTurn of projection.providerTurns.filter(
@@ -1213,7 +1273,7 @@ export const make = Effect.gen(function* () {
             nodeId: providerTurn.nodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...providerTurn, status: "cancelled", completedAt: stoppedAt },
+            payload: { ...providerTurn, status, completedAt: stoppedAt },
           });
         }
         for (const message of projection.messages.filter(
@@ -1498,6 +1558,7 @@ export const make = Effect.gen(function* () {
             }),
           ]
         : [];
+      effects.unshift(...guardWakes);
       const stoppedSessions = stoppableSessions.length;
       let retiredEffects: number;
       let cancelledEffectIds: ReadonlyArray<string> = [];

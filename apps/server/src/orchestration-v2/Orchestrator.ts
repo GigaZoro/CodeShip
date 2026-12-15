@@ -218,6 +218,7 @@ import {
   isRecoveryRun,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
+import { ABORT_WAKE_WINDOW_MS, ABORT_WAKE_MAX_CHARS } from "./RunAbort.ts";
 import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
 import { commonSource, notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
@@ -10020,10 +10021,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const pending = messages.findLast(
         (message) =>
           message.id.startsWith("abort-wake:") &&
-          message.text.length + command.text.length <= 16_000 &&
+          message.text.length + 2 + command.text.length <= ABORT_WAKE_MAX_CHARS &&
           message.creationSource === "server" &&
           message.notification &&
-          DateTime.toEpochMillis(now) - DateTime.toEpochMillis(message.createdAt) < 30_000 &&
+          DateTime.toEpochMillis(now) - DateTime.toEpochMillis(message.createdAt) <
+            ABORT_WAKE_WINDOW_MS &&
           runs.some((run) => run.id === message.runId && run.status === "queued"),
       );
       if (pending?.notification && pending.runId !== null) {
@@ -22335,7 +22337,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           creationSource: "server",
         }).pipe(
           Effect.as(true),
-          Effect.catchTags({ OrchestratorSendTargetUnavailableError: () => Effect.succeed(false) }),
+          Effect.catch((error) =>
+            Effect.logWarning("Launcher could not receive run abort", {
+              threadId,
+              runId,
+              launcher,
+              reason: error._tag,
+            }).pipe(Effect.as(false)),
+          ),
         );
         if (delivered) return;
       }

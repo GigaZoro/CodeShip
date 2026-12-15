@@ -30,7 +30,15 @@ import {
   type OrchestrationV2TurnItem,
   type OrchestrationV2RunAbort,
 } from "@t3tools/contracts/orchestrationV2";
-import { abortNotification, makeAbortContext, terminalAbortCause } from "./RunAbort.ts";
+import {
+  abortNotification,
+  abortDisposition,
+  GUARD_DRAIN_MS,
+  guardCause,
+  makeAbortContext,
+  storedGuardRequest,
+  terminalAbortCause,
+} from "./RunAbort.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { executionTurnItemTypes } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -987,8 +995,6 @@ export const layer: Layer.Layer<
           input.starter?.message.scheduledTaskId !== undefined ||
           (appThread !== undefined && isDelegatedAppThread(appThread));
         const wakeLauncher = !owned && appThread?.launchedFrom !== undefined;
-        const blocked =
-          (input.run.abortRecovery?.expiresAtMs ?? 0) > DateTime.toEpochMillis(completedAt);
         const abort: OrchestrationV2RunAbort | undefined =
           cause === undefined
             ? undefined
@@ -1003,8 +1009,12 @@ export const layer: Layer.Layer<
                   ).size,
                 ),
                 ...input.abortContext?.snapshot(),
-                ...(blocked ? { resumeBlocked: true } : {}),
-                ...(blocked || (!owned && !wakeLauncher) ? { needsAttention: true } : {}),
+                ...abortDisposition(
+                  input.run,
+                  cause,
+                  DateTime.toEpochMillis(completedAt),
+                  !owned && !wakeLauncher,
+                ),
               };
         const finalizedRun: OrchestrationV2Run = {
           ...input.run,
@@ -1409,12 +1419,23 @@ export const layer: Layer.Layer<
           }),
           settings: runConfig.runLoopGuardSettings,
         });
-        const guardAbortRef = yield* Ref.make<RunLoopAbortDecision | null>(null);
-        const guardRequested = yield* Deferred.make<void>();
-        const abortContext = makeAbortContext(input.run);
+        const adopted = input.adoptRunningTurn;
+        const priorRequest =
+          adopted && storedGuardRequest(adopted.runTurnItems ?? adopted.turnItems, input.run);
+        const priorAbort = priorRequest?.guardAbort;
+        const priorDecision =
+          priorRequest && priorAbort?.cause.kind === "loop_guard"
+            ? { ...priorAbort.cause, reason: priorRequest.message }
+            : null;
+        const guardAbortRef = yield* Ref.make<RunLoopAbortDecision | null>(priorDecision);
+        const guardRequested = yield* Deferred.make<number>();
+        const abortContext = makeAbortContext(input.run, priorAbort);
         const guardInterruptSentRef = yield* Ref.make(false);
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
-        const adopted = input.adoptRunningTurn;
+        if (priorRequest && priorDecision) {
+          runLoopGuardState.abortedDecision = priorDecision;
+          yield* Deferred.succeed(guardRequested, DateTime.toEpochMillis(priorRequest.updatedAt));
+        }
         if (adopted !== undefined) {
           for (const item of adopted.runTurnItems ?? adopted.turnItems) abortContext.observe(item);
           seedRunLoopGuardState(runLoopGuardState, {
@@ -1857,27 +1878,44 @@ export const layer: Layer.Layer<
                 providerTurnId: routing.rootProviderTurnId ?? input.attempt.providerTurnId,
                 ordinal: itemOrdinal,
                 reason: decision.reason,
+                guardAbort: {
+                  cause: guardCause(decision),
+                  inFlightAtAbort: (yield* Ref.get(openToolTurnItems)).size,
+                  ...abortContext.snapshot(),
+                },
                 occurredAt: now,
               }),
             };
             const batch = { events: [interruptRequestEvent], effects: [] };
-            if (input.shouldFinalizeRun !== undefined) {
-              const result = yield* eventSink.writeIfRunCurrent({
-                ...batch,
-                threadId: input.run.threadId,
-                runId: input.run.id,
-                activeAttemptId: input.attempt.id,
-                expectedStatus: "running",
-                unlessInterruptRequested: {
-                  requestId: interruptRequestEvent.payload.id,
-                  resultId: idAllocator.derive.runSignalTurnItem({
-                    runId: input.run.id,
-                    signal: "interrupt-result",
-                  }),
-                },
-              });
-              if (!result.committed) return;
-            } else yield* eventSink.writeWithEffects(batch);
+            const storeRequest =
+              input.shouldFinalizeRun !== undefined
+                ? eventSink
+                    .writeIfRunCurrent({
+                      ...batch,
+                      threadId: input.run.threadId,
+                      runId: input.run.id,
+                      activeAttemptId: input.attempt.id,
+                      expectedStatus: "running",
+                      unlessInterruptRequested: {
+                        requestId: interruptRequestEvent.payload.id,
+                        resultId: idAllocator.derive.runSignalTurnItem({
+                          runId: input.run.id,
+                          signal: "interrupt-result",
+                        }),
+                      },
+                    })
+                    .pipe(Effect.map((result) => result.committed))
+                : eventSink.writeWithEffects(batch).pipe(Effect.as(true));
+            const accepted = yield* storeRequest.pipe(
+              Effect.retry({ times: 2 }),
+              Effect.catch((cause) =>
+                Effect.logError("Could not persist guard interrupt", {
+                  runId: input.run.id,
+                  cause,
+                }).pipe(Effect.as(true)),
+              ),
+            );
+            if (!accepted) return;
             yield* Ref.set(guardAbortRef, decision);
             yield* Effect.logWarning("orchestration-v2.run-loop-guard.aborted", {
               runId: input.run.id,
@@ -1892,7 +1930,7 @@ export const layer: Layer.Layer<
                 : { errorSignature: decision.errorSignature }),
               reason: decision.reason,
             });
-            yield* Deferred.succeed(guardRequested, undefined);
+            yield* Deferred.succeed(guardRequested, DateTime.toEpochMillis(now));
             yield* dispatchGuardInterruptTurn(decision.reason);
           },
         );
@@ -2498,7 +2536,15 @@ export const layer: Layer.Layer<
             (eventSubscription.withBarriers?.events ?? eventSubscription.events).pipe(
               // Give providers time to settle their open calls, even if they never acknowledge the interrupt.
               Stream.interruptWhen(
-                Deferred.await(guardRequested).pipe(Effect.andThen(Effect.sleep("4 seconds"))),
+                Deferred.await(guardRequested).pipe(
+                  Effect.flatMap((startedAt) =>
+                    Effect.flatMap(DateTime.now, (now) =>
+                      Effect.sleep(
+                        Math.max(0, startedAt + GUARD_DRAIN_MS - DateTime.toEpochMillis(now)),
+                      ),
+                    ),
+                  ),
+                ),
               ),
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
@@ -3074,6 +3120,7 @@ function makeInterruptRequestTurnItem(input: {
   readonly providerTurnId: ProviderTurnId | null;
   readonly ordinal: number;
   readonly reason: string;
+  readonly guardAbort: OrchestrationV2RunAbort;
   readonly occurredAt: DateTime.Utc;
 }): OrchestrationV2TurnItem {
   return {
@@ -3095,6 +3142,7 @@ function makeInterruptRequestTurnItem(input: {
     completedAt: input.occurredAt,
     updatedAt: input.occurredAt,
     type: "run_interrupt_request",
+    guardAbort: input.guardAbort,
     message: input.reason,
   };
 }

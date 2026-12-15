@@ -20,6 +20,7 @@ import {
 import { recordedUsageLimitEnd, refusalEnds, refusalHolds } from "./AccountRouting.ts";
 import { typedByPersonInClient } from "./CommandPolicy.ts";
 import type { RecordedUsageLimit } from "./ProjectionStore.ts";
+import { ABORT_RECOVERY_WINDOW_MS, abortRecoveryBudget } from "./RunAbort.ts";
 import { continuationSource } from "./RestartBackgroundNote.ts";
 
 export const MAX_AUTOMATIC_RESUMES_PER_DEMAND = 1;
@@ -65,11 +66,22 @@ export function abortRecoveryAdmission(
   const target = named === undefined ? latest : runs.find((run) => run.id === named);
   if (!target) return;
   const lease = target.abortRecovery;
-  if (lease && lease.expiresAtMs > nowMs) {
-    if (target.abort) return { kind: "limit", runId: target.id } as const;
-    if (target.completedAt === null) return { kind: "handled", owner: lease.owner } as const;
+  if (!target.abort) {
+    // An immediate start admitted against the stopped snapshot can lose the race. A steer
+    // or an ordinary queue send already targeted the live continuation and may join it.
+    if (
+      lease &&
+      lease.expiresAtMs > nowMs &&
+      target.completedAt === null &&
+      (command.agentRecovery ||
+        named !== undefined ||
+        command.dispatchMode.type === "start_immediately")
+    )
+      return { kind: "handled", owner: lease.owner } as const;
+    return;
   }
-  if (!target.abort) return;
+  const { priorGuardAborts, blocked } = abortRecoveryBudget(target, target.abort.cause, nowMs);
+  if (target.abort.resumeBlocked || blocked) return { kind: "limit", runId: target.id } as const;
   const taken = runs.find(
     (run) => run.abortRecovery?.runId === target.id && run.abortRecovery.expiresAtMs > nowMs,
   );
@@ -80,7 +92,12 @@ export function abortRecoveryAdmission(
     : (command.senderThreadId ?? "recovery automation");
   return {
     kind: "admit",
-    lease: { runId: target.id, owner, expiresAtMs: nowMs + 30 * 60_000 },
+    lease: {
+      runId: target.id,
+      owner,
+      priorGuardAborts,
+      expiresAtMs: nowMs + ABORT_RECOVERY_WINDOW_MS,
+    },
   } as const;
 }
 
@@ -207,7 +224,9 @@ export function countRecoveryResumesForDemand(
     if (run.status === "rolled_back") continue;
     // A resume cancelled before reaching a provider (e.g., cut by server restart) never ran.
     if (run.status === "cancelled" && run.startedAt === null) continue;
-    if (!isRecoveryRun(run, projection)) continue;
+    // A restart also records automaticContinuationOfRunId for context. Like classifyRecoverySend,
+    // exclude server restarts and workspace routing attempts from the demand's recovery budget.
+    if (run.restartContinuationOfRunId !== undefined || !isRecoveryRun(run, projection)) continue;
     if (demandKeyForRun(run, projection) === demandKey) count += 1;
   }
   return count;
@@ -289,10 +308,11 @@ export function evaluateRecoveryResumeGuard(input: {
 }): RecoveryResumeGuardDecision {
   const maxResumes = input.maxResumes ?? MAX_AUTOMATIC_RESUMES_PER_DEMAND;
   const demandKey = demandKeyForRun(input.targetRun, input.projection);
-  // Abort continuations use their own expiring lineage budget, including sends with a new demand.
-  const priorResumes = input.targetRun.abort
-    ? 0
-    : countRecoveryResumesForDemand(input.projection, demandKey);
+  // Guard retries carry a consecutive count even across demand changes. Provider faults keep the demand cap.
+  const priorResumes =
+    input.targetRun.abort?.cause.kind === "loop_guard"
+      ? 0
+      : countRecoveryResumesForDemand(input.projection, demandKey);
   if (priorResumes >= maxResumes) {
     return { kind: "cap_reached", demandKey, priorResumes, maxResumes };
   }

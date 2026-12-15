@@ -1,8 +1,9 @@
 import { CommandId } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2Run,
-  OrchestrationV2RunAbort,
-  OrchestrationV2TurnItem,
+import {
+  RUN_ABORT_LIMITS,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAbort,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderAdapterV2Event } from "@t3tools/provider-core/server/ProviderAdapter";
 import { isExecutionTurnItemType } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -14,6 +15,55 @@ import {
 
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import type { RunLoopAbortDecision } from "./RunLoopGuard.ts";
+
+export const GUARD_DRAIN_MS = 4_000;
+export const ABORT_WAKE_WINDOW_MS = 30_000;
+export const ABORT_WAKE_MAX_CHARS = 16_000;
+export const ABORT_RECOVERY_WINDOW_MS = 30 * 60_000;
+const MAX_CONSECUTIVE_GUARD_ABORTS = 3;
+
+export function storedGuardRequest(
+  items: readonly OrchestrationV2TurnItem[],
+  run: OrchestrationV2Run,
+) {
+  return items.find(
+    (item): item is Extract<OrchestrationV2TurnItem, { type: "run_interrupt_request" }> =>
+      item.type === "run_interrupt_request" &&
+      item.runId === run.id &&
+      item.guardAbort?.cause.kind === "loop_guard",
+  );
+}
+
+export function abortRecoveryBudget(
+  run: OrchestrationV2Run,
+  cause: OrchestrationV2RunAbort["cause"],
+  nowMs: number,
+) {
+  const prior = run.abortRecovery;
+  const priorGuardAborts = cause.kind === "loop_guard" ? (prior?.priorGuardAborts ?? 0) + 1 : 0;
+  const blocked =
+    priorGuardAborts >= MAX_CONSECUTIVE_GUARD_ABORTS ||
+    (prior !== undefined && prior.expiresAtMs > nowMs);
+  return { priorGuardAborts, blocked };
+}
+
+export function abortDisposition(
+  run: OrchestrationV2Run,
+  cause: OrchestrationV2RunAbort["cause"],
+  nowMs: number,
+  unowned: boolean,
+) {
+  const { blocked } = abortRecoveryBudget(run, cause, nowMs);
+  return {
+    ...(blocked ? { resumeBlocked: true as const } : {}),
+    ...(blocked || unowned ? { needsAttention: true as const } : {}),
+  };
+}
+
+export function guardCause(decision: RunLoopAbortDecision) {
+  const { code, role, observedCount, limit } = decision;
+  return { kind: "loop_guard" as const, code, role, observedCount, limit };
+}
 
 export function abortNotification(run: OrchestrationV2Run): PendingOrchestrationEffectV2 {
   const id = `effect:run.abort-notify:${run.id}`;
@@ -38,8 +88,7 @@ export function terminalAbortCause(input: {
   if (requestedReason !== undefined && requestedReason !== guard?.reason) return;
   if (terminal.status === "interrupted") {
     if (!guard) return { kind: "provider_fault", code: "provider_interrupted" };
-    const { code, role, observedCount, limit } = guard;
-    return { kind: "loop_guard", code, role, observedCount, limit };
+    return guardCause(guard);
   }
   if (terminal.status !== "failed") return;
   if (input.providerStreamLost) return { kind: "provider_fault", code: "provider_stream_lost" };
@@ -48,7 +97,7 @@ export function terminalAbortCause(input: {
     return { kind: "provider_fault", code, detail: snippet(terminal.failure.message) };
 }
 
-function snippet(text: string, limit = 160) {
+function snippet(text: string | undefined, limit: number = RUN_ABORT_LIMITS.snippet) {
   if (typeof text !== "string") return "";
   return redactSensitiveText(stripTerminalEscapes(text))
     .replace(/\s+/gu, " ")
@@ -95,16 +144,16 @@ function callSummary(item: OrchestrationV2TurnItem) {
       break;
   }
   return {
-    tool: snippet(tool, 80),
+    tool: snippet(tool, RUN_ABORT_LIMITS.tool),
     input: snippet(input),
     ...(error ? { error: snippet(error) } : {}),
   };
 }
 
 /** Keep only the latest snapshots. Formatting and redaction run once, at abnormal termination. */
-export function makeAbortContext(run: OrchestrationV2Run) {
+export function makeAbortContext(run: OrchestrationV2Run, previous?: OrchestrationV2RunAbort) {
   const calls: OrchestrationV2TurnItem[] = [];
-  let assistant = "";
+  let assistant = previous?.assistant ?? "";
   return {
     message(text: string) {
       if (text) assistant = text;
@@ -119,13 +168,13 @@ export function makeAbortContext(run: OrchestrationV2Run) {
       else {
         calls.push(item);
         calls.sort((a, b) => a.ordinal - b.ordinal);
-        if (calls.length > 3) calls.shift();
+        if (calls.length > RUN_ABORT_LIMITS.calls) calls.shift();
       }
     },
     snapshot(): Pick<OrchestrationV2RunAbort, "calls" | "assistant"> {
       return {
-        calls: calls.map(callSummary),
-        ...(assistant ? { assistant: snippet(assistant, 400) } : {}),
+        calls: calls.length > 0 ? calls.map(callSummary) : (previous?.calls ?? []),
+        ...(assistant ? { assistant: snippet(assistant, RUN_ABORT_LIMITS.assistant) } : {}),
       };
     },
   };

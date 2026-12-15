@@ -1147,6 +1147,8 @@ const AutoRouteRefusals = Schema.Array(AutoRouteDecision)
   )
   .check(Schema.isMaxLength(MAX_AUTO_ROUTE_REFUSALS));
 
+export const RUN_ABORT_LIMITS = { calls: 3, tool: 80, snippet: 160, assistant: 400 } as const;
+
 export const OrchestrationV2RunAbort = Schema.Struct({
   cause: Schema.Union([
     Schema.Struct({
@@ -1162,7 +1164,7 @@ export const OrchestrationV2RunAbort = Schema.Struct({
     }),
     Schema.Struct({
       kind: Schema.Literal("provider_fault"),
-      detail: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+      detail: Schema.optional(Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet))),
       code: Schema.Literals([
         "provider_error",
         "transport_error",
@@ -1175,13 +1177,13 @@ export const OrchestrationV2RunAbort = Schema.Struct({
   calls: Schema.optional(
     Schema.Array(
       Schema.Struct({
-        tool: Schema.String.check(Schema.isMaxLength(80)),
-        input: Schema.String.check(Schema.isMaxLength(160)),
-        error: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
+        tool: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.tool)),
+        input: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet)),
+        error: Schema.optional(Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet))),
       }),
-    ).check(Schema.isMaxLength(3)),
+    ).check(Schema.isMaxLength(RUN_ABORT_LIMITS.calls)),
   ),
-  assistant: Schema.optional(Schema.String.check(Schema.isMaxLength(400))),
+  assistant: Schema.optional(Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.assistant))),
   resumeBlocked: Schema.optional(Schema.Literal(true)),
   needsAttention: Schema.optional(Schema.Literal(true)),
 });
@@ -1212,6 +1214,7 @@ export const OrchestrationV2Run = Schema.Struct({
       runId: RunId,
       owner: Schema.String,
       expiresAtMs: NonNegativeInt,
+      priorGuardAborts: Schema.optional(NonNegativeInt),
     }),
   ),
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
@@ -2730,6 +2733,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("run_interrupt_request"),
+    guardAbort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
     message: Schema.String,
     /** Set when the provider did not confirm the stop in time; clients then offer Force stop. */
     unresponsiveAt: Schema.optionalKey(Schema.DateTimeUtc),
@@ -3732,6 +3736,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("run_interrupt_request"),
+    guardAbort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
     message: Schema.String,
     unresponsiveAt: Schema.optionalKey(Schema.DateTimeUtcFromString),
   }),

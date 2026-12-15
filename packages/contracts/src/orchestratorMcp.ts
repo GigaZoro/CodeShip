@@ -917,7 +917,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
 export const OrchestratorMcpThreadRun = Schema.Struct({
-  abort: Schema.optional(OrchestrationV2RunAbort),
+  abort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
   autoRoute: optionalAutoRoute,
   runId: RunId,
   ordinal: PositiveInt,
@@ -1027,7 +1027,7 @@ export const OrchestratorMcpThreadWaitInput = Schema.Struct({
 export type OrchestratorMcpThreadWaitInput = typeof OrchestratorMcpThreadWaitInput.Type;
 
 export const OrchestratorMcpThreadWaitResult = Schema.Struct({
-  abort: Schema.optional(OrchestrationV2RunAbort),
+  abort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpThreadStatus,

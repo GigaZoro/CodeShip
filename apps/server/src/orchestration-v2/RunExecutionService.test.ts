@@ -6966,6 +6966,62 @@ it.effect(
     }),
 );
 
+it.effect("restores a guard interrupt committed before adoption and emits one launch wake", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const key = "guard-before-adoption";
+    const original = yield* runLoopGuardIntegrationScenario({
+      key,
+      starter: "launched",
+      runLoopGuardSettings: { limits: { interactive: { maxTurns: 10, maxToolCalls: 2 } } },
+      events: successfulCommands(key, now, 3, false),
+    });
+    const request = original.events.find(
+      (event) =>
+        event.type === "turn-item.updated" && event.payload.type === "run_interrupt_request",
+    );
+    assert.isDefined(request);
+    if (request.type !== "turn-item.updated" || request.payload.type !== "run_interrupt_request")
+      return assert.fail("missing request");
+    const item = request.payload;
+    const adopted = yield* runLoopGuardIntegrationScenario({
+      key,
+      starter: "launched",
+      adoptRunningTurn: ({ nodeId, providerThreadId, providerTurnId, attemptId }) => ({
+        providerTurn: {
+          id: providerTurnId,
+          providerThreadId,
+          nodeId,
+          runAttemptId: attemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        },
+        turnItems: [item],
+        runtimeRequests: [],
+      }),
+      events: ({ providerThreadId, providerTurnId }) => [
+        {
+          type: "turn.terminal",
+          driver,
+          providerThreadId,
+          providerTurnId,
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        },
+      ],
+    });
+    const run = adopted.events.find((event) => event.type === "run.updated")?.payload;
+    assert.equal(run?.abort?.cause.code, "tool_call_cap_exceeded");
+    assert.lengthOf(run?.abort?.calls ?? [], 3);
+    assert.deepEqual(adopted.effects, ["run.abort-notify", "checkpoint.capture"]);
+  }),
+);
+
 it.effect(
   "seeds loop guard counts from adopted turn items so restart adoption keeps the hard cap",
   () =>

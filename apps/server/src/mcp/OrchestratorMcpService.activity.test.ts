@@ -212,8 +212,17 @@ it("readThread preserves caller access errors and prefers activity-run status ov
       launchedFrom: launcher,
     },
     runs: [
-      { ...makeRun({ id: activeRunId, ordinal: 1, status: "running" }), autoRoute: autoDecision },
-      makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
+      {
+        ...makeRun({ id: RunId.make("earlier-fault"), ordinal: 1, status: "failed" }),
+        completedAt: now,
+        abort: {
+          cause: { kind: "provider_fault", code: "transport_error" },
+          inFlightAtAbort: 0,
+          needsAttention: true,
+        },
+      },
+      { ...makeRun({ id: activeRunId, ordinal: 2, status: "running" }), autoRoute: autoDecision },
+      makeRun({ id: cancelledRunId, ordinal: 3, status: "cancelled" }),
     ],
     visibleTurnItems: [],
     providerTurns: [],
@@ -286,6 +295,9 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     expect(result.thread.latestRunId).toBe(cancelledRunId);
     expect(result.thread.activeRunId).toBe(activeRunId);
     expect(result.thread.launchedFrom).toEqual(launcher);
+    expect(
+      result.recentRuns?.filter((run) => run.abort?.needsAttention).map((run) => run.runId),
+    ).toEqual(["earlier-fault"]);
     const routed = result.recentRuns?.find((run) => run.runId === activeRunId)?.autoRoute;
     expect(routed).toMatchObject({
       reason: "upcoming_reset",
