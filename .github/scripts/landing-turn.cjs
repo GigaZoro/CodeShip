@@ -1591,10 +1591,10 @@ async function missingObjects(cwd, wanted, bounded) {
 }
 
 /**
- * A partial clone fetches the file versions a rebase needs while it runs, and one such fetch once asked origin for a
- * blob the rebase had just merged and was refused (AB#7170). Fetching them first leaves the rebase none to fetch:
- * main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of
- * each main change whose paths match one, which the rebase reads to drop changes main already has.
+ * Git before 2.98 has a stale loose-object cache that can miss a blob an earlier pick merged, so a partial clone asks
+ * origin for it beside blobs it really lacks, and origin refuses that whole fetch. With main's side of each file the
+ * tips differ in, both sides of every replayed change and of each main change whose paths match one (read to drop
+ * changes main has) fetched first, every fetch git makes mid-rebase finds all it names locally and skips origin.
  */
 async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
   const promisor = promisorRemote(cwd, remote);

@@ -348,6 +348,56 @@ test("a partial clone fetches the file versions its rebase merges before the reb
   }
 });
 
+test("a partial clone's rebase that merges main's changes into every pick lands without a refused fetch", async () => {
+  const { root, origin, git } = setup();
+  try {
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    const seed = path.join(root, "seed");
+    // Enough merged blobs per pick that one shares an object folder whose listing git before 2.98 cached before the
+    // pick wrote it. Git 2.98 and later pass without the prefetch, whose completeness the test above guards.
+    const files = Array.from({ length: 40 }, (_, index) => `notes-${index}.md`);
+    const commit = (dir, line, message) => {
+      for (const file of files) {
+        const target = path.join(dir, file);
+        const lines = fs.existsSync(target)
+          ? fs.readFileSync(target, "utf8").split("\n")
+          : Array.from({ length: 12 }, (_, at) => `${file} line ${at}`);
+        if (line !== null) lines[line] = message;
+        fs.writeFileSync(target, lines.join("\n"));
+      }
+      // A file of its own, so the rebase finds no commit of main with the same files to diff against before it picks.
+      fs.writeFileSync(path.join(dir, `${message}.txt`), message);
+      git(dir, "add", ".");
+      git(dir, "commit", "-qm", message);
+    };
+    commit(seed, null, "notes");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    for (let pick = 0; pick < 6; pick++) commit(seed, pick, `topic ${pick}`);
+    git(seed, "push", "-q", "origin", "HEAD:topic");
+    const lander = path.join(root, "lander");
+    const url = pathToFileURL(origin).href;
+    git(root, "clone", "-q", "--filter=blob:none", "--branch", "topic", url, lander);
+    git(seed, "reset", "-q", "--hard", "origin/main");
+    commit(seed, 10, "main 10");
+    commit(seed, 11, "main 11");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    git(lander, "fetch", "-q", "origin", "main");
+    const base = git(lander, "rev-parse", "origin/main");
+
+    // Lazy fetches stay on: origin refuses one that names a merged version, and git then fails for the others it names.
+    await rebaseOnto(lander, base, { remote: url });
+
+    assert.equal(git(lander, "rev-parse", "HEAD~6"), base);
+    const merged = fs.readFileSync(path.join(lander, "notes-0.md"), "utf8").split("\n");
+    assert.deepEqual(
+      [merged[0], merged[5], merged[10], merged[11]],
+      ["topic 0", "topic 5", "main 10", "main 11"],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a landing lists other worktrees with unmerged work on the same files, and none that share nothing", async () => {
   const { root, git, clone, commit } = setup();
   try {
