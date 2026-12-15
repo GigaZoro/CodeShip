@@ -4767,14 +4767,82 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             { cwd, path: worktreePath, refName: initialBranch, newRefName: "feature/rewind" },
             { refreshIndexInBackground: false },
           );
-          const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
           yield* TestClock.adjust("2 seconds");
-          const hadRefresh = yield* Effect.raceFirst(
-            held.driver.awaitWorktreeIndexRefresh(gitDir),
-            Deferred.await(held.atCopy).pipe(Effect.as(true)),
-          );
-          assert.isFalse(hadRefresh);
+          const missed = yield* Effect.flip(held.atCopy);
+          assert.match(missed.message, /^No background index refresh was pending/);
         }),
+    );
+
+    it.effect(
+      "leaves the held index refresh to the background however long the first one takes",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const path = yield* Path.Path;
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const refreshing = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const isRefresh = (command: ChildProcess.Command) =>
+            ChildProcess.isStandardCommand(command) &&
+            command.args.includes("update-index") &&
+            command.args.includes("--refresh");
+          const held = yield* makeDriverHoldingIndexRefresh.pipe(
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make((command) =>
+                isRefresh(command)
+                  ? Deferred.succeed(refreshing, undefined).pipe(
+                      Effect.andThen(Deferred.await(resume)),
+                      Effect.andThen(spawner.spawn(command)),
+                    )
+                  : spawner.spawn(command),
+              ),
+            ),
+          );
+          const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "slow");
+          const creating = yield* held.driver
+            .createWorktree({
+              cwd,
+              path: worktreePath,
+              refName: initialBranch,
+              newRefName: "feature/slow",
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(refreshing);
+          // The first refresh ends past the second its checkout was stamped in.
+          yield* TestClock.adjust("3 seconds");
+          yield* Deferred.succeed(resume, undefined);
+          yield* Fiber.join(creating);
+          yield* TestClock.adjust("2 seconds");
+
+          yield* held.atCopy;
+        }),
+    );
+
+    it.effect("names the point a held index refresh ended before instead of waiting on it", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const held = yield* makeDriverHoldingIndexRefresh;
+        const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "broken");
+        yield* held.driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/broken",
+        });
+        const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
+        // The background refresh reads the index before copying it, so it fails without one.
+        yield* fs.remove(path.join(gitDir, "index"));
+        yield* TestClock.adjust("2 seconds");
+
+        const missed = yield* Effect.flip(held.atCopy);
+
+        assert.match(missed.message, /before its copy\b/);
+      }),
     );
     // regression: #27749 hooks inherited the driver's forced LC_ALL=C
 
@@ -4797,7 +4865,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
         yield* TestClock.adjust("2 seconds");
         yield* Deferred.succeed(held.copyAllowed, undefined);
-        yield* Deferred.await(held.copied);
+        yield* held.copied;
         const indexPath = path.join(gitDir, "index");
         const originalIndex = Option.getOrThrow((yield* fs.stat(indexPath)).ino);
 
