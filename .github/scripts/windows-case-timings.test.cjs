@@ -70,9 +70,16 @@ const attempt = (n, durationMs, extra = {}) => ({
   ...extra,
 });
 
-// `run` names the run as a job's workflow step lists it.
+// `run` names the run as a job's workflow step lists it; `end: null` stops it after its start, as
+// a killed process does.
 function writeRun(directory, cases, end = {}, run = "vitest:.") {
   const [runner, folder] = run.split(":");
+  if (end === null) {
+    const start = { type: "start", runner, scope: runScope(runner, folder) };
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, `${runner}-cut.jsonl`), JSON.stringify(start) + "\n");
+    return;
+  }
   const records = openCaseRecords(directory, runner, folder);
   for (const record of cases) records.case(record);
   records.end({
@@ -129,6 +136,8 @@ function compareJob({ work, temp }, records, job, runs = "vitest:.", clock = EXA
     }),
   });
 }
+
+const noticeLines = (output) => output.split("\n").filter((line) => line.startsWith("::notice"));
 
 function compareRun({ work, temp }, artifacts, jobs) {
   return execFileSync(process.execPath, [script, "run"], {
@@ -242,11 +251,10 @@ test("a history kept as measured leaves the 15 s boundary where the median puts 
   const observation = {
     job: "Web",
     record: attempt(1, 200.4),
-    complete: true,
     status: "unmeasured",
   };
   const history = [1, 2, 3].reduce(
-    (current) => updateHistory(current, [observation]),
+    (current) => updateHistory(current, { covered: true, cases: [observation] }),
     parseHistory(JSON.stringify({ version: 1, runs: 0, cases: {} })),
   );
   const run = readCaseRun(
@@ -281,6 +289,26 @@ test("a history kept as measured leaves the 15 s boundary where the median puts 
   );
 });
 
+test("a slow first attempt with no median yet leaves the run incomplete and starts its history", (t) => {
+  const space = workspace(t);
+  const artifacts = artifactsOf(space, [{ job: "Web", runs: [{ cases: [attempt(1, 20_000)] }] }]);
+
+  const output = compareRun(space, artifacts, ["Web"]);
+
+  assert.deepEqual(
+    {
+      notice: noticeLines(output),
+      stored: JSON.parse(fs.readFileSync(space.history, "utf8")).cases[id(1)].durations,
+    },
+    {
+      notice: [
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (1 cases without a measurable excess)",
+      ],
+      stored: [20_000],
+    },
+  );
+});
+
 test("a case without its start leaves the median alone, so the next run's stall still shows", (t) => {
   const space = workspace(t);
   writeHistory(space.history, { 1: [200, 200, 500] });
@@ -289,9 +317,7 @@ test("a case without its start leaves the median alone, so the next run's stall 
     const folder = path.join(artifacts, "job-0");
     writeRun(folder, [record]);
     compareJob(space, folder, "Web");
-    return compareRun(space, artifacts, ["Web"])
-      .split("\n")
-      .filter((line) => line.startsWith("::notice"));
+    return noticeLines(compareRun(space, artifacts, ["Web"]));
   };
 
   const notices = [
@@ -399,7 +425,7 @@ test("a job outside the workflow's names, or with no test runs expected, cannot 
 
   assert.deepEqual(
     {
-      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      notice: noticeLines(output),
       leaks: [...outputs, output, ...summaries].filter((each) => each.includes("SECRET")).length,
       history: fs.existsSync(space.history),
     },
@@ -499,7 +525,7 @@ test("a run is clean only when every job's runs are complete, and its first atte
 
   assert.deepEqual(
     {
-      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      notice: noticeLines(output),
       output: fs.readFileSync(path.join(space.temp, "output.txt"), "utf8"),
       history,
     },
@@ -537,7 +563,7 @@ test("missing jobs, missing runs, unrecorded cases and shared identities keep a 
 
   assert.deepEqual(
     {
-      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      notice: noticeLines(output),
       history: fs.existsSync(space.history),
       output: fs.existsSync(path.join(space.temp, "output.txt")),
     },
@@ -550,6 +576,66 @@ test("missing jobs, missing runs, unrecorded cases and shared identities keep a 
     },
   );
 });
+
+// Every job and test run reports, so only the last run's own completeness can keep Server 1's
+// 500 ms out of the history: there it would move the median from 100 to 300 ms, and the next
+// run's 15,200 ms attempt would pass as within it.
+for (const [name, last, reasons] of [
+  [
+    "a test run stopped after its start",
+    { cases: [], end: null },
+    "1 of 3 first attempts compared with their own median, 3 of 4 test runs complete (Other packages: ended before reporting its totals)",
+  ],
+  [
+    "a test run that did not record every case it executed",
+    { cases: [attempt(4, 20)], end: { executed: 2, missing: 1 } },
+    "1 of 4 first attempts compared with their own median, 3 of 4 test runs complete (Other packages: 1 executed cases were not recorded; 1 of 2 executed cases recorded)",
+  ],
+  [
+    "a case recorded under another case's identity",
+    { cases: [attempt(2, 10)] },
+    "1 of 4 first attempts compared with their own median, 4 of 4 test runs complete (2 cases share an identity)",
+  ],
+]) {
+  test(`${name} adds nothing to the history, so the next stall is still flagged`, (t) => {
+    const space = workspace(t);
+    writeHistory(space.history, { 1: [100, 100, 500] });
+    const before = fs.readFileSync(space.history, "utf8");
+    const suite = (slow, lastRun) => {
+      fs.rmSync(path.join(space.root, "artifacts"), { recursive: true, force: true });
+      const artifacts = artifactsOf(space, [
+        { job: "Server 1", runs: [{ cases: [attempt(1, slow)] }] },
+        { job: "Web", runs: [{ cases: [attempt(2, 10)] }] },
+        {
+          job: "Other packages",
+          runs: [
+            { cases: [attempt(3, 10)], run: "vitest:packages/a" },
+            { ...lastRun, run: "node:." },
+          ],
+        },
+      ]);
+      return noticeLines(compareRun(space, artifacts, ["Server 1", "Web", "Other packages"]));
+    };
+
+    const first = suite(500, last);
+    const after = {
+      history: fs.readFileSync(space.history, "utf8"),
+      output: fs.existsSync(path.join(space.temp, "output.txt")),
+    };
+    const next = suite(15_200, { cases: [attempt(4, 20)] });
+
+    assert.deepEqual(
+      { first, after, next },
+      {
+        first: [`::notice title=First-attempt test timings::incomplete: 0 flagged, ${reasons}`],
+        after: { history: before, output: false },
+        next: [
+          "::notice title=First-attempt test timings::stall: 1 flagged, 1 of 4 first attempts compared with their own median, 4 of 4 test runs complete",
+        ],
+      },
+    );
+  });
+}
 
 test("node --test records first attempts through its reporter and keeps its own report and exit status", (t) => {
   const space = workspace(t);
@@ -715,7 +801,7 @@ test("a job outside the expected ones cannot stand in for one that reported noth
 
   assert.deepEqual(
     {
-      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      notice: noticeLines(output),
       history: fs.existsSync(space.history),
     },
     {
@@ -747,7 +833,7 @@ test("a test run of another runner or folder cannot stand in for one the job exp
 
   assert.deepEqual(
     {
-      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      notice: noticeLines(output),
       history: fs.existsSync(space.history),
     },
     {

@@ -1,4 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the repository's Vite configs on disk.
+// @test-input ../../vite.config.ts
+// @test-input ../../apps/*/vite.config.ts
+// @test-input ../../packages/*/vite.config.ts
+// @test-input ../../scripts/package.json
+// @test-input ../../packages/*/package.json
 import { describe, expect, it } from "vite-plus/test";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";

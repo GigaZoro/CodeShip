@@ -374,7 +374,6 @@ export function classifyCase(record: CaseRecord, history: ReadonlyArray<number> 
 export interface AssessedCase {
   readonly job: string;
   readonly record: CaseRecord;
-  readonly complete: boolean;
   readonly status: CaseStatus;
   readonly medianMs: number | undefined;
   readonly minute: number | undefined;
@@ -389,7 +388,8 @@ export function assessTimings(
   history: CaseHistory,
 ) {
   const reasons: string[] = [];
-  // Only a run in which every job reported each of its test runs can extend the history.
+  // Only a fully reconciled run can extend the history: every job reported each of its test runs
+  // complete, and no two cases share an identity.
   let covered = true;
   const uncovered = (reason: string) => {
     covered = false;
@@ -448,7 +448,6 @@ export function assessTimings(
         cases.push({
           job,
           record,
-          complete: runIssues.length === 0,
           status: result.status,
           medianMs: "medianMs" in result ? result.medianMs : undefined,
           minute,
@@ -456,7 +455,7 @@ export function assessTimings(
         });
       }
     }
-    if (problems.size) reasons.push(`${job}: ${[...problems].join("; ")}`);
+    if (problems.size) uncovered(`${job}: ${[...problems].join("; ")}`);
   }
 
   const counts: Record<CaseStatus, number> = {
@@ -468,7 +467,7 @@ export function assessTimings(
   };
   for (const { status } of cases) counts[status]++;
   if (counts.unknown) reasons.push(`${counts.unknown} cases without a measurable excess`);
-  if (counts.ambiguous) reasons.push(`${counts.ambiguous} cases share an identity`);
+  if (counts.ambiguous) uncovered(`${counts.ambiguous} cases share an identity`);
   const verdict: Verdict = counts.flagged ? "stall" : reasons.length ? "incomplete" : "clean";
   return {
     verdict,
@@ -486,19 +485,18 @@ export function assessTimings(
 
 export type TimingAssessment = ReturnType<typeof assessTimings>;
 
-// Every passed first attempt of a complete run counts, slow ones included: the median absorbs a
+// Every passed first attempt of a covered run counts, slow ones included: the median absorbs a
 // stall, and leaving stalls out would bias the baseline the way a threshold-censored log does.
 // Durations are kept as measured, since a rounded median moves the 15 s boundary.
 export function updateHistory(
   history: CaseHistory,
-  cases: ReadonlyArray<AssessedCase>,
-): CaseHistory {
+  { covered, cases }: Pick<TimingAssessment, "covered" | "cases">,
+): CaseHistory | undefined {
+  if (!covered) return undefined;
   const runs = history.runs + 1;
   const next = new Map(history.cases);
-  for (const { record, complete, status } of cases) {
-    if (!complete || status === "ambiguous" || record.state !== "passed" || !observed(record)) {
-      continue;
-    }
+  for (const { record } of cases) {
+    if (record.state !== "passed" || !observed(record)) continue;
     const previous = next.get(record.id)?.durations ?? [];
     next.set(record.id, {
       durations: [...previous, record.durationMs].slice(-HISTORY_SIZE),

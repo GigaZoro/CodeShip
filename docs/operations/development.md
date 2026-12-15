@@ -164,8 +164,9 @@ Each of its jobs compares every test case's first attempt with that case's own m
 runs, and its last job, First-attempt test timings, gives the run's verdict: `stall` when a first
 attempt took more than 15 s over its median, `clean` only when every job reported a complete record
 of every case and no first attempt could have hidden a stall (a case with no median yet counts when
-it took at most 15 s), `incomplete` otherwise. Only a run in which every job reported all its test
-runs adds to the history, from its complete test runs; the Actions cache keeps it. Summaries name cases and files by digest; `node .github/scripts/windows-case-timings.cjs
+it took at most 15 s), `incomplete` otherwise. Only a run in which every job reported each of its
+test runs complete, with no two cases under one identity, adds to the history; the Actions cache
+keeps it. Summaries name cases and files by digest; `node .github/scripts/windows-case-timings.cjs
 locate <file digest>` prints the file.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls

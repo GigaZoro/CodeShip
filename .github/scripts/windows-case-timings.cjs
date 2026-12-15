@@ -137,13 +137,14 @@ function run(env) {
     .filter(Boolean);
   const assessment = assessTimings(jobs, expectedJobs, history);
   report(TITLE, assessment, note, env);
-  const { verdict, reasons, covered, counts, cases, runs } = assessment;
+  const { verdict, reasons, counts, cases, runs } = assessment;
   console.log(
     `::notice title=${TITLE}::${verdict}: ${counts.flagged} flagged, ${counts.flagged + counts.within} of ${cases.length} first attempts compared with their own median, ${runs.complete} of ${runs.reported} test runs complete${reasons.length ? ` (${reasons.join("; ")})` : ""}`,
   );
-  if (!covered || runs.complete === 0) return;
+  const next = updateHistory(history, assessment);
+  if (next === undefined) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, serializeHistory(updateHistory(history, assessment.cases)));
+  fs.writeFileSync(file, serializeHistory(next));
   if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, "history=updated\n");
 }
 
