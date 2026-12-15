@@ -7,7 +7,13 @@ import * as NodeURL from "node:url";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { CASE_TIMINGS_ENV, readCaseRun, runProblems } from "./windows-case-timings.ts";
+import {
+  CASE_TIMINGS_ENV,
+  readCaseRun,
+  repoPath,
+  runProblems,
+  runScope,
+} from "./windows-case-timings.ts";
 
 const root = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../..");
 const reporterModule = NodeURL.pathToFileURL(
@@ -52,6 +58,7 @@ export default { test: { globals: true, retry: 1, include: ["*.test.js"], ${conf
     );
     const names = NodeFS.existsSync(records) ? NodeFS.readdirSync(records) : [];
     return {
+      folder: directory,
       status: result.status,
       output: result.stdout + result.stderr,
       names,
@@ -80,7 +87,7 @@ test("environment is cleared", () => {
 
 describe("the Vitest case timing reporter", () => {
   it("records each executed case's first attempt without names, paths or errors", () => {
-    const { status, output, names, text } = fixtureFolder(fixture)();
+    const { folder, status, output, names, text } = fixtureFolder(fixture)();
     const run = readCaseRun(text);
 
     expect({
@@ -88,6 +95,7 @@ describe("the Vitest case timing reporter", () => {
       defaultReport: output.includes("FAILURE SECRET"),
       files: names.length,
       runner: run.runner,
+      ranFrom: run.scope === runScope("vitest", repoPath(folder)),
       cases: run.cases.map(({ state, retried, clock }) => ({ state, retried, clock })),
       distinct: new Set(run.cases.map(({ id }) => id)).size,
       end: run.end,
@@ -98,6 +106,7 @@ describe("the Vitest case timing reporter", () => {
       defaultReport: true,
       files: 1,
       runner: "vitest",
+      ranFrom: true,
       cases: [
         { state: "failed", retried: true, clock: "exact" },
         { state: "passed", retried: false, clock: "exact" },
@@ -193,6 +202,41 @@ export default class extends BaseSequencer {
         interrupted: false,
       },
       problems: ["1 cases or test files did not finish"],
+    });
+  });
+
+  it("counts a case whose retry skipped itself after its first attempt ran as executed", () => {
+    const { status, text } = fixtureFolder({
+      "e.test.js": `
+let attempts = 0;
+test("skips its retry", (context) => {
+  attempts++;
+  if (attempts === 1) throw new Error("x");
+  context.skip();
+});
+`,
+    })();
+    const run = readCaseRun(text);
+
+    expect({
+      status,
+      cases: run.cases.map(({ state, retried }) => ({ state, retried })),
+      end: run.end,
+      problems: runProblems(run),
+    }).toEqual({
+      status: 0,
+      cases: [{ state: "failed", retried: true }],
+      end: {
+        files: 1,
+        executed: 1,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: [],
     });
   });
 

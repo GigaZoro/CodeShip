@@ -61,8 +61,25 @@ export const fileDigest = (file: string) => digest([file]);
 // Same-named cases in one file are told apart by their definition order.
 export const caseDigest = (project: string, file: string, fullName: string, ordinal: number) =>
   digest([project, file, fullName, ordinal]);
+// A test run is named by its runner and the folder it ran from, so a job can list the runs it
+// expects and a report from elsewhere cannot take the place of one that never came.
+export const runScope = (runner: Runner, folder: string) =>
+  digest([runner, NodePath.posix.normalize(folder.replaceAll("\\", "/"))]);
 
-export function openCaseRecords(directory: string, runner: Runner) {
+// `vitest:apps/web,node:.`, as a job's workflow step lists its test runs.
+export function runScopes(list: unknown) {
+  const entries = typeof list === "string" ? list.split(",") : [];
+  const scopes = entries.map((entry) => /^(vitest|node):(.+)$/.exec(entry.trim()));
+  return scopes.length > 0 && scopes.every((scope) => scope !== null)
+    ? scopes.map(([, runner, folder]) => runScope(runner as Runner, folder!))
+    : undefined;
+}
+
+export function openCaseRecords(
+  directory: string,
+  runner: Runner,
+  folder = repoPath(process.cwd()),
+) {
   let fd: number | undefined;
   let cases = 0;
   let dropped = 0;
@@ -88,7 +105,7 @@ export function openCaseRecords(directory: string, runner: Runner) {
       fail();
     }
   };
-  write({ type: "start", runner });
+  write({ type: "start", runner, scope: runScope(runner, folder) });
   return {
     case(record: CaseRecord) {
       if (cases >= MAX_CASES_PER_RUN) dropped++;
@@ -111,6 +128,7 @@ export function openCaseRecords(directory: string, runner: Runner) {
 
 export interface CaseRun {
   readonly runner: Runner | undefined;
+  readonly scope: string | undefined;
   readonly cases: ReadonlyArray<CaseRecord>;
   readonly end: EndRecord | undefined;
   readonly unreadable: number;
@@ -174,6 +192,7 @@ function endRecord(value: Record<string, unknown>): EndRecord | undefined {
 
 export function readCaseRun(text: string): CaseRun {
   let runner: Runner | undefined;
+  let scope: string | undefined;
   let end: EndRecord | undefined;
   let unreadable = 0;
   const cases: CaseRecord[] = [];
@@ -189,8 +208,13 @@ export function readCaseRun(text: string): CaseRun {
       // A killed process can leave a partial last line; the run then counts as incomplete.
     }
     if (record.type === "start" && runner === undefined) {
-      if (record.runner === "vitest" || record.runner === "node") {
+      if (
+        (record.runner === "vitest" || record.runner === "node") &&
+        typeof record.scope === "string" &&
+        DIGEST.test(record.scope)
+      ) {
         runner = record.runner;
+        scope = record.scope;
         continue;
       }
     } else if (record.type === "case" && end === undefined && cases.length < MAX_CASES_PER_RUN) {
@@ -205,7 +229,7 @@ export function readCaseRun(text: string): CaseRun {
     }
     unreadable++;
   }
-  return { runner, cases, end, unreadable };
+  return { runner, scope, cases, end, unreadable };
 }
 
 export function runProblems({ runner, cases, end, unreadable }: CaseRun): string[] {
@@ -230,7 +254,7 @@ export type OriginClock = "exact" | "approximate" | "missing";
 
 export interface JobTimings {
   readonly job: string;
-  readonly expectedRuns: number | undefined;
+  readonly expectedRuns: ReadonlyArray<string> | undefined;
   readonly jobStart: number | undefined;
   readonly origin: OriginClock;
   readonly runs: ReadonlyArray<CaseRun>;
@@ -244,12 +268,16 @@ export function jobTimings(
   runs: ReadonlyArray<CaseRun>,
 ): JobTimings {
   const start = typeof jobStart === "string" && jobStart ? Number(jobStart) : jobStart;
-  const runCount =
-    typeof expectedRuns === "string" && expectedRuns ? Number(expectedRuns) : expectedRuns;
   const started = time(start) ? (start as number) : undefined;
+  const scopes =
+    Array.isArray(expectedRuns) &&
+    expectedRuns.length > 0 &&
+    expectedRuns.every((scope) => typeof scope === "string" && DIGEST.test(scope))
+      ? (expectedRuns as string[])
+      : undefined;
   return {
     job,
-    expectedRuns: count(runCount) && (runCount as number) > 0 ? (runCount as number) : undefined,
+    expectedRuns: scopes,
     jobStart: started,
     origin: started === undefined ? "missing" : clock === EXACT_ORIGIN ? "exact" : "approximate",
     runs,
@@ -386,9 +414,21 @@ export function assessTimings(
   let completeRuns = 0;
   let reportedRuns = 0;
   for (const { job, expectedRuns, jobStart, origin, runs } of jobs) {
-    if (expectedRuns === undefined) uncovered(`${job}: expected test run count missing`);
-    else if (runs.length !== expectedRuns) {
-      uncovered(`${job}: ${runs.length} of ${expectedRuns} test runs reported`);
+    if (expectedRuns === undefined) uncovered(`${job}: expected test runs missing`);
+    else {
+      const awaited = [...expectedRuns];
+      let unexpected = 0;
+      for (const { scope } of runs) {
+        const at = scope === undefined ? -1 : awaited.indexOf(scope);
+        if (at === -1) unexpected++;
+        else awaited.splice(at, 1);
+      }
+      if (awaited.length > 0) {
+        uncovered(
+          `${job}: ${expectedRuns.length - awaited.length} of ${expectedRuns.length} test runs reported`,
+        );
+      }
+      if (unexpected > 0) uncovered(`${job}: ${unexpected} unexpected test runs reported`);
     }
     const problems = new Set<string>();
     for (const run of runs) {

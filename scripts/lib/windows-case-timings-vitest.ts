@@ -84,8 +84,10 @@ export class CaseTimingReporter implements Reporter {
       // Counted from each case's result, apart from the attempts that recorded it.
       for (const test of module.children.allTests()) {
         const { state } = test.result();
+        // A retry can skip itself after a first attempt that ran, and that attempt is recorded.
+        const ran = state !== "skipped" || (test.attempts()[0]?.state ?? "skipped") !== "skipped";
         if (state === "pending") unfinished++;
-        else if (state !== "skipped") {
+        else if (ran) {
           executed++;
           if (!this.#recorded.has(test.id)) missing++;
         }

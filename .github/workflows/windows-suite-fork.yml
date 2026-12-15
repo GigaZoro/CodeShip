@@ -103,7 +103,7 @@ jobs:
         env:
           T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
           WINDOWS_CASE_TIMINGS_JOB: Server ${{ matrix.shard }}
-          WINDOWS_CASE_TIMINGS_RUNS: 1
+          WINDOWS_CASE_TIMINGS_RUNS: vitest:apps/server
         run: node .github/scripts/windows-case-timings.cjs job
 
       - name: Upload first-attempt test timings
@@ -196,7 +196,7 @@ jobs:
         env:
           T3_TEST_WINDOWS_CASE_TIMINGS: ${{ runner.temp }}/windows-case-timings
           WINDOWS_CASE_TIMINGS_JOB: Web
-          WINDOWS_CASE_TIMINGS_RUNS: 1
+          WINDOWS_CASE_TIMINGS_RUNS: vitest:apps/web
         run: node .github/scripts/windows-case-timings.cjs job
 
       - name: Upload first-attempt test timings
@@ -281,8 +281,10 @@ jobs:
             Where-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).scripts.test } |
             ForEach-Object { Resolve-Path -Relative $_.DirectoryName } |
             Where-Object { $_ -notin '.\apps\server', '.\apps\web' }
-          # One Vitest run per package, then the root project's and node --test's, below.
-          "runs=$(@($packages).Count + 2)" >> $env:GITHUB_OUTPUT
+          # Each test run by runner and folder: one Vitest run per package, then the root
+          # project's and node --test's, below.
+          $runs = @($packages | ForEach-Object { "vitest:$_" }) + 'vitest:.' + 'node:.'
+          "runs=$($runs -join ',')" >> $env:GITHUB_OUTPUT
           foreach ($package in $packages) {
             Push-Location $package
             vp run test

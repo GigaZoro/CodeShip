@@ -22,6 +22,7 @@ const {
   jobTimings,
   parseHistory,
   readJobRuns,
+  runScopes,
   serializeHistory,
   updateHistory,
 } = require("../../scripts/lib/windows-case-timings.ts");
@@ -68,7 +69,7 @@ function job(env) {
     : "unnamed job";
   const timings = jobTimings(
     name,
-    env.WINDOWS_CASE_TIMINGS_RUNS,
+    runScopes(env.WINDOWS_CASE_TIMINGS_RUNS),
     env.T3_TEST_WINDOWS_JOB_START,
     env.T3_WINDOWS_DIAGNOSTICS_CLOCK,
     readJobRuns(directory),
@@ -120,7 +121,7 @@ function run(env) {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  // A job whose comparison never ran still counts, with an unknown run count, so it cannot pass.
+  // A job whose comparison never ran still counts, with no expected runs, so it cannot pass.
   const jobs = folders.map((folder, index) => {
     const meta = readMeta(folder);
     const runs = readJobRuns(folder);

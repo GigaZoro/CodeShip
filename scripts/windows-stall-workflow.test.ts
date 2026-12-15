@@ -274,7 +274,7 @@ describe("first-attempt test timings in the full suite", () => {
       ]);
     });
 
-    it("compares whatever the tests did, under the job's own name and test run count", () => {
+    it("compares whatever the tests did, under the job's own name and test runs", () => {
       expect([restore, compare, upload].map((step) => step?.if)).toEqual([
         "always()",
         "always()",
@@ -288,19 +288,27 @@ describe("first-attempt test timings in the full suite", () => {
       expect(compare?.env).toEqual({
         [CASE_TIMINGS_ENV]: records,
         WINDOWS_CASE_TIMINGS_JOB: job.name,
-        WINDOWS_CASE_TIMINGS_RUNS: key === "packages" ? "${{ steps.test.outputs.runs }}" : 1,
+        // The Test step's runs, by runner and the folder each runs from.
+        WINDOWS_CASE_TIMINGS_RUNS: {
+          server: "vitest:apps/server",
+          web: "vitest:apps/web",
+          packages: "${{ steps.test.outputs.runs }}",
+        }[key],
       });
       expect(upload?.with).toMatchObject({ path: records, "if-no-files-found": "ignore" });
       expect(String(upload?.with?.name).startsWith(artifact)).toBe(true);
     });
   });
 
-  it("counts every test runner the Other packages job starts", () => {
+  it("names every test run the Other packages job starts", () => {
     const run = jobs.packages?.steps?.find((step) => step.name === "Test")?.run ?? "";
     const loop = run.slice(run.indexOf("foreach"), run.indexOf("Pop-Location"));
 
     expect({
-      output: run.includes('"runs=$(@($packages).Count + 2)" >> $env:GITHUB_OUTPUT'),
+      output: run.includes(
+        `$runs = @($packages | ForEach-Object { "vitest:$_" }) + 'vitest:.' + 'node:.'
+"runs=$($runs -join ',')" >> $env:GITHUB_OUTPUT`,
+      ),
       perPackage: loop.match(/^\s*vp run test$/gm)?.length,
       afterLoop: run.slice(run.indexOf("Pop-Location")).match(/^\s*(?:vp test run|node --test)\b/gm)
         ?.length,

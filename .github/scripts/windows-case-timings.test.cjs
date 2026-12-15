@@ -17,6 +17,7 @@ const {
   readCaseRun,
   repoPath,
   runProblems,
+  runScope,
   updateHistory,
 } = require("../../scripts/lib/windows-case-timings.ts");
 const { testDurationOutlier } = require("../../scripts/lib/windows-stall.ts");
@@ -31,6 +32,7 @@ const started = Date.UTC(2026, 11, 15, 12);
 const EXACT = "GitHub job started_at";
 const FILE = "00000000000000f0";
 const id = (n) => n.toString(16).padStart(16, "0");
+const SCOPE = runScope("vitest", ".");
 
 // The suite itself runs under these variables on Windows CI, and under node --test's own, which
 // would make a nested node --test report to this one; a fixture gets only what it names.
@@ -68,8 +70,10 @@ const attempt = (n, durationMs, extra = {}) => ({
   ...extra,
 });
 
-function writeRun(directory, cases, end = {}) {
-  const records = openCaseRecords(directory, "vitest");
+// `run` names the run as a job's workflow step lists it.
+function writeRun(directory, cases, end = {}, run = "vitest:.") {
+  const [runner, folder] = run.split(":");
+  const records = openCaseRecords(directory, runner, folder);
   for (const record of cases) records.case(record);
   records.end({
     files: 1,
@@ -110,13 +114,13 @@ const readLines = (file) =>
         .map((line) => JSON.parse(line))
     : [];
 
-function compareJob({ work, temp }, records, job, runs = 1, clock = EXACT) {
+function compareJob({ work, temp }, records, job, runs = "vitest:.", clock = EXACT) {
   return execFileSync(process.execPath, [script, "job"], {
     encoding: "utf8",
     env: childEnv({
       [CASE_TIMINGS_ENV]: records,
       WINDOWS_CASE_TIMINGS_JOB: job,
-      WINDOWS_CASE_TIMINGS_RUNS: String(runs),
+      WINDOWS_CASE_TIMINGS_RUNS: runs,
       T3_TEST_WINDOWS_JOB_START: String(started),
       T3_WINDOWS_DIAGNOSTICS_CLOCK: clock,
       RUNNER_TEMP: temp,
@@ -210,7 +214,7 @@ test("a minute from an estimated start is labelled approximate wherever the stal
   // An exact case start still gives an estimated minute when the job's own start was estimated.
   const second = path.join(space.temp, "second-job");
   writeRun(second, [attempt(2, 15_201, { startTime: started + 400_000 })]);
-  compareJob(space, second, "Web", 1, "runner clock");
+  compareJob(space, second, "Web", "vitest:.", "runner clock");
 
   const lines = stallReportLines(space);
 
@@ -247,7 +251,7 @@ test("a history kept as measured leaves the 15 s boundary where the median puts 
   );
   const run = readCaseRun(
     [
-      { type: "start", runner: "vitest" },
+      { type: "start", runner: "vitest", scope: SCOPE },
       { type: "case", ...attempt(1, 15_200.3) },
       {
         type: "end",
@@ -266,7 +270,7 @@ test("a history kept as measured leaves the 15 s boundary where the median puts 
   );
 
   const { verdict, counts } = assessTimings(
-    [jobTimings("Web", 1, started, EXACT, [run])],
+    [jobTimings("Web", [SCOPE], started, EXACT, [run])],
     ["Web"],
     history,
   );
@@ -338,12 +342,12 @@ test("a job's timings artifact carries validated values, never the text of its v
       T3_WINDOWS_DIAGNOSTICS_CLOCK: "Error: SECRET clock failure",
     }),
     job({
-      WINDOWS_CASE_TIMINGS_RUNS: "1",
+      WINDOWS_CASE_TIMINGS_RUNS: "vitest:C:\\Users\\SECRET",
       T3_TEST_WINDOWS_JOB_START: String(started),
       T3_WINDOWS_DIAGNOSTICS_CLOCK: EXACT,
     }),
     job({
-      WINDOWS_CASE_TIMINGS_RUNS: "1",
+      WINDOWS_CASE_TIMINGS_RUNS: "vitest:.",
       T3_TEST_WINDOWS_JOB_START: String(started),
       T3_WINDOWS_DIAGNOSTICS_CLOCK: "runner clock",
     }),
@@ -351,8 +355,14 @@ test("a job's timings artifact carries validated values, never the text of its v
 
   assert.deepEqual(written, [
     { version: 1, job: "Web" },
-    { version: 1, job: "Web", expectedRuns: 1, jobStart: started, clock: EXACT },
-    { version: 1, job: "Web", expectedRuns: 1, jobStart: started },
+    {
+      version: 1,
+      job: "Web",
+      expectedRuns: [runScope("vitest", "C:\\Users\\SECRET")],
+      jobStart: started,
+      clock: EXACT,
+    },
+    { version: 1, job: "Web", expectedRuns: [SCOPE], jobStart: started },
   ]);
 });
 
@@ -361,7 +371,7 @@ test("a job outside the workflow's names, or with no test runs expected, cannot 
   const artifacts = path.join(space.root, "artifacts");
   // Unchecked, the first job's name reached every summary and the two empty jobs read as complete.
   const jobs = [
-    { job: "Error SECRET clock failure", runs: "1", cases: [attempt(1, 10)] },
+    { job: "Error SECRET clock failure", runs: "vitest:.", cases: [attempt(1, 10)] },
     { job: "Web", runs: " " },
     { job: "Server 1", runs: "0" },
   ];
@@ -395,7 +405,7 @@ test("a job outside the workflow's names, or with no test runs expected, cannot 
     },
     {
       notice: [
-        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (2 of 3 jobs reported timings; 1 unexpected jobs reported timings; unlabeled timings 1: expected test run count missing; Web: expected test run count missing; Server 1: expected test run count missing)",
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (2 of 3 jobs reported timings; 1 unexpected jobs reported timings; unlabeled timings 1: expected test runs missing; Web: expected test runs missing; Server 1: expected test runs missing)",
       ],
       leaks: 0,
       history: false,
@@ -413,7 +423,7 @@ test("a fast sibling, missing history and incomplete records manufacture no stal
   );
   const complete = readCaseRun(
     [
-      { type: "start", runner: "vitest" },
+      { type: "start", runner: "vitest", scope: SCOPE },
       { type: "case", ...attempt(1, 140) },
       { type: "case", ...attempt(2, 15_201) },
       { type: "case", ...attempt(3, 900) },
@@ -434,10 +444,13 @@ test("a fast sibling, missing history and incomplete records manufacture no stal
       .map((record) => JSON.stringify(record))
       .join("\n"),
   );
-  const cut = readCaseRun(JSON.stringify({ type: "start", runner: "node" }) + '\n{"type":"ca');
+  const nodeScope = runScope("node", ".");
+  const cut = readCaseRun(
+    JSON.stringify({ type: "start", runner: "node", scope: nodeScope }) + '\n{"type":"ca',
+  );
 
   const { verdict, counts, flagged, reasons } = assessTimings(
-    [jobTimings("Web", 2, started, EXACT, [complete, cut])],
+    [jobTimings("Web", [SCOPE, nodeScope], started, EXACT, [complete, cut])],
     ["Web"],
     history,
   );
@@ -455,10 +468,13 @@ test("a fast sibling, missing history and incomplete records manufacture no stal
 
 function artifactsOf(space, jobs) {
   const artifacts = path.join(space.root, "artifacts");
-  for (const [index, { job, runs, expectedRuns = runs.length }] of jobs.entries()) {
+  for (const [
+    index,
+    { job, runs, expectedRuns = runs.map(({ run = "vitest:." }) => run) },
+  ] of jobs.entries()) {
     const folder = path.join(artifacts, `job-${index}`);
-    for (const { cases, end } of runs) writeRun(folder, cases, end);
-    compareJob(space, folder, job, expectedRuns);
+    for (const { cases, end, run } of runs) writeRun(folder, cases, end, run);
+    compareJob(space, folder, job, expectedRuns.join(","));
   }
   return artifacts;
 }
@@ -471,7 +487,10 @@ test("a run is clean only when every job's runs are complete, and its first atte
     { job: "Web", runs: [{ cases: [attempt(2, 3_000)] }] },
     {
       job: "Other packages",
-      runs: [{ cases: [attempt(3, 10, { state: "failed" })] }, { cases: [attempt(4, 20)] }],
+      runs: [
+        { cases: [attempt(3, 10, { state: "failed" })], run: "vitest:packages/a" },
+        { cases: [attempt(4, 20)], run: "node:." },
+      ],
     },
   ]);
 
@@ -505,7 +524,11 @@ test("a run is clean only when every job's runs are complete, and its first atte
 test("missing jobs, missing runs, unrecorded cases and shared identities keep a run from qualifying or adding to the history", (t) => {
   const space = workspace(t);
   const artifacts = artifactsOf(space, [
-    { job: "Server 1", runs: [{ cases: [attempt(1, 10)] }], expectedRuns: 2 },
+    {
+      job: "Server 1",
+      runs: [{ cases: [attempt(1, 10)] }],
+      expectedRuns: ["vitest:.", "vitest:apps/server"],
+    },
     { job: "Web", runs: [{ cases: [attempt(1, 10), attempt(2, 10)], end: { executed: 3 } }] },
     { job: "Other packages", runs: [{ cases: [attempt(3, 10)] }] },
   ]);
@@ -581,6 +604,7 @@ test("environment is cleared", () => {
       files: files.length,
       runner: run.runner,
       states: run.cases.map(({ state }) => state).toSorted(),
+      ranFrom: run.scope === runScope("node", repoPath(space.work)),
       clocks: [...new Set(run.cases.map(({ clock }) => clock))],
       distinct: new Set(run.cases.map(({ id }) => id)).size,
       twin: run.cases.some(({ id }) => id === caseDigest("node", file, "skipped twin", 1)),
@@ -603,6 +627,7 @@ test("environment is cleared", () => {
         "passed",
         "passed",
       ],
+      ranFrom: true,
       clocks: ["approximate"],
       distinct: 9,
       twin: true,
@@ -696,6 +721,38 @@ test("a job outside the expected ones cannot stand in for one that reported noth
     {
       notice: [
         "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 2 first attempts compared with their own median, 2 of 2 test runs complete (1 of 2 jobs reported timings; 1 unexpected jobs reported timings)",
+      ],
+      history: false,
+    },
+  );
+});
+
+test("a test run of another runner or folder cannot stand in for one the job expects", (t) => {
+  const space = workspace(t);
+  // Counted alone, these three runs match the three the job expects, though node --test never reported.
+  const artifacts = artifactsOf(space, [
+    {
+      job: "Other packages",
+      runs: [
+        { cases: [attempt(1, 10)], run: "vitest:packages/a" },
+        { cases: [attempt(2, 10)], run: "vitest:." },
+        { cases: [attempt(3, 10)], run: "vitest:." },
+      ],
+      // As the workflow's PowerShell step names a package folder.
+      expectedRuns: ["vitest:.\\packages\\a", "vitest:.", "node:."],
+    },
+  ]);
+
+  const output = compareRun(space, artifacts, ["Other packages"]);
+
+  assert.deepEqual(
+    {
+      notice: output.split("\n").filter((line) => line.startsWith("::notice")),
+      history: fs.existsSync(space.history),
+    },
+    {
+      notice: [
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 3 first attempts compared with their own median, 3 of 3 test runs complete (Other packages: 2 of 3 test runs reported; Other packages: 1 unexpected test runs reported)",
       ],
       history: false,
     },
