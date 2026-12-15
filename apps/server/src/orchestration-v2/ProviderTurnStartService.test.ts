@@ -127,7 +127,10 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
-import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
+import {
+  CodexAppServerRequestError,
+  CodexAppServerTransportClosedError,
+} from "effect-codex-app-server/errors";
 import * as ServerSettings from "../serverSettings.ts";
 import { AutoQuotaRouting, QuotaRouteUnavailable } from "./AutoQuotaRouting.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -6398,6 +6401,23 @@ effectIt.effect("fails rather than retries a provider thread request with an unk
     expect(harness.startRootRun).not.toHaveBeenCalled();
     expect(harness.projection().runs.at(-1)?.status).toBe("failed");
   }),
+);
+
+effectIt.effect(
+  "leaves the run starting for a retry when the Codex connection closed (AB#12148)",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        ensureThreadFailure: new CodexAppServerTransportClosedError(),
+      });
+
+      const error = yield* harness.startWithRetry.pipe(Effect.flip);
+
+      expect(error._tag).toBe("ProviderTurnStartError");
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+    }),
 );
 
 effectIt.effect("fails rather than starts a fresh thread when a resume outcome is unknown", () =>

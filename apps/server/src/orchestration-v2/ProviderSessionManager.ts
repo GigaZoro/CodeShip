@@ -2281,6 +2281,16 @@ export const layerWithOptions = (
               onNone: () => Effect.void,
               onSome: (entry) =>
                 Effect.gen(function* () {
+                  // A release closes the provider process; a load still in flight fails with it.
+                  yield* Effect.logInfo("orchestration-v2.provider-session-released", {
+                    providerSessionId: input.providerSessionId,
+                    driver: entry.runtime.driver,
+                    reason: input.reason,
+                    ...(input.detail === undefined ? {} : { detail: input.detail }),
+                    loadsInFlight: [...entry.busyTurns].filter((key) =>
+                      key.startsWith(BUSY_LOAD_PREFIX),
+                    ).length,
+                  });
                   const detachedForUpdate =
                     input.reason === "server_shutdown" && (yield* isEntryDetachedForUpdate(entry));
                   if (detachedForUpdate) {
