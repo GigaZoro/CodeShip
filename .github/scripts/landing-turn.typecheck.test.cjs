@@ -7,7 +7,7 @@ const path = require("node:path");
 const {
   land,
   landRemote,
-  testing: { acquireCheckoutSlot, unansweredCause },
+  testing: { acquireCheckoutSlot, sourceErrorScan, unansweredCause },
 } = require("./landing-turn.cjs");
 const { recordLandingPass } = require("./landing-record.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -20,10 +20,10 @@ const STEPS = "early-steps.log";
 const LOCKED = "---\npackageManagerDependencies: {}\n\n---\nlockfileVersion: '9.0'\n";
 const INSTALLED = "lockfileVersion: '9.0'\n";
 
-// Stands in for the worktree's `vp`, whose `fmt` finds every file formatted. In `run --cache --filter <package> typecheck`,
-// a package with a file that holds "type error" fails, "compiler missing" fails with no type error, "hung up" is killed,
-// "takes long" keeps running and "saved meanwhile" is an edit saved while it runs, which fixes the file. It logs each
-// package it typechecks, and each install, which a landing must not run: release holds a worktree reinstalled after setup.
+// The worktree's `vp`. A package typechecks with an error in its file holding "type error", none in a source file for
+// "compiler missing" or "build info unwritable", is killed for "hung up", runs on for "takes long", and fixes a file
+// holding "saved meanwhile" while it runs. It logs each package it typechecks and each install, which a landing must not
+// run: release holds a worktree reinstalled after setup.
 function installTypechecker(dir, version = "1.0.0") {
   const install = path.join(dir, "node_modules", "vite-plus");
   fs.mkdirSync(path.join(install, "bin"), { recursive: true });
@@ -45,7 +45,7 @@ function installTypechecker(dir, version = "1.0.0") {
       'const dir = fs.readdirSync("packages").map((each) => path.join("packages", each))',
       '  .find((each) => JSON.parse(fs.readFileSync(path.join(each, "package.json"), "utf8")).name === name);',
       "const sources = fs.readdirSync(dir, { recursive: true }).map((file) => path.join(dir, file));",
-      'const holds = (text) => sources.some((file) => fs.statSync(file).isFile() && fs.readFileSync(file, "utf8").includes(text));',
+      'const holds = (text) => sources.find((file) => fs.statSync(file).isFile() && fs.readFileSync(file, "utf8").includes(text));',
       "for (const file of sources) {",
       '  if (fs.statSync(file).isFile() && fs.readFileSync(file, "utf8").includes("saved meanwhile")) {',
       '    fs.writeFileSync(file, "export const value = 4;\\n");',
@@ -54,7 +54,14 @@ function installTypechecker(dir, version = "1.0.0") {
       'if (holds("hung up")) process.kill(process.pid, "SIGKILL");',
       'if (holds("takes long")) setInterval(() => {}, 1000);',
       'else if (holds("compiler missing")) { console.error("Error: Cannot find module \'@effect/tsgo-linux-x64\'"); process.exit(1); }',
-      'else if (holds("type error")) { console.error(`${dir}: error TS2322`); process.exit(2); }',
+      'else if (holds("build info unwritable")) {',
+      "  console.error(\"error TS5033: Could not write file 'tsconfig.tsbuildinfo': EACCES: permission denied.\");",
+      "  process.exit(1);",
+      "}",
+      'else if (holds("type error")) {',
+      "  console.error(`${holds(\"type error\")}(1,14): error TS2322: Type 'string' is not assignable to type 'number'.`);",
+      "  process.exit(2);",
+      "}",
     ].join("\n"),
   );
   fs.appendFileSync(path.join(dir, ".git", "info", "exclude"), `node_modules/\n${STEPS}\n`);
@@ -386,32 +393,36 @@ test("an untracked file git is set not to show still stops the landing, since a 
   }
 });
 
-test("a typecheck that fails with no type error leaves the landing to check:changed", async () => {
-  const { root, origin, dir, edit } = workspace();
-  try {
-    // As an install that lacks the compiler: the commit's code is not what failed.
-    edit("packages/app/src/app.ts", "// compiler missing\nexport const value = 2;\n");
-    const reports = [];
-    let checked = false;
+for (const [marker, as] of [
+  ["compiler missing", "an install that lacks the compiler"],
+  ["build info unwritable", "a build info file it cannot write"],
+]) {
+  test(`a typecheck that fails with no error in a source file, as ${as}, leaves the landing to check:changed`, async () => {
+    const { root, origin, dir, edit } = workspace();
+    try {
+      edit("packages/app/src/app.ts", `// ${marker}\nexport const value = 2;\n`);
+      const reports = [];
+      let checked = false;
 
-    const landed = await land({
-      cwd: dir,
-      remote: origin,
-      check: () => (checked = true),
-      report: (line) => reports.push(line),
-    });
+      const landed = await land({
+        cwd: dir,
+        remote: origin,
+        check: () => (checked = true),
+        report: (line) => reports.push(line),
+      });
 
-    assert.equal(landed.status, "landed");
-    assert.equal(checked, true);
-    assert.deepEqual(steps(dir), ["@fixture/app"]);
-    assert.match(
-      reports.join("\n"),
-      /@fixture\/app gave no answer \(exit code 1 with no type error\)/,
-    );
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
+      assert.equal(landed.status, "landed");
+      assert.equal(checked, true);
+      assert.deepEqual(steps(dir), ["@fixture/app"]);
+      assert.match(
+        reports.join("\n"),
+        /@fixture\/app gave no answer \(exit code 1 with no error in a source file\)/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("a shallow clone that lacks the commit main and the branch share still offloads, with the drift check", async () => {
   const { root, git, dir, edit } = workspace();
@@ -556,20 +567,56 @@ test("a typecheck that cannot finish leaves the landing to check:changed", POSIX
   }
 });
 
-test("only a typecheck that ran to a type error, or passed, answers for the commit", () => {
+test("only a typecheck that ran to an error in a source file, or passed, answers for the commit", () => {
   // Whatever exit code Windows gave a process tree the time limit stopped.
   assert.match(
-    unansweredCause({ code: 1, signal: null, stopped: true, typeError: true }),
+    unansweredCause({ code: 1, signal: null, stopped: true, sourceError: true }),
     /ran out of the early typecheck's time/,
   );
   assert.equal(
-    unansweredCause({ code: null, signal: "SIGKILL", stopped: false, typeError: false }),
+    unansweredCause({ code: null, signal: "SIGKILL", stopped: false, sourceError: false }),
     "stopped by SIGKILL",
   );
   assert.equal(
-    unansweredCause({ code: 1, signal: null, stopped: false, typeError: false }),
-    "exit code 1 with no type error",
+    unansweredCause({ code: 1, signal: null, stopped: false, sourceError: false }),
+    "exit code 1 with no error in a source file",
   );
-  assert.equal(unansweredCause({ code: 2, signal: null, stopped: false, typeError: true }), null);
-  assert.equal(unansweredCause({ code: 0, signal: null, stopped: false, typeError: false }), null);
+  assert.equal(unansweredCause({ code: 2, signal: null, stopped: false, sourceError: true }), null);
+  assert.equal(
+    unansweredCause({ code: 0, signal: null, stopped: false, sourceError: false }),
+    null,
+  );
+});
+
+test("an error counts against the commit only where the compiler places it in a source file", () => {
+  const found = (...chunks) => {
+    const scan = sourceErrorScan();
+    return chunks.some((chunk) => scan(chunk));
+  };
+  const red = (text) => `\u001b[91m${text}\u001b[0m`;
+
+  assert.equal(
+    found("src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"),
+    true,
+  );
+  // tsgo with --pretty, and `astro check`, which renames the code after the source that reported it.
+  assert.equal(
+    found(
+      `\u001b[96msrc/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - ${red("error")} TS2322: x\n`,
+    ),
+    true,
+  );
+  assert.equal(found(`src/pages/index.astro:3:7 - ${red("error")} ts(2322): x\n`), true);
+  assert.equal(found(`src/pages/index.astro:3:7 - ${red("error")} astro(4000): x\n`), true);
+  // Split between chunks, inside a colour code too.
+  assert.equal(found("src/a.ts:1:14 - \u001b[9", "1merror\u001b[0m TS2322: x\n"), true);
+  assert.equal(found("src/a.ts(1,", "14): error TS2322: x\n"), true);
+
+  assert.equal(
+    found(
+      "error TS5033: Could not write file 'tsconfig.tsbuildinfo': EACCES: permission denied.\n",
+    ),
+    false,
+  );
+  assert.equal(found("Error: Cannot find module '@effect/tsgo-linux-x64'\n"), false);
 });

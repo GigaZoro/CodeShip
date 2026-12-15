@@ -3381,8 +3381,12 @@ function releaseNotesFailure(cwd, base, head, report) {
 
 // The early typecheck's packages that have not run within this are left to check:changed: it must not hold a landing up.
 const EARLY_TYPECHECK_TIMEOUT_MS = 10 * 60 * 1000;
-// A type error as tsgo (`error TS2322`) and `astro check` (`error ts(2322)`) print it.
-const TYPE_ERROR = /\berror (?:TS\d+|ts\(\d+\))/;
+// An error located in a source file, as tsgo prints it (`a.ts(1,14): error TS2322`, or `a.ts:1:14 - error TS2322` when
+// pretty) and `astro check` does (`a.astro:1:14 - error ts(2322)`). One with no file, such as TS5033 for a build info file
+// it cannot write, is no fault of the commit.
+const SOURCE_ERROR = /(?:\(\d+,\d+\):|:\d+:\d+ -) error (?:TS\d+|[\w-]*\(\d+\))/;
+// Enough of the output before a chunk for an error that ends in it, colour codes included.
+const SOURCE_ERROR_TAIL = 256;
 // pnpm's copy of the lockfile it installed: the last document of the committed one.
 const INSTALLED_LOCKFILE = "node_modules/.pnpm/lock.yaml";
 
@@ -3503,42 +3507,49 @@ async function firstFailingTypecheck(
   });
 }
 
-/** Runs the typecheck of package `name`; `typeError` says whether its output reported one. */
+/** Runs the typecheck of package `name`; `sourceError` says whether its output reported an error in a source file. */
 async function runEarlyTypecheck(bin, name, cwd, timeoutMs) {
   const tree = spawnTree(process.execPath, [bin, "run", "--cache", "--filter", name, "typecheck"], {
     cwd,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  let typeError = false;
+  let sourceError = false;
   for (const stream of [tree.child.stdout, tree.child.stderr]) {
-    let tail = "";
     stream.setEncoding("utf8");
-    stream.on("data", (chunk) => {
-      // To stderr, so the CLI's last stdout line stays its JSON result.
-      process.stderr.write(chunk);
-      const text = tail + stripVTControlCharacters(chunk);
-      typeError ||= TYPE_ERROR.test(text);
-      tail = text.slice(-32);
-    });
+    // To stderr, so the CLI's last stdout line stays its JSON result; `pipe` holds the output while stderr is full.
+    stream.pipe(process.stderr, { end: false });
+    const scan = sourceErrorScan();
+    stream.on("data", (chunk) => (sourceError ||= scan(chunk)));
   }
   const cancelTimer = runAfter(timeoutMs, tree.stop);
   try {
-    return { ...(await tree.done), typeError };
+    return { ...(await tree.done), sourceError };
   } catch (error) {
-    return { code: null, error, typeError };
+    return { code: null, error, sourceError };
   } finally {
     cancelTimer();
   }
 }
 
+/** Reads one output stream chunk by chunk, answering whether the chunk ends an error located in a source file. */
+function sourceErrorScan() {
+  let tail = "";
+  return (chunk) => {
+    // Stripped once joined, since a colour code can be split between chunks.
+    const raw = tail + chunk;
+    tail = raw.slice(-SOURCE_ERROR_TAIL);
+    return SOURCE_ERROR.test(stripVTControlCharacters(raw));
+  };
+}
+
 /** Why an early typecheck says nothing about the commit, or null when its exit code is its answer. */
-function unansweredCause({ code, signal, stopped, error, typeError }) {
+function unansweredCause({ code, signal, stopped, error, sourceError }) {
   if (error) return error.message;
   // Before the code: Windows gives a process tree it ends exit code 1.
   if (stopped) return "it ran out of the early typecheck's time";
   if (code === null) return `stopped by ${signal}`;
-  // As when the install lacks the compiler: only a type error is the commit's fault.
-  return code === 0 || typeError ? null : `exit code ${code} with no type error`;
+  // As when the install lacks the compiler: only an error in a source file is the commit's fault.
+  return code === 0 || sourceError ? null : `exit code ${code} with no error in a source file`;
 }
 
 // Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
@@ -7108,6 +7119,7 @@ module.exports = {
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
     dropTransientRef,
+    sourceErrorScan,
     unansweredCause,
     fetchMain,
     rebaseOnto,

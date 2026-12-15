@@ -248,7 +248,7 @@ Next, `land` typechecks each package the branch changes on the commit about to q
 since a typecheck run before the last edit says nothing about the commit that lands; `vp run --cache` replays a package whose inputs already passed.
 It uses the worktree's own install and installs nothing, since release holds a worktree whose installed files changed after setup,
 so a commit whose `pnpm-lock.yaml` is not the one pnpm installed (`node_modules/.pnpm/lock.yaml`), as after a rebase onto main's, is left to `check:changed`,
-as are a branch git cannot diff against main, as in a shallow clone, a package whose typecheck fails without reporting a type error, as when the install lacks the compiler,
+as are a branch git cannot diff against main, as in a shallow clone, a package whose typecheck fails without naming an error in a source file, as when the install lacks the compiler,
 and the packages it cannot reach within ten minutes in all.
 It reads the working tree, from the workspace's manifests to each package's sources, so an edit saved while it runs stops the landing with `uncommitted`.
 A landing that leaves for another host typechecks the branch's own commit before it goes, since the host's worktree has nothing installed; the host's `check:changed` covers its rebase.
