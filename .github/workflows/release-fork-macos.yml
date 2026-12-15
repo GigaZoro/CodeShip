@@ -51,10 +51,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.release.outputs.sha }}
-      runner: ${{ steps.runner.outputs.runner }}
-      sign_runner: ${{ steps.runner.outputs.sign_runner }}
-      # Keep the ARM64 runner through the launch check when Intel can sign alongside it.
-      start_stage: ${{ steps.bundle.outputs.start_stage == 'build' && endsWith(steps.runner.outputs.sign_runner, '-intel') && 'build-verify' || steps.bundle.outputs.start_stage }}
+      start_stage: ${{ steps.bundle.outputs.start_stage }}
       clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
       clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ steps.public_config.outputs.clerk_cli_oauth_client_id }}
@@ -100,17 +97,6 @@ jobs:
             /.env.example
             /.github/scripts/fork-release.cjs
           sparse-checkout-cone-mode: false
-
-      - id: runner
-        name: Select hosted macOS runners
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MACOS_RUNNER: ${{ inputs.runner }}
-          MACOS_SIGN_RUNNER: ${{ inputs.sign_runner }}
-        run: |
-          set -euo pipefail
-          node .github/scripts/fork-release.cjs macos-runners "$MACOS_RUNNER" "$MACOS_SIGN_RUNNER" > "$RUNNER_TEMP/macos-runners"
-          cat "$RUNNER_TEMP/macos-runners" >> "$GITHUB_OUTPUT"
 
       - id: bundle
         name: Select build stage
@@ -189,17 +175,54 @@ jobs:
           retention-days: 3
           compression-level: 0
 
-  metadata_mac:
+  # This job and its dependents can restart on another image without repeating
+  # the immutable upload in Preflight.
+  runners:
+    name: Select hosted macOS runners
     needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.runner.outputs.runner }}
+      sign_runner: ${{ steps.runner.outputs.sign_runner }}
+      # Keep the ARM64 runner through the launch check when Intel can sign alongside it.
+      start_stage: ${{ needs.preflight.outputs.start_stage == 'build' && endsWith(steps.runner.outputs.sign_runner, '-intel') && 'build-verify' || needs.preflight.outputs.start_stage }}
+    steps:
+      - &fetch-release-script
+        name: Fetch fork-release.cjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p .github/scripts
+          gh api --header 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/scripts/fork-release.cjs?ref=$GITHUB_SHA" \
+            > .github/scripts/fork-release.cjs
+
+      - id: runner
+        name: Select hosted macOS runners
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_RUNNER: ${{ inputs.runner }}
+          MACOS_SIGN_RUNNER: ${{ inputs.sign_runner }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/fork-release.cjs macos-runners "$MACOS_RUNNER" "$MACOS_SIGN_RUNNER" > "$RUNNER_TEMP/macos-runners"
+          cat "$RUNNER_TEMP/macos-runners" >> "$GITHUB_OUTPUT"
+
+  metadata_mac:
+    needs: [preflight, runners]
     uses: ./.github/workflows/release-codex-metadata.yml
     with:
       ref: ${{ needs.preflight.outputs.sha }}
       target: aarch64-apple-darwin
-      runner: ${{ needs.preflight.outputs.runner }}
+      runner: ${{ needs.runners.outputs.runner }}
 
   desktop_mac_arm64:
     name: Desktop macOS arm64
-    needs: [preflight, metadata_mac]
+    needs: [preflight, runners, metadata_mac]
     uses: ./.github/workflows/release-desktop.yml
     secrets: inherit
     with:
@@ -213,8 +236,8 @@ jobs:
       relay_url: ${{ needs.preflight.outputs.relay_url }}
       codex_metadata_key: ${{ needs.metadata_mac.outputs.cache_key }}
       label: macOS arm64
-      runner: ${{ needs.preflight.outputs.runner }}
-      sign_runner: ${{ needs.preflight.outputs.sign_runner }}
+      runner: ${{ needs.runners.outputs.runner }}
+      sign_runner: ${{ needs.runners.outputs.sign_runner }}
       platform: mac
       target: dmg
       arch: arm64
@@ -222,7 +245,7 @@ jobs:
       resource_key: darwin-arm64
       launch_check: true
       timeout_minutes: 60
-      start_stage: ${{ needs.preflight.outputs.start_stage }}
+      start_stage: ${{ needs.runners.outputs.start_stage }}
 
   attach:
     name: Attach to the release
@@ -267,15 +290,7 @@ jobs:
       contents: read
     steps:
       # Checkout's credential cleanup enumerates unrelated gitlinks in .repos.
-      - name: Fetch fork-release.cjs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p .github/scripts
-          gh api --header 'Accept: application/vnd.github.raw+json' \
-            "repos/$GITHUB_REPOSITORY/contents/.github/scripts/fork-release.cjs?ref=$GITHUB_SHA" \
-            > .github/scripts/fork-release.cjs
+      - *fetch-release-script
 
       - name: Rerun or replace this build while its release is the latest
         env:

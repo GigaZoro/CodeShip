@@ -31,6 +31,7 @@ const Steps = Schema.Array(
   }),
 );
 const WorkflowJob = Schema.Struct({
+  name: Schema.optional(Schema.String),
   "timeout-minutes": Schema.optional(Schema.Union([Schema.Number, Schema.String])),
   if: Schema.optional(Schema.String),
   permissions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
@@ -319,7 +320,7 @@ describe("fork release", () => {
       "name: Download signed macOS build for publisher ${{ steps.bundle.outputs.run_id }}",
     );
     expect(readWorkflow("release-fork-macos.yml").jobs.desktop_mac_arm64?.with?.start_stage).toBe(
-      "${{ needs.preflight.outputs.start_stage }}",
+      "${{ needs.runners.outputs.start_stage }}",
     );
     expect(workflowSource("release-fork-macos.yml")).toMatch(/^run-name:.*github\.ref_type/m);
   });
@@ -401,11 +402,11 @@ describe("fork release", () => {
     for (const name of verifyDownloads) expect(signUploads).toContain(name);
   });
 
-  it("uses the preflight's allow-listed ARM64 and signing images across the macOS release", () => {
+  it("can reselect the hosted Mac runners without repeating the preflight artifact uploads", () => {
     const file = "release-fork-macos.yml";
     const { jobs, on } = readWorkflow(file);
     expect(workflowSource(file)).toContain(
-      "steps.bundle.outputs.start_stage == 'build' && endsWith(steps.runner.outputs.sign_runner, '-intel') && 'build-verify' || steps.bundle.outputs.start_stage",
+      "needs.preflight.outputs.start_stage == 'build' && endsWith(steps.runner.outputs.sign_runner, '-intel') && 'build-verify' || needs.preflight.outputs.start_stage",
     );
     expect(on?.workflow_dispatch?.inputs?.runner).toEqual({
       default: "auto",
@@ -415,14 +416,26 @@ describe("fork release", () => {
       default: "auto",
       options: ["auto", "macos-26-intel", "macos-15-intel", "macos-26", "macos-15", "xcode-27"],
     });
-    expect(workflowSource(file)).toContain(
+    const selection = jobs.runners!;
+    expect(selection.name).toBe("Select hosted macOS runners");
+    expect(selection.needs).toBe("preflight");
+    const select = selection.steps!.find((step) =>
+      step.run?.includes("fork-release.cjs macos-runners"),
+    );
+    expect(select?.env?.RUN_ID).toBe("${{ github.run_id }}");
+    expect(select?.env?.RUN_ATTEMPT).toBe("${{ github.run_attempt }}");
+    expect(select?.run).toContain(
       'fork-release.cjs macos-runners "$MACOS_RUNNER" "$MACOS_SIGN_RUNNER"',
     );
+    expect(selection.steps!.some((step) => step.uses?.startsWith("actions/upload-artifact"))).toBe(
+      false,
+    );
+    expect(jobsNeededBy(jobs, "metadata_mac")).toContain("runners");
     for (const job of [jobs.metadata_mac, jobs.desktop_mac_arm64]) {
-      expect(job?.with?.runner).toBe("${{ needs.preflight.outputs.runner }}");
+      expect(job?.with?.runner).toBe("${{ needs.runners.outputs.runner }}");
     }
     expect(jobs.desktop_mac_arm64?.with?.sign_runner).toBe(
-      "${{ needs.preflight.outputs.sign_runner }}",
+      "${{ needs.runners.outputs.sign_runner }}",
     );
     // Fresh releases sign on an Intel macOS pool off the congested ARM64 pool.
     const defaults = selectMacosRunners("auto", "auto", {

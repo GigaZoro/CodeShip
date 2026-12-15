@@ -29,10 +29,18 @@ const MACOS_ARM64_RUNNERS = ["macos-26", "macos-15", "xcode-27"];
 const MACOS_INTEL_RUNNERS = ["macos-26-intel", "macos-15-intel"];
 const MACOS_SIGN_RUNNERS = [...MACOS_INTEL_RUNNERS, ...MACOS_ARM64_RUNNERS];
 const MACOS_RUNNERS = [...MACOS_ARM64_RUNNERS, ...MACOS_INTEL_RUNNERS];
+const RUNNER_SELECTION = "Select hosted macOS runners";
+const RUNNER_HISTORY_LIMIT = 6;
 const SIGN_JOB_NAME = "Desktop macOS arm64 / Sign macOS arm64";
 const VERIFY_JOB_NAME = "Desktop macOS arm64 / Verify";
 const BUILD_VERIFY_JOB_NAME = "Desktop macOS arm64 / Build and verify macOS arm64";
 const STAGE_READY_JOB_NAME = "Desktop macOS arm64 / Wait for Mac stage";
+const MACOS_BUILD_JOBS = [
+  BUILD_VERIFY_JOB_NAME,
+  "Desktop macOS arm64 / Build macOS arm64",
+  "metadata_mac / build",
+];
+const RECOVERY_JOB_NAME = "Recover the macOS build";
 const WAIT_FOR_SIGNING_STEP = "Wait for signing";
 const MACOS_ALERT_THRESHOLD = 3;
 const RELEASE_TAG = /^v[0-9]+\.[0-9]+\.[0-9]+$/;
@@ -354,12 +362,47 @@ function supportsRunnerInput(preflight) {
   );
 }
 
-function supportsSignRunner(preflight) {
-  return Boolean(
+function supportsSignRunner(preflight, jobs) {
+  return (
+    jobs.some((job) => job.name === RUNNER_SELECTION && job.conclusion === "success") ||
     preflight?.steps?.some(
-      (step) => step.name === "Select hosted macOS runners" && step.conclusion === "success",
-    ),
+      (step) => step.name === RUNNER_SELECTION && step.conclusion === "success",
+    )
   );
+}
+
+function needsRecovery(job) {
+  return (
+    job.name !== RECOVERY_JOB_NAME && !["success", "skipped", "neutral"].includes(job.conclusion)
+  );
+}
+
+// Restarting selection also reruns the stage observer and all Mac jobs. They
+// must not have produced immutable artifacts in any attempt of this run.
+function restartableSelection(jobs, attempt, history = jobs) {
+  const selection = jobs.find((job) => job.name === RUNNER_SELECTION);
+  const preflight = jobs.find((job) => job.name === "Preflight");
+  if (
+    preflight?.conclusion !== "success" ||
+    !preflight.steps?.some(
+      (step) => step.name === "Upload JS bundle" && step.conclusion === "success",
+    ) ||
+    selection?.conclusion !== "success" ||
+    selection.run_attempt !== attempt ||
+    !Number.isSafeInteger(selection.id) ||
+    selection.id <= 0
+  )
+    return undefined;
+  const missed = jobs.find(
+    (job) => macosRunnerLabel(job, MACOS_ARM64_RUNNERS) && gotNoRunner([job]),
+  );
+  if (!missed || !MACOS_BUILD_JOBS.includes(missed.name)) return undefined;
+  if (history.some((job) => macosRunnerLabel(job) && (job.runner_id || job.steps?.length)))
+    return undefined;
+  const unexpected = jobs.some(
+    (job) => job !== missed && needsRecovery(job) && !failedWaitingFor(job, missed),
+  );
+  return unexpected ? undefined : selection.id;
 }
 
 function supportsStageResume(preflight) {
@@ -373,7 +416,7 @@ function supportsStageResume(preflight) {
 function runnerFallback(jobs, preflight, { requireRunnerInput = false } = {}) {
   const missed = jobs.find((job) => macosRunnerLabel(job) && gotNoRunner([job]));
   if (!missed) return {};
-  if (supportsSignRunner(preflight)) {
+  if (supportsSignRunner(preflight, jobs)) {
     if (missed.name === SIGN_JOB_NAME) {
       const signRunner = alternateMacosRunner([missed], MACOS_SIGN_RUNNERS);
       return signRunner ? { signRunner } : {};
@@ -586,14 +629,46 @@ function leastStarvedArm64Runner(newest, missed) {
   );
 }
 
+function recentMacosAttempts(repository, api, currentRunId, currentAttempt) {
+  const history = [];
+  function include(id, lastAttempt) {
+    for (
+      let attempt = lastAttempt;
+      attempt > 0 && history.length < RUNNER_HISTORY_LIMIT;
+      attempt--
+    ) {
+      history.push({ id, attempt });
+    }
+  }
+  // The current run is absent from the completed listing throughout a rerun.
+  include(currentRunId, currentAttempt - 1);
+  if (history.length === RUNNER_HISTORY_LIMIT) return history;
+  const { workflow_runs: runs } = api(
+    `repos/${repository}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&status=completed&per_page=${RUNNER_HISTORY_LIMIT}`,
+  );
+  for (const run of runs) {
+    if (isTaggedMacosRun(run, repository) && String(run.id) !== currentRunId)
+      include(run.id, run.run_attempt);
+  }
+  return history;
+}
+
 function selectMacosRunners(
   requestedRunner,
   requestedSignRunner = "auto",
-  { repository, api = githubApi },
+  { repository, api = githubApi, currentRunId, currentAttempt = 1 },
 ) {
+  if (
+    !Number.isSafeInteger(currentAttempt) ||
+    currentAttempt < 1 ||
+    (currentAttempt > 1 && !/^[1-9]\d*$/.test(currentRunId))
+  ) {
+    throw new Error("Invalid macOS runner selection attempt.");
+  }
   let runner;
-  if (MACOS_ARM64_RUNNERS.includes(requestedRunner)) runner = requestedRunner;
-  else if (requestedRunner !== "auto") throw new Error("Choose a supported hosted ARM64 runner.");
+  if (MACOS_ARM64_RUNNERS.includes(requestedRunner)) {
+    if (currentAttempt === 1) runner = requestedRunner;
+  } else if (requestedRunner !== "auto") throw new Error("Choose a supported hosted ARM64 runner.");
 
   let signRunner;
   if (MACOS_SIGN_RUNNERS.includes(requestedSignRunner)) signRunner = requestedSignRunner;
@@ -603,15 +678,12 @@ function selectMacosRunners(
 
   if (runner && signRunner) return { runner, signRunner };
 
-  const { workflow_runs: runs } = api(
-    `repos/${repository}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&status=completed&per_page=6`,
-  );
   const newest = new Map();
   let missed;
   // A newer pending release can replace a same-tag retry before it starts.
-  for (const run of runs) {
-    if (!isTaggedMacosRun(run, repository)) continue;
-    const jobs = macosAttemptJobs(repository, run.id, run.run_attempt, api);
+  const history = recentMacosAttempts(repository, api, currentRunId, currentAttempt);
+  for (const { id, attempt } of history) {
+    const jobs = macosAttemptJobs(repository, id, attempt, api);
 
     if (!runner) {
       recordArm64Outcomes(newest, jobs);
@@ -634,7 +706,7 @@ function selectMacosRunners(
     if (!signRunner) {
       const preflight = jobs.find((job) => job.name === "Preflight");
       const signJob = jobs.find((job) => job.name === SIGN_JOB_NAME);
-      if (signJob && supportsSignRunner(preflight)) {
+      if (signJob && supportsSignRunner(preflight, jobs)) {
         const alternateSign = alternateMacosRunner([signJob], MACOS_SIGN_RUNNERS);
         if (alternateSign) {
           signRunner = alternateSign;
@@ -761,6 +833,11 @@ function recoverMacosRun(tag, sha, options) {
     ) {
       return { action: "wait" };
     }
+    // A run cannot rerun its own jobs until it finishes. Catch-up rechecks
+    // the publisher, artifact and full attempt history before acting.
+    if (current === tagged[0] && restartableSelection(currentJobs, currentAttempt)) {
+      return { action: "handoff", id: current.id };
+    }
     ({ runner: alternateRunner, signRunner: alternateSignRunner } = runnerFallback(
       currentJobs,
       currentPreflight,
@@ -791,6 +868,7 @@ function recoverMacosRun(tag, sha, options) {
     availableArtifact(repo, id, name, api, now) &&
     copiedPublishersBundle(preflight, publisher, repository, readLog);
   const packagingRuns = [];
+  let restart;
   for (const run of others) {
     const jobs = listPages(api, `${repo}/actions/runs/${run.id}/jobs?filter=all`, "jobs");
     // Rerunning failed jobs can leave the successful preflight and signed build in an earlier attempt.
@@ -800,18 +878,19 @@ function recoverMacosRun(tag, sha, options) {
     }
     const preflight = latest.get("Preflight");
     if (preflight?.conclusion !== "success") continue;
-    const failed = [...latest.values()].filter(
-      (j) =>
-        j.name !== "Recover the macOS build" &&
-        !["success", "skipped", "neutral"].includes(j.conclusion),
-    );
+    const latestJobs = [...latest.values()];
+    const failed = latestJobs.filter(needsRecovery);
     if (!failed.length) continue;
     // A missed signer also fails the ARM job waiting for it.
     if (!current && run === others[0]) {
+      const jobId = restartableSelection(latestJobs, run.run_attempt, jobs);
+      if (jobId && canReuse(run.id, "js-bundle", preflight)) {
+        restart = { action: "rerun", id: run.id, jobId };
+        continue;
+      }
       const missed = failed.find((job) => macosRunnerLabel(job) && gotNoRunner([job]));
       const resumes = supportsStageResume(preflight);
       if (missed && (resumes || failed.length === 1)) {
-        const latestJobs = [...latest.values()];
         const stage = reusableMacosStage(latestJobs, missed, resumes ? latestJobs : jobs);
         if (
           stage?.every((name) => availableArtifact(repo, run.id, name, api, now)) &&
@@ -823,7 +902,7 @@ function recoverMacosRun(tag, sha, options) {
       }
       // Older tags accept only the inputs their preflight advertises.
       ({ runner: alternateRunner, signRunner: alternateSignRunner } = runnerFallback(
-        failed,
+        latestJobs,
         preflight,
         { requireRunnerInput: true },
       ));
@@ -847,6 +926,7 @@ function recoverMacosRun(tag, sha, options) {
       packagingRuns.push({ id: run.id, preflight });
     }
   }
+  if (restart) return restart;
   if (
     (alternateRunner || alternateSignRunner) &&
     (canResumeOnAlternate || availableArtifact(repo, publisher, "js-bundle", api, now))
@@ -928,6 +1008,7 @@ function macosRecoveryCommand(plan, repository, defaultBranch) {
     ];
   }
   if (plan.action === "rerun") {
+    if (plan.jobId) return ["run", "rerun", "--job", String(plan.jobId), "--repo", repository];
     return ["run", "rerun", String(plan.id), "--failed", "--repo", repository];
   }
   if (plan.action === "dispatch") {
@@ -991,7 +1072,11 @@ function main(argv) {
   if (command === "macos-runners" && args.length === 2) {
     const repository = process.env.GITHUB_REPOSITORY;
     if (!repository) throw new Error("GITHUB_REPOSITORY is required.");
-    const { runner, signRunner } = selectMacosRunners(args[0], args[1], { repository });
+    const { runner, signRunner } = selectMacosRunners(args[0], args[1], {
+      repository,
+      currentRunId: process.env.RUN_ID,
+      currentAttempt: Number(process.env.RUN_ATTEMPT ?? 1),
+    });
     process.stdout.write(`runner=${runner}\nsign_runner=${signRunner}\n`);
     return;
   }
@@ -1017,6 +1102,7 @@ function main(argv) {
     });
     const extras = [
       plan.id === undefined ? "" : ` ${plan.id}`,
+      plan.jobId === undefined ? "" : ` job=${plan.jobId}`,
       plan.runner ? ` runner=${plan.runner}` : "",
       plan.signRunner ? ` sign_runner=${plan.signRunner}` : "",
     ].join("");

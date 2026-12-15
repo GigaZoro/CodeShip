@@ -58,8 +58,13 @@ and lets the isolated signer start. The ARM64 job waits for signing to succeed, 
 signed DMG and launches it. Attachment requires a successful launch check. Resumed builds and
 ARM64 signing use a separate verification job.
 
-When GitHub gives a job no runner, recovery records the failed label and
-can request the next image for that role. A replacement run checks earlier runs of the same release
+When GitHub gives a job no runner, recovery records the failed label. If no Mac work started
+and the run still holds the verified publisher's JS bundle, the retry workflow restarts the
+Linux runner selection job and its dependents after the failed run ends. This keeps the original
+preflight and bundle. Selection considers the run's previous attempts before older releases.
+An explicit build image applies to the first attempt. Recovery can switch images after a miss.
+
+A replacement run checks earlier runs of the same release
 tag and commit and resumes from the furthest verified completed stage (`Sign` from
 `desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`). A failed launch rules out
 reusing that signed app. Signing secrets stay isolated from build scripts and packaged code. For

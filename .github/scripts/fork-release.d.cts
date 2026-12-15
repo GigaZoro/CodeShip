@@ -10,5 +10,7 @@ export function selectMacosRunners(
   options?: {
     readonly repository: string;
     readonly api?: (endpoint: string) => unknown;
+    readonly currentRunId?: string;
+    readonly currentAttempt?: number;
   },
 ): { readonly runner: string; readonly signRunner: string };

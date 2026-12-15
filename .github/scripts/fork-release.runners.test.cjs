@@ -313,6 +313,41 @@ function selectFromHistory(...attempts) {
 
 const selectArm64 = (...attempts) => selectFromHistory(...attempts).selection.runner;
 
+test("a retry uses this run's misses ahead of completed releases, even after an explicit first pick", () => {
+  const previous = ["macos-15", "xcode-27", "macos-26"];
+  const select = (currentAttempt) =>
+    selectMacosRunners("macos-15", "macos-15-intel", {
+      repository,
+      currentRunId: "503",
+      currentAttempt,
+      api: (url) => {
+        if (url.includes("/workflows/")) return page("workflow_runs", [firstMac]);
+        if (url.includes("/502/")) return page("jobs", [armJob("macos-15", true)]);
+        const attempt = Number(url.match(/\/503\/attempts\/(\d+)\/jobs/)?.[1]);
+        assert.ok(attempt > 0 && attempt < currentAttempt, url);
+        return page("jobs", [armJob(previous[attempt - 1], false)]);
+      },
+    });
+
+  assert.deepEqual(select(2), { runner: "xcode-27", signRunner: "macos-15-intel" });
+  assert.equal(select(3).runner, "macos-26");
+  assert.equal(select(4).runner, "macos-15");
+});
+
+test("the next release sees misses from earlier attempts of a completed run", () => {
+  const choices = ["macos-15", "macos-26"];
+  const runner = selectMacosRunner("auto", {
+    repository,
+    api: (url) => {
+      if (url.includes("/workflows/"))
+        return page("workflow_runs", [{ ...firstMac, run_attempt: 2 }]);
+      const attempt = Number(url.match(/\/502\/attempts\/(\d+)\/jobs/)?.[1]);
+      return page("jobs", [armJob(choices[attempt - 1], false)]);
+    },
+  });
+  assert.equal(runner, "xcode-27");
+});
+
 test("automatic selection reads each attempt once across both runner roles", () => {
   const { requests } = selectFromHistory([armJob("macos-26", false)], [armJob("xcode-27", true)]);
   assert.equal(requests.length, 3);
@@ -409,6 +444,89 @@ test("macosRunnerFailure reports unavailable ARM64 and Intel runner images", () 
   );
 });
 
+const selection = {
+  id: 102,
+  name: "Select hosted macOS runners",
+  conclusion: "success",
+  run_attempt: 1,
+};
+const missedCombined = {
+  ...armJob("macos-15", false),
+  name: "Desktop macOS arm64 / Build and verify macOS arm64",
+};
+const stageObserver = {
+  name: "Desktop macOS arm64 / Wait for Mac stage",
+  conclusion: "failure",
+  runner_id: 8,
+  steps: [{ name: "Wait for the unsigned app", conclusion: "failure" }],
+};
+
+test("an unassigned Mac build retries the selection job with its verified bundle and dependencies", () => {
+  const jobs = [preflight(), selection, missedCombined, stageObserver];
+  const responses = { ...ready(502, "js-bundle"), ...ready(42, "js-bundle") };
+  const handoff = recovery({ runs: [asking], fromRun: true, jobs, responses });
+  assert.deepEqual(handoff, { action: "handoff", id: 502 });
+  const finished = [...jobs, { name: "Recover the macOS build", conclusion: "failure" }];
+  const plan = recovery({ jobs: finished, responses });
+  assert.deepEqual(macosRecoveryCommand(plan, repository), [
+    "run",
+    "rerun",
+    "--job",
+    "102",
+    "--repo",
+    repository,
+  ]);
+  for (const name of ["metadata_mac / build", "Desktop macOS arm64 / Build macOS arm64"]) {
+    assert.deepEqual(
+      recovery({ jobs: [preflight(), selection, { ...missedCombined, name }], responses }),
+      plan,
+    );
+  }
+  const retry = { ...firstMac, run_attempt: 4 };
+  assert.deepEqual(
+    recovery({
+      runs: [retry],
+      jobs: [
+        ...finished,
+        { ...selection, id: 212, run_attempt: 4 },
+        { ...missedCombined, id: 213 },
+      ],
+      responses,
+    }),
+    { action: "rerun", id: 502, jobId: 212 },
+  );
+  assert.throws(
+    () => recovery({ runs: [{ ...retry, run_attempt: 24 }], jobs, responses }),
+    /24-attempt limit/,
+  );
+});
+
+test("selection cannot replay a stale bundle, an earlier Mac build or an unrelated failure", () => {
+  const fresh = { action: "dispatch", id: 42, runner: "xcode-27" };
+  const retry = (extra, bundle = ready(502, "js-bundle")) =>
+    recovery({
+      jobs: [preflight(), selection, missedCombined, ...extra],
+      responses: { ...bundle, ...ready(42, "js-bundle") },
+    });
+
+  assert.deepEqual(retry([], missing(502, "js-bundle")), fresh);
+  assert.deepEqual(retry([{ ...selection, id: 110, run_attempt: 2 }]), fresh);
+  assert.deepEqual(retry([{ ...preflight(), id: 111, steps: [ok("Upload JS bundle")] }]), fresh);
+  assert.deepEqual(
+    retry([
+      {
+        ...missedCombined,
+        id: 99,
+        runner_id: 4,
+        conclusion: "failure",
+        steps: [ok("Upload staged build output")],
+      },
+    ]),
+    fresh,
+  );
+  assert.deepEqual(retry([{ ...failedBuild, runner_id: 7 }]), fresh);
+});
+
 test("scheduled recovery replays the combined job only before its immutable upload", () => {
   const combined = { ...failedBuild, name: "Desktop macOS arm64 / Build and verify macOS arm64" };
   const sign = {
@@ -483,13 +601,7 @@ test("tags with independent signing runners rotate sign_runner on Sign misses an
       responses: { ...stageResponses, ...ready(42, "js-bundle") },
     });
   const missedBuild = { ...noRunner, name: waitingForSigner.name, labels: ["macos-26"] };
-  const observer = {
-    name: "Desktop macOS arm64 / Wait for Mac stage",
-    conclusion: "failure",
-    runner_id: 8,
-    steps: [{ name: "Wait for the unsigned app", conclusion: "failure" }],
-  };
-  assert.deepEqual(thirdAttempt([missedBuild, observer]), {
+  assert.deepEqual(thirdAttempt([missedBuild, stageObserver]), {
     action: "dispatch",
     id: 42,
     runner: "macos-15",
@@ -505,7 +617,7 @@ test("tags with independent signing runners rotate sign_runner on Sign misses an
   };
   assert.deepEqual(thirdAttempt([failedMonitor, missedSignIntel]), { action: "wait" });
   const failedSetup = {
-    ...observer,
+    ...stageObserver,
     steps: [{ name: "Set up job", conclusion: "failure" }],
   };
   assert.deepEqual(thirdAttempt([missedBuild, failedSetup]), { action: "wait" });
