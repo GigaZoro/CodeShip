@@ -252,6 +252,8 @@ export interface DraftState extends PromptFileDraft {
   readonly sharedRunOn: ScheduledTaskSharedRunOn;
   /** The project's machine order as edited here; null until the user moves a machine. */
   readonly sharedMachineOrder: ReadonlyArray<EnvironmentId> | null;
+  /** Machines not connected here that the user took out of the project's machine order. */
+  readonly sharedRemovedMachineIds: ReadonlyArray<EnvironmentId>;
   /** The project's witness as chosen here: a machine, `none`, or null until the user picks one. */
   readonly sharedWitness: EnvironmentId | "none" | null;
   readonly signatureEnabled: boolean;
@@ -483,6 +485,7 @@ export function taskToDraft(task: ScheduledTask): DraftState {
     sharedExcludedEnvironmentIds: task.shared?.excludedEnvironmentIds ?? [],
     sharedRunOn: task.shared?.runOn ?? "every",
     sharedMachineOrder: null,
+    sharedRemovedMachineIds: [],
     sharedWitness: null,
     ...(schedule.type !== "webhook" || schedule.signature === null
       ? { signatureEnabled: false, ...WEBHOOK_SIGNATURE_DEFAULTS }

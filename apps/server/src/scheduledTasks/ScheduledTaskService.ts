@@ -34,6 +34,7 @@ import type {
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   compareScheduledTaskSharedRevisions,
+  completesScheduledTaskMachineOrder,
   DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS,
   DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS,
   defaultCatchUpMissedRun,
@@ -89,6 +90,7 @@ import {
   type ScheduledTaskSetGroupPausedResult,
   type ScheduledTaskSetPlacementInput,
   type ScheduledTaskSetPlacementResult,
+  scheduledTaskIntendedMachineOrder,
   scheduledTaskMachineOrderWitness,
   scheduledTaskSharedProjectKey,
   type ScheduledTaskSharedRevision,
@@ -226,9 +228,15 @@ const witnessNotInOrder = (taskId: ScheduledTaskId) =>
     taskId,
     reason: "witness_not_in_order",
   });
-const witnessUnconfirmed = (taskId: ScheduledTaskId, machines: ReadonlyArray<string>) =>
+const witnessUnconfirmed = (taskId: ScheduledTaskId, witness: EnvironmentId) =>
   new ScheduledTaskError({
-    message: `Every machine in the order must run a version that supports the witness: ${machines.join(", ")} could not be confirmed.`,
+    message: `The witness must run a version that supports it: ${witness} could not be confirmed.`,
+    taskId,
+    reason: "witness_unconfirmed",
+  });
+const witnessOutdated = (taskId: ScheduledTaskId, machines: ReadonlyArray<EnvironmentId>) =>
+  new ScheduledTaskError({
+    message: `Every machine in the order must run a version that supports the witness: ${machines.join(", ")} answered from an older version.`,
     taskId,
     reason: "witness_unconfirmed",
   });
@@ -468,6 +476,9 @@ const decodeMachineOrderRow = Schema.decodeUnknownEffect(
     project: Schema.fromJsonString(ScheduledTaskProjectMachineOrder.fields.project),
     order: Schema.fromJsonString(ScheduledTaskProjectMachineOrder.fields.order),
     witnessEnvironmentId: ScheduledTaskProjectMachineOrder.fields.witnessEnvironmentId,
+    intendedOrder: Schema.optional(
+      Schema.fromJsonString(ScheduledTaskProjectMachineOrder.fields.order),
+    ),
     revision: ScheduledTaskProjectMachineOrder.fields.revision,
   }),
 );
@@ -714,6 +725,7 @@ interface MachineOrderRow extends SharedRevisionRow {
   readonly project_json: string;
   readonly order_json: string;
   readonly witness_environment_id: string | null;
+  readonly intended_json: string | null;
 }
 
 const machineOrderFields = (row: MachineOrderRow) => ({
@@ -721,6 +733,7 @@ const machineOrderFields = (row: MachineOrderRow) => ({
   order: row.order_json,
   // Null, not absent, so a cleared witness differs from a copy written before witnesses.
   witnessEnvironmentId: row.witness_environment_id,
+  ...(row.intended_json === null ? {} : { intendedOrder: row.intended_json }),
   revision: { at: row.revision_at, environmentId: row.revision_environment_id },
 });
 
@@ -950,7 +963,10 @@ interface OneMachineWatch {
 }
 
 interface OneMachinePlan {
-  /** Every machine with a copy this one knows of: the stored order, then the rest. */
+  /**
+   * Every machine with a copy this one knows of: the stored order with the machines waiting on its
+   * witness in their places, then the rest.
+   */
   readonly order: ReadonlyArray<EnvironmentId>;
   /**
    * The stored order's machines that keep a copy, and its witness whether or not it does, alike on
@@ -1466,6 +1482,9 @@ export const layer = Layer.effect(
     }>`PRAGMA table_info(scheduled_task_project_machine_orders)`).map((column) => column.name);
     if (!machineOrderColumns.includes("witness_environment_id")) {
       yield* sql`ALTER TABLE scheduled_task_project_machine_orders ADD COLUMN witness_environment_id TEXT`;
+    }
+    if (!machineOrderColumns.includes("intended_json")) {
+      yield* sql`ALTER TABLE scheduled_task_project_machine_orders ADD COLUMN intended_json TEXT`;
     }
     yield* sql`
       CREATE TABLE IF NOT EXISTS scheduled_task_one_machine_decision (
@@ -2362,19 +2381,21 @@ export const layer = Layer.effect(
     const writeMachineOrder = (order: ScheduledTaskProjectMachineOrder) =>
       sql`
         INSERT INTO scheduled_task_project_machine_orders (
-          project_key, project_json, order_json, witness_environment_id,
+          project_key, project_json, order_json, witness_environment_id, intended_json,
           revision_at, revision_environment_id
         ) VALUES (
           ${scheduledTaskSharedProjectKey(order.project)},
           ${JSON.stringify(order.project)},
           ${JSON.stringify([...new Set(order.order)])},
           ${scheduledTaskMachineOrderWitness(order)},
+          ${JSON.stringify(scheduledTaskIntendedMachineOrder(order))},
           ${order.revision.at},
           ${order.revision.environmentId}
         )
         ON CONFLICT (project_key) DO UPDATE SET
           order_json = excluded.order_json,
           witness_environment_id = excluded.witness_environment_id,
+          intended_json = excluded.intended_json,
           revision_at = excluded.revision_at,
           revision_environment_id = excluded.revision_environment_id
       `;
@@ -2383,13 +2404,14 @@ export const layer = Layer.effect(
       projectKey: string,
     ) {
       const [row] = yield* sql<MachineOrderRow>`
-        SELECT project_json, order_json, witness_environment_id, revision_at, revision_environment_id
+        SELECT project_json, order_json, witness_environment_id, intended_json, revision_at,
+          revision_environment_id
         FROM scheduled_task_project_machine_orders WHERE project_key = ${projectKey}`;
       return row === undefined ? undefined : yield* decodeMachineOrderRow(machineOrderFields(row));
     });
 
-    // The newer order first (the held one on a tie), then the machines only the others rank. Its
-    // witness was confirmed for its own machines only.
+    // Every machine of the newer order first (the held one on a tie), then the machines only the
+    // others rank. Its witness was confirmed for its own members only.
     const combineMachineOrders = (
       orders: ReadonlyArray<ScheduledTaskProjectMachineOrder | undefined>,
     ) => {
@@ -2397,10 +2419,25 @@ export const layer = Layer.effect(
         .filter((order) => order !== undefined)
         .toSorted((a, b) => compareScheduledTaskSharedRevisions(b.revision, a.revision));
       return {
-        order: [...new Set([...(first?.order ?? []), ...rest.flatMap((order) => order.order)])],
+        order: [
+          ...new Set([first, ...rest].flatMap((order) => scheduledTaskIntendedMachineOrder(order))),
+        ],
         witness: scheduledTaskMachineOrderWitness(first),
         witnessed: first?.order ?? [],
       };
+    };
+
+    const sameMachineOrder = (
+      a: Omit<ScheduledTaskProjectMachineOrder, "project" | "revision">,
+      b: Omit<ScheduledTaskProjectMachineOrder, "project" | "revision">,
+    ) => {
+      const same = (x: ReadonlyArray<EnvironmentId>, y: ReadonlyArray<EnvironmentId>) =>
+        x.length === y.length && x.every((id, index) => y[index] === id);
+      return (
+        same([...new Set(a.order)], [...new Set(b.order)]) &&
+        same(scheduledTaskIntendedMachineOrder(a), scheduledTaskIntendedMachineOrder(b)) &&
+        scheduledTaskMachineOrderWitness(a) === scheduledTaskMachineOrderWitness(b)
+      );
     };
 
     // The machines other than this one that must confirm the witness before an order carries it:
@@ -2433,21 +2470,17 @@ export const layer = Layer.effect(
       if (carried === undefined) return;
       const held = yield* readMachineOrder(toKey);
       const combined = combineMachineOrders([held, carried]);
-      const { order } = combined;
-      // Nothing confirmed the witness to the machines only the older order ranks.
-      const witness =
-        machinesToConfirm(order, combined.witness, combined).length > 0 ? null : combined.witness;
-      if (
-        held !== undefined &&
-        order.every((id, index) => held.order[index] === id) &&
-        witness === scheduledTaskMachineOrderWitness(held)
-      ) {
-        return;
-      }
+      // Nothing confirmed the witness to the machines only the older order ranks: they wait.
+      const waiting = machinesToConfirm(combined.order, combined.witness, combined);
+      const next = {
+        order: combined.order.filter((id) => !waiting.includes(id)),
+        witnessEnvironmentId: combined.witness,
+        intendedOrder: combined.order,
+      };
+      if (held !== undefined && sameMachineOrder(next, held)) return;
       yield* writeMachineOrder({
         project: to,
-        order,
-        witnessEnvironmentId: witness,
+        ...next,
         revision: yield* stampOrderRevision(toKey),
       });
     });
@@ -4950,9 +4983,10 @@ export const layer = Layer.effect(
         ? Math.min(schedule.everyMs / 2, ONE_MACHINE_WINDOW_CAP_MS)
         : ONE_MACHINE_WINDOW_CAP_MS;
 
-    // Where this machine stands in the project's order. Every machine must count the same members,
-    // so one missing from the stored order stores it with itself and its linked machines added,
-    // in the order every machine derives alike; the change reaches the others like any order edit.
+    // Every machine must count the same members, so one missing from the stored order stores it
+    // with itself and its linked machines added, in the order every machine derives alike. Under a
+    // witness only this machine joins the members: the linked ones haven't confirmed the witness,
+    // so they wait in their places until they run the task or answer a save.
     const oneMachinePlan = Effect.fn("ScheduledTaskService.oneMachinePlan")(function* (
       sharing: ScheduledTaskSharing,
     ) {
@@ -4965,26 +4999,24 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           const storedRow = yield* readMachineOrder(key);
           const storedOrder = storedRow?.order ?? [];
-          const storedWitness = scheduledTaskMachineOrderWitness(storedRow);
-          const order = [...storedOrder, ...known.filter((id) => !storedOrder.includes(id))];
+          const witness = scheduledTaskMachineOrderWitness(storedRow);
+          const intended = scheduledTaskIntendedMachineOrder(storedRow);
+          const order = [...intended, ...known.filter((id) => !intended.includes(id))];
           if (storedOrder.includes(hereEnvironmentId)) {
-            return { stored: storedOrder, order, witness: storedWitness };
+            return { stored: storedOrder, order, witness };
           }
-          // Machines appended unasked have not confirmed the witness, and this path can't wait on them.
-          const witness =
-            machinesToConfirm(order, storedWitness, {
-              witness: storedWitness,
-              witnessed: storedOrder,
-            }).length > 0
-              ? null
-              : storedWitness;
+          const members =
+            witness === null
+              ? order
+              : order.filter((id) => id === hereEnvironmentId || storedOrder.includes(id));
           yield* writeMachineOrder({
             project: sharing.project,
-            order,
+            order: members,
             witnessEnvironmentId: witness,
+            intendedOrder: order,
             revision: yield* stampOrderRevision(key),
           });
-          return { stored: order, order, witness };
+          return { stored: members, order, witness };
         }),
       );
       const excluded = new Set<string>(sharing.excludedEnvironmentIds);
@@ -6139,7 +6171,8 @@ export const layer = Layer.effect(
     );
 
     const readMachineOrders = sql<MachineOrderRow>`
-      SELECT project_json, order_json, witness_environment_id, revision_at, revision_environment_id
+      SELECT project_json, order_json, witness_environment_id, intended_json, revision_at,
+        revision_environment_id
       FROM scheduled_task_project_machine_orders ORDER BY project_key ASC
     `.pipe(
       NodeSqliteClient.readOnly,
@@ -6279,7 +6312,7 @@ export const layer = Layer.effect(
               : project.type === "repository" &&
                 repositoryMatchRank(project, repository.identity) !== -1,
           )
-          .flatMap(({ order }) => order);
+          .flatMap((order) => scheduledTaskIntendedMachineOrder(order));
         const cutoff = sharedPullerCutoff(yield* DateTime.now);
         const pullers = yield* sql<{ readonly environment_id: string }>`
           SELECT environment_id FROM scheduled_task_shared_pullers
@@ -6609,7 +6642,7 @@ export const layer = Layer.effect(
       // Asked before the transaction, which can't wait on the network, and checked again in it.
       const confirmedForWitness = new Set<EnvironmentId>();
       if (savesMachineOrder && sharedProject !== null) {
-        const { toConfirm } = yield* resolveMachineOrder(sharedProject).pipe(
+        const { witness, toConfirm } = yield* resolveMachineOrder(sharedProject).pipe(
           Effect.mapError((cause) =>
             isScheduledTaskError(cause)
               ? cause
@@ -6621,8 +6654,23 @@ export const layer = Layer.effect(
             taskId: id,
             peers: toConfirm,
           });
-          if (unconfirmed.length > 0) return yield* witnessUnconfirmed(id, unconfirmed);
-          for (const machine of toConfirm) confirmedForWitness.add(machine);
+          // A machine before witnesses would count the members without it whatever this one
+          // stores, so it is refused rather than left to wait.
+          const outdated = unconfirmed.filter((machine) => machine.outdated);
+          if (outdated.length > 0) {
+            return yield* witnessOutdated(
+              id,
+              outdated.map((machine) => machine.environmentId),
+            );
+          }
+          // Any other machine that can't answer, such as one that is off, waits in its place.
+          const waiting = new Set(unconfirmed.map((machine) => machine.environmentId));
+          for (const machine of toConfirm) {
+            if (!waiting.has(machine)) confirmedForWitness.add(machine);
+          }
+          if (witness !== null && waiting.has(witness)) {
+            return yield* witnessUnconfirmed(id, witness);
+          }
         }
       }
       // Omitted keeps the stored file, so a client that predates prompt files can re-save a task.
@@ -6852,19 +6900,22 @@ export const layer = Layer.effect(
               });
               if (savesMachineOrder) {
                 const { order, witness, toConfirm } = yield* resolveMachineOrder(sharedProject);
-                // An order that changed since the machines were asked names the ones it gained.
-                const unconfirmed = toConfirm.filter(
-                  (machine) => !confirmedForWitness.has(machine),
-                );
-                if (unconfirmed.length > 0) return yield* witnessUnconfirmed(id, unconfirmed);
+                // Those that did not confirm the witness when asked, and those an order that
+                // changed since gained, wait in their places. The witness holds two votes, so it
+                // must answer.
+                const waiting = toConfirm.filter((machine) => !confirmedForWitness.has(machine));
+                if (witness !== null && waiting.includes(witness)) {
+                  return yield* witnessUnconfirmed(id, witness);
+                }
                 const key = scheduledTaskSharedProjectKey(sharedProject);
                 // Clearing a witness where no order is stored yet would sync out an empty order
                 // newer than one a peer holds.
                 if (order.length > 0 || machineOrder !== undefined) {
                   yield* writeMachineOrder({
                     project: sharedProject,
-                    order,
+                    order: order.filter((machine) => !waiting.includes(machine)),
                     witnessEnvironmentId: witness,
+                    intendedOrder: order,
                     revision: yield* stampOrderRevision(key),
                   });
                 }
@@ -6902,27 +6953,26 @@ export const layer = Layer.effect(
         return yield* sql
           .withTransaction(
             Effect.gen(function* () {
-              const key = scheduledTaskSharedProjectKey(order.project);
-              const [stored] = yield* sql<SharedRevisionRow>`
-                SELECT revision_at, revision_environment_id
-                FROM scheduled_task_project_machine_orders
-                WHERE project_key = ${key}`;
+              const held = yield* readMachineOrder(scheduledTaskSharedProjectKey(order.project));
               const compare =
-                stored === undefined
+                held === undefined
                   ? 1
-                  : compareScheduledTaskSharedRevisions(order.revision, toRevision(stored)!);
-              // A machine before witnesses passes the order on without one, so a copy at the same
-              // revision fills in the witness the stored one was applied without.
-              const witness = scheduledTaskMachineOrderWitness(order);
-              if (compare === 0 && witness !== null) {
-                const filled = yield* sql`
-                  UPDATE scheduled_task_project_machine_orders
-                  SET witness_environment_id = ${witness}
-                  WHERE project_key = ${key} AND witness_environment_id IS NULL
-                    AND EXISTS (SELECT 1 FROM json_each(order_json) WHERE value = ${witness})
-                  RETURNING project_key
-                `;
-                return { outcome: filled.length > 0 ? ("applied" as const) : ("stale" as const) };
+                  : compareScheduledTaskSharedRevisions(order.revision, held.revision);
+              // A machine before witnesses, or before waiting machines, passes the order on
+              // without them, so a copy at the same revision fills in what the held one lacks.
+              if (compare === 0 && held !== undefined) {
+                const filled = {
+                  ...held,
+                  witnessEnvironmentId: order.witnessEnvironmentId,
+                  ...(order.intendedOrder === undefined
+                    ? {}
+                    : { intendedOrder: order.intendedOrder }),
+                };
+                if (!completesScheduledTaskMachineOrder(filled, held)) {
+                  return { outcome: "stale" as const };
+                }
+                yield* writeMachineOrder(filled);
+                return { outcome: "applied" as const };
               }
               if (compare <= 0) return { outcome: "stale" as const };
               yield* writeMachineOrder(order);

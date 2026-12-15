@@ -248,8 +248,8 @@ it as unavailable and never requests the task list.
 A **one-machine** task runs each occurrence at most once: when the machines
 can't settle who has it, none runs it. Its project's machine order is a synced
 record of its own. A machine missing from it stores the order with itself and
-its linked machines appended, sorted by id (`defaultScheduledTaskMachineOrder`),
-and the change syncs like any order edit, so every machine counts the same
+its linked machines appended, sorted by id (`defaultScheduledTaskMachineOrder`;
+under a witness the linked machines wait, as below), and the change syncs like any order edit, so every machine counts the same
 members: the stored order minus the machines the task leaves out, plus the
 order's witness (`witnessEnvironmentId`) when it names one in the order. A
 witness the task leaves out keeps no copy and never runs it, but still answers
@@ -279,18 +279,25 @@ The claim rule is `SCHEDULED_TASK_CLAIM_PROTOCOL`. A machine that answers on
 another protocol is left the occurrence (`other_version`), but one it can't
 reach can't be seen, and a machine that predates the witness counts votes
 without it, so across a split the two sides could both run. An order therefore
-carries a witness only when every other machine in it answered, for that write,
-with a protocol that counts the witness (`unconfirmedWitnessSupport`). A save
-asks the machines that are new to the witness and refuses on any it can't
-confirm, and checks again in its transaction, so a machine that joined the order
-meanwhile is refused too. A machine that adds itself to an order keeps the witness,
-but one that also adds machines linked to it, and a carried order that gains
-machines, can't wait on the network, so they drop the witness.
+with a witness counts as members (`order`) only the machines that answered, for
+that write, with a protocol that counts the witness (`unconfirmedWitnessSupport`).
+The rest of the ranked list (`intendedOrder`) waits outside `order`, with no
+vote, until it confirms: a waiting machine adds itself when it next plans a task
+of the project, and a save adds every machine it can confirm. A save refuses
+only when the witness can't be confirmed or a machine answers on an older
+protocol, and checks again in its transaction, so a machine that joined the
+order meanwhile waits too. A machine that adds itself to an order with a witness
+joins alone, and its linked machines, like the machines a carried order gains,
+wait; so machines joining, leaving or being off never cost the order its witness
+or its ranks. Clearing the witness makes every machine in the list a member.
 Save-time checks can't see a later downgrade: a machine confirmed at write time
 that later runs an older version and is cut off from every newer machine can
 still run the task alongside them. An older machine still passes the order on
-without the witness at the same revision, so a machine that applied such a copy
-fills the witness in from one that has it, and clients prefer that copy.
+without the witness or the waiting machines at the same revision, so a machine
+that applied such a copy fills them in from one that has them
+(`completesScheduledTaskMachineOrder`), and clients prefer that copy. Clients
+list only connected machines, so they name an order member no connected machine
+links to (`unreachableOrderMachines`) and let the user remove it.
 
 A claim is a compare-and-set. A machine takes a free copy for itself, or one
 held by the machine it names in `replaces`: a third machine's copy once the

@@ -8645,6 +8645,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const saves = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
           const here = EnvironmentId.make("environment:here");
           const vps = EnvironmentId.make("environment:vps");
+          const laptop = EnvironmentId.make("environment:laptop");
           const runCondition = { command: "node ~/check.mjs", timeoutSeconds: 60 };
           const lastNoWorkSkip = {
             at: "2026-10-05T01:00:00.000Z",
@@ -8689,6 +8690,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                           project: sharing("one").project,
                           order: [vps, here],
                           witnessEnvironmentId: vps,
+                          intendedOrder: [vps, laptop, here],
                           revision: { at: "2026-11-10T00:00:00.000Z", environmentId: here },
                         },
                       ],
@@ -8763,6 +8765,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               task.lastSkipped,
               task.machineOrder,
               task.machineWitness,
+              task.machinesPending,
               task.definedOn,
               task.definedAt,
             ]),
@@ -8770,13 +8773,22 @@ describe("OrchestratorMcpService provider resolution", () => {
               [
                 runCondition,
                 { ...lastNoWorkSkip, occurrence: lastNoWorkSkip.scheduledFor },
-                [vps, here],
+                [vps, laptop, here],
                 vps,
+                [laptop],
                 here,
                 "2026-11-10T00:00:00.000Z",
               ],
-              [undefined, undefined, undefined, undefined, here, "2026-11-10T00:00:00.000Z"],
-              [undefined, undefined, [], undefined, here, "2026-11-10T00:00:00.000Z"],
+              [
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                here,
+                "2026-11-10T00:00:00.000Z",
+              ],
+              [undefined, undefined, [], undefined, undefined, here, "2026-11-10T00:00:00.000Z"],
             ],
           );
         }),

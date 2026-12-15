@@ -103,7 +103,9 @@ import {
   type ScheduledTask,
   type ScheduledTaskProjectMachineOrder,
   type ScheduledTaskRecentRunCounts,
+  scheduledTaskIntendedMachineOrder,
   scheduledTaskMachineOrderWitness,
+  scheduledTaskPendingMachines,
   scheduledTaskSharedProjectKey,
   scheduledTaskThreadMode,
   type ScheduledTaskUpsertInput,
@@ -567,9 +569,11 @@ function machineOrderSummary(
     (order) => scheduledTaskSharedProjectKey(order.project) === projectKey,
   );
   const witness = scheduledTaskMachineOrderWitness(stored);
+  const pending = scheduledTaskPendingMachines(stored);
   return {
-    machineOrder: stored?.order ?? [],
+    machineOrder: scheduledTaskIntendedMachineOrder(stored),
     ...(witness === null ? {} : { machineWitness: witness }),
+    ...(pending.length === 0 ? {} : { machinesPending: pending }),
   };
 }
 

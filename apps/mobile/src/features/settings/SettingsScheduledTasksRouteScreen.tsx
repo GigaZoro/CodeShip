@@ -43,7 +43,9 @@ import { providerDriverDisplayName } from "@t3tools/client-runtime/state/provide
 import {
   isScheduledTaskRevisionConflict,
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
+  scheduledTaskIntendedMachineOrder,
   scheduledTaskMachineOrderWitness,
+  scheduledTaskPendingMachines,
   MAX_THREAD_FOLDER_LENGTH,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
@@ -111,6 +113,7 @@ import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import {
   describeOneMachineLinkWarning,
+  describeUnreachableOrderMachine,
   effectiveOneMachineOrder,
   groupSharedTasksAcrossMachines,
   newestProjectMachineOrder,
@@ -118,6 +121,7 @@ import {
   seedMachineOrder,
   sharedProjectReference,
   sharedUpsertField,
+  unreachableOrderMachines,
   visibleMachineOrder,
   type SharedScheduledTaskGroup,
 } from "@t3tools/client-runtime/scheduled-task-sharing";
@@ -1201,9 +1205,17 @@ function TaskForm({
     sharingTargetIds,
   );
   const machineWitness = scheduledTaskMachineOrderWitness(storedMachineOrder);
+  const waitingMachines = scheduledTaskPendingMachines(storedMachineOrder);
   const [openedAt] = useState(Date.now);
   const targetLabel = (id: EnvironmentId) =>
     availableTargets.find((target) => target.environmentId === id)?.label ?? id;
+  const unreachableWarnings = unreachableOrderMachines(sharedSnapshots, {
+    order: scheduledTaskIntendedMachineOrder(storedMachineOrder),
+    excluded: draft.sharedExcludedEnvironmentIds,
+    witness: machineWitness,
+    connected: sharingTargetIds,
+    now: openedAt,
+  }).map((id) => describeUnreachableOrderMachine(id, targetLabel));
   const linkWarnings = oneMachineLinkWarnings(
     sharedSnapshots,
     effectiveOneMachineOrder(machineOrder, draft.sharedExcludedEnvironmentIds, sharingTargetIds),
@@ -1604,7 +1616,17 @@ function TaskForm({
                             position: index + 1,
                             machine: targetLabel(id),
                           })
-                        : `${index + 1}. ${targetLabel(id)}`}
+                        : waitingMachines.includes(id)
+                          ? t("{position}. {machine} (waiting to confirm the witness)", {
+                              position: index + 1,
+                              machine: targetLabel(id),
+                            })
+                          : `${index + 1}. ${targetLabel(id)}`}
+                    </Text>
+                  ))}
+                  {unreachableWarnings.map((warning) => (
+                    <Text key={warning} className="text-sm text-warning-foreground">
+                      {warning}
                     </Text>
                   ))}
                   {linkWarnings.map((warning) => (

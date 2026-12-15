@@ -18,6 +18,7 @@ import {
   sharedSyncFailureKey,
   sharedUpsertField,
   describeOneMachineLinkWarning,
+  describeUnreachableOrderMachine,
   effectiveOneMachineOrder,
   machineOrderToSave,
   oneMachineLinkWarnings,
@@ -27,6 +28,7 @@ import {
   seedMachineOrder,
   visibleMachineOrder,
   toggleSharedExclusion,
+  unreachableOrderMachines,
   type SharedScheduledTaskOp,
   type SharedScheduledTaskSnapshot,
 } from "./scheduledTaskSharing.ts";
@@ -34,6 +36,7 @@ import {
 const A = EnvironmentId.make("env-a");
 const B = EnvironmentId.make("env-b");
 const C = EnvironmentId.make("env-c");
+const D = EnvironmentId.make("env-d");
 const ID = ScheduledTaskId.make("task-1");
 const fallbackModels = [
   {
@@ -244,15 +247,20 @@ describe("planSharedScheduledTaskSync", () => {
   });
 });
 
-/** `witness` undefined: as a machine before witnesses sends it, without the field. */
+/**
+ * `witness` undefined: as a machine before witnesses sends it, without the field; `intended`
+ * likewise for a machine before waiting machines.
+ */
 const order = (
   at: string,
   ids: ReadonlyArray<EnvironmentId>,
   witness?: EnvironmentId | null,
+  intended?: ReadonlyArray<EnvironmentId>,
 ): ScheduledTaskProjectMachineOrder => ({
   project: { type: "none" },
   order: ids,
   ...(witness === undefined ? {} : { witnessEnvironmentId: witness }),
+  ...(intended === undefined ? {} : { intendedOrder: intended }),
   revision: rev(at),
 });
 
@@ -298,6 +306,22 @@ describe("project machine orders", () => {
     {
       name: "a machine before witnesses is not sent the same revision again",
       snapshots: [snap(A, [], [], [order("2", [A, B])]), snap(B, [], [], [order("2", [A, B], B)])],
+      expected: [],
+    },
+    {
+      name: "a machine that applied the order without its waiting machines gets them at the same revision",
+      snapshots: [
+        snap(A, [], [], [order("2", [A, B], B, [A, B])]),
+        snap(B, [], [], [order("2", [A, B], B, [A, C, B])]),
+      ],
+      expected: ["env-a:projectMachineOrder:env-b"],
+    },
+    {
+      name: "a machine before waiting machines is not sent the same revision again",
+      snapshots: [
+        snap(A, [], [], [order("2", [A, B], B)]),
+        snap(B, [], [], [order("2", [A, B], B, [A, C, B])]),
+      ],
       expected: [],
     },
     {
@@ -416,6 +440,10 @@ describe("machine order helpers", () => {
     expect(seedMachineOrder(stored([C]), [A, B], B)).toEqual([C, A, B]);
   });
 
+  it("seeds the machines waiting on the witness in their places", () => {
+    expect(seedMachineOrder(order("1", [C, A], C, [C, B, A]), [A], A)).toEqual([C, B, A]);
+  });
+
   it.each([
     {
       name: "the newer revision",
@@ -426,6 +454,11 @@ describe("machine order helpers", () => {
       name: "at the same revision, the copy with its witness",
       lists: [[order("1", [A, B])], [order("1", [A, B], B)]],
       expected: order("1", [A, B], B),
+    },
+    {
+      name: "at the same revision, the copy with the machines waiting on its witness",
+      lists: [[order("1", [A, B], B, [A, B])], [order("1", [A, B], B, [A, C, B])]],
+      expected: order("1", [A, B], B, [A, C, B]),
     },
   ])("the newest stored order is $name", ({ lists, expected }) => {
     expect(
@@ -443,6 +476,10 @@ describe("machine order helpers", () => {
 
   it("keeps stored machines that are not shown", () => {
     expect(mergeMachineOrder([B, A], [A, C])).toEqual([B, A, C]);
+  });
+
+  it("keeps stored machines that are not shown, except those removed", () => {
+    expect(mergeMachineOrder([B, A], [A, C, D], [C])).toEqual([B, A, D]);
   });
 
   it.each([
@@ -474,11 +511,25 @@ describe("machine order helpers", () => {
       witness: B,
       expected: [C, A, B],
     },
-  ])("saves the machine order: $name", ({ edited, stored, witness, expected }) => {
+    {
+      name: "a removed machine leaves the stored order",
+      edited: null,
+      stored: [C, A, B],
+      witness: null,
+      removed: [C],
+      expected: [A, B],
+    },
+  ])("saves the machine order: $name", ({ edited, stored, witness, removed, expected }) => {
     // The editor shows the user's reordering, or else [A, B].
-    expect(machineOrderToSave({ visible: edited ?? [A, B], edited, stored, witness })).toEqual(
-      expected,
-    );
+    expect(
+      machineOrderToSave({
+        visible: edited ?? [A, B],
+        edited,
+        stored,
+        witness,
+        removed: removed ?? [],
+      }),
+    ).toEqual(expected);
   });
 });
 
@@ -620,6 +671,72 @@ describe("one-machine link warnings", () => {
 
   it("drops exclusions and appends machines the order lacks", () => {
     expect(effectiveOneMachineOrder([C, A], [A], [A, B, C])).toEqual([C, B]);
+  });
+
+  it.each([
+    {
+      name: "a machine no connected machine links to",
+      snapshots: [
+        withLinks(A, links(true, [[B, FUTURE]])),
+        withLinks(B, links(true, [[A, FUTURE]])),
+      ],
+      expected: [C],
+    },
+    {
+      name: "none while a linked machine reaches it",
+      snapshots: [withLinks(A, links(true, [[C, FUTURE]])), withLinks(B, links(true))],
+      expected: [],
+    },
+    {
+      name: "a machine whose only link has expired",
+      snapshots: [
+        withLinks(A, links(true, [[C, "2026-11-01T00:00:00.000Z"]])),
+        withLinks(B, links(true)),
+      ],
+      expected: [C],
+    },
+    {
+      name: "a machine linked only from one with links off",
+      snapshots: [withLinks(A, links(false, [[C, FUTURE]])), withLinks(B, links(true))],
+      expected: [C],
+    },
+    {
+      name: "none while a connected machine's links are still unknown",
+      snapshots: [withLinks(A, links(true)), snap(B)],
+      expected: [],
+    },
+    {
+      name: "none for a machine the task leaves out",
+      snapshots: [withLinks(A, links(true)), withLinks(B, links(true))],
+      excluded: [C],
+      expected: [],
+    },
+    {
+      name: "a witness the task leaves out, which still votes",
+      snapshots: [withLinks(A, links(true)), withLinks(B, links(true))],
+      excluded: [C],
+      witness: C,
+      expected: [C],
+    },
+  ])(
+    "names an order member that can't vote: $name",
+    ({ snapshots, excluded = [], witness = null, expected }) => {
+      expect(
+        unreachableOrderMachines(snapshots, {
+          order: [A, C, B],
+          excluded,
+          witness,
+          connected: [A, B],
+          now: NOW,
+        }),
+      ).toEqual(expected);
+    },
+  );
+
+  it("words an order member that can't vote with its label", () => {
+    expect(describeUnreachableOrderMachine(C, (id) => id)).toBe(
+      "env-c is in the order, but no machine connected here links to it, so its vote can't be counted. Link it, or remove it from the order.",
+    );
   });
 
   it("words a warning with the machine labels", () => {

@@ -33,7 +33,9 @@ import {
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
   isScheduledTaskRevisionConflict,
+  scheduledTaskIntendedMachineOrder,
   scheduledTaskMachineOrderWitness,
+  scheduledTaskPendingMachines,
 } from "@t3tools/contracts";
 import {
   DEFAULT_WEBHOOK_PROMPT,
@@ -106,14 +108,17 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-groups";
 import {
   describeOneMachineLinkWarning,
+  describeUnreachableOrderMachine,
   effectiveOneMachineOrder,
   machineOrderToSave,
+  mergeMachineOrder,
   moveMachine,
   newestProjectMachineOrder,
   oneMachineLinkWarnings,
   seedMachineOrder,
   sharedProjectReference,
   toggleSharedExclusion,
+  unreachableOrderMachines,
   visibleMachineOrder,
   sharedUpsertField,
 } from "@t3tools/client-runtime/scheduled-task-sharing";
@@ -316,6 +321,7 @@ const EMPTY_DRAFT: DraftState = {
   sharedExcludedEnvironmentIds: [],
   sharedRunOn: "every",
   sharedMachineOrder: null,
+  sharedRemovedMachineIds: [],
   sharedWitness: null,
   signatureEnabled: false,
   ...WEBHOOK_SIGNATURE_DEFAULTS,
@@ -1373,7 +1379,7 @@ function ScheduledTaskEditorForm({
   readonly onClose: () => void;
   readonly onCreatedWebhook: (environmentId: EnvironmentId, task: ScheduledTask) => Promise<void>;
 }) {
-  const { scope, connectedEnvironments } = useSettingsScope();
+  const { scope, environments, connectedEnvironments } = useSettingsScope();
   const [environmentId, setEnvironmentId] = useState(initialEnvironmentId);
   const environment = useEnvironment(environmentId);
   const moving = source?.kind === "move";
@@ -1519,11 +1525,23 @@ function ScheduledTaskEditorForm({
   });
   const storedMachineOrder =
     sharedProject === null ? null : newestProjectMachineOrder(sharedSnapshots, sharedProject);
+  const storedMachines =
+    storedMachineOrder === null ? null : scheduledTaskIntendedMachineOrder(storedMachineOrder);
+  const waitingMachines = scheduledTaskPendingMachines(storedMachineOrder);
   const machineOrder = visibleMachineOrder(
     draft.sharedMachineOrder ??
       seedMachineOrder(storedMachineOrder, sharedMachineIds, environmentId),
     sharedMachineIds,
   );
+  // Stored machines not connected here, which only this list can take out of the order.
+  const disconnectedMachines = (storedMachines ?? []).filter(
+    (id) => !sharedMachineIds.includes(id) && !draft.sharedRemovedMachineIds.includes(id),
+  );
+  const machineLabel = (id: EnvironmentId) =>
+    (
+      sharedMachines.find((entry) => entry.environmentId === id) ??
+      environments.find((entry) => entry.environmentId === id)
+    )?.label ?? id;
   const machineWitness =
     draft.sharedWitness === null
       ? scheduledTaskMachineOrderWitness(storedMachineOrder)
@@ -1541,12 +1559,14 @@ function ScheduledTaskEditorForm({
     effectiveOneMachineOrder(machineOrder, draft.sharedExcludedEnvironmentIds, sharedMachineIds),
     editorNowMs,
     machineWitness,
-  ).map((warning) =>
-    describeOneMachineLinkWarning(
-      warning,
-      (id) => sharedMachines.find((entry) => entry.environmentId === id)?.label ?? id,
-    ),
-  );
+  ).map((warning) => describeOneMachineLinkWarning(warning, machineLabel));
+  const editorUnreachableWarnings = unreachableOrderMachines(sharedSnapshots, {
+    order: mergeMachineOrder(machineOrder, storedMachines ?? [], draft.sharedRemovedMachineIds),
+    excluded: draft.sharedExcludedEnvironmentIds,
+    witness: machineWitness,
+    connected: sharedMachineIds,
+    now: editorNowMs,
+  }).map((id) => describeUnreachableOrderMachine(id, machineLabel));
   const offersDefaultModel =
     environment?.serverConfig?.environment.capabilities.scheduledTaskDefaultModel === true &&
     (sharing || !draft.threadId);
@@ -1821,8 +1841,9 @@ function ScheduledTaskEditorForm({
         : machineOrderToSave({
             visible: machineOrder,
             edited: draft.sharedMachineOrder,
-            stored: storedMachineOrder?.order ?? null,
+            stored: storedMachines,
             witness: witnessChosen ? machineWitness : null,
+            removed: draft.sharedRemovedMachineIds,
           });
     const input: ScheduledTaskUpsertInput = {
       ...(draft.editingId
@@ -2172,6 +2193,11 @@ function ScheduledTaskEditorForm({
                             className="size-4"
                           />
                           <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+                          {draft.sharedRunOn === "one" && waitingMachines.includes(machineId) ? (
+                            <span className="shrink-0 text-xs text-muted-foreground">
+                              {t("Waiting to confirm the witness")}
+                            </span>
+                          ) : null}
                           {draft.sharedRunOn === "one" ? (
                             <>
                               <Button
@@ -2208,6 +2234,42 @@ function ScheduledTaskEditorForm({
                       ];
                     },
                   )}
+                  {draft.sharedRunOn === "one"
+                    ? disconnectedMachines.map((machineId) => (
+                        <li key={machineId} className="flex items-center gap-2 text-sm">
+                          <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                            {machineLabel(machineId)}
+                          </span>
+                          <span className="shrink-0 text-xs text-muted-foreground">
+                            {waitingMachines.includes(machineId)
+                              ? t("Not connected here, waiting to confirm the witness")
+                              : t("Not connected here")}
+                          </span>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            aria-label={t("Remove {machine} from the order", {
+                              machine: machineLabel(machineId),
+                            })}
+                            disabled={saving}
+                            onClick={() =>
+                              setDraft((current) => ({
+                                ...current,
+                                sharedRemovedMachineIds: [
+                                  ...current.sharedRemovedMachineIds,
+                                  machineId,
+                                ],
+                                ...(machineId === machineWitness
+                                  ? { sharedWitness: "none" as const }
+                                  : {}),
+                              }))
+                            }
+                          >
+                            {t("Remove")}
+                          </Button>
+                        </li>
+                      ))
+                    : null}
                 </ol>
               ) : null}
               {draft.shared && draft.sharedRunOn === "one" && offersWitness ? (
@@ -2236,9 +2298,7 @@ function ScheduledTaskEditorForm({
                         {t("None")}
                       </SelectItem>
                       {witnessChoices.map((machineId) => {
-                        const label =
-                          sharedMachines.find((item) => item.environmentId === machineId)?.label ??
-                          machineId;
+                        const label = machineLabel(machineId);
                         return (
                           <SelectItem key={machineId} value={machineId} label={label}>
                             {label}
@@ -2249,13 +2309,16 @@ function ScheduledTaskEditorForm({
                   </Select>
                   <p className="text-xs text-muted-foreground">
                     {t(
-                      "Its vote counts twice and breaks ties, so with three machines the task still runs while both of the others are off. It also votes for tasks that leave it out, without running them. It can be set once every machine in the order runs this version.",
+                      "Its vote counts twice and breaks ties, so with three machines the task still runs while both of the others are off. It also votes for tasks that leave it out, without running them. It can't be set while a machine in the order runs an older version; a machine that doesn't answer waits in its place, without a vote, until it confirms the witness.",
                     )}
                   </p>
                 </Field>
               ) : null}
               {draft.shared && draft.sharedRunOn === "one" ? (
                 <div className="space-y-1 text-sm text-warning-foreground" role="status">
+                  {editorUnreachableWarnings.map((warning) => (
+                    <p key={warning}>{warning}</p>
+                  ))}
                   {editorLinkWarnings.map((warning) => (
                     <p key={warning}>{warning}</p>
                   ))}

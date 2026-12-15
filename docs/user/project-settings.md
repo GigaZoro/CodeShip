@@ -547,7 +547,8 @@ A task's **Runs** choice keeps a copy of it on each of your machines:
   itself and its linked machines, sorted by their ids. Until a change to the
   order has reached every machine, which takes a few minutes, two machines may
   both run one time, so change it away from a run's time. Agents read the order
-  from `list_scheduled_tasks` (`machineOrder`, `machineWitness`) and set it
+  from `list_scheduled_tasks` (`machineOrder`, `machineWitness`,
+  `machinesPending`) and set it
   with `schedule_task` (`machineOrder`, `machineWitness`).
 
 For **One machine**, link each machine to every other machine in the order, in
@@ -567,11 +568,17 @@ while the other two are off, and either of them runs it while the other is
 off, as long as it reaches the witness. Without the witness, the two others
 run nothing. The witness also votes for tasks that leave it out, without
 running them, so keep it linked to every machine in the order. Saving a
-witness, or adding a machine to an order that has one, is refused until each
-machine new to it answers over its link with a version of T3.CodeShip that has
-this setting, since an older machine counts votes without it and could run a
-time a second time. A machine that joins the order and brings in other
-machines linked to it clears the witness, so set it again once they are linked.
+witness is refused while the witness can't be reached over its link or a
+machine in the order answers with an older version of T3.CodeShip, since an
+older machine counts votes without it and could run a time a second time. A
+machine in the order that doesn't answer, such as one that is off, keeps its
+place but waits without a vote until it confirms the witness: when it next
+runs a task of the project, or answers a later save. Machines that join the
+order wait the same way, so the witness and the order stay as you set them.
+The task's badge and the editor show which machines are waiting. The editor
+also lists machines in the order that this app isn't connected to, so you can
+remove one you no longer use, and warns when no connected machine links to
+one, since its vote can't be counted.
 
 Copies sync while T3.CodeShip on web, desktop, or mobile is connected to both
 machines. A machine that links to another also fetches newer copies from it

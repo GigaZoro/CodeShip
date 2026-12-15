@@ -20,7 +20,9 @@ import { Fragment, type ReactNode, useState } from "react";
 import type { EnvironmentId, ProjectId, ScheduledTask, ThreadId } from "@t3tools/contracts";
 import {
   isScheduledTaskRevisionConflict,
+  scheduledTaskIntendedMachineOrder,
   scheduledTaskMachineOrderWitness,
+  scheduledTaskPendingMachines,
 } from "@t3tools/contracts";
 import {
   resolveEnvironmentMachineKind,
@@ -54,10 +56,12 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-groups";
 import {
   describeOneMachineLinkWarning,
+  describeUnreachableOrderMachine,
   effectiveOneMachineOrder,
   newestProjectMachineOrder,
   oneMachineLinkWarnings,
   projectMachineOrderSubject,
+  unreachableOrderMachines,
   type SharedScheduledTaskGroup,
 } from "@t3tools/client-runtime/scheduled-task-sharing";
 import {
@@ -149,31 +153,34 @@ function useSharedTaskView(task: ScheduledTask) {
   );
   const storedOrder =
     oneMachine && shared ? newestProjectMachineOrder(snapshots, shared.project) : null;
-  const order =
-    oneMachine && shared
-      ? effectiveOneMachineOrder(
-          storedOrder?.order ?? [],
-          shared.excludedEnvironmentIds,
-          sharingIds,
-        )
-      : [];
+  const excluded = shared?.excludedEnvironmentIds ?? [];
+  const witness = scheduledTaskMachineOrderWitness(storedOrder);
+  const intended = scheduledTaskIntendedMachineOrder(storedOrder);
+  const order = oneMachine ? effectiveOneMachineOrder(intended, excluded, sharingIds) : [];
   return {
     labelOf,
     oneMachine,
     order,
+    waiting: scheduledTaskPendingMachines(storedOrder).filter((id) => !excluded.includes(id)),
     sharingIds,
-    excluded: shared?.excludedEnvironmentIds ?? [],
+    excluded,
     holders: snapshots.flatMap((snapshot) =>
       snapshot.tasks.some((candidate) => candidate.id === task.id && candidate.shared)
         ? [snapshot.environmentId]
         : [],
     ),
-    linkWarnings: oneMachineLinkWarnings(
-      snapshots,
-      order,
-      nowMs,
-      scheduledTaskMachineOrderWitness(storedOrder),
-    ).map((warning) => describeOneMachineLinkWarning(warning, labelOf)),
+    linkWarnings: [
+      ...unreachableOrderMachines(snapshots, {
+        order: intended,
+        excluded,
+        witness,
+        connected: sharingIds,
+        now: nowMs,
+      }).map((id) => describeUnreachableOrderMachine(id, labelOf)),
+      ...oneMachineLinkWarnings(snapshots, order, nowMs, witness).map((warning) =>
+        describeOneMachineLinkWarning(warning, labelOf),
+      ),
+    ],
     notSyncedIds: [...new Set(notSynced.map((failure) => failure.environmentId))],
     /** Every failed sync of the task, or only those to one machine. */
     syncWarnings: (environmentId?: EnvironmentId) =>
@@ -272,6 +279,13 @@ function SharedTaskBadge({
             {view.order.length > 0 ? (
               <p>
                 {t("Order: {machines}", { machines: view.order.map(view.labelOf).join(" → ") })}
+              </p>
+            ) : null}
+            {view.waiting.length > 0 ? (
+              <p>
+                {t("Waiting to confirm the witness: {machines}", {
+                  machines: view.waiting.map(view.labelOf).join(", "),
+                })}
               </p>
             ) : null}
             {leftOut.length > 0 ? (

@@ -1781,6 +1781,8 @@ const catalog: MessageCatalog = {
     "{machine} не зміг зв’язатися з достатньою кількістю інших комп’ютерів, щоб переконатися, що жоден інший його не запустить, тож не запустив його.",
   "{machine} found no work: {detail}": "На {machine} перевірка не виявила роботи: {detail}",
   "{machine} found no work.": "На {machine} перевірка не виявила роботи.",
+  "{machine} is in the order, but no machine connected here links to it, so its vote can't be counted. Link it, or remove it from the order.":
+    "{machine} є в порядку, але жоден підключений тут комп’ютер не має зв’язку з ним, тож його голос не можна врахувати. Пов’яжіть його або приберіть із порядку.",
   "{machine} is not connected. Changes sync when it is back.":
     "{machine} не підключено. Зміни синхронізуються, коли воно повернеться.",
   "{machine} is offline. Its MCP servers show up once it reconnects.":
@@ -1987,6 +1989,8 @@ const catalog: MessageCatalog = {
   "{position} of {size}": "{position} з {size}",
   "{position} of {total}": "{position} з {total}",
   "{position}. {machine} (always-on witness)": "{position}. {machine} (постійний свідок)",
+  "{position}. {machine} (waiting to confirm the witness)":
+    "{position}. {machine} (очікує підтвердження свідка)",
   "{preview}, signed in": "{preview}, вхід виконано",
   "{preview}, tool call failed": "{preview}, виклик інструмента не вдався",
   "{problem} The last version that did keeps running.":
@@ -9439,8 +9443,8 @@ const catalog: MessageCatalog = {
   "Its usage limit still holds it until about {time}.":
     "Ліміт використання все ще блокує його приблизно до {time}.",
   "its version is no longer registered": "цю версію більше не зареєстровано",
-  "Its vote counts twice and breaks ties, so with three machines the task still runs while both of the others are off. It also votes for tasks that leave it out, without running them. It can be set once every machine in the order runs this version.":
-    "Його голос рахується двічі й вирішує нічию, тож із трьома машинами завдання виконується, навіть коли обидві інші вимкнені. Він також голосує за завдання, що його виключають, але не виконує їх. Його можна задати, коли всі машини в порядку працюють на цій версії.",
+  "Its vote counts twice and breaks ties, so with three machines the task still runs while both of the others are off. It also votes for tasks that leave it out, without running them. It can't be set while a machine in the order runs an older version; a machine that doesn't answer waits in its place, without a vote, until it confirms the witness.":
+    "Його голос рахується двічі й вирішує нічию, тож із трьома комп’ютерами завдання виконується, навіть коли обидва інші вимкнені. Він також голосує за завдання, що його виключають, але не виконує їх. Його не можна задати, поки комп’ютер у порядку працює на старішій версії; комп’ютер, що не відповідає, чекає на своєму місці без голосу, доки не підтвердить свідка.",
   "Its workflows show again when it reconnects. Pick another environment to see its runs.":
     "Робочі процеси знову з’являться після відновлення з’єднання. Виберіть інше середовище, щоб переглянути його запуски.",
   "Its worktree could not be checked for changes that are not merged yet.":
@@ -11368,6 +11372,9 @@ const catalog: MessageCatalog = {
   "Not checked": "Не перевірено",
   "not connected": "не підключено",
   "Not connected": "Не підключено",
+  "Not connected here": "Не підключений тут",
+  "Not connected here, waiting to confirm the witness":
+    "Не підключений тут, очікує підтвердження свідка",
   "Not connected to {environment}": "Немає підключення до {environment}",
   "Not connected yet.": "Ще не підключено.",
   "Not connected, so its links are not shown.": "Підключення немає, тому зв’язки не показано.",
@@ -13483,6 +13490,7 @@ const catalog: MessageCatalog = {
   "Remove {label} from this device?": "Видалити {label} з цього пристрою?",
   "Remove {label} route": "Видалити маршрут {label}",
   "Remove {label}?": "Видалити {label}?",
+  "Remove {machine} from the order": "Прибрати {machine} з порядку",
   "Remove {name}": "Видалити {name}",
   "Remove {name} from favorites": "Прибрати {name} з вибраного",
   "Remove {name} from the message?\nIt is referenced in your text; removing it also removes every reference.":
@@ -20578,6 +20586,8 @@ const catalog: MessageCatalog = {
   "Waiting on approvals": "Очікування підтверджень",
   "Waiting on helpers": "Очікування помічників",
   "Waiting on you": "Очікує на вас",
+  "Waiting to confirm the witness": "Очікує підтвердження свідка",
+  "Waiting to confirm the witness: {machines}": "Очікують підтвердження свідка: {machines}",
   "Waiting to sync": "Очікування синхронізації",
   "Waiting to sync with its environment": "Очікування синхронізації із середовищем",
   "Waits for background work": "Очікує фонові завдання",

@@ -602,7 +602,8 @@ export function scheduledTaskSharedProjectKey(project: ScheduledTaskSharedProjec
 
 /**
  * The machine order a project starts from. A machine missing from the saved order stores it with
- * itself and its linked machines appended in this order, so every machine counts the same members.
+ * itself and its linked machines appended in this order, so every machine counts the same members;
+ * under a witness, the linked machines wait to confirm it.
  */
 export function defaultScheduledTaskMachineOrder(
   environmentIds: ReadonlyArray<EnvironmentId>,
@@ -639,6 +640,13 @@ export const ScheduledTaskProjectMachineOrder = Schema.Struct({
    * by a machine before witnesses.
    */
   witnessEnvironmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
+  /**
+   * With a witness: `order` with the machines that have not yet confirmed they count it in their
+   * places. Those wait outside `order`, with no vote, until they run the task or answer a save;
+   * a machine that predates the witness counts `order` alone. Absent: none waits, or written by a
+   * machine before them.
+   */
+  intendedOrder: Schema.optional(Schema.Array(EnvironmentId)),
   revision: ScheduledTaskSharedRevision,
 });
 export type ScheduledTaskProjectMachineOrder = typeof ScheduledTaskProjectMachineOrder.Type;
@@ -652,6 +660,50 @@ export function scheduledTaskMachineOrderWitness(
 ): EnvironmentId | null {
   const witness = order?.witnessEnvironmentId;
   return witness != null && order?.order.includes(witness) === true ? witness : null;
+}
+
+type MachineOrderRanks = Pick<
+  ScheduledTaskProjectMachineOrder,
+  "order" | "witnessEnvironmentId" | "intendedOrder"
+>;
+
+/**
+ * Every machine of the order, first to last: its members, and the machines waiting to confirm its
+ * witness in their places. Without a witness, its members.
+ */
+export function scheduledTaskIntendedMachineOrder(
+  order: MachineOrderRanks | null | undefined,
+): ReadonlyArray<EnvironmentId> {
+  const members = [...new Set(order?.order ?? [])];
+  if (scheduledTaskMachineOrderWitness(order) === null) return members;
+  const intended = [...new Set(order?.intendedOrder ?? [])];
+  return [...intended, ...members.filter((id) => !intended.includes(id))];
+}
+
+/** The machines that wait outside the order, with no vote, until they confirm its witness. */
+export function scheduledTaskPendingMachines(
+  order: MachineOrderRanks | null | undefined,
+): ReadonlyArray<EnvironmentId> {
+  return scheduledTaskIntendedMachineOrder(order).filter((id) => !order?.order.includes(id));
+}
+
+/**
+ * Whether `copy`, of the same revision as `held`, has what a machine dropped when it passed the
+ * order on: one before witnesses drops the witness, and one before waiting machines drops those.
+ */
+export function completesScheduledTaskMachineOrder(
+  copy: MachineOrderRanks,
+  held: MachineOrderRanks,
+): boolean {
+  const witness = scheduledTaskMachineOrderWitness(copy);
+  if (witness === null) return false;
+  const heldWitness = scheduledTaskMachineOrderWitness(held);
+  return (
+    heldWitness === null ||
+    (heldWitness === witness &&
+      scheduledTaskPendingMachines(held).length === 0 &&
+      scheduledTaskPendingMachines(copy).length > 0)
+  );
 }
 
 /** How this machine last settled an occurrence of a one-machine task. */
@@ -1016,7 +1068,7 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
         runOn: Schema.optional(ScheduledTaskSharedRunOn),
         machineOrder: Schema.optional(Schema.Array(EnvironmentId)).annotate({
           description:
-            "Sets the machine order of the task's project, for all its one-machine tasks.",
+            "Sets the machine order of the task's project, for all its one-machine tasks. Under a witness, a machine that can't confirm it waits in its place until it does.",
         }),
         witnessEnvironmentId: Schema.optional(Schema.NullOr(EnvironmentId)).annotate({
           description:

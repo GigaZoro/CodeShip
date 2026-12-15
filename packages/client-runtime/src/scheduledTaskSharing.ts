@@ -3,9 +3,10 @@
 import { t } from "@t3tools/shared/i18n";
 import {
   compareScheduledTaskSharedRevisions,
+  completesScheduledTaskMachineOrder,
   defaultScheduledTaskMachineOrder,
   repositoryGroupingKeyOf,
-  scheduledTaskMachineOrderWitness,
+  scheduledTaskIntendedMachineOrder,
   scheduledTaskSharedProjectKey,
   type EnvironmentId,
   type RepositoryKeyed,
@@ -263,20 +264,15 @@ export function projectMachineOrderSubject(projectKey: string) {
   return `order:${projectKey}`;
 }
 
-// A machine before witnesses passes an order on without its witness, so at the same revision the
-// copy that has one wins.
+// A machine before witnesses, or before waiting machines, passes an order on without them, so at
+// the same revision the copy that has them wins.
 function supersedesMachineOrder(
   order: ScheduledTaskProjectMachineOrder,
   current: ScheduledTaskProjectMachineOrder | null | undefined,
 ) {
   if (!current) return true;
   const compare = compareScheduledTaskSharedRevisions(order.revision, current.revision);
-  return (
-    compare > 0 ||
-    (compare === 0 &&
-      scheduledTaskMachineOrderWitness(order) !== null &&
-      scheduledTaskMachineOrderWitness(current) === null)
-  );
+  return compare > 0 || (compare === 0 && completesScheduledTaskMachineOrder(order, current));
 }
 
 function planProjectMachineOrders(
@@ -291,15 +287,18 @@ function planProjectMachineOrders(
     }
   }
   for (const [projectKey, winner] of winners) {
-    const witness = scheduledTaskMachineOrderWitness(winner);
     for (const snapshot of snapshots) {
       const own = (snapshot.projectMachineOrders ?? []).find(
         (order) => scheduledTaskSharedProjectKey(order.project) === projectKey,
       );
       const compare = own ? compareScheduledTaskSharedRevisions(own.revision, winner.revision) : -1;
-      // Null, not absent: a machine that stores witnesses but applied a copy without one.
+      // Only a machine that stores what its copy lacks: a null witness, not an absent one, and
+      // a list of waiting machines, even an empty one.
       const completesWitness =
-        compare === 0 && witness !== null && own?.witnessEnvironmentId === null;
+        compare === 0 &&
+        own !== undefined &&
+        (own.witnessEnvironmentId === null || own.intendedOrder !== undefined) &&
+        completesScheduledTaskMachineOrder(winner, own);
       if (compare > 0 || (compare === 0 && !completesWitness)) continue;
       const holdsTask = snapshot.tasks.some(
         (task) =>
@@ -497,13 +496,16 @@ export function newestProjectMachineOrder(
   return best;
 }
 
-/** The order the servers run in: the stored order, then the machines it leaves out, as the servers place them. */
+/**
+ * The order the servers run in: the stored order with the machines waiting on its witness in their
+ * places, then the machines it leaves out, as the servers place them.
+ */
 export function seedMachineOrder(
   stored: ScheduledTaskProjectMachineOrder | null,
   sharingEnvironmentIds: ReadonlyArray<EnvironmentId>,
   selectedEnvironmentId: EnvironmentId,
 ): ReadonlyArray<EnvironmentId> {
-  const order = stored?.order ?? [];
+  const order = scheduledTaskIntendedMachineOrder(stored);
   return [
     ...order,
     ...defaultScheduledTaskMachineOrder([selectedEnvironmentId, ...sharingEnvironmentIds]).filter(
@@ -545,12 +547,16 @@ export function moveMachine(
   return next;
 }
 
-/** Saves the edited list without losing the position of machines that are not connected now. */
+/**
+ * Saves the edited list without losing the position of machines that are not connected now, other
+ * than those the user removed.
+ */
 export function mergeMachineOrder(
   visible: ReadonlyArray<EnvironmentId>,
   stored: ReadonlyArray<EnvironmentId>,
+  removed: ReadonlyArray<EnvironmentId> = [],
 ): ReadonlyArray<EnvironmentId> {
-  return [...visible, ...stored.filter((id) => !visible.includes(id))];
+  return [...visible, ...stored.filter((id) => !visible.includes(id) && !removed.includes(id))];
 }
 
 /**
@@ -567,9 +573,11 @@ export function machineOrderToSave(options: {
   readonly stored: ReadonlyArray<EnvironmentId> | null;
   /** A witness the user chose; null when they did not, or chose none. */
   readonly witness: EnvironmentId | null;
+  /** Machines not connected here that the user took out of the order. */
+  readonly removed: ReadonlyArray<EnvironmentId>;
 }): ReadonlyArray<EnvironmentId> | undefined {
-  if (options.edited !== null || options.stored === null) {
-    return mergeMachineOrder(options.visible, options.stored ?? []);
+  if (options.edited !== null || options.stored === null || options.removed.length > 0) {
+    return mergeMachineOrder(options.visible, options.stored ?? [], options.removed);
   }
   return options.witness !== null && !options.stored.includes(options.witness)
     ? [...options.stored, options.witness]
@@ -626,6 +634,49 @@ export function oneMachineLinkWarnings(
     }
   }
   return warnings;
+}
+
+/**
+ * Machines that vote on the task's runs, not connected here, that no machine connected here has a
+ * working link to, so none of those can ask them for their votes. None until every connected
+ * machine has listed its links.
+ */
+export function unreachableOrderMachines(
+  snapshots: ReadonlyArray<SharedScheduledTaskSnapshot>,
+  options: {
+    readonly order: ReadonlyArray<EnvironmentId>;
+    /** Machines the task leaves out; they don't vote on its runs, unless one is the witness. */
+    readonly excluded: ReadonlyArray<EnvironmentId>;
+    readonly witness: EnvironmentId | null;
+    readonly connected: ReadonlyArray<EnvironmentId>;
+    readonly now: number;
+  },
+): ReadonlyArray<EnvironmentId> {
+  const { order, excluded, witness, connected, now } = options;
+  const listed = connected.map(
+    (id) => snapshots.find((snapshot) => snapshot.environmentId === id)?.peerLinks,
+  );
+  if (listed.some((links) => links === undefined)) return [];
+  return order.filter(
+    (id) =>
+      (id === witness || !excluded.includes(id)) &&
+      !connected.includes(id) &&
+      !listed.some(
+        (links) =>
+          links?.enabled === true &&
+          links.links.some((link) => link.environmentId === id && Date.parse(link.expiresAt) > now),
+      ),
+  );
+}
+
+export function describeUnreachableOrderMachine(
+  environmentId: EnvironmentId,
+  labelOf: (environmentId: EnvironmentId) => string,
+): string {
+  return t(
+    "{machine} is in the order, but no machine connected here links to it, so its vote can't be counted. Link it, or remove it from the order.",
+    { machine: labelOf(environmentId) },
+  );
 }
 
 export function describeOneMachineLinkWarning(

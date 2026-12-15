@@ -1468,7 +1468,7 @@ const scheduledTaskMachineOrderField = {
   ),
   machineWitness: Schema.optional(Schema.NullOr(EnvironmentId)).annotate({
     description:
-      "With oneMachine: an always-on machine in the machine order whose claim vote counts twice and breaks ties, so with up to three machines the project's one-machine tasks run while the others are off, also tasks that exclude it. Refused until every machine in the order runs a version with it. Null clears it; omit to keep it.",
+      "With oneMachine: an always-on machine in machineOrder whose vote counts twice, breaking ties, so with up to three machines the project's tasks run with the others off, even ones excluding it. Refused if it's unreachable or a machine runs an older version; unconfirmed machines wait without a vote. Null clears; omit keeps.",
   }),
 };
 
@@ -1627,6 +1627,10 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   }),
   machineWitness: Schema.optional(EnvironmentId).annotate({
     description: "One-machine task: the always-on machine whose claim vote counts twice.",
+  }),
+  machinesPending: Schema.optional(Schema.Array(EnvironmentId)).annotate({
+    description:
+      "One-machine task: machines in machineOrder without a vote until they confirm the witness, which they do when they next run a task of the project or answer a save.",
   }),
   definedOn: Schema.optional(EnvironmentId).annotate({
     description: "Shared task: the machine whose save is its current definition.",

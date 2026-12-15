@@ -50,6 +50,11 @@ const decodePeerTask = Schema.decodeUnknownOption(
 // The first claim protocol that counts the machine order's witness.
 const WITNESS_CLAIM_PROTOCOL = 2;
 
+export interface UnconfirmedWitnessSupport {
+  readonly environmentId: EnvironmentId;
+  readonly outdated: boolean;
+}
+
 interface LinkStatus {
   readonly enabled: boolean;
   readonly links: ReadonlyArray<{
@@ -140,11 +145,14 @@ export class SharedTaskPeerCheck extends Context.Service<
       readonly replaces: EnvironmentId | null;
       readonly peers: ReadonlyArray<EnvironmentId>;
     }) => Effect.Effect<PeerClaimResult>;
-    /** The peers not confirmed to follow a claim protocol that counts the witness. */
+    /**
+     * The peers not confirmed to follow a claim protocol that counts the witness. `outdated`: it
+     * answered on one that doesn't; else it could not be asked or did not answer.
+     */
     readonly unconfirmedWitnessSupport: (input: {
       readonly taskId: ScheduledTaskId;
       readonly peers: ReadonlyArray<EnvironmentId>;
-    }) => Effect.Effect<ReadonlyArray<EnvironmentId>>;
+    }) => Effect.Effect<ReadonlyArray<UnconfirmedWitnessSupport>>;
   }
 >()("t3/scheduledTasks/SharedTaskPeerCheck") {}
 
@@ -391,8 +399,9 @@ const make = Effect.gen(function* () {
   // could each hold an occurrence.
   const unconfirmedWitnessSupport: SharedTaskPeerCheck["Service"]["unconfirmedWitnessSupport"] =
     Effect.fn("SharedTaskPeerCheck.unconfirmedWitnessSupport")(function* (input) {
+      // Confirmed, outdated, or unknown: unlinked, silent or unreadable.
       const confirms = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
-        if ((yield* linkProblem(environmentId)) !== null) return false;
+        if ((yield* linkProblem(environmentId)) !== null) return "unknown" as const;
         return yield* client
           .call({
             environmentId,
@@ -405,19 +414,24 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
             Effect.map((answer) => {
-              const protocol = Option.flatMap(answer, decodePeerTaskList).pipe(
-                Option.map((listed) => listed.claimProtocol),
-                Option.getOrUndefined,
-              );
-              return typeof protocol === "number" && protocol >= WITNESS_CLAIM_PROTOCOL;
+              const listed = Option.flatMap(answer, decodePeerTaskList);
+              if (Option.isNone(listed)) return "unknown" as const;
+              const protocol = listed.value.claimProtocol;
+              return typeof protocol === "number" && protocol >= WITNESS_CLAIM_PROTOCOL
+                ? ("confirmed" as const)
+                : ("outdated" as const);
             }),
-            Effect.orElseSucceed(() => false),
+            Effect.orElseSucceed(() => "unknown" as const),
           );
       });
-      const confirmed = yield* Effect.forEach(input.peers, confirms, {
+      const answers = yield* Effect.forEach(input.peers, confirms, {
         concurrency: "unbounded",
       });
-      return input.peers.filter((_, index) => !confirmed[index]);
+      return input.peers.flatMap((environmentId, index) =>
+        answers[index] === "confirmed"
+          ? []
+          : [{ environmentId, outdated: answers[index] === "outdated" }],
+      );
     });
 
   return SharedTaskPeerCheck.of({

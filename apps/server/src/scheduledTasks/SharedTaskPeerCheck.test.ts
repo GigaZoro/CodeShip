@@ -613,37 +613,48 @@ it.effect.each([
   ),
 );
 
-// A machine counts the witness only on a claim protocol that has one; anything else is unconfirmed.
+// A machine counts the witness only on a claim protocol that has one. One that answers on another
+// is outdated; one that can't be asked or read may be off, and is only unconfirmed.
 it.effect.each([
   {
     name: "on this claim protocol",
     answer: { tasks: [], claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL },
-    confirmed: true,
+    unconfirmed: [],
   },
   {
     name: "on the protocol before witnesses",
     answer: { tasks: [], claimProtocol: 1 },
-    confirmed: false,
+    unconfirmed: [{ environmentId: PEER, outdated: true }],
   },
-  { name: "naming no protocol", answer: { tasks: [] }, confirmed: false },
+  {
+    name: "naming no protocol",
+    answer: { tasks: [] },
+    unconfirmed: [{ environmentId: PEER, outdated: true }],
+  },
   {
     name: "unlinked",
     linked: "none" as const,
     answer: { tasks: [], claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL },
-    confirmed: false,
+    unconfirmed: [{ environmentId: PEER, outdated: false }],
+  },
+  {
+    name: "answering what it can't read",
+    answer: { claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL },
+    unconfirmed: [{ environmentId: PEER, outdated: false }],
   },
   {
     name: "failing to answer",
     answer: Effect.fail(
       new OrchestratorMcpFailure({ code: "version_mismatch", message: MISMATCH }),
     ),
-    confirmed: false,
+    unconfirmed: [{ environmentId: PEER, outdated: false }],
   },
-])("a peer $name confirms witness support: $confirmed", ({ answer, linked, confirmed }) =>
+])("a peer $name confirms witness support or says why not", ({ answer, linked, unconfirmed }) =>
   Effect.gen(function* () {
     const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
-    const unconfirmed = yield* service.unconfirmedWitnessSupport({ taskId: TASK, peers: [PEER] });
-    expect(unconfirmed).toEqual(confirmed ? [] : [PEER]);
+    expect(yield* service.unconfirmedWitnessSupport({ taskId: TASK, peers: [PEER] })).toEqual(
+      unconfirmed,
+    );
   }).pipe(
     Effect.provide(
       peerCheckLayer(
