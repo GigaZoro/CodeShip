@@ -244,9 +244,10 @@ Before it queues for a warm checkout, `land` checks the format of the files the 
 because `git rebase --continue` runs no pre-commit hook on a conflict resolved by hand.
 The early check installs nothing: a worktree without the gate's formatter, or one that cannot run it, is left to `check:changed`.
 It then runs `check:changed`'s release notes step on the commit and stops with `release-notes-failed`, since that step needs no install and otherwise first ran after a check slot.
-Before it rebases or leaves for a landing host, `land` also typechecks each package the branch changes in the worktree and stops with `typecheck-failed`,
+Next, `land` brings the worktree's install up to the commit (`vp i --frozen-lockfile --prefer-offline`) and typechecks each package the branch changes, stopping with `typecheck-failed`,
 since a typecheck run before the last edit says nothing about the commit that lands; `vp run --cache` replays a package whose inputs already passed.
-It runs on the branch's own commit, the one the worktree's install was made for: a landing host's worktree has nothing installed, and a rebase can bring a lockfile the install does not match.
+After a rebase that is the rebased commit. A landing that leaves for another host typechecks the branch's own commit before it goes, since the host's worktree has nothing installed; the host's `check:changed` covers its rebase.
+An install or typecheck that cannot run or finish here is left to `check:changed`.
 A branch that was behind main starts again from the rebased tree, so the wait and the turn run the rebased copy of the script, which holds main's changes to it.
 A landing refuses to start while the volume of the clone's Git folder or of its warm checkouts has less than 10 GiB free, since running out halfway loses its status.
 `T3_LANDING_MIN_FREE_BYTES` sets another floor in bytes; the landing tests set it to `0`, so their result does not depend on the host's free space.

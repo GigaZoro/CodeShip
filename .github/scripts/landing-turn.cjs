@@ -3373,17 +3373,20 @@ function releaseNotesFailure(cwd, base, head, report) {
   }
 }
 
-// A typecheck that runs longer than this is left to check:changed: the early one must not hold a landing up.
+// An early install or typecheck that runs longer than this is left to check:changed: it must not hold a landing up.
 const EARLY_TYPECHECK_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
- * Typechecks each package the branch changes in the clean worktree, which holds the commit that lands, before a check
- * slot or a landing host: a typecheck run before the last edit says nothing about it (AB#11971). What cannot run here
- * is left to check:changed. Returns `typecheck-failed`, or null.
+ * Typechecks each package the branch changes, in the clean worktree that holds the commit about to queue, on an install
+ * brought up to that commit, before a check slot or a landing host: a typecheck run before the last edit or rebase says
+ * nothing about it (AB#11971). What cannot run here is left to check:changed. Returns `typecheck-failed`, or null.
  */
 async function typecheckFailure(cwd, base, head, report, record) {
-  const bin = gateVitePlus(cwd, "typecheck", report);
-  if (!bin) return null;
+  // Nothing installed, as in a remote landing's throwaway worktree, leaves nothing to typecheck with.
+  if (!installedVitePlus(cwd)) {
+    gateVitePlus(cwd, "typecheck", report);
+    return null;
+  }
   let workspace;
   try {
     workspace = readWorkspace(cwd);
@@ -3403,40 +3406,48 @@ async function typecheckFailure(cwd, base, head, report, record) {
     ...new Set(changed.flatMap((file) => packageOf(file, workspace)?.name ?? [])),
   ].sort();
   if (packages.length === 0) return null;
-  const failed = await record.time("earlyTypecheck", async () => {
-    const failing = [];
+  return record.time("earlyTypecheck", async () => {
+    // The gate typechecks on a fresh install, so a module missing only here would be no fault of the commit.
+    const installed = await runEarlyVp(
+      path.join(cwd, "node_modules", "vite-plus", "bin", "vp"),
+      INSTALL_ARGS,
+      cwd,
+    );
+    const unfinishedInstall = unfinishedCause(installed);
+    if (unfinishedInstall || installed.code !== 0) {
+      const how = unfinishedInstall
+        ? `did not finish (${unfinishedInstall})`
+        : `failed with exit code ${installed.code}`;
+      report(
+        `landing: skipped the early typecheck, since \`${INSTALL_COMMAND}\` ${how} here; check:changed still runs it`,
+      );
+      return null;
+    }
+    const bin = gateVitePlus(cwd, "typecheck", report);
+    if (!bin) return null;
     for (const name of packages) {
       report(`landing: typechecking ${name} on this commit first`);
-      const { code, signal, stopped, error } = await runEarlyTypecheck(bin, name, cwd);
-      if (code === 0) continue;
-      if (code === null) {
-        const cause =
-          error?.message ??
-          (stopped
-            ? `it ran past ${EARLY_TYPECHECK_TIMEOUT_MS / 60_000} minutes`
-            : `stopped by ${signal}`);
+      const result = await runEarlyVp(bin, ["run", "--cache", "--filter", name, "typecheck"], cwd);
+      const unfinished = unfinishedCause(result);
+      if (unfinished) {
         report(
-          `landing: the early typecheck of ${name} did not finish (${cause}); check:changed still runs it`,
+          `landing: the early typecheck of ${name} did not finish (${unfinished}); check:changed still runs it`,
         );
         continue;
       }
-      failing.push(name);
+      if (result.code === 0) continue;
+      report(
+        `landing: the typecheck of ${name} fails on ${head.slice(0, 12)}, so check:changed would fail.\nFix the errors above, commit and land again.`,
+      );
+      return { status: "typecheck-failed", head, package: name };
     }
-    return failing;
+    return null;
   });
-  if (failed.length === 0) return null;
-  report(
-    `landing: the typecheck of ${failed.join(", ")} fails on ${head.slice(0, 12)}, so check:changed would fail.\nFix the errors above, commit and land again; if they name a module this worktree has not installed, run \`vp i\` first.`,
-  );
-  return { status: "typecheck-failed", head, packages: failed };
 }
 
-async function runEarlyTypecheck(bin, name, cwd) {
+async function runEarlyVp(bin, args, cwd) {
   // stderr, so the CLI's last stdout line stays its JSON result.
-  const tree = spawnTree(process.execPath, [bin, "run", "--cache", "--filter", name, "typecheck"], {
-    cwd,
-    stdio: ["ignore", 2, 2],
-  });
+  const tree = spawnTree(process.execPath, [bin, ...args], { cwd, stdio: ["ignore", 2, 2] });
   const cancelTimer = runAfter(EARLY_TYPECHECK_TIMEOUT_MS, tree.stop);
   try {
     return await tree.done;
@@ -3445,6 +3456,14 @@ async function runEarlyTypecheck(bin, name, cwd) {
   } finally {
     cancelTimer();
   }
+}
+
+/** Why an early run ended before it could answer, or null when its exit code is its answer. */
+function unfinishedCause({ code, signal, stopped, error }) {
+  if (error) return error.message;
+  // Before the code: Windows gives a process tree it ends exit code 1.
+  if (stopped) return `it ran past ${EARLY_TYPECHECK_TIMEOUT_MS / 60_000} minutes`;
+  return code === null ? `stopped by ${signal}` : null;
 }
 
 // Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
@@ -3896,9 +3915,6 @@ async function runLanding(
     if (!rebased) {
       const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked }));
       if (overlap) report(overlap);
-      // On the branch's own commit, which this worktree's install was made for; a rebase can bring a lockfile it is not.
-      const typecheckIssue = await typecheckFailure(cwd, checked, tip, report, record);
-      if (typecheckIssue) return typecheckIssue;
     }
     // Another process can move the checkout at any moment; each check below covers what it is now.
     if (movedFrom(tip)) return { status: "head-moved" };
@@ -3925,6 +3941,11 @@ async function runLanding(
     if (unformatted) return unformatted;
     const notesFailure = releaseNotesFailure(cwd, checked, tip, report);
     if (notesFailure) return notesFailure;
+    // A check this tree already passed against this base typechecked it.
+    if (!landingPassed(() => commonGitDir(cwd), tipTree, checked)) {
+      const typecheckIssue = await typecheckFailure(cwd, checked, tip, report, record);
+      if (typecheckIssue) return typecheckIssue;
+    }
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
@@ -4642,7 +4663,8 @@ async function runLanding(
 const FINAL_COMMIT_ENV = "T3_LANDING_FINAL_COMMIT";
 const FINAL_BASE_ENV = "T3_LANDING_FINAL_BASE";
 const FINAL_REBASED_ENV = "T3_LANDING_REBASED";
-const INSTALL_COMMAND = "vp i --frozen-lockfile --prefer-offline";
+const INSTALL_ARGS = ["i", "--frozen-lockfile", "--prefer-offline"];
+const INSTALL_COMMAND = ["vp", ...INSTALL_ARGS].join(" ");
 const LOCKFILE = "pnpm-lock.yaml";
 const REFRESH_INSTALL_TIMEOUT_MS = 20 * 60_000;
 // Inside node_modules: a reset keeps it with the install it describes, and a rebuild removes both.
@@ -6313,24 +6335,25 @@ async function landRemote({
     }
     const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
     try {
-      const { stdout: localBase } = git(
-        cwd,
-        ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
-        { allowFailure: true },
-      );
-      // Here, since the host lands from a worktree with nothing installed to typecheck with.
-      if (localBase) {
-        const typecheckIssue = await typecheckFailure(
-          cwd,
-          localBase,
-          tip,
-          (line) => process.stderr.write(`${line}\n`),
-          record,
+      // Here, since the host lands from a worktree with nothing installed to typecheck with. On the branch's own
+      // commit: the host makes the rebased one, which its check:changed covers.
+      const report = (line) => process.stderr.write(`${line}\n`);
+      let base = null;
+      try {
+        // On the real timer, as the early typecheck's own runs are: `after` paces the host probes.
+        base = await fetchMain(cwd, remote, branch, randomUUID(), {
+          timeoutMs: mainCallMs,
+          awakeClock: awakeNow,
+        });
+      } catch (error) {
+        report(
+          `landing: skipped the early typecheck, since ${branch} could not be fetched (${error.message})`,
         );
-        if (typecheckIssue) {
-          status = typecheckIssue.status;
-          return typecheckIssue;
-        }
+      }
+      const typecheckIssue = base && (await typecheckFailure(cwd, base, tip, report, record));
+      if (typecheckIssue) {
+        status = typecheckIssue.status;
+        return typecheckIssue;
       }
       const rawOriginUrl = git(cwd, ["remote", "get-url", remote], {
         allowFailure: true,
@@ -6389,6 +6412,11 @@ async function landRemote({
         );
       }
       try {
+        const { stdout: localBase } = git(
+          cwd,
+          ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
+          { allowFailure: true },
+        );
         if (localBase) {
           const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase }));
           if (overlap) process.stderr.write(`${overlap}\n`);
@@ -7001,6 +7029,7 @@ module.exports = {
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
     dropTransientRef,
+    unfinishedCause,
     fetchMain,
     rebaseOnto,
     refreshRebasedDependencies,

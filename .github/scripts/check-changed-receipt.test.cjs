@@ -17,6 +17,7 @@ const {
   TURN_ENV,
   testing: { tryAcquire },
 } = require("./landing-turn.cjs");
+const { copyLanderScripts } = require("./landing-turn.repo.testkit.cjs");
 
 const repoRoot = path.resolve(__dirname, "../..");
 const FIRST_NOTE = "## 2026-11-14 — First\n\n- First.\n";
@@ -52,28 +53,12 @@ const fixture = (root) => {
   };
   execFileSync("git", ["init", "--bare", "remote.git"], { cwd: root, stdio: "pipe" });
   execFileSync("git", ["init", "-b", "main", "work"], { cwd: root, stdio: "pipe" });
-  for (const file of [
+  write(
     ".vite-hooks/pre-push",
-    ".github/scripts/required-operation.cjs",
-    ".github/scripts/release-notes.cjs",
-    ".github/scripts/git-history.cjs",
-    ".github/scripts/check-changed-receipt.cjs",
-    ".github/scripts/landing-turn.cjs",
-    ".github/scripts/awake-clock.cjs",
-    ".github/scripts/landing-record.cjs",
-    ".github/scripts/check-test-failures.cjs",
-    ".github/scripts/windows-check.cjs",
-    "scripts/lib/windows-stall.ts",
-    ".github/scripts/desktop-package-changes.cjs",
-    ".github/scripts/lease-queue.cjs",
-    ".github/scripts/bounded-git.cjs",
-    ".github/scripts/process-tree.cjs",
-    ".github/scripts/worktree-lock.cjs",
-    "packages/shared/src/windowsProcessTreeScript.ts",
-    "packages/shared/src/machineCheckPolicy.ts",
-  ]) {
-    write(file, fs.readFileSync(path.join(repoRoot, file), "utf8"));
-  }
+    fs.readFileSync(path.join(repoRoot, ".vite-hooks/pre-push"), "utf8"),
+  );
+  // Every script the hook runs, with whatever those require, so a new dependency comes along.
+  copyLanderScripts(work);
   fs.chmodSync(path.join(work, ".vite-hooks/pre-push"), 0o755);
   write("docs/release-notes.md", FIRST_NOTE);
   write("app.txt", "one\n");
