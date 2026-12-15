@@ -21,9 +21,9 @@ const LOCKED = "---\npackageManagerDependencies: {}\n\n---\nlockfileVersion: '9.
 const INSTALLED = "lockfileVersion: '9.0'\n";
 
 // The worktree's `vp`. A package typechecks with an error in its file holding "type error", none in a source file for
-// "compiler missing" or "build info unwritable", is killed for "hung up", runs on for "takes long", and fixes a file
-// holding "saved meanwhile" while it runs. It logs each package it typechecks and each install, which a landing must not
-// run: release holds a worktree reinstalled after setup.
+// "compiler missing", "build info unwritable" or "quoted error", is killed for "hung up", runs on for "takes long", and
+// fixes a file holding "saved meanwhile" while it runs. It logs each package it typechecks and each install, which a
+// landing must not run: release holds a worktree reinstalled after setup.
 function installTypechecker(dir, version = "1.0.0") {
   const install = path.join(dir, "node_modules", "vite-plus");
   fs.mkdirSync(path.join(install, "bin"), { recursive: true });
@@ -56,6 +56,13 @@ function installTypechecker(dir, version = "1.0.0") {
       'else if (holds("compiler missing")) { console.error("Error: Cannot find module \'@effect/tsgo-linux-x64\'"); process.exit(1); }',
       'else if (holds("build info unwritable")) {',
       "  console.error(\"error TS5033: Could not write file 'tsconfig.tsbuildinfo': EACCES: permission denied.\");",
+      "  process.exit(1);",
+      "}",
+      'else if (holds("quoted error")) {',
+      "  console.log(`~/${dir}$ effect-tsgo tsrs --noEmit`);",
+      "  console.log(\"error TS5033: Could not write file 'tsconfig.tsbuildinfo': EACCES: permission denied.\");",
+      '  console.log(`${holds("quoted error")}:1:1 - warning TS377064: This code uses \\`console.log\\`.`);',
+      "  console.log('\\n1 console.log(\"a.ts(1,14): error TS2322: quoted error\");\\n  ~~~~~~~~~~~\\n\\nFound 1 error.');",
       "  process.exit(1);",
       "}",
       'else if (holds("type error")) {',
@@ -105,6 +112,7 @@ const BROKEN = 'export const value: number = "type error";\n';
 
 test("an edit made after a passing typecheck stops the landing before it waits for a checkout", async () => {
   const { root, origin, git, dir, edit } = workspace();
+  let holder = null;
   try {
     edit("packages/app/src/app.ts", "export const value = 2;\n");
     // The pre-check the ship skill asks for, then one more edit it never saw.
@@ -116,11 +124,14 @@ test("an edit made after a passing typecheck stops the landing before it waits f
     edit("packages/app/src/app.ts", BROKEN);
     fs.rmSync(path.join(dir, STEPS));
     const before = git(origin, "rev-parse", "main");
+    // Another landing holds the only checkout, so a landing that went to wait for one would.
+    holder = await acquireCheckoutSlot({ cwd: dir, role: "preWait", warmLimit: 1 });
 
     const reports = [];
     const refused = await land({
       cwd: dir,
       remote: origin,
+      warmLimit: 1,
       check: () => assert.fail("checked a tree whose typecheck fails"),
       waitSlot: () => assert.fail("waited for a checkout"),
       report: (line) => reports.push(line),
@@ -137,11 +148,14 @@ test("an edit made after a passing typecheck stops the landing before it waits f
     const record = readLandings(dir, git).at(-1);
     assert.equal(record.status, "typecheck-failed");
     assert.equal(record.failedStep, "typecheck");
+    holder.release();
+    holder = null;
 
     edit("packages/app/src/app.ts", "export const value: number = 3;\n");
     const landed = await land({ cwd: dir, remote: origin, check: () => true });
     assert.equal(landed.status, "landed");
   } finally {
+    holder?.release();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -396,6 +410,10 @@ test("an untracked file git is set not to show still stops the landing, since a 
 for (const [marker, as] of [
   ["compiler missing", "an install that lacks the compiler"],
   ["build info unwritable", "a build info file it cannot write"],
+  [
+    "quoted error",
+    "a build info file it cannot write beside a warning whose source line quotes an error",
+  ],
 ]) {
   test(`a typecheck that fails with no error in a source file, as ${as}, leaves the landing to check:changed`, async () => {
     const { root, origin, dir, edit } = workspace();
@@ -619,4 +637,18 @@ test("an error counts against the commit only where the compiler places it in a 
     false,
   );
   assert.equal(found("Error: Cannot find module '@effect/tsgo-linux-x64'\n"), false);
+  // As `vp run` prints a warning: the source line it quotes, numbered or indented, reports nothing.
+  const quoted =
+    "error TS5033: Could not write file 'tsconfig.tsbuildinfo': Is a directory (os error 21).\n" +
+    "src/a.ts:2:1 - warning TS377064: This code uses `console.log`. effect(globalConsole)\n\n" +
+    '2 console.log("a.ts(1,14): error TS2322: x");\n  ~~~~~~~~~~~\n\nFound 1 error.\n';
+  assert.equal(found(quoted), false);
+  assert.equal(found(quoted.replace("2 console", "\u001b[7m2\u001b[0m console")), false);
+  assert.equal(found(' 9 const at = "src/a.ts:1:14 - error TS2322";\n'), false);
+  // Even where a chunk starts inside the quoted line.
+  assert.equal(found('2 console.log("', 'a.ts(1,14): error TS2322: x");\n'), false);
+  assert.equal(
+    found(`2 console.log("${"x".repeat(300)}`, 'a.ts(1,14): error TS2322: x");\n'),
+    false,
+  );
 });

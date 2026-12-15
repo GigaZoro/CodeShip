@@ -3381,12 +3381,13 @@ function releaseNotesFailure(cwd, base, head, report) {
 
 // The early typecheck's packages that have not run within this are left to check:changed: it must not hold a landing up.
 const EARLY_TYPECHECK_TIMEOUT_MS = 10 * 60 * 1000;
-// An error located in a source file, as tsgo prints it (`a.ts(1,14): error TS2322`, or `a.ts:1:14 - error TS2322` when
-// pretty) and `astro check` does (`a.astro:1:14 - error ts(2322)`). One with no file, such as TS5033 for a build info file
-// it cannot write, is no fault of the commit.
-const SOURCE_ERROR = /(?:\(\d+,\d+\):|:\d+:\d+ -) error (?:TS\d+|[\w-]*\(\d+\))/;
-// Enough of the output before a chunk for an error that ends in it, colour codes included.
-const SOURCE_ERROR_TAIL = 256;
+// A line that reports an error located in a source file, as tsgo prints it (`a.ts(1,14): error TS2322`, or
+// `a.ts:1:14 - error TS2322` when pretty, as under `vp run`) and `astro check` does (`a.astro:1:14 - error ts(2322)`), but
+// not the numbered or indented source lines quoted below a diagnostic. TS5033 for a build info file it cannot write names
+// no file, and is no fault of the commit.
+const SOURCE_ERROR = /^(?!\s|\d+ ).*?(?:\(\d+,\d+\):|:\d+:\d+ -) error (?:TS\d+|[\w-]*\(\d+\))/;
+// The start of a line that holds a diagnostic's file, position and code, colour codes included.
+const SOURCE_ERROR_LINE = 1024;
 // pnpm's copy of the lockfile it installed: the last document of the committed one.
 const INSTALLED_LOCKFILE = "node_modules/.pnpm/lock.yaml";
 
@@ -3531,14 +3532,16 @@ async function runEarlyTypecheck(bin, name, cwd, timeoutMs) {
   }
 }
 
-/** Reads one output stream chunk by chunk, answering whether the chunk ends an error located in a source file. */
+/** Reads one output stream chunk by chunk, answering whether a line so far reports an error located in a source file. */
 function sourceErrorScan() {
-  let tail = "";
+  let line = "";
   return (chunk) => {
-    // Stripped once joined, since a colour code can be split between chunks.
-    const raw = tail + chunk;
-    tail = raw.slice(-SOURCE_ERROR_TAIL);
-    return SOURCE_ERROR.test(stripVTControlCharacters(raw));
+    // Joined to the line the last chunk left open, since a line or a colour code can be split between chunks.
+    const lines = (line + chunk).split("\n");
+    line = lines.at(-1).slice(0, SOURCE_ERROR_LINE);
+    return lines.some((each) =>
+      SOURCE_ERROR.test(stripVTControlCharacters(each.slice(0, SOURCE_ERROR_LINE))),
+    );
   };
 }
 
@@ -6425,26 +6428,6 @@ async function landRemote({
     }
     const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
     try {
-      // Here, since the host lands from a worktree with nothing installed to typecheck with. On the branch's own
-      // commit: the host makes the rebased one, which its check:changed covers.
-      const report = (line) => process.stderr.write(`${line}\n`);
-      let base = null;
-      try {
-        // On the real timer, as the early typecheck's own runs are: `after` paces the host probes.
-        base = await fetchMain(cwd, remote, branch, randomUUID(), {
-          timeoutMs: mainCallMs,
-          awakeClock: awakeNow,
-        });
-      } catch (error) {
-        report(
-          `landing: skipped the early typecheck, since ${branch} could not be fetched (${error.message})`,
-        );
-      }
-      const typecheckIssue = base && (await typecheckFailure(cwd, base, tip, { report, record }));
-      if (typecheckIssue) {
-        status = typecheckIssue.status;
-        return typecheckIssue;
-      }
       const rawOriginUrl = git(cwd, ["remote", "get-url", remote], {
         allowFailure: true,
       }).stdout;
@@ -6464,6 +6447,28 @@ async function landRemote({
           rawOriginUrl ? "could not normalize local origin URL" : "missing local origin remote",
           "Fix this checkout's origin remote.",
         );
+      }
+      // Here, since the host lands from a worktree with nothing installed to typecheck with. On the branch's own
+      // commit: the host makes the rebased one, which its check:changed covers.
+      const report = (line) => process.stderr.write(`${line}\n`);
+      let base = null;
+      try {
+        // On the real timer, as the early typecheck's own runs are: `after` paces the host probes.
+        base = await fetchMain(cwd, remote, branch, randomUUID(), {
+          timeoutMs: mainCallMs,
+          awakeClock: awakeNow,
+        });
+      } catch (error) {
+        // Without the user and password of a URL, which git prints when GIT_TRACE is set.
+        const reason = error.message.replace(/(\/\/)[^\s/@]+@/g, "$1");
+        report(
+          `landing: skipped the early typecheck, since ${branch} could not be fetched (${reason})`,
+        );
+      }
+      const typecheckIssue = base && (await typecheckFailure(cwd, base, tip, { report, record }));
+      if (typecheckIssue) {
+        status = typecheckIssue.status;
+        return typecheckIssue;
       }
       const effectiveProbe =
         probeHost ??

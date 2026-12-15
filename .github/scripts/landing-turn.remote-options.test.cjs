@@ -400,10 +400,17 @@ test("AB#7668: probe command strips embedded Git credentials and matches SSH rem
 
   // landRemote normalizes origin URL locally before passing it to probeHost and fails closed on malformed/missing origin.
   const { root, git, clone, commit } = setup();
+  // Git's trace prints the URL it fetches from, credentials included.
+  const gitTrace = process.env.GIT_TRACE;
+  process.env.GIT_TRACE = "1";
   try {
     const local = clone("cred-local");
     commit(local, "a.txt");
     git(local, "remote", "set-url", "origin", secretUrl);
+    // The early typecheck fetches main from it first: refused here, so the test reaches no network.
+    git(local, "config", "protocol.https.allow", "never");
+    const stderrLines = [];
+    t.mock.method(process.stderr, "write", (chunk) => stderrLines.push(String(chunk)) > 0);
     let seenExpectedOrigin = null;
     const res = await landRemote({
       cwd: local,
@@ -417,10 +424,30 @@ test("AB#7668: probe command strips embedded Git credentials and matches SSH rem
     assert.equal(res.status, "remote-refused");
     assert.equal(seenExpectedOrigin, "github.com/org/repo");
 
-    // Malformed credentialed local origin must fail closed before probing any remote host and never leak the secret.
-    const stderrLines = [];
-    t.mock.method(process.stderr, "write", (chunk) => stderrLines.push(String(chunk)) > 0);
+    // A fetch git tries and fails, from a port nothing listens on, reports why without the URL's credentials.
+    git(local, "config", "--unset", "protocol.https.allow");
+    git(local, "remote", "set-url", "origin", "https://user:ghp_secret@127.0.0.1:9/org/repo.git");
+    stderrLines.length = 0;
+    const unreachable = await landRemote({
+      cwd: local,
+      remote: "origin",
+      hosts: "linux-box",
+      probeHost: async ({ host }) => ({
+        host,
+        ok: false,
+        reason: "probe-only",
+        fallback: "ssh-auth",
+      }),
+    });
+    assert.equal(unreachable.status, "remote-refused");
+    assert.match(stderrLines.join(""), /main could not be fetched \(.*127\.0\.0\.1:9/s);
+    assert.equal(stderrLines.join("").includes("ghp_secret"), false);
+
+    // Malformed credentialed local origin must fail closed before probing any remote host, or fetching from it, and
+    // never leak the secret.
     git(local, "remote", "set-url", "origin", "https://user:ghp_secret@bad host/org/repo.git");
+    // After the test's own git, whose trace execFileSync writes to stderr, URL and all.
+    stderrLines.length = 0;
     let probes = 0;
     let remoteRuns = 0;
     const badOriginRes = await landRemote({
@@ -433,6 +460,7 @@ test("AB#7668: probe command strips embedded Git credentials and matches SSH rem
     assert.deepEqual(badOriginRes, { status: "remote-refused", remoteFallback: "origin-mismatch" });
     assert.equal(probes, 0);
     assert.equal(remoteRuns, 0);
+    assert.doesNotMatch(stderrLines.join(""), /could not be fetched/);
     assert.equal(stderrLines.join("").includes("ghp_secret"), false);
     assert.equal(JSON.stringify(recordsOf(local)).includes("ghp_secret"), false);
 
@@ -451,7 +479,10 @@ test("AB#7668: probe command strips embedded Git credentials and matches SSH rem
     });
     assert.equal(probes, 0);
     assert.equal(remoteRuns, 0);
+    assert.doesNotMatch(stderrLines.join(""), /could not be fetched/);
   } finally {
+    if (gitTrace === undefined) delete process.env.GIT_TRACE;
+    else process.env.GIT_TRACE = gitTrace;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
