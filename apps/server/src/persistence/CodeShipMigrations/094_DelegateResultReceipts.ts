@@ -15,4 +15,15 @@ export default Effect.gen(function* () {
     parent_thread_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL
   )`;
+  // The parent records both digests before completion. Only a matching stored task may send one.
+  yield* sql`CREATE TABLE pending_delegate_result_receipts (
+    task_id TEXT PRIMARY KEY REFERENCES orchestration_v2_projection_subagents(subagent_id) ON DELETE CASCADE,
+    parent_thread_id TEXT NOT NULL,
+    environment_id TEXT NOT NULL,
+    child_thread_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    receipt TEXT NOT NULL,
+    saved_result TEXT NOT NULL,
+    attempted_at INTEGER NOT NULL
+  )`;
 });

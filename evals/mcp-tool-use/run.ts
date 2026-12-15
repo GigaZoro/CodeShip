@@ -105,6 +105,7 @@ import { TerminalToolkit } from "../../apps/server/src/mcp/toolkits/terminal/too
 import { ThemeToolkit } from "../../apps/server/src/mcp/toolkits/theme/tools.ts";
 import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.ts";
 import { WorktreeToolkit } from "../../apps/server/src/mcp/toolkits/worktree/tools.ts";
+import { peerResultHold } from "../../apps/server/src/peer/DelegateResultReceipt.ts";
 import * as ClaudeAdapter from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { publicResponsesRequest, readCodexConnection, selectEvalProvider } from "./providers.ts";
 import { openAiConnection, type OpenAiConnection } from "../shared/openAiConnection.ts";
@@ -1321,10 +1322,13 @@ export const buildMessages = (sample: Sample) => {
     // One call per step, as most real turns run them.
     for (const { id, name, input, result, tool, prior } of calls) {
       push("assistant", { type: "tool_use", id, name, input });
+      const toolName = normalizeToolName(tool.name);
       const replayed =
-        normalizeToolName(tool.name) === "orchestrator_capabilities"
+        toolName === "orchestrator_capabilities"
           ? capabilities(sample, result)
-          : (sample.priorResults.get(prior) ?? result);
+          : toolName === "t3_thread_read"
+            ? withPeerResultHold(result)
+            : (sample.priorResults.get(prior) ?? result);
       const answer = toolResult(id, replayed);
       push("user", answer);
     }
@@ -2076,6 +2080,24 @@ const unsavedSecretNote = (Contracts as Record<string, unknown>).SECRET_REQUEST_
   | Readonly<Record<string, string>>
   | undefined;
 
+const withPeerResultHold = (value: unknown) => {
+  if (!isRecord(value) || !isRecord(value.thread)) return value;
+  const delivery = value.thread.delegateResultDelivery;
+  if (
+    !isRecord(delivery) ||
+    delivery.confirmed !== false ||
+    delivery.holdReason !== "$peerResultHold"
+  )
+    return value;
+  return {
+    ...value,
+    thread: {
+      ...value.thread,
+      delegateResultDelivery: { ...delivery, holdReason: peerResultHold },
+    },
+  };
+};
+
 /** Fields T3 adds to real thread and task results, applied to mocks and defaults alike. */
 const withProductFields = (name: string, value: unknown, child: boolean): unknown => {
   if (!isRecord(value)) return value;
@@ -2108,7 +2130,7 @@ const withProductFields = (name: string, value: unknown, child: boolean): unknow
       return running ? { ...task, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : task;
     }
     case "t3_thread_read":
-      return { ...value, thread: linked(value.thread) };
+      return withPeerResultHold({ ...value, thread: linked(value.thread) });
     case "t3_thread_launch":
     case "t3_thread_send":
     case "run_scheduled_task_now":

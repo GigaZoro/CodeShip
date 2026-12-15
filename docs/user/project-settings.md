@@ -771,7 +771,9 @@ for scripting.
 
 For a delegate on another machine, queue the request there with the delegate's own
 thread and run IDs. The launching machine confirms the result over the original link
-after it saves the full reply. The checkout stays queued without that confirmation.
+after it saves the full reply. If delivery is interrupted, the launching machine
+retries confirmation after a restart and periodically while running. Leave the
+request queued until the confirmation arrives.
 Use `t3 thread show --json --messages 0 "$thread_id"` there or read the delegate from
 the parent with `t3_thread_read`. For a completed linked run,
 `thread.delegateResultDelivery` shows the run ID, confirmation and any delivery hold.

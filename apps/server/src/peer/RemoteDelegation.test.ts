@@ -1110,6 +1110,7 @@ const makeLaptop = (
       Layer.provide(Layer.mock(CommandRunner.CommandRunner)({})),
       Layer.provideMerge(
         RemoteDelegation.layer.pipe(
+          Layer.provide(layerDatabase),
           Layer.provide(
             Layer.effect(
               ThreadManagement.ThreadManagementService,
@@ -6374,14 +6375,17 @@ it.effect.each([
   { settledCheckout: false, strip: false },
   { settledCheckout: true, strip: false },
   { settledCheckout: true, strip: true },
+  { settledCheckout: true, strip: true, changed: true },
+  { settledCheckout: true, strip: true, online: true },
 ])(
   "confirms the saved reply without a second settlement, even if a proxy drops the receipt %j",
-  ({ settledCheckout, strip }) =>
+  ({ settledCheckout, strip, changed, online }) =>
     Effect.scoped(
       Effect.gen(function* () {
         const nativeFetch = yield* FetchHttpClient.Fetch;
         const seen: Array<[string | undefined, string]> = [];
         const receiptSent = yield* Deferred.make<void>();
+        const replayed = yield* Deferred.make<void>();
         const fetch: typeof globalThis.fetch = async (input, init) => {
           const body =
             init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
@@ -6390,9 +6394,9 @@ it.effect.each([
           const receipt = headers.get("t3-delegate-receipt");
           if (receipt === null) return nativeFetch(input, init);
           seen.push([rpc.params?.name, receipt]);
-          if (strip) headers.delete("t3-delegate-receipt");
+          if (strip && seen.length === 1) headers.delete("t3-delegate-receipt");
           const response = await nativeFetch(input, { ...init, headers });
-          Deferred.doneUnsafe(receiptSent, Effect.void);
+          Deferred.doneUnsafe(seen.length === 1 ? receiptSent : replayed, Effect.void);
           return response;
         };
         return yield* Effect.gen(function* () {
@@ -6409,61 +6413,108 @@ it.effect.each([
             ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
           >([]);
           const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-          const a = yield* makeLaptop(database, offers);
-          yield* a.remote.start();
-          yield* linkTo(a.links, b, "full-access");
-          yield* seedParent(a);
-          const delegated = yield* delegateToBox(a);
           const result = "Checked the actual checkout.\n" + "x".repeat(22_000);
-          const child = delegated.remoteChild.threadId;
+          const local = Context.get(database, SqlClient.SqlClient);
+          const drained = local`SELECT receipt FROM pending_delegate_result_receipts`.pipe(
+            Effect.tap(() => Effect.yieldNow),
+            Effect.repeat({ while: (rows) => rows.length > 0, times: 512 }),
+          );
           const sql = remoteDatabase && Context.get(remoteDatabase, SqlClient.SqlClient);
-          if (sql) {
-            const at = "2026-12-10T00:00:00.000Z";
-            yield* sql`INSERT INTO orchestration_v2_projection_threads
+          const linking = yield* Layer.build(layerLinkingEnvironment(laptop));
+          const saved = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const a = yield* makeLaptop(database, offers, linking);
+              yield* a.remote.start();
+              yield* linkTo(a.links, b, "full-access");
+              yield* seedParent(a);
+              const delegated = yield* delegateToBox(a);
+              const child = delegated.remoteChild.threadId;
+              if (sql) {
+                const at = "2026-12-10T00:00:00.000Z";
+                yield* sql`INSERT INTO orchestration_v2_projection_threads
               (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
               VALUES (${child},${boxProject},'Delegate','codex','full-access','default',${at},${at},'{}')`;
-            yield* sql`INSERT INTO orchestration_v2_projection_runs
+                yield* sql`INSERT INTO orchestration_v2_projection_runs
               (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
               VALUES (${boxRunId},${child},1,'codex','completed',${at},${at},'{}')`;
-            yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+                yield* sql`INSERT INTO orchestration_v2_projection_turn_items
               (turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,ordinal,type,status,updated_at,payload_json)
               VALUES ('answer',${child},${boxRunId},'node','provider','turn',1,'assistant_message','completed',${at},${JSON.stringify({ text: result, streaming: false })})`;
-          }
-          yield* Ref.set(thread.reply, result);
-          yield* Ref.set(thread.status, "completed");
-          yield* Deferred.succeed(thread.finished, undefined);
-          expect((yield* taskResult(a, delegated.taskId))?.result).toBe(result);
-          yield* Deferred.await(settledCheckout ? receiptSent : thread.settledOnce);
-          expect(yield* Ref.get(thread.settles)).toHaveLength(settledCheckout ? 0 : 1);
-          if (sql) {
+              }
+              yield* Ref.set(thread.reply, result);
+              yield* Ref.set(thread.status, "completed");
+              yield* Deferred.succeed(thread.finished, undefined);
+              expect((yield* taskResult(a, delegated.taskId))?.result).toBe(result);
+              yield* Deferred.await(settledCheckout ? receiptSent : thread.settledOnce);
+              expect(yield* Ref.get(thread.settles)).toHaveLength(settledCheckout ? 0 : 1);
+              if (sql) {
+                expect(
+                  yield* sql`SELECT run_id, parent_thread_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${child}`,
+                ).toEqual(
+                  strip
+                    ? []
+                    : [
+                        {
+                          run_id: boxRunId,
+                          parent_thread_id: parentThreadId,
+                          fingerprint: seen[0]?.[1],
+                        },
+                      ],
+                );
+              }
+              expect(seen).toEqual([
+                [
+                  "t3_thread_read",
+                  resultFingerprint(
+                    JSON.stringify([
+                      laptop.environmentId,
+                      parentThreadId,
+                      delegated.remoteChild.threadId,
+                      boxRunId,
+                      result,
+                    ]),
+                  ),
+                ],
+              ]);
+              if (!strip) expect(yield* drained).toEqual([]);
+              if (online) {
+                yield* TestClock.adjust("31 minutes");
+                yield* Deferred.await(replayed);
+                expect(yield* drained).toEqual([]);
+                expect(seen).toEqual([seen[0], seen[0]]);
+                yield* TestClock.adjust("31 minutes");
+                expect(seen).toHaveLength(2);
+                expect(yield* Ref.get(thread.settles)).toHaveLength(0);
+              }
+              return delegated;
+            }),
+          );
+          if (strip && sql && !online) {
+            // A shutdown after storing the result must not lose a dropped confirmation. The
+            // restarted follower only reads status, even if the checkout now looks unsettled.
+            expect(yield* local`SELECT receipt FROM pending_delegate_result_receipts`).toEqual([
+              { receipt: seen[0]![1] },
+            ]);
+            if (changed) {
+              yield* local`UPDATE pending_delegate_result_receipts SET receipt=${"c".repeat(64)}`;
+            }
+            const after = yield* makeLaptop(database, offers, linking);
+            yield* after.remote.start();
+            if (changed) {
+              expect(yield* drained).toEqual([]);
+              expect(seen).toHaveLength(1);
+              expect(yield* sql`SELECT run_id FROM delegate_result_receipts`).toEqual([]);
+              return;
+            }
+            yield* Deferred.await(replayed);
+            expect(yield* drained).toEqual([]);
+            expect(seen).toEqual([seen[0], seen[0]]);
+            expect(yield* Ref.get(thread.settles)).toHaveLength(0);
             expect(
-              yield* sql`SELECT run_id, parent_thread_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${child}`,
-            ).toEqual(
-              strip
-                ? []
-                : [
-                    {
-                      run_id: boxRunId,
-                      parent_thread_id: parentThreadId,
-                      fingerprint: seen[0]?.[1],
-                    },
-                  ],
-            );
+              yield* sql`SELECT run_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${saved.remoteChild.threadId}`,
+            ).toEqual([{ run_id: boxRunId, fingerprint: seen[0]?.[1] }]);
+            expect((yield* taskResult(after, saved.taskId))?.result).toBe(result);
           }
-          expect(seen).toEqual([
-            [
-              "t3_thread_read",
-              resultFingerprint(
-                JSON.stringify([
-                  laptop.environmentId,
-                  parentThreadId,
-                  delegated.remoteChild.threadId,
-                  boxRunId,
-                  result,
-                ]),
-              ),
-            ],
-          ]);
         }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),

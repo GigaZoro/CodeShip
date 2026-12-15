@@ -50,6 +50,7 @@ import {
 } from "./run.ts";
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
+import { peerResultHold } from "../../apps/server/src/peer/DelegateResultReceipt.ts";
 
 it("grades Codex shell and subagent calls with the shared rules", () => {
   const calls = [
@@ -818,6 +819,35 @@ it("lists link tools only while a case turns the beta on, and sends chips as T3 
     projectComposerContextForProvider({ text: testCase.prompt, ...testCase.promptContext! }),
   );
   assert.include(prompt?.text, "environmentId: environment-vps");
+});
+
+it("replays the current linked checkout hold only while confirmation is missing", () => {
+  const base = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    links: true,
+  });
+  const cases = NodeFS.readFileSync(
+    new URL("./cases/orchestration.ndjson", import.meta.url),
+    "utf8",
+  )
+    .trim()
+    .split("\n");
+  for (const [id, held] of [
+    ["linked-release-hold-no-message", true],
+    ["linked-confirmation-is-not-removal", false],
+  ] as const) {
+    const fixture = decodeDeviceCase(cases.find((line) => line.includes(id)) ?? "");
+    const replay = buildMessages(makeSample(fixture, base))
+      .flatMap((message) => message.content)
+      .find(
+        (block) =>
+          block.type === "tool_result" && String(block.content).includes("delegateResultDelivery"),
+      );
+    assert.isDefined(replay);
+    assert.equal(String(replay?.content).includes(peerResultHold), held);
+    assert.notInclude(String(replay?.content), "$peerResultHold");
+  }
 });
 
 it("replays earlier capability results with the model under test as the caller", () => {

@@ -71,6 +71,7 @@ const PEER_REQUEST_DEADLINE = Duration.millis(FORWARDED_WAIT_CHUNK_MS + PEER_REQ
 const CLOSE_SESSIONS_TIMEOUT = Duration.seconds(2);
 
 interface PeerRequestOptions {
+  /** Digest of a delegate's reply, sent on the launching parent's authenticated status read. */
   readonly delegateReceipt?: string;
   /** Tool-specific budget when the receiving handler can legitimately outlast the default. */
   readonly deadline?: Duration.Duration | undefined;

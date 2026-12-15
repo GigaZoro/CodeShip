@@ -41,6 +41,7 @@ import {
 import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -56,6 +57,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
 import * as Tool from "effect/ai/Tool";
@@ -96,7 +98,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { classifyPeerFailure } from "./PeerFailure.ts";
-import { delegateResultReceipt } from "./DelegateResultReceipt.ts";
+import { delegateResultReceipt, pendingResultBinding } from "./DelegateResultReceipt.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import { isPeerRefused, linkedEnvironmentsOffThere, type PeerRefused } from "./PeerMcpClient.ts";
@@ -225,6 +227,7 @@ const isFinal = (error: OrchestratorMcpFailure) =>
   error.code === "run_not_found";
 
 const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
   const followRetry = yield* FollowRetrySchedule;
   const settleRetry = followRetry.pipe(
     Schedule.while(
@@ -1406,6 +1409,7 @@ const make = Effect.gen(function* () {
     let run: OrchestratorMcpThreadRun | undefined;
     let remainingItems = 0;
     let tailProbed = false;
+    let hasCheckout = false;
     while (true) {
       // Keep the first and expected final activity pages whole; a result on a middle page then
       // needs an extra text read. A whole page ends at the result budget, so the last one read
@@ -1420,6 +1424,7 @@ const make = Effect.gen(function* () {
         afterPosition,
       });
       if (!truncated) wholePageItems = read.items.length;
+      hasCheckout ||= !!read.thread.worktreePath && read.thread.latestRunId === runId;
       run ??= read.recentRuns?.find((candidate) => candidate.runId === runId);
       replies = scanReplies(replies, read.items);
       if (failed) {
@@ -1460,6 +1465,7 @@ const make = Effect.gen(function* () {
       remainingItems = read.thread.itemCount - afterPosition - 1;
     }
     const describe = (text: string) => ({
+      hasCheckout,
       reply: text,
       text: run === undefined ? text : withExecutedModelNote(text, run.model, run.executedModel),
       executedModel: run?.executedModel ?? undefined,
@@ -1470,7 +1476,12 @@ const make = Effect.gen(function* () {
       if (text.trim().length > 0) return describe(text);
     }
     return replies.reply === undefined
-      ? { reply: undefined, text: undefined, executedModel: run?.executedModel ?? undefined }
+      ? {
+          reply: undefined,
+          text: undefined,
+          executedModel: run?.executedModel ?? undefined,
+          hasCheckout,
+        }
       : describe(yield* readWholeText(scope, remote, replies.reply));
   });
 
@@ -1505,6 +1516,111 @@ const make = Effect.gen(function* () {
       return givenUp === undefined ? Effect.void : Deferred.succeed(givenUp, undefined);
     });
 
+  const forgetReceipt = (taskId: NodeId, receipt: string) =>
+    sql`DELETE FROM pending_delegate_result_receipts WHERE task_id=${taskId} AND receipt=${receipt}`;
+
+  const received = (
+    taskId: NodeId,
+    runId: RunId,
+    receipt: string,
+    thread: OrchestratorMcpThreadDetail,
+  ) => {
+    const delivery = thread.delegateResultDelivery;
+    if (
+      (delivery?.confirmed && delivery.runId === runId) ||
+      thread.latestRunId !== runId ||
+      !thread.worktreePath
+    )
+      return forgetReceipt(taskId, receipt).pipe(Effect.asVoid);
+    return Effect.logDebug("Linked checkout confirmation still pending", { taskId, runId });
+  };
+
+  // Replaying a receipt must never settle or message a thread. Recheck the exact saved result,
+  // including any model note added for the parent, before resending the peer-visible digest.
+  const replayReceipts = Effect.fn("RemoteDelegation.replayReceipts")(function* () {
+    const rows = yield* sql<{
+      task_id: string;
+      parent_thread_id: string;
+      child_thread_id: string;
+      environment_id: string;
+      run_id: string;
+      receipt: string;
+      saved_result: string;
+    }>`SELECT p.* FROM pending_delegate_result_receipts p
+       JOIN orchestration_v2_projection_subagents s ON s.subagent_id=p.task_id AND s.thread_id=p.parent_thread_id
+       JOIN orchestration_v2_projection_threads t ON t.thread_id=p.parent_thread_id
+       WHERE s.origin='app_owned' AND s.status='completed' AND t.deleted_at IS NULL
+       ORDER BY p.attempted_at, p.task_id LIMIT 64`;
+    yield* Effect.forEach(
+      rows,
+      (row) =>
+        Effect.gen(function* () {
+          const taskId = NodeId.make(row.task_id);
+          const parentThreadId = ThreadId.make(row.parent_thread_id);
+          if (settling.has(taskId)) return;
+          const now = yield* Clock.currentTimeMillis;
+          yield* sql`UPDATE pending_delegate_result_receipts SET attempted_at=${now}
+            WHERE task_id=${taskId} AND receipt=${row.receipt}`;
+          const { thread, task } = yield* readTask(parentThreadId, taskId);
+          const remote = task?.remoteChild;
+          if (
+            !remote?.runId ||
+            remote.stoppedThere !== true ||
+            remote.stopCount ||
+            remote.stopKey ||
+            remote.environmentId !== row.environment_id ||
+            remote.threadId !== row.child_thread_id ||
+            remote.runId !== row.run_id ||
+            task?.status !== "completed" ||
+            task.result === null ||
+            pendingResultBinding(
+              hereId,
+              parentThreadId,
+              taskId,
+              remote,
+              row.receipt,
+              task.result,
+            ) !== row.saved_result
+          ) {
+            yield* forgetReceipt(taskId, row.receipt);
+            return;
+          }
+          const scope = followScope(
+            { threadId: parentThreadId, providerInstanceId: thread.providerInstanceId },
+            remote,
+          );
+          const response = yield* Effect.result(readForConfirmation(scope, remote, row.receipt));
+          if (Result.isSuccess(response)) {
+            yield* received(taskId, remote.runId, row.receipt, response.success.thread);
+          } else {
+            if (isFinal(response.failure)) yield* forgetReceipt(taskId, row.receipt);
+            yield* Effect.logDebug("Could not confirm a linked checkout", {
+              taskId,
+              code: response.failure.code,
+            });
+          }
+        }).pipe(Effect.ignoreCause({ log: true })),
+      { concurrency: 2, discard: true },
+    );
+  });
+
+  const readForConfirmation = (
+    scope: ThreadScope,
+    remote: OrchestrationV2RemoteTaskChild,
+    receipt?: string,
+  ) =>
+    forwarding.readThread(
+      scope,
+      remote.environmentId,
+      {
+        threadId: remote.threadId,
+        limit: 1,
+        runLimit: 1,
+        maxCharsPerItem: 1,
+      },
+      receipt,
+    );
+
   /**
    * Settles a task's thread there once the task here holds its run's result, so a finished
    * helper leaves that machine's active list. Each attempt settles only while the thread still
@@ -1517,7 +1633,11 @@ const make = Effect.gen(function* () {
     parentThreadId: ThreadId,
     taskId: NodeId,
     runId: RunId,
-    result: { readonly reply: string | undefined; readonly text: string | undefined },
+    result: {
+      readonly reply: string | undefined;
+      readonly text: string | undefined;
+      readonly hasCheckout: boolean;
+    },
   ) {
     const givenUp = yield* Deferred.make<void>();
     const sending = yield* Semaphore.make(1);
@@ -1541,45 +1661,38 @@ const make = Effect.gen(function* () {
             : undefined;
         // This read already follows durable storage. Losing the optional header must never
         // turn an acknowledgement into a second settlement of a reopened thread.
-        return forwarding
-          .readThread(
-            scope,
-            remote.environmentId,
-            {
-              threadId: remote.threadId,
-              limit: 1,
-              runLimit: 1,
-              maxCharsPerItem: 1,
-            },
-            receipt,
-          )
-          .pipe(
-            Effect.flatMap(({ thread }) =>
-              restsOn(thread, runId)
-                ? sending.withPermits(1)(
-                    forwarding.settleThread(scope, remote.environmentId, remote.threadId),
-                  )
-                : Effect.void,
+        return readForConfirmation(scope, remote, receipt).pipe(
+          Effect.tap(({ thread }) =>
+            receipt && result.hasCheckout
+              ? received(taskId, runId, receipt, thread).pipe(Effect.ignoreCause({ log: true }))
+              : Effect.void,
+          ),
+          Effect.flatMap(({ thread }) =>
+            restsOn(thread, runId)
+              ? sending.withPermits(1)(
+                  forwarding.settleThread(scope, remote.environmentId, remote.threadId),
+                )
+              : Effect.void,
+          ),
+          Effect.retry({
+            schedule: settleRetry,
+            while: (error) =>
+              isModeRefusal(error)
+                ? false
+                : finalReason(parentThreadId, taskId, error).pipe(
+                    Effect.map((reason) => reason === undefined),
+                  ),
+          }),
+          Effect.catch((error) =>
+            Effect.logWarning(
+              "A linked environment kept a finished delegated task's thread active",
+              { taskId, reason: error.message },
             ),
-            Effect.retry({
-              schedule: settleRetry,
-              while: (error) =>
-                isModeRefusal(error)
-                  ? false
-                  : finalReason(parentThreadId, taskId, error).pipe(
-                      Effect.map((reason) => reason === undefined),
-                    ),
-            }),
-            Effect.catch((error) =>
-              Effect.logWarning(
-                "A linked environment kept a finished delegated task's thread active",
-                { taskId, reason: error.message },
-              ),
-            ),
-            // Given up, it waits for a settle request already sent and keeps the permit,
-            // so no settle reaches there after the stop.
-            Effect.raceFirst(Deferred.await(givenUp).pipe(Effect.andThen(sending.take(1)))),
-          );
+          ),
+          // Given up, it waits for a settle request already sent and keeps the permit,
+          // so no settle reaches there after the stop.
+          Effect.raceFirst(Deferred.await(givenUp).pipe(Effect.andThen(sending.take(1)))),
+        );
       }),
       Effect.ensuring(
         Effect.sync(() => {
@@ -1782,6 +1895,41 @@ const make = Effect.gen(function* () {
             ...(opening.submitted === undefined ? {} : { submitted: opening.submitted }),
           }
         : undefined;
+    if (
+      result.hasCheckout &&
+      resultRun.status === "completed" &&
+      resultRun.runId &&
+      resultRun.runId === remote.runId &&
+      result.reply?.trim() &&
+      result.text
+    ) {
+      // Write ahead of complete(): a shutdown after saving the result leaves no open follower.
+      // This row alone is never evidence that completion succeeded.
+      const receipt = delegateResultReceipt(
+        hereId,
+        parentThreadId,
+        remote.threadId,
+        resultRun.runId,
+        result.reply,
+      );
+      const saved = pendingResultBinding(
+        hereId,
+        parentThreadId,
+        taskId,
+        remote,
+        receipt,
+        result.text,
+      );
+      const now = yield* Clock.currentTimeMillis;
+      yield* sql`INSERT INTO pending_delegate_result_receipts
+        (task_id, parent_thread_id, environment_id, child_thread_id, run_id, receipt, saved_result, attempted_at)
+        SELECT ${taskId}, ${parentThreadId}, ${remote.environmentId}, ${remote.threadId}, ${resultRun.runId},
+               ${receipt}, ${saved}, ${now}
+        FROM orchestration_v2_projection_subagents
+        WHERE subagent_id=${taskId} AND thread_id=${parentThreadId} AND json_type(payload_json, '$.result')='null'
+        ON CONFLICT(task_id) DO UPDATE SET receipt=excluded.receipt, saved_result=excluded.saved_result,
+          attempted_at=excluded.attempted_at`;
+    }
     yield* complete(
       parentThreadId,
       taskId,
@@ -1961,6 +2109,11 @@ const make = Effect.gen(function* () {
             : Effect.void,
         ).pipe(
           Effect.ignoreCause({ log: true }),
+          Effect.forkIn(followers, { startImmediately: true }),
+        );
+        yield* replayReceipts().pipe(
+          Effect.ignoreCause({ log: true }),
+          Effect.repeat(Schedule.spaced("30 minutes")),
           Effect.forkIn(followers, { startImmediately: true }),
         );
         const open = yield* projections.getOpenRemoteDelegatedTasks;
