@@ -2604,6 +2604,43 @@ it.effect("a slow check holds up no other task, and the next poll starts no seco
   }),
 );
 
+it.effect("a manual retry replays its first dispatch even after another run", () =>
+  withRunConditions(
+    () => Effect.succeed(NO_WORK),
+    ({ service, launches }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          conditionTask(),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const request = { id: task.id, requestKey: "first" };
+        const [first, concurrent] = yield* Effect.all(
+          [service.runNow(request), service.runNow(request)],
+          { concurrency: 2 },
+        );
+        assert.equal(concurrent.threadId, first.threadId);
+        yield* TestClock.adjust("1 second");
+        const another = yield* service.runNow({ ...request, requestKey: "second" });
+        assert.notEqual(another.threadId, first.threadId);
+        yield* TestClock.adjust("1 second");
+        const retry = yield* service.runNow(request);
+        assert.equal(yield* Queue.size(launches), 2);
+        assert.equal(retry.threadId, first.threadId);
+        assert.equal(retry.task.lastRunThreadId, first.threadId);
+        assert.equal(retry.task.runCount, first.task.runCount);
+        assert.equal(retry.task.nextRunAt, first.task.nextRunAt);
+        assert.equal((yield* service.list()).tasks[0]?.runCount, 2);
+        const { task: other } = yield* service.upsert(
+          conditionTask({ id: ScheduledTaskId.make("task:other") }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const conflict = yield* service.runNow({ ...request, id: other.id }).pipe(Effect.flip);
+        assert.include(conflict.message, "different scheduled task");
+        assert.equal(yield* Queue.size(launches), 2);
+      }),
+  ),
+);
+
 it.effect("run now starts the chat without running the check", () =>
   withRunConditions(
     () => Effect.succeed(NO_WORK),
@@ -3871,7 +3908,11 @@ it.effect(
                       : [...ids, input.initialMessage.messageId],
                   ).pipe(
                     Effect.andThen(Deferred.succeed(launched, input.threadId)),
-                    Effect.andThen(Effect.never),
+                    Effect.flatMap((first) =>
+                      first
+                        ? Effect.never
+                        : Effect.succeed({ threadId: input.threadId, resumed: false } as never),
+                    ),
                   ),
               }),
               Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -3917,14 +3958,28 @@ it.effect(
           conditionTask({ group: "Autopilot", runCondition: null }),
           ScheduledTaskService.CHANGED_IN_APP,
         );
-        const request = yield* service.runNow({ id: task.id }).pipe(Effect.forkChild);
+        const input = { id: task.id, requestKey: "disconnected" };
+        const request = yield* service.runNow(input).pipe(Effect.forkChild);
         const threadId = yield* Deferred.await(launched);
         // A client that disconnects drops its request.
         yield* Fiber.interrupt(request);
-        return { threadId, rows: yield* stored };
+        return { threadId, input, rows: yield* stored };
       }).pipe(Effect.provide(makeLayer()));
       // Leaving the layer stopped the server mid-launch; providing it again starts it.
-      const afterRestart = yield* stored.pipe(Effect.provide(makeLayer()));
+      const afterRestart = yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const recovered = yield* stored;
+        const original = (yield* service.list()).tasks[0]!;
+        yield* TestClock.adjust("1 second");
+        const later = yield* service.runNow({ id: beforeShutdown.input.id, requestKey: "later" });
+        assert.equal(later.task.runCount, 2);
+        const retry = yield* service.runNow(beforeShutdown.input);
+        assert.equal(retry.threadId, beforeShutdown.threadId);
+        assert.lengthOf(yield* Ref.get(prompts), 2);
+        assert.equal(retry.task.runCount, 1);
+        assert.equal(retry.task.nextRunAt, original.nextRunAt);
+        return recovered;
+      }).pipe(Effect.provide(makeLayer()));
       const { threadId } = beforeShutdown;
       assert.deepEqual(
         { beforeShutdown: beforeShutdown.rows, afterRestart },

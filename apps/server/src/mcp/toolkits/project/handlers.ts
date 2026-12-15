@@ -24,10 +24,8 @@ import {
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import type { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
-import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -94,6 +92,7 @@ import {
   newCommandId,
   readCaller,
   resolveProjectId,
+  scopedRequestKey,
   unavailable,
 } from "../../threadAccess.ts";
 import { type LaunchWorkspaceStrategy, ProjectToolkit } from "./tools.ts";
@@ -269,18 +268,6 @@ const withWorktreeBase = Effect.fn("mcp.withWorktreeBase")(function* <R>(
     baseRef: fallback.baseRef,
     startFromOrigin: fallback.startFromOrigin,
   };
-});
-
-/** A fixed-length id, so a long key fits in the scratch folder name derived from it. */
-const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
-  namespace: string,
-  key: string,
-) {
-  const crypto = yield* Digest.Digest;
-  // @effect-diagnostics-next-line globalJsonInEffect:off - a JSON pair keeps the caller apart from the key.
-  const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
-  const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
-  return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
 });
 
 const checkKeyedLaunchTarget = Effect.fn("mcp.checkKeyedLaunchTarget")(function* (
@@ -1265,7 +1252,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const commandId =
           input.clientRequestId === undefined
             ? yield* newCommandId()
-            : yield* launchCommandId(scope.requestNamespace, input.clientRequestId);
+            : CommandId.make(`mcp:launch:${yield* scopedRequestKey(scope, input.clientRequestId)}`);
         // Only the link's own session can preassign the thread, never a thread it launched.
         const delegatedFrom =
           scope.thread === undefined && linkOrigin !== undefined ? input.delegatedFrom : undefined;

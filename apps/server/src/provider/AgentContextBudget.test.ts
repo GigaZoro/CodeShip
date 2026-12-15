@@ -292,7 +292,9 @@ it.effect("keeps previously published tool inputs available", () =>
     const inputContracts = yield* Effect.forEach(tools, ({ name, inputSchema }) => {
       let publishedSchema = inputSchema;
       const work = ["workKey", "kind", "round"];
-      if (name === "delegate_task") {
+      if (name === "terminal_write" || name === "run_scheduled_task_now") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["clientRequestId"]);
+      } else if (name === "delegate_task") {
         publishedSchema = withoutOptionalFields(inputSchema, [
           "reviewTarget",
           "worktreeCommit",

@@ -2801,7 +2801,10 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     const result = yield* server
-      .callTool({ name: "run_scheduled_task_now", arguments: { taskId: "task-full-access" } })
+      .callTool({
+        name: "run_scheduled_task_now",
+        arguments: { taskId: "task-full-access", clientRequestId: "dispatch" },
+      })
       .pipe(
         Effect.provideService(
           McpInvocationContext.McpInvocationContext,
@@ -2831,15 +2834,17 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             list: () =>
               Effect.succeed({ tasks: [scheduledTask("task-full-access", "full-access")] }),
-            runNow: () =>
-              Effect.succeed({
+            runNow: ({ requestKey }) => {
+              expect(requestKey).toMatch(/^[0-9a-f]{64}$/);
+              return Effect.succeed({
                 threadId: null,
                 task: {
                   ...(scheduledTask("task-full-access", "full-access") as object),
                   lastRunStatus: "failed" as const,
                   lastRunError: "the provider is disabled",
                 },
-              } as never),
+              } as never);
+            },
           }),
         ),
       ),

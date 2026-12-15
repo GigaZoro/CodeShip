@@ -77,6 +77,14 @@ Unlinking on the linking side only forgets the token.
 - **All callers on one side share the link's single session on the other**,
   so idempotency keys are hashed with the caller's namespace before they
   leave. Without that, two agents reusing a key would collide on the far side.
+- **A lost reply can follow a successful write.** For `terminal_write` and
+  `run_scheduled_task_now`, send a fresh `clientRequestId` on the first call.
+  Check terminal output or task status before retrying with that same ID.
+  The destination remembers the terminal cursor or the original dispatch,
+  even when the caller disconnects. A terminal retry reads recent output
+  without waiting again. The server keeps terminal write keys for 90 days and
+  manual run IDs for the lifetime of the task. A call without an ID is
+  a new action each time.
 - **Each peer MCP POST has a 75 s deadline**, including reading its response
   body. A missed deadline is recorded as a transport failure and fails as
   `no_answer`, as does an HTTP 5xx answer, which a gateway on the route can give

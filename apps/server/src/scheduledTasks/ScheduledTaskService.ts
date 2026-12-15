@@ -118,6 +118,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { pinnedModelSelection } from "@t3tools/shared/model";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -211,6 +212,21 @@ export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
 /** The task a create carrying this idempotency key writes, and rewrites when the key is replayed. */
 export const scheduledTaskIdForCommand = (commandId: CommandId) =>
   ScheduledTaskId.make(`scheduled-task:${commandId}`);
+
+type RunNowInput = ScheduledTaskRunNowInput & { readonly requestKey?: string };
+const ManualResultJson = Schema.fromJsonString(
+  Schema.Struct({
+    threadId: ScheduledTask.fields.threadId,
+    lastRunThreadId: ScheduledTask.fields.lastRunThreadId,
+    lastRunAt: ScheduledTask.fields.lastRunAt,
+    lastRunStatus: ScheduledTask.fields.lastRunStatus,
+    lastRunError: ScheduledTask.fields.lastRunError,
+    runCount: ScheduledTask.fields.runCount,
+    nextRunAt: ScheduledTask.fields.nextRunAt,
+  }),
+);
+const encodeManualResult = Schema.encodeEffect(ManualResultJson);
+const decodeManualResult = Schema.decodeUnknownEffect(ManualResultJson);
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const isLostPromptFileRead = (
   error: PromptFileReader.PromptFileReadError | ScheduledTaskError,
@@ -871,7 +887,7 @@ export class ScheduledTaskService extends Context.Service<
     }) => Effect.Effect<void, ScheduledTaskError>;
     /** The dispatched thread, or null if dispatch failed; leaves the task's binding unchanged. */
     readonly runNow: (
-      input: ScheduledTaskRunNowInput,
+      input: RunNowInput,
     ) => Effect.Effect<
       ScheduledTaskRunNowResult & { readonly threadId: ThreadId | null },
       ScheduledTaskError
@@ -3278,9 +3294,28 @@ export const layer = Layer.effect(
       );
     });
 
+    const saveManualResult = Effect.fn("ScheduledTaskService.saveManualResult")(function* (
+      runId: string,
+      task: ScheduledTask,
+      threadId: ThreadId | null,
+    ) {
+      const { lastRunAt, lastRunThreadId, lastRunStatus, lastRunError, runCount, nextRunAt } = task;
+      const snapshot = yield* encodeManualResult({
+        threadId,
+        lastRunAt,
+        lastRunThreadId,
+        lastRunStatus,
+        lastRunError,
+        runCount,
+        nextRunAt,
+      });
+      yield* sql`UPDATE scheduled_task_manual_requests SET result_json = ${snapshot}
+        WHERE run_id = ${runId}`;
+    });
+
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
-      trigger: "scheduled" | "manual" | "webhook",
+      source: "scheduled" | "manual" | "webhook" | { readonly manualRunId: string },
       webhook?: {
         readonly deliveryId: string;
         readonly prompt: string;
@@ -3288,12 +3323,16 @@ export const layer = Layer.effect(
       },
       fire?: ScheduledFire,
     ) {
+      const trigger = typeof source === "string" ? source : "manual";
       // Read before reserving: nothing between the reservation and its release may fail.
       const startedAt = yield* localNow;
       const startedAtIso = iso(startedAt);
       const recordTrigger: ScheduledTaskRunTrigger =
         trigger === "scheduled" && fire?.catchUp === true ? "catch_up" : trigger;
-      let runRecordId = `${task.id}:${DateTime.toEpochMillis(startedAt)}:${recordTrigger}`;
+      let runRecordId =
+        typeof source === "string"
+          ? `${task.id}:${DateTime.toEpochMillis(startedAt)}:${recordTrigger}`
+          : source.manualRunId;
       const run = Effect.gen(function* () {
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
         const previous = yield* findTaskState(task.id);
@@ -3441,6 +3480,16 @@ export const layer = Layer.effect(
           runId: runRecordId,
         };
         const fixedTime = fire?.localFixedTime;
+        // Unlike run history, recording a retry key must succeed before a prompt can go out.
+        const start =
+          typeof source === "string"
+            ? markRunning(started)
+            : sql.withTransaction(
+                sql`INSERT INTO scheduled_task_manual_requests (run_id, task_id)
+                  VALUES (${source.manualRunId}, ${active.id})`.pipe(
+                  Effect.andThen(markRunning(started)),
+                ),
+              );
         const begun =
           webhook !== undefined
             ? yield* sql
@@ -3458,7 +3507,7 @@ export const layer = Layer.effect(
                   ),
                 )
             : fixedTime === undefined
-              ? yield* markRunning(started).pipe(Effect.as({ demand: {}, runId: runRecordId }))
+              ? yield* start.pipe(Effect.as({ demand: {}, runId: runRecordId }))
               : yield* sql
                   .withTransaction(
                     Effect.gen(function* () {
@@ -3814,6 +3863,9 @@ export const layer = Layer.effect(
                 WHERE delivery_id = ${webhook.deliveryId} AND state NOT IN ('completed', 'failed') RETURNING delivery_id`;
               if (counted.length > 0) written = yield* completion;
             }
+          }
+          if (written && typeof source !== "string") {
+            yield* saveManualResult(runRecordId, completed, threadId);
           }
           // A row recreated mid-run is not this run's, so report what is stored.
           return { recorded: written ? completed : current, written };
@@ -6057,6 +6109,41 @@ export const layer = Layer.effect(
       ),
     );
 
+    // A shutdown can cut dispatch before its reply is saved. Snapshot the reconciled
+    // run before another run changes the task's count, thread or next scheduled time.
+    const recoveredRequests = yield* sql<{
+      run_id: string;
+      task_id: ScheduledTaskId;
+      thread_id: ThreadId | null;
+    }>`
+      SELECT q.run_id, q.task_id, r.thread_id
+      FROM scheduled_tasks t
+      JOIN scheduled_task_manual_requests q ON q.run_id = t.last_run_id AND q.task_id = t.task_id
+      JOIN scheduled_task_runs r ON r.run_id = q.run_id AND r.task_id = q.task_id
+      WHERE q.result_json IS NULL AND t.last_run_status IN ('succeeded', 'failed')
+        AND r.outcome IN ('succeeded', 'failed')
+    `.pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not load interrupted manual requests", { cause }).pipe(
+          Effect.as([]),
+        ),
+      ),
+    );
+    yield* Effect.forEach(
+      recoveredRequests,
+      (request) =>
+        loadTask(request.task_id).pipe(
+          Effect.flatMap((task) => saveManualResult(request.run_id, task, request.thread_id)),
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not save recovered manual dispatch", {
+              taskId: request.task_id,
+              cause,
+            }),
+          ),
+        ),
+      { discard: true },
+    );
+
     yield* scheduler.register("scheduled-tasks", runDueTasks());
 
     // Older builds recorded the last folder assigned by the scheduler. Only that evidence
@@ -7730,9 +7817,38 @@ export const layer = Layer.effect(
       if (moved.length > 0) yield* notifyChanged;
     });
 
+    const manualRequests = yield* KeyedLock.make<string>();
+    const runRequested = Effect.fn("ScheduledTaskService.runRequested")(function* (
+      task: ScheduledTask,
+      runId: string,
+    ) {
+      const [prior] = yield* sql<{
+        task_id: string;
+        result_json: string | null;
+      }>`
+        SELECT task_id, result_json FROM scheduled_task_manual_requests WHERE run_id = ${runId}
+      `;
+      if (prior === undefined) {
+        return yield* runTask(task, { manualRunId: runId });
+      }
+      if (prior.task_id !== task.id) {
+        return yield* taskError("This clientRequestId already names a different scheduled task.", {
+          taskId: task.id,
+        });
+      }
+      if (prior.result_json === null) {
+        return yield* taskError(
+          "This request was accepted. Check the task's runs before retrying.",
+          { taskId: task.id },
+        );
+      }
+      const { threadId, ...snapshot } = yield* decodeManualResult(prior.result_json);
+      return { task: { ...task, ...snapshot }, threadId };
+    });
+
     const runNow: ScheduledTaskService["Service"]["runNow"] = Effect.fn(
       "ScheduledTaskService.runNow",
-    )(function* (input: ScheduledTaskRunNowInput) {
+    )(function* (input: RunNowInput) {
       const task = yield* loadTask(input.id);
       if (task.schedule.type === "webhook") {
         return yield* taskError("Webhook tasks run when their URL receives a request.", {
@@ -7741,7 +7857,14 @@ export const layer = Layer.effect(
       }
       // Other runs start in fibers the service owns and stop with them at shutdown. This one
       // would run in the request's fiber, which a client that disconnects interrupts.
-      return yield* runTask(task, "manual").pipe(
+      const run =
+        input.requestKey === undefined
+          ? runTask(task, "manual")
+          : manualRequests.withLock(
+              input.requestKey,
+              runRequested(task, `manual:${input.requestKey}`),
+            );
+      return yield* run.pipe(
         Effect.forkIn(serviceScope),
         Effect.flatMap(Fiber.join),
         Effect.mapError((cause) =>
