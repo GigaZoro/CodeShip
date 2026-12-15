@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -1568,11 +1569,9 @@ const withProgressHeartbeat = Effect.fn("McpHttpServer.withProgressHeartbeat")(f
             ),
             Effect.forever,
           );
-          return yield* heartbeat.pipe(
-            Effect.forkScoped({ startImmediately: true }),
-            Effect.andThen(options.handle(payload)),
-            Effect.scoped,
-          );
+          // A child fiber rather than a scope, so the handler still sees the request's own scope.
+          const beating = yield* Effect.forkChild(heartbeat, { startImmediately: true });
+          return yield* options.handle(payload).pipe(Effect.ensuring(Fiber.interrupt(beating)));
         }),
       });
     }),

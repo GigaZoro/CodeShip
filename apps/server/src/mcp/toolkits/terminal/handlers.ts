@@ -198,7 +198,7 @@ const invalid = (message: string) =>
 const describeTerminals = (sessions: ReadonlyArray<TerminalManager.TerminalThreadRead>) =>
   sessions.map((session) => `${session.terminalId} (${session.label})`).join(", ");
 
-/** A link's request goes idle while the terminal is watched, and T3 Connect drops idle ones. */
+/** A caller on an older version gets no progress while the terminal is watched, and T3 Connect drops idle requests. */
 const LINKED_MAX_WAIT_SECONDS = FORWARDED_MAX_WAIT_MS / 1000;
 
 const watchTerminal = (
