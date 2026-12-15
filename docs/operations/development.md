@@ -248,7 +248,8 @@ Next, `land` typechecks each package the branch changes on the commit about to q
 since a typecheck run before the last edit says nothing about the commit that lands; `vp run --cache` replays a package whose inputs already passed.
 It uses the worktree's own install and installs nothing, since release holds a worktree whose installed files changed after setup,
 so a commit whose `pnpm-lock.yaml` is not the one pnpm installed (`node_modules/.pnpm/lock.yaml`), as after a rebase onto main's, is left to `check:changed`,
-as are the packages it cannot run, or reach within ten minutes in all. It reads the working tree, so an edit saved while it runs stops the landing with `uncommitted`.
+as is a worktree whose vite-plus does not start, and the packages it cannot run or reach within ten minutes in all.
+It reads the working tree, from the workspace's manifests to each package's sources, so an edit saved while it runs stops the landing with `uncommitted`.
 A landing that leaves for another host typechecks the branch's own commit before it goes, since the host's worktree has nothing installed; the host's `check:changed` covers its rebase.
 A branch that was behind main starts again from the rebased tree, so the wait and the turn run the rebased copy of the script, which holds main's changes to it.
 A landing refuses to start while the volume of the clone's Git folder or of its warm checkouts has less than 10 GiB free, since running out halfway loses its status.

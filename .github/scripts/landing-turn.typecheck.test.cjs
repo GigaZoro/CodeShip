@@ -20,7 +20,7 @@ const STEPS = "early-steps.log";
 const LOCKED = "---\npackageManagerDependencies: {}\n\n---\nlockfileVersion: '9.0'\n";
 const INSTALLED = "lockfileVersion: '9.0'\n";
 
-// Stands in for the worktree's `vp`, whose `fmt` finds every file formatted. In `run --cache --filter <package>
+// Stands in for the worktree's `vp`, which starts and finds every file formatted. In `run --cache --filter <package>
 // typecheck`, a package with a file that holds "type error" fails, "hung up" kills the typecheck, "takes long" keeps it
 // running and "saved meanwhile" stands for an edit saved while it runs, which fixes the file. It logs each package it
 // typechecks, and each install, which a landing must not run: release holds a worktree reinstalled after setup.
@@ -37,7 +37,7 @@ function installTypechecker(dir, version = "1.0.0") {
       'const path = require("node:path");',
       "const args = process.argv.slice(2);",
       `const log = (line) => fs.appendFileSync(${JSON.stringify(STEPS)}, line + "\\n");`,
-      'if (args[0] === "fmt") process.exit(0);',
+      'if (args[0] === "fmt" || args[0] === "--version") process.exit(0);',
       'if (args[0] === "i" || args[0] === "install") { log("install"); process.exit(0); }',
       "const [run, cache, filter, name, task] = args;",
       'if (`${run} ${cache} ${filter} ${task}` !== "run --cache --filter typecheck") process.exit(9);',
@@ -320,6 +320,92 @@ test("an edit saved while the early typecheck runs stops the landing, so a fix i
     const offloaded = await offload(dir);
     assert.equal(offloaded.status, "uncommitted");
     assert.deepEqual(steps(dir), ["@fixture/app", "@fixture/app"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a manifest edit saved while the landing fetches main stops it, though the typecheck then finds no package", async () => {
+  const { root, origin, git, dir, edit } = workspace();
+  try {
+    edit("packages/app/src/app.ts", BROKEN);
+    // Saved as the fetch writes its ref: the workspace the typecheck then reads holds no package the branch changes.
+    const hook = path.join(dir, ".git", "hooks", "reference-transaction");
+    fs.writeFileSync(
+      hook,
+      [
+        "#!/bin/sh",
+        '[ "$1" = committed ] || exit 0',
+        'grep -q " refs/worktree/landing-turn/" || exit 0',
+        "grep -q packages/ pnpm-workspace.yaml || exit 0",
+        `printf 'packages:\n  - "elsewhere/*"\n' > pnpm-workspace.yaml`,
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+    const before = git(origin, "rev-parse", "main");
+
+    const refused = await land({
+      cwd: dir,
+      remote: origin,
+      check: () => assert.fail("checked a commit whose typecheck read another workspace"),
+      waitSlot: () => assert.fail("waited for a checkout"),
+    });
+
+    assert.equal(refused.status, "uncommitted");
+    assert.match(refused.files.join("\n"), /M pnpm-workspace\.yaml$/);
+    assert.deepEqual(steps(dir), []);
+    assert.equal(git(origin, "rev-parse", "main"), before);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an untracked file git is set not to show still stops the landing, since a check reads it and the push does not", async () => {
+  const { root, origin, git, dir, edit } = workspace();
+  try {
+    edit("packages/app/src/app.ts", 'export { value } from "./helper";\n');
+    git(dir, "config", "status.showUntrackedFiles", "no");
+    fs.writeFileSync(
+      path.join(dir, "packages", "app", "src", "helper.ts"),
+      "export const value = 1;\n",
+    );
+
+    const refused = await land({
+      cwd: dir,
+      remote: origin,
+      check: () => assert.fail("checked a tree with a file the push leaves out"),
+      waitSlot: () => assert.fail("waited for a checkout"),
+    });
+
+    assert.equal(refused.status, "uncommitted");
+    assert.match(refused.files.join("\n"), /\?\? packages\/app\/src\/helper\.ts$/);
+    assert.deepEqual(steps(dir), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a vite-plus that does not start leaves the typecheck to check:changed", async () => {
+  const { root, origin, dir, edit } = workspace();
+  try {
+    edit("packages/app/src/app.ts", "export const value = 2;\n");
+    // As an install missing vite-plus's own modules: every command, `--version` too, exits 1 before it runs.
+    const bin = path.join(dir, "node_modules", "vite-plus", "bin", "vp");
+    fs.writeFileSync(bin, `require("./missing-binding");\n${fs.readFileSync(bin, "utf8")}`);
+    const reports = [];
+    let checked = false;
+
+    const landed = await land({
+      cwd: dir,
+      remote: origin,
+      check: () => (checked = true),
+      report: (line) => reports.push(line),
+    });
+
+    assert.equal(landed.status, "landed");
+    assert.equal(checked, true);
+    assert.deepEqual(steps(dir), []);
+    assert.match(reports.join("\n"), /vite-plus does not start \(exit code 1\)/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

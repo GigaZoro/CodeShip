@@ -3266,11 +3266,16 @@ async function land({
   }
 }
 
+// Untracked files too, even where `status.showUntrackedFiles` hides them: the checks read them, the push leaves them out.
+function uncommittedFiles(cwd) {
+  return git(cwd, ["status", "--porcelain", "--untracked-files=normal"]).stdout;
+}
+
 function checkLocalWorktree(cwd) {
   // check:changed passes for the working tree, untracked files included, but the push carries HEAD alone,
   // so the pre-push hook would refuse it only after the whole check.
   if (stoppedRebase(cwd)) return { status: "rebase-in-progress" };
-  const uncommitted = git(cwd, ["status", "--porcelain"]).stdout;
+  const uncommitted = uncommittedFiles(cwd);
   if (uncommitted) return { status: "uncommitted", files: uncommitted.split("\n") };
   // `status` does not list edits to files marked assume-unchanged or skip-worktree, which the checks would read.
   const marked = markedFiles(cwd);
@@ -3375,6 +3380,8 @@ function releaseNotesFailure(cwd, base, head, report) {
 
 // The early typecheck's packages that have not run within this are left to check:changed: it must not hold a landing up.
 const EARLY_TYPECHECK_TIMEOUT_MS = 10 * 60 * 1000;
+// `vp --version` loads all of vite-plus that `vp run` does, within a second.
+const RUNNER_PROBE_TIMEOUT_MS = 60 * 1000;
 // pnpm's copy of the lockfile it installed: the last document of the committed one.
 const INSTALLED_LOCKFILE = "node_modules/.pnpm/lock.yaml";
 
@@ -3404,15 +3411,28 @@ function worktreeDrift(cwd, head) {
 
 /**
  * Typechecks each package the branch changes on the commit about to queue: a typecheck run before the last edit or
- * rebase says nothing about it (AB#11971). It installs nothing, since release holds a worktree whose installed files
- * changed after setup. Returns `typecheck-failed`, the worktree's drift from `head` while it ran, or null.
+ * rebase says nothing about it (AB#11971). Returns `typecheck-failed`, the worktree's drift from `head` while it read
+ * the working tree, from the workspace's manifests to each package's sources, or null.
  */
-async function typecheckFailure(
-  cwd,
-  base,
-  head,
-  { report, record, timeoutMs = EARLY_TYPECHECK_TIMEOUT_MS },
-) {
+async function typecheckFailure(cwd, base, head, options) {
+  const { report } = options;
+  const failed = await firstFailingTypecheck(cwd, base, head, options);
+  const drift = worktreeDrift(cwd, head);
+  if (drift) {
+    report(
+      `landing: the worktree left ${head.slice(0, 12)} while the early typecheck read it; commit or undo the change and land again`,
+    );
+    return drift;
+  }
+  if (!failed) return null;
+  report(
+    `landing: the typecheck of ${failed} fails on ${head.slice(0, 12)}, so check:changed would fail.\nFix the errors above, commit and land again; if they name a module this worktree has not installed, run \`${INSTALL_COMMAND}\` first.`,
+  );
+  return { status: "typecheck-failed", head, package: failed };
+}
+
+/** The workspace packages `base...head` changes, sorted. */
+function changedPackages(cwd, base, head, report) {
   let workspace;
   try {
     workspace = readWorkspace(cwd);
@@ -3421,16 +3441,25 @@ async function typecheckFailure(
     if (error?.code !== "ENOENT") {
       report(`landing: skipped the early typecheck (${String(error.message).split("\n")[0]})`);
     }
-    return null;
+    return [];
   }
   const changed = git(
     cwd,
     ["diff", "--no-relative", "--no-renames", "--name-only", "-z", `${base}...${head}`],
     { trimOutput: false },
   ).stdout.split("\0");
-  const packages = [
-    ...new Set(changed.flatMap((file) => packageOf(file, workspace)?.name ?? [])),
-  ].sort();
+  return [...new Set(changed.flatMap((file) => packageOf(file, workspace)?.name ?? []))].sort();
+}
+
+// The first package the branch changes whose typecheck fails, or null. It installs nothing, since release holds a
+// worktree whose installed files changed after setup, so what this install cannot answer is left to check:changed.
+async function firstFailingTypecheck(
+  cwd,
+  base,
+  head,
+  { report, record, timeoutMs = EARLY_TYPECHECK_TIMEOUT_MS },
+) {
+  const packages = changedPackages(cwd, base, head, report);
   if (packages.length === 0) return null;
   const bin = gateVitePlus(cwd, "typecheck", report);
   if (!bin) return null;
@@ -3442,8 +3471,21 @@ async function typecheckFailure(
     return null;
   }
   return record.time("earlyTypecheck", async () => {
+    // A vite-plus whose own modules are missing exits 1 too, which is no fault of the commit.
+    const probe = await runVitePlus(bin, ["--version"], {
+      cwd,
+      timeoutMs: RUNNER_PROBE_TIMEOUT_MS,
+      stdio: ["ignore", "ignore", 2],
+    });
+    const unstarted =
+      unfinishedCause(probe) ?? (probe.code === 0 ? null : `exit code ${probe.code}`);
+    if (unstarted) {
+      report(
+        `landing: skipped the early typecheck, since this worktree's vite-plus does not start (${unstarted}); check:changed still runs it`,
+      );
+      return null;
+    }
     const deadline = performance.now() + timeoutMs;
-    let failed = null;
     for (const name of packages) {
       const left = deadline - performance.now();
       if (left <= 0) {
@@ -3453,7 +3495,12 @@ async function typecheckFailure(
         break;
       }
       report(`landing: typechecking ${name} on this commit first`);
-      const result = await runEarlyTypecheck(bin, name, cwd, left);
+      const result = await runVitePlus(bin, ["run", "--cache", "--filter", name, "typecheck"], {
+        cwd,
+        timeoutMs: left,
+        // stderr, so the CLI's last stdout line stays its JSON result.
+        stdio: ["ignore", 2, 2],
+      });
       const unfinished = unfinishedCause(result);
       if (unfinished) {
         report(
@@ -3462,31 +3509,14 @@ async function typecheckFailure(
         continue;
       }
       if (result.code === 0) continue;
-      failed = name;
-      break;
+      return name;
     }
-    // It read the working tree, so an edit saved while it ran made its answer about another tree.
-    const drift = worktreeDrift(cwd, head);
-    if (drift) {
-      report(
-        `landing: the worktree left ${head.slice(0, 12)} while the early typecheck read it; commit or undo the change and land again`,
-      );
-      return drift;
-    }
-    if (!failed) return null;
-    report(
-      `landing: the typecheck of ${failed} fails on ${head.slice(0, 12)}, so check:changed would fail.\nFix the errors above, commit and land again; if they name a module this worktree has not installed, run \`${INSTALL_COMMAND}\` first.`,
-    );
-    return { status: "typecheck-failed", head, package: failed };
+    return null;
   });
 }
 
-async function runEarlyTypecheck(bin, name, cwd, timeoutMs) {
-  // stderr, so the CLI's last stdout line stays its JSON result.
-  const tree = spawnTree(process.execPath, [bin, "run", "--cache", "--filter", name, "typecheck"], {
-    cwd,
-    stdio: ["ignore", 2, 2],
-  });
+async function runVitePlus(bin, args, { cwd, timeoutMs, stdio }) {
+  const tree = spawnTree(process.execPath, [bin, ...args], { cwd, stdio });
   const cancelTimer = runAfter(timeoutMs, tree.stop);
   try {
     return await tree.done;
@@ -4000,7 +4030,7 @@ async function runLanding(
       lastWaitPoll = waitClock();
       const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
       if (latestBase === checked || movedFrom(tip) || stoppedRebase(cwd)) return;
-      if (git(cwd, ["status", "--porcelain"]).stdout) return;
+      if (uncommittedFiles(cwd)) return;
       record.note({ base: latestBase });
       if (!holds(cwd, latestBase)) {
         const previous = checked;
@@ -4060,13 +4090,8 @@ async function runLanding(
     try {
       if (preSlot.waited) {
         if (movedFrom(tip)) return { status: "head-moved" };
-        if (stoppedRebase(cwd)) return { status: "rebase-in-progress" };
-        const uncommittedAfterWait = git(cwd, ["status", "--porcelain"]).stdout;
-        if (uncommittedAfterWait) {
-          return { status: "uncommitted", files: uncommittedAfterWait.split("\n") };
-        }
-        const markedAfterWait = markedFiles(cwd);
-        if (markedAfterWait.length > 0) return { status: "marked-files", files: markedAfterWait };
+        const worktreeAfterWait = checkLocalWorktree(cwd);
+        if (worktreeAfterWait) return worktreeAfterWait;
         if (scriptsMovedDuringWait) return { status: "rebased", base: checked, head: tip };
         const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
         if (movedFrom(tip)) return { status: "head-moved" };
