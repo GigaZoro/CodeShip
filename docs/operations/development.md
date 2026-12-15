@@ -244,10 +244,11 @@ Before it queues for a warm checkout, `land` checks the format of the files the 
 because `git rebase --continue` runs no pre-commit hook on a conflict resolved by hand.
 The early check installs nothing: a worktree without the gate's formatter, or one that cannot run it, is left to `check:changed`.
 It then runs `check:changed`'s release notes step on the commit and stops with `release-notes-failed`, since that step needs no install and otherwise first ran after a check slot.
-Next, `land` brings the worktree's install up to the commit (`vp i --frozen-lockfile --prefer-offline`) and typechecks each package the branch changes, stopping with `typecheck-failed`,
+Next, `land` typechecks each package the branch changes on the commit about to queue, and again on the commit a rebase during the wait for a checkout made, stopping with `typecheck-failed`,
 since a typecheck run before the last edit says nothing about the commit that lands; `vp run --cache` replays a package whose inputs already passed.
-After a rebase that is the rebased commit. A landing that leaves for another host typechecks the branch's own commit before it goes, since the host's worktree has nothing installed; the host's `check:changed` covers its rebase.
-An install or typecheck that cannot run or finish here is left to `check:changed`.
+It uses the worktree's own install and installs nothing, since release holds a worktree whose installed files changed after setup,
+so a commit whose `pnpm-lock.yaml` is not the one the worktree installed, as after a rebase that brought main's, is left to `check:changed`, as is a typecheck that cannot run or finish here.
+A landing that leaves for another host typechecks the branch's own commit before it goes, since the host's worktree has nothing installed; the host's `check:changed` covers its rebase.
 A branch that was behind main starts again from the rebased tree, so the wait and the turn run the rebased copy of the script, which holds main's changes to it.
 A landing refuses to start while the volume of the clone's Git folder or of its warm checkouts has less than 10 GiB free, since running out halfway loses its status.
 `T3_LANDING_MIN_FREE_BYTES` sets another floor in bytes; the landing tests set it to `0`, so their result does not depend on the host's free space.

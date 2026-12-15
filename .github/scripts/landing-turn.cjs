@@ -89,6 +89,8 @@ const BUDGET_MERGE_CONFIG = [
 const TURN_ENV = "T3_LANDING_TURN";
 // What a landing's relaunch after its rebase gets of the first process's record.
 const RECORD_ENV = "T3_LANDING_RECORD";
+// The lockfile blob a landing's first process found, for the relaunch after its rebase.
+const INSTALLED_LOCK_ENV = "T3_LANDING_INSTALLED_LOCK";
 const REMOTE_HOST_ENV = "T3_LANDING_REMOTE_HOST";
 const REMOTE_DIR_ENV = "T3_LANDING_REMOTE_DIR";
 const REMOTE_HOST_GIT_CONFIG = "t3.landingRemoteHost";
@@ -3373,20 +3375,20 @@ function releaseNotesFailure(cwd, base, head, report) {
   }
 }
 
-// An early install or typecheck that runs longer than this is left to check:changed: it must not hold a landing up.
+// A typecheck that runs longer than this is left to check:changed: the early one must not hold a landing up.
 const EARLY_TYPECHECK_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
- * Typechecks each package the branch changes, in the clean worktree that holds the commit about to queue, on an install
- * brought up to that commit, before a check slot or a landing host: a typecheck run before the last edit or rebase says
- * nothing about it (AB#11971). What cannot run here is left to check:changed. Returns `typecheck-failed`, or null.
+ * Typechecks each package the branch changes on the commit about to queue: a typecheck run before the last edit or
+ * rebase says nothing about it (AB#11971). It installs nothing, since release holds a worktree whose installed files
+ * changed after setup; `installedLock` is the lockfile blob that install was made for. Returns `typecheck-failed` or null.
  */
-async function typecheckFailure(cwd, base, head, report, record) {
-  // Nothing installed, as in a remote landing's throwaway worktree, leaves nothing to typecheck with.
-  if (!installedVitePlus(cwd)) {
-    gateVitePlus(cwd, "typecheck", report);
-    return null;
-  }
+async function typecheckFailure(
+  cwd,
+  base,
+  head,
+  { report, record, installedLock = lockfileBlob(cwd) },
+) {
   let workspace;
   try {
     workspace = readWorkspace(cwd);
@@ -3406,28 +3408,19 @@ async function typecheckFailure(cwd, base, head, report, record) {
     ...new Set(changed.flatMap((file) => packageOf(file, workspace)?.name ?? [])),
   ].sort();
   if (packages.length === 0) return null;
-  return record.time("earlyTypecheck", async () => {
-    // The gate typechecks on a fresh install, so a module missing only here would be no fault of the commit.
-    const installed = await runEarlyVp(
-      path.join(cwd, "node_modules", "vite-plus", "bin", "vp"),
-      INSTALL_ARGS,
-      cwd,
+  const bin = gateVitePlus(cwd, "typecheck", report);
+  if (!bin) return null;
+  // As after a rebase that brought main's lockfile: a module only the gate's fresh install has is no fault of the commit.
+  if (lockfileBlob(cwd) !== installedLock) {
+    report(
+      `landing: skipped the early typecheck, since this worktree's install predates the ${LOCKFILE} of ${head.slice(0, 12)}; check:changed still runs it`,
     );
-    const unfinishedInstall = unfinishedCause(installed);
-    if (unfinishedInstall || installed.code !== 0) {
-      const how = unfinishedInstall
-        ? `did not finish (${unfinishedInstall})`
-        : `failed with exit code ${installed.code}`;
-      report(
-        `landing: skipped the early typecheck, since \`${INSTALL_COMMAND}\` ${how} here; check:changed still runs it`,
-      );
-      return null;
-    }
-    const bin = gateVitePlus(cwd, "typecheck", report);
-    if (!bin) return null;
+    return null;
+  }
+  return record.time("earlyTypecheck", async () => {
     for (const name of packages) {
       report(`landing: typechecking ${name} on this commit first`);
-      const result = await runEarlyVp(bin, ["run", "--cache", "--filter", name, "typecheck"], cwd);
+      const result = await runEarlyTypecheck(bin, name, cwd);
       const unfinished = unfinishedCause(result);
       if (unfinished) {
         report(
@@ -3437,7 +3430,7 @@ async function typecheckFailure(cwd, base, head, report, record) {
       }
       if (result.code === 0) continue;
       report(
-        `landing: the typecheck of ${name} fails on ${head.slice(0, 12)}, so check:changed would fail.\nFix the errors above, commit and land again.`,
+        `landing: the typecheck of ${name} fails on ${head.slice(0, 12)}, so check:changed would fail.\nFix the errors above, commit and land again; if they name a module this worktree has not installed, run \`${INSTALL_COMMAND}\` first.`,
       );
       return { status: "typecheck-failed", head, package: name };
     }
@@ -3445,9 +3438,12 @@ async function typecheckFailure(cwd, base, head, report, record) {
   });
 }
 
-async function runEarlyVp(bin, args, cwd) {
+async function runEarlyTypecheck(bin, name, cwd) {
   // stderr, so the CLI's last stdout line stays its JSON result.
-  const tree = spawnTree(process.execPath, [bin, ...args], { cwd, stdio: ["ignore", 2, 2] });
+  const tree = spawnTree(process.execPath, [bin, "run", "--cache", "--filter", name, "typecheck"], {
+    cwd,
+    stdio: ["ignore", 2, 2],
+  });
   const cancelTimer = runAfter(EARLY_TYPECHECK_TIMEOUT_MS, tree.stop);
   try {
     return await tree.done;
@@ -3829,6 +3825,8 @@ async function runLanding(
     windowsCheck,
     platform = os.platform(),
     rebased,
+    // The lockfile blob this worktree's install was made for; the relaunch after a rebase is given the one before it.
+    installedLock = lockfileBlob(cwd),
     branch = "main",
     mainCallMs = MAIN_CALL_MS,
     after = runAfter,
@@ -3942,10 +3940,13 @@ async function runLanding(
     const notesFailure = releaseNotesFailure(cwd, checked, tip, report);
     if (notesFailure) return notesFailure;
     // A check this tree already passed against this base typechecked it.
-    if (!landingPassed(() => commonGitDir(cwd), tipTree, checked)) {
-      const typecheckIssue = await typecheckFailure(cwd, checked, tip, report, record);
-      if (typecheckIssue) return typecheckIssue;
-    }
+    const typecheckIssueOf = async () =>
+      landingPassed(() => commonGitDir(cwd), tipTree, checked)
+        ? null
+        : typecheckFailure(cwd, checked, tip, { report, record, installedLock });
+    const typecheckedTip = tip;
+    const typecheckIssue = await typecheckIssueOf();
+    if (typecheckIssue) return typecheckIssue;
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
@@ -4047,6 +4048,12 @@ async function runLanding(
           }
           checked = latestBase;
         }
+      }
+      // A rebase during the wait made a commit the typecheck before it never saw. The slot stays held: the check that
+      // follows would typecheck it there first anyway.
+      if (tip !== typecheckedTip) {
+        const rebasedIssue = await typecheckIssueOf();
+        if (rebasedIssue) return rebasedIssue;
       }
       const preWinPlan = planManagedWindowsCheck({
         cwd,
@@ -4663,8 +4670,7 @@ async function runLanding(
 const FINAL_COMMIT_ENV = "T3_LANDING_FINAL_COMMIT";
 const FINAL_BASE_ENV = "T3_LANDING_FINAL_BASE";
 const FINAL_REBASED_ENV = "T3_LANDING_REBASED";
-const INSTALL_ARGS = ["i", "--frozen-lockfile", "--prefer-offline"];
-const INSTALL_COMMAND = ["vp", ...INSTALL_ARGS].join(" ");
+const INSTALL_COMMAND = "vp i --frozen-lockfile --prefer-offline";
 const LOCKFILE = "pnpm-lock.yaml";
 const REFRESH_INSTALL_TIMEOUT_MS = 20 * 60_000;
 // Inside node_modules: a reset keeps it with the install it describes, and a rebuild removes both.
@@ -6350,7 +6356,7 @@ async function landRemote({
           `landing: skipped the early typecheck, since ${branch} could not be fetched (${error.message})`,
         );
       }
-      const typecheckIssue = base && (await typecheckFailure(cwd, base, tip, report, record));
+      const typecheckIssue = base && (await typecheckFailure(cwd, base, tip, { report, record }));
       if (typecheckIssue) {
         status = typecheckIssue.status;
         return typecheckIssue;
@@ -6834,6 +6840,9 @@ async function main(
     // Taken out of the environment, so no child process inherits it.
     const carried = rebased ? process.env[RECORD_ENV] : undefined;
     delete process.env[RECORD_ENV];
+    // What the worktree's install was made for, as far as this landing knows: not the lockfile its rebase brought.
+    const installedLock = firstProcess ? lockBefore : process.env[INSTALLED_LOCK_ENV];
+    delete process.env[INSTALLED_LOCK_ENV];
     let carry;
     let checkFailure = {};
     // A landed worktree is retired, and a relaunch stopped by a signal is being cancelled; any other stays for the
@@ -6845,6 +6854,7 @@ async function main(
         remote: "origin",
         ...(failingMs === undefined ? {} : { failingMs }),
         rebased,
+        installedLock,
         carried,
         onRebased: (state) => (carry = state),
         onCheckFailed: (failure) => (checkFailure = failure),
@@ -6886,7 +6896,11 @@ async function main(
             result.head,
             ...(finalizeCommand ? ["--finalize", finalizeCommand] : []),
           ],
-          { ...process.env, [RECORD_ENV]: carry },
+          {
+            ...process.env,
+            [RECORD_ENV]: carry,
+            ...(installedLock ? { [INSTALLED_LOCK_ENV]: installedLock } : {}),
+          },
         );
         if (relaunch.status !== null && relaunch.status !== undefined) terminalOutcome?.("rebased");
         if (relaunch.status === 0 || relaunch.signal) staysForWork = false;

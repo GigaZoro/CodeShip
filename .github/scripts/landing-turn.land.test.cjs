@@ -370,17 +370,22 @@ test("the CLI continues with main's copy of the script after it rebases before t
     const scripts = path.join(seed, ".github/scripts");
     // process-tree.cjs loads this only on Windows, so a fixture that leaves it out passes everywhere else.
     assert.ok(copyLanderScripts(seed).includes("packages/shared/src/windowsProcessTreeScript.ts"));
+    fs.writeFileSync(path.join(seed, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
     git(seed, "add", ".");
     git(seed, "commit", "-qm", "scripts");
     git(seed, "push", "-q", "origin", "HEAD:main");
     const lander = clone("lander");
     commit(lander, "change.txt");
+    // The lockfile the lander's install was made for, which main's next commit replaces.
+    const installedLock = git(lander, "rev-parse", "HEAD:pnpm-lock.yaml");
     fs.writeFileSync(
       path.join(scripts, "landing-turn.cjs"),
       'console.log(`main\'s copy: ${process.argv.slice(2).join(" ")}`);\n' +
         "console.log(Object.keys(JSON.parse(process.env.T3_LANDING_RECORD).phases).join());\n" +
+        "console.log(process.env.T3_LANDING_INSTALLED_LOCK);\n" +
         "if (require('node:fs').existsSync('parent.txt')) process.exitCode = 1;\n",
     );
+    fs.writeFileSync(path.join(seed, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n# main\n");
     git(seed, "commit", "-qam", "main's script");
     git(seed, "push", "-q", "origin", "HEAD:main");
 
@@ -418,7 +423,7 @@ test("the CLI continues with main's copy of the script after it rebases before t
       [run.status, run.stdout],
       [
         0,
-        `main's copy: land-rebased --base ${git(seed, "rev-parse", "HEAD")} --head ${git(lander, "rev-parse", "HEAD")}\nrebase\n`,
+        `main's copy: land-rebased --base ${git(seed, "rev-parse", "HEAD")} --head ${git(lander, "rev-parse", "HEAD")}\nrebase\n${installedLock}\n`,
       ],
       run.stderr,
     );

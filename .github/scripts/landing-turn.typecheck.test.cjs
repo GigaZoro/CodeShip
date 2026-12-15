@@ -7,7 +7,7 @@ const path = require("node:path");
 const {
   land,
   landRemote,
-  testing: { unfinishedCause },
+  testing: { acquireCheckoutSlot, unfinishedCause },
 } = require("./landing-turn.cjs");
 const { recordLandingPass } = require("./landing-record.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -15,11 +15,10 @@ const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { readLandings } = require("./landing-turn.records.testkit.cjs");
 
 const STEPS = "early-steps.log";
-const INSTALL_FAILS = "install-fails";
 
-// Stands in for the worktree's `vp`, whose `fmt` finds every file formatted and whose `i` installs nothing, failing
-// while an "install-fails" file exists. In `run --cache --filter <package> typecheck`, a package with a file that holds
-// "type error" fails, and "hung up" kills the typecheck. It logs each install and each package it typechecks.
+// Stands in for the worktree's `vp`, whose `fmt` finds every file formatted. In `run --cache --filter <package>
+// typecheck`, a package with a file that holds "type error" fails, and "hung up" kills the typecheck. It logs each
+// package it typechecks, and each install, which a landing must not run: release holds a worktree reinstalled after setup.
 function installTypechecker(dir, version = "1.0.0") {
   const install = path.join(dir, "node_modules", "vite-plus");
   fs.mkdirSync(path.join(install, "bin"), { recursive: true });
@@ -32,10 +31,7 @@ function installTypechecker(dir, version = "1.0.0") {
       "const args = process.argv.slice(2);",
       `const log = (line) => fs.appendFileSync(${JSON.stringify(STEPS)}, line + "\\n");`,
       'if (args[0] === "fmt") process.exit(0);',
-      'if (args.join(" ") === "i --frozen-lockfile --prefer-offline") {',
-      '  log("install");',
-      `  process.exit(fs.existsSync(${JSON.stringify(INSTALL_FAILS)}) ? 1 : 0);`,
-      "}",
+      'if (args[0] === "i" || args[0] === "install") { log("install"); process.exit(0); }',
       "const [run, cache, filter, name, task] = args;",
       'if (`${run} ${cache} ${filter} ${task}` !== "run --cache --filter typecheck") process.exit(9);',
       "log(name);",
@@ -47,10 +43,7 @@ function installTypechecker(dir, version = "1.0.0") {
       'if (holds("type error")) { console.error(`${dir}: error TS2322`); process.exit(2); }',
     ].join("\n"),
   );
-  fs.appendFileSync(
-    path.join(dir, ".git", "info", "exclude"),
-    `node_modules/\n${STEPS}\n${INSTALL_FAILS}\n`,
-  );
+  fs.appendFileSync(path.join(dir, ".git", "info", "exclude"), `node_modules/\n${STEPS}\n`);
 }
 
 const steps = (dir) => {
@@ -114,8 +107,8 @@ test("an edit made after a passing typecheck stops the landing before it waits f
     assert.equal(refused.status, "typecheck-failed");
     assert.equal(refused.package, "@fixture/app");
     assert.equal(refused.head, git(dir, "rev-parse", "HEAD"));
-    // On an install brought up to the commit, and only the package the branch changes.
-    assert.deepEqual(steps(dir), ["install", "@fixture/app"]);
+    // Only the package the branch changes, and no install.
+    assert.deepEqual(steps(dir), ["@fixture/app"]);
     assert.match(reports.join("\n"), /typecheck of @fixture\/app fails/);
     assert.equal(git(origin, "rev-parse", "main"), before);
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
@@ -156,7 +149,7 @@ test("a rebase that breaks a package the branch changes stops the landing it rel
     assert.equal(refused.status, "typecheck-failed");
     assert.equal(refused.package, "@fixture/app");
     assert.equal(refused.head, first.head);
-    assert.deepEqual(steps(dir), ["install", "@fixture/app"]);
+    assert.deepEqual(steps(dir), ["@fixture/app"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -181,7 +174,7 @@ test("an offloaded landing typechecks here, since the host's worktree has nothin
 
     assert.equal(refused.status, "typecheck-failed");
     assert.equal(refused.package, "@fixture/other");
-    assert.deepEqual(steps(dir), ["install", "@fixture/other"]);
+    assert.deepEqual(steps(dir), ["@fixture/other"]);
     assert.equal(git(dir, "ls-remote", "origin", "refs/heads/landing-staging/*"), "");
     assert.equal(readLandings(dir, git).at(-1).status, "typecheck-failed");
   } finally {
@@ -204,7 +197,7 @@ test("an offloaded landing finds what changed against main fetched now, with no 
   }
 });
 
-test("a branch that changes no package installs and typechecks nothing", async () => {
+test("a branch that changes no package typechecks nothing", async () => {
   const { root, origin, dir, edit } = workspace();
   try {
     edit("docs/notes.md", "notes\n");
@@ -242,29 +235,78 @@ test("a tree whose check already passed against this main is not typechecked aga
   }
 });
 
-test("an install that fails here leaves the typecheck to check:changed", async () => {
-  const { root, origin, dir, edit } = workspace();
+test("a rebase that brings a lockfile this worktree has not installed leaves the typecheck to check:changed", async () => {
+  const { root, origin, git, clone, dir, edit } = workspace();
   try {
-    fs.writeFileSync(path.join(dir, INSTALL_FAILS), "");
-    edit("packages/app/src/app.ts", BROKEN);
-
+    edit("packages/app/src/app.ts", "export const value = 2;\n");
+    // Main adds a dependency and code that needs it, which only a fresh install has.
+    const mover = clone("mover");
+    fs.writeFileSync(path.join(mover, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    fs.writeFileSync(path.join(mover, "packages/app/src/needs.ts"), BROKEN);
+    git(mover, "add", ".");
+    git(mover, "commit", "-qm", "main adds a dependency");
+    git(mover, "push", "-q", "--no-verify", "origin", "HEAD:main");
     const reports = [];
     let checked = false;
-    const landed = await land({
+    const options = {
       cwd: dir,
       remote: origin,
       check: () => (checked = true),
       report: (line) => reports.push(line),
+    };
+
+    const first = await land(options);
+    assert.equal(first.status, "rebased");
+    const landed = await land({
+      ...options,
+      rebased: { base: first.base, head: first.head },
+      // What the first process found: the branch has no lockfile.
+      installedLock: null,
     });
 
     assert.equal(landed.status, "landed");
     assert.equal(checked, true);
-    assert.deepEqual(steps(dir), ["install"]);
-    assert.match(
-      reports.join("\n"),
-      /skipped the early typecheck, since `vp i --frozen-lockfile --prefer-offline` failed with exit code 1/,
-    );
+    assert.deepEqual(steps(dir), []);
+    assert.match(reports.join("\n"), /install predates the pnpm-lock\.yaml of /);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a rebase while waiting for a checkout typechecks the rebased commit before any check", async () => {
+  const { root, origin, git, clone, dir, edit } = workspace();
+  let holder = null;
+  try {
+    edit("packages/app/src/app.ts", "export const value = 2;\n");
+    const branchTip = git(dir, "rev-parse", "HEAD");
+    const mover = clone("mover");
+    holder = await acquireCheckoutSlot({ cwd: dir, role: "preWait", warmLimit: 1 });
+
+    const refused = await land({
+      cwd: dir,
+      remote: origin,
+      warmLimit: 1,
+      waitSlot: async () => {
+        if (!holder) return;
+        // Main moves while this landing waits, in a way that breaks the package the branch changes.
+        fs.writeFileSync(path.join(mover, "packages/app/src/moved.ts"), BROKEN);
+        git(mover, "add", ".");
+        git(mover, "commit", "-qm", "main moves");
+        git(mover, "push", "-q", "--no-verify", "origin", "HEAD:main");
+        holder.release();
+        holder = null;
+      },
+      check: () => assert.fail("checked a rebased tree whose typecheck fails"),
+    });
+
+    assert.equal(refused.status, "typecheck-failed");
+    assert.equal(refused.package, "@fixture/app");
+    assert.equal(refused.head, git(dir, "rev-parse", "HEAD"));
+    assert.notEqual(refused.head, branchTip);
+    // The branch's own commit before the wait, then the rebased one.
+    assert.deepEqual(steps(dir), ["@fixture/app", "@fixture/app"]);
+  } finally {
+    holder?.release();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -290,8 +332,7 @@ test("a worktree without the gate's vite-plus leaves the typecheck to check:chan
 
     assert.equal(landed.status, "landed");
     assert.equal(checked, true);
-    // The install runs first: it is what would bring vite-plus up to the lockfile.
-    assert.deepEqual(steps(dir), ["install"]);
+    assert.deepEqual(steps(dir), []);
     assert.match(
       reports.join("\n"),
       /skipped the early typecheck, since vite-plus here is 1\.0\.0/,
