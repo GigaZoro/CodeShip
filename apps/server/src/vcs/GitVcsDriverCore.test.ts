@@ -4809,7 +4809,11 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               newRefName: "feature/slow",
             })
             .pipe(Effect.forkChild({ startImmediately: true }));
-          yield* Deferred.await(refreshing);
+          const refreshed = yield* Effect.raceFirst(
+            Deferred.await(refreshing).pipe(Effect.as(true)),
+            Fiber.await(creating).pipe(Effect.as(false)),
+          );
+          assert.isTrue(refreshed, "createWorktree ended without refreshing the new index");
           // The first refresh ends past the second its checkout was stamped in.
           yield* TestClock.adjust("3 seconds");
           yield* Deferred.succeed(resume, undefined);
@@ -4841,7 +4845,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
         const missed = yield* Effect.flip(held.atCopy);
 
-        assert.match(missed.message, /before its copy\b/);
+        assert.match(
+          missed.message,
+          /^(The background index refresh ended|No background index refresh was pending) before its copy\b/,
+        );
       }),
     );
     // regression: #27749 hooks inherited the driver's forced LC_ALL=C

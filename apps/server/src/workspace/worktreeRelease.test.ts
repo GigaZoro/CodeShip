@@ -680,8 +680,8 @@ it.live.each(["no other lock", "index.lock"] as const)(
       const check = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         Effect.gen(function* () {
           const waiting = yield* Deferred.make<void>();
-          // Whether the held refresh was let go when each wait returned to the check.
-          const released: Array<boolean> = [];
+          // Whether the held refresh's copy was still in the admin folder when each wait returned.
+          const copyLeft: Array<boolean> = [];
           const fiber = yield* Effect.forkChild(
             effect.pipe(
               Effect.provideService(GitVcsDriver.GitVcsDriver, {
@@ -690,7 +690,10 @@ it.live.each(["no other lock", "index.lock"] as const)(
                   Deferred.succeed(waiting, undefined).pipe(
                     Effect.andThen(held.driver.awaitWorktreeIndexRefresh(gitDir)),
                     Effect.tap(() =>
-                      Effect.map(Deferred.isDone(held.finish), (done) => released.push(done)),
+                      fs.exists(path.join(admin, "index.t3-refresh")).pipe(
+                        Effect.map((left) => copyLeft.push(left)),
+                        Effect.orDie,
+                      ),
                     ),
                   ),
               }),
@@ -700,7 +703,7 @@ it.live.each(["no other lock", "index.lock"] as const)(
             Deferred.await(waiting).pipe(Effect.as(true)),
             Fiber.await(fiber).pipe(Effect.as(false)),
           );
-          return { fiber, waited, released };
+          return { fiber, waited, copyLeft };
         });
       const recovery = yield* check(
         Effect.result(
@@ -714,8 +717,8 @@ it.live.each(["no other lock", "index.lock"] as const)(
       yield* Deferred.succeed(held.finish, undefined);
       const recovered = yield* Fiber.join(recovery.fiber);
       const hold = yield* Fiber.join(holding.fiber);
-      // Neither check went on to read the admin folder while the refresh was held.
-      expect([recovery.released[0], holding.released[0]]).toEqual([true, true]);
+      // Neither check went on to read the admin folder before the refresh ended.
+      expect([recovery.copyLeft[0], holding.copyLeft[0]]).toEqual([false, false]);
       if (lock === "index.lock") {
         expect(recovered).toMatchObject({
           failure: { detail: "The restored checkout is locked." },

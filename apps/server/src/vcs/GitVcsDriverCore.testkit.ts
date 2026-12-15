@@ -71,7 +71,7 @@ const standingClock = (clock: Clock.Clock): Clock.Clock => {
 // New checkouts always refresh their index in the background: each index is stamped in the second
 // createWorktree starts in, and its wall clock stops there. The refresh stops before its copy until
 // `copyAllowed`, then holds the copy in the admin folder until `finish`. `atCopy` and `copied` wait
-// for those points and fail naming the point if the refresh ends without reaching it.
+// for those points, and fail naming the point if the first checkout's refresh ends before it.
 export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
