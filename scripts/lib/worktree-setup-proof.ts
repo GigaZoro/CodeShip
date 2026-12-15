@@ -501,7 +501,12 @@ export const hasSetupOnlyStatus = (proof: SetupProof, status: string) => {
     );
 };
 
-const inspectSetupFiles = async (proof: SetupProof, cwd: string, signal: AbortSignal) => {
+const inspectSetupFiles = async (
+  proof: SetupProof,
+  cwd: string,
+  signal: AbortSignal,
+  expectAbsentModules = false,
+) => {
   const rootDevice = (await NodeFSP.lstat(cwd, { bigint: true })).dev;
   const legacyDevice = legacyProofDevice(proof.checkout);
   for (const { name, stamp } of proof.links) {
@@ -518,6 +523,19 @@ const inspectSetupFiles = async (proof: SetupProof, cwd: string, signal: AbortSi
       return null;
   }
   const modules = Object.keys(proof.modules);
+  if (expectAbsentModules) {
+    // Idle cleanup removes entire dependency roots. Git can hide a recreated root, so
+    // verify every parent and the leaf itself, including dangling links.
+    for (const name of modules) {
+      signal.throwIfAborted();
+      if (
+        !(await setupLinkParent(cwd, name, rootDevice)) ||
+        (await NodeFSP.lstat(NodePath.join(cwd, name)).catch(missingSetupPath))
+      )
+        return null;
+    }
+    return [];
+  }
   const current = await scanSetupTrees(
     cwd,
     modules,
@@ -557,6 +575,7 @@ export const inspectSetupProof = async (
   cwd: string,
   status: string,
   signal: AbortSignal,
+  releaseHead?: string,
 ): Promise<readonly string[] | null> => {
   if (proof.inPlace || !hasSetupOnlyStatus(proof, status)) return null;
   const markerDir = NodePath.join(cwd, ".t3");
@@ -583,7 +602,19 @@ export const inspectSetupProof = async (
       )) !== proof.markerMetadataV1)
   )
     return null;
-  return inspectSetupFiles(proof, cwd, signal);
+  // Only release may accept a verified marker without an installation. Setup
+  // retries must reinstall the dependencies, and a partial installation stays held.
+  const entries = status.split("\0").filter(Boolean);
+  const isMarker = (entry: string) => entry === "!! .t3/" || entry === "!! .t3/setup-done";
+  const markerOnly =
+    releaseHead !== undefined &&
+    releaseHead === proof.head &&
+    proof.cacheSlots !== undefined &&
+    entries.some(isMarker) &&
+    entries.every(
+      (entry) => isMarker(entry) || proof.links.some((link) => entry === "!! " + link.name),
+    );
+  return inspectSetupFiles(proof, cwd, signal, markerOnly);
 };
 
 export const matchesSetupProof = async (

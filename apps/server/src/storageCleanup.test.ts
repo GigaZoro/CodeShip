@@ -2077,6 +2077,7 @@ it.live.skipIf(isWindowsHost)("releases a pre-reboot POSIX setup proof and queue
 describe("owned setup output", () => {
   const scenarios = [
     "standard setup only",
+    "idle dependencies removed after queueing",
     "a locked installed file during release",
     "an added dependency file",
     "an edited dependency file",
@@ -2135,6 +2136,7 @@ describe("owned setup output", () => {
     ];
     const windowsWithPosix = [
       "standard setup only",
+      "idle dependencies removed after queueing",
       "a locked installed file during release",
       "an edited dependency file",
       "a dirty install input",
@@ -2740,6 +2742,13 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               ? { saveIgnored: true }
               : {}),
           });
+          if (scenario === "idle dependencies removed after queueing") {
+            const receipt = (yield* fixture.ownershipStore.getWorkspace(worktree))!.requestJson!;
+            expect((yield* decodeReleaseRequest(receipt)).requiresSetupProof).toBe(true);
+            expect(savedFiles).toBeUndefined();
+            for (const directory of ignoredDirectories)
+              yield* fs.remove(NodePath.join(worktree, directory), { recursive: true });
+          }
           if (scenario === "a locked installed file during release") {
             const receipt = (yield* fixture.ownershipStore.getWorkspace(worktree))!.requestJson!;
             expect((yield* decodeReleaseRequest(receipt)).requiresSetupProof).toBe(true);
@@ -2776,6 +2785,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           }
           const released =
             scenario === "standard setup only" ||
+            scenario === "idle dependencies removed after queueing" ||
             scenario === "a dead setup owner" ||
             scenario === "a reused setup owner pid" ||
             scenario === "a build cache added after setup" ||
@@ -2827,6 +2837,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             ).toBe("built after setup");
           if (
             scenario === "standard setup only" ||
+            scenario === "idle dependencies removed after queueing" ||
             scenario === "a build cache added after setup"
           ) {
             yield* command(repo, ["worktree", "add", worktree, "feature"]);

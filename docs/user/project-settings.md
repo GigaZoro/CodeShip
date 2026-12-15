@@ -791,6 +791,13 @@ cannot be verified is kept. On macOS and Linux this includes installed files wit
 custom extended attributes or access control lists, and checkouts set up before
 CodeShip recorded that metadata. Add `--save-ignored` to preserve every ignored file.
 
+If idle cleanup removed every dependency folder, CodeShip can still release the
+checkout at the commit where setup ran. It verifies the original setup marker,
+any environment links and the absence of every recorded dependency folder.
+A partial installation, a changed marker or a replaced link keeps the checkout.
+If the queued request failed to verify setup, removing the dependencies later
+doesn't clear that hold. A fresh setup reinstalls missing dependencies.
+
 Backups require hard-link support and a T3 home on the checkout's filesystem. Run
 `t3 thread backups <thread-id>` on the server machine to find the original paths and
 retained file allocation for each release. For a shared checkout, use the root thread ID that

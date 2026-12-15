@@ -1327,16 +1327,32 @@ export const failureText = (error: unknown) => {
 const failedCheckHold = (reason: string, check: string, error: unknown) =>
   Cause.isTimeoutError(error) ? `${check} timed out` : `${reason} (${failureText(error)})`;
 
+// A later cleanup cannot turn an unverified installation into an approved one.
+const verifiedSetupHead = (
+  request: Pick<ReleaseRequest, "head" | "requiresSetupProof" | "savedFiles" | "savedSetupExtras">,
+) =>
+  request.requiresSetupProof && !request.savedFiles && !request.savedSetupExtras
+    ? request.head
+    : undefined;
+
 const setupExtras = Effect.fn("WorktreeRelease.setupExtras")(function* (
   proof: SetupProof,
   cwd: string,
   status: string,
+  releaseHead?: string,
 ) {
   const records = status.split("\0").filter(Boolean);
   if (records.some((record) => !record.startsWith("!! "))) return null;
   const setup = records.filter((record) => hasSetupOnlyStatus(proof, record));
   const additions = yield* Effect.tryPromise({
-    try: (signal) => inspectSetupProof(proof, cwd, setup.join("\0"), signal),
+    try: (signal) =>
+      inspectSetupProof(
+        proof,
+        cwd,
+        setup.join("\0"),
+        signal,
+        setup.length === records.length ? releaseHead : undefined,
+      ),
     catch: releaseIoError("inspect setup proof", cwd),
   }).pipe(Effect.timeout("10 minutes"));
   if (additions === null) return null;
@@ -1354,7 +1370,10 @@ const setupAdditionsInside = (proof: SetupProof, extras: string) =>
     return Object.keys(proof.modules).some((root) => name.startsWith(root + "/")) ? [name] : [];
   });
 
-const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(function* (cwd: string) {
+const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(function* (
+  cwd: string,
+  head: string,
+) {
   const admin = gitOutputLine(yield* readGit(cwd, ["rev-parse", "--absolute-git-dir"]));
   const fs = yield* FileSystem.FileSystem;
   if (!(yield* fs.exists(NodePath.join(admin, setupProofName)))) return null;
@@ -1363,7 +1382,7 @@ const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(funct
   if (!main?.startsWith("worktree ")) return null;
   const proof = yield* readCheckoutSetupProof(cwd, admin, main.slice("worktree ".length));
   return proof && !proof.inPlace
-    ? yield* setupExtras(proof, cwd, yield* worktreeStatus(cwd))
+    ? yield* setupExtras(proof, cwd, yield* worktreeStatus(cwd), head)
     : null;
 });
 
@@ -1445,7 +1464,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   });
   const extras = input.saveIgnored
     ? null
-    : yield* captureSetupExtras(cwd).pipe(
+    : yield* captureSetupExtras(cwd, request.head).pipe(
         // Without the setup baseline nothing is preserved, so ignored output keeps the checkout.
         Effect.catch((cause) =>
           Effect.logError("Setup output could not be captured for a worktree release", {
@@ -1767,7 +1786,10 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
           Effect.mapError(unverified),
         );
         const extras =
-          proof && (yield* setupExtras(proof, cwd, ignored).pipe(Effect.mapError(unverified)));
+          proof &&
+          (yield* setupExtras(proof, cwd, ignored, verifiedSetupHead(original)).pipe(
+            Effect.mapError(unverified),
+          ));
         if (extras === null)
           return yield* refuse("The original checkout lost or changed its setup files.");
         records = extras;
@@ -2055,7 +2077,9 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
     // An in-place receipt only authorizes a setup retry. It never vouches for the installed files.
     if (!setupProof || setupProof.inPlace)
       return "worktree contains tracked, untracked or ignored local data";
-    const checked = yield* Effect.result(setupExtras(setupProof, cwd, status));
+    const checked = yield* Effect.result(
+      setupExtras(setupProof, cwd, status, verifiedSetupHead(request)),
+    );
     if (Result.isFailure(checked))
       return failedCheckHold(SETUP_OUTPUT_HOLD, "verifying standard setup output", checked.failure);
     const extras = checked.success;

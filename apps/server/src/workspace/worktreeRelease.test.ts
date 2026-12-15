@@ -868,6 +868,90 @@ it.live("retains unknown ignored build files without relinking installed depende
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+it.live.each(["before", "after"] as const)(
+  "verifies a setup marker when all idle dependencies expired %s queueing",
+  (when) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, modules } = fixture;
+      if (when === "after") yield* queueRelease(fixture);
+      yield* fs.remove(modules, { recursive: true });
+      if (when === "before") yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      expect(request.requiresSetupProof).toBe(true);
+      expect(request.savedFiles).toBeUndefined();
+      expect(yield* releaseHold(request, project)).toBeNull();
+
+      yield* fs.makeDirectory(modules);
+      const draft = path.join(modules, "draft");
+      yield* fs.writeFileString(draft, "preserve");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* fs.readFileString(draft)).toBe("preserve");
+      yield* fs.remove(modules, { recursive: true });
+      yield* fs.writeFileString(path.join(checkout, ".t3/setup-done"), "changed");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("retains a checkout if the release never verified the setup before idle cleanup", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, modules } = fixture;
+    const draft = path.join(modules, "installed.js");
+    yield* fs.writeFileString(draft, "unknown contents");
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+    expect(request.requiresSetupProof).toBeUndefined();
+    yield* fs.remove(modules, { recursive: true });
+    expect(yield* releaseHold(request, project)).not.toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each([true, false])(
+  "rechecks the original setup on interrupted release after idle cleanup (verified %s)",
+  (verified) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, modules } = fixture;
+      if (!verified) yield* fs.writeFileString(path.join(modules, "installed.js"), "unknown");
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      const store = yield* WorktreeOwnershipStore;
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      yield* fs.remove(modules, { recursive: true });
+      const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
+      const verify = recoverInterruptedWorktree(checkout, project, "feature", {
+        original: { ...request, backupDirectory },
+      });
+      expect(yield* Effect.isSuccess(verify)).toBe(verified);
+      yield* fs.makeDirectory(modules);
+      yield* fs.writeFileString(path.join(modules, "draft"), "keep");
+      expect(yield* Effect.isFailure(verify)).toBe(true);
+      expect(yield* fs.readFileString(path.join(modules, "draft"))).toBe("keep");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "keeps a local file replacing a setup link after idle dependencies expired",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, modules } = fixture;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      yield* fs.remove(modules, { recursive: true });
+      const link = path.join(checkout, ".env");
+      yield* fs.remove(link);
+      yield* fs.writeFileString(link, "local");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* fs.readFileString(link)).toBe("local");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
 it.live("holds an original installed file that the owner changed after setup", () =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout();

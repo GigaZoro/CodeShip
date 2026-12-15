@@ -144,6 +144,57 @@ it("reports a whole added cache subtree and rejects simultaneous edits to instal
   }
 });
 
+it("accepts absent module roots only for release at the sealed commit", async () => {
+  const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "idle-setup-"));
+  try {
+    const root = await NodeFSP.realpath(temp);
+    const signal = AbortSignal.timeout(30_000);
+    const names = ["node_modules", "nested/node_modules"] as const;
+    const top = NodePath.join(root, names[0]);
+    const nested = NodePath.join(root, names[1]);
+    const marker = "3fde450a-8182-405c-aab1-551634a00012\n";
+    await NodeFSP.mkdir(NodePath.join(root, ".t3"));
+    await NodeFSP.writeFile(NodePath.join(root, ".t3/setup-done"), marker);
+    for (const dir of [top, nested]) {
+      await NodeFSP.mkdir(dir, { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(dir, "installed"), "package");
+    }
+    const proof = {
+      root,
+      checkout: "v2/2/3/4/5/6",
+      head: "a".repeat(40),
+      links: [],
+      marker,
+      ...(await setup.sealSetupTrees(root, names, signal)),
+      markerMetadataV1: await setup.sealSetupMarkers(root, "setup-done", signal),
+    };
+    const status = "!! .t3/\0";
+    const inspect = (head?: string) =>
+      setup.inspectSetupProof(proof, root, status, signal, head).catch(setup.missingSetupPath);
+    await NodeFSP.rm(top, { recursive: true });
+    expect(await inspect(proof.head)).toBeNull();
+    await NodeFSP.rm(nested, { recursive: true });
+    expect(await inspect(proof.head)).toEqual([]);
+    expect(await inspect("b".repeat(40))).toBeUndefined();
+    expect(await inspect()).toBeUndefined();
+    expect(
+      await setup.matchesSetupFiles(proof, root, signal).catch(setup.missingSetupPath),
+    ).toBeUndefined();
+    await NodeFSP.symlink(NodePath.join(root, "missing"), top, "junction");
+    expect(await inspect(proof.head)).toBeNull();
+    await NodeFSP.unlink(top);
+    await NodeFSP.rename(NodePath.join(root, "nested"), NodePath.join(root, "outside"));
+    await NodeFSP.symlink(
+      NodePath.join(root, "outside"),
+      NodePath.join(root, "nested"),
+      "junction",
+    );
+    expect(await inspect(proof.head)).toBeNull();
+  } finally {
+    await NodeFSP.rm(temp, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(isWindowsHost)(
   "requires current POSIX metadata evidence for installed files and setup markers",
   async () => {
