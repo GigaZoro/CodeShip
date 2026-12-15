@@ -2067,15 +2067,30 @@ it.effect.each(["complete", "stop-before-end", "deleted"] as const)(
         });
         yield* Fiber.join(settled);
         if (timing === "deleted") {
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const pendingSteers = (yield* outbox.listByCommandId(CommandId.make("steer"))).filter(
+            (effect) => effect.request.type === "provider-turn.steer",
+          );
+          assert.deepEqual(
+            pendingSteers.map((effect) => effect.status),
+            ["pending"],
+          );
           yield* orchestrator.dispatch({
             type: "thread.delete",
             commandId: CommandId.make("delete"),
             threadId,
           });
-          // The fallback the worker sends when the deletion lands after it read the thread.
-          yield* orchestrator.dispatch({
+          yield* worker.drain();
+          assert.deepEqual(
+            (yield* outbox.listByCommandId(CommandId.make("steer")))
+              .filter((effect) => effect.status !== "succeeded")
+              .map((effect) => [effect.request.type, effect.status]),
+            [],
+          );
+          // The worker's fallback for the missed steer was accepted, not merely skipped.
+          const fallback = yield* orchestrator.dispatch({
             type: "message.dispatch",
-            commandId: CommandId.make("late-fallback"),
+            commandId: CommandId.make(`command:steer-follow-up:${pendingSteers[0]!.id}`),
             threadId,
             messageId: MessageId.make("message:steer"),
             text: "late steer",
@@ -2084,16 +2099,7 @@ it.effect.each(["complete", "stop-before-end", "deleted"] as const)(
             createdBy: "user",
             creationSource: "web",
           });
-          yield* worker.drain();
-          const steerEffects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
-            CommandId.make("steer"),
-          );
-          assert.deepEqual(
-            steerEffects
-              .filter((effect) => effect.status !== "succeeded")
-              .map((effect) => [effect.request.type, effect.status]),
-            [],
-          );
+          assert.isTrue(fallback.replayed);
           assert.equal(started.length, 1);
           return;
         }
