@@ -58,10 +58,9 @@ const digest = (parts: ReadonlyArray<string | number>) =>
 
 export const repoPath = (file: string) => NodePath.relative(REPO_ROOT, file).replaceAll("\\", "/");
 export const fileDigest = (file: string) => digest([file]);
-// A case is named by each level of its name with its ordinal among the same-named cases there:
-// node --test numbers each suite and test among its siblings, Vitest a case's full name among its
-// file's cases as one level. Levels stay apart: a suite `X > Y` holding `Z` is not `X` holding
-// `Y > Z`.
+// A case is named by each suite around it and its own name, each with its ordinal among the
+// same-named suites and cases beside it. Levels stay apart: a suite `X > Y` holding `Z` is not `X`
+// holding `Y > Z`.
 export const caseDigest = (
   project: string,
   file: string,
@@ -433,6 +432,7 @@ export function assessTimings(
       if (unexpected > 0) uncovered(`${job}: ${unexpected} unexpected test runs reported`);
     }
     const problems = new Set<string>();
+    const casesBefore = cases.length;
     for (const run of runs) {
       reportedRuns++;
       const runIssues = runProblems(run);
@@ -462,6 +462,8 @@ export function assessTimings(
       }
     }
     if (problems.size) uncovered(`${job}: ${[...problems].join("; ")}`);
+    // Every job runs tests that Windows does not skip, so one that timed none measured nothing.
+    if (cases.length === casesBefore) uncovered(`${job}: no first attempts recorded`);
     // Without its job's start no case has a job minute, so a stall could not be placed.
     if (origin === "missing") reasons.push(`${job}: job start missing`);
   }

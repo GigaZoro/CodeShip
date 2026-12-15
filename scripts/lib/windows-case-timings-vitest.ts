@@ -5,6 +5,7 @@ import type {
   TestModule,
   TestRunEndReason,
   TestSpecification,
+  TestSuite,
 } from "vite-plus/test/node";
 
 import {
@@ -15,11 +16,23 @@ import {
   repoPath,
 } from "./windows-case-timings.ts";
 
+// Each level of a case's name, outermost first, with its ordinal among the same-named cases and
+// suites beside it, as node --test numbers them.
+const lineage = (entity: TestCase | TestSuite): Array<readonly [string, number]> => {
+  const { parent } = entity;
+  let ordinal = 0;
+  for (const sibling of parent.children) {
+    if (sibling.id === entity.id) break;
+    if (sibling.name === entity.name) ordinal++;
+  }
+  const level = [entity.name, ordinal] as const;
+  return parent.type === "module" ? [level] : [...lineage(parent), level];
+};
+
 export class CaseTimingReporter implements Reporter {
   readonly #directory: string;
   #records: ReturnType<typeof openCaseRecords> | undefined;
   readonly #recorded = new Set<string>();
-  readonly #ordinals = new Map<string, Map<string, number>>();
   #specifications: ReadonlyArray<TestSpecification> = [];
 
   constructor(directory: string) {
@@ -36,21 +49,6 @@ export class CaseTimingReporter implements Reporter {
     this.#specifications = specifications;
   }
 
-  #ordinal(test: TestCase) {
-    let ordinals = this.#ordinals.get(test.module.id);
-    if (!ordinals?.has(test.id)) {
-      ordinals = new Map();
-      const names = new Map<string, number>();
-      for (const each of test.module.children.allTests()) {
-        const index = names.get(each.fullName) ?? 0;
-        names.set(each.fullName, index + 1);
-        ordinals.set(each.id, index);
-      }
-      this.#ordinals.set(test.module.id, ordinals);
-    }
-    return ordinals.get(test.id) ?? 0;
-  }
-
   onTestCaseResult(test: TestCase) {
     const attempts = test.attempts();
     const first = attempts[0];
@@ -58,12 +56,12 @@ export class CaseTimingReporter implements Reporter {
     // Anything else is not the first try; the case then counts as executed but not recorded.
     if (first.retryIndex !== 0 || first.repeatIndex !== 0) return;
     // A throwing hook passes an expected failure as its throwing body does, so its time may not be
-    // the test's.
-    const expectedFailure = test.options.fails === true;
+    // the test's. Vitest's runtime reads the option as truthy, a label included.
+    const expectedFailure = Boolean(test.options.fails);
     this.#recorded.add(test.id);
     const file = repoPath(test.module.moduleId);
     this.#records.case({
-      id: caseDigest(test.project.name, file, [[test.fullName, this.#ordinal(test)]]),
+      id: caseDigest(test.project.name, file, lineage(test)),
       file: fileDigest(file),
       state: first.state,
       startTime: expectedFailure ? Number.NaN : first.startTime,

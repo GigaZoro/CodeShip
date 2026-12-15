@@ -413,7 +413,7 @@ test("a job outside the workflow's names, or with no test runs expected, cannot 
     },
     {
       notice: [
-        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (2 of 3 jobs reported timings; 1 unexpected jobs reported timings; unlabeled timings 1: expected test runs missing; unlabeled timings 1: job start missing; Web: expected test runs missing; Server 1: expected test runs missing; 1 first attempts without a median yet)",
+        "::notice title=First-attempt test timings::incomplete: 0 flagged, 0 of 1 first attempts compared with their own median, 1 of 1 test runs complete (2 of 3 jobs reported timings; 1 unexpected jobs reported timings; unlabeled timings 1: expected test runs missing; unlabeled timings 1: job start missing; Web: expected test runs missing; Web: no first attempts recorded; Server 1: expected test runs missing; Server 1: no first attempts recorded; 1 first attempts without a median yet)",
       ],
       leaks: 0,
       history: false,

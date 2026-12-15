@@ -11,12 +11,15 @@ import {
   CASE_TIMINGS_ENV,
   EXACT_ORIGIN,
   assessTimings,
+  emptyHistory,
   jobTimings,
   readCaseRun,
   repoPath,
   runProblems,
   runScope,
   updateHistory,
+  type CaseHistory,
+  type CaseRun,
 } from "./windows-case-timings.ts";
 
 const root = NodePath.resolve(NodeURL.fileURLToPath(import.meta.url), "../../..");
@@ -70,6 +73,15 @@ export default { test: { globals: true, retry: 1, include: ["*.test.js"], ${conf
     };
   };
 }
+
+// A fixed start before any real run, as a job's start precedes its tests.
+const JOB_START = Date.UTC(2020, 0, 1);
+const mediansFor = (run: CaseRun): CaseHistory => ({
+  runs: 3,
+  cases: new Map(run.cases.map(({ id }) => [id, { durations: [0, 0, 0], seen: 3 }])),
+});
+const assessWeb = (run: CaseRun, history: CaseHistory) =>
+  assessTimings([jobTimings("Web", [run.scope], JOB_START, EXACT_ORIGIN, [run])], ["Web"], history);
 
 const fixture = {
   "a.test.js": `
@@ -162,8 +174,6 @@ describe("setup fails", () => {
   });
 
   it("times a first attempt as Vitest ran it, hooks included, but an expected failure's pass not at all", () => {
-    // A fixed start before any real run, as a job's start precedes its tests.
-    const jobStart = Date.UTC(2020, 0, 1);
     const { status, text } = fixtureFolder({
       "hooks.test.js": `
 const attempts = new Map();
@@ -175,7 +185,7 @@ describe("lifecycle", () => {
   beforeEach((context) => {
     const name = context.task.name;
     const count = attempt(name);
-    if (name === "setup fails" || name === "expected failure whose setup fails") {
+    if (name === "setup fails" || name.endsWith("expected failure whose setup fails")) {
       throw new Error("HOOK SECRET");
     }
     if (name === "body fails, then its retry's setup" && count === 2) throw new Error("HOOK SECRET");
@@ -192,21 +202,18 @@ describe("lifecycle", () => {
   test("cleanup fails", () => {});
   test("around fails", () => {});
   test.fails("expected failure whose setup fails", () => { throw new Error("BODY SECRET"); });
+  // Vitest's runtime reads the option as truthy, a label included.
+  test("labelled expected failure whose setup fails", { fails: "known issue" }, () => {
+    throw new Error("BODY SECRET");
+  });
   test("passes", () => {});
 });
 `,
     })();
     const run = readCaseRun(text);
     // With a median for every case, only how its first attempts ended can keep the run from qualifying.
-    const history = {
-      runs: 3,
-      cases: new Map(run.cases.map(({ id }) => [id, { durations: [0, 0, 0], seen: 3 }])),
-    };
-    const assessment = assessTimings(
-      [jobTimings("Web", [run.scope], jobStart, EXACT_ORIGIN, [run])],
-      ["Web"],
-      history,
-    );
+    const history = mediansFor(run);
+    const assessment = assessWeb(run, history);
 
     expect({
       status,
@@ -231,15 +238,16 @@ describe("lifecycle", () => {
         { state: "failed", retried: true, timed: true },
         // A throwing hook passes an expected failure as its body does, so its time is unknown.
         { state: "passed", retried: false, timed: false },
+        { state: "passed", retried: false, timed: false },
         { state: "passed", retried: false, timed: true },
       ],
       problems: [],
       verdict: "incomplete",
       reasons: [
         "4 first attempts failed within their median",
-        "1 first attempts without a valid start or duration",
+        "2 first attempts without a valid start or duration",
       ],
-      counts: { flagged: 0, within: 5, unmeasured: 0, unknown: 1, ambiguous: 0 },
+      counts: { flagged: 0, within: 5, unmeasured: 0, unknown: 2, ambiguous: 0 },
       history: undefined,
       leaks: [],
     });
@@ -339,6 +347,51 @@ test("skips its retry", (context) => {
       same: first,
       records: [],
       status: 1,
+    });
+  });
+
+  it("keeps apart cases whose suites differ though their full names match, whichever a run registers", () => {
+    const suites = {
+      nested: 'describe("X > Y", () => { test("Z", () => {}); });',
+      flat: 'describe("X", () => { test("Y > Z", () => {}); });',
+    };
+    const run = fixtureFolder({ "names.test.js": suites.nested });
+    const nested = run();
+    // As a platform or a flag can register one suite or the other in the same file.
+    NodeFS.writeFileSync(NodePath.join(nested.folder, "names.test.js"), suites.flat);
+    const flat = run();
+    const [first, second] = [readCaseRun(nested.text), readCaseRun(flat.text)];
+    const assessment = assessWeb(second, mediansFor(first));
+
+    expect({
+      cases: [first.cases.length, second.cases.length],
+      counts: assessment.counts,
+    }).toEqual({
+      cases: [1, 1],
+      counts: { flagged: 0, within: 0, unmeasured: 1, unknown: 0, ambiguous: 0 },
+    });
+  });
+
+  it("leaves a job whose cases were all skipped unmeasured, so it neither qualifies the run nor extends the history", () => {
+    const { status, text } = fixtureFolder({
+      "skipped.test.js": 'test.skip("skipped", () => {});',
+    })();
+    const run = readCaseRun(text);
+    const history = emptyHistory();
+    const assessment = assessWeb(run, history);
+
+    expect({
+      status,
+      problems: runProblems(run),
+      verdict: assessment.verdict,
+      reasons: assessment.reasons,
+      history: updateHistory(history, assessment),
+    }).toEqual({
+      status: 0,
+      problems: [],
+      verdict: "incomplete",
+      reasons: ["Web: no first attempts recorded"],
+      history: undefined,
     });
   });
 });

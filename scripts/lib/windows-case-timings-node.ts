@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off - node --test loads this reporter outside the Effect runtime.
-import * as NodePath from "node:path";
 import type * as NodeTestReporters from "node:test/reporters";
 
 import {
@@ -70,17 +69,16 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     } else if (type === "test:pass" || type === "test:fail") {
       const testPath = testFile(data);
       if (!testPath) continue;
-      // A file that fails outside its tests, or defines none, is reported as one test named after
-      // the file at its first line and column, where no test it defines can be: node:test must
-      // be loaded before a test can be.
+      // Results of the file rather than of a test. Node gives every result from a test file its
+      // entry, but not the runner's own result for the file: a file that fails outside its tests or
+      // reports none of them, as an empty file and a worker that exits in its first test both do. A
+      // failed hook of the file itself, outside every suite, is a result that is neither.
       if (
-        data.nesting === 0 &&
-        data.line === 1 &&
-        data.column === 1 &&
-        NodePath.resolve(data.name) === NodePath.resolve(testPath)
+        (data as { readonly entryFile?: string }).entryFile === undefined ||
+        data.details.type === undefined
       ) {
         fileTests++;
-        if (type === "test:fail") erroredFiles.add(testPath);
+        erroredFiles.add(testPath);
         endedFiles.add(testPath);
         continue;
       }
@@ -135,7 +133,7 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     }
   }
   if (records === undefined) return;
-  // Every test that ran passed or failed; a file's own result counts as one of them.
+  // Every test that ran passed or failed; the totals count each result of a file's own as one.
   const executed = totals
     ? totals.tests - totals.skipped - totals.todo - totals.cancelled - fileTests
     : recorded;

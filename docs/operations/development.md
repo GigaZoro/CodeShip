@@ -166,11 +166,11 @@ attempt took more than 15 s over its median, `clean` only when every job reporte
 complete record of every case and every first attempt passed within its own median, `incomplete`
 otherwise. A failed first attempt may have timed a hook that failed before the test's body ran, so
 it can show a stall but never a clean run; an expected failure (`test.fails`, `expectFailure`)
-passes on such a hook too, so its time is never compared. Only a run in which every job reported
-each of its test runs complete, with every case under its own identity and every first attempt
-timed within its job, adds its passed first attempts to the history, which the Actions cache keeps;
-that is how a case with no median yet gets one. Summaries name cases and files by digest;
-`node .github/scripts/windows-case-timings.cjs locate <file digest>` prints the file.
+passes on such a hook too, so its time is never compared. Only a run in which every job recorded
+first attempts and reported each of its test runs complete, with every case under its own identity
+and every first attempt timed within its job, adds its passed first attempts to the history, which
+the Actions cache keeps; that is how a case with no median yet gets one. Summaries name cases and
+files by digest; `node .github/scripts/windows-case-timings.cjs locate <file digest>` prints the file.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
 [desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages

@@ -413,14 +413,18 @@ describe("X", { skip: ${skips[3]} }, () => { test("Y > Z", () => {}); });
   );
 });
 
-test("node --test tells a test named after its file from the file's own result", (t) => {
+test("node --test tells a test named after its file, even at its first line, from the file's own result", (t) => {
   const space = workspace(t);
   const { result, run } = nodeTest(space, {
     "named.test.cjs": `const { test } = require("node:test");
 test(__filename, () => {});
 test(require("node:path").basename(__filename), () => {});
+require("./hoisted.mjs");
 `,
-    "empty.test.cjs": "// Defines no tests.\n",
+    // The import is hoisted, so this test is at the module's first line and column.
+    "hoisted.mjs": `test(process.argv[1], () => {});
+import { test } from "node:test";
+`,
   });
   const history = mediansFor(run.cases);
   const assessment = assessRun(run, history);
@@ -436,10 +440,10 @@ test(require("node:path").basename(__filename), () => {});
     },
     {
       status: 0,
-      states: ["passed", "passed"],
+      states: ["passed", "passed", "passed"],
       end: {
-        files: 2,
-        executed: 2,
+        files: 1,
+        executed: 3,
         missing: 0,
         unfinished: 0,
         moduleErrors: 0,
@@ -450,6 +454,89 @@ test(require("node:path").basename(__filename), () => {});
       problems: [],
       verdict: "clean",
       extends: 4,
+    },
+  );
+});
+
+test("node --test counts a file's own result against the run, as a worker that exits in its first test reports one as a file with no tests does", (t) => {
+  const space = workspace(t);
+  const { result, run } = nodeTest(space, {
+    "exits.test.cjs": `const { test } = require("node:test");
+test("exits", async () => { await new Promise((resolve) => setImmediate(resolve)); process.exit(0); });
+test("never runs", () => {});
+`,
+    "empty.test.cjs": "// Defines no tests.\n",
+    "fine.test.cjs": 'require("node:test").test("fine", () => {});\n',
+  });
+  const history = mediansFor(run.cases);
+  const assessment = assessRun(run, history);
+
+  assert.deepEqual(
+    {
+      status: result.status,
+      end: run.end,
+      verdict: assessment.verdict,
+      history: updateHistory(history, assessment),
+    },
+    {
+      status: 0,
+      end: {
+        files: 3,
+        executed: 1,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 2,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      verdict: "incomplete",
+      history: undefined,
+    },
+  );
+});
+
+test("node --test counts a failed hook of the file itself against the run, without the test before it", (t) => {
+  const space = workspace(t);
+  const { result, text, run } = nodeTest(space, {
+    "teardown.test.cjs": `const { after, test } = require("node:test");
+test("passes", () => {});
+after(() => { throw new Error("TEARDOWN SECRET"); });
+`,
+  });
+  const history = mediansFor(run.cases);
+  const assessment = assessRun(run, history);
+
+  assert.deepEqual(
+    {
+      status: result.status,
+      cases: run.cases.map(({ state, durationMs }) => ({
+        state,
+        timed: Number.isFinite(durationMs),
+      })),
+      end: run.end,
+      verdict: assessment.verdict,
+      counts: assessment.counts,
+      history: updateHistory(history, assessment),
+      leaks: ["SECRET", "passes", "teardown"].filter((raw) => text.includes(raw)),
+    },
+    {
+      status: 1,
+      cases: [{ state: "passed", timed: true }],
+      end: {
+        files: 1,
+        executed: 1,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 1,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      verdict: "incomplete",
+      counts: { flagged: 0, within: 1, unmeasured: 0, unknown: 0, ambiguous: 0 },
+      history: undefined,
+      leaks: [],
     },
   );
 });
