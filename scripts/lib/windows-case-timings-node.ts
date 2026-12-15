@@ -70,10 +70,17 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     } else if (type === "test:pass" || type === "test:fail") {
       const testPath = testFile(data);
       if (!testPath) continue;
-      // A file that fails outside its tests is reported as one test named after the file.
-      if (NodePath.resolve(data.name) === NodePath.resolve(testPath)) {
+      // A file that fails outside its tests, or defines none, is reported as one test named after
+      // the file at its first line and column, where no test it defines can be: node:test must
+      // be loaded before a test can be.
+      if (
+        data.nesting === 0 &&
+        data.line === 1 &&
+        data.column === 1 &&
+        NodePath.resolve(data.name) === NodePath.resolve(testPath)
+      ) {
         fileTests++;
-        erroredFiles.add(testPath);
+        if (type === "test:fail") erroredFiles.add(testPath);
         endedFiles.add(testPath);
         continue;
       }
@@ -88,7 +95,9 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
         }
         continue;
       }
-      if (data.skip || data.todo) continue;
+      // node --test reports a directive as true or its label, which may be empty, and a directive
+      // not given not at all.
+      if (data.skip !== undefined || data.todo !== undefined) continue;
       if (failureType === "cancelledByParent") continue;
       const file = repoPath(testPath);
       // The test and each suite or test around it, outermost first.
@@ -99,16 +108,17 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
       const hookFailed = failureType === "hookFailed";
       if (hookFailed) erroredFiles.add(testPath);
       // A throwing hook passes an expected failure as its throwing body does, so its time may not be
-      // the test's; @types/node does not declare the option yet.
-      const expectedFailure = (data as { readonly expectFailure?: boolean }).expectFailure === true;
+      // the test's. node --test reports the option as true or its label, which may be empty;
+      // @types/node does not declare it yet.
+      const expectedFailure =
+        (data as { readonly expectFailure?: unknown }).expectFailure !== undefined;
       const durationMs = hookFailed || expectedFailure ? Number.NaN : data.details.duration_ms;
       recorded++;
       records.case({
         id: caseDigest(
           "node",
           file,
-          lineage.map(({ name }) => name).join(" > "),
-          lineage.map(({ ordinal }) => ordinal),
+          lineage.map(({ name, ordinal }) => [name, ordinal] as const),
         ),
         file: fileDigest(file),
         state: type === "test:pass" ? "passed" : "failed",
@@ -125,7 +135,7 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
     }
   }
   if (records === undefined) return;
-  // Every test that ran passed or failed; a file that failed to load counts as one of them.
+  // Every test that ran passed or failed; a file's own result counts as one of them.
   const executed = totals
     ? totals.tests - totals.skipped - totals.todo - totals.cancelled - fileTests
     : recorded;

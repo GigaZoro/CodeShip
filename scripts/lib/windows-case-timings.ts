@@ -58,14 +58,15 @@ const digest = (parts: ReadonlyArray<string | number>) =>
 
 export const repoPath = (file: string) => NodePath.relative(REPO_ROOT, file).replaceAll("\\", "/");
 export const fileDigest = (file: string) => digest([file]);
-// The ordinals tell apart same-named cases: Vitest numbers a case among its file's cases of the
-// same full name, node --test each level of the name among its same-named siblings.
+// A case is named by each level of its name with its ordinal among the same-named cases there:
+// node --test numbers each suite and test among its siblings, Vitest a case's full name among its
+// file's cases as one level. Levels stay apart: a suite `X > Y` holding `Z` is not `X` holding
+// `Y > Z`.
 export const caseDigest = (
   project: string,
   file: string,
-  fullName: string,
-  ordinals: ReadonlyArray<number>,
-) => digest([project, file, fullName, ...ordinals]);
+  lineage: ReadonlyArray<readonly [name: string, ordinal: number]>,
+) => digest([project, file, ...lineage.flat()]);
 // A test run is named by its runner and the folder it ran from, so a job can list the runs it
 // expects and a report from elsewhere cannot take the place of one that never came.
 export const runScope = (runner: Runner, folder: string) =>

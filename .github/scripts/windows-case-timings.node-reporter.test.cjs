@@ -52,6 +52,22 @@ function nodeTest(space, files, { reporters = [], records } = {}) {
   return { result, written: written.length, text, run: readCaseRun(text) };
 }
 
+// A fixed start before any real run, as a job's start precedes its tests.
+const JOB_START = Date.UTC(2020, 0, 1);
+
+// A median for each of these cases, so that only how the assessed run went can keep it from qualifying.
+const mediansFor = (cases) => ({
+  runs: 3,
+  cases: new Map(cases.map(({ id }) => [id, { durations: [0, 0, 0], seen: 3 }])),
+});
+
+const assessRun = (run, history) =>
+  assessTimings(
+    [jobTimings("Other packages", [run.scope], JOB_START, EXACT, [run])],
+    ["Other packages"],
+    history,
+  );
+
 test("node --test records first attempts through its reporter and keeps its own report and exit status", (t) => {
   const space = workspace(t);
   const { result, written, text, run } = nodeTest(
@@ -88,7 +104,7 @@ test("environment is cleared", () => {
       ranFrom: run.scope === runScope("node", repoPath(space.work)),
       clocks: [...new Set(run.cases.map(({ clock }) => clock))],
       distinct: new Set(run.cases.map(({ id }) => id)).size,
-      twin: run.cases.some(({ id }) => id === caseDigest("node", file, "skipped twin", [1])),
+      twin: run.cases.some(({ id }) => id === caseDigest("node", file, [["skipped twin", 1]])),
       end: run.end,
       leaks: ["SECRET", "same name", "a.test.cjs", "skipped"].filter((raw) => text.includes(raw)),
     },
@@ -162,8 +178,6 @@ describe("plain", () => { test("fails in a suite", () => { throw new Error("x");
 
 test("node --test records a test whose own hook failed with no time, so the hook can neither flag it nor qualify the run", (t) => {
   const space = workspace(t);
-  // A fixed start before any real run, as a job's start precedes its tests.
-  const jobStart = Date.UTC(2020, 0, 1);
   const { result, text, run } = nodeTest(space, {
     "setup.test.cjs": `const { before, test } = require("node:test");
 before(() => { throw new Error("SETUP SECRET"); });
@@ -191,8 +205,7 @@ describe("each", () => {
     caseDigest(
       "node",
       repoPath(path.join(space.work, file)),
-      name,
-      name.split(" > ").map(() => 0),
+      name.split(" > ").map((level) => [level, 0]),
     ),
   ]);
   // With a median for every test, nothing but the hooks' failures can keep the run from qualifying.
@@ -203,11 +216,7 @@ describe("each", () => {
       cases: Object.fromEntries(cases.map(([, id]) => [id, { durations: [0, 0, 0], seen: 3 }])),
     }),
   );
-  const assessment = assessTimings(
-    [jobTimings("Other packages", [run.scope], jobStart, EXACT, [run])],
-    ["Other packages"],
-    history,
-  );
+  const assessment = assessRun(run, history);
 
   assert.deepEqual(
     {
@@ -255,8 +264,6 @@ describe("each", () => {
 
 test("node --test records an expected failure with no time, as a failed hook passes it too, and an aborted test as failed", (t) => {
   const space = workspace(t);
-  // A fixed start before any real run, as a job's start precedes its tests.
-  const jobStart = Date.UTC(2020, 0, 1);
   const { result, text, run } = nodeTest(space, {
     "expects.test.cjs": `const { beforeEach, describe, test } = require("node:test");
 describe("expected", () => {
@@ -268,16 +275,8 @@ test("aborted", { signal: AbortSignal.abort() }, () => {});
 test("passes", () => {});
 `,
   });
-  // With a median for every test, only how its first attempts ended can keep the run from qualifying.
-  const history = {
-    runs: 3,
-    cases: new Map(run.cases.map(({ id }) => [id, { durations: [0, 0, 0], seen: 3 }])),
-  };
-  const assessment = assessTimings(
-    [jobTimings("Other packages", [run.scope], jobStart, EXACT, [run])],
-    ["Other packages"],
-    history,
-  );
+  const history = mediansFor(run.cases);
+  const assessment = assessRun(run, history);
 
   assert.deepEqual(
     {
@@ -321,23 +320,137 @@ test("passes", () => {});
   );
 });
 
-test("node --test keeps a test's identity when a same-named suite before it is skipped", (t) => {
+test("node --test reads a directive given as a label or an empty string as node does", (t) => {
   const space = workspace(t);
-  const twins = (skipFirst) => ({
-    "twins.test.cjs": `const { describe, test } = require("node:test");
-describe("twin", { skip: ${skipFirst} }, () => { test("case", () => {}); });
-describe("twin", () => { test("case", () => {}); });
+  const { result, text, run } = nodeTest(space, {
+    "labels.test.cjs": `const { beforeEach, describe, test } = require("node:test");
+describe("labelled", () => {
+  beforeEach(() => { throw new Error("SETUP SECRET"); });
+  test("expects", { expectFailure: "known issue" }, () => {});
+});
+test("empty skip", { skip: "" }, () => {});
+test("empty todo", { todo: "" }, () => {});
+test("passes", () => {});
 `,
   });
-  const both = nodeTest(space, twins(false), { records: path.join(space.temp, "both") }).run;
-  const skipped = nodeTest(space, twins(true), { records: path.join(space.temp, "skipped") }).run;
+  const history = mediansFor(run.cases);
+  const assessment = assessRun(run, history);
 
   assert.deepEqual(
     {
-      distinct: new Set(both.cases.map(({ id }) => id)).size,
-      second: skipped.cases.map(({ id }) => id),
+      status: result.status,
+      cases: run.cases.map(({ state, durationMs }) => ({
+        state,
+        timed: Number.isFinite(durationMs),
+      })),
+      end: run.end,
+      verdict: assessment.verdict,
+      reasons: assessment.reasons,
+      counts: assessment.counts,
+      history: updateHistory(history, assessment),
+      leaks: ["SECRET", "known issue", "expects", "empty"].filter((raw) => text.includes(raw)),
     },
-    { distinct: 2, second: [both.cases[1]?.id] },
+    {
+      status: 0,
+      cases: [
+        { state: "passed", timed: false },
+        { state: "passed", timed: true },
+      ],
+      end: {
+        files: 1,
+        executed: 2,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      verdict: "incomplete",
+      reasons: ["1 first attempts without a valid start or duration"],
+      counts: { flagged: 0, within: 1, unmeasured: 0, unknown: 1, ambiguous: 0 },
+      history: undefined,
+      leaks: [],
+    },
+  );
+});
+
+test("node --test keeps each test's identity whichever suites before or around it are skipped", (t) => {
+  const space = workspace(t);
+  // Each run skips other suites, as a platform or an option can; a test keeps its identity in
+  // every run that runs it, and no other test can take it.
+  const runSkipping = (records, skips) =>
+    nodeTest(
+      space,
+      {
+        "twins.test.cjs": `const { describe, test } = require("node:test");
+describe("twin", { skip: ${skips[0]} }, () => { test("case", () => {}); });
+describe("twin", { skip: ${skips[1]} }, () => { test("case", () => {}); });
+describe("X > Y", { skip: ${skips[2]} }, () => { test("Z", () => {}); });
+describe("X", { skip: ${skips[3]} }, () => { test("Y > Z", () => {}); });
+`,
+      },
+      { records: path.join(space.temp, records) },
+    ).run;
+  const all = runSkipping("all", [false, false, false, false]);
+  const odd = runSkipping("odd", [false, true, false, true]);
+  const even = runSkipping("even", [true, false, true, false]);
+  const ids = (run) => run.cases.map(({ id }) => id);
+
+  assert.deepEqual(
+    {
+      distinct: new Set(ids(all)).size,
+      odd: ids(odd),
+      even: ids(even),
+      evenAgainstOdd: assessRun(even, mediansFor(odd.cases)).counts,
+    },
+    {
+      distinct: 4,
+      odd: [ids(all)[0], ids(all)[2]],
+      even: [ids(all)[1], ids(all)[3]],
+      evenAgainstOdd: { flagged: 0, within: 0, unmeasured: 2, unknown: 0, ambiguous: 0 },
+    },
+  );
+});
+
+test("node --test tells a test named after its file from the file's own result", (t) => {
+  const space = workspace(t);
+  const { result, run } = nodeTest(space, {
+    "named.test.cjs": `const { test } = require("node:test");
+test(__filename, () => {});
+test(require("node:path").basename(__filename), () => {});
+`,
+    "empty.test.cjs": "// Defines no tests.\n",
+  });
+  const history = mediansFor(run.cases);
+  const assessment = assessRun(run, history);
+
+  assert.deepEqual(
+    {
+      status: result.status,
+      states: run.cases.map(({ state }) => state),
+      end: run.end,
+      problems: runProblems(run),
+      verdict: assessment.verdict,
+      extends: updateHistory(history, assessment)?.runs,
+    },
+    {
+      status: 0,
+      states: ["passed", "passed"],
+      end: {
+        files: 2,
+        executed: 2,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: [],
+      verdict: "clean",
+      extends: 4,
+    },
   );
 });
 
@@ -397,8 +510,14 @@ group("helper group", () => { test("inside", () => {}); });
     {
       status: 0,
       ids: [
-        caseDigest("node", file, "outer > via helper", [0, 0]),
-        caseDigest("node", file, "helper group > inside", [0, 0]),
+        caseDigest("node", file, [
+          ["outer", 0],
+          ["via helper", 0],
+        ]),
+        caseDigest("node", file, [
+          ["helper group", 0],
+          ["inside", 0],
+        ]),
       ].toSorted(),
       files: [fileDigest(file)],
       end: {

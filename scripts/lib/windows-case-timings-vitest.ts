@@ -63,7 +63,7 @@ export class CaseTimingReporter implements Reporter {
     this.#recorded.add(test.id);
     const file = repoPath(test.module.moduleId);
     this.#records.case({
-      id: caseDigest(test.project.name, file, test.fullName, [this.#ordinal(test)]),
+      id: caseDigest(test.project.name, file, [[test.fullName, this.#ordinal(test)]]),
       file: fileDigest(file),
       state: first.state,
       startTime: expectedFailure ? Number.NaN : first.startTime,
