@@ -2113,9 +2113,12 @@ describe("owned setup output", () => {
     "an unrelated source edit on repeat",
     "a build cache added after setup",
   ] as const;
-  const checkSetups = (
+  const checkSetups = <E>(
     title: string,
-    run: (scenario: (typeof scenarios)[number]) => Effect.Effect<void, unknown, Scope.Scope>,
+    run: (
+      scenario: (typeof scenarios)[number],
+      windowsRemoval?: boolean,
+    ) => Effect.Effect<void, E, Scope.Scope>,
   ) => {
     const windowsOnly = [
       "an external junction",
@@ -2146,18 +2149,23 @@ describe("owned setup output", () => {
       "a reused setup owner pid",
     ];
     describe.skipIf(isWindowsHost)("POSIX", () => {
-      it.live.each(scenarios.filter((name) => !windowsOnly.includes(name)))(title, run);
+      it.live.each(scenarios.filter((name) => !windowsOnly.includes(name)))(title, (name) =>
+        run(name),
+      );
+      it.live("also exercises Windows removal after idle cleanup of a saved build cache", () =>
+        run("idle dependencies removed after saving a build cache", true),
+      );
     });
     describe.runIf(isWindowsHost)("Windows", () => {
       it.live.each(
         scenarios.filter((name) => windowsOnly.includes(name) || windowsWithPosix.includes(name)),
-      )(title, run);
+      )(title, (name) => run(name));
     });
   };
 
   checkSetups(
     "releases an ordinary completed worktree only with unchanged setup output (%s)",
-    (scenario) =>
+    (scenario, windowsRemoval) =>
       runCleanupTest(
         Effect.gen(function* () {
           const localFs = yield* FileSystem.FileSystem;
@@ -2929,7 +2937,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           ),
           Effect.provideService(
             HostProcess.Platform,
-            scenario === "a locked installed file during release"
+            windowsRemoval || scenario === "a locked installed file during release"
               ? "win32"
               : HostProcess.Platform.defaultValue(),
           ),
@@ -10114,6 +10122,9 @@ it.live.each([
   "backup deleted",
   "legacy plan missing saved",
   "backup intact",
+  "idle cache preserved",
+  "idle cache replaced during interruption",
+  "private backup deleted after idle cleanup",
   "legacy plan after remount",
   "legacy plan with a foreign device",
 ] as const)(
@@ -10175,6 +10186,16 @@ it.live.each([
           "irreplaceable user data",
         );
         yield* fs.writeFileString(NodePath.join(fixture.worktree, "..env"), "SECRET=1");
+        const idle =
+          mode === "idle cache preserved" ||
+          mode === "idle cache replaced during interruption" ||
+          mode === "private backup deleted after idle cleanup";
+        const cache = "node_modules/.vite-temp";
+        const bundle = NodePath.join(cache, "bundle.txt");
+        if (idle) {
+          yield* fs.makeDirectory(NodePath.join(fixture.worktree, cache));
+          yield* fs.writeFileString(NodePath.join(fixture.worktree, bundle), "cached build");
+        }
         const { savedFiles } = yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
@@ -10187,6 +10208,10 @@ it.live.each([
           .requestJson!;
         const request = yield* decodeReleaseRequest(contents);
         expect(request.savedSetupExtras).toBe(true);
+        if (idle) {
+          expect(request.savedSetupCaches?.roots).toEqual([cache]);
+          yield* fs.remove(NodePath.join(fixture.worktree, "node_modules"), { recursive: true });
+        }
         yield* fixture.ownershipStore.setReleaseStage({
           worktreePath: fixture.worktree,
           state: "quarantined",
@@ -10217,8 +10242,11 @@ it.live.each([
         yield* Effect.flip(prepared);
         expect(yield* fs.exists(NodePath.join(stage, "private.txt"))).toBe(true);
         let resumeStage = stage;
-        if (mode === "backup deleted") {
+        if (mode === "backup deleted" || mode === "private backup deleted after idle cleanup") {
           yield* fs.remove(NodePath.join(savedFiles!, "private.txt"));
+        } else if (mode === "idle cache replaced during interruption") {
+          yield* fs.remove(NodePath.join(savedFiles!, bundle));
+          yield* fs.writeFileString(NodePath.join(savedFiles!, bundle), "replacement");
         } else if (mode === "legacy plan missing saved") {
           const planPath = NodePath.join(admin, windowsRemovalPlanName);
           const parsed = JSON.parse(yield* fs.readFileString(planPath));
@@ -10264,8 +10292,16 @@ it.live.each([
         }
 
         const report = yield* fixture.service.runNow;
-        if (mode === "backup intact" || mode === "legacy plan after remount") {
+        if (
+          mode === "backup intact" ||
+          mode === "legacy plan after remount" ||
+          mode === "idle cache preserved"
+        ) {
           expect(report.entries).toEqual([]);
+          if (idle)
+            expect(yield* fs.readFileString(NodePath.join(savedFiles!, bundle))).toBe(
+              "cached build",
+            );
           expect(yield* fs.exists(resumeStage)).toBe(false);
           expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
             state: "released",

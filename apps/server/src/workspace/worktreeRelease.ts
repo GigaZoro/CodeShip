@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
-import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
@@ -53,6 +52,7 @@ export {
   type ReleaseRequest,
 } from "./WorktreeOwnershipStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { matchesSavedCaches, savedCacheDigest } from "./setupCacheBackup.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
 import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
@@ -61,7 +61,6 @@ import {
   inspectSetupProof,
   readSetupProof,
   sameSetupFile,
-  setupCacheRoots,
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import {
@@ -951,51 +950,9 @@ async function discardUnpublished(source: string, saved: string): Promise<void> 
   await NodeFSP.rmdir(saved);
 }
 
-// Idle cleanup removes the other hard link, changing ctime and the link count. Bind the
-// retained cache names and identities while the originals are still available.
-const savedCacheDigest = (saved: string, roots: readonly string[]) =>
+const checkSavedCaches = <A>(saved: string, read: (signal: AbortSignal) => Promise<A>) =>
   Effect.tryPromise({
-    try: async (signal) => {
-      const digest = NodeCrypto.createHash("sha256");
-      const pending = [...roots].sort();
-      const device = (await NodeFSP.lstat(saved, { bigint: true })).dev;
-      let count = 0;
-      while (pending.length) {
-        signal.throwIfAborted();
-        const batch = pending.splice(-64);
-        const entries = await Promise.all(
-          batch.map(async (name) => {
-            const file = NodePath.join(saved, name);
-            const parent = NodePath.dirname(file);
-            if ((await NodeFSP.realpath(parent)) !== parent)
-              throw new Error("Redirected cache directory");
-            const stat = await NodeFSP.lstat(file, { bigint: true });
-            if (
-              stat.dev !== device ||
-              !stat.ino ||
-              (!stat.isDirectory() && !stat.isFile() && !stat.isSymbolicLink())
-            )
-              throw new Error("Uninspectable saved cache");
-            const children = stat.isDirectory() ? (await NodeFSP.readdir(file)).sort() : [];
-            const stamp = [stat.ino, stat.birthtimeNs, stat.mode, stat.size, stat.mtimeNs].join(
-              "/",
-            );
-            return { name, children, stamp };
-          }),
-        );
-        for (const { name, children, stamp } of entries) {
-          digest.update(name).update("\0").update(stamp).update("\0");
-          for (const child of children) {
-            if (child.includes("\uFFFD") || child.toLowerCase() === ".git")
-              throw new Error("Uninspectable saved cache name");
-            pending.push(name + "/" + child);
-          }
-        }
-        count += entries.length;
-        if (count + pending.length > 2_000_000) throw new Error("Saved cache exceeds entry limit");
-      }
-      return digest.digest("hex");
-    },
+    try: read,
     catch: releaseIoError("check preserved setup caches", saved),
   }).pipe(Effect.timeout("10 minutes"));
 
@@ -1035,11 +992,10 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
     const caches = idle?.caches;
     if (idle && !pending.length && !caches?.roots.length) return false;
     if (idle && caches) {
-      const allowed = new Set(setupCacheRoots(idle.proof.cacheSlots ?? {}));
       if (
-        !caches.roots.length ||
-        caches.roots.some((name) => !allowed.delete(name)) ||
-        (yield* savedCacheDigest(saved, caches.roots)) !== caches.digest
+        !(yield* checkSavedCaches(saved, (signal) =>
+          matchesSavedCaches(saved, idle.proof, caches, signal),
+        ))
       )
         return false;
     }
@@ -1580,7 +1536,12 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   }
   const savedSetupCaches =
     savedFiles && extras?.caches.length
-      ? { roots: extras.caches, digest: yield* savedCacheDigest(savedFiles, extras.caches) }
+      ? {
+          roots: extras.caches,
+          digest: yield* checkSavedCaches(savedFiles, (signal) =>
+            savedCacheDigest(savedFiles, extras.caches, signal),
+          ),
+        }
       : undefined;
   const savedRequest = {
     ...request,

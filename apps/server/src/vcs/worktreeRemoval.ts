@@ -22,10 +22,12 @@ import {
 } from "../../../../scripts/lib/worktree-identity.ts";
 import {
   missingSetupPath,
+  readSetupProof,
   sameSetupFile,
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
+import { matchesSavedCaches } from "../workspace/setupCacheBackup.ts";
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
 import type { ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
@@ -259,6 +261,7 @@ const collectSavedFiles = async (
   checkoutRoot: string,
   stageRoot: string,
   signal: AbortSignal,
+  savedOnly: ReadonlySet<string>,
 ): Promise<string[]> => {
   if (NodePath.relative(await NodeFSP.realpath(savedRoot), savedRoot) !== "")
     throw new Error("Saved backup root is not a canonical directory");
@@ -278,6 +281,9 @@ const collectSavedFiles = async (
       const relative = parent ? parent + "/" + name : name;
       const stat = await NodeFSP.lstat(target, { bigint: true });
       if (stat.isDirectory()) {
+        // A verified, expired cache has no source left to unlink. Every live
+        // saved file still needs a matching hard link, including on resume.
+        if (savedOnly.has(relative)) continue;
         await visit(target, relative, depth + 1);
       } else if (stat.isFile() || stat.isSymbolicLink()) {
         await verifyBackupPair(checkoutRoot, savedRoot, relative, relative);
@@ -510,7 +516,13 @@ interface PrepareLinkedWorktreeRemovalInput<A, E, R, VE = never> {
   readonly force: boolean;
   readonly release?: Pick<
     ReleaseRequest,
-    "identity" | "head" | "branch" | "directoryIdentity" | "savedFiles" | "savedSetupExtras"
+    | "identity"
+    | "head"
+    | "branch"
+    | "directoryIdentity"
+    | "savedFiles"
+    | "savedSetupExtras"
+    | "savedSetupCaches"
   > & {
     readonly setupReceiptHash?: string;
   };
@@ -804,14 +816,6 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
         readRemovalPlan(planFile, approved.identity, setupReceiptHash, savedRoot !== undefined),
       )
     : undefined;
-  const savedList = resuming
-    ? plan?.saved
-    : savedRoot !== undefined
-      ? yield* inspect((signal) => collectSavedFiles(savedRoot, worktreePath, stage, signal))
-      : undefined;
-  const savedMap = new Map<string, string>(
-    (savedList ?? []).map((relative) => [windows ? relative.toLowerCase() : relative, relative]),
-  );
   const root = yield* checkoutDirectoryIdentity(checkout).pipe(Effect.mapError(inspectError));
   const device = yield* inspect(async () => (await NodeFSP.lstat(checkout, { bigint: true })).dev);
   if (
@@ -829,6 +833,42 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       setupReceiptHash !== undefined,
       plan?.checkout,
     ),
+  );
+  // Use the original inventory on resume. A partially removed install is not
+  // evidence that idle cleanup had removed it before the release started.
+  const caches = approved.savedSetupCaches;
+  const savedOnly = new Set<string>();
+  if (setupReceiptHash && savedRoot && approved.savedSetupExtras && caches) {
+    const installed = plan
+      ? Object.hasOwn(plan.checkout, "node_modules")
+      : entries.some((entry) => entry.relative === "node_modules");
+    if (!installed) {
+      const verified = yield* inspect(async (signal) => {
+        const proof = await readSetupProof(adminDir, await NodeFSP.realpath(input.cwd), checkout);
+        if (!proof || proof.inPlace) return false;
+        const modules = new Set(Object.keys(proof.modules).map((name) => name.toLowerCase()));
+        const isModule = (name: string) => modules.has(name.toLowerCase());
+        if (
+          plan
+            ? Object.keys(plan.checkout).some(isModule)
+            : entries.some(({ relative }) => isModule(relative))
+        )
+          return false;
+        return matchesSavedCaches(savedRoot, proof, caches, signal);
+      });
+      if (!verified) return yield* changed;
+      for (const name of caches.roots) savedOnly.add(name);
+    }
+  }
+  const savedList = resuming
+    ? plan?.saved
+    : savedRoot !== undefined
+      ? yield* inspect((signal) =>
+          collectSavedFiles(savedRoot, worktreePath, stage, signal, savedOnly),
+        )
+      : undefined;
+  const savedMap = new Map<string, string>(
+    (savedList ?? []).map((relative) => [windows ? relative.toLowerCase() : relative, relative]),
   );
   const admin = setupReceiptHash
     ? (plan?.admin ??
