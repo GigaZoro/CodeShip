@@ -384,6 +384,7 @@ const laptopProviders = [
 
 /** What the box offers: its providers, its project tools and its settings. */
 interface BoxSetup {
+  readonly abort?: OrchestrationV2Run["abort"];
   readonly settledCheckout?: Context.Context<SqlClient.SqlClient>;
   readonly previewQuotaRoute?: NonNullable<
     ThreadManagement.ThreadManagementService["Service"]["previewQuotaRoute"]
@@ -471,6 +472,7 @@ const boxToolkitLayer = (
     previewQuotaRoute,
     beforeLaunch,
     projectRegistration = McpHttpServer.layerProjectRegistration,
+    abort,
     settledCheckout,
     settings = {},
     checkWorktreeBase = () => Effect.void,
@@ -691,7 +693,7 @@ const boxToolkitLayer = (
           threadId: input.threadId,
           run: (later
             ? { id: laterRunId, status: "completed" }
-            : { ...own, id: runId, status }) as OrchestrationV2Run,
+            : { ...own, id: runId, status, ...(abort && { abort }) }) as OrchestrationV2Run,
           timedOut: Option.isNone(done),
           ...(answeredAs === null
             ? {}
@@ -4769,6 +4771,41 @@ it.effect("the same key from another provider session is another task", () =>
       expect(second.taskId).not.toBe(first.taskId);
       expect(second.remoteChild.threadId).not.toBe(first.remoteChild.threadId);
       expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(2);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a remote abort reports the stop without confirming an earlier reply", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const b = yield* serveBox(thread, boxProjects, {
+        abort: {
+          cause: { kind: "provider_fault", code: "transport_error" },
+          inFlightAtAbort: 1,
+          resumeBlocked: true,
+        },
+        settledCheckout: yield* SqlitePersistence.layerMemory.pipe(Layer.build),
+      });
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      const delegated = yield* delegateToBox(a);
+      yield* Ref.set(thread.reply, "Work in progress");
+      yield* Ref.set(thread.status, "failed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      const task = yield* taskResult(a, delegated.taskId);
+      expect(task?.status).toBe("failed");
+      expect(task?.result).toContain("transport_error");
+      expect(task?.result).toContain("Escalate for attention");
+      expect(task?.result).not.toContain("Work in progress");
+      const sql = Context.get(database, SqlClient.SqlClient);
+      expect(yield* sql`SELECT task_id FROM pending_delegate_result_receipts`).toEqual([]);
+      expect(yield* Ref.get(thread.settles)).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

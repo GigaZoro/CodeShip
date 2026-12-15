@@ -1867,6 +1867,9 @@ const make = Effect.gen(function* () {
       resultRun.runId !== null &&
       resultRun.runId === (waited.resultRun?.runId ?? waited.runId)
         ? {
+            // A guard report is generated here and cannot acknowledge a reply from the peer.
+            reply: undefined,
+            hasCheckout: false,
             text: runAbortReport(
               remote.threadId,
               resultRun.runId,
