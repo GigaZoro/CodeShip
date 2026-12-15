@@ -624,14 +624,22 @@ type ModelAdmissionInput = Pick<AccountRoutingContext, "settings"> & {
   readonly model: string;
   readonly background?: boolean | undefined;
   readonly scheduled?: boolean | undefined;
+  /** A model Auto proposed, which never runs as one Auto never picks, such as an orchestrator. */
+  readonly automatic?: boolean | undefined;
 };
 
 function runnableModel(provider: ServerProvider, input: ModelAdmissionInput): string | null {
-  return canAccountRun(provider, input.settings, input.projectId, {
-    background: isBackgroundContext(input),
-  })
-    ? resolveSelectableModel(provider.driver, input.model, provider.models)
-    : null;
+  if (
+    !canAccountRun(provider, input.settings, input.projectId, {
+      background: isBackgroundContext(input),
+    })
+  )
+    return null;
+  const model = resolveSelectableModel(provider.driver, input.model, provider.models);
+  if (model === null || input.automatic !== true) return model;
+  // Another account's slug can be this account's name for an orchestrator.
+  const entry = provider.models.find((candidate) => candidate.slug === model) ?? { slug: model };
+  return isMetaOrchestratorModel(entry) ? null : model;
 }
 
 /** The model this subscription account would run for `model`, usage limits aside, or null when it cannot. */
@@ -754,7 +762,7 @@ export function recoveryRoomAt(
   return accountLimitEnd(provider, input, model) ?? input.nowMs;
 }
 
-interface AccountSearch extends AccountRoutingContext {
+interface AccountSearch extends AccountRoutingContext, Pick<ModelAdmissionInput, "automatic"> {
   readonly driver: ProviderDriverKind;
   readonly projectId: ProjectId;
   readonly model: string;
@@ -1362,7 +1370,9 @@ function crossProviderSearches(
   const searches = (input.fallbackModelSelections ?? []).flatMap((selection) => {
     const named = eligible.find((provider) => provider.instanceId === selection.instanceId);
     if (named !== undefined) {
-      return [{ selection, driver: named.driver, preferNamed: true, tierDistance: 0 }];
+      return [
+        { selection, driver: named.driver, preferNamed: true, automatic: false, tierDistance: 0 },
+      ];
     }
     const driver = resolveFallbackProviderDriver({
       instanceId: selection.instanceId,
@@ -1381,6 +1391,7 @@ function crossProviderSearches(
             selection: { ...selection, instanceId: fallbackAccount.instanceId },
             driver,
             preferNamed: false,
+            automatic: false,
             tierDistance: 0,
           },
         ];
@@ -1403,6 +1414,7 @@ function crossProviderSearches(
         selection: { instanceId: provider.instanceId, ...model },
         driver: provider.driver,
         preferNamed: false,
+        automatic: true,
         tierDistance,
       });
     }
@@ -1436,6 +1448,7 @@ function crossProviderRoutes(
         background: true,
         driver,
         model: selection.model,
+        automatic: search.automatic,
         preferEarliestReset: input.scheduled === true,
       }),
     }),
@@ -1652,6 +1665,7 @@ export function autoLimitFailoverTarget(
         background: true,
         driver: current.driver,
         model: candidate.model,
+        automatic: true,
       }).filter(
         (account) =>
           (!queue || account.instanceId !== current.instanceId) &&
@@ -1748,12 +1762,13 @@ export function nextAutoFailoverRoomAt(
   );
   if (current === undefined) return null;
   let earliest = Infinity;
-  const recordEnds = (driver: ProviderDriverKind, model: string) => {
+  const recordEnds = (driver: ProviderDriverKind, model: string, automatic: boolean) => {
     for (const account of accountsByLimitEnd({
       ...input,
       background: true,
       driver,
       model,
+      automatic,
     })) {
       if (account.end === null || !Number.isFinite(account.end)) continue;
       const provider = input.providers.find((entry) => entry.instanceId === account.instanceId);
@@ -1769,14 +1784,14 @@ export function nextAutoFailoverRoomAt(
     input.routingConstraints,
   )) {
     if (canonicalModel(current, candidate.model) === currentCanonical) continue;
-    recordEnds(current.driver, candidate.model);
+    recordEnds(current.driver, candidate.model, true);
   }
-  for (const { selection: alternate, driver } of alternateLaunches(
+  for (const { selection: alternate, driver, automatic } of alternateLaunches(
     { ...input, selection: pinnedModelSelection(input.selection), background: true },
     current.driver,
     { allowWhenFailoverOff: true },
   )) {
-    recordEnds(driver, alternate.model);
+    recordEnds(driver, alternate.model, automatic);
   }
   return Number.isFinite(earliest) ? earliest : null;
 }
@@ -2125,14 +2140,17 @@ function selectionWait(
     isBackgroundContext(input) &&
     !isProviderInstanceBackgroundAllowed(input.settings, selection.instanceId);
   const waits = [blocked];
-  for (const { selection: alternate, driver } of alternateLaunches(input, blocked.driver, {
-    allowWhenFailoverOff: backgroundDisallowed,
-  })) {
+  for (const { selection: alternate, driver, automatic } of alternateLaunches(
+    input,
+    blocked.driver,
+    { allowWhenFailoverOff: backgroundDisallowed },
+  )) {
     const accounts = accountsByLimitEnd({
       ...input,
       background: true,
       driver,
       model: alternate.model,
+      automatic,
     });
     if (accounts.length === 0) continue;
     const wait = waitForRoom(driver, accounts);
@@ -2210,17 +2228,19 @@ export function threadLimitStand(
   const until = limitEndIso(wait.end);
   if (until === null) return null;
   const seenAlternatives = new Set<ProviderInstanceId>();
-  const alternatives = crossProviderSearches(input, wait.driver).flatMap(({ selection, driver }) =>
-    accountsWithRoom({
-      ...input,
-      mcpSignInsNeeded: new Map(),
-      driver,
-      model: selection.model,
-    }).flatMap((account) => {
-      if (account.onCredits || seenAlternatives.has(account.instanceId)) return [];
-      seenAlternatives.add(account.instanceId);
-      return [{ instanceId: account.instanceId, driver, model: account.model }];
-    }),
+  const alternatives = crossProviderSearches(input, wait.driver).flatMap(
+    ({ selection, driver, automatic }) =>
+      accountsWithRoom({
+        ...input,
+        mcpSignInsNeeded: new Map(),
+        driver,
+        model: selection.model,
+        automatic,
+      }).flatMap((account) => {
+        if (account.onCredits || seenAlternatives.has(account.instanceId)) return [];
+        seenAlternatives.add(account.instanceId);
+        return [{ instanceId: account.instanceId, driver, model: account.model }];
+      }),
   );
   return {
     driver: wait.driver,
