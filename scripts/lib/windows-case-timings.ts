@@ -350,24 +350,20 @@ export function median(values: ReadonlyArray<number>) {
 
 export type CaseStatus = "flagged" | "within" | "unmeasured" | "unknown" | "ambiguous";
 
-// Without its start a case has no job minute, so neither the comparison nor the history uses it.
+// A case with no valid start or duration has no job minute or excess, so neither the comparison
+// nor the history uses it.
 const observed = ({ startTime, durationMs }: CaseRecord) =>
   Number.isFinite(startTime) && Number.isFinite(durationMs);
 
 export function classifyCase(record: CaseRecord, history: ReadonlyArray<number> | undefined) {
   if (!observed(record)) return { status: "unknown" as const };
-  const { durationMs } = record;
-  if (history !== undefined && history.length >= MIN_HISTORY) {
-    const medianMs = median(history);
-    return {
-      status:
-        durationMs - medianMs > OUTLIER_EXCESS_MS ? ("flagged" as const) : ("within" as const),
-      medianMs,
-    };
-  }
-  // A median is never negative, so an attempt inside the margin cannot exceed its median by more.
+  if (history === undefined || history.length < MIN_HISTORY)
+    return { status: "unmeasured" as const };
+  const medianMs = median(history);
   return {
-    status: durationMs <= OUTLIER_EXCESS_MS ? ("unmeasured" as const) : ("unknown" as const),
+    status:
+      record.durationMs - medianMs > OUTLIER_EXCESS_MS ? ("flagged" as const) : ("within" as const),
+    medianMs,
   };
 }
 
@@ -389,7 +385,8 @@ export function assessTimings(
 ) {
   const reasons: string[] = [];
   // Only a fully reconciled run can extend the history: every job reported each of its test runs
-  // complete, and no two cases share an identity.
+  // complete, and every case has its own identity and a valid start and duration. A run can still
+  // extend it without being clean, by measuring cases with no median yet or with no job start.
   let covered = true;
   const uncovered = (reason: string) => {
     covered = false;
@@ -456,6 +453,8 @@ export function assessTimings(
       }
     }
     if (problems.size) uncovered(`${job}: ${[...problems].join("; ")}`);
+    // Without its job's start no case has a job minute, so a stall could not be placed.
+    if (origin === "missing") reasons.push(`${job}: job start missing`);
   }
 
   const counts: Record<CaseStatus, number> = {
@@ -466,7 +465,9 @@ export function assessTimings(
     ambiguous: 0,
   };
   for (const { status } of cases) counts[status]++;
-  if (counts.unknown) reasons.push(`${counts.unknown} cases without a measurable excess`);
+  if (counts.unmeasured) reasons.push(`${counts.unmeasured} first attempts without a median yet`);
+  if (counts.unknown)
+    uncovered(`${counts.unknown} first attempts without a valid start or duration`);
   if (counts.ambiguous) uncovered(`${counts.ambiguous} cases share an identity`);
   const verdict: Verdict = counts.flagged ? "stall" : reasons.length ? "incomplete" : "clean";
   return {
@@ -542,8 +543,8 @@ export function formatAssessment(
     "| --- | ---: |",
     `| More than 15 s over their own median | ${counts.flagged} |`,
     `| Within 15 s of their own median | ${counts.within} |`,
-    `| No median yet, at most 15 s (cannot exceed it) | ${counts.unmeasured} |`,
-    `| No median yet, over 15 s, or incomplete | ${counts.unknown} |`,
+    `| No median yet | ${counts.unmeasured} |`,
+    `| No valid start or duration | ${counts.unknown} |`,
     `| Same identity recorded twice | ${counts.ambiguous} |`,
     "",
     `Test runs: ${runs.complete} of ${runs.reported} complete. Job minutes: ${exactMinutes} exact, ${cases.length - exactMinutes} approximate or missing. Cases are named by digest: \`node .github/scripts/windows-case-timings.cjs locate <file digest>\` finds the file.`,

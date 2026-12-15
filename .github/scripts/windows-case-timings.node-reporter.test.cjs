@@ -1,0 +1,302 @@
+const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const { pathToFileURL } = require("node:url");
+const {
+  CASE_TIMINGS_ENV,
+  assessTimings,
+  caseDigest,
+  fileDigest,
+  jobTimings,
+  parseHistory,
+  readCaseRun,
+  repoPath,
+  runProblems,
+  runScope,
+} = require("../../scripts/lib/windows-case-timings.ts");
+const { EXACT, childEnv, started, workspace } = require("./windows-case-timings.testkit.cjs");
+
+// node --test imports a reporter path as a URL, and reads a Windows drive letter as its scheme.
+const nodeReporter = pathToFileURL(
+  path.join(__dirname, "../../scripts/lib/windows-case-timings-node.ts"),
+).href;
+
+// Writes the fixture files into the workspace and runs node --test on its *.test.cjs files with
+// the case-timings reporter after any `reporters`, as the Windows workflow runs it.
+function nodeTest(space, files, { reporters = [], records } = {}) {
+  const directory = records ?? path.join(space.temp, "windows-case-timings");
+  for (const [name, source] of Object.entries(files)) {
+    fs.writeFileSync(path.join(space.work, name), source);
+  }
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--test",
+      ...reporters,
+      `--test-reporter=${nodeReporter}`,
+      "--test-reporter-destination=stdout",
+      ...Object.keys(files).filter((name) => name.endsWith(".test.cjs")),
+    ],
+    {
+      cwd: space.work,
+      encoding: "utf8",
+      env: childEnv({ [CASE_TIMINGS_ENV]: directory }),
+      timeout: 120_000,
+    },
+  );
+  const written = fs.existsSync(directory) ? fs.readdirSync(directory) : [];
+  const text = written.length ? fs.readFileSync(path.join(directory, written[0]), "utf8") : "";
+  return { result, written: written.length, text, run: readCaseRun(text) };
+}
+
+test("node --test records first attempts through its reporter and keeps its own report and exit status", (t) => {
+  const space = workspace(t);
+  const { result, written, text, run } = nodeTest(
+    space,
+    {
+      "a.test.cjs": `const { describe, test } = require("node:test");
+test("passes", () => {});
+test("fails", () => { throw new Error("FAILURE SECRET"); });
+test.skip("skipped case", () => {});
+test.todo("todo case");
+test("same name", () => {});
+test("same name", () => {});
+test.skip("skipped twin", () => {});
+test("skipped twin", () => {});
+describe("suite", () => { test("inner", () => {}); });
+test("parent", async (t) => { await t.test("child", () => {}); });
+test("environment is cleared", () => {
+  if (process.env.${CASE_TIMINGS_ENV} !== undefined) throw new Error("records leaked into tests");
+});
+`,
+      "b.test.cjs": 'throw new Error("LOAD SECRET");\n',
+    },
+    { reporters: ["--test-reporter=spec", "--test-reporter-destination=stdout"] },
+  );
+  const file = repoPath(path.join(space.work, "a.test.cjs"));
+
+  assert.deepEqual(
+    {
+      status: result.status,
+      spec: result.stdout.includes("FAILURE SECRET"),
+      written,
+      runner: run.runner,
+      states: run.cases.map(({ state }) => state).toSorted(),
+      ranFrom: run.scope === runScope("node", repoPath(space.work)),
+      clocks: [...new Set(run.cases.map(({ clock }) => clock))],
+      distinct: new Set(run.cases.map(({ id }) => id)).size,
+      twin: run.cases.some(({ id }) => id === caseDigest("node", file, "skipped twin", 1)),
+      end: run.end,
+      leaks: ["SECRET", "same name", "a.test.cjs", "skipped"].filter((raw) => text.includes(raw)),
+    },
+    {
+      status: 1,
+      spec: true,
+      written: 1,
+      runner: "node",
+      states: [
+        "failed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+        "passed",
+      ],
+      ranFrom: true,
+      clocks: ["approximate"],
+      distinct: 9,
+      twin: true,
+      end: {
+        files: 2,
+        executed: 9,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 1,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      leaks: [],
+    },
+  );
+});
+
+test("node --test counts a failed suite hook against the run, though its totals say every test passed", (t) => {
+  const space = workspace(t);
+  const { result, run } = nodeTest(space, {
+    "hook.test.cjs": `const { after, describe, test } = require("node:test");
+describe("cleanup fails", () => {
+  after(() => { throw new Error("HOOK SECRET"); });
+  test("passes", () => {});
+});
+`,
+    "plain.test.cjs": `const { describe, test } = require("node:test");
+describe("plain", () => { test("fails in a suite", () => { throw new Error("x"); }); });
+`,
+  });
+
+  assert.deepEqual(
+    { status: result.status, end: run.end, problems: runProblems(run) },
+    {
+      status: 1,
+      end: {
+        files: 2,
+        executed: 2,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 1,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 test files reported errors outside their tests"],
+    },
+  );
+});
+
+test("node --test counts a failed file-level setup hook against the run, so its unrun tests cannot qualify it", (t) => {
+  const space = workspace(t);
+  const { result, run } = nodeTest(space, {
+    "setup.test.cjs": `const { before, test } = require("node:test");
+before(() => { throw new Error("SETUP SECRET"); });
+test("first", () => {});
+test("second", () => {});
+`,
+  });
+  const file = repoPath(path.join(space.work, "setup.test.cjs"));
+  // With medians for both tests, nothing but the hook's failure can keep the run from qualifying.
+  const history = parseHistory(
+    JSON.stringify({
+      version: 1,
+      runs: 3,
+      cases: Object.fromEntries(
+        ["first", "second"].map((name) => [
+          caseDigest("node", file, name, 0),
+          { durations: [0, 0, 0], seen: 3 },
+        ]),
+      ),
+    }),
+  );
+  const { verdict, covered } = assessTimings(
+    [jobTimings("Other packages", [run.scope], started, EXACT, [run])],
+    ["Other packages"],
+    history,
+  );
+
+  assert.deepEqual(
+    { status: result.status, end: run.end, problems: runProblems(run), verdict, covered },
+    {
+      status: 1,
+      end: {
+        files: 1,
+        executed: 2,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 1,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 test files reported errors outside their tests"],
+      verdict: "incomplete",
+      covered: false,
+    },
+  );
+});
+
+test("node --test counts a file whose worker exited mid-test as unfinished, though its totals leave it out", (t) => {
+  const space = workspace(t);
+  const { result, run } = nodeTest(space, {
+    "exits.test.cjs": `const { test } = require("node:test");
+test("passes", () => {});
+test("fails", () => { throw new Error("x"); });
+test("exits", async () => { await new Promise((resolve) => setImmediate(resolve)); process.exit(0); });
+`,
+    "fine.test.cjs": 'require("node:test").test("fine", () => {});\n',
+  });
+
+  assert.deepEqual(
+    { status: result.status, end: run.end, problems: runProblems(run) },
+    {
+      status: 1,
+      end: {
+        files: 2,
+        executed: 3,
+        missing: 0,
+        unfinished: 1,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: ["1 cases or test files did not finish"],
+    },
+  );
+});
+
+test("node --test gives a test that a helper module registers to the test file that ran it", (t) => {
+  const space = workspace(t);
+  const { result, run } = nodeTest(space, {
+    "helper.cjs": `const { describe, test } = require("node:test");
+exports.check = (name) => test(name, () => {});
+exports.group = (name, body) => describe(name, body);
+`,
+    "a.test.cjs": `const { describe, test } = require("node:test");
+const { check, group } = require("./helper.cjs");
+describe("outer", () => { check("via helper"); });
+group("helper group", () => { test("inside", () => {}); });
+`,
+  });
+  const file = repoPath(path.join(space.work, "a.test.cjs"));
+
+  assert.deepEqual(
+    {
+      status: result.status,
+      ids: run.cases.map(({ id }) => id).toSorted(),
+      files: [...new Set(run.cases.map((record) => record.file))],
+      end: run.end,
+      problems: runProblems(run),
+    },
+    {
+      status: 0,
+      ids: [
+        caseDigest("node", file, "outer > via helper", 0),
+        caseDigest("node", file, "helper group > inside", 0),
+      ].toSorted(),
+      files: [fileDigest(file)],
+      end: {
+        files: 1,
+        executed: 2,
+        missing: 0,
+        unfinished: 0,
+        moduleErrors: 0,
+        errors: 0,
+        dropped: 0,
+        interrupted: false,
+      },
+      problems: [],
+    },
+  );
+});
+
+test("a reporter that cannot write its records stays silent and leaves the exit status", (t) => {
+  const space = workspace(t);
+  const blocked = path.join(space.temp, "not-a-folder");
+  fs.writeFileSync(blocked, "");
+
+  const { result, written } = nodeTest(
+    space,
+    { "c.test.cjs": 'require("node:test").test("passes", () => {});\n' },
+    { records: path.join(blocked, "records") },
+  );
+
+  assert.deepEqual(
+    { status: result.status, stdout: result.stdout, stderr: result.stderr, written },
+    { status: 0, stdout: "", stderr: "", written: 0 },
+  );
+});

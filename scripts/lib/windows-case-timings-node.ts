@@ -85,6 +85,9 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
       ordinals.set(key, ordinal + 1);
       if (data.skip || data.todo) continue;
       if (failureType === "cancelledByParent") continue;
+      // A failed before, beforeEach or afterEach hook fails the test outside its body, which may
+      // never have run; the totals still count it, so it is recorded and its file marked.
+      if (failureType === "hookFailed") erroredFiles.add(testPath);
       const durationMs = data.details.duration_ms;
       recorded++;
       records.case({
