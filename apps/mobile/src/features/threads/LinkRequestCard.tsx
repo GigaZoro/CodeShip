@@ -5,7 +5,8 @@ import {
   defaultReverseLinkAccess,
   type LinkableMachine,
   linkDestination,
-  linkedWithoutLinkBack,
+  linkBackShortfall,
+  linkBackShortfallNotice,
   linkRequestAnswerInput,
   linkRequestDefaultAccess,
   linkRequestDisplay,
@@ -305,16 +306,12 @@ function LinkRequestSheet(props: {
     if (result._tag === "Success") {
       setPairingCode("");
       props.onClose();
-      // The link stands; only the way back is missing. The card's row cannot say so, and it
-      // outlives this sheet.
-      if (linkedWithoutLinkBack(reverse !== undefined, result.value)) {
-        Dialog.alert(
-          t("Linked {name}, but it cannot reach this machine yet", { name: targetName }),
-          t("Link {here} from {name} to let it reach this machine.", {
-            here: hereLabel ?? t("this machine"),
-            name: targetName,
-          }),
-        );
+      // The link stands; only the way back is missing or unconfirmed. The card's row cannot say
+      // so, and it outlives this sheet.
+      const shortfall = linkBackShortfall(reverse !== undefined, result.value);
+      if (shortfall !== undefined) {
+        const notice = linkBackShortfallNotice(shortfall, { name: targetName, here: hereLabel });
+        Dialog.alert(notice.title, notice.description);
       }
     } else if (!isAtomCommandInterrupted(result)) {
       pipe(squashAtomCommandFailure(result), linkRequestFailureMessage, setError);

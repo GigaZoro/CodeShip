@@ -13,7 +13,8 @@ import {
   ANOTHER_ADDRESS,
   linkableMachines,
   linkedEnvironmentNames,
-  linkedWithoutLinkBack,
+  linkBackShortfall,
+  linkBackShortfallNotice,
   linkRequestAnswerInput,
   linkRequestDisplay,
   linkRequestFailureMessage,
@@ -225,9 +226,11 @@ describe("linking both ways", () => {
     expect(linkReverseRequest({ ...want, forward: "full-access" })).toEqual({
       access: "auto",
       urls,
+      acceptsUnconfirmed: true,
     });
     expect(linkReverseRequest({ ...want, forward: "full-access", urls: [] })).toEqual({
       access: "auto",
+      acceptsUnconfirmed: true,
     });
     expect(linkReverseRequest({ ...want, forward: "auto" })).toBeUndefined();
     expect(linkReverseRequest({ ...want, forward: "approval-required" })).toBeUndefined();
@@ -245,18 +248,36 @@ describe("linking both ways", () => {
     expect(answer).toMatchObject({ answer: { type: "link", reverse: { access: "auto" } } });
 
     const linkedBack = { linked: true, back: { status: "linked", access: "auto" } } as const;
-    expect(linkedWithoutLinkBack(true, linkedBack)).toBe(false);
+    expect(linkBackShortfall(true, linkedBack)).toBeUndefined();
     expect(
-      linkedWithoutLinkBack(true, {
+      linkBackShortfall(true, {
         linked: true,
         back: { status: "not_linked", message: "Links are off there." },
       }),
-    ).toBe(true);
+    ).toBe("not_linked");
     // An older server ignores the request and says nothing.
-    expect(linkedWithoutLinkBack(true, undefined)).toBe(true);
+    expect(linkBackShortfall(true, undefined)).toBe("not_linked");
     // A link that was not made has its failure on the card, not a missing way back.
-    expect(linkedWithoutLinkBack(true, { linked: false })).toBe(false);
-    expect(linkedWithoutLinkBack(false, undefined)).toBe(false);
+    expect(linkBackShortfall(true, { linked: false })).toBeUndefined();
+    expect(linkBackShortfall(false, undefined)).toBeUndefined();
+  });
+
+  it("tells a lost answer to link back apart from a refusal, so the user checks before linking again", () => {
+    const shortfall = linkBackShortfall(true, {
+      linked: true,
+      back: { status: "unconfirmed", message: "Its answer was lost." },
+    });
+
+    expect(shortfall).toBe("unconfirmed");
+    expect(linkBackShortfallNotice(shortfall!, { name: "Box", here: "Laptop" })).toEqual({
+      title: "Linked Box, but could not confirm it linked back",
+      description:
+        "Its answer was lost. If Laptop is missing from Linked environments on Box, link Laptop from Box.",
+    });
+    expect(linkBackShortfallNotice("not_linked", { name: "Box", here: null })).toEqual({
+      title: "Linked Box, but it cannot reach this machine yet",
+      description: "Link this machine from Box to let it reach this machine.",
+    });
   });
 });
 

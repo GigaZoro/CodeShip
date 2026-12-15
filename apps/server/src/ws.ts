@@ -3101,7 +3101,9 @@ export const layerWsRpc = (
         [WS_METHODS.listSettlementRequests]: () => settlements.list(currentSession),
         [WS_METHODS.decideSettlementRequest]: (input) => settlements.decide(currentSession, input),
         [WS_METHODS.peerLinksLink]: (input) =>
-          peerLinkBack.link(input, { scopes: currentSession.scopes }),
+          peerLinkBack
+            .link(input, { scopes: currentSession.scopes })
+            .pipe(Effect.map((linked) => PeerLinkBack.backForClient(linked, input.reverse))),
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) => peerLinks.unlink(environmentId),
         [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
         [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
@@ -3119,6 +3121,14 @@ export const layerWsRpc = (
         [WS_METHODS.peerLinksAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input, { scopes: currentSession.scopes })),
+            Effect.map(
+              (answered) =>
+                answered &&
+                PeerLinkBack.backForClient(
+                  answered,
+                  input.answer.type === "link" ? input.answer.reverse : undefined,
+                ),
+            ),
           ),
         [WS_METHODS.serverGetSettings]: (_input) =>
           Effect.map(serverSettings.getSettings, (settings) =>

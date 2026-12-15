@@ -9401,6 +9401,8 @@ const catalog: MessageCatalog = {
     "Його доступ змінився. Оновіть, щоб знову зчитати дані про використання.",
   "Its agents stop and the run cannot be resumed.":
     "Агенти зупиняться, і запуск не можна буде продовжити.",
+  "Its answer was lost. If {here} is missing from Linked environments on {name}, link {here} from {name}.":
+    "Його відповідь втрачено. Якщо в розділі «Пов’язані середовища» на {name} немає {here}, пов’яжіть {here} з боку {name}.",
   "Its chats move out of the folder. Scheduled task groups stay unchanged.":
     "Чати буде вилучено з папки. Групи запланованих завдань не зміняться.",
   "Its cookies and logins are deleted. Desktop tabs already open in this profile stay open until you close them; server browser tabs close now.":
@@ -9781,6 +9783,8 @@ const catalog: MessageCatalog = {
   "Linked {label}": "Зв’язано {label}",
   "Linked {linked} of {total}. The ones that failed stay selected, so you can try them again.":
     "Пов’язано {linked} із {total}. Комп’ютери, з якими не вдалося встановити зв’язок, залишаються вибраними для повторної спроби.",
+  "Linked {name}, but could not confirm it linked back":
+    "Пов’язано: {name}, але не вдалося підтвердити зворотний зв’язок",
   "Linked {name}, but it cannot reach this machine yet":
     "Пов’язано: {name}, але він ще не має доступу до цього комп’ютера",
   "Linked {source} and {target} both ways": "{source} і {target} пов’язано в обох напрямках",

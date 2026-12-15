@@ -529,8 +529,10 @@ Paste one only for an address you trust: the code is sent there.
   this machine from the other one. It needs Linked environments on both machines, and never
   replaces a link the other machine already has to this one. If the other machine is an older
   version, has it off, already has a link here or refuses, the link you made stays and you are
-  told to link this machine from there. The two links are separate: **Forget** and revoke each
-  one on the machine that holds it.
+  told to link this machine from there. If its answer is lost after it may have linked back, you
+  are told it could not be confirmed: look for this machine in Linked environments there before
+  linking again. The two links are separate: **Forget** and revoke each one on the machine that
+  holds it.
 - The link shows up in that machine's **Settings → Machines & access** like any
   outside agent, and can be revoked there. **Forget** on this machine also ends
   it there when that machine confirms it. If it can't, such as when it is

@@ -193,6 +193,16 @@ short-lived pairing code _here_ and sends it over the new link to the other envi
 a client or a log, and one not redeemed, including when the call is interrupted, is revoked. The
 caller of the linking side must hold every scope the code grants, as for `/api/auth/pairing-token`.
 
+A lost answer is not a refusal. When the call may have run there (`classifyPeerFailure` in
+[`PeerFailure`](../../apps/server/src/peer/PeerFailure.ts)), the other side may have spent the
+code and linked back before its answer was lost, so the outcome is read from the code instead:
+revoking it succeeds only while it is unspent, which proves the other side never linked and now
+never can (`not_linked`). A code already spent, or one that cannot be revoked, reports
+`unconfirmed`, and the user checks that machine's Linked environments before linking again, since
+linking back never replaces a link. Only a client whose request sets `acceptsUnconfirmed` gets
+`unconfirmed`: an older client rejects the whole result on a status it does not know, so it gets
+`not_linked`.
+
 The trust anchor is the full-access grant, nothing else
 ([`assertMayLinkBack`](../../apps/server/src/mcp/linkOrigin.ts)). Only a peer link with full access
 may call `t3_link_back`: it can already run anything on that machine through its agents, terminal

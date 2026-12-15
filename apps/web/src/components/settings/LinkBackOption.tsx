@@ -1,3 +1,7 @@
+import {
+  type LinkBackShortfall,
+  linkBackShortfallNotice,
+} from "@t3tools/client-runtime/link-request";
 import { type AuthMcpClientAccess, peerLinkAccessAllowsLinkBack } from "@t3tools/contracts";
 
 import { t } from "~/i18n";
@@ -73,14 +77,11 @@ export function LinkBackOption({
   );
 }
 
-/** The link stands, but `name` cannot reach this machine yet. */
-export function toastLinkBackMissing(name: string, here: string | null) {
-  toastManager.add({
-    type: "warning",
-    title: t("Linked {name}, but it cannot reach this machine yet", { name }),
-    description: t("Link {here} from {name} to let it reach this machine.", {
-      here: here ?? t("this machine"),
-      name,
-    }),
-  });
+/** The link stands, but the link back from `name` was not made or could not be confirmed. */
+export function toastLinkBackShortfall(
+  shortfall: LinkBackShortfall,
+  name: string,
+  here: string | null,
+) {
+  toastManager.add({ type: "warning", ...linkBackShortfallNotice(shortfall, { name, here }, t) });
 }

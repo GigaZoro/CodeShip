@@ -88,6 +88,8 @@ export const PeerLinkReverseRequest = Schema.Struct({
    * follow.
    */
   urls: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  /** Opt-in, because older clients reject the whole result on an `unconfirmed` outcome. */
+  acceptsUnconfirmed: Schema.optionalKey(Schema.Literal(true)),
 });
 export type PeerLinkReverseRequest = typeof PeerLinkReverseRequest.Type;
 
@@ -138,6 +140,11 @@ export const PeerLinkBackOutcome = Schema.Union([
     /** Why, in words a user can act on. */
     message: Schema.String,
   }),
+  /**
+   * Its answer was lost after it may have linked back, so only that machine can tell. Sent only
+   * to a client whose request has `acceptsUnconfirmed`; others get it as `not_linked`.
+   */
+  Schema.Struct({ status: Schema.Literal("unconfirmed"), message: Schema.String }),
 ]);
 export type PeerLinkBackOutcome = typeof PeerLinkBackOutcome.Type;
 

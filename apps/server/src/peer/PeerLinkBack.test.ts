@@ -155,10 +155,43 @@ const serveBox = (boxLinking: LinkingContext) =>
     ),
   );
 
+/** What Laptop's client reports for a call whose answer never came back. */
+const lostAnswer = new OrchestratorMcpFailure({
+  code: "no_answer",
+  executed: "unknown",
+  message: "The linked environment stopped answering.",
+});
+
+/** What Laptop's client reports for an answer that came back but could not be read. */
+const unreadableAnswer = new OrchestratorMcpFailure({
+  code: "peer_schema_error",
+  message: "The linked environment answered with a result this version cannot read.",
+});
+
+/** Laptop's calls to Box, each answer lost: after Box ran the call, or before it reached Box. */
+const losingAnswers =
+  (ranThere: boolean, failure: OrchestratorMcpFailure = lostAnswer) =>
+  (peer: PeerMcpClient.PeerMcpClient["Service"]): PeerMcpClient.PeerMcpClient["Service"] => ({
+    ...peer,
+    call: (input) =>
+      (ranThere ? Effect.asVoid(peer.call(input)) : Effect.void).pipe(
+        Effect.andThen(Effect.fail(failure)),
+      ),
+  });
+
 /** Laptop: reachable by Box, minting its own pairing codes, and recording each. */
-const makeLaptop = Effect.gen(function* () {
+const makeLaptopWith = Effect.fn("test.makeLaptop")(function* (
+  calls: (
+    peer: PeerMcpClient.PeerMcpClient["Service"],
+  ) => PeerMcpClient.PeerMcpClient["Service"] = (peer) => peer,
+) {
   const served = yield* servePeer(laptop, Layer.empty);
-  const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+  const built = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+  const linking = Context.add(
+    built,
+    PeerMcpClient.PeerMcpClient,
+    calls(Context.get(built, PeerMcpClient.PeerMcpClient)),
+  );
   const minted = yield* Ref.make<
     ReadonlyArray<{ readonly id: string; readonly credential: string }>
   >([]);
@@ -186,6 +219,7 @@ const makeLaptop = Effect.gen(function* () {
     back: Context.get(back, PeerLinkBack.PeerLinkBack),
   };
 });
+const makeLaptop = makeLaptopWith();
 
 /** Box: its own links, reached at its `/mcp` as `served`. */
 const makeBox = Effect.gen(function* () {
@@ -199,7 +233,7 @@ const makeBox = Effect.gen(function* () {
 });
 
 const linkBoth = (
-  l: Effect.Success<typeof makeLaptop>,
+  l: Effect.Success<ReturnType<typeof makeLaptopWith>>,
   b: Effect.Success<typeof makeBox>,
   access: AuthMcpClientAccess,
   reverse: AuthMcpClientAccess,
@@ -521,6 +555,46 @@ it.effect("keeps the link made here when Box is an older version without link ba
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect.each([
+  { name: "lost", failure: lostAnswer },
+  { name: "unreadable", failure: unreadableAnswer },
+])(
+  "reports an unconfirmed link back, not a refusal, when Box links back and its answer is $name",
+  ({ failure }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const l = yield* makeLaptopWith(losingAnswers(true, failure));
+        const b = yield* makeBox;
+
+        const linked = yield* linkBoth(l, b, "full-access", "auto");
+
+        expect(Option.isSome(yield* b.links.get(laptop.environmentId))).toBe(true);
+        expect(linked.back?.status).toBe("unconfirmed");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "reports not linked back and revokes the code when its answer is lost before Box gets it",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const l = yield* makeLaptopWith(losingAnswers(false));
+        const b = yield* makeBox;
+
+        const linked = yield* linkBoth(l, b, "full-access", "auto");
+
+        expect(Option.isNone(yield* b.links.get(laptop.environmentId))).toBe(true);
+        expect(linked.back?.status).toBe("not_linked");
+        const [code] = yield* Ref.get(l.minted);
+        const unused = yield* l.served.auth
+          .consumeMcpApprovalCode(code!.credential, "auto")
+          .pipe(Effect.result);
+        expect(Result.isFailure(unused)).toBe(true);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("reports that Box has Linked environments off and keeps the link made here", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -611,78 +685,102 @@ it.effect("refuses access for Box that the caller here could not grant, before l
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("revokes the code when the call carrying it is interrupted", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const forward: PeerLink = {
-      environmentId: box.environmentId,
-      label: "Box",
-      urls: ["https://box.example.ts.net"],
-      access: "full-access",
-      linkedAt: now,
-      expiresAt: DateTime.add(now, { days: 30 }),
-      lastReachedAt: now,
-      lastError: null,
-    };
-    const calling = yield* Deferred.make<void>();
-    const revoked = yield* Ref.make<ReadonlyArray<string>>([]);
-    const back = yield* Layer.build(
-      PeerLinkBack.layerWithoutManagedTunnel.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.mock(PeerLinks.PeerLinks)({ link: () => Effect.succeed(forward) }),
-            Layer.mock(PeerMcpClient.PeerMcpClient)({
-              call: () => Deferred.succeed(calling, undefined).pipe(Effect.andThen(Effect.never)),
-            }),
-            Layer.succeed(ServerEnvironment.ServerEnvironment, {
-              getEnvironmentId: Effect.succeed(laptop.environmentId),
-              getDescriptor: Effect.succeed(laptop),
-            }),
-            Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-              createPairingLink: () =>
-                Effect.succeed({
-                  id: "code-1",
-                  credential: "secret-code",
-                  scopes: mcpClientScopes("auto"),
-                  subject: "one-time-token",
-                  createdAt: now,
-                  expiresAt: DateTime.add(now, { minutes: 2 }),
-                }),
-              revokePairingLink: (id) =>
-                Ref.update(revoked, (all) => [...all, id]).pipe(Effect.as(true)),
-            }),
-            Layer.succeed(DirectEndpoints.DirectEndpoints, {
-              resolveAvailable: Effect.fn("test.availableDirectEndpoints")(() =>
-                Effect.succeed([
-                  { kind: "tailnet" as const, httpBaseUrl: "https://laptop.ts.net" },
-                ]),
-              ),
-              resolve: Effect.fn("test.directEndpoints")(() =>
-                Effect.succeed([
-                  { kind: "tailnet" as const, httpBaseUrl: "https://laptop.ts.net" },
-                ]),
-              ),
-            }),
-          ),
+/** Laptop linking Box both ways over mocks: `call` answers for Box, `revoke` revokes the code. */
+const mockedLinkBoth = Effect.fn("test.mockedLinkBoth")(function* (mocks: {
+  readonly call: PeerMcpClient.PeerMcpClient["Service"]["call"];
+  readonly revoke: EnvironmentAuth.EnvironmentAuth["Service"]["revokePairingLink"];
+}) {
+  const now = yield* DateTime.now;
+  const forward: PeerLink = {
+    environmentId: box.environmentId,
+    label: "Box",
+    urls: ["https://box.example.ts.net"],
+    access: "full-access",
+    linkedAt: now,
+    expiresAt: DateTime.add(now, { days: 30 }),
+    lastReachedAt: now,
+    lastError: null,
+  };
+  const back = yield* Layer.build(
+    PeerLinkBack.layerWithoutManagedTunnel.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(PeerLinks.PeerLinks)({ link: () => Effect.succeed(forward) }),
+          Layer.mock(PeerMcpClient.PeerMcpClient)({ call: mocks.call }),
+          Layer.succeed(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(laptop.environmentId),
+            getDescriptor: Effect.succeed(laptop),
+          }),
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+            createPairingLink: () =>
+              Effect.succeed({
+                id: "code-1",
+                credential: "secret-code",
+                scopes: mcpClientScopes("auto"),
+                subject: "one-time-token",
+                createdAt: now,
+                expiresAt: DateTime.add(now, { minutes: 2 }),
+              }),
+            revokePairingLink: mocks.revoke,
+          }),
+          Layer.succeed(DirectEndpoints.DirectEndpoints, {
+            resolveAvailable: Effect.fn("test.availableDirectEndpoints")(() =>
+              Effect.succeed([{ kind: "tailnet" as const, httpBaseUrl: "https://laptop.ts.net" }]),
+            ),
+            resolve: Effect.fn("test.directEndpoints")(() =>
+              Effect.succeed([{ kind: "tailnet" as const, httpBaseUrl: "https://laptop.ts.net" }]),
+            ),
+          }),
         ),
       ),
-    ).pipe(Effect.map((context) => Context.get(context, PeerLinkBack.PeerLinkBack)));
-    const linking = yield* Effect.forkChild(
-      back.link(
-        {
-          url: forward.urls[0]!,
-          pairingCode: "box-code",
-          access: "full-access",
-          reverse: { access: "auto" },
-        },
-        owner,
-      ),
-    );
+    ),
+  ).pipe(Effect.map((context) => Context.get(context, PeerLinkBack.PeerLinkBack)));
+  return back.link(
+    {
+      url: forward.urls[0]!,
+      pairingCode: "box-code",
+      access: "full-access",
+      reverse: { access: "auto" },
+    },
+    owner,
+  );
+});
+
+it.effect("revokes the code when the call carrying it is interrupted", () =>
+  Effect.gen(function* () {
+    const calling = yield* Deferred.make<void>();
+    const revoked = yield* Ref.make<ReadonlyArray<string>>([]);
+    const linkBoth = yield* mockedLinkBoth({
+      call: () => Deferred.succeed(calling, undefined).pipe(Effect.andThen(Effect.never)),
+      revoke: (id) => Ref.update(revoked, (all) => [...all, id]).pipe(Effect.as(true)),
+    });
+
+    const linking = yield* Effect.forkChild(linkBoth);
     yield* Deferred.await(calling);
     yield* Fiber.interrupt(linking);
 
     expect(yield* Ref.get(revoked)).toEqual(["code-1"]);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "reports an unconfirmed link back when its answer is lost and the code cannot be revoked",
+  () =>
+    Effect.gen(function* () {
+      const linkBoth = yield* mockedLinkBoth({
+        call: () => Effect.fail(lostAnswer),
+        revoke: () =>
+          Effect.fail(
+            new EnvironmentAuth.ServerAuthPairingLinkRevocationError({
+              cause: new Error("database is locked"),
+            }),
+          ),
+      });
+
+      const linked = yield* linkBoth;
+
+      expect(linked.back?.status).toBe("unconfirmed");
+    }).pipe(Effect.scoped),
 );
 
 const scopeOf = (
@@ -748,3 +846,28 @@ it.effect(
       ).toContain("less than full access");
     }),
 );
+
+/** Decodes a link-back outcome as clients from before `unconfirmed` do. */
+const decodeAsOlderClient = Schema.decodeUnknownSync(
+  Schema.Union([
+    Schema.Struct({ status: Schema.Literal("linked"), access: Schema.String }),
+    Schema.Struct({ status: Schema.Literal("not_linked"), message: Schema.String }),
+  ]),
+);
+const lostLinkBack = {
+  back: { status: "unconfirmed", message: "Box may have linked back, but its answer was lost." },
+} as const;
+
+it("tells a client that did not opt in about a lost answer in a status it can decode", () => {
+  const sent = PeerLinkBack.backForClient(lostLinkBack, { access: "auto" });
+  expect(decodeAsOlderClient(sent.back)).toEqual({
+    status: "not_linked",
+    message: lostLinkBack.back.message,
+  });
+});
+
+it("keeps a lost answer unconfirmed for a client that opted in", () => {
+  expect(
+    PeerLinkBack.backForClient(lostLinkBack, { access: "auto", acceptsUnconfirmed: true }),
+  ).toBe(lostLinkBack);
+});

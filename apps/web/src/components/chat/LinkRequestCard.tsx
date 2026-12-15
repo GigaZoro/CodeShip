@@ -5,7 +5,7 @@ import {
   defaultReverseLinkAccess,
   ANOTHER_ADDRESS,
   type LinkableMachine,
-  linkedWithoutLinkBack,
+  linkBackShortfall,
   linkRequestAnswerInput,
   linkRequestDefaultAccess,
   linkRequestDisplay,
@@ -41,7 +41,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { LinkAccessPicker } from "../settings/LinkAccessPicker";
-import { LinkBackOption, toastLinkBackMissing } from "../settings/LinkBackOption";
+import { LinkBackOption, toastLinkBackShortfall } from "../settings/LinkBackOption";
 import { LinkAddressWarning, LinkMachineBadge } from "../settings/LinkMachineSelect";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
@@ -314,10 +314,9 @@ function LinkRequestDialog(props: {
     setBusy(false);
     if (result === null) return;
     if (result._tag === "Success") {
-      // The link stands; only the way back is missing. The card's row cannot say so.
-      if (linkedWithoutLinkBack(reverse !== undefined, result.value)) {
-        toastLinkBackMissing(targetName, hereLabel);
-      }
+      // The link stands; only the way back is missing or unconfirmed. The card's row cannot say so.
+      const shortfall = linkBackShortfall(reverse !== undefined, result.value);
+      if (shortfall !== undefined) toastLinkBackShortfall(shortfall, targetName, hereLabel);
       // The card switches to its answered row once the item updates.
       close();
     } else if (!isAtomCommandInterrupted(result)) {
