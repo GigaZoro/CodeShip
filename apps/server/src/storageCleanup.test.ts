@@ -3357,7 +3357,14 @@ it.effect("requires the approved child's result and a completed parent run that 
       json_set(payload_json, '$.completionDelivery.observedByRunId', 'stranger')`;
     expect(yield* consumed()).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_subagents SET completion_delivery_state = 'delivered'`;
-    const fullText = `Delegated task ${taskId} [completed]:\nDone`;
+    const member = {
+      id: taskId,
+      childThreadId: child.id,
+      status: "completed",
+      title: null,
+      result: "Done",
+    };
+    const fullText = Orchestrator.delegatedCompletionWakeDetail([taskId], [member]);
     const wake = {
       createdBy: "agent",
       creationSource: "server",
@@ -3367,11 +3374,33 @@ it.effect("requires the approved child's result and a completed parent run that 
     yield* sql`INSERT INTO orchestration_v2_projection_messages
       (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
       VALUES ('wake','parent','reader','user',0,${now},${now},${JSON.stringify(wake)})`;
+    const setWake = (message: typeof wake) =>
+      sql`UPDATE orchestration_v2_projection_messages SET payload_json = ${JSON.stringify(message)} WHERE message_id = 'wake'`;
+    for (const other of [
+      { ...member, childThreadId: ThreadId.make("different-child") },
+      { ...member, result: "A different result" },
+    ]) {
+      yield* setWake({
+        ...wake,
+        text: Orchestrator.delegatedCompletionWakeDetail([taskId], [other]),
+      });
+      expect(yield* consumed()).toBe(false);
+    }
+    // The pre-child-label formatter could also send an ID that migration 091 left unchanged.
+    const oldWake = { ...wake, text: `Delegated task ${taskId} [completed]:\nDone` };
+    yield* setWake(oldWake);
+    expect(yield* consumed()).toBe(true);
+    yield* setWake({ ...oldWake, text: oldWake.text + " later" });
+    expect(yield* consumed()).toBe(false);
+    yield* setWake(wake);
     expect(yield* consumed()).toBe(true);
     yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'failed' WHERE run_id = 'reader'`;
     expect(yield* consumed()).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed', payload_json = '{"userMessageId":"started-earlier"}' WHERE run_id = 'reader'`;
     expect(yield* consumed()).toBe(true);
+    yield* setWake(oldWake);
+    expect(yield* consumed()).toBe(false);
+    yield* setWake(wake);
     yield* sql`UPDATE orchestration_v2_projection_context_transfers SET target_thread_id = 'elsewhere'`;
     expect(yield* consumed()).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_context_transfers SET target_thread_id = 'parent'`;
@@ -3380,8 +3409,6 @@ it.effect("requires the approved child's result and a completed parent run that 
       "Delegated task node:delegated-task:command%253Afixture (Build) [completed]:\nDone";
     yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json = json_set(payload_json, '$.title', 'Build') WHERE subagent_id = ${taskId}`;
     yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{"userMessageId":"wake"}' WHERE run_id = 'reader'`;
-    const setWake = (message: typeof wake) =>
-      sql`UPDATE orchestration_v2_projection_messages SET payload_json = ${JSON.stringify(message)} WHERE message_id = 'wake'`;
     for (const changed of [
       { ...wake, text: historicText.replace("command%253Afixture", "command%253Aother") },
       { ...wake, text: historicText.replace("(Build)", "(Different task)") },
@@ -3417,11 +3444,17 @@ it.effect("requires the approved child's result and a completed parent run that 
     yield* sql`INSERT INTO orchestration_v2_projection_subagents
       (subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at, payload_json)
       VALUES ('s','parent','spawner','root','test','app_owned','completed',${now},${JSON.stringify({ result: sibling })})`;
-    yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json = ${JSON.stringify({
-      ...wake,
-      delegatedCompletion: { parentRunId: "spawner", taskIds: ["s", taskId] },
-      text: `Delegated task s [completed]:\n${sibling}\n\nDelegated task ${taskId} [completed]. Use task_status with taskId ${taskId} to read the result.`,
-    })}`;
+    const siblingId = NodeId.make("s");
+    const members = [member, { ...member, id: siblingId, childThreadId: null, result: sibling }];
+    const batch = (taskIds: NodeId[]) =>
+      setWake({
+        ...wake,
+        delegatedCompletion: { parentRunId: "spawner", taskIds },
+        text: Orchestrator.delegatedCompletionWakeDetail(taskIds, members),
+      });
+    yield* batch([taskId, siblingId]);
+    expect(yield* consumed()).toBe(true);
+    yield* batch([siblingId, taskId]);
     expect(yield* consumed()).toBe(false);
     // A Stop closes the spawning run's delivery, which ends a wake already delivered.
     yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json,
@@ -3491,7 +3524,10 @@ it.effect("binds explicit reads and inline wakes to the saved child's published 
       VALUES ('wake',${parent},${reader},'user',0,${first},${first},${JSON.stringify({
         createdBy: "agent",
         creationSource: "server",
-        text: `Delegated task ${task} [completed]:\n${result}`,
+        text: Orchestrator.delegatedCompletionWakeDetail(
+          [task],
+          [{ id: task, childThreadId: child.id, title: null, status: "completed", result }],
+        ),
         delegatedCompletion: { parentRunId: "spawner", taskIds: [task] },
       })})`;
     expect(yield* consumed(continuation)).toBe(false);
@@ -3719,7 +3755,14 @@ it.effect("requires the native delegate response for the exact approved child ru
   ),
 );
 
-it.effect.each(["private delegate", "background command", "foreign background command"] as const)(
+const resultConsumerCheckouts = [
+  "private delegate",
+  "delegate via wake",
+  "parent via wake",
+  "background command",
+  "foreign background command",
+] as const;
+it.effect.each(resultConsumerCheckouts)(
   "requires a completed result consumer to release the %s checkout",
   (kind) =>
     runCleanupTest(
@@ -3737,9 +3780,14 @@ it.effect.each(["private delegate", "background command", "foreign background co
               ${DateTime.formatIso(at(0))}, ${DateTime.formatIso(at(0))})`;
         }
         fixture.disable();
-        const child = kind === "private delegate";
+        const child = kind === "private delegate" || kind === "delegate via wake";
         const foreign = kind === "foreign background command";
         const ownerId = ThreadId.make("thread-1");
+        const childThreadId = child
+          ? ownerId
+          : kind === "parent via wake"
+            ? ThreadId.make("delegate")
+            : null;
         const parentId = child
           ? ThreadId.make("parent")
           : foreign
@@ -3803,14 +3851,14 @@ it.effect.each(["private delegate", "background command", "foreign background co
             ('failed-reader', ${parentId}, 2, 'test', 'failed', ${reportedAt}, ${failedAt}, '{"userMessageId":"wake"}'),
             (${laterRun}, ${parentId}, 3, 'test', 'completed', ${failedAt}, ${laterAt}, '{"userMessageId":"unrelated"}'),
             ('foreign-reader', 'another-parent', 1, 'test', 'completed', ${failedAt}, ${laterAt}, '{}')`;
-        if (child) {
+        if (childThreadId !== null) {
           yield* sql`INSERT INTO orchestration_v2_projection_runs
             (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-            VALUES (${childRun}, ${ownerId}, 1, 'test', 'completed', ${reportedAt}, ${reportedAt},
+            VALUES (${childRun}, ${childThreadId}, 1, 'test', 'completed', ${reportedAt}, ${reportedAt},
               ${JSON.stringify({ delegatedTaskId: taskId })})`;
           yield* sql`INSERT INTO orchestration_v2_projection_context_transfers
             (context_transfer_id, source_thread_id, target_thread_id, target_run_id, type, status, updated_at, payload_json)
-            VALUES ('transfer', ${ownerId}, ${parentId}, 'spawner', 'subagent_result', 'consumed', ${reportedAt},
+            VALUES ('transfer', ${childThreadId}, ${parentId}, 'spawner', 'subagent_result', 'consumed', ${reportedAt},
               ${JSON.stringify({ sourcePoint: { runId: childRun } })})`;
         } else {
           if (foreign) {
@@ -3823,13 +3871,25 @@ it.effect.each(["private delegate", "background command", "foreign background co
         yield* sql`INSERT INTO orchestration_v2_projection_subagents
           (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin, status,
            completed_at, updated_at, payload_json, completion_delivery_state)
-          VALUES (${taskId}, ${parentId}, 'spawner', 'root', 'test', ${child ? ownerId : null},
+          VALUES (${taskId}, ${parentId}, 'spawner', 'root', 'test', ${childThreadId},
             'app_owned', 'completed', ${reportedAt}, ${foreign ? checkoutBorn : reportedAt},
-            ${JSON.stringify({ result, ...(child ? {} : { command }), completionDelivery: { state: "delivered", observedByRunId: null } })}, 'delivered')`;
+            ${JSON.stringify({ result, ...(childThreadId === null ? { command } : {}), completionDelivery: { state: "delivered", observedByRunId: null } })}, 'delivered')`;
         const wake = {
           createdBy: "agent",
           creationSource: "server",
-          text: `${child ? "Delegated task" : "Command"} ${taskId} [completed]:\n${result}`,
+          text: Orchestrator.delegatedCompletionWakeDetail(
+            [taskId],
+            [
+              {
+                id: taskId,
+                childThreadId,
+                title: null,
+                status: "completed",
+                result,
+                command: childThreadId === null ? command : null,
+              },
+            ],
+          ),
           delegatedCompletion: { parentRunId: "spawner", generation: 1, taskIds: [taskId] },
         };
         yield* sql`INSERT INTO orchestration_v2_projection_messages
@@ -3859,7 +3919,7 @@ it.effect.each(["private delegate", "background command", "foreign background co
             expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
           });
         const recordDelivery = (
-          state: "acknowledged" | "disposed",
+          state: "acknowledged" | "disposed" | "delivered",
           observedByRunId: string | null,
         ) => sql`
           UPDATE orchestration_v2_projection_subagents
@@ -3898,7 +3958,7 @@ it.effect.each(["private delegate", "background command", "foreign background co
         yield* expectKept("disposed result read by a parent run that is still running");
         yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ${laterAt} WHERE run_id = ${laterRun}`;
         yield* sql`UPDATE orchestration_v2_projection_runs SET thread_id = ${parentId} WHERE run_id = 'spawner'`;
-        if (!child) {
+        if (childThreadId === null) {
           yield* sql`UPDATE command_runs SET run_id = 'wrong-spawner' WHERE task_id = ${taskId}`;
           yield* expectKept("command belongs to a different run than its projected task");
           yield* sql`UPDATE command_runs SET run_id = 'spawner' WHERE task_id = ${taskId}`;
@@ -3918,6 +3978,10 @@ it.effect.each(["private delegate", "background command", "foreign background co
             VALUES ('node:delegated-task:earlier-checkout', ${parentId}, 'earlier-spawner', 'root', 'test',
               NULL, 'app_owned', 'completed', ${reportedAt}, ${reportedAt},
               ${JSON.stringify({ result, command, completionDelivery: { state: "delivered", observedByRunId: null } })}, 'delivered')`;
+        }
+        if (kind === "delegate via wake" || kind === "parent via wake") {
+          yield* recordDelivery("delivered", null);
+          yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'failed-reader'`;
         }
         const entry = (yield* fixture.service.runNow.pipe(spans.trace)).entries.find(
           (row) => row.threadId === ownerId,

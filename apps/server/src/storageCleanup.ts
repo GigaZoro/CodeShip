@@ -426,6 +426,21 @@ export class StorageCleanup extends Context.Service<
 const RESULT_CHECK_PAGE_SIZE = 128;
 const decodeStoredTaskResult = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.String));
 
+// Even optional label fields affect the byte budget for every later result in the same wake.
+type WakeMember = Required<
+  Parameters<typeof Orchestrator.delegatedCompletionWakeDetail>[1][number]
+>;
+const wakeMemberColumns = Object.entries({
+  id: "t.subagent_id",
+  status: "t.status",
+  childThreadId: "t.child_thread_id",
+  title: "json_extract(t.payload_json, '$.title')",
+  result: "json_extract(t.payload_json, '$.result')",
+  command: "json_extract(t.payload_json, '$.command')",
+} satisfies Record<keyof WakeMember, string>)
+  .map(([name, expression]) => `${expression} AS ${name}`)
+  .join(", ");
+
 interface TaskResultCandidate {
   readonly id: string;
   readonly threadId: OrchestrationV2ThreadShell["id"];
@@ -576,15 +591,8 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
       )
         continue;
       // A batched wake can contain the whole result for one task and only a read instruction for another.
-      const members = yield* sql<{
-        id: string;
-        status: string;
-        title: string | null;
-        result: string | null;
-        command: string | null;
-      }>`
-          SELECT t.subagent_id AS id, t.status, json_extract(t.payload_json, '$.title') AS title,
-            json_extract(t.payload_json, '$.result') AS result, json_extract(t.payload_json, '$.command') AS command
+      const members = yield* sql<WakeMember>`
+          SELECT ${sql.literal(wakeMemberColumns)}
           FROM json_each(${wake.taskIds}) member
           JOIN orchestration_v2_projection_subagents t ON t.subagent_id = member.value
           WHERE t.thread_id = ${task.threadId} AND t.run_id = ${task.spawningRun}
@@ -598,7 +606,8 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
         inline,
       );
       if (text === wake.text && inline.has(task.id)) return true;
-      // Migration 091 compacted structured IDs but left the original notification text intact.
+      // Older servers omitted child labels. Migration 091 could also compact the structured
+      // ID without changing the displayed ID. Replay that format only for one primary wake.
       const member = members[0];
       if (
         !wake.primaryInput ||
@@ -610,11 +619,11 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
         continue;
       if (wake.text === null) continue;
       const displayedId = /^(?:Delegated task|Command) (node:\S+) /.exec(wake.text)?.[1];
-      if (!displayedId || displayedId === task.id || compactLegacyId(displayedId) !== task.id)
-        continue;
+      if (!displayedId || compactLegacyId(displayedId) !== task.id) continue;
+      inline.clear();
       const originalText = Orchestrator.delegatedCompletionWakeDetail(
         [displayedId],
-        [{ ...member, id: displayedId }],
+        [{ ...member, id: displayedId, childThreadId: null }],
         inline,
       );
       if (originalText === wake.text && inline.has(displayedId)) return true;
