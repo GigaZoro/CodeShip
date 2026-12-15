@@ -13,7 +13,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpBody from "effect/http/HttpBody";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -105,6 +107,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     const relayError = yield* Ref.make<
       { status: number; body: string; contentType?: string } | undefined
     >(undefined);
+    const relayIdleLimit = yield* Ref.make<Duration.Duration | undefined>(undefined);
     const unanswered = yield* Queue.unbounded<void>();
     const wake = yield* Deferred.make<void>();
     const contacts = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
@@ -153,7 +156,27 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
           if (authorization !== undefined) {
             yield* Ref.update(bearers, (seen) => [...seen, authorization]);
           }
-          return yield* httpEffect;
+          const idleLimit = yield* Ref.get(relayIdleLimit);
+          if (idleLimit === undefined) return yield* httpEffect;
+          return yield* httpEffect.pipe(
+            Effect.timeoutOrElse({
+              duration: idleLimit,
+              orElse: () =>
+                Effect.succeed(HttpServerResponse.text("error code: 524", { status: 524 })),
+            }),
+            Effect.map((response) =>
+              response.body._tag === "Stream"
+                ? HttpServerResponse.setBody(
+                    response,
+                    HttpBody.stream(
+                      Stream.timeout(response.body.stream, idleLimit),
+                      response.body.contentType,
+                      response.body.contentLength,
+                    ),
+                  )
+                : response,
+            ),
+          );
         }),
       { global: true },
     );
@@ -228,6 +251,11 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       /** While set, its descriptor never answers, as a machine that is asleep. */
       asleep,
       relayError,
+      /**
+       * While set, it answers as T3 Connect's edge does: 524 to a request with no response
+       * within this long, and a body cut off once it sends nothing for this long.
+       */
+      relayIdleLimit,
       /** One entry per descriptor request it left unanswered while asleep. */
       unanswered,
       /** The sessions linking created there, which its Connections lists. */

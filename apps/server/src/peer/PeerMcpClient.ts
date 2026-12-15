@@ -56,9 +56,9 @@ export const READ_ONLY_PEER_LIMITS: PeerCallLimits = {
 export const PEER_READ_TIMEOUT = Duration.seconds(20);
 
 /**
- * A peer's `/mcp` holds a wait open for its whole timeout without sending
- * anything, and T3 Connect's edge drops a request idle for about 100 s, so a
- * forwarded wait goes out in pieces no longer than this.
+ * A peer whose version sends no progress holds a wait open for its whole
+ * timeout without sending anything, and T3 Connect's edge drops a request idle
+ * for about 100 s, so a forwarded wait goes out in pieces no longer than this.
  */
 export const FORWARDED_WAIT_CHUNK_MS = 50_000;
 /**
@@ -387,6 +387,8 @@ const make = Effect.gen(function* () {
   // One MCP session per peer and address, reused across calls. The peer keeps
   // sessions in memory, so a restart there answers 404 and we start a new one.
   const sessions = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+  // The peer sends progress while a call runs, so a long one keeps T3 Connect's edge from dropping it.
+  let lastProgressToken = 0;
   // Each peer's tool input schemas, as listed in one session of one version.
   const inputSchemas = yield* Ref.make<
     ReadonlyMap<
@@ -839,7 +841,11 @@ const make = Effect.gen(function* () {
           jsonrpc: "2.0",
           id: JSON_RPC_REQUEST_ID,
           method: "tools/call",
-          params: { name: input.tool, arguments: toolArguments },
+          params: {
+            name: input.tool,
+            arguments: toolArguments,
+            _meta: { progressToken: ++lastProgressToken },
+          },
         },
       })),
       "unknown",

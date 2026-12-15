@@ -18,6 +18,7 @@ import { McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 import packageJson from "../../package.json" with { type: "json" };
+import { EVENT_STREAM_HEARTBEAT_INTERVAL } from "../eventStreamResponse.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
@@ -387,6 +388,51 @@ it.effect("times out a peer that accepts a request and records the transport fai
       expect(Option.getOrThrow(yield* links.get(box.environmentId)).lastError).toBe(
         "The linked environment stopped answering.",
       );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("finishes a call that runs past the relay's idle limit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const handlers = McpToolAccess.toLayer(toolkit, {
+        refuse: McpToolAccess.reads(() => Effect.fail(refusal)),
+        probe: McpToolAccess.reads(() => Effect.succeed({ modes: "probe" })),
+        hold: McpToolAccess.reads(() =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as({ modes: "held" }),
+          ),
+        ),
+      });
+      const box = descriptorOf("environment-box", "Box");
+      const b = yield* servePeer(box, McpHttpServer.toolkitRegistration(toolkit, handlers));
+      const context = yield* Layer.build(
+        layerLinkingEnvironment(descriptorOf("environment-a", "A")),
+      );
+      const links = Context.get(context, PeerLinks.PeerLinks);
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      yield* linkTo(links, b);
+      yield* Ref.set(b.relayIdleLimit, Duration.seconds(100));
+      const held = yield* client
+        .call({
+          environmentId: box.environmentId,
+          tool: "hold",
+          arguments: {},
+          limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+          success: Result,
+          deadline: Duration.minutes(5),
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(entered);
+      // Three minutes of work: past the relay's idle limit, inside the call's own budget.
+      for (let beat = 0; beat < 9; beat++) {
+        yield* TestClock.adjust(EVENT_STREAM_HEARTBEAT_INTERVAL);
+      }
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(held)).toEqual({ modes: "held" });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

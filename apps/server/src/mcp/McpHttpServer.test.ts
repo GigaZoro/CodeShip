@@ -26,8 +26,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpBody, HttpClient, HttpClientRequest, HttpRouter, HttpServer } from "effect/http";
@@ -60,6 +62,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { EVENT_STREAM_HEARTBEAT_INTERVAL } from "../eventStreamResponse.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolCatalog from "./McpToolCatalog.ts";
@@ -1411,6 +1414,133 @@ it.effect(
         NodeHttpServer.layerTest.pipe(Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer)),
       ),
     ),
+);
+
+it.effect("sends progress through a long tool call to a caller that asked for it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const token = "providerTokenWithoutDots";
+      const scope: McpInvocationContext.McpInvocationScope = {
+        environmentId,
+        requestNamespace: "provider-session",
+        thread: {
+          threadId: ThreadId.make("thread-provider"),
+          providerSessionId: "provider-session",
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const SlowToolkit = Toolkit.make(
+        Tool.make("slow", {
+          description: "Answers once released.",
+          success: Schema.Struct({ done: Schema.Boolean }),
+          failure: OrchestratorMcpFailure,
+          dependencies: [
+            McpInvocationContext.McpInvocationContext,
+            ThreadManagementService.ThreadManagementService,
+          ],
+        }),
+      );
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const layerServer = McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(
+          SlowToolkit,
+          McpToolAccess.toLayer(SlowToolkit, {
+            slow: McpToolAccess.reads(() =>
+              Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as({ done: true }),
+              ),
+            ),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (presented) =>
+              Effect.succeed(
+                presented === token
+                  ? (scope as McpInvocationContext.McpThreadInvocationScope)
+                  : undefined,
+              ),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(layerServer, {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(Layer.build);
+      const httpClient = (yield* HttpClient.HttpClient).pipe(
+        HttpClient.mapRequest(HttpClientRequest.bearerToken(token)),
+      );
+      const call = (progressToken?: string) =>
+        httpClient.post("/mcp", {
+          headers: {
+            accept: "application/json, text/event-stream",
+            "mcp-method": "tools/call",
+            "mcp-name": "slow",
+            "mcp-protocol-version": "2026-07-28",
+          },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: {
+                name: "slow",
+                arguments: {},
+                _meta: {
+                  ...(progressToken === undefined ? {} : { progressToken }),
+                  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                  "io.modelcontextprotocol/clientCapabilities": {},
+                  "io.modelcontextprotocol/clientInfo": { name: "mcp-test", version: "1.0.0" },
+                },
+              },
+            }),
+            "application/json",
+          ),
+        });
+
+      const pending = yield* call("call-1").pipe(Effect.forkScoped);
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust(EVENT_STREAM_HEARTBEAT_INTERVAL);
+      const response = yield* Fiber.join(pending);
+      expect(response.status).toBe(200);
+      expect(response.headers["content-type"]).toContain("text/event-stream");
+      // A proxy that buffers or recompresses the stream would hold the heartbeat back.
+      expect(response.headers["cache-control"]).toContain("no-transform");
+      const events = yield* Queue.unbounded<unknown>();
+      yield* response.stream.pipe(
+        Stream.decodeText,
+        Stream.splitLines,
+        Stream.filter((line) => line.startsWith("data: ")),
+        Stream.runForEach((line) => Queue.offer(events, JSON.parse(line.slice("data: ".length)))),
+        Effect.forkScoped,
+      );
+      expect(yield* Queue.take(events)).toMatchObject({
+        method: "notifications/progress",
+        params: { progressToken: "call-1", progress: 1 },
+      });
+      yield* TestClock.adjust(EVENT_STREAM_HEARTBEAT_INTERVAL);
+      expect(yield* Queue.take(events)).toMatchObject({
+        method: "notifications/progress",
+        params: { progressToken: "call-1", progress: 2 },
+      });
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Queue.take(events)).toMatchObject({
+        id: 1,
+        result: { structuredContent: { done: true } },
+      });
+    }),
+  ).pipe(
+    Effect.provide(
+      NodeHttpServer.layerTest.pipe(Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer)),
+    ),
+  ),
 );
 
 it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize fallback", () =>

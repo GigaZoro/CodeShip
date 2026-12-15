@@ -5,7 +5,13 @@ import * as Stream from "effect/Stream";
 import { HttpServerResponse } from "effect/http";
 
 // Cloudflare closes idle streams after about 100 seconds.
-const HEARTBEAT_INTERVAL = Duration.seconds(20);
+export const EVENT_STREAM_HEARTBEAT_INTERVAL = Duration.seconds(20);
+
+// no-transform keeps the compression middleware and proxies from buffering the stream.
+export const EVENT_STREAM_HEADERS = {
+  "cache-control": "no-store, no-transform",
+  "x-accel-buffering": "no",
+} as const;
 
 /** Server-sent events with a heartbeat, never cached or buffered on the way. */
 export const eventStreamResponse = <A>(
@@ -24,13 +30,14 @@ export const eventStreamResponse = <A>(
     ),
     Stream.flattenIterable,
   );
-  const heartbeat = Stream.tick(HEARTBEAT_INTERVAL).pipe(Stream.map(() => ": ping\n\n"));
+  const heartbeat = Stream.tick(EVENT_STREAM_HEARTBEAT_INTERVAL).pipe(
+    Stream.map(() => ": ping\n\n"),
+  );
   return HttpServerResponse.stream(
     data.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }), Stream.encodeText),
     {
       contentType: "text/event-stream",
-      // no-transform keeps the compression middleware from buffering the stream.
-      headers: { "cache-control": "no-store, no-transform", "x-accel-buffering": "no" },
+      headers: EVENT_STREAM_HEADERS,
     },
   );
 };

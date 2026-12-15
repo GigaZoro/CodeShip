@@ -41,6 +41,12 @@ side lists and revokes it in Machines & access like any other session, and owns 
   [`TaskFolders`](../../apps/server/src/workspace/TaskFolders.ts) at every run.
 - **Namespace idempotency keys.** All callers on the linking side share one session on the receiving
   side, so idempotency keys must be hashed with the caller's namespace before forwarding.
+- **Long calls send progress so the relay keeps them.** T3 Connect's edge drops a request that sends
+  nothing for about 100 seconds. The linking side asks for progress on every forwarded call, and the
+  receiving `/mcp` streams progress notifications well inside that limit while the tool runs
+  ([`McpHttpServer.ts`](../../apps/server/src/mcp/McpHttpServer.ts)), so a call is bounded only by
+  its own deadline. A peer on an older version sends none, so forwarded waits still go out in
+  pieces shorter than the drop.
 - **Clients read linked threads as standard thread streams.**
   [`PeerThreadRelay`](../../apps/server/src/peer/PeerThreadRelay.ts) proxies the same stream format
   read-only so there is no second transcript schema to maintain.

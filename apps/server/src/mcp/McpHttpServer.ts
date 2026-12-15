@@ -34,6 +34,7 @@ import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { EVENT_STREAM_HEADERS, EVENT_STREAM_HEARTBEAT_INTERVAL } from "../eventStreamResponse.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
@@ -193,6 +194,9 @@ type McpAuthMiddleware = (
 const normalizeMcpHttpResponse = (
   response: HttpServerResponse.HttpServerResponse,
 ): HttpServerResponse.HttpServerResponse => {
+  if (response.body._tag === "Stream") {
+    return HttpServerResponse.setHeaders(response, EVENT_STREAM_HEADERS);
+  }
   const bodyIsEmpty =
     response.body._tag === "Empty" ||
     (response.body._tag === "Uint8Array" && response.body.contentLength === 0) ||
@@ -1530,6 +1534,52 @@ const withActiveCallLeases = Effect.fn("McpHttpServer.withActiveCallLeases")(fun
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, leasingServer));
 });
 
+/**
+ * T3 Connect's edge drops a request that sends nothing for about 100 s. A caller that sends a
+ * progress token gets a progress notification at each heartbeat while its call runs, which turns
+ * the answer into an event stream and keeps it sending.
+ */
+const withProgressHeartbeat = Effect.fn("McpHttpServer.withProgressHeartbeat")(function* <A, E, R>(
+  registration: Effect.Effect<A, E, R>,
+) {
+  const server = yield* McpServer.McpServer;
+  const heartbeatServer = McpServer.McpServer.of({
+    ...server,
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+      return server.addTool({
+        ...options,
+        handle: Effect.fnUntraced(function* (payload) {
+          const { requestMetadata } = yield* McpSchema.McpRequestContext;
+          const progressToken = Predicate.hasProperty(requestMetadata, "progressToken")
+            ? requestMetadata.progressToken
+            : undefined;
+          if (typeof progressToken !== "string" && typeof progressToken !== "number") {
+            return yield* options.handle(payload);
+          }
+          let progress = 0;
+          const heartbeat = Effect.sleep(EVENT_STREAM_HEARTBEAT_INTERVAL).pipe(
+            Effect.andThen(
+              Effect.suspend(() =>
+                server.notifications["notifications/progress"]({
+                  progressToken,
+                  progress: ++progress,
+                }),
+              ),
+            ),
+            Effect.forever,
+          );
+          return yield* heartbeat.pipe(
+            Effect.forkScoped({ startImmediately: true }),
+            Effect.andThen(options.handle(payload)),
+            Effect.scoped,
+          );
+        }),
+      });
+    }),
+  });
+  return yield* registration.pipe(Effect.provideService(McpServer.McpServer, heartbeatServer));
+});
+
 /** Each tool call gets a span named for its tool; arguments stay out, as they carry prompts and IDs. */
 const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, R>(
   registration: Effect.Effect<A, E, R>,
@@ -1664,14 +1714,16 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX>,
 ) =>
   Layer.effectDiscard(
-    withActiveCallLeases(
-      withToolAnalytics(
-        withToolResultCapture(
-          withToolSpans(
-            withClientInput(
-              withAdvertisedSchemas(
-                toolkit,
-                McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+    withProgressHeartbeat(
+      withActiveCallLeases(
+        withToolAnalytics(
+          withToolResultCapture(
+            withToolSpans(
+              withClientInput(
+                withAdvertisedSchemas(
+                  toolkit,
+                  McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+                ),
               ),
             ),
           ),
@@ -1693,7 +1745,9 @@ const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, 
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX>,
 ) =>
   Layer.effectDiscard(
-    withActiveCallLeases(withToolAnalytics(withToolResultCapture(withToolSpans(register)))),
+    withProgressHeartbeat(
+      withActiveCallLeases(withToolAnalytics(withToolResultCapture(withToolSpans(register)))),
+    ),
   ).pipe(Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)));
 
 export const layerHtmlToolkit = Layer.mergeAll(
