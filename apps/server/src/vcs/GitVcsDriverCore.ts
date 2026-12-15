@@ -1451,7 +1451,14 @@ export const windowsLongPathConfigEnv = (
 ): NodeJS.ProcessEnv =>
   platform === "win32" ? gitConfigEnv(env, "core.longpaths", "true", platform) : {};
 
-export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* () {
+export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* (
+  options: {
+    /** How many ref snapshots stay cached; tests lower it to reach eviction in a few Git reads. */
+    readonly listRefsSnapshotCapacity?: number;
+  } = {},
+) {
+  const listRefsSnapshotCapacity =
+    options.listRefsSnapshotCapacity ?? LIST_REFS_SNAPSHOT_CACHE_CAPACITY;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -6787,7 +6794,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const listRefsSnapshotCache = yield* Cache.makeWith(
     (cacheKey: GitRefsSnapshotCacheKey) => readGitRefsSnapshot(cacheKey.gitCommonDir),
     {
-      capacity: LIST_REFS_SNAPSHOT_CACHE_CAPACITY,
+      capacity: listRefsSnapshotCapacity,
       timeToLive: (exit) => (Exit.isSuccess(exit) ? LIST_REFS_SNAPSHOT_CACHE_TTL : Duration.zero),
     },
   );
@@ -6817,7 +6824,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ),
       ),
     {
-      capacity: LIST_REFS_SNAPSHOT_CACHE_CAPACITY,
+      capacity: listRefsSnapshotCapacity,
       timeToLive: (exit) =>
         Exit.isSuccess(exit) ? LIST_REFS_REFRESH_COALESCE_TTL : LIST_REFS_REFRESH_FAILURE_COOLDOWN,
     },

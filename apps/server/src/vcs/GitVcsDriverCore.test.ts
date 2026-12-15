@@ -3328,54 +3328,98 @@ it.effect("keeps cached branch occupancy when Git cannot rescan worktrees", () =
   ),
 );
 
+const makeRefScanCountingDriver = (listRefsSnapshotCapacity: number) =>
+  Effect.gen(function* () {
+    const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const scansByGitDir = new Map<string, number>();
+    let processStarts = 0;
+    const countingSpawner = ChildProcessSpawner.make((command) => {
+      if (ChildProcess.isStandardCommand(command)) {
+        processStarts++;
+        const args = command.args.map(String);
+        const gitDirIndex = args.indexOf("--git-dir");
+        if (gitDirIndex >= 0 && args.includes("for-each-ref") && args.includes("refs/remotes")) {
+          const key = NodeFS.realpathSync.native(args[gitDirIndex + 1] ?? "");
+          scansByGitDir.set(key, (scansByGitDir.get(key) ?? 0) + 1);
+        }
+      }
+      return delegate.spawn(command);
+    });
+    const driver = yield* makeGitVcsDriverCore({ listRefsSnapshotCapacity }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingSpawner),
+    );
+    const makeRepo = Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd).pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, driver));
+      return cwd;
+    });
+    return {
+      driver,
+      makeRepo,
+      refScans: (cwd: string) =>
+        scansByGitDir.get(NodeFS.realpathSync.native(NodePath.join(cwd, ".git"))) ?? 0,
+      processStarts: () => processStarts,
+    };
+  });
+
+const layerWithoutDriver = layerServerConfig.pipe(
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
 it.effect("superseded ref snapshots of one repository do not evict another's", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const quietRepo = yield* makeTmpDir();
-      const quietRepoRealPath = NodeFS.realpathSync.native(quietRepo);
-      const quietRepoScans = yield* Ref.make(0);
-      const countingSpawner = ChildProcessSpawner.make((command) =>
-        Effect.gen(function* () {
-          if (
-            ChildProcess.isStandardCommand(command) &&
-            command.args.includes("for-each-ref") &&
-            command.args.includes("refs/remotes") &&
-            NodeFS.realpathSync.native(String(command.options.cwd)).startsWith(quietRepoRealPath)
-          ) {
-            yield* Ref.update(quietRepoScans, (count) => count + 1);
-          }
-          return yield* delegate.spawn(command);
-        }),
-      );
-      const driver = yield* makeGitVcsDriverCore().pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingSpawner),
-      );
-      const busyRepo = yield* makeTmpDir();
-      yield* initRepoWithCommit(quietRepo).pipe(
-        Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
-      );
-      yield* initRepoWithCommit(busyRepo).pipe(
-        Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+      // Room for two snapshots: a superseded one left behind would evict the quiet repository's.
+      const { driver, makeRepo, refScans, processStarts } = yield* makeRefScanCountingDriver(2);
+      const quietRepo = yield* makeRepo;
+      const busyRepo = yield* makeRepo;
+      const listsAddedBranch = Effect.map(driver.listRefs({ cwd: busyRepo }), ({ refs }) =>
+        refs.some((ref) => ref.name === "added-outside-the-driver"),
       );
 
       yield* driver.listRefs({ cwd: quietRepo });
-      // More epochs than the snapshot cache holds.
-      for (let index = 0; index < 70; index++) {
-        yield* driver.invalidateRefs(busyRepo);
-        yield* driver.listRefs({ cwd: busyRepo });
-      }
+      yield* driver.listRefs({ cwd: busyRepo });
+      yield* git(busyRepo, ["branch", "added-outside-the-driver"]).pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+      );
+      const listedBeforeInvalidation = yield* listsAddedBranch;
+      yield* driver.invalidateRefs(busyRepo);
+      const listedAfterInvalidation = yield* listsAddedBranch;
       yield* driver.listRefs({ cwd: quietRepo });
 
-      assert.equal(yield* Ref.get(quietRepoScans), 1);
+      assert.deepEqual(
+        {
+          listedBeforeInvalidation,
+          listedAfterInvalidation,
+          quietScans: refScans(quietRepo),
+          busyScans: refScans(busyRepo),
+        },
+        {
+          listedBeforeInvalidation: false,
+          listedAfterInvalidation: true,
+          quietScans: 1,
+          busyScans: 2,
+        },
+      );
+      // Each Git start costs many times more on a loaded machine, so reaching eviction stays cheap.
+      assert.isAtMost(processStarts(), 30);
     }),
-  ).pipe(
-    Effect.provide(
-      layerServerConfig.pipe(
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      ),
-    ),
-  ),
+  ).pipe(Effect.provide(layerWithoutDriver)),
+);
+
+it.effect("a smaller ref snapshot capacity evicts the least recently listed repository", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { driver, makeRepo, refScans } = yield* makeRefScanCountingDriver(2);
+      const [first, second, third] = yield* Effect.all([makeRepo, makeRepo, makeRepo]);
+
+      for (const cwd of [first, second, third, first]) {
+        yield* driver.listRefs({ cwd });
+      }
+
+      assert.deepEqual([refScans(first), refScans(second), refScans(third)], [2, 1, 1]);
+    }),
+  ).pipe(Effect.provide(layerWithoutDriver)),
 );
 
 it.effect("lists external worktree paths even within the ref snapshot refresh window", () =>
