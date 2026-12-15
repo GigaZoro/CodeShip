@@ -6680,25 +6680,23 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
     });
 
     describe("an Antigravity account whose default is an orchestrator model", () => {
-      const orchestratorDefault = (
+      const spareId = ProviderInstanceId.make("antigravity_spare");
+      const byDefault = (slug: string, name = slug) => ({
+        slug,
+        name,
+        aliases: ["antigravity-default"],
+        isDefault: true,
+        isCustom: false,
+        capabilities: null,
+      });
+      const account = (
         instanceId: ProviderInstanceId,
         usageLimits: typeof healthyReading,
-        defaultModel = "gemini-pro-orchestrator",
+        models: ReadonlyArray<ServerProvider["models"][number]>,
       ) =>
         provider(instanceId, {
           driver: antigravity,
-          models: [
-            {
-              slug: defaultModel,
-              name: defaultModel,
-              aliases: ["antigravity-default"],
-              isDefault: true,
-              isCustom: false,
-              capabilities: null,
-            },
-            // Without thinking levels, Neon is no Auto profile, so failover falls back to the default.
-            ...listed("gemini-4-neon"),
-          ],
+          models: [...models],
           // Antigravity reads an untagged window as no meter of its models.
           usageLimits: {
             ...usageLimits,
@@ -6708,6 +6706,16 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
             })),
           },
         });
+      const orchestratorDefault = (
+        instanceId: ProviderInstanceId,
+        usageLimits: typeof healthyReading,
+        defaultModel = "gemini-pro-orchestrator",
+      ) =>
+        account(instanceId, usageLimits, [
+          byDefault(defaultModel),
+          // Without thinking levels, Neon is no Auto profile, so failover falls back to the default.
+          ...listed("gemini-4-neon"),
+        ]);
       const astraOnly = provider(codexId, {
         driver: codex,
         models: listed("gpt-6.2-astra"),
@@ -6733,10 +6741,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
 
       it.each(asked)("never moves a chat there from its own provider (%o)", (constraints) => {
         const limited = orchestratorDefault(antigravityId, limitedReading);
-        const spare = orchestratorDefault(
-          ProviderInstanceId.make("antigravity_spare"),
-          healthyReading,
-        );
+        const spare = orchestratorDefault(spareId, healthyReading);
         assert.isUndefined(moved(chat([limited, spare], "gemini-4-neon"), constraints));
       });
 
@@ -6744,6 +6749,50 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         const limited = orchestratorDefault(antigravityId, limitedReading);
         const waiting = chat([astraOnly, limited], "gpt-6.2-astra");
         assert.isNull(nextAutoFailoverRoomAt({ ...waiting, routingConstraints: constraints }));
+      });
+
+      describe("named like another account's default", () => {
+        // The limited account offers its default, Neon; the healthy one names its orchestrator Neon.
+        const neonAccount = (usageLimits: typeof healthyReading) =>
+          account(antigravityId, usageLimits, [
+            byDefault("gemini-4-neon"),
+            ...listed("gemini-exp"),
+          ]);
+        const orchestrator = "google/gemini-pro-orchestrator-neon";
+        const namedNeon = (usageLimits: typeof healthyReading) =>
+          account(spareId, usageLimits, [byDefault(orchestrator, "gemini-4-neon")]);
+        const earlierReset = {
+          ...limitedReading,
+          windows: limitedReading.windows.map((window) => ({
+            ...window,
+            resetsAt: "2026-11-03T14:00:00.000Z",
+          })),
+        };
+
+        it.each(asked)("never moves a chat to it from another provider (%o)", (constraints) => {
+          const providers = [astraOnly, neonAccount(limitedReading), namedNeon(healthyReading)];
+          assert.isUndefined(moved(chat(providers, "gpt-6.2-astra"), constraints));
+        });
+
+        it.each(asked)("never moves a chat to it from its own provider (%o)", (constraints) => {
+          const providers = [neonAccount(limitedReading), namedNeon(healthyReading)];
+          assert.isUndefined(moved(chat(providers, "gemini-exp"), constraints));
+        });
+
+        it.each(asked)("never wakes a waiting chat for its reset (%o)", (constraints) => {
+          const providers = [astraOnly, neonAccount(limitedReading), namedNeon(earlierReset)];
+          const waiting = { ...chat(providers, "gpt-6.2-astra"), routingConstraints: constraints };
+          assert.equal(nextAutoFailoverRoomAt(waiting), Date.parse(limitedUntil));
+        });
+
+        it("still runs it as a fallback the user configured", () => {
+          const providers = [astraOnly, namedNeon(healthyReading)];
+          const configured = {
+            ...chat(providers, "gpt-6.2-astra"),
+            fallbackModelSelections: [{ instanceId: spareId, model: orchestrator }],
+          };
+          assert.deepEqual(moved(configured, undefined), [spareId, orchestrator]);
+        });
       });
     });
 
