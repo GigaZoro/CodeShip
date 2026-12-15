@@ -1994,7 +1994,7 @@ it.effect("restarts the turn for an image when native steering takes text only",
   }),
 );
 
-it.effect.each(["complete", "stop-before-end"] as const)(
+it.effect.each(["complete", "stop-before-end", "deleted"] as const)(
   "starts a steer that missed the turn in its place on the saved next-turn selection: %s",
   (timing) =>
     Effect.gen(function* () {
@@ -2066,6 +2066,37 @@ it.effect.each(["complete", "stop-before-end"] as const)(
           threadDisposition: "reusable",
         });
         yield* Fiber.join(settled);
+        if (timing === "deleted") {
+          yield* orchestrator.dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make("delete"),
+            threadId,
+          });
+          // The fallback the worker sends when the deletion lands after it read the thread.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("late-fallback"),
+            threadId,
+            messageId: MessageId.make("message:steer"),
+            text: "late steer",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          const steerEffects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
+            CommandId.make("steer"),
+          );
+          assert.deepEqual(
+            steerEffects
+              .filter((effect) => effect.status !== "succeeded")
+              .map((effect) => [effect.request.type, effect.status]),
+            [],
+          );
+          assert.equal(started.length, 1);
+          return;
+        }
         yield* worker.drain();
         if (timing === "stop-before-end") {
           const queued = (yield* orchestrator.getThreadProjection(threadId)).runs
