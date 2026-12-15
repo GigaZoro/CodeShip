@@ -1,6 +1,6 @@
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import {
-  ActivityIcon,
+  BellIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   HourglassIcon,
@@ -146,7 +146,7 @@ export function NoticeActivityLog({ onBackdrop }: { onBackdrop: boolean }) {
             />
           }
         >
-          <ActivityIcon className="size-3.5" />
+          <BellIcon aria-hidden className="size-3.5" />
           {/* A shape cue as well as a colour: the dot is absent when nothing is new. */}
           <span
             aria-hidden

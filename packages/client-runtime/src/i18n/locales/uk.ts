@@ -2811,8 +2811,6 @@ const catalog: MessageCatalog = {
   "Add words, separated by commas": "Додайте слова через кому",
   "Add your feedback and check your permissions before submitting.":
     "Додайте відгук і перевірте свої дозволи перед надсиланням.",
-  "Add your own requests next to Commit & open PR, Run tests and Review changes in the thread details card and the command palette. Each sends its text to the agent as your message, in the order listed here.":
-    "Додайте власні запити поруч із «Закомітити й відкрити PR», «Запустити тести» та «Рев’ю змін» на картці деталей чату й у палітрі команд. Кожен надсилає свій текст агентові як ваше повідомлення, у наведеному тут порядку.",
   "Add your prefix to the generated branch name.":
     "Додайте свій префікс до згенерованої назви гілки.",
   Added: "Додано",
@@ -4766,8 +4764,6 @@ const catalog: MessageCatalog = {
     other: "Закрити {count} термінала?",
   },
   "Close {term}": "Закрити: {term}",
-  "Close {terminal}": "Закрити {terminal}",
-  "Close {terminal} ({shortcut})": "Закрити {terminal} ({shortcut})",
   "Close {title}": "Закрити: {title}",
   "Close #{number}": "Закрити №{number}",
   "Close a device": "Закрити пристрій",
@@ -4812,9 +4808,7 @@ const catalog: MessageCatalog = {
   "Close stash": "Закрити відкладені",
   "Close tab": "Закрити вкладку",
   "Close terminal": "Закрити термінал",
-  "Close Terminal": "Закрити термінал",
   'Close terminal "{label}"?': "Закрити термінал «{label}»?",
-  "Close Terminal ({shortcut})": "Закрити термінал ({shortcut})",
   "Close the pane": "Закрити панель",
   "Close the quote in the command.": "Закрийте лапки в команді.",
   "Close the theme editor": "Закрити редактор тем",
@@ -7497,6 +7491,10 @@ const catalog: MessageCatalog = {
   "Enabling…": "Увімкнення…",
   Encoding: "Кодування",
   "End of guide": "Кінець посібника",
+  "End session in {terminal}": "Завершити сеанс у {terminal}",
+  "End session in {terminal} ({shortcut})": "Завершити сеанс у {terminal} ({shortcut})",
+  "End terminal session": "Завершити сеанс термінала",
+  "End terminal session ({shortcut})": "Завершити сеанс термінала ({shortcut})",
   ended: "завершено",
   Ended: "Завершено",
   "Ended by {signal}": "Завершено сигналом {signal}",
@@ -14176,6 +14174,7 @@ const catalog: MessageCatalog = {
   "Review all {count}": "Переглянути всі: {count}",
   "Review and confirm your commit. Leave the message blank to auto-generate one.":
     "Перегляньте та підтвердьте коміт. Залиште повідомлення порожнім, щоб створити його автоматично.",
+  "Review and fix issues": "Перевірити й виправити вади",
   "Review changes": "Переглянути зміни",
   "Review comment": "Коментар до рев’ю",
   "Review dismissed": "Рев’ю відхилено",
@@ -14358,7 +14357,6 @@ const catalog: MessageCatalog = {
   "Run stalled": "Виконання зупинилося",
   "Run T3.CodeShip's CLI as `t3` from any terminal.":
     "Запускайте CLI T3.CodeShip як `t3` з будь-якого терміналу.",
-  "Run tests": "Запустити тести",
   "Run the selected WSL distro alongside Windows. Projects remain on their current filesystem.":
     "Запускати вибраний дистрибутив WSL поруч із Windows. Проєкти залишаються у своїй поточній файловій системі.",
   "Run the WSL backend alongside the Windows one, or stop the Windows backend and use only WSL? You can change this later from Settings.":
@@ -16654,6 +16652,7 @@ const catalog: MessageCatalog = {
   Test: "Тест",
   "Test a snapshot of the current window. If macOS asks to bypass its window picker, choose Allow. The test image is discarded.":
     "Перевірте знімок поточного вікна. Якщо macOS запропонує обійти свій засіб вибору вікна, виберіть «Дозволити». Тестове зображення буде відкинуто.",
+  "Test and fix failures": "Тестувати й виправити збої",
   "Test capture and continue": "Перевірити захоплення й продовжити",
   "Test capture requires macOS.": "Тестове захоплення потребує macOS.",
   "Test connection": "Перевірити підключення",
@@ -21040,6 +21039,8 @@ const catalog: MessageCatalog = {
     "Ваш запит містить «ultrathink». Видаліть його, щоб змінити цей параметр.",
   "Your prompt was kept in the project draft.": "Ваш запит збережено в чернетці проєкту.",
   "Your prompts": "Ваші запити",
+  "Your requests appear after the built-in actions in thread details and the command palette. Choosing one sends it to the agent as your message.":
+    "Ваші запити з’являються після вбудованих дій у подробицях чату та на палітрі команд. Вибраний запит надсилається агенту як ваше повідомлення.",
   "Your review": "Ваше рев’ю",
   "Your review requested": "Запитано ваше рев’ю",
   "Your saved settings could not be loaded.": "Не вдалося завантажити ваші збережені налаштування.",

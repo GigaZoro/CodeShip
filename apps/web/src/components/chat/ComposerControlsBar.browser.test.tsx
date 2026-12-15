@@ -324,13 +324,35 @@ it("names only a non-default mode in the run chip and changes it from the same p
   await expect.element(chip.getByText("Auto-accept edits")).toBeVisible();
 });
 
-it("always shows full access in the run chip, even when it is the default", async () => {
-  await using screen = await render(
-    <RunChip initialMode="full-access" defaultRuntimeMode="full-access" />,
-  );
-  const chip = screen.getByRole("button", { name: /Claude sonnet/ });
-  await expect.element(chip.getByText("Full access")).toBeVisible();
-});
+it.each([false, true])(
+  "keeps the model and full access readable in a narrow composer (collapsed: %s)",
+  async (collapsed) => {
+    await using screen = await render(
+      <div className="flex w-[154px]" data-slot="composer-shell">
+        <Controls
+          compatibleRuntimeMode="full-access"
+          defaultRuntimeMode="full-access"
+          composerControlsCollapsed={collapsed}
+          compatibleRuntimeModeOptions={permissionOptions}
+        />
+      </div>,
+    );
+    const chip = screen.getByRole("button", { name: /Claude sonnet/ });
+    for (const text of ["Full access", "sonnet"]) {
+      const label = chip.getByText(text, { exact: true });
+      await expect.element(label).toBeVisible();
+      const element = label.element();
+      expect(element.scrollWidth, text).toBeLessThanOrEqual(element.clientWidth);
+      const bounds = element.getBoundingClientRect();
+      const trigger = chip.element().getBoundingClientRect();
+      expect(bounds.top).toBeGreaterThanOrEqual(trigger.top);
+      expect(bounds.bottom).toBeLessThanOrEqual(trigger.bottom);
+      expect(trigger.width).toBeLessThanOrEqual(154);
+    }
+    await chip.click();
+    await expect.element(page.getByRole("radio", { name: "Full access" })).toBeVisible();
+  },
+);
 
 it("opens on the checked permission when composer.mode marked the run chip", async () => {
   await using screen = await render(

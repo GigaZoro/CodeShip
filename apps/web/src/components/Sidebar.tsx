@@ -136,6 +136,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   FolderIcon,
+  FunnelIcon,
   PencilIcon,
   PlusIcon,
   SettingsIcon,
@@ -4651,7 +4652,7 @@ export default function Sidebar({
                         <ProjectFavicon project={scopedProjectGroups[0]} className="size-4" />
                       </span>
                     ) : (
-                      <FolderIcon className="size-4" />
+                      <FunnelIcon aria-hidden className="size-4" />
                     )}
                   </ComboboxTrigger>
                   {/* Refocusing the trigger after a pointer close shows its focus ring and opens its tooltip. */}

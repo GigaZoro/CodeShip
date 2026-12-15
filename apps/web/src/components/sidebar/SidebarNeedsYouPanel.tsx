@@ -1,5 +1,10 @@
 import type { WhileAwaySummary } from "@t3tools/client-runtime/state/needs-you-triage";
-import { BellDotIcon, CircleCheckIcon, ChevronRightIcon, RotateCcwIcon } from "lucide-react";
+import {
+  ShieldQuestionMarkIcon,
+  CircleCheckIcon,
+  ChevronRightIcon,
+  RotateCcwIcon,
+} from "lucide-react";
 import { useState, type HTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
 
 import { attachTriageTree } from "../../lib/sidebarTree";
@@ -181,7 +186,7 @@ function WhileAwayStrip(props: { summary: WhileAwaySummary; onCaughtUp: () => vo
         <p className="font-medium">{t("While you were away")}</p>
         <ul className="text-muted-foreground">
           <li className="flex items-center gap-1.5">
-            <BellDotIcon aria-hidden className="size-3.5 shrink-0" />
+            <ShieldQuestionMarkIcon aria-hidden className="size-3.5 shrink-0" />
             {tn(blocked, "{count} needs you now", "{count} need you now")}
           </li>
           <li className="flex items-center gap-1.5">

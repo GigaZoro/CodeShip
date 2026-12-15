@@ -519,6 +519,28 @@ it("keeps a heading outline without skipped levels and no accessibility violatio
   expect(await axeViolations(screen.container)).toEqual([]);
 });
 
+it("keeps both Usage scopes readable and operable at 320px", async () => {
+  setup();
+  state.secondEnvironment = "scanFailure";
+  const { innerWidth, innerHeight } = window;
+  await page.viewport(320, 740);
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(innerWidth, innerHeight),
+  };
+  await using screen = await render(<Screen />);
+
+  for (const name of ["All environments", "All providers"]) {
+    const trigger = screen.getByRole("button", { name: new RegExp(name) });
+    const label = trigger.getByText(name, { exact: true });
+    await expect.element(label).toBeVisible();
+    expect(label.element().scrollWidth, name).toBeLessThanOrEqual(label.element().clientWidth);
+    await trigger.click();
+    await expect.element(page.getByRole("menuitemcheckbox", { name })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(trigger).toHaveFocus();
+  }
+});
+
 it("shows the failed environment's own error after it is unselected", async () => {
   setup();
   state.secondEnvironment = "scanFailure";

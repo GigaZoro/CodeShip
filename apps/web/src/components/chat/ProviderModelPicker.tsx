@@ -123,6 +123,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   onInstanceModelChange: (instanceId: ProviderInstanceId, model: string) => void;
   /** Shown after the model name inside the same trigger, such as the effort level. */
   triggerSuffix?: ReactNode;
+  /** Run settings can wrap independently of the model and effort. */
+  triggerContext?: ReactNode;
   /** Names the suffix for the tooltip and screen readers. */
   triggerDetail?: string | null;
   /** Composer shortcuts this trigger answers besides the picker's own. */
@@ -456,7 +458,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         }
       >
         <span
-          className={cn("flex min-w-0 flex-1 items-center", size === "xs" ? "gap-1" : "gap-1.5")}
+          className={cn(
+            "flex min-w-0 items-center",
+            props.isComposerOwned ? "max-w-full flex-initial" : "flex-1",
+            size === "xs" ? "gap-1" : "gap-1.5",
+          )}
         >
           {selectedEntries && props.triggerLabel === undefined ? (
             <span
@@ -532,6 +538,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             </Badge>
           ) : null}
         </span>
+        {props.triggerContext}
       </PopoverTrigger>
       <PopoverPopup
         {...(props.isComposerOwned ? composerFloatingLayerProps : {})}

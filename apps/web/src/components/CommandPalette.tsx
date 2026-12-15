@@ -72,7 +72,7 @@ import {
   ChevronsUpDownIcon,
   ActivityIcon,
   ArrowLeftIcon,
-  BellDotIcon,
+  ShieldQuestionMarkIcon,
   BlocksIcon,
   BugIcon,
   NotebookTextIcon,
@@ -1706,7 +1706,7 @@ function OpenCommandPaletteDialog(props: {
       searchTerms: ["needs you", "approval", "question", "failed", "inbox", "next", "attention"],
       title: t("Next thread that needs you"),
       description: nextNeedsYou.title,
-      icon: <BellDotIcon className={ITEM_ICON_CLASS} />,
+      icon: <ShieldQuestionMarkIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "thread.nextNeedsYou",
       run: async () => {
         await navigate({

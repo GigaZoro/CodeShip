@@ -2063,7 +2063,7 @@ function ScheduledTaskPlacementSelect() {
     >
       <SelectTrigger
         size="sm"
-        className="w-full sm:w-44"
+        className="w-full sm:w-auto sm:min-w-44 sm:max-w-full"
         aria-label={t("Show new scheduled tasks in")}
       >
         <SelectValue>

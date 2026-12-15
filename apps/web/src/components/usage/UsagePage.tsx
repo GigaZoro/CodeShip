@@ -504,12 +504,12 @@ export function UsagePage() {
     <>
       <WorkspaceBreadcrumb
         ariaLabel={t("Usage breadcrumb")}
-        className="flex min-h-(--workspace-topbar-height) items-center @min-[32rem]/page-header:flex-1"
+        className="flex min-h-(--workspace-topbar-height) items-center @min-[32rem]/page-header:flex-1 @max-[25rem]/page-header:[&>ol]:grid @max-[25rem]/page-header:[&>ol]:grid-cols-[auto_minmax(0,1fr)] @max-[25rem]/page-header:[&>ol]:gap-y-0 @max-[25rem]/page-header:[&>ol]:py-1"
       >
-        <WorkspaceBreadcrumbItem>
+        <WorkspaceBreadcrumbItem className="@max-[25rem]/page-header:row-span-2">
           <h1>{t("Usage")}</h1>
         </WorkspaceBreadcrumbItem>
-        <WorkspaceBreadcrumbSeparator />
+        <WorkspaceBreadcrumbSeparator className="@max-[25rem]/page-header:hidden" />
         <WorkspaceBreadcrumbItem className="min-w-10 shrink">
           <UsageEnvironmentFilter
             environments={environments}
@@ -523,7 +523,7 @@ export function UsagePage() {
             onOpenModelPrices={() => setPriceDialog({})}
           />
         </WorkspaceBreadcrumbItem>
-        <WorkspaceBreadcrumbSeparator />
+        <WorkspaceBreadcrumbSeparator className="@max-[25rem]/page-header:hidden" />
         <WorkspaceBreadcrumbItem current className="min-w-10">
           <UsageProviderFilter
             hiddenProviders={hiddenProviders}
@@ -1343,7 +1343,10 @@ export function UsageEnvironmentFilter({
 
   return (
     <Menu>
-      <MenuTrigger render={<InlineButton />} className="group/usage-environment min-w-0 max-w-full">
+      <MenuTrigger
+        render={<InlineButton />}
+        className="group/usage-environment min-w-0 max-w-full @max-[25rem]/page-header:min-h-7 @max-[25rem]/page-header:pointer-coarse:min-h-11"
+      >
         <WorkspaceBreadcrumbText>{label}</WorkspaceBreadcrumbText>
         <span className="flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
           {showUsageStatus && hasIssue ? (
@@ -1466,7 +1469,10 @@ function UsageProviderFilter({
 
   return (
     <Menu>
-      <MenuTrigger render={<InlineButton />} className="group/usage-provider min-w-0 max-w-full">
+      <MenuTrigger
+        render={<InlineButton />}
+        className="group/usage-provider min-w-0 max-w-full @max-[25rem]/page-header:min-h-7 @max-[25rem]/page-header:pointer-coarse:min-h-11"
+      >
         <span className="min-w-0 truncate">{label}</span>
         <ChevronDownIcon
           className="size-3.5 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover/usage-provider:opacity-100 group-focus-visible/usage-provider:opacity-100 group-data-popup-open/usage-provider:opacity-100"
