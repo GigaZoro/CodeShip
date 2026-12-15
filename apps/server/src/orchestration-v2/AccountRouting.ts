@@ -54,6 +54,7 @@ import {
 import {
   canAccountRun,
   isAccountReady,
+  isMetaOrchestratorModel,
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
   quotaAwareAutoModelTier,
@@ -990,8 +991,9 @@ export function nextAccountRoomAt(
 
 /**
  * The models a cross-provider failover tries on `driver`: its built-in Auto profiles ranked across
- * its accounts in the saved order, else the provider's default model. A task that asked for a tier
- * or a floor also tries the catalog's other models, nearest tier first and none below the floor.
+ * its accounts in the saved order, else what each account runs for the provider's default model,
+ * never an orchestrator. A task that asked for a tier or a floor also tries the catalog's other
+ * models, nearest tier first and none below the floor.
  */
 function driverFailoverModels(
   settings: AccountRoutingContext["settings"],
@@ -1030,8 +1032,16 @@ function driverFailoverModels(
   if (candidates.length > 0) return candidates.sort((a, b) => a.tierDistance - b.tierDistance);
   const fallback = DEFAULT_MODEL_BY_PROVIDER[driver];
   if (fallback === undefined) return [];
-  const tierDistance = quotaAwareAutoTierDistance({ slug: fallback }, constraints);
-  return tierDistance === null ? [] : [{ model: fallback, tierDistance }];
+  // The default can be an alias (`antigravity-default`): rank the model each account runs for it.
+  for (const { account } of profileLists) {
+    const slug = resolveSelectableModel(driver, fallback, account.models);
+    const model = account.models.find((entry) => entry.slug === slug);
+    if (model === undefined || seen.has(model.slug) || isMetaOrchestratorModel(model)) continue;
+    seen.add(model.slug);
+    const tierDistance = quotaAwareAutoTierDistance(model, constraints);
+    if (tierDistance !== null) candidates.push({ model: model.slug, tierDistance });
+  }
+  return candidates.sort((a, b) => a.tierDistance - b.tierDistance);
 }
 
 export interface AccountRouteInput extends AccountRoutingContext, McpSignIns {

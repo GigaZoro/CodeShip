@@ -6679,6 +6679,74 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       assert.isNull(wakeAt(deep));
     });
 
+    describe("an Antigravity account whose default is an orchestrator model", () => {
+      const orchestratorDefault = (
+        instanceId: ProviderInstanceId,
+        usageLimits: typeof healthyReading,
+        defaultModel = "gemini-pro-orchestrator",
+      ) =>
+        provider(instanceId, {
+          driver: antigravity,
+          models: [
+            {
+              slug: defaultModel,
+              name: defaultModel,
+              aliases: ["antigravity-default"],
+              isDefault: true,
+              isCustom: false,
+              capabilities: null,
+            },
+            // Without thinking levels, Neon is no Auto profile, so failover falls back to the default.
+            ...listed("gemini-4-neon"),
+          ],
+          // Antigravity reads an untagged window as no meter of its models.
+          usageLimits: {
+            ...usageLimits,
+            windows: usageLimits.windows.map((window) => ({
+              ...window,
+              scope: "account" as const,
+            })),
+          },
+        });
+      const astraOnly = provider(codexId, {
+        driver: codex,
+        models: listed("gpt-6.2-astra"),
+        usageLimits: limitedReading,
+      });
+      const asked: ReadonlyArray<AutoRoutingConstraints | undefined> = [
+        undefined,
+        { capabilityTier: "deep" },
+      ];
+
+      it.each(asked)("never moves a chat there from another provider (%o)", (constraints) => {
+        const healthy = orchestratorDefault(antigravityId, healthyReading);
+        assert.isUndefined(moved(chat([astraOnly, healthy], "gpt-6.2-astra"), constraints));
+      });
+
+      it("still moves a chat to a single-agent default", () => {
+        const carbon = orchestratorDefault(antigravityId, healthyReading, "gemini-4-carbon");
+        assert.deepEqual(moved(chat([astraOnly, carbon], "gpt-6.2-astra"), undefined), [
+          antigravityId,
+          "gemini-4-carbon",
+        ]);
+      });
+
+      it.each(asked)("never moves a chat there from its own provider (%o)", (constraints) => {
+        const limited = orchestratorDefault(antigravityId, limitedReading);
+        const spare = orchestratorDefault(
+          ProviderInstanceId.make("antigravity_spare"),
+          healthyReading,
+        );
+        assert.isUndefined(moved(chat([limited, spare], "gemini-4-neon"), constraints));
+      });
+
+      it.each(asked)("never wakes a waiting chat for it (%o)", (constraints) => {
+        const limited = orchestratorDefault(antigravityId, limitedReading);
+        const waiting = chat([astraOnly, limited], "gpt-6.2-astra");
+        assert.isNull(nextAutoFailoverRoomAt({ ...waiting, routingConstraints: constraints }));
+      });
+    });
+
     it.effect("reads the tier its task asked for before a queued or later turn moves", () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(nowMs);
