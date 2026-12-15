@@ -568,7 +568,10 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
           json_extract(m.payload_json, '$.delegatedCompletion.taskIds') AS taskIds,
           json_array_length(m.payload_json, '$.delegatedCompletion.taskIds') AS taskCount,
           consumer.status, (json_extract(consumer.payload_json, '$.userMessageId') = m.message_id) AS primaryInput,
-          (${childRunId} IS NULL OR m.created_at >= ${task.completedAt}) AS afterPublication
+          (${childRunId} IS NULL OR m.created_at >= ${task.completedAt}
+            -- A result that completes while the wake run is queued is appended to its wake.
+            OR (m.updated_at >= ${task.completedAt}
+              AND json_extract(consumer.payload_json, '$.startedAt') >= m.updated_at)) AS afterPublication
         FROM orchestration_v2_projection_messages m
         JOIN orchestration_v2_projection_runs consumer ON consumer.run_id = m.run_id
         WHERE m.thread_id = ${task.threadId} AND m.role = 'user'
@@ -600,14 +603,23 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
         `.pipe(NodeSqliteClient.readOnly);
       if (members.length !== wake.taskCount) continue;
       const inline = new Set<string>();
-      const text = Orchestrator.delegatedCompletionWakeDetail(
-        members.map((member) => member.id),
-        members,
-        inline,
-      );
-      if (text === wake.text && inline.has(task.id)) return true;
-      // Older servers omitted child labels. Migration 091 could also compact the structured
-      // ID without changing the displayed ID. Replay that format only for one primary wake.
+      const replays = (rows: ReadonlyArray<WakeMember>) => {
+        inline.clear();
+        const text = Orchestrator.delegatedCompletionWakeDetail(
+          rows.map((row) => row.id),
+          rows,
+          inline,
+        );
+        return text === wake.text && inline.has(task.id);
+      };
+      if (replays(members)) return true;
+      // Servers before child thread labels sent the same batch without them.
+      if (
+        members.some((member) => member.childThreadId !== null) &&
+        replays(members.map((member) => ({ ...member, childThreadId: null })))
+      )
+        return true;
+      // Migration 091 compacted structured IDs but left the original notification text intact.
       const member = members[0];
       if (
         !wake.primaryInput ||
@@ -619,7 +631,8 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
         continue;
       if (wake.text === null) continue;
       const displayedId = /^(?:Delegated task|Command) (node:\S+) /.exec(wake.text)?.[1];
-      if (!displayedId || compactLegacyId(displayedId) !== task.id) continue;
+      if (!displayedId || displayedId === task.id || compactLegacyId(displayedId) !== task.id)
+        continue;
       inline.clear();
       const originalText = Orchestrator.delegatedCompletionWakeDetail(
         [displayedId],

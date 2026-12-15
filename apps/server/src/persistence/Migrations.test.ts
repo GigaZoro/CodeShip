@@ -761,6 +761,20 @@ it.effect("runs the sync's own fork migrations that main's released history neve
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect("keeps the side chat purge trigger through upstream migrations that run after it", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Upstream ended at 119 when fork 93 put this trigger on its outbox. An upgraded
+    // install runs later upstream migrations after it, and a table rebuild drops the trigger.
+    yield* runMigrations({ toMigrationInclusive: 119, toCodeShipMigrationInclusive: 93 });
+    yield* runMigrations();
+    const triggers = yield* sql<{ readonly tbl_name: string }>`
+      SELECT tbl_name FROM sqlite_master
+      WHERE type = 'trigger' AND name = 'worktree_unused_side_chat_purged'`;
+    assert.deepEqual(triggers, [{ tbl_name: "orchestration_v2_effect_outbox" }]);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect("refuses to start when a fork ledger id names another migration", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
