@@ -125,6 +125,7 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
+import { NetworkProbe } from "./NetworkProbe.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
@@ -6411,7 +6412,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
                 Layer.succeed(ProjectionStore.ProjectionStoreV2, projections),
                 Layer.succeed(
-                  NetworkRecoveryWorker.NetworkProbe,
+                  NetworkProbe,
                   Effect.sync(() => online),
                 ),
                 Layer.mock(ThreadLaunchService.ThreadLaunchService)({

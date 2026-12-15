@@ -71,6 +71,29 @@ export class AcpCatalogUnavailableError extends Schema.TaggedError<AcpCatalogUna
   }
 }
 
+/** Stored on `failure.detail` when Auto could not check its account because this machine was offline. */
+const AUTO_ACCOUNT_CHECK_OFFLINE_FAILURE_DETAIL = "AutoAccountCheckOfflineError";
+
+/**
+ * Raised before any prompt is sent when Auto cannot observe the account it chose and this machine
+ * cannot reach the internet. It says nothing about the account: every other account fails the
+ * same check, so it is a lost connection that network recovery retries, not a refusal.
+ */
+export class AutoAccountCheckOfflineError extends Schema.TaggedError<AutoAccountCheckOfflineError>()(
+  "AutoAccountCheckOfflineError",
+  { instanceId: Schema.String },
+) {
+  // Worded as a lost connection, so text-only readers (providerErrorClass, Chat Doctor) agree.
+  override get message(): string {
+    return "Auto could not check the provider account because the network is unreachable from this machine, so the prompt was not sent. Retry once the network is back.";
+  }
+}
+
+/** Whether the failure an error becomes is Auto's account check failing offline. */
+export function isAutoAccountCheckOffline(cause: unknown): boolean {
+  return curatedCauseMessages(cause).failure?.detail === AUTO_ACCOUNT_CHECK_OFFLINE_FAILURE_DETAIL;
+}
+
 /**
  * Raised before any prompt is sent when a provider does not expose, rejects, or fails to apply
  * a binding option selection (such as an explicitly requested effort level like `xhigh`).
@@ -317,6 +340,16 @@ function curatedCauseMessages(cause: unknown): {
             code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
             retryable: true,
             detail: ACP_CATALOG_UNAVAILABLE_FAILURE_DETAIL,
+          });
+          return { known: failure.message, category: categoryMessage(), failure };
+        }
+        case "AutoAccountCheckOfflineError": {
+          const failure = makeProviderFailure({
+            message: stringField(cause, "message"),
+            class: "transport_error",
+            code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+            retryable: true,
+            detail: AUTO_ACCOUNT_CHECK_OFFLINE_FAILURE_DETAIL,
           });
           return { known: failure.message, category: categoryMessage(), failure };
         }

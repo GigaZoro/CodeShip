@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ProviderWorkflowParticipation } from "@t3tools/contracts/providerWorkflow";
+import { AutoAccountCheckOfflineError } from "@t3tools/provider-core/server/failure";
 import type { IdAllocatorV2 } from "@t3tools/provider-core/server/IdAllocator";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Schema from "effect/Schema";
@@ -36,6 +37,7 @@ import {
 } from "./autoQuotaCapacity.ts";
 import type { AutoQuotaRouting } from "./AutoQuotaRouting.ts";
 import type { EventSinkV2 } from "./EventSink.ts";
+import { NetworkProbe } from "./NetworkProbe.ts";
 
 export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFundingUnverified>()(
   "AutoQuotaFundingUnverified",
@@ -64,10 +66,14 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
     const observed = input.registry.observeAutoStartAccount
       ? yield* input.registry.observeAutoStartAccount(instanceId)
       : null;
-    if (!observed)
+    if (!observed) {
+      // Offline, every account fails this check, so it is a lost connection to retry, not a refusal.
+      const isOnline = yield* NetworkProbe;
+      if (!(yield* isOnline)) return yield* new AutoAccountCheckOfflineError({ instanceId });
       return yield* new AutoQuotaFundingUnverified({
         message: "Auto could not verify the active provider account.",
       });
+    }
     const context = yield* input.accounts.quotaCandidateContext({
       projectId: input.projectId,
       cwd,

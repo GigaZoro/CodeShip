@@ -2121,18 +2121,37 @@ export const layer = Layer.effect(
       }),
       observeAutoStartAccount: Effect.fn("ProviderRegistry.observeAutoStartAccount")(
         function* (id) {
+          const unobserved = (reason: string, details: Record<string, unknown> = {}) =>
+            Effect.logWarning("provider auto-start account not observed", {
+              instanceId: id,
+              reason,
+              ...details,
+            }).pipe(Effect.as(null));
           const instance = yield* instanceRegistry.getInstance(id);
-          if (!instance?.enabled) return null;
+          if (!instance?.enabled) return yield* unobserved("instance not enabled");
           const source = buildSnapshotSource(instance);
           const fresh = yield* source.refresh.pipe(
             Effect.flatMap((row) => correlateSnapshotWithSource(source, row)),
             Effect.timeout(instance.autoStartAccountTimeoutMs ?? 8_000),
             Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : unobserved(
+                    Cause.isTimeoutError(Cause.squash(cause))
+                      ? "refresh timed out"
+                      : "refresh failed",
+                    { cause: Cause.pretty(cause) },
+                  ),
             ),
           );
-          if (fresh === null || !(yield* isCurrentInstance(instance))) return null;
-          if (!fresh.enabled || fresh.status !== "ready") return null;
+          if (fresh === null) return null;
+          if (!(yield* isCurrentInstance(instance)))
+            return yield* unobserved("instance replaced during refresh");
+          if (!fresh.enabled || fresh.status !== "ready")
+            return yield* unobserved("account not ready", {
+              enabled: fresh.enabled,
+              status: fresh.status,
+            });
           const providers = yield* syncProvider(fresh);
           const current = providers.find((row) => row.instanceId === id);
           return current?.usageLimits ? { ...fresh, usageLimits: current.usageLimits } : fresh;

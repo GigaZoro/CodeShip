@@ -35,6 +35,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
@@ -5510,6 +5511,16 @@ it.layer(
         let refresh: Effect.Effect<ServerProvider> = Effect.die(
           new Error("simulated refresh failure"),
         );
+        const unobserved: Array<unknown> = [];
+        const unobservedLogger = Logger.make(({ logLevel, message }) => {
+          // The text comes first, then the details logged with it.
+          if (
+            logLevel === "Warn" &&
+            Array.isArray(message) &&
+            message[0] === "provider auto-start account not observed"
+          )
+            unobserved.push(message[1]);
+        });
         const instance = {
           autoStartAccountTimeoutMs: 60_000,
           instanceId: codexInstanceId,
@@ -5585,6 +5596,19 @@ it.layer(
           yield* TestClock.adjust("60 seconds");
           assert.isDefined(stalled.pollUnsafe());
           assert.isNull(yield* Fiber.join(stalled));
+          // Each account Auto could not observe says why (AB#13127).
+          expect(unobserved).toMatchObject([
+            {
+              instanceId: codexInstanceId,
+              reason: "refresh failed",
+              cause: expect.stringContaining("simulated refresh failure"),
+            },
+            {
+              instanceId: codexInstanceId,
+              reason: "refresh timed out",
+              cause: expect.any(String),
+            },
+          ]);
 
           refresh = Effect.succeed({ ...cachedProvider, version: "2.0.0" }).pipe(
             Effect.delay("12 seconds"),
@@ -5592,7 +5616,11 @@ it.layer(
           const observation = yield* observe.pipe(Effect.forkChild);
           yield* TestClock.adjust("12 seconds");
           assert.equal((yield* Fiber.join(observation))?.version, "2.0.0");
-        }).pipe(Effect.provide(runtimeServices));
+          assert.lengthOf(unobserved, 2);
+        }).pipe(
+          Effect.provide(runtimeServices),
+          Effect.provide(Logger.layer([unobservedLogger], { mergeWithExisting: false })),
+        );
       }),
     );
 

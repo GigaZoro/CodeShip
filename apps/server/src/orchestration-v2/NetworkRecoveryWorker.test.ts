@@ -18,7 +18,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
-import { probeTargets } from "./NetworkRecoveryWorker.ts";
+import { DriverNetworkProbe, NetworkProbe, probeTargets } from "./NetworkProbe.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
@@ -307,7 +307,7 @@ it.effect("waits offline, then resumes once the network answers", () =>
         Layer.mergeAll(
           Scheduler.layer,
           Layer.succeed(
-            NetworkRecoveryWorker.NetworkProbe,
+            NetworkProbe,
             Ref.get(online).pipe(Effect.tap((answer) => Queue.offer(probes, answer))),
           ),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
@@ -354,7 +354,7 @@ it.effect("retries an undelivered run again a minute after it fails again", () =
       Layer.provide(
         Layer.mergeAll(
           Scheduler.layer,
-          Layer.succeed(NetworkRecoveryWorker.NetworkProbe, Effect.succeed(true)),
+          Layer.succeed(NetworkProbe, Effect.succeed(true)),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getNetworkRecoveryCandidates: () => Effect.succeed([candidate]),
           }),
@@ -408,8 +408,8 @@ it.effect(
           Layer.mergeAll(
             Scheduler.layer,
             // Global internet (Anthropic/OpenAI) is up, while Antigravity's control plane is down.
-            Layer.succeed(NetworkRecoveryWorker.NetworkProbe, Effect.succeed(true)),
-            Layer.succeed(NetworkRecoveryWorker.DriverNetworkProbe, (hosts) =>
+            Layer.succeed(NetworkProbe, Effect.succeed(true)),
+            Layer.succeed(DriverNetworkProbe, (hosts) =>
               Queue.offer(probedHosts, hosts).pipe(Effect.andThen(Ref.get(driverOnline))),
             ),
             Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
@@ -465,10 +465,7 @@ it.effect("backs off instead of retrying every 5s when recovery is deferred", ()
       Layer.provide(
         Layer.mergeAll(
           Scheduler.layer,
-          Layer.succeed(
-            NetworkRecoveryWorker.NetworkProbe,
-            Queue.offer(probes, 1).pipe(Effect.as(true)),
-          ),
+          Layer.succeed(NetworkProbe, Queue.offer(probes, 1).pipe(Effect.as(true))),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getNetworkRecoveryCandidates: () => Effect.succeed([stopped(run)]),
           }),

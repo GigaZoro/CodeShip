@@ -72,6 +72,7 @@ import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts"
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
+  isAutoAccountCheckOffline,
   isConfirmedPreSendOptionOrModelRejection,
   knownProviderFailureMessage,
   makeProviderFailure,
@@ -3064,6 +3065,8 @@ export const layer: Layer.Layer<
                         ProviderAdapter.isTurnStartError(error) &&
                         (error.beforePrompt === true ||
                           isConfirmedPreSendOptionOrModelRejection(error)) &&
+                        // Offline, every account fails the same check; network recovery reruns this one.
+                        !isAutoAccountCheckOffline(error) &&
                         error.runId === input.run.id &&
                         error.threadId === input.appThread.id &&
                         error.providerThreadId === input.providerThread.id &&

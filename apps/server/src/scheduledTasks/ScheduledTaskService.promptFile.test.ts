@@ -18,7 +18,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorker.ts";
+import { NetworkProbe } from "../orchestration-v2/NetworkProbe.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -193,7 +193,7 @@ const withService = <A, E>(body: (harness: Harness) => Effect.Effect<A, E, Scope
           Layer.mock(MemoryAdmission.MemoryAdmission)({ shortage: Ref.get(memory) }),
           ManagedPolicy.layerTest(),
           Layer.succeed(
-            NetworkRecoveryWorker.NetworkProbe,
+            NetworkProbe,
             Ref.get(network.online).pipe(
               Effect.tap((online) => Queue.offer(network.probed, online)),
             ),

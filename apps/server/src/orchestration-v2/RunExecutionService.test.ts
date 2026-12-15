@@ -68,7 +68,10 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  AutoAccountCheckOfflineError,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 
 const mockEventSink = (implementation: Partial<EventSink.EventSinkV2["Service"]>) =>
   Layer.mock(EventSink.EventSinkV2)({
@@ -1557,9 +1560,11 @@ it.effect.each([
   { beforePrompt: true, auto: true, established: false, retry: true, failedOver: true },
   { beforePrompt: true, auto: true, established: true, retry: false },
   { beforePrompt: true, auto: false, established: false, retry: false },
+  // Offline, every account fails the same check: no reroute, no refusal, a network failure (AB#13127).
+  { beforePrompt: true, auto: true, established: false, retry: false, offline: true },
 ])(
-  "reroutes only a fresh Auto provider-confirmed pre-prompt refusal ($beforePrompt, $auto, $established, $optionRefusal, $failedOver)",
-  ({ beforePrompt, auto, established, retry, optionRefusal, failedOver }) =>
+  "reroutes only a fresh Auto provider-confirmed pre-prompt refusal ($beforePrompt, $auto, $established, $optionRefusal, $failedOver, $offline)",
+  ({ beforePrompt, auto, established, retry, optionRefusal, failedOver, offline }) =>
     Effect.gen(function* () {
       const retried = yield* Ref.make(0);
       const sentProfile = yield* Ref.make<unknown>(undefined);
@@ -1617,7 +1622,9 @@ it.effect.each([
                       ...(beforePrompt ? { beforePrompt: true } : {}),
                       cause: optionRefusal
                         ? { _tag: "ProviderOptionSelectionError" }
-                        : "send response unavailable",
+                        : offline
+                          ? new AutoAccountCheckOfflineError({ instanceId: providerInstanceId })
+                          : "send response unavailable",
                     }),
                   ),
                 ),
@@ -1698,11 +1705,26 @@ it.effect.each([
           ? { instanceId: providerInstanceId, model: "gpt-5.4", options: [] }
           : undefined,
       );
-      const runUpdate = (yield* Ref.get(writes)).find((event) => event.type === "run.updated");
+      const written = yield* Ref.get(writes);
+      const runUpdate = written.find((event) => event.type === "run.updated");
       assert.equal(
         runUpdate?.type === "run.updated" ? runUpdate.payload.status : undefined,
         retry ? undefined : "failed",
       );
+      if (offline) {
+        assert.isUndefined(
+          runUpdate?.type === "run.updated" ? runUpdate.payload.autoRouteRefusals : "no update",
+        );
+        const errorItem = written.find(
+          (event) => event.type === "turn-item.updated" && event.payload.type === "error",
+        );
+        assert.deepInclude(
+          errorItem?.type === "turn-item.updated" && errorItem.payload.type === "error"
+            ? errorItem.payload.failure
+            : {},
+          { class: "transport_error", code: "prompt_not_sent", retryable: true },
+        );
+      }
     }),
 );
 

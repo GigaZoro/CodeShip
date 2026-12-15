@@ -14,6 +14,8 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import {
+  AutoAccountCheckOfflineError,
+  isAutoAccountCheckOffline,
   knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderFailureTurnItem,
@@ -589,4 +591,32 @@ it("stamps modelScope on AcpModelSelectionError and classifies AcpCatalogUnavail
   assert.equal(catalogUnavailable.retryable, true);
   assert.equal(catalogUnavailable.detail, "AcpCatalogUnavailableError");
   assert.isUndefined(catalogUnavailable.modelScope);
+});
+
+it("classifies an offline Auto account check as retryable transport prompt_not_sent (AB#13127)", () => {
+  const offline = new AutoAccountCheckOfflineError({ instanceId: "claudeAgent_school" });
+  const startError = new ProviderAdapter.ProviderAdapterTurnStartError({
+    driver: ProviderDriverKind.make("claudeAgent"),
+    threadId: ThreadId.make("thread:auto-offline"),
+    providerThreadId: ProviderThreadId.make("provider-thread:auto-offline"),
+    runId: RunId.make("run:auto-offline"),
+    beforePrompt: true,
+    cause: offline,
+  });
+  for (const cause of [startError, Cause.fail(startError)]) {
+    const failure = makeProviderFailure({ cause, class: "provider_error" });
+    assert.equal(failure.class, "transport_error");
+    assert.equal(failure.code, "prompt_not_sent");
+    assert.equal(failure.retryable, true);
+    assert.equal(failure.detail, "AutoAccountCheckOfflineError");
+    assert.equal(failure.message, offline.message);
+    assert.isTrue(isAutoAccountCheckOffline(cause));
+  }
+  assert.equal(providerErrorClass(offline.message), "transport_error");
+  assert.isFalse(
+    isAutoAccountCheckOffline({
+      _tag: "ProviderAdapterTurnStartError",
+      cause: { _tag: "AutoQuotaFundingUnverified" },
+    }),
+  );
 });
