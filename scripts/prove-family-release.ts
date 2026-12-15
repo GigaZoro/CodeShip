@@ -57,6 +57,7 @@ const scenarios = [
   "new-fork-after-release",
   "new-side-chat-after-release",
   "deleted-empty-side-chat",
+  "deleted-used-side-chat",
   "singleton",
   "interrupted",
   "new-run",
@@ -101,6 +102,25 @@ const fixturePath = await Effect.runPromise(
       const env = yield* startEnvironment({ baseDir, deviceHost: "127.0.0.1" });
       const { workspace, projectId } = env;
       const client = env.releaseClient();
+      const database = yield* Effect.acquireRelease(
+        Effect.sync(
+          () =>
+            new NodeSqlite.DatabaseSync(NodePath.join(baseDir, "userdata/statev2.sqlite"), {
+              readOnly: true,
+            }),
+        ),
+        (db) => Effect.sync(() => db.close()),
+      );
+      // The CLI prints the workspace ID with a .json suffix. SQLite owns the request and its stages.
+      const lookup = database.prepare(`
+        SELECT canonical_path AS path, state, release_stage AS stage, request_json AS body
+        FROM workspaces WHERE id = ?
+      `);
+      const release = (id: string) => {
+        const row = lookup.get(id);
+        NodeAssert.ok(row, `Missing workspace ${id}`);
+        return { ...row };
+      };
       const base = git(workspace, "branch", "--show-current");
       NodeFS.appendFileSync(NodePath.join(workspace, ".git/info/exclude"), "\nlocal-proof.env\n");
       const dispatch = client["orchestration.dispatchCommand"];
@@ -169,9 +189,11 @@ const fixturePath = await Effect.runPromise(
         child: ThreadId;
         checkout: string;
         branch: string;
-        file: string;
+        id: string;
+        queued: ReturnType<typeof release>;
         request: ReturnType<typeof readRequest>;
       }[] = [];
+      const deletedSides: ThreadId[] = [];
       const selected = shortPathsOnly ? (["parent"] as const) : scenarios;
       for (const scenario of selected) {
         phase = `preparing the ${scenario} checkout`;
@@ -244,8 +266,11 @@ const fixturePath = await Effect.runPromise(
               p.runs.find((r) => r.id === run.id)?.status === "completed" ? true : undefined,
             );
             yield* env.release("child-result");
-            parent = yield* env.until("a separate terminal parent wake run", root, (p) => {
+            parent = yield* env.until("a terminal wake run and its delivery receipt", root, (p) => {
               const latest = p.runs.at(-1);
+              // The run can finish before the server records delivery of its input.
+              const task = p.subagents.find((entry) => entry.childThreadId === child);
+              if (task?.completionDelivery?.state === "claimed") return undefined;
               return latest &&
                 latest.id !== run.id &&
                 ["completed", "failed", "cancelled", "interrupted"].includes(latest.status)
@@ -262,41 +287,34 @@ const fixturePath = await Effect.runPromise(
 
             // The bounded UI snapshot may omit the server's wake message. Read the fixture's
             // primary input and the exact child-result transfer from its read-only database.
-            const database = new NodeSqlite.DatabaseSync(
-              NodePath.join(baseDir, "userdata/statev2.sqlite"),
-              { readOnly: true },
-            );
-            try {
-              const row = database
-                .prepare(`
+            const row = database
+              .prepare(`
                 SELECT payload_json FROM orchestration_v2_projection_messages
                 WHERE thread_id = ? AND run_id = ? AND message_id = ?
               `)
-                .get(root, consumer.id, consumer.userMessageId);
-              const wake = readWake(row?.payload_json);
-              const detail = `Expected run ${consumer.id} to receive result ${task.id}`;
-              NodeAssert.equal(wake.role, "user", detail);
-              NodeAssert.equal(wake.createdBy, "agent", detail);
-              NodeAssert.equal(wake.creationSource, "server", detail);
-              NodeAssert.equal(wake.delegatedCompletion?.parentRunId, run.id, detail);
-              NodeAssert.deepEqual(wake.delegatedCompletion?.taskIds, [task.id], detail);
-              NodeAssert.ok(wake.text.endsWith("\n" + task.result), detail);
-              NodeAssert.equal(task.completionDelivery?.state, "delivered", detail);
-              const transfer = database
-                .prepare(`
+              .get(root, consumer.id, consumer.userMessageId);
+            const wake = readWake(row?.payload_json);
+            const detail = `Expected run ${consumer.id} to receive result ${task.id}`;
+            NodeAssert.equal(wake.role, "user", detail);
+            NodeAssert.equal(wake.createdBy, "agent", detail);
+            NodeAssert.equal(wake.creationSource, "server", detail);
+            NodeAssert.equal(wake.delegatedCompletion?.parentRunId, run.id, detail);
+            NodeAssert.deepEqual(wake.delegatedCompletion?.taskIds, [task.id], detail);
+            NodeAssert.ok(wake.text.includes(` in child thread ${child} [completed]`), detail);
+            NodeAssert.ok(wake.text.endsWith("\n" + task.result), detail);
+            NodeAssert.equal(task.completionDelivery?.state, "delivered", detail);
+            const transfer = database
+              .prepare(`
                 SELECT 1 FROM orchestration_v2_projection_context_transfers
                 WHERE source_thread_id = ? AND target_thread_id = ? AND target_run_id = ?
                   AND type = 'subagent_result' AND status = 'consumed'
                   AND json_extract(payload_json, '$.sourcePoint.runId') = ?
               `)
-                .get(child, root, run.id, childRun.id);
-              NodeAssert.ok(
-                transfer,
-                "Expected the completed child's result transfer to its spawning parent",
-              );
-            } finally {
-              database.close();
-            }
+              .get(child, root, run.id, childRun.id);
+            NodeAssert.ok(
+              transfer,
+              "Expected the completed child's result transfer to its spawning parent",
+            );
           }
         } else if (scenario !== "singleton") {
           NodeAssert.equal(parent.runs.at(-1)?.status, "completed");
@@ -327,25 +345,36 @@ const fixturePath = await Effect.runPromise(
           } else if (scenario === "delivered-delegate") yield* detach(member);
           else yield* settle(member);
         }
-        if (scenario === "deleted-empty-side-chat") {
-          const unused = threadId();
-          yield* fork(root, unused);
+        if (scenario === "deleted-empty-side-chat" || scenario === "deleted-used-side-chat") {
+          const side = threadId();
+          yield* fork(root, side);
           yield* Effect.promise((signal) =>
             NodeAssert.rejects(issue(parent, signal), { stdout: /no run to release/ }),
           );
+          if (scenario === "deleted-used-side-chat") {
+            yield* env.send(side, "Used before deletion");
+            const used = yield* env.settled(side);
+            NodeAssert.equal(used.runs.at(-1)?.status, "completed");
+            yield* detach(used);
+          }
           yield* dispatch({
             type: "thread.delete",
-            threadId: unused,
-            onlyIfUnused: true,
+            threadId: side,
+            onlyIfUnused: scenario === "deleted-empty-side-chat",
             commandId: commandId(),
           });
+          deletedSides.push(side);
         }
         if (scenario !== "undelivered") yield* settle(parent);
         phase = `queueing and checking the ${scenario} owner request`;
         const { stdout } = yield* Effect.promise((signal) => issue(parent, signal));
-        const file = stdout.match(/Queued worktree release in (.+)/)?.[1]?.trim();
-        NodeAssert.ok(file);
-        const request = readRequest(NodeFS.readFileSync(file, "utf8"));
+        const id = stdout.match(/^Queued worktree release in ([0-9a-f]{64})\.json$/m)?.[1];
+        NodeAssert.ok(id);
+        const queued = release(id);
+        NodeAssert.equal(queued.state, "active");
+        NodeAssert.equal(queued.stage, "queued");
+        const request = readRequest(queued.body);
+        NodeAssert.equal(queued.path, request.worktreePath);
         NodeAssert.equal(request.threadId, root);
         NodeAssert.equal(request.runId, parent.runs.at(-1)!.id);
         NodeAssert.equal(request.worktreePath, NodeFS.realpathSync.native(checkout));
@@ -386,12 +415,29 @@ const fixturePath = await Effect.runPromise(
           });
         if (scenario === "ignored")
           NodeFS.writeFileSync(NodePath.join(checkout, "local-proof.env"), "preserve");
-        fixtures.push({ scenario, root, child, checkout, branch, file, request });
+        fixtures.push({ scenario, root, child, checkout, branch, id, queued, request });
       }
 
       phase = "waiting for storage cleanup of the queued checkouts";
       // The production worker gives settlement scripts a minute to start a terminal.
       yield* Effect.sleep("65 seconds");
+      // Both side chats must look empty by now. A hold caused by leftover messages or
+      // an in-progress deletion would hide the loss of evidence this proof checks.
+      for (const side of deletedSides) {
+        NodeAssert.ok(
+          database
+            .prepare(`
+            SELECT 1 FROM orchestration_v2_projection_threads t
+            WHERE t.thread_id = ? AND t.deleted_at IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id)
+              AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = t.thread_id)
+              AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox
+                WHERE thread_id = t.thread_id AND status <> 'succeeded')
+          `)
+            .get(side),
+          "Expected side chat deletion to finish before checking release",
+        );
+      }
       const report = yield* client["server.runStorageCleanup"]({});
       const baseFile = "added-after-release.txt";
       NodeFS.writeFileSync(NodePath.join(workspace, baseFile), "from the new project base\n");
@@ -423,11 +469,20 @@ const fixturePath = await Effect.runPromise(
         const reason = report.entries.find(
           (entry) => entry.path === f.checkout || entry.path === f.request.worktreePath,
         )?.reason;
-        NodeAssert.equal(NodeFS.existsSync(f.file + ".released"), removed, reason);
+        const current = release(f.id);
+        const active = { ...f.queued, stage: null, body: null };
+        const released = { ...f.queued, state: "released", stage: "released" };
+        // A newer completed run withdraws the old approval but keeps its checkout.
+        NodeAssert.deepEqual(
+          current,
+          removed ? released : f.scenario === "new-run" ? active : f.queued,
+          reason,
+        );
         NodeAssert.equal(NodeFS.existsSync(f.checkout), !removed, reason);
         NodeAssert.equal(isRegistered(workspace, f.request.worktreePath), !removed, reason);
         if (!removed) {
-          NodeAssert.ok(NodeFS.existsSync(f.file));
+          if (f.scenario === "deleted-used-side-chat")
+            NodeAssert.equal(reason, "Checkout still has a deleted owner");
           if (f.scenario === "ignored")
             NodeAssert.equal(
               NodeFS.readFileSync(NodePath.join(f.checkout, "local-proof.env"), "utf8"),
@@ -436,12 +491,9 @@ const fixturePath = await Effect.runPromise(
           yield* Effect.logInfo(f.scenario, "kept", reason);
           continue;
         }
-        const receipt = readRequest(NodeFS.readFileSync(f.file + ".released", "utf8"));
-        NodeAssert.deepEqual(receipt, f.request);
         NodeAssert.equal(git(workspace, "rev-parse", "refs/heads/" + f.branch), f.request.head);
         phase = `resuming the ${f.scenario} checkout`;
         if (f.scenario === "parent") {
-          const before = NodeFS.readFileSync(f.file + ".released");
           const projection = yield* env.projection(f.root);
           const target = projection.checkpoints.find((checkpoint) => checkpoint.status === "ready");
           NodeAssert.ok(target, "Expected a ready checkpoint for the released family");
@@ -460,7 +512,7 @@ const fixturePath = await Effect.runPromise(
               : undefined,
           );
           NodeAssert.match(failure.message, /owning chat/);
-          NodeAssert.deepEqual(NodeFS.readFileSync(f.file + ".released"), before);
+          NodeAssert.deepEqual(release(f.id), released);
           NodeAssert.equal(NodeFS.existsSync(f.checkout), false);
           NodeAssert.equal(isRegistered(workspace, f.request.worktreePath), false);
         }
@@ -478,9 +530,28 @@ const fixturePath = await Effect.runPromise(
           );
           NodeFS.unlinkSync(NodePath.join(elsewhere, "private.txt"));
           git(workspace, "worktree", "remove", elsewhere);
-          NodeAssert.ok(NodeFS.existsSync(f.file + ".restoring"));
+          NodeAssert.deepEqual(release(f.id), { ...released, stage: "restoring" });
           NodeFS.mkdirSync(f.checkout);
         }
+        const resume = Effect.fn("proof.resume")(function* (id: ThreadId) {
+          const before = (yield* env.projection(id)).runs.at(-1)?.id;
+          yield* env.send(id, "Continue");
+          const followUp = yield* env.until("a completed follow-up", id, (projection) => {
+            const latest = projection.runs.at(-1);
+            return latest &&
+              latest.id !== before &&
+              ["completed", "failed", "interrupted", "cancelled"].includes(latest.status)
+              ? latest
+              : undefined;
+          });
+          NodeAssert.equal(followUp.status, "completed");
+          NodeAssert.equal(git(f.checkout, "rev-parse", "HEAD"), tip);
+          NodeAssert.equal(git(f.checkout, "branch", "--show-current"), f.branch);
+          NodeAssert.deepEqual(
+            NodeFS.readFileSync(NodePath.join(f.checkout, baseFile), "utf8").split(/\r?\n/),
+            ["from the new project base", ""],
+          );
+        });
         let ids =
           f.scenario === "singleton"
             ? [f.root]
@@ -492,36 +563,21 @@ const fixturePath = await Effect.runPromise(
           f.scenario === "new-side-chat-after-release"
         ) {
           const descendant = threadId();
-          yield* fork(f.root, descendant, f.scenario === "new-side-chat-after-release");
-          ids = [descendant, ...ids];
+          const sideChat = f.scenario === "new-side-chat-after-release";
+          // Fork admission cannot restore a released checkout. A message to its owner can.
+          const refusal = yield* fork(f.root, descendant, sideChat).pipe(Effect.flip);
+          NodeAssert.equal(refusal._tag, "OrchestrationV2DispatchCommandError");
+          NodeAssert.match(refusal.message, /only a new message can restore it/);
+          NodeAssert.deepEqual(release(f.id), released);
+          NodeAssert.equal(NodeFS.existsSync(f.checkout), false);
+          NodeAssert.equal(isRegistered(workspace, f.request.worktreePath), false);
+          yield* resume(f.root);
+          yield* fork(f.root, descendant, sideChat);
+          ids = [descendant, f.child];
         }
-        yield* Effect.forEach(
-          ids,
-          (id) =>
-            Effect.gen(function* () {
-              const before = (yield* env.projection(id)).runs.at(-1)?.id;
-              yield* env.send(id, "Continue");
-              const followUp = yield* env.until("a completed follow-up", id, (projection) => {
-                const latest = projection.runs.at(-1);
-                return latest &&
-                  latest.id !== before &&
-                  ["completed", "failed", "interrupted", "cancelled"].includes(latest.status)
-                  ? latest
-                  : undefined;
-              });
-              NodeAssert.equal(followUp.status, "completed");
-              NodeAssert.equal(git(f.checkout, "rev-parse", "HEAD"), tip);
-              NodeAssert.equal(git(f.checkout, "branch", "--show-current"), f.branch);
-              NodeAssert.deepEqual(
-                NodeFS.readFileSync(NodePath.join(f.checkout, baseFile), "utf8").split(/\r?\n/),
-                ["from the new project base", ""],
-              );
-            }),
-          { concurrency: f.scenario === "concurrent" ? 2 : 1 },
-        );
-        NodeAssert.ok(!NodeFS.existsSync(f.file + ".restoring"));
+        yield* Effect.forEach(ids, resume, { concurrency: f.scenario === "concurrent" ? 2 : 1 });
+        NodeAssert.deepEqual(release(f.id), active);
         if (shortRoot && f.scenario === "parent") {
-          NodeAssert.ok(!NodeFS.existsSync(f.file + ".released"));
           NodeAssert.ok(isRegistered(workspace, f.request.worktreePath));
           yield* Effect.logInfo("Releases and resumes a family across Windows 8.3 roots");
         }

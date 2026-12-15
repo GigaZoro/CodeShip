@@ -274,6 +274,7 @@ describe("runMigrations", () => {
           [90, "CommandFailureOwnership"],
           [91, "NativeCommandFailures"],
           [92, "LinkedToolRequests"],
+          [93, "UnusedSideChatReceipts"],
         ]);
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },

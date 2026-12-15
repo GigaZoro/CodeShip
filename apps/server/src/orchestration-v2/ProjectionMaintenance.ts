@@ -580,6 +580,45 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         }
       });
       for (const { thread_id: threadId } of threads) {
+        // A crash can erase messages but leave the cleanup effects. Record negative
+        // evidence too, before the first deletion. Retries can revoke but never promote
+        // an earlier decision just because usage or settled effects have disappeared.
+        yield* sql`
+          INSERT INTO worktree_unused_side_chats (
+            thread_id, command_id, purge_effect_id, deleted_at, project_id, worktree_path,
+            branch, root_thread_id, parent_thread_id, state
+          )
+          SELECT t.thread_id, p.command_id, p.effect_id, t.deleted_at, t.project_id,
+            json_extract(t.payload_json, '$.worktreePath'), json_extract(t.payload_json, '$.branch'),
+            json_extract(t.payload_json, '$.lineage.rootThreadId'),
+            json_extract(t.payload_json, '$.lineage.parentThreadId'),
+            CASE
+              WHEN EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id)
+                OR EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = t.thread_id)
+                OR EXISTS (SELECT 1 FROM command_runs WHERE thread_id = t.thread_id)
+                OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e
+                  WHERE e.thread_id = t.thread_id AND e.effect_id <> p.effect_id AND e.status <> 'succeeded')
+              THEN 'refused'
+              WHEN (SELECT count(DISTINCT e.effect_type) FROM orchestration_v2_effect_outbox e
+                WHERE e.thread_id = t.thread_id AND e.command_id = p.command_id AND e.status = 'succeeded'
+                  AND e.effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup')) = 3
+              THEN 'pending'
+              ELSE 'unproven'
+            END
+          FROM orchestration_v2_projection_threads t
+          JOIN orchestration_v2_effect_outbox p ON p.thread_id = t.thread_id
+          WHERE t.thread_id = ${threadId} AND t.deleted_at IS NOT NULL
+            AND p.effect_type = 'thread-content.purge' AND p.status IN ('pending', 'running')
+            AND json_type(p.payload_json, '$.unusedSideChat') = 'true'
+            AND json_type(t.payload_json, '$.lineage.sideChat') = 'true'
+            AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'fork'
+            AND json_extract(t.payload_json, '$.lineage.rootThreadId') IS NOT NULL
+            AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+            AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
+            AND json_extract(t.payload_json, '$.branch') IS NOT NULL
+          ON CONFLICT(thread_id) DO UPDATE SET state = 'refused'
+            WHERE excluded.state = 'refused' AND worktree_unused_side_chats.state = 'pending'
+        `;
         const tombstone = sql`(
           SELECT json_remove(json_set(payload_json, '$.title', ${DELETED_THREAD_TITLE}), '$.guestShare')
           FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}

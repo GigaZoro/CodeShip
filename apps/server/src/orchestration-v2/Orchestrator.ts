@@ -21058,6 +21058,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ...command,
               commandId: CommandId.make(`${command.commandId}:side-chat:${threadId}`),
               threadId,
+              // The unused check covered the direct target only.
+              onlyIfUnused: false,
             }),
           )),
         ];
