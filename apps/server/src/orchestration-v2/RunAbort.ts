@@ -1,18 +1,20 @@
-import { CommandId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, type NodeId } from "@t3tools/contracts/baseSchemas";
 import {
   RUN_ABORT_LIMITS,
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2RunAbort,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderAdapterV2Event } from "@t3tools/provider-core/server/ProviderAdapter";
 import { isExecutionTurnItemType } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import {
-  redactSensitiveText,
-  stringifyRedacted,
-  stripTerminalEscapes,
-} from "@t3tools/shared/redaction";
+import { redactSensitiveText, stripTerminalEscapes } from "@t3tools/shared/redaction";
+import { commandIndicatesFailure } from "@t3tools/shared/toolOutput";
+import * as Effect from "effect/Effect";
 
+import type { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import type { RunLoopAbortDecision } from "./RunLoopGuard.ts";
 
@@ -25,11 +27,18 @@ const MAX_CONSECUTIVE_GUARD_ABORTS = 3;
 export function storedGuardRequest(
   items: readonly OrchestrationV2TurnItem[],
   run: OrchestrationV2Run,
+  providerTurnId?: OrchestrationV2ProviderTurn["id"],
 ) {
-  return items.find(
+  return items.findLast(
     (item): item is Extract<OrchestrationV2TurnItem, { type: "run_interrupt_request" }> =>
       item.type === "run_interrupt_request" &&
       item.runId === run.id &&
+      item.threadId === run.threadId &&
+      item.nodeId === run.rootNodeId &&
+      item.providerThreadId === run.providerThreadId &&
+      (providerTurnId === undefined ||
+        item.providerTurnId === null ||
+        item.providerTurnId === providerTurnId) &&
       item.guardAbort?.cause.kind === "loop_guard",
   );
 }
@@ -105,64 +114,148 @@ function snippet(text: string | undefined, limit: number = RUN_ABORT_LIMITS.snip
     .slice(0, limit);
 }
 
-function toolData(value: unknown) {
-  try {
-    return stringifyRedacted(value ?? null);
-  } catch {
-    // Diagnostic data must never block the terminal commit, even for an unserializable tool result.
-    return "[unavailable]";
+// ACP can put a tool title in fileName and arbitrary provider text in operation.
+const fileOperations = new Set([
+  "add",
+  "create",
+  "delete",
+  "edit",
+  "move",
+  "rename",
+  "update",
+  "write",
+]);
+
+function operation(item: OrchestrationV2TurnItem) {
+  switch (item.type) {
+    case "file_change": {
+      const change = item.changes?.length === 1 ? item.changes[0]?.operation : undefined;
+      return change && fileOperations.has(change) ? change : "edit";
+    }
+    case "command_execution":
+      return "execute";
+    case "file_search":
+    case "web_search":
+      return "search";
+    case "subagent":
+      return "delegate";
+    default:
+      return "call";
   }
 }
 
 function callSummary(item: OrchestrationV2TurnItem) {
-  let tool: string = item.type;
-  let input = "";
-  let error: string | undefined;
-  switch (item.type) {
-    case "dynamic_tool":
-      tool = item.toolName ?? tool;
-      if (/request_secret|secret_request/iu.test(tool)) break;
-      input = toolData(item.input);
-      if (item.status === "failed") error = item.failureSummary ?? toolData(item.output);
-      break;
-    case "command_execution":
-      input = item.input;
-      if (item.status === "failed" || item.exitCode || item.outputIndicatesFailure)
-        error = item.failureSummary ?? item.output;
-      break;
-    case "file_change":
-      input = item.fileName;
-      break;
-    case "file_search":
-      input = item.pattern ?? "";
-      break;
-    case "web_search":
-      input = item.patterns?.join(" ") ?? "";
-      break;
-    case "subagent":
-      input = item.prompt ?? "";
-      break;
-  }
+  const failed =
+    item.status === "failed" ||
+    (item.status === "completed" &&
+      item.type === "command_execution" &&
+      commandIndicatesFailure(item));
+  const status = failed ? "failed" : item.status === "completed" ? "completed" : "unknown";
+  const error =
+    item.type === "command_execution" && item.exitCode
+      ? "nonzero_exit"
+      : item.type === "file_change"
+        ? "change_failed"
+        : "tool_failed";
   return {
-    tool: snippet(tool, RUN_ABORT_LIMITS.tool),
-    input: snippet(input),
-    ...(error ? { error: snippet(error) } : {}),
-  };
+    tool: item.type,
+    input: operation(item),
+    status,
+    ...(failed ? { error } : {}),
+  } as const;
 }
 
-/** Keep only the latest snapshots. Formatting and redaction run once, at abnormal termination. */
+function isDiagnosticCall(item: OrchestrationV2TurnItem) {
+  return (
+    isExecutionTurnItemType(item.type) &&
+    item.type !== "compaction" &&
+    item.parentItemId === null &&
+    !(item.type === "dynamic_tool" && /request_secret|secret_request/iu.test(item.toolName ?? ""))
+  );
+}
+
+// The start projection holds only the root node, and recovery omits settled leaves.
+export const loadAbortToolNodes = Effect.fn("RunAbort.loadToolNodes")(function* (
+  projections: ProjectionStoreV2["Service"],
+  run: OrchestrationV2Run,
+  turn: OrchestrationV2ProviderTurn,
+  items: readonly OrchestrationV2TurnItem[],
+) {
+  const nodeIds = items.flatMap((item) =>
+    item.runId === run.id &&
+    item.providerTurnId === turn.id &&
+    item.nodeId !== null &&
+    item.nodeId !== run.rootNodeId &&
+    isDiagnosticCall(item)
+      ? [item.nodeId]
+      : [],
+  );
+  if (nodeIds.length === 0) return [];
+  return (yield* projections.getThreadRecords(run.threadId, ["nodes"], { nodeIds })).nodes;
+});
+
 export function makeAbortContext(run: OrchestrationV2Run, previous?: OrchestrationV2RunAbort) {
   const calls: OrchestrationV2TurnItem[] = [];
+  const toolNodes = new Set<NodeId>();
+  let current: OrchestrationV2ProviderTurn | undefined;
   let assistant = previous?.assistant ?? "";
+  const owns = (item: OrchestrationV2TurnItem) =>
+    current !== undefined &&
+    item.runId === run.id &&
+    item.threadId === run.threadId &&
+    item.providerThreadId === current.providerThreadId &&
+    item.providerTurnId === current.id &&
+    item.nodeId !== null &&
+    (item.nodeId === run.rootNodeId || toolNodes.has(item.nodeId));
   return {
+    owns,
+    countInFlight(items: Iterable<OrchestrationV2TurnItem>) {
+      let count = 0;
+      for (const item of items) {
+        if (
+          item.type !== "subagent" &&
+          owns(item) &&
+          isDiagnosticCall(item) &&
+          isOrchestrationV2WorkActive(item.status)
+        )
+          count++;
+      }
+      return count;
+    },
     message(text: string) {
       if (text) assistant = text;
     },
-    observe(item: OrchestrationV2TurnItem) {
-      if (item.runId !== run.id || item.threadId !== run.threadId || item.nodeId !== run.rootNodeId)
+    turn(turn: OrchestrationV2ProviderTurn) {
+      if (
+        turn.runAttemptId === null ||
+        turn.runAttemptId !== run.activeAttemptId ||
+        turn.providerThreadId !== run.providerThreadId ||
+        turn.nodeId !== run.rootNodeId ||
+        (current && turn.ordinal <= current.ordinal)
+      )
         return;
-      if (item.type === "assistant_message" && item.text) assistant = item.text;
-      if (!isExecutionTurnItemType(item.type) || item.type === "compaction") return;
+      current = turn;
+      toolNodes.clear();
+      calls.length = 0;
+    },
+    node(node: OrchestrationV2ExecutionNode) {
+      if (!current || node.providerTurnId !== current.id) return;
+      if (
+        node.kind === "tool_call" &&
+        node.threadId === run.threadId &&
+        node.runId === run.id &&
+        node.rootNodeId === run.rootNodeId &&
+        node.parentNodeId === run.rootNodeId &&
+        node.providerThreadId === current.providerThreadId
+      )
+        toolNodes.add(node.id);
+      else toolNodes.delete(node.id);
+    },
+    observe(item: OrchestrationV2TurnItem) {
+      if (!owns(item)) return;
+      if (item.type === "assistant_message" && item.nodeId === run.rootNodeId && item.text)
+        assistant = item.text;
+      if (!isDiagnosticCall(item)) return;
       const i = calls.findIndex((previous) => previous.id === item.id);
       if (i !== -1) calls[i] = item;
       else {
@@ -173,7 +266,7 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
     },
     snapshot(): Pick<OrchestrationV2RunAbort, "calls" | "assistant"> {
       return {
-        calls: calls.length > 0 ? calls.map(callSummary) : (previous?.calls ?? []),
+        calls: calls.map(callSummary),
         ...(assistant ? { assistant: snippet(assistant, RUN_ABORT_LIMITS.assistant) } : {}),
       };
     },

@@ -2111,6 +2111,7 @@ const seedRestartCancelledChild = (input: {
   readonly completionWake: "always" | "settled_only";
   readonly continuationPending: boolean;
   readonly runStatus?: "cancelled" | "completed" | "interrupted";
+  readonly abort?: OrchestrationV2Run["abort"];
   readonly demandId?: string;
   readonly review?: OrchestrationV2SubagentReview;
   readonly lostWork?: OrchestrationV2Run["restartCancelledBackgroundWork"];
@@ -2200,6 +2201,7 @@ const seedRestartCancelledChild = (input: {
       now: input.now,
     });
     if (input.demandId !== undefined) Object.assign(childRun.payload, { demandId: input.demandId });
+    if (input.abort) Object.assign(childRun.payload, { abort: input.abort });
     yield* eventSink.writeWithEffects({
       commandId: reconcileCommandId(input.name),
       events: [
@@ -2529,6 +2531,79 @@ const queueCompletionWakeBesideRunningSibling = (key: string) =>
   });
 
 it.layer(layerContinuationWorkerTest)("interrupted completion wakes", (it) => {
+  it.effect("delivers the recovered guard report once without replaying the child's change", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:guard-owner");
+      const projectId = ProjectId.make("project:guard-owner");
+      const runId = RunId.make("run:guard-owner");
+      const rootNodeId = NodeId.make("node:guard-owner");
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId,
+        runId,
+        rootNodeId,
+        taskId: NodeId.make("node:guard-settled"),
+        deliveryState: "delivered",
+        parentRunStatus: "completed",
+        now,
+      });
+      const child = yield* seedRestartCancelledChild({
+        parentThreadId: threadId,
+        projectId,
+        parentRunId: runId,
+        rootNodeId,
+        name: "guard-child",
+        completionWake: "always",
+        continuationPending: false,
+        runStatus: "interrupted",
+        now,
+        abort: {
+          cause: {
+            kind: "loop_guard",
+            code: "tool_call_cap_exceeded",
+            role: "delegated",
+            observedCount: 4,
+            limit: 3,
+          },
+          calls: [{ tool: "file_change", input: "update", status: "unknown" }],
+          inFlightAtAbort: 1,
+        },
+      });
+      const afterSequence = yield* sink.latestSequence();
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* sink.stream({ afterSequence, threadId, eventType: "message.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "message.updated" &&
+            event.payload.delegatedCompletion?.parentRunId === runId,
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      yield* orchestrator.recoverDelegatedTasks;
+      const parent = yield* orchestrator.getThreadProjection(threadId);
+      const task = parent.subagents.find((row) => row.id === child.taskId);
+      assert.equal(task?.status, "interrupted");
+      assert.include(task?.result ?? "", '"status":"unknown"');
+      const wakes = parent.messages.filter((row) =>
+        row.delegatedCompletion?.taskIds.includes(child.taskId),
+      );
+      assert.lengthOf(wakes, 1);
+      assert.include(wakes[0]!.text, '"status":"unknown"');
+      assert.deepEqual(
+        parent.runs.filter((row) => row.userMessageId === wakes[0]!.id).map((row) => row.id),
+        [wakes[0]!.runId],
+      );
+      assert.deepEqual(
+        (yield* orchestrator.getThreadProjection(child.childThreadId)).runs.map((run) => run.id),
+        [child.childRunId],
+      );
+    }),
+  );
+
   it.effect("keeps a child's delivered result when the receiving parent run fails", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

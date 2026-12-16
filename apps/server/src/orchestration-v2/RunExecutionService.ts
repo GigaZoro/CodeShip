@@ -779,6 +779,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
    */
   readonly adoptRunningTurn?: {
     readonly providerTurn: OrchestrationV2ProviderTurn;
+    readonly toolNodes?: ReadonlyArray<OrchestrationV2ExecutionNode>;
     readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
     readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
     readonly runProviderTurns?: ReadonlyArray<OrchestrationV2ProviderTurn>;
@@ -866,7 +867,7 @@ export const layer: Layer.Layer<
         readonly guardAbort?: RunLoopAbortDecision | null;
         readonly abortContext?: ReturnType<typeof makeAbortContext>;
         readonly starter?: Pick<RunExecutionServiceV2StartRootRunInput, "appThread" | "message">;
-        readonly openToolCount?: number;
+        readonly openToolItems?: ReadonlyMap<TurnItemId, OrchestrationV2TurnItem>;
         readonly providerStreamLost?: boolean;
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
@@ -1001,14 +1002,17 @@ export const layer: Layer.Layer<
             ? undefined
             : {
                 cause,
-                inFlightAtAbort: Math.max(
-                  input.openToolCount ?? 0,
-                  new Set(
-                    [...(input.abandonedTurnItems ?? []), ...(input.lostToolCalls ?? [])].map(
-                      (item) => item.id,
-                    ),
-                  ).size,
-                ),
+                inFlightAtAbort:
+                  cause.kind === "loop_guard" && input.abortContext
+                    ? input.abortContext.countInFlight(input.openToolItems?.values() ?? [])
+                    : Math.max(
+                        input.openToolItems?.size ?? 0,
+                        new Set(
+                          [...(input.abandonedTurnItems ?? []), ...(input.lostToolCalls ?? [])].map(
+                            (item) => item.id,
+                          ),
+                        ).size,
+                      ),
                 ...input.abortContext?.snapshot(),
                 ...abortDisposition(
                   input.run,
@@ -1422,7 +1426,12 @@ export const layer: Layer.Layer<
         });
         const adopted = input.adoptRunningTurn;
         const priorRequest =
-          adopted && storedGuardRequest(adopted.runTurnItems ?? adopted.turnItems, input.run);
+          adopted &&
+          storedGuardRequest(
+            adopted.runTurnItems ?? adopted.turnItems,
+            input.run,
+            adopted.providerTurn.id,
+          );
         const priorAbort = priorRequest?.guardAbort;
         const priorDecision =
           priorRequest && priorAbort?.cause.kind === "loop_guard"
@@ -1435,7 +1444,9 @@ export const layer: Layer.Layer<
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
         if (priorDecision) runLoopGuardState.abortedDecision = priorDecision;
         if (adopted !== undefined) {
-          for (const item of adopted.runTurnItems ?? adopted.turnItems) abortContext.observe(item);
+          abortContext.turn(adopted.providerTurn);
+          for (const node of adopted.toolNodes ?? []) abortContext.node(node);
+          for (const item of adopted.turnItems) abortContext.observe(item);
           seedRunLoopGuardState(runLoopGuardState, {
             attemptId: input.attempt.id,
             rootThreadId: input.run.threadId,
@@ -1541,7 +1552,11 @@ export const layer: Layer.Layer<
         );
         // Stored snapshots, so a terminal T3 writes itself can settle them as stored.
         const openToolTurnItems = yield* Ref.make<ReadonlyMap<TurnItemId, OrchestrationV2TurnItem>>(
-          new Map(),
+          new Map(
+            adopted?.turnItems
+              .filter((item) => abortContext.owns(item) && isOpenToolTurnItem(item))
+              .map((item) => [item.id, item] as const),
+          ),
         );
         const trackOpenToolTurnItems = (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) =>
           Effect.forEach(storedEvents, ({ event }) => {
@@ -1655,7 +1670,7 @@ export const layer: Layer.Layer<
                 guardAbort,
                 abortContext,
                 starter: input,
-                openToolCount: openToolItems.size,
+                openToolItems,
                 planFailureRecovery: input.planFailureRecovery,
                 completedAt,
                 failureItemPersisted: settledTerminal.status === "failed",
@@ -1878,7 +1893,9 @@ export const layer: Layer.Layer<
                 reason: decision.reason,
                 guardAbort: {
                   cause: guardCause(decision),
-                  inFlightAtAbort: (yield* Ref.get(openToolTurnItems)).size,
+                  inFlightAtAbort: abortContext.countInFlight(
+                    (yield* Ref.get(openToolTurnItems)).values(),
+                  ),
                   ...abortContext.snapshot(),
                 },
                 occurredAt: now,
@@ -2371,6 +2388,7 @@ export const layer: Layer.Layer<
           accepted: boolean;
         }) {
           if (!accepted) return;
+          if (event.type === "node.updated") abortContext.node(event.node);
           if (event.type === "turn_item.updated") abortContext.observe(event.turnItem);
           if (
             event.type === "message.updated" &&
@@ -2384,6 +2402,7 @@ export const layer: Layer.Layer<
             event.providerTurn.runAttemptId === input.attempt.id &&
             event.providerTurn.providerThreadId === input.providerThread.id
           ) {
+            abortContext.turn(event.providerTurn);
             yield* Ref.set(latestRootProviderTurn, event.providerTurn);
           }
           let storedEventCount = 0;
@@ -2592,7 +2611,7 @@ export const layer: Layer.Layer<
                       status: "interrupted",
                       failure: null,
                       reason: guardAbort.reason,
-                      threadDisposition: "reusable",
+                      threadDisposition: "broken",
                     });
                     return;
                   }
@@ -2758,7 +2777,7 @@ export const layer: Layer.Layer<
                           status: "interrupted",
                           failure: null,
                           reason: guardAbort.reason,
-                          threadDisposition: "reusable",
+                          threadDisposition: "broken",
                         }
                       : {
                           ...makeFailedTerminalEvent(
@@ -2801,7 +2820,7 @@ export const layer: Layer.Layer<
                     guardAbort,
                     abortContext,
                     starter: input,
-                    openToolCount: openToolItems.size,
+                    openToolItems,
                     ...(input.loadRunInterruptReason
                       ? { loadRunInterruptReason: input.loadRunInterruptReason }
                       : {}),

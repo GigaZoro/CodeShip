@@ -631,6 +631,9 @@ it.effect.each([false, true])(
     const threadId = ThreadId.make("thread_restart_notice");
     const runId = RunId.make("run_restart_notice");
     const rootNodeId = NodeId.make("node_restart_notice");
+    const toolNodeId = NodeId.make("node_restart_edit");
+    const providerThreadId = ProviderThreadId.make("provider_thread_restart_notice");
+    const providerTurnId = ProviderTurnId.make("turn_restart_notice");
     const heldRunId = RunId.make("run_restart_waits_for_memory");
     const heldNodeId = NodeId.make("node_restart_waits_for_memory");
     let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
@@ -654,7 +657,14 @@ it.effect.each([false, true])(
         },
       ],
       providerTurns: [
-        { runAttemptId: RunAttemptId.make("attempt_restart_notice"), status: "running" },
+        {
+          id: providerTurnId,
+          providerThreadId,
+          nodeId: rootNodeId,
+          runAttemptId: RunAttemptId.make("attempt_restart_notice"),
+          ordinal: 1,
+          status: "running",
+        },
       ],
       runs: [
         {
@@ -698,6 +708,9 @@ it.effect.each([false, true])(
                 id: "guard-request",
                 threadId,
                 runId,
+                nodeId: rootNodeId,
+                providerThreadId,
+                providerTurnId,
                 type: "run_interrupt_request",
                 status: "completed",
                 message: "Guard stopped",
@@ -710,6 +723,7 @@ it.effect.each([false, true])(
                     limit: 3,
                   },
                   inFlightAtAbort: 1,
+                  calls: [{ tool: "file_change", input: "edit", status: "unknown" }],
                 },
               },
             ]
@@ -724,6 +738,47 @@ it.effect.each([false, true])(
         },
       ],
     } as unknown as OrchestrationV2ThreadProjection;
+    const drained = {
+      ...projection,
+      providerTurns: [
+        ...projection.providerTurns,
+        {
+          ...projection.providerTurns[0],
+          id: ProviderTurnId.make("stale-turn"),
+          runAttemptId: RunAttemptId.make("earlier-attempt"),
+          ordinal: 2,
+        },
+      ],
+      nodes: [
+        {
+          id: toolNodeId,
+          threadId,
+          runId,
+          rootNodeId,
+          parentNodeId: rootNodeId,
+          providerThreadId,
+          providerTurnId,
+          kind: "tool_call",
+          status: "completed",
+        },
+      ],
+      turnItems: [
+        {
+          id: "drained",
+          type: "file_change",
+          fileName: "file.ts",
+          diffStr: "SENTINEL",
+          threadId,
+          runId,
+          providerThreadId,
+          providerTurnId,
+          nodeId: toolNodeId,
+          parentItemId: null,
+          ordinal: 4,
+          status: "completed",
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
     const layer = ProviderRuntimeRecovery.layer.pipe(
       Layer.provide(ServerSettings.layerTest()),
       Layer.provide(
@@ -731,6 +786,7 @@ it.effect.each([false, true])(
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed(drained),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             // The crashed server's last commit, an hour before this restart.
@@ -778,6 +834,16 @@ it.effect.each([false, true])(
         guard ? 1 : 0,
       );
       assert.equal(run?.payload.abort?.cause.code, guard ? "thrash_circuit_breaker" : undefined);
+      if (guard) {
+        assert.deepEqual(run?.payload.abort?.calls, [
+          { tool: "file_change", input: "edit", status: "completed" },
+        ]);
+        assert.equal(run?.payload.abort?.inFlightAtAbort, 0);
+        assert.deepEqual(
+          committedInput?.effects.map((effect) => effect.request.type),
+          ["run.abort-notify"],
+        );
+      }
       assert.lengthOf(
         (committedInput?.effects ?? []).filter(
           (effect) => effect.request.type === "run.abort-notify",

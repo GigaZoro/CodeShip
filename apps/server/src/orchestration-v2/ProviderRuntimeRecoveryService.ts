@@ -18,6 +18,7 @@ import {
   orchestrationV2RunAwaitsMemory,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import { executionTurnItemTypes } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -31,7 +32,13 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
-import { abortDisposition, abortNotification, storedGuardRequest } from "./RunAbort.ts";
+import {
+  abortDisposition,
+  abortNotification,
+  loadAbortToolNodes,
+  makeAbortContext,
+  storedGuardRequest,
+} from "./RunAbort.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -736,6 +743,44 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  // The provider may have committed results between the interrupt request and a crash.
+  const recoverGuard = Effect.fn("ProviderRuntimeRecoveryService.recoverGuard")(function* (
+    run: RecoveryRun,
+    request: NonNullable<ReturnType<typeof storedGuardRequest>>,
+  ) {
+    const guard = request.guardAbort;
+    if (!guard) return;
+    if (!run.activeAttemptId || !request.providerTurnId) return { ...guard, calls: [] };
+    const { providerTurns, turnItems } = yield* projections.getThreadRecords(
+      run.threadId,
+      ["providerTurns", "turnItems"],
+      {
+        providerTurnAttemptIds: [run.activeAttemptId],
+        turnItemRunId: run.id,
+        turnItemTypes: executionTurnItemTypes,
+      },
+    );
+    const turn = providerTurns
+      .filter(
+        (candidate) =>
+          candidate.runAttemptId === run.activeAttemptId &&
+          candidate.providerThreadId === run.providerThreadId &&
+          candidate.nodeId === run.rootNodeId,
+      )
+      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    if (turn?.id !== request.providerTurnId) return;
+    const context = makeAbortContext(run, guard);
+    context.turn(turn);
+    for (const node of yield* loadAbortToolNodes(projections, run, turn, turnItems))
+      context.node(node);
+    for (const item of turnItems) context.observe(item);
+    return {
+      ...guard,
+      ...context.snapshot(),
+      inFlightAtAbort: context.countInFlight(turnItems),
+    };
+  });
+
   const reconcileProjection = Effect.fn("ProviderRuntimeRecoveryService.reconcileProjection")(
     function* (
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
@@ -826,6 +871,7 @@ export const make = Effect.gen(function* () {
       const unstartedRuns = runs.filter(
         (run) =>
           run.id !== rerunRun?.id &&
+          !pendingGuards.has(run.id) &&
           run.status === "starting" &&
           neverStarted(run) &&
           !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId) &&
@@ -1165,13 +1211,24 @@ export const make = Effect.gen(function* () {
       const guardWakes: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of runs) {
         const request = pendingGuards.get(run.id);
-        const guard = request?.guardAbort;
+        const guard =
+          request &&
+          (yield* recoverGuard(run, request).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "read-projections",
+                  threadId: run.threadId,
+                  cause,
+                }),
+            ),
+          ));
         const status = guard ? ("interrupted" as const) : ("cancelled" as const);
         const scheduled = guard?.cause.kind === "loop_guard" && guard.cause.role === "scheduled";
         const owned = guard && (scheduled || isDelegatedAppThread(projection.thread));
         const wake = guard && !owned && projection.thread.launchedFrom !== undefined;
         if (wake) guardWakes.push(abortNotification(run));
-        if (request) {
+        if (request && guard) {
           const rootNode = projection.nodes.find((node) => node.id === run.rootNodeId);
           const providerThread = projection.providerThreads.find(
             (thread) => thread.id === run.providerThreadId,

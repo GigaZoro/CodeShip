@@ -1179,6 +1179,8 @@ export const OrchestrationV2RunAbort = Schema.Struct({
       Schema.Struct({
         tool: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.tool)),
         input: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet)),
+        /** Provider acknowledgement only. An interrupted mutation may already have taken effect. */
+        status: Schema.optional(Schema.Literals(["completed", "failed", "unknown"])),
         error: Schema.optional(Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet))),
       }),
     ).check(Schema.isMaxLength(RUN_ABORT_LIMITS.calls)),

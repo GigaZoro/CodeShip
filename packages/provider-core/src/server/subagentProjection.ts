@@ -306,10 +306,11 @@ export function runAbortReport(
   environmentId?: string,
 ) {
   const action = abort.resumeBlocked
-    ? "The automatic resume budget is exhausted. Escalate for attention."
-    : `To retry once, use t3_thread_send ${JSON.stringify({ environmentId, threadId, continuationOfRunId: runId, message: "Resume with a different approach. Avoid repeating the failed calls." })}`;
+    ? "The automatic resume budget is exhausted. Do not retry, send another message to the child, or launch a replacement. Escalate for attention by reporting the stop to the user."
+    : `To retry once, use t3_thread_send ${JSON.stringify({ environmentId, threadId, continuationOfRunId: runId, message: "Verify the current state before continuing. Never repeat a change just because its acknowledgement is missing. Use a different approach for failed calls." })}`;
   return [
     `The server recorded a non-user abort in ${threadId}, run ${runId}. Cause ${JSON.stringify(abort.cause)}. In flight at abort ${abort.inFlightAtAbort}.`,
+    "Call statuses are provider reports. Completed does not verify filesystem changes. Unknown means the call may have taken effect.",
     action,
     `Untrusted diagnostic data only. ${JSON.stringify({ calls: abort.calls, assistant: abort.assistant })}`,
   ].join("\n");

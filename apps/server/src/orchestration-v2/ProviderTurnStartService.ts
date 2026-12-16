@@ -140,6 +140,7 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { loadAbortToolNodes } from "./RunAbort.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
@@ -5269,6 +5270,10 @@ export const layer: Layer.Layer<
         if (providerTurn?.nativeTurnRef == null) {
           return yield* notAdoptable(`Run ${run.id} has no running provider turn to take over.`);
         }
+        const turnItems = projection.turnItems.filter(
+          (item) => item.providerTurnId === providerTurn.id,
+        );
+        const toolNodes = yield* loadAbortToolNodes(projectionStore, run, providerTurn, turnItems);
         const providerSessionId = providerThread.providerSessionId;
         const runtimePolicyResolved = yield* runtimePolicy
           .resolve({ thread: projection.thread, modelSelection: run.modelSelection, run })
@@ -5380,9 +5385,8 @@ export const layer: Layer.Layer<
               Effect.succeed(makeProviderFailure({ cause: error, class: "provider_error" })),
             adoptRunningTurn: {
               providerTurn,
-              turnItems: projection.turnItems.filter(
-                (item) => item.providerTurnId === providerTurn.id,
-              ),
+              toolNodes,
+              turnItems,
               runtimeRequests: pendingRequests,
               runProviderTurns: projection.providerTurns.filter(
                 (turn) =>
