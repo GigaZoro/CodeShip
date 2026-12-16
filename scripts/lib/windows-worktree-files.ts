@@ -9,11 +9,7 @@ export const windowsSetupHost = NodeOS.platform() === "win32";
 const readyMarker = "ready\n";
 
 // NTFS exposes streams and reparse tags on the entry itself when opened without traversal.
-const inspect = String.raw`
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-try {
-Add-Type -TypeDefinition @'
+const worktreeFiles = String.raw`
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -28,6 +24,8 @@ public static class WorktreeFiles {
   const uint SafeAttributes = Directory | Reparse | 0x02 | 0x20 | 0x80;
   const uint Junction = 0xa0000003, Symlink = 0xa000000c;
   const int FileStreamInfo = 7, FileAttributeTagInfo = 9, FileEaInformation = 7;
+  const int FileIdInfo = 18, FileDispositionInfoEx = 21;
+  const uint Delete = 0x10000, DispositionDelete = 1, PosixSemantics = 2, IgnoreReadOnly = 0x10;
   const uint ReadControl = 0x20000, ReadAttributes = 0x80, ReadEa = 8;
   const uint ShareReadWrite = 3, OpenExisting = 3, BackupSemanticsAndOpenReparse = 0x02200000;
   const uint OwnerAndDacl = 5, DaclAutoInherit = 1;
@@ -51,6 +49,8 @@ public static class WorktreeFiles {
     uint disposition, uint flags, IntPtr template);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int kind, byte[] buffer, int length);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, ref uint flags, int length);
   [DllImport("ntdll.dll")]
   static extern int NtQueryInformationFile(SafeFileHandle h, IntPtr status, out int result, int length, int kind);
   [DllImport("advapi32.dll", SetLastError = true)]
@@ -79,13 +79,13 @@ public static class WorktreeFiles {
     if (!ok) throw new Refusal(check, code);
   }
 
-  public static string Check(string root, string[] links, string[] modules, bool privateStage, string[] targets, bool noWriters) {
+  public static string Run(string root, string[] links, string[] modules, bool privateStage, string[] targets, bool noWriters, string removeStageId) {
     try {
       var drive = new DriveInfo(Path.GetPathRoot(root));
       Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
       using (var user = WindowsIdentity.GetCurrent()) {
         var scan = new Scan(links, modules, privateStage, targets, user, noWriters);
-        try { scan.Root(root); }
+        try { scan.Root(root, removeStageId); }
         finally { Marshal.FreeHGlobal(scan.Status); }
       }
       return "verified";
@@ -105,6 +105,7 @@ public static class WorktreeFiles {
     readonly byte[] Buffer = new byte[65536];
     public readonly IntPtr Status = Marshal.AllocHGlobal(2 * IntPtr.Size);
     int Count;
+    ulong StageId;
 
     public Scan(string[] links, string[] modules, bool privateStage, string[] targets, WindowsIdentity user, bool noWriters) {
       NoWriters = noWriters;
@@ -148,13 +149,15 @@ public static class WorktreeFiles {
       return new RawSecurityDescriptor(Buffer, 0);
     }
 
-    public void Root(string root) {
+    public void Root(string root, string removeStageId) {
+      if (!String.IsNullOrEmpty(removeStageId))
+        Require(UInt64.TryParse(removeStageId, out StageId) && StageId != 0, "stage-id");
       const string extended = @"\\?\";
       using (var parent = Open(extended + Path.GetDirectoryName(root), ReadControl | ReadAttributes)) {
         uint tag;
         Require((ReadAttributesAndTag(parent, out tag) & (Directory | Reparse)) == Directory,
           "reparse-parent");
-        Entry(extended + root, "", false, Targets == null, 0, ReadSecurity(parent));
+        Entry(extended + root, "", false, Targets == null, 0, StageId == 0 ? ReadSecurity(parent) : null);
       }
     }
 
@@ -194,6 +197,10 @@ public static class WorktreeFiles {
 
     void Entry(string path, string relative, bool insideModules, bool selected, int depth, RawSecurityDescriptor parent) {
       Require(depth < 128 && ++Count <= 2000000, "inspection-limit");
+      if (StageId != 0) {
+        RemoveEntry(path, relative, depth);
+        return;
+      }
       using (var handle = Open(path, ReadControl | ReadAttributes | ReadEa, NoWriters && Targets.Contains(relative))) {
         uint tag;
         uint attrs = ReadAttributesAndTag(handle, out tag);
@@ -224,6 +231,24 @@ public static class WorktreeFiles {
       }
     }
 
+    // Keep each ancestor open without delete sharing. A reparse point is a leaf, and
+    // deletion acts on the very handle inspected, even for read-only store hardlinks.
+    void RemoveEntry(string path, string relative, int depth) {
+      using (var handle = Open(path, Delete | ReadAttributes)) {
+        uint tag;
+        uint attrs = ReadAttributesAndTag(handle, out tag);
+        bool directory = (attrs & (Directory | Reparse)) == Directory;
+        if (depth == 0) {
+          Require(directory && GetFileInformationByHandleEx(handle, FileIdInfo, Buffer, Buffer.Length)
+            && BitConverter.ToUInt64(Buffer, 8) == StageId, "stage-changed");
+        }
+        if (directory) Children(path, relative, false, true, depth, null);
+        uint flags = DispositionDelete | PosixSemantics | IgnoreReadOnly;
+        Require(SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4),
+          "remove-entry", Marshal.GetLastWin32Error());
+      }
+    }
+
     void Children(string path, string relative, bool insideModules, bool selected, int depth, RawSecurityDescriptor parent) {
       FindData data;
       var find = FindFirstFileW(path + @"\*", out data);
@@ -249,12 +274,18 @@ public static class WorktreeFiles {
     }
   }
 }
-'@
+`;
+
+const inspect = String.raw`
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try {
+Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine())))
 [Console]::Write("ready" + [char]10)
 [Console]::Out.Flush()
 $inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$inputData.targets) }
-[Console]::Write([WorktreeFiles]::Check($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, $inputData.privateStage, $targets, $inputData.noWriters))
+[Console]::Write([WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, $inputData.privateStage, $targets, $inputData.noWriters, $inputData.removeStageId))
 } catch {
   [Console]::Write('powershell-bootstrap')
 }
@@ -270,7 +301,7 @@ export class WindowsWorktreeInspectionError extends Error {
   }
 }
 
-export const checkWindowsWorktreeFiles = (
+const runWindowsWorktreeFiles = (
   root: string,
   options: {
     links?: readonly string[];
@@ -280,7 +311,8 @@ export const checkWindowsWorktreeFiles = (
     noWriters?: boolean;
     scanTimeoutMs?: number;
     signal?: AbortSignal;
-  } = {},
+  },
+  removeStageId?: bigint,
 ) =>
   new Promise<void>((resolve, reject) => {
     const systemRoot = process.env.SystemRoot;
@@ -323,11 +355,14 @@ export const checkWindowsWorktreeFiles = (
       privateStage,
       targets,
       noWriters: options.noWriters,
+      removeStageId: removeStageId?.toString(),
     }).replace(
       /[^\x20-\x7e]/g,
       (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
     );
     child.stdin?.on("error", () => reject(new WindowsWorktreeInspectionError("powershell-input")));
+    // The full native source exceeds CreateProcess's command-line limit when encoded as UTF-16.
+    child.stdin?.write(Buffer.from(worktreeFiles).toString("base64") + "\n");
     let preamble = "";
     const onOutput = (chunk: Buffer | string) => {
       preamble += chunk.toString();
@@ -345,3 +380,11 @@ export const checkWindowsWorktreeFiles = (
     };
     child.stdout?.on("data", onOutput);
   });
+
+export const checkWindowsWorktreeFiles = (
+  root: string,
+  options: Parameters<typeof runWindowsWorktreeFiles>[1] = {},
+) => runWindowsWorktreeFiles(root, options);
+
+export const removeWindowsDependencyStage = (stage: string, id: bigint) =>
+  runWindowsWorktreeFiles(stage, {}, id);

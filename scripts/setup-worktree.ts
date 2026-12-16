@@ -21,6 +21,7 @@ import {
 } from "./lib/install-worktree-dependencies.ts";
 import {
   checkWindowsWorktreeFiles,
+  removeWindowsDependencyStage,
   WindowsWorktreeInspectionError,
   windowsSetupHost as isWindows,
 } from "./lib/windows-worktree-files.ts";
@@ -82,6 +83,43 @@ const readMarker = (file: string, limit: number, allowHardlink = false) => {
   if (!stat.isFile() || (!allowHardlink && stat.nlink !== 1) || stat.size > limit)
     throw new Error(`Unrecognized setup marker: ${file}`);
   return NodeFS.readFileSync(file, "utf8");
+};
+
+// Older setups left no stage receipt. Only reclaim their detached private clone,
+// never a directory that merely shares its name or still has an installer.
+const previousStageId = async (head: string) => {
+  const stage = NodeFS.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
+  if (!stage) return;
+  if (!stage.isDirectory() || stage.ino === 0n) throw new Error("Unrecognized stage root");
+  const config = "repo/.git/config";
+  const revision = "repo/.git/HEAD";
+  await checkWindowsWorktreeFiles(staging, { targets: [config, revision] });
+  const names = NodeFS.readdirSync(staging);
+  const origin = readMarker(NodePath.join(staging, config), 64 * 1024)?.match(
+    /^\[remote "origin"\]\r?\n\s*url = (.+)$/m,
+  )?.[1];
+  if (
+    names.length !== 1 ||
+    names[0] !== "repo" ||
+    !origin ||
+    !NodePath.isAbsolute(origin) ||
+    NodePath.relative(worktree, origin) !== "" ||
+    readMarker(NodePath.join(staging, revision), 128)?.trim() !== head
+  )
+    throw new Error("Unrecognized or unfinished private clone");
+  return stage.ino;
+};
+
+const cleanDependencyStage = async (stage: { id: bigint } | { head: string }) => {
+  try {
+    const id = "id" in stage ? stage.id : await previousStageId(stage.head);
+    if (id === undefined) return;
+    await removeWindowsDependencyStage(staging, id);
+    process.stderr.write(`Removed dependency stage at ${staging}.\n`);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`Preserving dependency stage at ${staging}. ${reason}\n`);
+  }
 };
 
 const clearClaim = (directory: string) => {
@@ -284,6 +322,7 @@ const setup = async () => {
   NodeFS.mkdirSync(claim, { mode: 0o700 });
   const ownClaim = isWindows ? NodeFS.lstatSync(claim, { bigint: true }) : undefined;
   let running = false;
+  let deferredStage: bigint | undefined;
   try {
     let preservedClaim: string | undefined;
     for (const name of NodeFS.readdirSync(markerDir)) {
@@ -337,6 +376,13 @@ const setup = async () => {
 
     if (!canRecordProof && (previous !== undefined || previousFailure !== undefined))
       throw new Error("Existing setup markers could not be verified. Keeping them in place.");
+    if (
+      isWindows &&
+      canRecordProof &&
+      context &&
+      (previousDone !== undefined || previousFailure !== undefined)
+    )
+      await cleanDependencyStage({ head: priorProof?.head ?? context.head });
     if (previous !== undefined) NodeFS.unlinkSync(runningMarker);
     if (previousFailure !== undefined) NodeFS.unlinkSync(failedMarker);
     NodeFS.writeFileSync(runningMarker, `${process.pid}\n`, { flag: "wx" });
@@ -393,9 +439,22 @@ const setup = async () => {
       context &&
       canRecordProof &&
       verifiedModules.size === 0 &&
-      (await installWorktreeDependencies(worktree, context.head, staging, claimName, install));
+      (await installWorktreeDependencies(
+        worktree,
+        context.head,
+        staging,
+        claimName,
+        install,
+        (id) => {
+          deferredStage = id;
+        },
+      ));
     if (!sealed) {
-      if (await hasSetupEntry(staging))
+      if (deferredStage !== undefined)
+        process.stderr.write(
+          "Attempting an in-place install before removing the dependency stage.\n",
+        );
+      else if (await hasSetupEntry(staging))
         process.stderr.write(
           `Preserving dependency stage at ${staging}. Attempting an in-place install.\n`,
         );
@@ -449,8 +508,10 @@ const setup = async () => {
     }
     throw error;
   } finally {
-    if (running && readMarker(runningMarker, 32) === `${process.pid}\n`)
+    if (running && readMarker(runningMarker, 32) === `${process.pid}\n`) {
+      if (deferredStage !== undefined) await cleanDependencyStage({ id: deferredStage });
       NodeFS.unlinkSync(runningMarker);
+    }
     if (isWindows) {
       const current = NodeFS.lstatSync(claim, { bigint: true, throwIfNoEntry: false });
       if (

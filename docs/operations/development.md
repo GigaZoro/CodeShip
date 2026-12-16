@@ -382,7 +382,9 @@ not download.
   With no `node_modules` and no `.t3/setup-*` marker, run `T3CODE_PROJECT_ROOT=<main checkout> node scripts/setup-worktree.ts` from the worktree.
   Setup needs the main checkout path before it can write its markers.
 - **Interrupted worktree setup.**
-  If a retry reports a preserved `.t3/setup-stage`, it attempts to install dependencies in place and keeps the stage for inspection.
+  On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
+  A retry also cleans up a recognized `.t3/setup-stage` from a completed or failed run.
+  Setup reports why it keeps a stage when it can't confirm ownership or an installer may still be writing.
   Before moving a stage or a `setup-owner-<pid>` directory aside, verify the setup process and its child installers have stopped and preserve any files you need.
   If `.t3/setup-install-in-place` blocks a retry, verify the same processes have stopped, move the named marker aside, and rerun setup.
 - **A stale worktree.** A work order can name a commit newer than the worktree's base. Run `git fetch origin` and `git log --oneline HEAD..origin/main -- <files>` first, and rebase before designing.

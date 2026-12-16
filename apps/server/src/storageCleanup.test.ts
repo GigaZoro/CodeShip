@@ -2472,6 +2472,8 @@ describe("owned setup output", () => {
     "a private file stream",
     "a private directory stream",
     "unverifiable staged setup output",
+    "an in-place failure after stage inspection",
+    "a completed setup with a leftover stage",
     "a custom dependency ACL",
     "an existing stage junction",
     "a tracked stream on repeat",
@@ -2498,6 +2500,8 @@ describe("owned setup output", () => {
       "a private file stream",
       "a private directory stream",
       "unverifiable staged setup output",
+      "an in-place failure after stage inspection",
+      "a completed setup with a leftover stage",
       "a custom dependency ACL",
       "an existing stage junction",
       "a tracked stream on repeat",
@@ -2633,6 +2637,7 @@ import * as path from "node:path";
 if (process.env.T3_TEST_REJECT_INSTALL) throw new Error("unexpected repeat install");
 const inWindowsStage = process.platform === "win32" && process.cwd().includes(path.sep + "setup-stage" + path.sep);
 fs.appendFileSync(process.env.T3_TEST_INSTALL_LOG, (inWindowsStage ? "stage" : "install") + "\n");
+if (!inWindowsStage && process.env.T3_TEST_FAIL_FALLBACK) throw new Error("failed fallback");
 if (inWindowsStage && process.env.T3_TEST_SETUP_PID) {
   fs.writeFileSync("owner-sentinel.txt", "keep");
   process.kill(Number(process.env.T3_TEST_SETUP_PID), "SIGKILL");
@@ -2665,6 +2670,7 @@ if (process.env.T3_TEST_STORE && !fs.existsSync("node_modules/shared.js")) {
 }
 if (process.env.T3_TEST_STAGE_STREAM && inWindowsStage) {
   fs.writeFileSync("node_modules/.pnpm/example/node_modules/example/index.js:private", "keep");
+  fs.symlinkSync(process.env.T3_TEST_VP, "node_modules/outside", "junction");
 }
 fs.writeFileSync("node_modules/.modules.yaml", JSON.stringify({ storeDir: process.env.T3_TEST_VP }));
 const cwd = process.cwd();
@@ -2695,7 +2701,8 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           }
           yield* fs.writeFileString(NodePath.join(fixturePackageManager, "shared.js"), "shared");
           const race = scenario === "a dependency added during setup";
-          const stageStream = scenario === "unverifiable staged setup output";
+          const failFallback = scenario === "an in-place failure after stage inspection";
+          const stageStream = scenario === "unverifiable staged setup output" || failFallback;
           const outsidePnpmfile = scenario === "a staged pnpmfile outside the checkout";
           const outsideConfig = NodePath.join(fixturePackageManager, "outside.cjs");
           const installLog = NodePath.join(fixturePackageManager, "install.log");
@@ -2710,6 +2717,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3_TEST_INSTALL_LOG: installLog,
             T3_TEST_OUTSIDE_PNPMFILE: outsidePnpmfile ? outsideConfig : "",
             T3_TEST_STAGE_STREAM: stageStream ? "1" : "",
+            T3_TEST_FAIL_FALLBACK: failFallback ? "1" : "",
             T3_TEST_VP: fixturePackageManager,
             T3_TEST_STORE: isWindowsHost ? fixturePackageManager : "",
             T3CODE_PROJECT_ROOT: repo,
@@ -2841,7 +2849,19 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             yield* Effect.promise(() => NodeFSP.writeFile(claimStream, "preserve"));
           }
           const setup = yield* runSetup();
-          expect(setup.success, setup.output).toBe(!race);
+          expect(setup.success, setup.output).toBe(!race && !failFallback);
+          const setupStage = NodePath.join(worktree, ".t3/setup-stage");
+          const leavePrivateClone = () =>
+            Effect.gen(function* () {
+              const copy = NodePath.join(setupStage, "repo");
+              yield* command(worktree, ["clone", "--quiet", "--shared", "--", worktree, copy]);
+              yield* command(copy, ["checkout", "--detach", "HEAD"]);
+              yield* fs.makeDirectory(NodePath.join(copy, "node_modules"));
+              yield* fs.writeFileString(sentinel, "keep");
+              yield* Effect.promise(() =>
+                NodeFSP.symlink(repo, NodePath.join(copy, "node_modules/outside"), "junction"),
+              );
+            });
           if (existingStage || interruptedInstall)
             expect(setup.output).toContain(
               NodePath.join(".t3", "setup-stage") + ". Attempting an in-place install.",
@@ -2850,6 +2870,22 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           if (stageStream) {
             expect(setup.output).toContain("Windows worktree inspection failed (private-stream)");
             expect(setup.output).not.toContain("-EncodedCommand");
+            expect(yield* fs.readFileString(installLog)).toBe("stage\ninstall\n");
+            expect(yield* fs.exists(setupStage), setup.output).toBe(false);
+            expect(
+              yield* fs.readFileString(NodePath.join(fixturePackageManager, "shared.js")),
+            ).toBe("shared");
+            if (failFallback) {
+              expect(yield* fs.readFileString(failed)).toContain("failed fallback");
+              expect(yield* fs.exists(done)).toBe(false);
+              yield* leavePrivateClone();
+              const retry = yield* runSetup();
+              expect(retry.success).toBe(false);
+              expect(yield* fs.readFileString(installLog)).toBe("stage\ninstall\nstage\ninstall\n");
+              expect(yield* fs.exists(setupStage), retry.output).toBe(false);
+              expect(yield* fs.readFileString(sentinel)).toBe("keep");
+              return;
+            }
           }
           expect(yield* fs.exists(done)).toBe(!race);
           const inPlace =
@@ -2921,6 +2957,14 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           let customAcl: string | undefined;
           let refreshedInputs = false;
           switch (scenario) {
+            case "a completed setup with a leftover stage": {
+              yield* leavePrivateClone();
+              const repeated = yield* runSetup(true);
+              expect(repeated.success, repeated.output).toBe(true);
+              expect(yield* fs.exists(setupStage), repeated.output).toBe(false);
+              expect(yield* fs.readFileString(sentinel)).toBe("keep");
+              break;
+            }
             case "a dirty lock on repeat":
             case "a dirty manifest on repeat":
             case "an ignored override on repeat":
@@ -2951,10 +2995,11 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               refreshedInputs = true;
               break;
             }
+            case "an existing stage junction":
             case "two in-place reruns":
             case "an interrupted install followed by two reruns": {
               const priorInstalls = interruptedInstall ? "stage\ninstall\n" : "install\n";
-              const reruns = interruptedInstall ? 1 : 2;
+              const reruns = interruptedInstall || existingStage ? 1 : 2;
               for (let i = 0; i < reruns; i++) {
                 const repeated = yield* runSetup();
                 expect(repeated.success, repeated.output).toBe(true);
@@ -3176,6 +3221,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           }
           const released =
             scenario === "standard setup only" ||
+            scenario === "a completed setup with a leftover stage" ||
             expiredCache ||
             scenario === "idle dependencies removed after queueing" ||
             scenario === "a dead setup owner" ||
@@ -3190,7 +3236,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               : {
                   outcome: "kept",
                   reason:
-                    stageStream || existingStage || interruptedInstall
+                    existingStage || interruptedInstall
                       ? "Worktree has a preserved setup stage"
                       : race ||
                           inPlace ||
@@ -3261,18 +3307,6 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             expect((yield* dependencyAcl()) === customAcl).toBe(true);
             expect(yield* fs.readFileString(NodePath.join(dependency, "index.js"))).toBe("module");
           }
-          if (stageStream)
-            expect(
-              yield* Effect.promise(() =>
-                NodeFSP.readFile(
-                  NodePath.join(
-                    worktree,
-                    ".t3/setup-stage/repo/node_modules/.pnpm/example/node_modules/example/index.js:private",
-                  ),
-                  "utf8",
-                ),
-              ),
-            ).toBe("keep");
           if (
             scenario === "a private file stream" ||
             scenario === "a private directory stream" ||
