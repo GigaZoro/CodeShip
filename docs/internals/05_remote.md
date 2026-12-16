@@ -6,9 +6,10 @@ execution model.
 
 ## Identity is independent of the route
 
-- An environment keeps its ID across restarts and endpoint changes. Repository identity can
-  correlate clones across environments (preferring `upstream` for PR features, grouping forks by
-  `origin`), but work never silently crosses environments.
+- An environment keeps its ID across restarts and endpoint changes. The canonical repository
+  key prefers `upstream` for matching clones across environments. Clients group forks by
+  `origin`. GitHub pull requests use `origin` unless `gh repo set-default` selects another
+  checkout remote. Work never silently crosses environments.
 - [Environment ID initialization](../../apps/server/src/environment/ServerEnvironment.ts) publishes
   atomically and retains repair state so concurrent initializers choose the same winner; do not
   sweep that recovery state as temp cleanup.

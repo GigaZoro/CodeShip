@@ -1,6 +1,6 @@
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { SourceControlProviderError } from "@t3tools/contracts/sourceControl";
-import { markedGitHubRemote } from "@t3tools/source-control-github/shared/definition";
+import { selectGitHubRemotes } from "@t3tools/source-control-github/shared/definition";
 import { repositoryPathFromRemoteUrl } from "@t3tools/source-control-core/server/SourceControlProvider";
 import { withoutRemoteUrlCredentials } from "@t3tools/shared/cloneUrl";
 import { canonicalRepositoryPath, parseConfiguredRemoteUrls } from "@t3tools/shared/git";
@@ -127,12 +127,7 @@ function parseRemoteFetchUrls(
       (sourceControlDefinitions.recognizeRemote(configuredUrl)?.kind ?? "unknown") !== "unknown"
         ? configuredUrl
         : fetchUrl;
-    if (
-      direction !== "fetch" ||
-      remoteName.length === 0 ||
-      remoteUrl.length === 0 ||
-      isLocalRemoteUrl(remoteUrl)
-    ) {
+    if (direction !== "fetch" || remoteName.length === 0 || remoteUrl.length === 0) {
       continue;
     }
     // The identity names the remote, not the login used to reach it.
@@ -367,10 +362,13 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     });
   const resolved = marks.stdout;
   const remotes = parseRemoteFetchUrls(remoteResult.stdout, parseConfiguredRemoteUrls(resolved));
-  const marked = markedGitHubRemote(remotes, resolved);
-  const remote = marked ?? pickPrimaryRemote(remotes);
+  const { marked, origin, pullRequestRemote } = selectGitHubRemotes(remotes, resolved);
+  for (const [name, url] of remotes) {
+    if (isLocalRemoteUrl(url)) remotes.delete(name);
+  }
+  const remote = marked && remotes.has(marked.remoteName) ? marked : pickPrimaryRemote(remotes);
   if (!remote) return null;
-  const originUrl = remotes.get("origin");
+  const originUrl = remotes.get(origin ?? "origin");
   const keyUrl = yield* sshResolvedRemoteUrl(remote.remoteUrl);
   const originKeyUrl =
     originUrl === undefined || originUrl === remote.remoteUrl
@@ -385,13 +383,11 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
   });
   // Keep the upstream key for cross-machine matching. PR lists and bare numbers must agree
   // with creation, even when the checkout has both an upstream and a fork.
-  if (marked === null || (!marked && !originUrl && remotes.size > 1))
+  if (pullRequestRemote === remote.remoteName) return { project, pullRequests: project };
+  if (!pullRequestRemote || pullRequestRemote !== origin || !originUrl || !originKeyUrl)
     return { project, pullRequests: null };
-  if (marked || !originUrl || !originKeyUrl || remote.remoteName === "origin") {
-    return { project, pullRequests: project };
-  }
   const pullRequests = buildRepositoryIdentity({
-    remoteName: "origin",
+    remoteName: pullRequestRemote,
     remoteUrl: originUrl,
     keyUrl: originKeyUrl,
     originUrl,

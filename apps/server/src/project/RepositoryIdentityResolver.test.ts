@@ -553,6 +553,24 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 
+  it.effect("matches the GitHub PR destination for mixed-case and local remotes", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pr-remotes-" });
+      const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+      const lookup = () => resolver.resolve(cwd, { refresh: true, forPullRequests: true });
+      yield* git(cwd, ["init"]);
+      yield* git(cwd, ["remote", "add", "upstream", "https://github.com/acme/web.git"]);
+      yield* git(cwd, ["remote", "add", "Origin", "https://github.com/me/web.git"]);
+      expect((yield* lookup())?.canonicalKey).toBe("github.com/me/web");
+      yield* git(cwd, ["remote", "set-url", "Origin", "."]);
+      expect(yield* lookup()).toBeNull();
+      yield* git(cwd, ["remote", "set-url", "Origin", "https://github.com/me/web.git"]);
+      yield* git(cwd, ["remote", "add", "origin", "https://github.com/other/web.git"]);
+      expect(yield* lookup()).toBeNull();
+    }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
+  );
+
   it.effect("uses the fork as the identity when gh repo set-default points at it", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

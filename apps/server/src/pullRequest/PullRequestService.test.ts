@@ -362,7 +362,13 @@ function makeService(input: {
             }),
         }),
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-          resolve: input.resolveRepositoryIdentity ?? (() => Effect.succeed(null)),
+          resolve:
+            input.resolveRepositoryIdentity ??
+            ((cwd) =>
+              Effect.succeed(
+                input.projects.find((project) => project.workspaceRoot === cwd)
+                  ?.repositoryIdentity ?? null,
+              )),
         }),
         SourceControlRateLimit.layer,
         PullRequestFilesViewed.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
@@ -2326,6 +2332,27 @@ it.effect("lists and addresses PRs in a fork even when the project is grouped by
     assert.strictEqual(listed.entries[0]?.repository, "me/web-fork");
     const addressed = yield* service.addressedProject(upstream.id);
     assert.strictEqual(addressed?.repositoryIdentity?.canonicalKey, fork.canonicalKey);
+  }),
+);
+
+it.effect("does not address a cached GitHub project with an ambiguous PR destination", () =>
+  Effect.gen(function* () {
+    const cached = project({
+      id: "web",
+      title: "web",
+      workspaceRoot: "/web",
+      repository: "acme/web",
+    });
+    const service = yield* makeService({
+      projects: [cached],
+      providers: [fakePullRequestProvider(SourceControlProviderKind.make("github"), {})],
+      resolveRepositoryIdentity: (_, options) =>
+        Effect.succeed(options?.forPullRequests ? null : cached.repositoryIdentity!),
+    });
+
+    const addressed = yield* service.addressedProject(cached.id);
+    assert.isNull(addressed?.repositoryIdentity);
+    assert.isFalse(yield* service.servesProject(cached.id));
   }),
 );
 

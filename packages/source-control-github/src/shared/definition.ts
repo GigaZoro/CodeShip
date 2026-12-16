@@ -24,7 +24,7 @@ import { gitHubReferenceAutolinks } from "./referenceAutolinks.ts";
 
 // A gh default can name a parent by OWNER/REPO. Only follow it to a real fetch remote.
 // No default (undefined) allows origin, an ambiguous or missing target (null) does not.
-export function markedGitHubRemote(
+function markedGitHubRemote(
   remotes: ReadonlyMap<string, string>,
   resolved: string,
 ): { readonly remoteName: string; readonly remoteUrl: string } | null | undefined {
@@ -49,6 +49,17 @@ export function markedGitHubRemote(
         normalizeGitRemoteUrl(url).split("/").slice(1).join("/") === markedPath,
     ) ?? [];
   return remoteName && remoteUrl ? { remoteName, remoteUrl } : null;
+}
+
+// Count every fetch remote before filtering out local URLs or other hosts. Otherwise
+// an unusable origin can turn upstream into an apparently unambiguous sole remote.
+export function selectGitHubRemotes(remotes: ReadonlyMap<string, string>, resolved: string) {
+  const marked = markedGitHubRemote(remotes, resolved);
+  const origins = [...remotes.keys()].filter((name) => name.toLowerCase() === "origin");
+  const origin = origins.length === 1 ? origins[0] : undefined;
+  const sole = remotes.size === 1 ? remotes.keys().next().value : undefined;
+  const pullRequestRemote = marked === undefined ? (origin ?? sole) : marked?.remoteName;
+  return { marked, origin, pullRequestRemote };
 }
 
 const CHECKOUT_COMMAND = /^gh\s+pr\s+checkout\s+(.+)$/i;

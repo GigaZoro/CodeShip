@@ -5,7 +5,7 @@ import {
 } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
-import { definition, markedGitHubRemote } from "../shared/definition.ts";
+import { definition, selectGitHubRemotes } from "../shared/definition.ts";
 import { isGitHubHost } from "./GitHubCredentials.ts";
 
 export interface GitHubRepositoryLocator {
@@ -39,26 +39,21 @@ export function resolveGitHubRepository(input: {
     if (original && originalHost) return { name, url: original, host: originalHost };
     return { name, url, host: gitHubApiHostForRemote(url) };
   });
+  const remotes = new Map(fetchRemotes.map(({ name, url }) => [name, url]));
+  const { marked, origin, pullRequestRemote } = selectGitHubRemotes(remotes, input.resolved);
   const host =
     (input.hostHint === undefined ? undefined : apiHostForHint(input.hostHint, fetchRemotes)) ??
-    fetchRemotes.find((remote) => remote.name === "origin" && remote.host !== null)?.host ??
+    fetchRemotes.find((remote) => remote.name === origin)?.host ??
     fetchRemotes.find((remote) => remote.host !== null)?.host ??
     input.defaultHost;
-  const remotes = new Map(fetchRemotes.map(({ name, url }) => [name, url]));
-  const marked = markedGitHubRemote(remotes, input.resolved);
-  const origins = fetchRemotes.filter((remote) => remote.name.toLowerCase() === "origin");
-  const origin = origins[0];
-  let remote = origin;
-  if (marked !== undefined) {
-    remote = fetchRemotes.find((candidate) => candidate.name === marked?.remoteName);
-  } else if (!origin && fetchRemotes.length === 1) {
-    const sole = fetchRemotes[0]!;
-    if (!input.remoteName || input.remoteName === sole.name) remote = sole;
-  } else if (origins.length > 1) {
-    return { host, locator: null };
-  } else if (origin && (origin.host ?? parseGitRemoteHost(origin.url)?.host) !== host) {
-    // A caller explicitly bound to another host (e.g. Enterprise) must stay on that host.
-    remote = fetchRemotes.find((candidate) => candidate.name === input.remoteName);
+  let remote = fetchRemotes.find((candidate) => candidate.name === pullRequestRemote);
+  if (!marked && remote && input.remoteName !== undefined) {
+    if (!origin && input.remoteName !== remote.name) return { host, locator: null };
+    const remoteHost = remote.host ?? parseGitRemoteHost(remote.url)?.host;
+    if (remoteHost && remoteHost !== host) {
+      // A caller explicitly bound to another host (e.g. Enterprise) must stay on that host.
+      remote = fetchRemotes.find((candidate) => candidate.name === input.remoteName);
+    }
   }
   if (!remote) return { host, locator: null };
   const remoteHost = remote.host ?? parseGitRemoteHost(remote.url)?.host;

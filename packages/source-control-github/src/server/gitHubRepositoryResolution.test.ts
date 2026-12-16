@@ -58,6 +58,18 @@ describe("resolveGitHubRepository", () => {
     );
   });
 
+  it("uses a mixed-case origin for both host and repository and refuses a local origin", () => {
+    const parent = ["upstream", "https://github.com/acme/web.git"] as const;
+    const locator = resolveGitHubRepository({
+      remotes: remotes(parent, ["Origin", "https://github.example.com/me/web.git"]),
+      resolved: "",
+      hostHint: undefined,
+      defaultHost: "github.com",
+    }).locator;
+    assert.deepStrictEqual(locator, { host: "github.example.com", owner: "me", name: "web" });
+    assert.isNull(select({ remotes: remotes(parent, ["origin", "."]) }));
+  });
+
   it("honors a marked SSH alias origin over upstream", () => {
     for (const url of [
       "git@github.com-scale:me/web.git",

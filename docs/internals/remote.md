@@ -9,9 +9,9 @@ connections are local to a client profile; the server's identity and state are
 not. A repository identity can correlate clones across environments, but never
 routes work between them. A project and its threads belong to one environment;
 an agent reaches another environment's threads only through a peer link.
-The canonical key follows the `upstream` remote when one exists, so pull request
-features target the repository a fork tracks. A fork also reports its own
-`origin`, and clients group and label by that, so a fork never collapses into a
+The canonical key prefers `upstream` for matching clones. GitHub pull requests
+default to `origin` unless `gh repo set-default` selects another checkout remote.
+Clients group and label forks by `origin`, so a fork never collapses into a
 checkout of its upstream. Finding a project's copy on another machine, for a
 delegated or shared scheduled task, compares every key each side reports, origin
 first: a copy of the fork on a machine without the `upstream` remote reports only
