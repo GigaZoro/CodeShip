@@ -266,6 +266,8 @@ Any other conflict still stops the landing too.
 ### Lease lifetime
 
 The lander renews the lease every few minutes, so a lander that dies or sleeps frees main within ten minutes, and a turn ends three hours after its take.
+A lander that makes no progress for 30 minutes awake outside its checks loses the turn, and gives it back at most five minutes later even if its landing still waits on something.
+The lease names the step its lander is in and when that step began.
 Before its push the lander renews the lease once more, and it stops a push that would outlast that lease.
 A push whose answer was lost counts as landed when main is at its commit or descends from it.
 A waiting lander treats a lease as given up once it has watched it unchanged for ten minutes awake, or, for a holder on another machine, once its clock says the lease was last renewed more than twenty minutes ago,

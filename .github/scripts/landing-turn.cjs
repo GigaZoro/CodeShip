@@ -126,6 +126,12 @@ const MAX_WAIT_MS = TURN_MAX_MS + LEASE_TTL_MS + QUEUE_STALE_MS + LEASE_CALL_MS;
 // One fetch or push of main. Renewals go on through it, so a call that hangs would otherwise hold main until the
 // turn's end.
 const MAIN_CALL_MS = 10 * 60 * 1000;
+// A step under the turn other than a check, such as a fetch, rebase with its install, or push, ends well within this.
+// A landing that reports no progress for this long while it holds the turn has stalled, and gives the turn back: an
+// await nothing settles held main for 2h20m (AB#13452).
+const TURN_STEP_MAX_MS = 30 * 60 * 1000;
+// How long a landing may go on once it lost its turn before the turn is given back without it.
+const LOST_TURN_GRACE_MS = 5 * 60 * 1000;
 // A check slot is the scarcest thing landers share, and a third run of code that failed check:changed twice almost
 // always fails again: the lander fixes it first.
 const CHECK_FAILURES_MAX = 2;
@@ -179,7 +185,12 @@ function withoutEnvKeys(source, names) {
 }
 
 function gitCommand(cwd, args, { env, config = [] }) {
-  const flags = config.flatMap(([key, value]) => ["-c", `${key}=${value}`]);
+  // git detaches its automatic maintenance from the call, still holding the call's output; a stop that freezes it
+  // mid-detach left it stopped for good, holding the output and its lock (AB#11346). Other git use maintains the repo.
+  const flags = [["maintenance.auto", "false"], ...config].flatMap(([key, value]) => [
+    "-c",
+    `${key}=${value}`,
+  ]);
   const activeToken = activeTokenForCwd(cwd);
   const hasCallerToken = hasEnvKeyCaseInsensitive(env, ACTIVE_TOKEN_ENV);
   const baseEnv =
@@ -320,10 +331,10 @@ async function gitAsync(
  * A fetch from origin's main, given `timeoutMs` of `awakeClock`. A call's limit counts the machine's sleep, so a fetch
  * that ran out of it with less time awake runs again.
  */
-async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after }) {
+async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal }) {
   const started = awakeClock();
   for (;;) {
-    const result = await gitAsync(cwd, args, { timeoutMs, after, allowFailure: true });
+    const result = await gitAsync(cwd, args, { timeoutMs, after, signal, allowFailure: true });
     if (result.ok) return result;
     if (!result.timedOut || awakeClock() - started >= timeoutMs) {
       throw new Error(`git ${args[0]} failed: ${result.stderr}`);
@@ -728,6 +739,9 @@ class WaitAbortedError extends Error {
   }
 }
 
+/** The turn ended without its landing, which still waits on something that ignored the turn's loss. */
+class TurnAbandonedError extends Error {}
+
 /**
  * Shared state machine for `acquire` (sync) and `acquireAsync` (event-loop-friendly). Ages the wait and origin
  * failures on `awakeClock`, and the queue on the monotonic `clock`: other landers' entries go stale while this
@@ -947,18 +961,58 @@ function turnEnd(data) {
 }
 
 /**
- * Holds main's landing turn while `run(turn, signal, pushMain, publishCandidate)` runs, renewing every LEASE_RENEW_MS
- * up to the turn's end. `signal` aborts on turn loss; `pushMain` moves main atomically with the lease; `publishCandidate`
- * atomically publishes the candidate commit ref on the lease for the first waiter.
+ * Settles as `running` does, unless it goes on `graceMs` after `lost` aborted: then it awaits something that ignores
+ * the loss, and is left behind so that the turn ends without it.
+ */
+function endsWithTurn(running, lost, graceMs) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  let timer = null;
+  const giveUp = () => {
+    timer = setTimeout(() => {
+      process.stderr.write(
+        `landing turn: the landing went on ${graceMs / 1000} seconds after it lost main's landing turn; the turn ends without it.\n`,
+      );
+      reject(
+        new TurnAbandonedError(`landing turn: lost main's landing turn: ${lost.reason.message}`),
+      );
+    }, graceMs);
+  };
+  if (lost.aborted) giveUp();
+  else lost.addEventListener("abort", giveUp, { once: true });
+  Promise.resolve(running)
+    .then(resolve, reject)
+    .finally(() => {
+      clearTimeout(timer);
+      lost.removeEventListener("abort", giveUp);
+    });
+  return promise;
+}
+
+/**
+ * Holds main's landing turn while `run(turn, signal, pushMain, publishCandidate, progress)` runs, renewing up to the
+ * turn's end. `signal` aborts on turn loss; `pushMain` moves main with the lease; `publishCandidate` publishes the
+ * candidate on it. `progress(step, limitMs)` names the step the lease shows; one that outlasts its limit loses the turn.
  */
 async function runWithTurn(
-  { every = repeatEvery, after = runAfter, mainCallMs = MAIN_CALL_MS, ...options },
+  {
+    every = repeatEvery,
+    after = runAfter,
+    mainCallMs = MAIN_CALL_MS,
+    lostTurnGraceMs = LOST_TURN_GRACE_MS,
+    ...options
+  },
   run,
 ) {
   const now = options.now ?? Date.now;
   const awakeClock = options.awakeClock ?? awakeNow;
   const turn = await acquireAsync(options);
   const lost = new AbortController();
+  let step;
+  const progress = (name, limitMs = TURN_STEP_MAX_MS) => {
+    step = { name, at: now(), since: awakeClock(), limitMs };
+  };
+  progress("taken");
+  const stepFields = () => ({ step: step.name, step_at: new Date(step.at).toISOString() });
   // The last confirmed lease. Null once the push or the release has finished handling it.
   let current = turn;
   // Parsed payload of the last confirmed lease (updated with `candidate` once publication confirms).
@@ -1044,6 +1098,13 @@ async function runWithTurn(
         lose("the turn reached its end.");
         return true;
       }
+      const stalledMs = awakeClock() - step.since;
+      if (stalledMs >= step.limitMs) {
+        lose(
+          `the landing made no progress for ${Math.floor(stalledMs / 60_000)} minutes in its "${step.name}" step.`,
+        );
+        return true;
+      }
       try {
         if (!settle()) return false;
         const expiresAt = Math.min(at + LEASE_TTL_MS, turnEnd(data));
@@ -1053,6 +1114,7 @@ async function runWithTurn(
             ...data,
             // The take's commit, under which a worktree of this clone records its lander.
             turn,
+            ...stepFields(),
             renewed_at: new Date(at).toISOString(),
             expires_at: new Date(expiresAt).toISOString(),
           },
@@ -1103,6 +1165,7 @@ async function runWithTurn(
             ...data,
             candidate: candidateSha,
             turn,
+            ...stepFields(),
             renewed_at: new Date(at).toISOString(),
             expires_at: new Date(expiresAt).toISOString(),
           },
@@ -1133,6 +1196,7 @@ async function runWithTurn(
     // under the push, so the push starts on a fresh lease and is stopped before that lease runs out. A call's limit counts
     // the machine's sleep, so a push that ran out of it with less time awake runs again, on a renewed lease.
     const pushMain = async (branch, commit) => {
+      progress("push");
       cancel();
       let sent = false;
       let pushMessage = "";
@@ -1215,7 +1279,11 @@ async function runWithTurn(
     // A take confirmed late, after a lost answer, has already spent part of its lease.
     if (Date.parse(data.expires_at) - now() < LEASE_TTL_MS - LEASE_RENEW_MS) renewHeld();
     cancel = every(LEASE_RENEW_MS, renewHeld);
-    result = await run(turn, lost.signal, pushMain, publishCandidate);
+    result = await endsWithTurn(
+      run(turn, lost.signal, pushMain, publishCandidate, progress),
+      lost.signal,
+      lostTurnGraceMs,
+    );
   } finally {
     cancel();
     releaseTurn();
@@ -1425,10 +1493,13 @@ function stoppedRebase(cwd) {
 async function fetchMain(cwd, remote, branch, name, call) {
   const fetched = `refs/worktree/landing-turn/${name}`;
   const args = [...FETCH_OBJECTS, "--atomic", remote, `+refs/heads/${branch}:${fetched}`];
-  await fetchAwake(cwd, args, call);
-  const base = git(cwd, ["rev-parse", fetched]).stdout;
-  await dropTransientRef(cwd, fetched);
-  return base;
+  try {
+    await fetchAwake(cwd, args, call);
+    return git(cwd, ["rev-parse", fetched]).stdout;
+  } finally {
+    // A fetch stopped once its ref update began may have written it.
+    await dropTransientRef(cwd, fetched);
+  }
 }
 
 /**
@@ -2043,16 +2114,18 @@ function conflictsWith(cwd, base) {
 /**
  * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
  * rebase: the next landing would refuse it. Two branches that each appended a migration conflict in Migrations.ts
- * alone; the later one's migrations are renumbered after main's and the rebase goes on.
+ * alone; the later one's migrations are renumbered after main's and the rebase goes on. `progress` hears the
+ * rebase start once its prefetch has ended, so a turn's step limit times the two apart.
  */
 async function rebaseOnto(
   cwd,
   base,
-  { remote = "origin", signal, trackChild, report = () => {} } = {},
+  { remote = "origin", signal, trackChild, report = () => {}, progress = () => {} } = {},
 ) {
   throwIfAborted(signal);
   if (holds(cwd, base)) return;
   await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild });
+  progress("rebase");
   const tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
   const state = new Map(
     MIGRATION_REGISTRIES.map((registry) => [
@@ -4243,7 +4316,11 @@ async function runLanding(
           });
           if (controller.signal.aborted) return;
           try {
-            const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+            // The turn stops the watch at once, so a look in flight is stopped with it rather than awaited.
+            const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), {
+              ...mainCall,
+              signal: controller.signal,
+            });
             if (controller.signal.aborted || holds(cwd, latestBase)) continue;
             const files = conflictsWith(cwd, latestBase);
             if (files.length > 0 && !controller.signal.aborted) {
@@ -4266,6 +4343,7 @@ async function runLanding(
     const waited = record.begin("waitForTurn");
     let result;
     let releaseConfirmed;
+    let abandoned = false;
     try {
       ({ result, releaseConfirmed } = await runWithTurn(
         {
@@ -4279,7 +4357,7 @@ async function runLanding(
           checkAbort: () => checkHeadDrift() ?? conflictFound,
           ...rest,
         },
-        async (turn, signal, pushMain, publishCandidate) => {
+        async (turn, signal, pushMain, publishCandidate, progress) => {
           waited();
           await stopConflictWatch();
           const held = record.begin("leaseHold");
@@ -4288,6 +4366,7 @@ async function runLanding(
             const turnStarted = turnClock();
             const leftMs = turnEnd(JSON.parse(leaseLine(cwd, turn))) - now();
             const lostTurn = () => ({ status: "lost-turn", reason: signal.reason.message });
+            progress("fetch");
             const base = await fetchMain(cwd, remote, branch, turn, mainCall);
             record.note({ base });
             // The checks passed for this commit, not for one checked out during the wait or this fetch.
@@ -4301,7 +4380,10 @@ async function runLanding(
               await stopSpeculative("base does not match speculative candidate");
             }
             if (rebasedUnderTurn) {
-              await record.time("rebase", () => rebaseOnto(cwd, base, { remote, report }));
+              progress("prefetch");
+              await record.time("rebase", () =>
+                rebaseOnto(cwd, base, { remote, report, progress }),
+              );
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
               noteHead();
@@ -4352,6 +4434,7 @@ async function runLanding(
                   };
                   signal.addEventListener("abort", onTurnLost, { once: true });
                   if (signal.aborted) onTurnLost();
+                  progress("check", Infinity);
                   try {
                     await activeSpec.promise;
                   } finally {
@@ -4435,6 +4518,7 @@ async function runLanding(
                 if (signal.aborted) return lostTurn();
               }
               const verifyUnchanged = async (expectedTip, expectedBase) => {
+                progress("verify");
                 const moved = movedFrom(expectedTip);
                 if (moved) return moved;
                 const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
@@ -4448,6 +4532,7 @@ async function runLanding(
                 const finalizedTip = tip;
                 const finalizedBase = base;
                 const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                progress("finalize", Infinity);
                 const approved = await record.time("finalize", () =>
                   withPrivateCheckout(
                     {
@@ -4483,6 +4568,7 @@ async function runLanding(
               }
               if (rebasedUnderTurn && !speculativeReused && !turnLocalSignal.aborted) {
                 const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                progress("check", Infinity);
                 const passed = await checkOnce("underTurn", tipTree, base, () =>
                   record.time("underTurnCheck", () =>
                     checkUnderTurn(turn, base, budget, turnLocalSignal),
@@ -4502,6 +4588,7 @@ async function runLanding(
                 if (drift) return drift;
               }
               if (turnWinPromise) {
+                progress("windows-check", Infinity);
                 turnWinResult = await record.time("windowsCheck", () => turnWinPromise);
                 turnWinPromise = null;
               }
@@ -4523,6 +4610,7 @@ async function runLanding(
               if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
               return { status: "landed", commit: tip };
             } finally {
+              progress("ending");
               if (onTurnAbortForWin) signal.removeEventListener("abort", onTurnAbortForWin);
               if (turnWinController) turnWinController.abort();
               if (turnWinPromise) await turnWinPromise.catch(() => {});
@@ -4541,10 +4629,18 @@ async function runLanding(
         waited();
         return error.result;
       }
+      abandoned = error instanceof TurnAbandonedError;
       throw error;
     } finally {
-      await stopConflictWatch();
-      await stopSpeculative("landing finished");
+      if (abandoned) {
+        // What the abandoned landing waits on may be one of these stops, so they are started rather than awaited.
+        for (const stopping of [stopConflictWatch(), stopSpeculative("landing abandoned")]) {
+          stopping.catch((error) => process.stderr.write(`landing turn: ${error.message}\n`));
+        }
+      } else {
+        await stopConflictWatch();
+        await stopSpeculative("landing finished");
+      }
     }
     record.note({ releaseConfirmed });
     return releaseConfirmed ? result : { ...result, releaseConfirmed };
@@ -6856,6 +6952,8 @@ if (require.main === module) {
   }).then(finish, (error) => {
     console.error(error.message);
     finish(1);
+    // The landing it gave up on would keep this process alive, and its caller waiting, for as long as it waits.
+    if (error instanceof TurnAbandonedError) process.stderr.write("", () => process.exit(1));
   });
 }
 
@@ -6883,6 +6981,7 @@ module.exports = {
   FINAL_BASE_ENV,
   FINAL_REBASED_ENV,
   TURN_MAX_MS,
+  TURN_STEP_MAX_MS,
   LEASE_TTL_MS,
   LEASE_RENEW_MS,
   LEASE_RESERVE_MS,

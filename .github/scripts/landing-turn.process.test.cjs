@@ -13,6 +13,7 @@ const {
   LEASE_TTL_MS,
   TURN_ENV,
   TURN_MAX_MS,
+  TURN_STEP_MAX_MS,
   land,
   testing: { runCheck },
   verifyPush,
@@ -427,6 +428,68 @@ test("a fetch of main that stops answering ends the landing at its limit, with e
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// AB#13452: a landing awaited something that never settled and ignored the turn's loss, and held main for 2h20m.
+test(
+  "a landing stuck under its turn gives the turn back and ends without it",
+  POSIX_ONLY,
+  async () => {
+    const { root, origin, git, clone, commit } = setup();
+    let awake = 0;
+    let renew;
+    const signals = await signalServer(root, (name) => {
+      if (name !== "fetching") return;
+      // Nothing answers the fetch and its limit never runs out, so the landing waits on it past TURN_STEP_MAX_MS.
+      awake += TURN_STEP_MAX_MS;
+      renew();
+    });
+    try {
+      const dir = clone("lander");
+      commit(dir, "mine.txt");
+      const main = git(origin, "rev-parse", "main");
+      const marker = path.join(origin, "hang-fetch");
+      git(
+        dir,
+        "config",
+        "remote.origin.uploadpack",
+        [
+          "upload() {",
+          '  if [ -f "$1/hang-fetch" ]; then',
+          '    rm "$1/hang-fetch" || return 1',
+          `    ${signals.command("fetching")}`,
+          "    return 1",
+          "  fi",
+          '  git-upload-pack "$1"',
+          "}; upload",
+        ].join("\n"),
+      );
+
+      await assert.rejects(
+        land({
+          cwd: dir,
+          remote: "origin",
+          every: (_ms, tick) => {
+            renew = tick;
+            fs.writeFileSync(marker, "");
+            return () => {};
+          },
+          after: () => () => {},
+          awakeClock: () => awake,
+          lostTurnGraceMs: 0,
+          check: () => true,
+        }),
+        /lost main's landing turn: the landing made no progress for 30 minutes in its "fetch" step/,
+      );
+
+      assert.equal(git(origin, "for-each-ref", LEASE_REF), "");
+      assert.equal(git(origin, "rev-parse", "main"), main);
+    } finally {
+      // The abandoned landing goes on once its fetch ends, and then finds nothing left to change.
+      fs.rmSync(root, { recursive: true, force: true });
+      await signals.close();
+    }
+  },
+);
 
 test("a renewal origin does not answer keeps the turn, is reported once and is tried again at the next one", async () => {
   const { root, origin, git, clone } = setup();

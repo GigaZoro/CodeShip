@@ -325,15 +325,23 @@ test("a partial clone fetches the file versions its rebase merges before the reb
     git(seed, "push", "-q", "origin", "HEAD:main");
     git(lander, "fetch", "-q", "origin", "main");
     const base = git(lander, "rev-parse", "origin/main");
+    const tip = git(lander, "rev-parse", "HEAD");
+    const steps = [];
+    const progress = (step) => {
+      const present = spawnSync("git", ["-C", lander, "cat-file", "-e", `${base}:shared.txt`]);
+      steps.push({ step, head: git(lander, "rev-parse", "HEAD"), fetched: present.status === 0 });
+    };
 
     // A fetch from inside the rebase fails outright, as origin's refusal of a just-merged blob did.
     process.env.GIT_NO_LAZY_FETCH = "1";
     try {
-      await rebaseOnto(lander, base, { remote: pathToFileURL(origin).href });
+      await rebaseOnto(lander, base, { remote: pathToFileURL(origin).href, progress });
     } finally {
       delete process.env.GIT_NO_LAZY_FETCH;
     }
 
+    // AB#13452: a turn's 30-minute step limit times a slow prefetch apart from the rebase after it.
+    assert.deepEqual(steps, [{ step: "rebase", head: tip, fetched: true }]);
     assert.equal(git(lander, "rev-parse", "HEAD~5"), base);
     const lines = (file) => {
       const text = fs.readFileSync(path.join(lander, file), "utf8").split("\n");

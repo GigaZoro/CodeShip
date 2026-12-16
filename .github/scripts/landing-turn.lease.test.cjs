@@ -10,6 +10,7 @@ const {
   LEASE_TTL_MS,
   TURN_ENV,
   TURN_MAX_MS,
+  TURN_STEP_MAX_MS,
   testing: { acquire, tryAcquire },
   verifyPush,
   withTurn,
@@ -293,6 +294,102 @@ test("renewals end with the turn: the last lasts only until the turn ends, and t
 
     assert.equal(lost.aborted, true);
     assert.match(lost.written, /lost main's landing turn: the turn reached its end/);
+    assert.equal(git(origin, "for-each-ref", LEASE_REF), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// AB#13452: a landing awaited output nothing would close, and its renewals held main's turn for 2h20m.
+test("a landing that makes no progress loses its turn, which the lease showed, and gives it back without it", async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    const holder = clone("holder");
+    const epoch = Date.parse("2026-01-01T00:00:00Z");
+    let wall = epoch;
+    let awake = 0;
+    let renew;
+    let lease;
+    let written;
+    const pass = (ms) => {
+      wall += ms;
+      awake += ms;
+    };
+    await assert.rejects(
+      withTurn(
+        {
+          cwd: holder,
+          remote: origin,
+          now: () => wall,
+          awakeClock: () => awake,
+          every: (_ms, tick) => ((renew = tick), () => {}),
+          lostTurnGraceMs: 0,
+        },
+        async (_turn, signal, _pushMain, _publishCandidate, progress) => {
+          progress("fetch");
+          pass(LEASE_RENEW_MS);
+          renew();
+          lease = JSON.parse(git(origin, "show", "-s", "--format=%B", LEASE_REF).split("\n")[0]);
+          pass(TURN_STEP_MAX_MS);
+          written = stderrOf(renew).written.join("");
+          assert.equal(signal.aborted, true, "a landing that made no progress kept its turn");
+          // Stands in for the output of a stopped process: an await that nothing settles and the loss does not end.
+          await new Promise(() => {});
+        },
+      ),
+      /lost main's landing turn: the landing made no progress for 33 minutes in its "fetch" step/,
+    );
+
+    assert.deepEqual(
+      { step: lease.step, step_at: lease.step_at },
+      { step: "fetch", step_at: new Date(epoch).toISOString() },
+    );
+    assert.match(written, /lost main's landing turn: the landing made no progress for 33 minutes/);
+    assert.equal(git(origin, "for-each-ref", LEASE_REF), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing that reports each step in time, or runs a check, keeps its turn", async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    const holder = clone("holder");
+    const epoch = Date.parse("2026-01-01T00:00:00Z");
+    let wall = epoch;
+    let awake = 0;
+    let renew;
+    const steps = [];
+    const pass = (ms) => {
+      wall += ms;
+      awake += ms;
+    };
+    await withTurn(
+      {
+        cwd: holder,
+        remote: origin,
+        now: () => wall,
+        awakeClock: () => awake,
+        every: (_ms, tick) => ((renew = tick), () => {}),
+      },
+      async (_turn, signal, _pushMain, _publishCandidate, progress) => {
+        const lease = () =>
+          JSON.parse(git(origin, "show", "-s", "--format=%B", LEASE_REF).split("\n")[0]).step;
+        for (const [step, limitMs, ms] of [
+          ["fetch", undefined, TURN_STEP_MAX_MS - 1],
+          ["rebase", undefined, TURN_STEP_MAX_MS - 1],
+          ["check", Infinity, TURN_MAX_MS - 3 * TURN_STEP_MAX_MS],
+        ]) {
+          progress(step, limitMs);
+          pass(ms);
+          renew();
+          steps.push(lease());
+        }
+        assert.equal(signal.aborted, false, signal.reason?.message);
+      },
+    );
+
+    assert.deepEqual(steps, ["fetch", "rebase", "check"]);
     assert.equal(git(origin, "for-each-ref", LEASE_REF), "");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

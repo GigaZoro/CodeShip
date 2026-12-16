@@ -7,6 +7,7 @@ const {
   testing: { dropTransientRef, fetchMain, rebaseOnto, syncLocalAfterRemoteLand },
 } = require("./landing-turn.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { signalServer } = require("./landing-turn.signals.testkit.cjs");
 
 const PREFIX = "refs/worktree/landing-turn/";
 // Each reading is a whole call later, so a fetch that runs out of time fails instead of running again.
@@ -79,6 +80,68 @@ test("fetchMain still fails when main cannot be fetched, and leaves no ref", asy
     await assert.rejects(fetchMain(cwd, "origin", "no-such-branch", "missing", call), /git fetch/);
     assert.equal(git(cwd, "for-each-ref", PREFIX), "");
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// AB#13452: the landing's watch awaited its last look at main once it took the turn, which that look never ended.
+test("fetchMain stops a fetch in flight once its signal aborts, and leaves no ref", async () => {
+  const { root, git, clone } = setup();
+  const controller = new AbortController();
+  let wentOn = false;
+  const signals = await signalServer(root, (name) => {
+    if (name === "fetching") controller.abort();
+    if (name === "went-on") wentOn = true;
+  });
+  try {
+    const cwd = clone("aborted");
+    git(
+      cwd,
+      "config",
+      "remote.origin.uploadpack",
+      [
+        "upload() {",
+        `  ${signals.command("fetching")}`,
+        `  ${signals.notifyCommand("went-on")}`,
+        "  return 1",
+        "}; upload",
+      ].join("\n"),
+    );
+
+    await assert.rejects(
+      fetchMain(cwd, "origin", "main", "aborted", { ...call, signal: controller.signal }),
+      /git fetch failed/,
+    );
+    await signals.idle();
+
+    assert.equal(wentOn, false, "the fetch went on after its signal aborted");
+    assert.equal(git(cwd, "for-each-ref", PREFIX), "");
+  } finally {
+    await signals.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// AB#11346: git detached its automatic maintenance from main's fetch, still holding the fetch's output.
+test("fetchMain starts no automatic maintenance", async () => {
+  const { root, git, clone, commit } = setup();
+  const trace = path.join(root, "trace.txt");
+  const traced = process.env.GIT_TRACE;
+  try {
+    const cwd = clone("maintained");
+    const mover = clone("mover");
+    commit(mover, "moved.txt");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    process.env.GIT_TRACE = trace;
+
+    const base = await fetchMain(cwd, "origin", "main", "maintained", call);
+
+    assert.equal(base, git(mover, "rev-parse", "HEAD"));
+    assert.match(fs.readFileSync(trace, "utf8"), /\bfetch\b/);
+    assert.doesNotMatch(fs.readFileSync(trace, "utf8"), /\bmaintenance run\b/);
+  } finally {
+    if (traced === undefined) delete process.env.GIT_TRACE;
+    else process.env.GIT_TRACE = traced;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
