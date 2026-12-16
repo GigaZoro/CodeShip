@@ -5155,7 +5155,9 @@ export const layer: Layer.Layer<
               }),
         ),
       );
+      const threadOrigin = yield* projectionStore.getThreadOrigin(projection.thread.id);
       return runExecution.startRootRun({
+        threadStartedByScheduledTask: threadOrigin.startedByScheduledTask,
         ...(retryAutoStart === undefined || runningRun.providerInstanceId !== run.providerInstanceId
           ? {}
           : {
@@ -5352,10 +5354,12 @@ export const layer: Layer.Layer<
           input.threadId,
           providerTurn.id,
         );
+        const threadOrigin = yield* projectionStore.getThreadOrigin(projection.thread.id);
         yield* runExecution
           .startRootRun({
             commandId: CommandId.make(`command:effect:provider-turn.adopt:${run.id}`),
             appThread: projection.thread,
+            threadStartedByScheduledTask: threadOrigin.startedByScheduledTask,
             planFailureRecovery: (failure, now) =>
               planRoutingRecovery(projection.thread, run, failure, now),
             providerSessionId,

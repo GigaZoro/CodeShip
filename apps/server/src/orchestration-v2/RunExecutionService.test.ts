@@ -885,6 +885,7 @@ it.effect("rechecks run ownership immediately before calling the provider", () =
     } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
 
     yield* runExecution.startRootRun({
+      threadStartedByScheduledTask: false,
       commandId: CommandId.make("command:run-execution-start-guard"),
       appThread: rootAppThread(threadId),
       providerSessionId,
@@ -941,6 +942,7 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
     } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
 
     yield* runExecution.startRootRun({
+      threadStartedByScheduledTask: false,
       commandId: CommandId.make("command:run-execution-app-context"),
       appThread: rootAppThread(threadId),
       providerSessionId: ProviderSessionId.make("session:run-execution-app-context"),
@@ -1060,6 +1062,7 @@ it.effect.each(["fails", "unsupported"] as const)(
         const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
         return yield* Effect.flip(
           runExecution.startRootRun({
+            threadStartedByScheduledTask: false,
             commandId: CommandId.make(`command:${key}`),
             appThread: rootAppThread(threadId),
             providerSessionId: ProviderSessionId.make(`session:${key}`),
@@ -1208,6 +1211,7 @@ it.effect.each(["paragraph", "turn"] as const)(
       yield* Effect.gen(function* () {
         const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
         yield* runExecution.startRootRun({
+          threadStartedByScheduledTask: false,
           commandId: CommandId.make(`command:${key}`),
           appThread: rootAppThread(threadId),
           providerSessionId: ProviderSessionId.make(`session:${key}`),
@@ -1364,6 +1368,7 @@ it.effect.each(["paragraph", "turn"] as const)(
       yield* Effect.gen(function* () {
         const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
         yield* runExecution.startRootRun({
+          threadStartedByScheduledTask: false,
           commandId: CommandId.make(`command:${key}`),
           appThread: rootAppThread(threadId),
           providerSessionId: ProviderSessionId.make(`session:${key}`),
@@ -1479,6 +1484,7 @@ it.effect("fails the run when its ownership check cannot be read before calling 
     yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       yield* runExecution.startRootRun({
+        threadStartedByScheduledTask: false,
         commandId: CommandId.make("command:run-execution-start-guard-read"),
         appThread: rootAppThread(threadId),
         providerSessionId: ProviderSessionId.make("session:run-execution-start-guard-read"),
@@ -1602,6 +1608,7 @@ it.effect.each([
       yield* Effect.gen(function* () {
         const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
         yield* runExecution.startRootRun({
+          threadStartedByScheduledTask: false,
           commandId: CommandId.make("command:run-execution-start-guard-read"),
           appThread: rootAppThread(threadId),
           providerSessionId: ProviderSessionId.make("session:run-execution-start-guard-read"),
@@ -1750,6 +1757,7 @@ it.effect(
         const threadId = ThreadId.make(`thread:compact-routing:${index}`);
         const attemptId = RunAttemptId.make(`attempt:compact-routing:${index}`);
         yield* runExecution.startRootRun({
+          threadStartedByScheduledTask: false,
           commandId: CommandId.make(`command:compact-routing:${index}`),
           appThread: rootAppThread(threadId),
           providerSessionId: ProviderSessionId.make(`session:compact-routing:${index}`),
@@ -1875,6 +1883,7 @@ it.effect("starts the provider when checkpoint baseline capture fails", () =>
     yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       yield* runExecution.startRootRun({
+        threadStartedByScheduledTask: false,
         commandId: CommandId.make("command:run-execution-baseline-failure"),
         appThread: rootAppThread(threadId),
         providerSessionId,
@@ -2003,6 +2012,7 @@ it.effect("prompts the provider only after a forked baseline capture finishes", 
       });
       const started = yield* runExecution
         .startRootRun({
+          threadStartedByScheduledTask: false,
           commandId: CommandId.make("command:run-execution-forked-baseline"),
           appThread: rootAppThread(threadId),
           providerSessionId: ProviderSessionId.make("session:run-execution-forked-baseline"),
@@ -2129,6 +2139,7 @@ it.effect.each(["failure", "interruption", "stale-attempt", "start-guard"] as co
       const result = yield* Effect.gen(function* () {
         const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
         yield* runExecution.startRootRun({
+          threadStartedByScheduledTask: false,
           commandId: CommandId.make("command:run-execution-settings-failure"),
           appThread: rootAppThread(threadId),
           providerSessionId,
@@ -2429,6 +2440,7 @@ it.effect("ingests new member threads of an owned child after the root turn term
     yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       yield* runExecution.startRootRun({
+        threadStartedByScheduledTask: false,
         commandId: CommandId.make("command:run-execution-late-child"),
         appThread: rootAppThread(threadId),
         providerSessionId,
@@ -2597,6 +2609,7 @@ it.effect("ends a nested native subagent and its thread when the root run is int
     yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       yield* runExecution.startRootRun({
+        threadStartedByScheduledTask: false,
         commandId: CommandId.make(`command:${key}`),
         appThread: rootAppThread(threadId),
         providerSessionId: ProviderSessionId.make(`session:${key}`),
@@ -3288,6 +3301,7 @@ it.effect(
       yield* Effect.gen(function* () {
         const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
         yield* runExecution.startRootRun({
+          threadStartedByScheduledTask: false,
           commandId: CommandId.make("command:subagent-interrupt-cascade"),
           appThread: rootAppThread(ids.threadId),
           providerSessionId: ProviderSessionId.make("session:subagent-interrupt-cascade"),
@@ -3656,6 +3670,7 @@ it.effect("settles native subagents when a workspace handoff completes the root 
     yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       yield* runExecution.startRootRun({
+        threadStartedByScheduledTask: false,
         commandId: CommandId.make("command:subagent-workspace-handoff"),
         appThread: rootAppThread(ids.threadId),
         providerSessionId: ProviderSessionId.make("session:subagent-workspace-handoff"),
@@ -5158,6 +5173,7 @@ function captureRootRunTermination(input: {
     const previewActivityEnded = yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       const start = runExecution.startRootRun({
+        threadStartedByScheduledTask: false,
         commandId: CommandId.make(`command:${input.key}`),
         appThread: rootAppThread(ids.threadId),
         providerSessionId: ProviderSessionId.make(`session:${input.key}`),
@@ -5729,6 +5745,7 @@ function runBackgroundItemScenario(
     yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       yield* runExecution.startRootRun({
+        threadStartedByScheduledTask: false,
         commandId: CommandId.make(`command:${key}`),
         appThread: rootAppThread(ids.threadId),
         providerSessionId: ProviderSessionId.make(`session:${key}`),
@@ -6395,6 +6412,7 @@ function runLoopGuardIntegrationScenario(input: {
     return yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       yield* runExecution.startRootRun({
+        threadStartedByScheduledTask: false,
         commandId: CommandId.make(`command:${input.key}`),
         appThread: {
           ...rootAppThread(threadId),

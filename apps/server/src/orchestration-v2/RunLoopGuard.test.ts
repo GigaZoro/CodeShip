@@ -165,11 +165,18 @@ describe("RunLoopGuard", () => {
     };
 
     assert.equal(
-      resolveRunLoopRole({ appThread: rootLineage, run: {}, message: baseMessage }),
+      resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
+        appThread: rootLineage,
+        threadStartedByScheduledTask: false,
+        run: {},
+        message: baseMessage,
+      }),
       "interactive",
     );
     assert.equal(
       resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
         appThread: rootLineage,
         run: {},
         message: { ...baseMessage, scheduledTaskId: ScheduledTaskId.make("sched:1") },
@@ -178,6 +185,7 @@ describe("RunLoopGuard", () => {
     );
     assert.equal(
       resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
         appThread: rootLineage,
         run: {},
         message: { createdBy: "system" },
@@ -186,6 +194,7 @@ describe("RunLoopGuard", () => {
     );
     assert.equal(
       resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
         appThread: {
           lineage: {
             parentThreadId: threadId,
@@ -200,6 +209,7 @@ describe("RunLoopGuard", () => {
     );
     assert.equal(
       resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
         appThread: {
           ...rootLineage,
           delegatedFrom: {
@@ -215,6 +225,7 @@ describe("RunLoopGuard", () => {
     );
     assert.equal(
       resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
         appThread: rootLineage,
         run: { delegatedTaskId: NodeId.make("task:1") },
         message: baseMessage,
@@ -224,11 +235,95 @@ describe("RunLoopGuard", () => {
     // User-owned interactive thread woken by a background-task/delegate continuation stays interactive.
     assert.equal(
       resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
         appThread: { ...rootLineage, createdBy: "user" },
         run: {},
         message: { createdBy: "agent" },
       }),
       "interactive",
+    );
+  });
+
+  it("gives a launched root chat the interactive budget, not the delegate one", () => {
+    const launchedRoot = {
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      createdBy: "agent" as const,
+      launchedFrom: { threadId: ThreadId.make("thread:launcher") },
+    };
+    const launchedRole = resolveRunLoopRole({
+      threadStartedByScheduledTask: false,
+      appThread: launchedRoot,
+      run: {},
+      message: { createdBy: "agent" },
+    });
+    assert.equal(launchedRole, "interactive");
+    assert.isAbove(
+      makeRunLoopGuardState({ role: launchedRole }).limits.maxToolCalls,
+      DEFAULT_RUN_LOOP_GUARD_SETTINGS.limits.delegated.maxToolCalls,
+    );
+    // MCP-launched threads store `delegatedFrom: null` at runtime; null is not a delegate.
+    assert.equal(
+      resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
+        appThread: { ...launchedRoot, delegatedFrom: null as never },
+        run: {},
+        message: { createdBy: "agent" },
+      }),
+      "interactive",
+    );
+    // A person writing into an agent-created chat drives that run.
+    assert.equal(
+      resolveRunLoopRole({
+        threadStartedByScheduledTask: false,
+        appThread: launchedRoot,
+        run: {},
+        message: { createdBy: "user" },
+      }),
+      "interactive",
+    );
+  });
+
+  it("keeps a scheduled thread's continuation runs on the scheduled budget", () => {
+    for (const createdBy of ["agent", "user", "system"] as const) {
+      assert.equal(
+        resolveRunLoopRole({
+          threadStartedByScheduledTask: true,
+          appThread: {
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            createdBy,
+          },
+          run: {},
+          message: { createdBy: "agent" },
+        }),
+        "scheduled",
+        createdBy,
+      );
+    }
+    // A person's own prompt in that thread is not the schedule's work.
+    assert.equal(
+      resolveRunLoopRole({
+        threadStartedByScheduledTask: true,
+        appThread: {
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          createdBy: "agent",
+        },
+        run: {},
+        message: { createdBy: "user" },
+      }),
+      "interactive",
+    );
+    // Delegates opened by a scheduled run stay delegated.
+    assert.equal(
+      resolveRunLoopRole({
+        threadStartedByScheduledTask: true,
+        appThread: {
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          createdBy: "agent",
+        },
+        run: { delegatedTaskId: NodeId.make("task:2") },
+        message: { createdBy: "agent" },
+      }),
+      "delegated",
     );
   });
 

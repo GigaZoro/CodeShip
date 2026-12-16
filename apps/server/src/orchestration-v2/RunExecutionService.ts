@@ -715,6 +715,8 @@ export interface RunExecutionServiceV2PreparedTurn {
 export interface RunExecutionServiceV2StartRootRunInput {
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
+  /** The thread's opening prompt came from a scheduled task; its later runs keep that budget. */
+  readonly threadStartedByScheduledTask: boolean;
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly run: OrchestrationV2Run;
@@ -1419,6 +1421,7 @@ export const layer: Layer.Layer<
         const runLoopGuardState = makeRunLoopGuardState({
           role: resolveRunLoopRole({
             appThread: input.appThread,
+            threadStartedByScheduledTask: input.threadStartedByScheduledTask,
             run: input.run,
             message: input.message,
           }),
