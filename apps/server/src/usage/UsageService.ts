@@ -1646,9 +1646,11 @@ export const make = Effect.gen(function* () {
     // A read failure is not an empty transcript: caching it under this
     // (size, mtime) would silently drop the file's usage until it changes.
     if (read._tag === "Failure") {
+      const reused = cached?.provider === provider ? cached : undefined;
+      if (reused !== undefined) usedRows.add(reused);
       const kept = {
-        records: cached?.provider === provider ? [...cached.records, ...cached.tailRecords] : [],
-        malformedRecords: cached?.provider === provider ? cached.malformedRecords : [],
+        records: reused === undefined ? [] : [...reused.records, ...reused.tailRecords],
+        malformedRecords: reused?.malformedRecords ?? [],
         parsed: false,
       };
       // A file removed since the listing is gone, not unreadable; the next listing marks it missing.
