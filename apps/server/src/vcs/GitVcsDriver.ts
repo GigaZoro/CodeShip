@@ -594,6 +594,11 @@ export class GitVcsDriver extends Context.Service<
       readonly cwd: string;
       readonly baseRef?: string;
     }) => Effect.Effect<number, GitCommandError>;
+    /**
+     * Newest first: each HEAD move in `cwd`'s reflog. Empty when Git keeps no reflog there or `cwd`
+     * is no repository; fails only when Git cannot run.
+     */
+    readonly readHeadMoves: (cwd: string) => Effect.Effect<GitHeadMove[], GitCommandError>;
     readonly refreshCheckedOutBranch: (
       input: GitRefreshCheckedOutBranchInput,
     ) => Effect.Effect<GitRefreshCheckedOutBranchResult, GitCommandError>;
@@ -806,6 +811,34 @@ const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
 );
 
 const HEAD_MOVES_SCAN_LIMIT = 512;
+
+/** One HEAD move: the commit it landed on, when in Unix seconds, and Git's reason for it. */
+export interface GitHeadMove {
+  readonly to: string;
+  readonly at: string;
+  readonly reason: string;
+}
+
+export const HEAD_MOVES_ARGS = [
+  "-c",
+  "log.showSignature=false",
+  "log",
+  "--walk-reflogs",
+  "-n",
+  String(HEAD_MOVES_SCAN_LIMIT),
+  "--date=unix",
+  "--format=%H %gd %gs",
+  "HEAD",
+  "--",
+] as const;
+
+export function parseHeadMoves(stdout: string): GitHeadMove[] {
+  return stdout.split("\n").flatMap((line) => {
+    const [, to, at, reason] = /^([0-9a-f]+) HEAD@\{(\d+)\} (.*)$/.exec(line) ?? [];
+    return to === undefined || at === undefined || reason === undefined ? [] : [{ to, at, reason }];
+  });
+}
+
 const HEAD_MARK_TRAILER = "T3-Head-Moved-At";
 const HEAD_MARK_TRAILER_PATTERN = new RegExp(`^${HEAD_MARK_TRAILER}: (\\d+) (\\d+)$`, "m");
 
@@ -1313,30 +1346,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     execute({
       operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
       cwd,
-      args: [
-        "-c",
-        "log.showSignature=false",
-        "log",
-        "--walk-reflogs",
-        "-n",
-        String(HEAD_MOVES_SCAN_LIMIT),
-        "--date=unix",
-        "--format=%H %gd %gs",
-        "HEAD",
-        "--",
-      ],
+      args: HEAD_MOVES_ARGS,
       allowNonZeroExit: true,
     }).pipe(
-      Effect.map((result) =>
-        result.exitCode !== 0
-          ? []
-          : result.stdout.split("\n").flatMap((line) => {
-              const [, to, at, reason] = /^([0-9a-f]+) HEAD@\{(\d+)\} (.*)$/.exec(line) ?? [];
-              return to === undefined || at === undefined || reason === undefined
-                ? []
-                : [{ to, at, reason }];
-            }),
-      ),
+      Effect.map((result) => (result.exitCode !== 0 ? [] : parseHeadMoves(result.stdout))),
       Effect.orElseSucceed(() => []),
     );
 

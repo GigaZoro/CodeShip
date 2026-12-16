@@ -681,7 +681,7 @@ describe("limitRecoveryTarget", () => {
                   return yield* new Orchestrator.OrchestratorDispatchError({
                     commandId: command.commandId,
                     commandType: command.type,
-                    cause: "The thread was stopped, or its automatic continuation was turned off.",
+                    cause: "The provider session could not start.",
                   });
                 }
                 return {} as never;

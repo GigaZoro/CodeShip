@@ -180,6 +180,7 @@ const makeSweep = Effect.gen(function* () {
             OrchestratorCommandPreviouslyRejectedError: refuse,
             OrchestratorDispatchError: refuse,
             OrchestratorRecoveryLimitReachedError: refuse,
+            OrchestratorResumeRefusedError: refuse,
             // Not refused for good: the thread is a candidate again once its snooze or deferral ends.
             OrchestratorContinuationSnoozedError: () =>
               Effect.sync(() => {

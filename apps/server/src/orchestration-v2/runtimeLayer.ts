@@ -274,6 +274,7 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       AutoDecisionRecord.layer,
+      GitVcsDriver.layer,
       layerCheckpointServiceProvided,
       CommandPolicy.layer,
       layerStores,
