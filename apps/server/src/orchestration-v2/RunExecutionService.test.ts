@@ -7196,10 +7196,12 @@ it.effect(
     }),
 );
 
-it.effect.each([false, true])(
-  "restores a guard interrupt committed before adoption and emits one launch wake (silent provider %s)",
-  (silent) =>
+it.effect.each(["completed", "silent", "continued"] as const)(
+  "restores a guard interrupt committed before adoption and emits one launch wake (%s)",
+  (scenario) =>
     Effect.gen(function* () {
+      const silent = scenario === "silent";
+      const continued = scenario === "continued";
       const now = yield* DateTime.now;
       const key = "guard-before-adoption";
       const { started, tools, pair, fourth, running } = guardToolFixture(key, now);
@@ -7218,6 +7220,13 @@ it.effect.each([false, true])(
         return assert.fail("missing request");
       const item = request.payload;
       assert.equal(item.guardAbort?.calls?.at(-1)?.status, "unknown");
+      const turn = continued
+        ? {
+            ...started.providerTurn,
+            id: ProviderTurnId.make("continued-turn"),
+            ordinal: 2,
+          }
+        : started.providerTurn;
       const stored = [
         ...tools.slice(0, 3),
         silent ? running : fourth,
@@ -7227,9 +7236,12 @@ it.effect.each([false, true])(
         key,
         starter: "launched",
         adoptRunningTurn: () => ({
-          providerTurn: started.providerTurn,
-          toolNodes: stored.map((tool) => tool.node),
-          turnItems: [item, ...stored.map((tool) => tool.item)],
+          providerTurn: turn,
+          runProviderTurns: continued
+            ? [{ ...started.providerTurn, status: "completed", completedAt: now }, turn]
+            : [turn],
+          toolNodes: continued ? [] : stored.map((tool) => tool.node),
+          turnItems: continued ? [] : [item, ...stored.map((tool) => tool.item)],
           runTurnItems: [
             item,
             ...stored.map((tool) => tool.item),
@@ -7243,7 +7255,7 @@ it.effect.each([false, true])(
           runtimeRequests: [],
         }),
         neverClose: silent,
-        events: ({ providerThreadId, providerTurnId }) =>
+        events: ({ providerThreadId }) =>
           silent
             ? []
             : [
@@ -7251,7 +7263,7 @@ it.effect.each([false, true])(
                   type: "turn.terminal",
                   driver,
                   providerThreadId,
-                  providerTurnId,
+                  providerTurnId: turn.id,
                   runOrdinal: 1,
                   status: "completed",
                   failure: null,
@@ -7262,9 +7274,12 @@ it.effect.each([false, true])(
       const run = adopted.events.find((event) => event.type === "run.updated")?.payload;
       assert.equal(run?.abort?.cause.code, "tool_call_cap_exceeded");
       assert.notInclude(JSON.stringify(run?.abort), "SENTINEL");
-      assert.lengthOf(run?.abort?.calls ?? [], 3);
-      assert.equal(run?.abort?.calls?.at(-1)?.status, silent ? "unknown" : "completed");
-      assert.equal(run?.abort?.calls?.[0]?.error, "nonzero_exit");
+      if (continued) assert.deepEqual(run?.abort?.calls, []);
+      else {
+        assert.lengthOf(run?.abort?.calls ?? [], 3);
+        assert.equal(run?.abort?.calls?.at(-1)?.status, silent ? "unknown" : "completed");
+        assert.equal(run?.abort?.calls?.[0]?.error, "nonzero_exit");
+      }
       assert.equal(run?.abort?.inFlightAtAbort, silent ? 1 : 0);
       assert.equal(adopted.starts, 0);
       if (silent)

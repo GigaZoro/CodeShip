@@ -35,6 +35,7 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import {
   abortDisposition,
   abortNotification,
+  isAbortRootTurn,
   loadAbortToolNodes,
   makeAbortContext,
   storedGuardRequest,
@@ -696,7 +697,8 @@ export const make = Effect.gen(function* () {
       const runIdByAttempt = new Map(
         projection.runs.flatMap((run) =>
           (run.status === "running" || (run.status === "starting" && run.startedAt !== null)) &&
-          run.activeAttemptId !== null
+          run.activeAttemptId !== null &&
+          !storedGuardRequest(projection.turnItems ?? [], run)
             ? [[run.activeAttemptId, run.id] as const]
             : [],
         ),
@@ -760,15 +762,10 @@ export const make = Effect.gen(function* () {
         turnItemTypes: executionTurnItemTypes,
       },
     );
-    const turn = providerTurns
-      .filter(
-        (candidate) =>
-          candidate.runAttemptId === run.activeAttemptId &&
-          candidate.providerThreadId === run.providerThreadId &&
-          candidate.nodeId === run.rootNodeId,
-      )
-      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-    if (turn?.id !== request.providerTurnId) return;
+    const rootTurns = providerTurns.filter((turn) => isAbortRootTurn(run, turn));
+    const turn = rootTurns.toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    if (!turn || !rootTurns.some((candidate) => candidate.id === request.providerTurnId))
+      return { ...guard, calls: [] };
     const context = makeAbortContext(run, guard);
     context.turn(turn);
     for (const node of yield* loadAbortToolNodes(projections, run, turn, turnItems))

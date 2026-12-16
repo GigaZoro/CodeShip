@@ -625,9 +625,10 @@ it.effect("takes a shutdown group's locks while a command holds one and waits fo
     yield* Fiber.join(shutdown);
   }),
 );
-it.effect.each([false, true])(
-  "tells the thread a running run stopped when the server went down (guard pending %s)",
-  (guard) => {
+it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
+  "tells the thread a running run stopped when the server went down (guard %s)",
+  (scenario) => {
+    const guard = scenario !== "none";
     const threadId = ThreadId.make("thread_restart_notice");
     const runId = RunId.make("run_restart_notice");
     const rootNodeId = NodeId.make("node_restart_notice");
@@ -656,16 +657,31 @@ it.effect.each([false, true])(
           pendingBackgroundTasks: [{ taskId: "task-cut", description: "Watch CI" }],
         },
       ],
-      providerTurns: [
-        {
-          id: providerTurnId,
-          providerThreadId,
-          nodeId: rootNodeId,
-          runAttemptId: RunAttemptId.make("attempt_restart_notice"),
-          ordinal: 1,
-          status: "running",
-        },
-      ],
+      providerTurns:
+        scenario === "missing turn"
+          ? []
+          : [
+              {
+                id: providerTurnId,
+                providerThreadId,
+                nodeId: rootNodeId,
+                runAttemptId: RunAttemptId.make("attempt_restart_notice"),
+                ordinal: 1,
+                status: scenario === "next turn" ? "completed" : "running",
+              },
+              ...(scenario === "next turn"
+                ? [
+                    {
+                      id: ProviderTurnId.make("continued-turn"),
+                      providerThreadId,
+                      nodeId: rootNodeId,
+                      runAttemptId: RunAttemptId.make("attempt_restart_notice"),
+                      ordinal: 2,
+                      status: "running",
+                    },
+                  ]
+                : []),
+            ],
       runs: [
         {
           id: runId,
@@ -740,15 +756,18 @@ it.effect.each([false, true])(
     } as unknown as OrchestrationV2ThreadProjection;
     const drained = {
       ...projection,
-      providerTurns: [
-        ...projection.providerTurns,
-        {
-          ...projection.providerTurns[0],
-          id: ProviderTurnId.make("stale-turn"),
-          runAttemptId: RunAttemptId.make("earlier-attempt"),
-          ordinal: 2,
-        },
-      ],
+      providerTurns:
+        scenario === "missing turn"
+          ? []
+          : [
+              ...projection.providerTurns,
+              {
+                ...projection.providerTurns[0],
+                id: ProviderTurnId.make("stale-turn"),
+                runAttemptId: RunAttemptId.make("earlier-attempt"),
+                ordinal: 2,
+              },
+            ],
       nodes: [
         {
           id: toolNodeId,
@@ -826,6 +845,7 @@ it.effect.each([false, true])(
         "a run waiting for memory keeps its records, its workspace setup included",
       );
       const run = committedInput?.events.find((event) => event.type === "run.updated");
+      assert.equal(run?.payload.status, guard ? "interrupted" : "cancelled");
       assert.lengthOf(
         (committedInput?.events ?? []).filter(
           (event) =>
@@ -835,10 +855,13 @@ it.effect.each([false, true])(
       );
       assert.equal(run?.payload.abort?.cause.code, guard ? "thrash_circuit_breaker" : undefined);
       if (guard) {
-        assert.deepEqual(run?.payload.abort?.calls, [
-          { tool: "file_change", input: "edit", status: "completed" },
-        ]);
-        assert.equal(run?.payload.abort?.inFlightAtAbort, 0);
+        assert.deepEqual(
+          run?.payload.abort?.calls,
+          scenario === "same turn"
+            ? [{ tool: "file_change", input: "edit", status: "completed" }]
+            : [],
+        );
+        assert.equal(run?.payload.abort?.inFlightAtAbort, scenario === "missing turn" ? 1 : 0);
         assert.deepEqual(
           committedInput?.effects.map((effect) => effect.request.type),
           ["run.abort-notify"],

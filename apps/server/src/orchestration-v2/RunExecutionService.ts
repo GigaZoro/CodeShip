@@ -1430,7 +1430,7 @@ export const layer: Layer.Layer<
           storedGuardRequest(
             adopted.runTurnItems ?? adopted.turnItems,
             input.run,
-            adopted.providerTurn.id,
+            adopted.runProviderTurns ?? [adopted.providerTurn],
           );
         const priorAbort = priorRequest?.guardAbort;
         const priorDecision =

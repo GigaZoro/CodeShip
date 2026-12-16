@@ -24,10 +24,20 @@ export const ABORT_WAKE_MAX_CHARS = 16_000;
 export const ABORT_RECOVERY_WINDOW_MS = 30 * 60_000;
 const MAX_CONSECUTIVE_GUARD_ABORTS = 3;
 
+export function isAbortRootTurn(run: OrchestrationV2Run, turn: OrchestrationV2ProviderTurn) {
+  return (
+    turn.runAttemptId !== null &&
+    turn.runAttemptId === run.activeAttemptId &&
+    turn.providerThreadId === run.providerThreadId &&
+    turn.nodeId === run.rootNodeId
+  );
+}
+
+// A Codex goal can advance to another turn of the same attempt while the interrupt drains.
 export function storedGuardRequest(
   items: readonly OrchestrationV2TurnItem[],
   run: OrchestrationV2Run,
-  providerTurnId?: OrchestrationV2ProviderTurn["id"],
+  turns?: readonly OrchestrationV2ProviderTurn[],
 ) {
   return items.findLast(
     (item): item is Extract<OrchestrationV2TurnItem, { type: "run_interrupt_request" }> =>
@@ -36,9 +46,9 @@ export function storedGuardRequest(
       item.threadId === run.threadId &&
       item.nodeId === run.rootNodeId &&
       item.providerThreadId === run.providerThreadId &&
-      (providerTurnId === undefined ||
+      (turns === undefined ||
         item.providerTurnId === null ||
-        item.providerTurnId === providerTurnId) &&
+        turns.some((turn) => turn.id === item.providerTurnId && isAbortRootTurn(run, turn))) &&
       item.guardAbort?.cause.kind === "loop_guard",
   );
 }
@@ -226,14 +236,7 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
       if (text) assistant = text;
     },
     turn(turn: OrchestrationV2ProviderTurn) {
-      if (
-        turn.runAttemptId === null ||
-        turn.runAttemptId !== run.activeAttemptId ||
-        turn.providerThreadId !== run.providerThreadId ||
-        turn.nodeId !== run.rootNodeId ||
-        (current && turn.ordinal <= current.ordinal)
-      )
-        return;
+      if (!isAbortRootTurn(run, turn) || (current && turn.ordinal <= current.ordinal)) return;
       current = turn;
       toolNodes.clear();
       calls.length = 0;
