@@ -14,11 +14,13 @@ import { vi } from "vite-plus/test";
 
 import { TEST_FORMATS } from "./usageTestFormats.ts";
 import {
+  isPathCallPending,
   listTranscriptFiles,
   matchListedFiles,
   physicalSourceIdOf,
   readPhysicalSourceId,
   readTranscriptRecords,
+  STAT_CONCURRENCY,
   transcriptLineGate,
 } from "./usageTranscriptReader.ts";
 
@@ -660,6 +662,44 @@ describe("matchListedFiles", () => {
     );
     release.resolve();
     assert.deepStrictEqual({ matched: matches.size, read }, { matched: 0, read: 1 });
+  });
+
+  it("leaves no call running once a cancelled match answers", async () => {
+    const { file } = await linkedPair();
+    const actual = await vi.importActual<typeof NodeFSP>("node:fs/promises");
+    const cached = Array.from({ length: STAT_CONCURRENCY + 1 }, (_, index) =>
+      NodePath.join(dir, `gone-${index}.jsonl`),
+    );
+    const holding = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    let answered = 0;
+    using _stat = vi.spyOn(NodeFSP, "stat").mockImplementation(async (...args) => {
+      if (args[0] === cached[0]) {
+        holding.resolve();
+        await release.promise;
+        return actual.stat(...args);
+      }
+      try {
+        return await actual.stat(...args);
+      } finally {
+        // After the matcher's own reaction to every other answer.
+        if (++answered === STAT_CONCURRENCY - 1) setImmediate(release.resolve);
+      }
+    });
+    const outcome = matchListedFiles(new Map(cached.map((path) => [path, [file]])), {
+      signal: controller.signal,
+    }).then(
+      () => "answered",
+      () =>
+        readTranscriptRecords(cached[0]!, TEST_FORMATS.claude).then(
+          () => "read",
+          (cause: unknown) => (isPathCallPending(cause) ? "pending" : "settled"),
+        ),
+    );
+    await holding.promise;
+    controller.abort();
+    assert.strictEqual(await outcome, "settled");
   });
 
   it("stats a listed path once for every cached path that may open it", async () => {

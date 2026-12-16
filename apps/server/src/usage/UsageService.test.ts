@@ -136,29 +136,44 @@ function unkeyedClaudeLine(outputTokens: number): string {
   })}\n`;
 }
 
+const folded = (name: string) => name.toUpperCase().normalize("NFC");
+
 /**
- * Makes `stat` find the names in `dir` as a volume that does or does not fold case would, since
- * the temp volume folds case on macOS and Windows and not on Linux. Listings stay real. Upper case
- * folds Greek final sigma with sigma, as APFS does.
+ * Makes `stat` and `open` find the names in `dir` as a volume that does or does not fold case
+ * would, since the temp volume folds case on macOS and Windows and not on Linux. Listings stay real.
+ * Upper case folds Greek final sigma with sigma, and APFS also ignores normalization.
  */
 const statNamesAs = Effect.fnUntraced(function* (dir: string, foldsCase: boolean) {
   const actual = yield* Effect.promise(() => vi.importActual<typeof NodeFSP>("node:fs/promises"));
-  const stat = vi.spyOn(NodeFSP, "stat").mockImplementation(async (...args) => {
-    const [target, options] = args;
-    if (typeof target !== "string" || NodePath.dirname(target) !== dir) return actual.stat(...args);
+  const resolve = async (target: string) => {
     const names = await actual.readdir(dir);
     const name = NodePath.basename(target);
     const found = names.includes(name)
       ? name
       : foldsCase
-        ? names.find((other) => other.toUpperCase() === name.toUpperCase())
+        ? names.find((other) => folded(other) === folded(name))
         : undefined;
     if (found === undefined) {
-      throw Object.assign(new Error(`ENOENT: no such file, stat '${target}'`), { code: "ENOENT" });
+      throw Object.assign(new Error(`ENOENT: no such file, '${target}'`), { code: "ENOENT" });
     }
-    return actual.stat(NodePath.join(dir, found), options);
+    return NodePath.join(dir, found);
+  };
+  const stat = vi.spyOn(NodeFSP, "stat").mockImplementation(async (...args) => {
+    const [target, options] = args;
+    if (typeof target !== "string" || NodePath.dirname(target) !== dir) return actual.stat(...args);
+    return actual.stat(await resolve(target), options);
   });
-  yield* Effect.addFinalizer(() => Effect.sync(() => stat.mockRestore()));
+  const open = vi.spyOn(NodeFSP, "open").mockImplementation(async (...args) => {
+    const [target, flags, mode] = args;
+    if (typeof target !== "string" || NodePath.dirname(target) !== dir) return actual.open(...args);
+    return actual.open(await resolve(target), flags, mode);
+  });
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      stat.mockRestore();
+      open.mockRestore();
+    }),
+  );
 });
 
 // A subagent message: its stream-start copy, then its final copy.
@@ -7467,6 +7482,7 @@ describe("UsageService", () => {
   it.effect.each([
     { label: "Latin", from: "Session.jsonl", to: "session.jsonl" },
     { label: "final sigma", from: "ΟΣ.jsonl", to: "ος.jsonl" },
+    { label: "Greek accent", from: "\u0390.jsonl", to: "\u03AA\u0301.jsonl" },
   ])("counts a transcript renamed only in case once, through restarts ($label)", ({ from, to }) =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
@@ -7685,6 +7701,219 @@ describe("UsageService", () => {
           { sameSize: true, tokens: 16, sessions: 2 },
         );
       }).pipe(Effect.provide(layerService({ prefix: "usage-case-replaced", home, settings })));
+    }),
+  );
+
+  it.effect(
+    "keeps displaced usage when a transcript is renamed in case and back months later",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        const dir = NodePath.dirname(transcript);
+        const original = NodePath.join(dir, "Session.jsonl");
+        yield* TestClock.setTime(CURSOR_NOW);
+        yield* statNamesAs(dir, true);
+        yield* Effect.promise(() => NodeFSP.writeFile(original, claudeLine(1, 7)));
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const totals = [totalOutputTokens(yield* service.readSummary(WINDOW))];
+          for (const [wait, change] of [
+            ["5 seconds", () => NodeFSP.rename(original, transcript)],
+            ["60 days", () => NodeFSP.writeFile(transcript, claudeLine(2, 12))],
+            ["33 days", () => NodeFSP.rename(transcript, original)],
+          ] as const) {
+            yield* TestClock.adjust(wait);
+            yield* Effect.promise(change);
+            totals.push(totalOutputTokens(yield* service.readSummary(WINDOW)));
+          }
+          yield* service.awaitPersisted;
+          const restarted = yield* UsageService.make;
+          totals.push(totalOutputTokens(yield* restarted.readSummary(WINDOW)));
+          assert.deepStrictEqual(totals, [7, 7, 19, 19, 19]);
+        }).pipe(Effect.provide(layerService({ prefix: "usage-case-retained", home, settings })));
+      }),
+  );
+
+  it.effect("keeps a late peer's read under another case out of an expired transcript", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const renamed = NodePath.join(dir, "Session.jsonl");
+      yield* TestClock.setTime(CURSOR_NOW);
+      yield* statNamesAs(dir, true);
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 7)));
+      yield* Effect.gen(function* () {
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const late = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const peer = yield* UsageService.make;
+            yield* peer.readSummary(WINDOW);
+            yield* peer.awaitPersisted;
+            return (yield* onlySnapshot(stateDir)).raw;
+          }),
+        );
+        yield* Effect.promise(async () => {
+          await NodeFSP.rm(storeDirOf(stateDir), { recursive: true });
+          await NodeFSP.rename(transcript, renamed);
+        });
+        yield* TestClock.adjust("5 seconds");
+        const writer = yield* UsageService.make;
+        yield* writer.readSummary(WINDOW);
+        yield* Effect.promise(() => NodeFSP.rm(renamed));
+        for (const wait of ["5 seconds", "93 days"] as const) {
+          yield* TestClock.adjust(wait);
+          yield* writer.readSummary(WINDOW);
+        }
+        yield* writer.awaitPersisted;
+        yield* seedSnapshot(stateDir, late);
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(renamed, claudeLine(2, 9, "claude-fable-5", "session-2")),
+        );
+
+        const restarted = yield* UsageService.make;
+        const summary = yield* restarted.readSummary(WINDOW);
+        assert.deepStrictEqual(
+          { tokens: totalOutputTokens(summary), sessions: summary.sources[0]?.distinctSessions },
+          { tokens: 9, sessions: 1 },
+        );
+      }).pipe(Effect.provide(layerService({ prefix: "usage-case-late-peer", home, settings })));
+    }),
+  );
+
+  it.effect("keeps expired usage out when an old snapshot returns after a rename in case", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const original = NodePath.join(dir, "Session.jsonl");
+      yield* TestClock.setTime(CURSOR_NOW);
+      yield* statNamesAs(dir, true);
+      yield* Effect.promise(() => NodeFSP.writeFile(original, claudeLine(1, 7)));
+      yield* Effect.gen(function* () {
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const service = yield* UsageService.make;
+        yield* service.readSummary(WINDOW);
+        yield* service.awaitPersisted;
+        const old = (yield* onlySnapshot(stateDir)).raw;
+        for (const [wait, change] of [
+          ["1 day", () => NodeFSP.writeFile(original, claudeLine(2, 12))],
+          [
+            "93 days",
+            () =>
+              NodeFSP.stat(original).then((stat) =>
+                NodeFSP.utimes(original, stat.atime, stat.mtimeMs / 1000 + 1),
+              ),
+          ],
+          ["5 seconds", () => NodeFSP.rename(original, transcript)],
+          ["5 seconds", () => NodeFSP.rm(transcript)],
+        ] as const) {
+          yield* TestClock.adjust(wait);
+          yield* Effect.promise(change);
+          yield* service.readSummary(WINDOW);
+        }
+        yield* service.awaitPersisted;
+        yield* seedSnapshot(stateDir, old);
+        const totals = [yield* outputTokensAfterRestart, yield* outputTokensAfterRestart];
+        assert.deepStrictEqual(totals, [12, 12]);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-case-expired", home, settings })));
+    }),
+  );
+
+  it.effect("rereads a transcript that writers saved under each case before it changed", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const original = NodePath.join(dir, "Session.jsonl");
+      const modifiedSec = Date.parse("2026-08-01T12:00:00Z") / 1000;
+      const write = (filePath: string, outputTokens: number) =>
+        Effect.promise(async () => {
+          await NodeFSP.writeFile(filePath, unkeyedClaudeLine(outputTokens));
+          await NodeFSP.utimes(filePath, modifiedSec, modifiedSec);
+        });
+      yield* write(original, 7);
+      yield* Effect.gen(function* () {
+        // Both writers read at the same time, each under its own spelling.
+        const unproven = yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* statNamesAs(dir, false);
+            const first = yield* UsageService.make;
+            yield* first.readSummary(WINDOW);
+            yield* first.awaitPersisted;
+            yield* Effect.promise(() => NodeFSP.rename(original, transcript));
+            const second = yield* UsageService.make;
+            const summary = yield* second.readSummary(WINDOW);
+            yield* second.awaitPersisted;
+            return totalOutputTokens(summary);
+          }),
+        );
+        yield* write(transcript, 9);
+        yield* statNamesAs(dir, true);
+        const totals = [unproven, yield* outputTokensAfterRestart, yield* outputTokensAfterRestart];
+        assert.deepStrictEqual(totals, [14, 9, 9]);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-case-equal", home, settings })));
+    }),
+  );
+
+  it.effect("reads a transcript renamed in case for a later window at its old size and time", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const original = NodePath.join(dir, "Session.jsonl");
+      const write = (filePath: string, content: string) =>
+        Effect.promise(async () => {
+          await NodeFSP.writeFile(filePath, content);
+          await NodeFSP.utimes(filePath, BEFORE_NARROW_WINDOW, BEFORE_NARROW_WINDOW);
+        });
+      yield* statNamesAs(dir, true);
+      yield* write(original, unkeyedClaudeLine(7));
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        yield* service.readSummary(WINDOW);
+        yield* service.awaitPersisted;
+        yield* Effect.promise(() => NodeFSP.rm(original));
+        yield* write(transcript, unkeyedClaudeLine(9).replace("2026-08-01", "2026-09-01"));
+        const readLater = Effect.scoped(
+          Effect.gen(function* () {
+            const restarted = yield* UsageService.make;
+            const tokens = totalOutputTokens(yield* restarted.readSummary(NARROW_WINDOW));
+            yield* restarted.awaitPersisted;
+            return tokens;
+          }),
+        );
+        assert.deepStrictEqual([yield* readLater, yield* readLater], [9, 9]);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-case-later", home, settings })));
+    }),
+  );
+
+  it.effect("saves one copy when a stale listing reads a transcript renamed in case", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const original = NodePath.join(dir, "Session.jsonl");
+      yield* statNamesAs(dir, true);
+      yield* Effect.promise(() => NodeFSP.writeFile(original, unkeyedClaudeLine(7)));
+      yield* Effect.gen(function* () {
+        const writer = yield* UsageService.make;
+        yield* writer.readSummary(WINDOW);
+        yield* writer.awaitPersisted;
+        yield* Effect.promise(() => NodeFSP.rename(original, transcript));
+        yield* TestClock.adjust("1 second");
+        const peer = yield* UsageService.make;
+        yield* peer.readSummary(WINDOW);
+        yield* peer.awaitPersisted;
+        yield* TestClock.adjust("1 second");
+        yield* Effect.promise(() => NodeFSP.appendFile(transcript, unkeyedClaudeLine(9)));
+        // The writer's listing, five seconds fresh, still names the old spelling.
+        const stale = totalOutputTokens(yield* writer.readSummary(WINDOW));
+        yield* writer.awaitPersisted;
+
+        const restarted = yield* UsageService.make;
+        const saved = yield* restarted.readSummary({ ...WINDOW, provisional: true });
+        const live = yield* restarted.readSummary(WINDOW);
+        assert.deepStrictEqual(
+          { stale, saved: totalOutputTokens(saved), live: totalOutputTokens(live) },
+          { stale: 16, saved: 16, live: 16 },
+        );
+      }).pipe(Effect.provide(layerService({ prefix: "usage-case-stale", home, settings })));
     }),
   );
 

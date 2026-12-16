@@ -241,12 +241,14 @@ async function fileIdentities(paths: readonly string[], options: TranscriptIoOpt
   const progress = progressUntilAborted(options);
   const statQueued = async (): Promise<void> => {
     for (const path of queue) {
-      options?.signal?.throwIfAborted();
+      // Started stats settle before the abort surfaces, so none is left holding its path.
+      if (options?.signal?.aborted === true) return;
       ids.set(path, await fileIdentity(path));
       progress();
     }
   };
   await Promise.all(Array.from({ length: Math.min(STAT_CONCURRENCY, paths.length) }, statQueued));
+  options?.signal?.throwIfAborted();
   return ids;
 }
 

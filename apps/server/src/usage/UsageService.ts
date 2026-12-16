@@ -240,9 +240,16 @@ function mergeEviction(held: EvictedRead | undefined, incoming: EvictedRead): Ev
 
 /**
  * Spellings a volume may open as one name. Upper case after lower case folds final sigma with
- * sigma; APFS also ignores normalization. Only a file id proves a match.
+ * sigma; APFS also ignores normalization, which upper case can undo. Only a file id proves a match.
  */
-const caseKey = (filePath: string) => filePath.normalize("NFC").toLowerCase().toUpperCase();
+const caseKey = (filePath: string) =>
+  filePath.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
+
+// The spelling a listing showed for a name's file, and when.
+const CaseAlias = Schema.Tuple([Schema.String, Schema.Finite]);
+type CaseAlias = typeof CaseAlias.Type;
+const isLaterAlias = (held: CaseAlias | undefined, incoming: CaseAlias) =>
+  held === undefined || incoming[1] > held[1] || (incoming[1] === held[1] && incoming[0] < held[0]);
 
 const holdsUsage = (entry: CachedFile) =>
   entry.records.length > 0 ||
@@ -258,6 +265,7 @@ const decodeCacheShape = Schema.decodeUnknownOption(
     sessions: Schema.Array(Schema.String),
     importedV11: Schema.optionalKey(Schema.Array(Schema.String)),
     evictedReads: Schema.optionalKey(Schema.Record(Schema.String, EvictedRead)),
+    caseAliases: Schema.optionalKey(Schema.Record(Schema.String, CaseAlias)),
   }),
 );
 
@@ -363,6 +371,11 @@ export const make = Effect.gen(function* () {
   // Keep its per-path cutoff after the records themselves have been evicted.
   const evictedReads = new Map<string, EvictedRead>();
   const unsavedEvictions = new Map<string, EvictedRead>();
+  // Proved case-only renames. A row follows its name's chain to the listed spelling, so a late or
+  // restored snapshot cannot bring an old spelling's copy back beside it. Kept for good, like the
+  // snapshots that can bring such a copy: one pair per rename.
+  const caseAliases = new Map<string, CaseAlias>();
+  const unsavedCaseAliases = new Map<string, CaseAlias>();
   /**
    * Saved cutoffs a full save that retires every input listed at `listedAtMs` drops. Eviction
    * comes a retention period after the read; the second period covers a retired snapshot that
@@ -843,6 +856,45 @@ export const make = Effect.gen(function* () {
     if (changed) generation += 1;
   };
 
+  /** The end of a name's alias chain; a cycle, which no writer makes, leaves the name alone. */
+  const listedSpelling = (filePath: string) => {
+    let spelling = filePath;
+    for (let step = 0; step <= caseAliases.size; step += 1) {
+      const next = caseAliases.get(spelling)?.[0];
+      if (next === undefined || next === spelling) return spelling;
+      spelling = next;
+    }
+    return filePath;
+  };
+
+  /** Records that each of `spellings` opens the file a listing shows as `listedPath`. */
+  const recordCaseAlias = (spellings: readonly string[], listedPath: string, nowMs: number) => {
+    const atMs = Math.max(nowMs, ...spellings.map((name) => (caseAliases.get(name)?.[1] ?? 0) + 1));
+    const alias: CaseAlias = [listedPath, atMs];
+    for (const name of spellings) {
+      caseAliases.set(name, alias);
+      unsavedCaseAliases.set(name, alias);
+    }
+    generation += 1;
+  };
+
+  /** Moves each row held under a name whose chain ends elsewhere; returns the rows that took one. */
+  const rehomeCaseAliases = () => {
+    const destinations = new Set<string>();
+    for (const name of caseAliases.keys()) {
+      const entry = fileCache.get(name);
+      const listedPath = listedSpelling(name);
+      if (entry === undefined || listedPath === name) continue;
+      fileCache.delete(name);
+      // Presence times describe the old spelling; a listing marks the listed path itself.
+      const { missingSinceMs: _missing, presentSinceMs: _present, ...contents } = entry;
+      mergeIntoMemory(new Map([[listedPath, contents]]), new Map(), false);
+      destinations.add(listedPath);
+      generation += 1;
+    }
+    return destinations;
+  };
+
   const mergeSavedUsage = Effect.fn("UsageService.mergeSavedUsage")(function* (file: string) {
     const currentStore = path.dirname(file) === storeDir;
     const claimedPath = claimedFrom.get(file);
@@ -878,12 +930,19 @@ export const make = Effect.gen(function* () {
         }
         generation += 1;
       }
+      for (const [name, incoming] of Object.entries(decoded.metadata?.caseAliases ?? {})) {
+        const held = caseAliases.get(name);
+        if (isLaterAlias(held, incoming)) caseAliases.set(name, incoming);
+        else if (held?.[0] !== incoming[0] || held[1] !== incoming[1]) continue;
+        unsavedCaseAliases.delete(name);
+      }
     }
     mergeIntoMemory(
       decoded.entries,
       decoded.sources,
       currentStore && decoded.version === USAGE_SCAN_CACHE_VERSION,
     );
+    rehomeCaseAliases();
     if (currentStore && decoded.complete && decoded.version === USAGE_SCAN_CACHE_VERSION) {
       for (const [key, since] of Object.entries(decoded.coveredSince ?? {})) {
         coveredSince.set(key, Math.min(since, coveredSince.get(key) ?? Infinity));
@@ -1172,7 +1231,8 @@ export const make = Effect.gen(function* () {
       changedSources.length === 0 &&
       capturedCoverage === savedCoverageGeneration &&
       unsavedImports.size === 0 &&
-      unsavedEvictions.size === 0
+      unsavedEvictions.size === 0 &&
+      unsavedCaseAliases.size === 0
     ) {
       savedGeneration = capturedGeneration;
       return true;
@@ -1180,6 +1240,7 @@ export const make = Effect.gen(function* () {
     const covered = [...retirable];
     const imports = [...(full ? importedV11 : unsavedImports)];
     const evictions = new Map(full ? evictedReads : unsavedEvictions);
+    const aliases = new Map(full ? caseAliases : unsavedCaseAliases);
     for (const [filePath, read] of retiredCutoffs) {
       const recordMs = evictedRecordTime(read);
       if (Number.isFinite(recordMs)) evictions.set(filePath, [null, recordMs]);
@@ -1196,6 +1257,7 @@ export const make = Effect.gen(function* () {
         coveredSince: Object.fromEntries(coveredSince),
         ...(imports.length === 0 ? {} : { importedV11: imports }),
         ...(evictions.size === 0 ? {} : { evictedReads: Object.fromEntries(evictions) }),
+        ...(aliases.size === 0 ? {} : { caseAliases: Object.fromEntries(aliases) }),
       }),
     ).pipe(Effect.result);
     if (written._tag === "Failure") {
@@ -1209,6 +1271,9 @@ export const make = Effect.gen(function* () {
     unsavedImports.clear();
     for (const [filePath, throughMs] of evictions) {
       if (unsavedEvictions.get(filePath) === throughMs) unsavedEvictions.delete(filePath);
+    }
+    for (const [name, alias] of aliases) {
+      if (unsavedCaseAliases.get(name) === alias) unsavedCaseAliases.delete(name);
     }
     savedGeneration = capturedGeneration;
     savedCoverageGeneration = capturedCoverage;
@@ -1798,10 +1863,9 @@ export const make = Effect.gen(function* () {
   };
 
   /**
-   * A case-insensitive volume lists a transcript renamed only in case under the new spelling, so
-   * the old spelling's row moves into the listed row, to be reread before reuse. The old spelling
-   * keeps an empty, later-observed row, not an eviction, whose through time would drop the history
-   * a rename back brings home; it outranks saved copies after a restart, and size 0 forces a read.
+   * A case-insensitive volume lists a transcript renamed only in case under the new spelling. An
+   * unlisted name whose file id matches a listed spelling records that alias, and its row moves into
+   * the listed one, to be reread. Returns the listed paths that took a row in.
    */
   const foldCaseAliases = Effect.fn("UsageService.foldCaseAliases")(function* (
     provider: UsageProviderKind,
@@ -1810,6 +1874,16 @@ export const make = Effect.gen(function* () {
     onProgress: () => void,
   ) {
     const listedPaths = new Set(listed.map((file) => file.path));
+    if (caseAliases.size > 0) {
+      const listedAtMs = yield* Clock.currentTimeMillis;
+      // A listing shows the spelling the volume holds now, whatever an earlier one recorded.
+      for (const listedPath of listedPaths) {
+        const recorded = listedSpelling(listedPath);
+        if (recorded === listedPath) continue;
+        const spellings = listedPaths.has(recorded) ? [listedPath] : [listedPath, recorded];
+        recordCaseAlias(spellings, listedPath, listedAtMs);
+      }
+    }
     let listedByKey: Map<string, string[]> | undefined;
     const candidates = new Map<string, readonly string[]>();
     for (const [filePath, entry] of fileCache) {
@@ -1828,40 +1902,25 @@ export const make = Effect.gen(function* () {
         candidates.set(filePath, spellings);
       }
     }
-    if (candidates.size === 0) return;
-    const matches = yield* Effect.promise((signal) =>
-      matchListedFiles(candidates, { signal, onProgress }),
-    );
-    const nowMs = yield* Clock.currentTimeMillis;
-    for (const [alias, listedPath] of matches) {
-      // Read again: another scan may have replaced or dropped the row while the stats ran.
-      const entry = fileCache.get(alias);
-      if (entry?.provider !== provider) continue;
-      fileCache.set(alias, {
-        size: 0,
-        needsReparse: true,
-        mtimeMs: entry.mtimeMs,
-        observedAtMs: observedAt(alias, nowMs),
-        provider,
-        records: [],
-        tailRecords: [],
-        malformedRecords: [],
-        position: entry.position,
-      });
-      // Presence times describe the old spelling; the listing marks the listed path itself.
-      const { missingSinceMs: _missing, presentSinceMs: _present, ...contents } = entry;
-      const moved: CachedFile = {
-        ...contents,
-        needsReparse: true,
-        // An eviction of the listed path predates this read of the file it opens now.
-        observedAtMs: Math.max(
-          entry.observedAtMs,
-          evictedThrough(evictedReads.get(listedPath)) + 1,
-        ),
-      };
-      mergeIntoMemory(new Map([[listedPath, moved]]), new Map(), false);
-      generation += 1;
+    if (candidates.size > 0) {
+      const matches = yield* Effect.promise((signal) =>
+        matchListedFiles(candidates, { signal, onProgress }),
+      );
+      const matchedAtMs = yield* Clock.currentTimeMillis;
+      for (const [alias, listedPath] of matches) {
+        // Another scan may have replaced or dropped the row while the stats ran.
+        if (fileCache.get(alias)?.provider !== provider) continue;
+        recordCaseAlias([alias, listedPath], listedPath, matchedAtMs);
+      }
     }
+    const folded = rehomeCaseAliases();
+    for (const listedPath of folded) {
+      const entry = fileCache.get(listedPath);
+      if (entry !== undefined && !entry.needsReparse) {
+        fileCache.set(listedPath, { ...entry, needsReparse: true });
+      }
+    }
+    return folded;
   });
 
   const scanTranscriptDir = Effect.fn("UsageService.scanTranscriptDir")(function* (
@@ -1898,7 +1957,7 @@ export const make = Effect.gen(function* () {
     const listing =
       scanListings.get(key) ?? (yield* transcriptListing(key, dir, fileName, onProgress));
     scanListings.set(key, listing);
-    yield* foldCaseAliases(provider, dir, listing.files, onProgress);
+    const folded = yield* foldCaseAliases(provider, dir, listing.files, onProgress);
     const listedAtMs = yield* Clock.currentTimeMillis;
     recordPresent(provider, listing.files, listedAtMs);
     // A listing that could not read every path cannot tell which files are gone.
@@ -1906,7 +1965,7 @@ export const make = Effect.gen(function* () {
       recordMissing(provider, dir, new Set(listing.files.map((file) => file.path)), listedAtMs);
     }
     const candidates = listing.files.filter((file) => {
-      if (file.mtimeMs >= windowStartMs) return true;
+      if (file.mtimeMs >= windowStartMs || folded.has(file.path)) return true;
       // A changed file can have an older mtime than either version's usage.
       const held = fileCache.get(file.path);
       if (
