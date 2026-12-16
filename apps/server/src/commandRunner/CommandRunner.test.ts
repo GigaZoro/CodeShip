@@ -863,6 +863,45 @@ const watchStopNotingChild = (workspace: string) =>
     yield* Effect.addFinalizer(() => Effect.sync(() => reader.kill("SIGKILL")));
     return Effect.promise(() => exited);
   });
+/**
+ * Prints a line on SIGTERM and exits 2 s later, as a command that tears down in order does. It
+ * writes `ready` once its trap is set.
+ */
+const SLOW_TO_STOP_COMMAND = `trap 'echo stopping on request; sleep 2; echo stopped cleanly; exit 0' TERM; echo > ready; while :; do sleep 0.1; done`;
+
+/**
+ * Starts a child in a session of its own, as a spawner with `detached: true` does, which ignores
+ * SIGTERM and records its pid once it does; its parent then waits in the command's group.
+ */
+const ESCAPING_CHILD_SCRIPT = [
+  "const child = \"process.on('SIGTERM', () => {}); require('fs').writeFileSync('escaped.pid.tmp', String(process.pid)); require('fs').renameSync('escaped.pid.tmp', 'escaped.pid'); setInterval(() => {}, 60000);\";",
+  'require("node:child_process").spawn(process.execPath, ["-e", child], { detached: true, stdio: "ignore" });',
+  "setInterval(() => {}, 60000);",
+  "",
+].join("\n");
+
+/** A running command's deadline passes, for the next server to find it overdue. */
+const passDeadline = (taskId: string) =>
+  SqlClient.SqlClient.pipe(
+    Effect.flatMap(
+      (sql) => sql`UPDATE command_runs SET deadline_at = started_at WHERE task_id = ${taskId}`,
+    ),
+  );
+
+/** When `ps` says a POSIX process started, which tells it from a later one; undefined once it is gone. */
+const posixStartOf = (pid: number) => {
+  try {
+    return NodeChildProcess.execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    }).trim();
+  } catch (cause) {
+    // ps exits 1 when no process has the pid.
+    if ((cause as { status?: unknown }).status === 1) return undefined;
+    throw cause;
+  }
+};
+
 /** Polls until the test writes `go`, or exits once teardown removes the workspace. */
 const WAIT_FOR_GO = 'until [ -e go ]; do [ -d "$PWD" ] || exit 0; sleep 0.05; done';
 /** Once `go` exists it kills its wrapper, leaving no exit status, then writes `orphaned`. */
@@ -3564,6 +3603,72 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       ["its server stopped before it finished stopping it", "command-stop-cut", true, false],
     ] as const)("stops a command when %s, once a server starts", stopsOnceAServerStarts);
 
+    it.effect(
+      "reports a timed-out command once it has stopped, with what it printed meanwhile",
+      () =>
+        Effect.gen(function* () {
+          const chat = yield* liveChat("command-deadline-slow-stop");
+          const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
+          const started = yield* withServer((runner) =>
+            runner.run(callerOf(chat.threadId), keyed({ command: SLOW_TO_STOP_COMMAND })),
+          );
+          yield* ready;
+          yield* passDeadline(started.taskId);
+          const reported = yield* Deferred.make<void>();
+          yield* withServer(() => Deferred.await(reported)).pipe(
+            Effect.provideService(
+              Statement.CurrentTransformer,
+              observeDelivery(started.taskId, reported, "reported_at"),
+            ),
+            // A loaded machine must not turn its 2 s stop into a kill.
+            Effect.provideService(CommandRunner.KillGrace, Duration.minutes(1)),
+          );
+
+          const result = (yield* taskOf(chat.threadId, started.taskId))?.result ?? "";
+          assert.match(result, /^Timed out and was stopped after /);
+          assert.include(result, "stopping on request\nstopped cleanly");
+        }),
+    );
+
+    it.effect("kills what a timed-out command started outside its group that ignores SIGTERM", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-deadline-escaped");
+        NodeFS.writeFileSync(NodePath.join(chat.workspace, "escape.cjs"), ESCAPING_CHILD_SCRIPT);
+        const pidFile = NodePath.join(chat.workspace, "escaped.pid");
+        const escapedReady = awaitFile(pidFile);
+        const started = yield* withServer((runner) =>
+          runner.run(
+            callerOf(chat.threadId),
+            keyed({ command: `'${process.execPath}' escape.cjs` }),
+          ),
+        );
+        yield* escapedReady;
+        const escaped = Number(NodeFS.readFileSync(pidFile, "utf8"));
+        const escapedStart = posixStartOf(escaped);
+        assert.isDefined(escapedStart);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            // still runs here: ps lists the escaped child's pid with the start it had.
+            if (posixStartOf(escaped) === escapedStart) process.kill(escaped, "SIGKILL");
+          }),
+        );
+        yield* passDeadline(started.taskId);
+        const reported = yield* Deferred.make<void>();
+        yield* withServer(() => Deferred.await(reported)).pipe(
+          Effect.provideService(
+            Statement.CurrentTransformer,
+            observeDelivery(started.taskId, reported, "reported_at"),
+          ),
+        );
+
+        assert.notEqual(posixStartOf(escaped), escapedStart);
+        assert.match(
+          (yield* taskOf(chat.threadId, started.taskId))?.result ?? "",
+          /^Timed out and was killed after .*: it was still running 5s after CodeShip asked it to stop\./,
+        );
+      }),
+    );
+
     describe.skipIf(!holdsGroups)(
       "where a holder keeps the number of a group its wrapper left",
       () => {
@@ -4685,6 +4790,16 @@ const windowsFixture = Effect.gen(function* () {
             }
             return processOutput(yield* fixture.treeStop(roots));
           }
+          if (input.command === "ps" && input.args[0] === "-A")
+            return processOutput(
+              [...processes]
+                .filter(([, process]) => process.alive)
+                .map(
+                  ([pid, process]) =>
+                    `${pid} 1 ${pid} ${DateTime.toDateUtc(DateTime.makeUnsafe(process.identity)).toUTCString().replace(" GMT", "")}`,
+                )
+                .join("\n"),
+            );
           const probe =
             input.command === "ps"
               ? /-p (\d+)/.exec(script)
@@ -5349,7 +5464,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
   );
 
   it.effect.each(["deadline", "cancellation"] as const)(
-    "reports %s before a legacy cleanup identity probe is released",
+    "reports %s only once its legacy cleanup identity probe is released",
     (reason) =>
       Effect.gen(function* () {
         const chat = yield* liveChat(`report-held-${reason}`);
@@ -5366,7 +5481,6 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         const sql = yield* SqlClient.SqlClient;
         yield* sql`UPDATE command_runs SET unit = NULL WHERE task_id = ${first.taskId}`;
         const release = yield* Deferred.make<void>();
-        const reported = yield* Deferred.make<void>();
         const delivered = yield* Deferred.make<void>();
         fixture.state.beforeProbe = Deferred.await(release);
         yield* withServer(() =>
@@ -5379,28 +5493,28 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
                   orchestrator.dispatch(cancellationOf(chat.threadId, first.taskId)),
                 ),
               );
-            yield* Deferred.await(reported);
-            if (reason === "deadline") {
-              yield* nextWake(chat.threadId);
-              assert.include(
-                (yield* taskOf(chat.threadId, first.taskId))?.result ?? "",
-                "cleanup is still pending",
-              );
-            }
+            // The stop's own identity probe, which holds its report.
+            yield* Queue.take(fixture.probes);
+            assert.isNull((yield* commandRow(first.taskId))?.reported_at);
             assert.isTrue(fixture.processes.get(2147483000)!.alive);
-            assert.isNull((yield* commandRow(first.taskId))?.delivered_at);
             yield* Deferred.succeed(release, undefined);
             yield* Deferred.await(delivered);
           }),
         ).pipe(
-          Effect.provideService(Statement.CurrentTransformer, (...args) =>
-            args[0].compile()[1][6] == null
-              ? observeDelivery(first.taskId, reported, "reported_at")(...args)
-              : observeDelivery(first.taskId, delivered)(...args),
+          Effect.provideService(
+            Statement.CurrentTransformer,
+            observeDelivery(first.taskId, delivered),
           ),
           Effect.provide(fixture.layer),
           Effect.ensuring(Deferred.succeed(release, undefined)),
         );
+
+        assert.isFalse(fixture.processes.get(2147483000)!.alive);
+        if (reason === "deadline")
+          assert.match(
+            (yield* taskOf(chat.threadId, first.taskId))?.result ?? "",
+            /^Timed out and was stopped after /,
+          );
       }),
   );
 
@@ -5880,7 +5994,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
       const entered = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       const proof = yield* Deferred.make<void>();
-      const reported = yield* Deferred.make<void>();
+      const stopping = yield* Deferred.make<void>();
       const delivered = yield* Deferred.make<void>();
       let probes = 0;
       fixture.state.beforeProbe = Effect.gen(function* () {
@@ -5895,7 +6009,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
           yield* Deferred.await(entered);
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           yield* orchestrator.dispatch(cancellationOf(chat.threadId, first.taskId));
-          yield* Deferred.await(reported);
+          yield* Deferred.await(stopping);
           yield* Deferred.succeed(release, undefined);
           yield* Deferred.await(proof);
           yield* Deferred.await(delivered);
@@ -5918,9 +6032,20 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
               Effect.andThen(Deferred.succeed(proof, undefined)),
               Effect.as(client`SELECT 1 WHERE 0`),
             );
-          return params[6] === null
-            ? observeDelivery(first.taskId, reported, "reported_at")(...args)
-            : observeDelivery(first.taskId, delivered)(...args);
+          if (params[6] !== null) return observeDelivery(first.taskId, delivered)(...args);
+          // The cancellation records the stop while the probe still waits; its report follows the stop.
+          if (
+            query.includes("UPDATE command_runs") &&
+            params.at(-1) === first.taskId &&
+            params[3] === "stopped"
+          )
+            return statement.pipe(
+              Effect.provideService(Statement.CurrentTransformer, undefined),
+              Effect.orDie,
+              Effect.andThen(Deferred.succeed(stopping, undefined)),
+              Effect.as(client`SELECT 1 WHERE 0`),
+            );
+          return Effect.succeed(statement);
         }),
         Effect.provideService(HostProcess.Platform, "darwin"),
         Effect.provide(fixture.layer),

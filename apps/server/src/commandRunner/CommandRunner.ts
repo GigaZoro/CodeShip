@@ -96,8 +96,15 @@ import {
   checkCommandResources,
 } from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
+import { SCOPE_STOP_TIMEOUT } from "../process/agentScope.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
 import { writePowerShellScript } from "../process/powerShellScript.ts";
+import {
+  descendantsOf,
+  indexProcessTable,
+  listProcesses,
+  type ProcessTableRow,
+} from "../process/processTable.ts";
 import { failNamingFolderHolders } from "../process/windowsFolderHolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { explicitBareRepositoryEnv } from "../vcs/VcsProcess.ts";
@@ -129,6 +136,14 @@ export const WatchInterval = Context.Reference<Duration.Duration>(
   "t3/commandRunner/WatchInterval",
   { defaultValue: () => Duration.seconds(1) },
 );
+
+/**
+ * How long a stopped command gets after SIGTERM before what is left of it is killed, and then to
+ * end after SIGKILL. A test of a slow stop lifts it, so a loaded machine cannot change the answer.
+ */
+export const KillGrace = Context.Reference<Duration.Duration>("t3/commandRunner/KillGrace", {
+  defaultValue: () => Duration.seconds(5),
+});
 
 /** How often running checks' branches are read for a push past their HEAD; tests shorten it. */
 export const PushPollInterval = Context.Reference<Duration.Duration>(
@@ -165,7 +180,6 @@ const LOG_COPY_CHUNK_BYTES = 1024 * 1024;
 const RESULT_TAIL_READ_BYTES = 8 * 1024;
 export const RESULT_SUCCESS_TAIL_CHARS = 1536;
 export const RESULT_FAILURE_TAIL_CHARS = 4 * 1024;
-const KILL_GRACE = Duration.seconds(5);
 /** How long a cancel waits for its command to stop before it reports that cleanup is pending. */
 const CANCEL_REPORT_WAIT = Duration.seconds(15);
 const RETENTION = Duration.days(7);
@@ -322,6 +336,12 @@ const stopLeftovers = (text: string | null): ReadonlyArray<StopLeftover> =>
     return match === null ? [] : [{ pid: Number(match[1]), created: match[2]!, reason: match[3]! }];
   });
 
+/** Why a POSIX stop left a process: SIGKILL did not end it within the grace. */
+const STILL_RUNNING = "still running after SIGKILL";
+
+const errnoCode = (cause: unknown) =>
+  typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined;
+
 /** A result names this many of the processes its stop left, then how many more. */
 const LEFTOVERS_SHOWN = 5;
 /** Room for a `left` line for each of thousands of processes. */
@@ -434,10 +454,11 @@ interface Unproven {
 }
 
 /**
- * What a stopped or timed-out command's report says about its processes: they were stopped, the
- * stop has not finished yet, or the launch was cancelled before it started any.
+ * What a stopped or timed-out command's report says about its processes: they ended on the stop
+ * signal, some had to be killed after the grace, the stop has not finished yet, or the launch was
+ * cancelled before it started any.
  */
-type Cleanup = "done" | "pending" | "never-started";
+type Cleanup = "done" | "killed" | "pending" | "never-started";
 
 /**
  * `t3_command_run`: a command CodeShip runs itself, outside both the provider and the server, so
@@ -741,6 +762,7 @@ const make = Effect.gen(function* () {
   const windows = platform === "win32";
   const hostEnv = yield* HostProcess.Environment;
   const watchInterval = yield* WatchInterval;
+  const killGrace = yield* KillGrace;
   const pushPollInterval = yield* PushPollInterval;
   const retainedLogBytes = yield* RetainedLogBytes;
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
@@ -1233,73 +1255,150 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * SIGTERM to the whole group, then SIGKILL to what is left of it after the grace period, each
-   * only while the group is still the command's.
+   * SIGTERM, then SIGKILL after the grace, to the group while it is still the command's, and to each
+   * process it started outside it, followed by pid and start time: without a scope, nothing else
+   * reaches a `detached` child. `killed` when only SIGKILL ended it all.
    */
   const killGroup = Effect.fn("CommandRunner.killGroup")(function* (row: CommandRunRow) {
-    const signal = (name: NodeJS.Signals | 0) =>
+    const send = (target: string, name: NodeJS.Signals | 0, kill: () => void) =>
       Effect.try({
         try: () => {
           try {
-            // oxlint-disable-next-line t3code/no-raw-process-group-signal -- ownsGroup just found its holder or wrapper keeping the number
-            signalProcessGroup(row.pid!, name);
+            kill();
             return true;
           } catch (cause) {
-            if (
-              typeof cause === "object" &&
-              cause !== null &&
-              "code" in cause &&
-              cause.code === "ESRCH"
-            )
-              return false;
+            if (errnoCode(cause) === "ESRCH") return false;
             throw cause;
           }
         },
         catch: (cause) =>
           new CommandStopError({
-            detail: `Could not signal command group ${row.pid} with ${name}: ${cause instanceof Error ? cause.message : String(cause)}`,
+            detail: `Could not signal ${target} with ${name}: ${cause instanceof Error ? cause.message : String(cause)}`,
             cause,
           }),
       });
+    const signal = (name: NodeJS.Signals | 0) =>
+      send(`command group ${row.pid}`, name, () => {
+        // oxlint-disable-next-line t3code/no-raw-process-group-signal -- ownsGroup just found its holder or wrapper keeping the number
+        signalProcessGroup(row.pid!, name);
+      });
+    /** Start times of what the command started, by pid. */
+    const followed = new Map<number, number>();
+    for (const left of row.unit === null ? stopLeftovers(row.stop_leftovers) : [])
+      followed.set(left.pid, Number(left.created));
+    /**
+     * What is followed and still the same process, and what it and the wrapper started since;
+     * nothing to signal when the table cannot be read.
+     */
+    const follow = Effect.fn("CommandRunner.killGroup.follow")(function* (fromWrapper: boolean) {
+      if (row.unit !== null) return [];
+      const table = indexProcessTable(yield* listProcesses(processRunner));
+      if (table.byPid.size === 0) {
+        yield* Effect.logWarning("command-runner.process-table-unreadable", {
+          taskId: row.task_id,
+        });
+        return undefined;
+      }
+      const roots = fromWrapper ? [row.pid!] : [];
+      const found: Array<ProcessTableRow> = [];
+      for (const [pid, started] of followed) {
+        const listed = table.byPid.get(pid);
+        if (listed?.startTimeSeconds !== started) followed.delete(pid);
+        else {
+          roots.push(pid);
+          found.push(listed);
+        }
+      }
+      for (const child of descendantsOf(table, roots)) {
+        followed.set(child.pid, child.startTimeSeconds);
+        found.push(child);
+      }
+      return found;
+    });
+    /** Signals each listed process outside the command's group, which the group's signal misses. */
+    const signalStrays = Effect.fn("CommandRunner.killGroup.signalStrays")(function* (
+      listed: ReadonlyArray<ProcessTableRow> | undefined,
+      ours: boolean,
+      name: NodeJS.Signals,
+    ) {
+      let reached = false;
+      for (const stray of listed ?? []) {
+        if (ours && stray.pgid === row.pid) continue;
+        const sent = yield* send(`process ${stray.pid} the command started`, name, () =>
+          process.kill(stray.pid, name),
+        ).pipe(
+          Effect.catchIf(
+            (error) => errnoCode(error.cause) === "EPERM",
+            (error) =>
+              // It runs as another user, as a setuid program does: no wait for what CodeShip cannot stop.
+              Effect.logWarning("command-runner.stray-not-permitted", {
+                taskId: row.task_id,
+                pid: stray.pid,
+                cause: error.detail,
+              }).pipe(
+                Effect.andThen(Effect.sync(() => followed.delete(stray.pid))),
+                Effect.as(false),
+              ),
+          ),
+        );
+        reached ||= sent;
+      }
+      return reached;
+    });
     const current = watched.get(row.task_id);
     if (current === undefined || identityKey(current) !== identityKey(row)) return false;
     const initial = yield* ownsGroup(current);
     if (initial === "unknown") return false;
+    const started = yield* follow(initial === "owned");
     if (initial === "not-ours") {
       // Another program's group may have its number by now, so what the command left runs on.
       yield* Effect.logWarning("command-runner.group-not-ours", {
         taskId: row.task_id,
         pid: row.pid,
       });
-      return true;
-    }
-    if (!(yield* signal("SIGTERM"))) return true;
+      if (followed.size === 0) return true;
+    } else yield* signal("SIGTERM");
+    yield* signalStrays(started, initial === "owned", "SIGTERM");
     const poll = Effect.gen(function* () {
       const latest = watched.get(row.task_id);
       if (latest === undefined || identityKey(latest) !== identityKey(row)) return "retry" as const;
       const ownership = yield* ownsGroup(latest);
       if (ownership === "unknown") return "retry" as const;
-      if (ownership === "not-ours") return "done" as const;
-      return (yield* signal(0)) ? ("alive" as const) : ("done" as const);
+      if (ownership === "owned" && (yield* signal(0))) return "alive" as const;
+      for (const pid of followed.keys())
+        if (probeProcess(pid).state !== "gone") return "alive" as const;
+      return "done" as const;
     });
-    const settled = yield* poll.pipe(
+    const settle = poll.pipe(
       Effect.repeat({
         while: (state) => state === "alive",
         schedule: Schedule.spaced(Duration.millis(200)),
       }),
-      Effect.timeoutOption(KILL_GRACE),
+      Effect.timeoutOption(killGrace),
     );
+    const settled = yield* settle;
     if (Option.isSome(settled)) return settled.value === "done";
     const latest = watched.get(row.task_id);
     if (latest === undefined || identityKey(latest) !== identityKey(row)) return false;
     const ownership = yield* ownsGroup(latest);
     if (ownership === "unknown") return false;
-    if (ownership === "not-ours") return true;
-    if (!(yield* signal("SIGKILL"))) return true;
-    const afterKill = yield* ownsGroup(latest);
-    if (afterKill === "unknown") return false;
-    if (afterKill === "not-ours") return true;
-    return !(yield* signal(0));
+    const ours = ownership === "owned";
+    const remaining = yield* follow(ours);
+    if (!ours && followed.size === 0) return true;
+    const killedGroup = ours && (yield* signal("SIGKILL"));
+    const killedStrays = yield* signalStrays(remaining, ours, "SIGKILL");
+    const ended = yield* settle;
+    if (Option.isSome(ended))
+      return ended.value === "done" && (killedGroup || killedStrays ? ("killed" as const) : true);
+    // A table that cannot be read keeps what the last read verified, for the next stop to check.
+    yield* follow(false);
+    if (followed.size === 0) return false;
+    return {
+      leftovers: Array.from(
+        followed,
+        ([pid, started]) => `left ${pid} ${started} ${STILL_RUNNING}`,
+      ).join("\n"),
+    };
   });
 
   /**
@@ -1319,15 +1418,29 @@ const make = Effect.gen(function* () {
   });
 
   /**
+   * Whether the command's scope emptied: systemd signals what left the group too, and kills what is
+   * left once the scope's stop timeout passes.
+   */
+  const scopeEmptied = (unit: string) =>
+    agentScope
+      .stopCommand(unit)
+      .pipe(
+        Effect.repeat({ until: (empty) => empty, schedule: Schedule.spaced(Duration.seconds(1)) }),
+        Effect.timeoutOption(Duration.sum(SCOPE_STOP_TIMEOUT, Duration.seconds(2))),
+        Effect.map(Option.isSome),
+      );
+
+  /**
    * Jobs retain Windows membership; a legacy record proves only its root's identity, so the host
    * stops the processes that root started through its pinned handle. What it could not stop comes
-   * back as leftovers, which keep cleanup pending.
+   * back as leftovers, which keep cleanup pending. A POSIX stop ends once the command's scope is
+   * empty, or its group and what left that group have ended.
    */
   const killTree = Effect.fn("CommandRunner.killTree")(function* (row: CommandRunRow) {
     const hasScope = !windows && row.unit !== null;
     if (hasScope && (yield* agentScope.stopCommand(row.unit!))) return true;
     const verdict = watched.get(row.task_id) ?? row;
-    if (forbidsSignals(verdict)) return !hasScope;
+    if (forbidsSignals(verdict)) return hasScope ? yield* scopeEmptied(row.unit!) : true;
     if (isUnproven(verdict)) return true;
     if (windows && row.unit?.startsWith(jobUnitPrefix)) {
       const job = row.unit.slice(jobUnitPrefix.length);
@@ -1356,10 +1469,13 @@ const make = Effect.gen(function* () {
         });
       return true;
     }
+    let outcome: true | "killed" = true;
     const pid = row.pid;
     if (pid !== null) {
       if (!windows) {
-        if (!(yield* killGroup(row))) return false;
+        const group = yield* killGroup(row);
+        if (group !== true && group !== "killed") return group;
+        outcome = group;
       } else {
         // A legacy row has no job. A stop that left processes starts from them: their parents,
         // the root among them, may have ended, and the host cannot trace an orphan.
@@ -1395,7 +1511,7 @@ const make = Effect.gen(function* () {
         }
       }
     }
-    return !hasScope;
+    return hasScope ? (yield* scopeEmptied(row.unit!)) && outcome : outcome;
   });
 
   const landingReportPath = (row: CommandRunRow) => path.join(row.directory, "landing-report.json");
@@ -1539,6 +1655,7 @@ const make = Effect.gen(function* () {
       Date.parse(row.ended_at ?? row.started_at) - Date.parse(row.started_at),
     );
     const unproven = `CodeShip could not prove that process ${row.pid} was this command's, so it did not stop it; the command may still be running.`;
+    const killedAfter = `it was still running ${formatDuration(Duration.toMillis(killGrace))} after CodeShip asked it to stop.`;
     const reason = row.status === "stopped" ? cancelReasons.get(row.task_id) : undefined;
     const closed = closedChatOf(row);
     const ending =
@@ -1551,7 +1668,9 @@ const make = Effect.gen(function* () {
               ? "Timed out before the command started."
               : cleanup === "pending"
                 ? `Timed out after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
-                : `Timed out and was stopped after ${elapsed}.`
+                : cleanup === "killed"
+                  ? `Timed out and was killed after ${elapsed}: ${killedAfter}`
+                  : `Timed out and was stopped after ${elapsed}.`
           : closed !== undefined
             ? [
                 chatClosed(closed).result,
@@ -1568,7 +1687,9 @@ const make = Effect.gen(function* () {
                   ? "Cancelled before the command started."
                   : cleanup === "pending"
                     ? `Cancelled after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
-                    : `Cancelled and stopped after ${elapsed}.`
+                    : cleanup === "killed"
+                      ? `Cancelled and killed after ${elapsed}: ${killedAfter}`
+                      : `Cancelled and stopped after ${elapsed}.`
               : row.status === "lost"
                 ? row.lost_reason === "no-pid"
                   ? "The command's deadline passed, but its ownership could not be established. Monitoring ended without stopping any process; the command may still be running."
@@ -1627,7 +1748,7 @@ const make = Effect.gen(function* () {
       ? undefined
       : isUnproven(row)
         ? "unproven"
-        : cleanup === "done"
+        : cleanup === "done" || cleanup === "killed"
           ? "stopped"
           : cleanup;
 
@@ -2034,9 +2155,10 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Results precede cleanup, except for a cancel waiting to report how its stop went; unowned
+   * A stopped command reports once its cleanup has ended or failed, with how it went; unowned
    * legacy launches explicitly retire without claiming a stop. A launch its gate kept from running
-   * reports that it never started, and its cleanup then stops whatever its launcher left.
+   * reports that it never started, and its cleanup then stops whatever its launcher left. A gate
+   * that cannot be read reports cleanup pending.
    */
   const prepareCleanup = Effect.fn("CommandRunner.prepareCleanup")(function* (row: CommandRunRow) {
     if (watched.get(row.task_id) !== row) return undefined;
@@ -2051,13 +2173,11 @@ const make = Effect.gen(function* () {
         ? undefined
         : { row: current, cleanup: "never-started" as const };
     }
-    if (
-      (row.status === "stopped" || row.status === "timed_out") &&
-      row.reported_at === null &&
-      (gate._tag === "Failure" || !reportWaiters.has(row.task_id))
-    )
-      yield* deliver(row, "pending");
-    if (gate._tag === "Failure") return yield* gate.failure;
+    if (gate._tag === "Failure") {
+      if ((row.status === "stopped" || row.status === "timed_out") && row.reported_at === null)
+        yield* deliver(row, "pending");
+      return yield* gate.failure;
+    }
     const current = watched.get(row.task_id);
     return current === undefined ? undefined : { row: current, cleanup: "done" as const };
   });
@@ -2210,7 +2330,7 @@ const make = Effect.gen(function* () {
       if (ended === undefined) return;
       const prepared = yield* lock.withPermits(1)(prepareCleanup(ended));
       if (prepared === undefined) return;
-      const { cleanup } = prepared;
+      let cleanup: Cleanup = prepared.cleanup;
       // Sampled before the stop removes the cgroup; a lock-held swap keeps the watched row's identity.
       const sampled = yield* sampleCpu(prepared.row);
       const next =
@@ -2244,7 +2364,7 @@ const make = Effect.gen(function* () {
         (next.status === "exited" && (holdsOwnedUnit(next) || (!windows && (yield* isHeld(next)))))
       ) {
         const killed = yield* killTree(next).pipe(Effect.result);
-        if (killed._tag === "Failure" || killed.success !== true) {
+        if (killed._tag === "Failure" || (killed.success !== true && killed.success !== "killed")) {
           const leftovers =
             killed._tag === "Success" && typeof killed.success === "object"
               ? killed.success.leftovers
@@ -2268,6 +2388,7 @@ const make = Effect.gen(function* () {
           if (killed._tag === "Failure") return yield* killed.failure;
           return;
         }
+        if (killed.success === "killed" && cleanup === "done") cleanup = "killed";
       }
       yield* trimLog(next);
       yield* lock.withPermits(1)(
@@ -2372,11 +2493,11 @@ const make = Effect.gen(function* () {
     const gate = yield* closeLaunchGate(stopped).pipe(Effect.result);
     const saved = yield* writeRow(stopped).pipe(Effect.result);
     if (gate._tag === "Success" && (yield* retireUnownedLegacy(stopped, gate.success))) return;
-    // A cancel waiting for the stop reports it once check() has tried it, unless it cannot start.
+    // check() reports the stop once it has ended or failed, unless the command could not start or
+    // its gate cannot tell whether it did.
     if (gate._tag === "Success" && gate.success === "cancelled")
       yield* deliver(stopped, "never-started", yield* launcherMayRun(stopped));
-    else if (gate._tag === "Failure" || !reportWaiters.has(taskId))
-      yield* deliver(stopped, "pending");
+    else if (gate._tag === "Failure") yield* deliver(stopped, "pending");
     if (gate._tag === "Failure") return yield* gate.failure;
     if (saved._tag === "Failure") return yield* saved.failure;
     pendingStops.delete(taskId);

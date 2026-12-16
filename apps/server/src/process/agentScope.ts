@@ -13,6 +13,7 @@ import {
 import { CHECK_CPU_WEIGHTS } from "@t3tools/shared/machineCheckPolicy";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -118,9 +119,16 @@ function parseCgroupCounter(text: string, key: string): number | undefined {
 const parseBytes = (value: string | undefined) =>
   value !== undefined && /^\d+$/.test(value.trim()) ? Number(value.trim()) : undefined;
 
-// systemd's default 90 s stop timeout would outlast our leftover-agent wait.
+/**
+ * How long systemd gives a scope's processes to stop before it kills what is left. Its default
+ * 90 s would outlast our leftover-agent wait.
+ */
+export const SCOPE_STOP_TIMEOUT = Duration.seconds(10);
 // Delegation lets rootless containers (Podman, kind) manage their own cgroups.
-const SCOPE_OPTIONS = ["--property=TimeoutStopSec=10s", "--property=Delegate=yes"];
+const SCOPE_OPTIONS = [
+  `--property=TimeoutStopSec=${Duration.toSeconds(SCOPE_STOP_TIMEOUT)}s`,
+  "--property=Delegate=yes",
+];
 const STOPPING_POLL_INTERVAL = "100 millis";
 const STOPPING_POLL_ATTEMPTS = 20;
 const CLEAR_FAILED_INTERVAL = "1 second";

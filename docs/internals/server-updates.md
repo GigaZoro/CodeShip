@@ -509,8 +509,9 @@ started.
 A launcher failure returns a task ID. The task remains watched while startup evidence is
 unreadable, and its result arrives through normal task delivery. Recovery retries filesystem
 and database failures after a restart too. Missing legacy evidence proves neither execution
-nor non-execution. A deadline reports once before identity probes or termination, with cleanup
-explicitly pending. `task_cancel` hands a command to its runner, which closes the gate, stops the
+nor non-execution. A deadline stops the command and reports once that stop has ended or failed, so
+the result carries what the command printed while it stopped and says whether it stopped on
+SIGTERM, was killed after the grace, or still has cleanup pending. `task_cancel` hands a command to its runner, which closes the gate, stops the
 command and reports the result with the cancel's reason. The result says the command was stopped,
 that cleanup is still pending (when stopping fails or takes over 15 seconds), or that the
 command was cancelled before it started, and the cancel's response gives the same outcome as its
@@ -548,7 +549,13 @@ folder, keeps the group's number from launch until the end is delivered, across 
 runner stops a finished command's remaining processes while its holder still proves ownership. Before
 each signal the runner checks that the holder runs, or the wrapper under the identity recorded for
 it; once neither does it signals no group, since the number may be another's, and what the command
-started runs on unless it ran in an agent scope unit, whose stop ends it without a group signal. A
+started runs on unless it ran in an agent scope unit, whose stop ends it without a group signal; a
+stop waits until the scope is empty, which systemd brings about within the scope's stop timeout.
+Without a scope, a process that left the command's group, as a spawner's `detached` child does,
+escapes the group's signals and is reparented once its parent ends. So before it signals, the stop
+lists what the command started, follows each process by PID and start time, and signals the ones
+outside the group itself. The row keeps what is still running after SIGKILL, its cleanup stays
+pending, its result names them, and the next stop starts from them. A
 running holder also proves the machine did not restart since launch, whatever step the wall clock
 took. Neither platform treats an I/O failure as a missing status file or a delay as proof that a
 launch cannot execute.

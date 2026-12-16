@@ -161,6 +161,13 @@ import {
   mcpAppToolResourceUri,
 } from "@t3tools/shared/mcpApp";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
+import {
+  descendantsOf,
+  indexProcessTable,
+  listProcesses,
+  type ProcessTable,
+  type ProcessTableRow,
+} from "../../process/processTable.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   type WindowsProcessTreeRoot,
@@ -621,73 +628,13 @@ export function spawnClaudeProcessGroup(
   return child as ClaudeSpawnedProcess & Pick<NodeChildProcess.ChildProcess, "pid">;
 }
 
-interface ClaudeProcessRow {
-  readonly pid: number;
-  readonly ppid: number;
-  readonly pgid: number;
-  readonly startTimeSeconds: number;
-  readonly startTimeMicros?: number;
-}
-
-const isClaudeProcessRow = Schema.is(
-  Schema.Struct({
-    pid: Schema.Int,
-    ppid: Schema.Int,
-    pgid: Schema.Int,
-    startTimeSeconds: Schema.Int,
-  }),
-);
-
-/** Parses the C-locale, UTC output of `ps -A -o pid=,ppid=,pgid=,lstart=`. */
-function parseClaudeProcessTable(table: string): ReadonlyArray<ClaudeProcessRow> {
-  return table.split("\n").flatMap((line) => {
-    const [pid, ppid, pgid, ...started] = line.trim().split(/\s+/);
-    const start = DateTime.make(started.join(" ") + " GMT");
-    if (Option.isNone(start)) return [];
-    const row = {
-      pid: Number(pid),
-      ppid: Number(ppid),
-      pgid: Number(pgid),
-      startTimeSeconds: DateTime.toEpochSeconds(start.value),
-    };
-    return isClaudeProcessRow(row) ? [row] : [];
-  });
-}
-
 // A job leading its own group takes the processes it started since with it.
-function killClaudeDescendant(row: ClaudeProcessRow) {
+function killClaudeDescendant(row: ProcessTableRow) {
   try {
     // oxlint-disable-next-line t3code/no-raw-process-group-signal -- pid and start time were verified against the live process table
     if (row.pgid === row.pid) signalProcessGroup(row.pid, "SIGKILL");
     else process.kill(row.pid, "SIGKILL");
   } catch {}
-}
-
-function indexClaudeProcessTable(rows: ReadonlyArray<ClaudeProcessRow>) {
-  return {
-    byPid: new Map(rows.map((row) => [row.pid, row] as const)),
-    children: Map.groupBy(rows, (row) => row.ppid),
-  };
-}
-
-type ClaudeProcessTable = ReturnType<typeof indexClaudeProcessTable>;
-
-function claudeDescendants(
-  { children }: ClaudeProcessTable,
-  rootPids: ReadonlyArray<number>,
-): ReadonlyArray<ClaudeProcessRow> {
-  const found: Array<ClaudeProcessRow> = [];
-  const seen = new Set<number>(rootPids);
-  const pending = [...rootPids];
-  for (let parent = pending.pop(); parent !== undefined; parent = pending.pop()) {
-    for (const child of children.get(parent) ?? []) {
-      if (seen.has(child.pid)) continue;
-      seen.add(child.pid);
-      found.push(child);
-      pending.push(child.pid);
-    }
-  }
-  return found;
 }
 
 /**
@@ -734,8 +681,8 @@ const endWindowsCli = (cli: ClaudeWindowsCli) =>
 
 /** What one CLI started, validated by pid and start time on every successful read. */
 function makeClaudeDescendantTracker(cliPid: number) {
-  const tracked = new Map<number, ClaudeProcessRow>();
-  const record = (table: ClaudeProcessTable, cliRunning: boolean) => {
+  const tracked = new Map<number, ProcessTableRow>();
+  const record = (table: ProcessTable, cliRunning: boolean) => {
     // An empty table means the read failed. Keep the previous observations for a later read.
     if (table.byPid.size === 0) return;
     const roots = cliRunning ? [cliPid] : [];
@@ -757,9 +704,9 @@ function makeClaudeDescendantTracker(cliPid: number) {
         );
       } else tracked.delete(pid);
     }
-    for (const row of claudeDescendants(table, roots)) tracked.set(row.pid, row);
+    for (const row of descendantsOf(table, roots)) tracked.set(row.pid, row);
   };
-  return { tracked: tracked as ReadonlyMap<number, ClaudeProcessRow>, record };
+  return { tracked: tracked as ReadonlyMap<number, ProcessTableRow>, record };
 }
 
 /**
@@ -768,14 +715,14 @@ function makeClaudeDescendantTracker(cliPid: number) {
  * left out of polls; its turn ends with one last read.
  */
 export function makeClaudeDescendantPoll(
-  readProcessTable: Effect.Effect<ReadonlyArray<ClaudeProcessRow>>,
+  readProcessTable: Effect.Effect<ReadonlyArray<ProcessTableRow>>,
 ) {
   const live = new Set<ReturnType<typeof makeClaudeDescendantTracker>>();
   // Polls, session closes and exits read one at a time, so each table is newer than all recorded,
   // and a pid and start time it no longer lists never run again.
   const reading = Semaphore.makeUnsafe(1);
-  const indexedTable = readProcessTable.pipe(Effect.map(indexClaudeProcessTable));
-  const read = <A>(apply: (table: ClaudeProcessTable) => A) =>
+  const indexedTable = readProcessTable.pipe(Effect.map(indexProcessTable));
+  const read = <A>(apply: (table: ProcessTable) => A) =>
     reading.withPermits(1)(indexedTable.pipe(Effect.map(apply)));
   return {
     // A table read before a CLI started may list an older process under its pid, so a poll records
@@ -2190,17 +2137,7 @@ export const layerQueryRunner: Layer.Layer<
     const home = yield* HostProcess.HomeDirectory;
     const portDiscovery = yield* PortScanner.PortDiscovery;
     const processRunner = yield* ProcessRunner.make();
-    const psProcessTable = processRunner
-      .run({
-        command: "ps",
-        args: ["-A", "-o", "pid=,ppid=,pgid=,lstart="],
-        env: { LC_ALL: "C", TZ: "UTC0" },
-        timeout: "5 seconds",
-      })
-      .pipe(
-        Effect.map((result) => (result.code === 0 ? parseClaudeProcessTable(result.stdout) : [])),
-        Effect.orElseSucceed(() => []),
-      );
+    const psProcessTable = listProcesses(processRunner);
     const monitor = Option.getOrUndefined(yield* Effect.serviceOption(NativeTelemetryClient));
     const nativeTable = platform === "darwin" ? monitor?.processIdentities : undefined;
     // Both readers use epoch seconds so a sidecar restart preserves tracked orphans.
@@ -2209,7 +2146,7 @@ export const layerQueryRunner: Layer.Layer<
         ? psProcessTable
         : nativeTable.pipe(
             Effect.flatMap((rows) => {
-              const table: ClaudeProcessRow[] = [];
+              const table: ProcessTableRow[] = [];
               for (const { pid, ppid, pgid, startTimeMicros } of rows) {
                 if (pgid === undefined || startTimeMicros === undefined) return psProcessTable;
                 table.push({
