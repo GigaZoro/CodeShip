@@ -1,6 +1,7 @@
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -70,7 +71,10 @@ export const readQuotaSamples = Effect.fn("AutoQuotaHistory.readQuotaSamples")(f
   const sql = yield* SqlClient.SqlClient;
   return yield* sql<StoredMeter>`SELECT entitlement, meter, observed_ms, reset_ms, percent_used
     FROM auto_quota_samples WHERE ${sql.in("entitlement", keys)} AND observed_ms >= ${sinceMs}
-    ORDER BY entitlement, meter, observed_ms`;
+    ORDER BY entitlement, meter, observed_ms`.pipe(
+    NodeSqliteClient.readOnly,
+    NodeSqliteClient.inBackground,
+  );
 });
 
 interface QuotaRunRow {
@@ -118,7 +122,10 @@ export const readQuotaRuns = Effect.fn("AutoQuotaHistory.readQuotaRuns")(functio
     LEFT JOIN orchestration_v2_projection_provider_turns p ON p.run_attempt_id = a.attempt_id
     WHERE r.provider_instance_id IN ${sql.in(aliases)} AND
       (r.completed_at IS NULL OR r.completed_at >= ${since})
-    ORDER BY r.requested_at, r.run_id, p.provider_turn_id`;
+    ORDER BY r.requested_at, r.run_id, p.provider_turn_id`.pipe(
+    NodeSqliteClient.readOnly,
+    NodeSqliteClient.inBackground,
+  );
 });
 
 // Weak turn IDs can be allocated before sending a prompt. Require native output or metering.
@@ -172,7 +179,10 @@ export const readQuotaRotationStarts = Effect.fn("AutoQuotaHistory.readQuotaRota
           json_extract(r.payload_json, '$.automaticContinuationOfRunId') IS NULL
           AND json_extract(r.payload_json, '$.restartContinuationOfRunId') IS NULL))
         AND ${attributableNativeTurn(sql)}
-      ORDER BY julianday(p.started_at), a.attempt_ordinal, r.run_id, p.provider_turn_id`;
+      ORDER BY julianday(p.started_at), a.attempt_ordinal, r.run_id, p.provider_turn_id`.pipe(
+      NodeSqliteClient.readOnly,
+      NodeSqliteClient.inBackground,
+    );
     return [...Map.groupBy(starts, (start) => start.demand).values()].flatMap(
       ([first, ...later]) => {
         if (!first) return [];
