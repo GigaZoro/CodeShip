@@ -5486,15 +5486,11 @@ export default function Sidebar({
                         onNavigateToThread={navigateToThread}
                       />,
                     ];
-                    const repairs =
-                      repairGroups.length > 0 ? (
-                        <AutomationRepairRows groups={repairGroups} onOpen={navigateToThread} />
-                      ) : null;
                     const systemCount = operatorBlockers.blockers.length;
                     const needsYouNowCount = needsYouNowThreads.length + systemCount;
                     if (
                       needsYouPanelTarget === null &&
-                      (needsYouThreads.length > 0 || repairs || systemCount > 0)
+                      (needsYouThreads.length > 0 || repairGroups.length > 0 || systemCount > 0)
                     ) {
                       items.push(
                         ...(needsYouNowCount > 0
@@ -5525,9 +5521,13 @@ export default function Sidebar({
                               ),
                             ]
                           : []),
-                        repairs && (
+                        repairGroups.length > 0 && (
                           <li key="automation-repairs" role="none">
-                            {repairs}
+                            <AutomationRepairRows
+                              groups={repairGroups}
+                              onOpen={navigateToThread}
+                              defaultOpen={false}
+                            />
                           </li>
                         ),
                         <li
@@ -5599,7 +5599,10 @@ export default function Sidebar({
                                   selection={operatorBlockers}
                                   onSignIn={signInWalk.start}
                                 />
-                                {repairs}
+                                <AutomationRepairRows
+                                  groups={repairGroups}
+                                  onOpen={navigateToThread}
+                                />
                               </>
                             }
                             systemCount={operatorBlockers.blockers.length}

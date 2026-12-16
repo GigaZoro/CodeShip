@@ -667,6 +667,10 @@ it("keeps persistent automation failures reachable without a details column", as
     { router: "/" },
   );
   const repairs = screen.getByRole("region", { name: "Automation could not fix these problems" });
+  // The chats come first in the list, so the causes wait behind their heading.
+  const toggle = repairs.getByRole("button", { name: /^Automation could not fix these problems/ });
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  await userEvent.click(toggle);
   await userEvent.click(repairs.getByText(/Background upload failed/));
   await expect.element(repairs.getByRole("button", { name: "Thread 0" })).toBeVisible();
 });

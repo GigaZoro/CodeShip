@@ -35,6 +35,10 @@ import { MiddleTruncate } from "../ui/middle-truncate";
 import { toastManager } from "../ui/toast";
 import { t, tn } from "~/i18n";
 
+/** The heading of a collapsible group in the box, so System items and repairs read alike. */
+const GROUP_TOGGLE_CLASS =
+  "flex h-7 w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
 type UsageHoldBlocker = Extract<OperatorBlocker, { kind: "usage-hold" }>;
 
 /** Releases an account's hold, so its next turn tries it again. */
@@ -393,7 +397,7 @@ export function SidebarNeedsYouSystemGroup(props: {
         aria-expanded={open}
         aria-controls={listId}
         onClick={() => setOpen((current) => !current)}
-        className="flex h-7 w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className={GROUP_TOGGLE_CLASS}
       >
         <ChevronRightIcon aria-hidden className={cn("size-3.5 shrink-0", open && "rotate-90")} />
         <span className="min-w-0 flex-1 truncate text-left">{t("System items")}</span>
@@ -444,44 +448,73 @@ export function AutomationRepairRows(props: {
     threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "environmentId" | "title">>;
   }>;
   onOpen: (ref: ScopedThreadRef) => void;
+  /** The thread list hosts it above the chats, so there it starts as its heading alone. */
+  defaultOpen?: boolean;
 }) {
+  const [open, setOpen] = useState(props.defaultOpen ?? true);
+  const listId = useId();
   if (props.groups.length === 0) return null;
+  const label = t("Automation could not fix these problems");
+  const chatCount = props.groups.reduce((sum, group) => sum + group.threads.length, 0);
   return (
-    <section
-      aria-label={t("Automation could not fix these problems")}
-      className="min-h-12 shrink-[10000] overflow-y-auto overscroll-contain px-2 py-1"
-    >
-      <h3 className="text-xs font-medium text-muted-foreground">
-        {t("Automation could not fix these problems")}
-      </h3>
-      {props.groups.map((group) => {
-        const cause =
-          group.reason === "unlanded"
-            ? t("Unmerged changes")
-            : group.reason === "stalled"
-              ? t("Run stalled")
-              : (group.detail ?? t("Run failed"));
-        return (
-          <details key={group.key}>
-            <summary className="cursor-pointer rounded-sm py-1 text-sm wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-              {cause} · {tn(group.threads.length, "{count} chat", "{count} chats")}
-            </summary>
-            {group.threads.map((thread) => {
-              const ref = scopeThreadRef(thread.environmentId, thread.id);
-              return (
-                <button
-                  type="button"
-                  className="block min-h-7 w-full rounded-sm px-2 py-1 text-start text-sm wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  key={scopedThreadKey(ref)}
-                  onClick={() => props.onOpen(ref)}
-                >
-                  {thread.title}
-                </button>
-              );
-            })}
-          </details>
-        );
-      })}
+    // Its parts size as the box's own rows: the heading keeps its height and the list gives way.
+    <section aria-label={label} className="contents">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={() => setOpen((current) => !current)}
+        className={GROUP_TOGGLE_CLASS}
+      >
+        <ChevronRightIcon aria-hidden className={cn("size-3.5 shrink-0", open && "rotate-90")} />
+        <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+        <span className="tabular-nums">{chatCount}</span>
+      </button>
+      <ul
+        id={listId}
+        hidden={!open}
+        aria-label={label}
+        // Capped so a pile of failures scrolls instead of pushing the chats out of the list.
+        className="max-h-72 min-h-12 shrink-[10000] overflow-y-auto overscroll-contain px-2 pb-1"
+      >
+        {props.groups.map((group) => {
+          const cause =
+            group.reason === "unlanded"
+              ? t("Unmerged changes")
+              : group.reason === "stalled"
+                ? t("Run stalled")
+                : (group.detail ?? t("Run failed"));
+          return (
+            <li key={group.key} className="list-none">
+              <details className="group/repair">
+                <summary className="flex cursor-pointer list-none items-start gap-1 rounded-sm py-1 text-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+                  <ChevronRightIcon
+                    aria-hidden
+                    className="mt-[3px] size-3.5 shrink-0 text-muted-foreground group-open/repair:rotate-90"
+                  />
+                  {/* A raw error can run for lines; the whole text shows once its cause opens. */}
+                  <span className="line-clamp-2 min-w-0 wrap-anywhere group-open/repair:line-clamp-none">
+                    {cause} · {tn(group.threads.length, "{count} chat", "{count} chats")}
+                  </span>
+                </summary>
+                {group.threads.map((thread) => {
+                  const ref = scopeThreadRef(thread.environmentId, thread.id);
+                  return (
+                    <button
+                      type="button"
+                      className="block min-h-7 w-full rounded-sm py-1 ps-4.5 pe-2 text-start text-sm wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      key={scopedThreadKey(ref)}
+                      onClick={() => props.onOpen(ref)}
+                    >
+                      {thread.title}
+                    </button>
+                  );
+                })}
+              </details>
+            </li>
+          );
+        })}
+      </ul>
     </section>
   );
 }

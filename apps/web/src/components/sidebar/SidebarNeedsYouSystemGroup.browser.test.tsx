@@ -691,3 +691,33 @@ it("opens the right chat from a single collapsed repair cause", async () => {
   expect(onOpen).toHaveBeenCalledWith({ threadId: "second", environmentId });
   expect(await axeViolations(screen.container)).toEqual([]);
 });
+
+it("keeps many repair causes to a scrolling list under their heading", async () => {
+  const longError = "failed to load configuration: ".concat("C:\\Users\\Admin\\.t3\\".repeat(20));
+  const groups = Array.from({ length: 30 }, (_, index) => ({
+    key: `failure-${index}`,
+    reason: "failed" as const,
+    detail: `${index}: ${longError}`,
+    threads: [{ id: `thread-${index}` as ThreadId, title: `Chat ${index}`, environmentId }],
+  }));
+  await using screen = await render(<AutomationRepairRows groups={groups} onOpen={() => {}} />);
+  const list = screen.getByRole("list", { name: "Automation could not fix these problems" });
+  await expect.element(list).toBeVisible();
+  expect(list.element().getBoundingClientRect().height).toBeLessThanOrEqual(288);
+});
+
+it("starts collapsed to its heading when the thread list hosts it", async () => {
+  const threads = [{ id: "first" as ThreadId, title: "first", environmentId }];
+  await using screen = await render(
+    <AutomationRepairRows
+      groups={[{ key: "failure", reason: "failed", detail: "Timed out", threads }]}
+      onOpen={() => {}}
+      defaultOpen={false}
+    />,
+  );
+  const toggle = screen.getByRole("button", { name: /^Automation could not fix these problems/ });
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByText("Timed out · 1 chat")).not.toBeVisible();
+  await toggle.click();
+  await expect.element(screen.getByText("Timed out · 1 chat")).toBeVisible();
+});
