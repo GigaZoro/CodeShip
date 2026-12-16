@@ -4,48 +4,57 @@ import {
   gitHubApiHostForRemote,
   resolveGitHubRepository,
   parseGitHubRepositorySelector,
-  selectGitHubBaseRepository,
 } from "./gitHubRepositoryResolution.ts";
 
-describe("selectGitHubBaseRepository", () => {
+describe("resolveGitHubRepository", () => {
   const remotes = (...entries: ReadonlyArray<readonly [string, string]>) =>
     entries
       .flatMap(([name, url]) => [`${name}\t${url} (fetch)`, `${name}\t${url} (push)`])
       .join("\n");
   const select = (input: { remotes: string; resolved?: string }) =>
-    selectGitHubBaseRepository({ resolved: "", host: "github.com", ...input });
+    resolveGitHubRepository({
+      resolved: "",
+      hostHint: "github.com",
+      defaultHost: "github.com",
+      ...input,
+    }).locator;
 
-  it("picks the repository gh reads without a prompt", () => {
-    assert.deepStrictEqual(select({ remotes: remotes(["fork", "git@github.com:me/web.git"]) }), {
-      owner: "me",
-      name: "web",
-    });
+  it("uses the fork unless a checkout default names a remote", () => {
+    const own = { host: "github.com", owner: "me", name: "web" };
+    const upstream = { host: "github.com", owner: "acme", name: "web" };
+    assert.deepStrictEqual(
+      select({ remotes: remotes(["fork", "git@github.com:me/web.git"]) }),
+      own,
+    );
     const fork = remotes(
       ["origin", "git@github.com:me/web.git"],
       ["upstream", "https://github.com/Acme/Web.git"],
     );
-    assert.deepStrictEqual(select({ remotes: fork }), { owner: "acme", name: "web" });
-    assert.deepStrictEqual(select({ remotes: fork, resolved: "remote.origin.gh-resolved base" }), {
-      owner: "me",
-      name: "web",
-    });
+    assert.deepStrictEqual(select({ remotes: fork }), own);
     assert.deepStrictEqual(
+      select({ remotes: fork, resolved: "remote.origin.gh-resolved base" }),
+      own,
+    );
+    assert.deepStrictEqual(
+      select({ remotes: fork, resolved: "remote.origin.gh-resolved acme/web" }),
+      upstream,
+    );
+    assert.deepStrictEqual(
+      select({ remotes: fork, resolved: "remote.upstream.gh-resolved base" }),
+      upstream,
+    );
+    assert.strictEqual(
       select({ remotes: fork, resolved: "remote.origin.gh-resolved acme/other" }),
-      { owner: "acme", name: "other" },
-    );
-    const partialClone = fork.replaceAll("(fetch)", "(fetch) [blob:none]");
-    assert.deepStrictEqual(
-      select({ remotes: partialClone, resolved: "remote.origin.gh-resolved base" }),
-      { owner: "me", name: "web" },
+      null,
     );
     assert.deepStrictEqual(
-      select({
-        remotes: remotes(
-          ["origin", "git@github.com:me/web.git"],
-          ["Upstream", "git@github.com:acme/web.git"],
-        ),
-      }),
-      { owner: "acme", name: "web" },
+      select({ remotes: fork.replaceAll("(fetch)", "(fetch) [blob:none]") }),
+      own,
+    );
+    assert.deepStrictEqual(select({ remotes: fork.replaceAll("upstream", "Upstream") }), own);
+    assert.deepStrictEqual(
+      select({ remotes: fork + "\n" + remotes(["mirror", "git@gitlab.com:me/web.git"]) }),
+      own,
     );
   });
 
@@ -59,13 +68,25 @@ describe("selectGitHubBaseRepository", () => {
         remotes: remotes(["origin", url], ["upstream", "https://github.com/acme/web.git"]),
         resolved: "remote.origin.gh-resolved base",
       };
-      assert.deepStrictEqual(select(input), { owner: "me", name: "web" }, url);
+      assert.deepStrictEqual(select(input), { host: "github.com", owner: "me", name: "web" }, url);
       assert.deepStrictEqual(
         resolveGitHubRepository({ ...input, hostHint: undefined, defaultHost: "github.com" }),
         { host: "github.com", locator: { host: "github.com", owner: "me", name: "web" } },
         url,
       );
     }
+  });
+
+  it("keeps the configured fork when Git rewrites its fetch URL to a mirror", () => {
+    const locator = select({
+      remotes: remotes(
+        ["origin", "git@github.com:mirror/web.git"],
+        ["upstream", "git@github.com:acme/web.git"],
+      ),
+      resolved:
+        "remote.origin.url https://github.com/me/fork.git\nremote.origin.url https://github.com/other/web.git",
+    });
+    assert.deepStrictEqual(locator, { host: "github.com", owner: "me", name: "fork" });
   });
 
   it("does not honor a github.com mark on a different or unrecognized host", () => {
@@ -83,7 +104,7 @@ describe("selectGitHubBaseRepository", () => {
       assert.strictEqual(select(input), null, url);
       assert.deepStrictEqual(
         resolveGitHubRepository({ ...input, hostHint: "github.com", defaultHost: "github.com" }),
-        { host: "github.com", locator: { host: "github.com", owner: "acme", name: "web" } },
+        { host: "github.com", locator: null },
         url,
       );
     }
@@ -92,12 +113,8 @@ describe("selectGitHubBaseRepository", () => {
   it("preserves selection behavior for real hosts with explicit ports", () => {
     const input = {
       remotes: remotes(["origin", "https://github.example.com:8443/me/web.git"]),
-      resolved: "remote.origin.gh-resolved acme/other",
+      resolved: "remote.origin.gh-resolved base",
     };
-    assert.strictEqual(
-      selectGitHubBaseRepository({ ...input, host: "github.example.com:8443" }),
-      null,
-    );
     assert.deepStrictEqual(
       resolveGitHubRepository({ ...input, hostHint: undefined, defaultHost: "github.com" }),
       {
@@ -107,17 +124,20 @@ describe("selectGitHubBaseRepository", () => {
     );
   });
 
-  it("leaves gh to choose when it might weigh the remotes differently", () => {
+  it("refuses ambiguous targets and origins on another host", () => {
+    assert.isNull(
+      resolveGitHubRepository({
+        remotes: remotes(["upstream", "https://github.com/acme/web.git"]),
+        remoteName: "origin",
+        resolved: "",
+        hostHint: "github.com",
+        defaultHost: "github.com",
+      }).locator,
+    );
     for (const input of [
       { remotes: "" },
       {
         remotes: remotes(["a", "git@github.com:me/web.git"], ["b", "git@github.com:acme/web.git"]),
-      },
-      {
-        remotes: remotes(
-          ["origin", "git@github.com:me/web.git"],
-          ["mirror", "git@gitlab.com:me/web.git"],
-        ),
       },
       { remotes: remotes(["origin", "git@work:me/web.git"]) },
       {

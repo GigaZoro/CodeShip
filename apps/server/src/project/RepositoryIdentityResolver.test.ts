@@ -541,6 +541,15 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         remoteUrl: "git@github.com:julius/t3code-fork.git",
         displayName: "julius/t3code-fork",
       });
+
+      const prProject = yield* resolver.resolve(cwd, { forPullRequests: true });
+      expect(prProject?.canonicalKey).toBe("github.com/julius/t3code-fork");
+      expect(prProject?.locator.remoteName).toBe("origin");
+      expect(yield* resolver.resolve(cwd)).toEqual(identity);
+
+      yield* git(cwd, ["config", "remote.upstream.gh-resolved", "base"]);
+      const upstream = yield* resolver.resolve(cwd, { refresh: true, forPullRequests: true });
+      expect(upstream?.canonicalKey).toBe("github.com/t3tools/t3code");
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 

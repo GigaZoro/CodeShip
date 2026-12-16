@@ -2292,6 +2292,43 @@ it.effect("rejects a different Forgejo HTTP port for an HTTP checkout", () =>
   }),
 );
 
+it.effect("lists and addresses PRs in a fork even when the project is grouped by upstream", () =>
+  Effect.gen(function* () {
+    const checkout = { id: "web", title: "web", workspaceRoot: "/web" };
+    const upstream = project({ ...checkout, repository: "acme/web" });
+    const fork = project({ ...checkout, repository: "me/web-fork" }).repositoryIdentity!;
+    const service = yield* makeService({
+      projects: [
+        {
+          ...upstream,
+          repositoryIdentity: {
+            ...upstream.repositoryIdentity!,
+            locator: { ...upstream.repositoryIdentity!.locator, remoteName: "upstream" },
+            origin: { canonicalKey: fork.canonicalKey, remoteUrl: fork.locator.remoteUrl },
+          },
+        },
+      ],
+      providers: [
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          listChangeRequests: () =>
+            Effect.succeed({
+              items: [changeRequest(7, "2026-07-02T00:00:00Z")],
+              truncated: false,
+              continues: false,
+            }),
+        }),
+      ],
+      resolveRepositoryIdentity: (_, options) =>
+        Effect.succeed(options?.forPullRequests ? fork : upstream.repositoryIdentity!),
+    });
+
+    const listed = yield* service.list({ projectId: upstream.id, state: "open" });
+    assert.strictEqual(listed.entries[0]?.repository, "me/web-fork");
+    const addressed = yield* service.addressedProject(upstream.id);
+    assert.strictEqual(addressed?.repositoryIdentity?.canonicalKey, fork.canonicalKey);
+  }),
+);
+
 it.effect("resolves a project's repository identity when its shell has none cached", () =>
   Effect.gen(function* () {
     const resolved = project({

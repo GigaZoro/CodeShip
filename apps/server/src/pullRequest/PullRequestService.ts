@@ -967,9 +967,9 @@ export const make = Effect.gen(function* () {
         Effect.forEach(
           projects,
           (project) =>
-            project.repositoryIdentity != null
+            project.repositoryIdentity != null && !project.repositoryIdentity.origin
               ? Effect.succeed(project)
-              : repositoryIdentities.resolve(project.workspaceRoot).pipe(
+              : repositoryIdentities.resolve(project.workspaceRoot, { forPullRequests: true }).pipe(
                   Effect.map((repositoryIdentity) => ({ ...project, repositoryIdentity })),
                   // Taken for no repository, the project would drop out of the list unseen.
                   Effect.mapError(

@@ -568,50 +568,57 @@ export const make = Effect.gen(function* () {
       timeoutMs: 5_000,
     });
 
-  const readRemotes = (cwd: string) =>
-    Effect.all([
+  const readRemotes = Effect.fn("GitHubSourceControlProvider.readRemotes")(function* (cwd: string) {
+    const [remotes, resolved] = yield* Effect.all([
       gitRead(cwd, ["remote", "-v"]),
-      gitRead(cwd, ["config", "--get-regexp", "^remote\\..*\\.gh-resolved$"]),
+      gitRead(cwd, ["config", "--get-regexp", "^remote\\..*\\.(url|gh-resolved)$"]),
     ]).pipe(
-      Effect.orElseSucceed(() => [null, null] as const),
-      Effect.map(([remotes, resolved]) => ({
-        remotes: remotes?.exitCode === 0 ? remotes.stdout : "",
-        resolved: resolved?.exitCode === 0 ? resolved.stdout : "",
-      })),
+      Effect.mapError((cause) => failure("Could not read the checkout's GitHub remotes.", cause)),
     );
+    if (
+      remotes.exitCode !== 0 ||
+      remotes.stdoutTruncated ||
+      remotes.stdoutInvalidUtf8 ||
+      (resolved.exitCode !== 0 && resolved.exitCode !== 1) ||
+      resolved.stdoutTruncated ||
+      resolved.stdoutInvalidUtf8
+    ) {
+      return yield* failure("Could not read the checkout's GitHub remotes.");
+    }
+    return { remotes: remotes.stdout, resolved: resolved.stdout };
+  });
 
-  const resolveRepository = Effect.fn("GitHubSourceControlProvider.resolveRepository")(
-    function* (input: {
+  const resolveRepository = Effect.fn("GitHubSourceControlProvider.resolveRepository")(function* (
+    input: {
       readonly cwd: string;
       readonly host?: string | undefined;
       readonly context?: SourceControlProvider.SourceControlProviderContext | undefined;
-    }) {
-      const envRepository = environment.GH_REPO?.trim();
-      const hostHint = input.host ?? contextHost(input.context);
-      const defaultHost = (hostHint ?? environment.GH_HOST ?? "github.com").toLowerCase();
-      if (envRepository) {
-        const locator = parseGitHubRepositorySelector(envRepository, defaultHost);
-        if (locator !== null) return locator;
-      }
-      const { host, locator } = resolveGitHubRepository({
-        ...(yield* readRemotes(input.cwd)),
-        hostHint,
-        defaultHost,
-      });
-      if (locator !== null) return locator;
-      if (input.context) {
-        const remote = normalizeGitRemoteUrl(input.context.remoteUrl);
-        const fallback = parseGitHubRepositorySelector(
-          `${host}/${remote.slice(remote.indexOf("/") + 1)}`,
-          host,
-        );
-        if (fallback !== null) return fallback;
-      }
-      return yield* failure(
-        `No GitHub repository on ${host} was found among this checkout's git remotes.`,
-      );
     },
-  );
+    mode: "read" | "create" = "read",
+  ) {
+    const hostHint = input.host ?? contextHost(input.context);
+    const defaultHost = (hostHint ?? environment.GH_HOST ?? "github.com").toLowerCase();
+    // GH_REPO belongs to the server process. It cannot choose where a checkout publishes.
+    const checkout = yield* readRemotes(input.cwd);
+    const { host, locator } = resolveGitHubRepository({
+      ...checkout,
+      hostHint,
+      defaultHost,
+      remoteName: input.context?.remoteName,
+    });
+    if (locator !== null) return locator;
+    if (mode === "read" && !checkout.remotes.trim() && input.context) {
+      const remote = normalizeGitRemoteUrl(input.context.remoteUrl);
+      const fallback = parseGitHubRepositorySelector(
+        `${host}/${remote.slice(remote.indexOf("/") + 1)}`,
+        host,
+      );
+      if (fallback !== null) return fallback;
+    }
+    return yield* failure(
+      "Cannot determine the GitHub pull request destination. Check origin or select a checkout remote with gh repo set-default.",
+    );
+  });
 
   const client = yield* GraphQLClient.make(
     GraphQLGroup.make(LenientPullRequestsByHead, PullRequestByNumber).middleware(
@@ -1030,35 +1037,13 @@ export const make = Effect.gen(function* () {
         return GitHubChangeRequestTemplate.detect(cwd, treeish, git.execute);
       },
     ),
-    // `createChangeRequest` targets what `resolveRepository` picks: GH_REPO when it parses, else
-    // gh's pick among the checkout's remotes, led by the one `gh repo set-default` marked
-    // (`gh-resolved`). An HTTPS remote keeps a non-default port in the context's host, and the
-    // mark is then ignored.
     createsChangeRequestsIn: Effect.fn("GitHubSourceControlProvider.createsChangeRequestsIn")(
       function* ({ cwd, context, repository }) {
-        const host = URL.canParse(context.provider.baseUrl)
-          ? new URL(context.provider.baseUrl).host
-          : null;
-        const target = repository?.toLowerCase();
-        const fromEnvironment = parseGitHubRepositorySelector(
-          environment.GH_REPO ?? "",
-          host ?? "",
+        const locator = yield* resolveRepository({ cwd, context }, "create").pipe(Effect.option);
+        return (
+          Option.isNone(locator) ||
+          `${locator.value.owner}/${locator.value.name}`.toLowerCase() === repository?.toLowerCase()
         );
-        if (fromEnvironment !== null) {
-          const { host: targetHost, owner, name } = fromEnvironment;
-          return (
-            host !== null &&
-            URL.canParse(`https://${targetHost}`) &&
-            new URL(`https://${targetHost}`).host === host &&
-            `${owner}/${name}`.toLowerCase() === target
-          );
-        }
-        const { locator } = resolveGitHubRepository({
-          ...(yield* readRemotes(cwd)),
-          hostHint: host ?? undefined,
-          defaultHost: host ?? "github.com",
-        });
-        return locator === null || `${locator.owner}/${locator.name}`.toLowerCase() === target;
       },
     ),
     // `gh pr create` run in the checkout, as an agent in a T3 worktree often does, takes its base
@@ -1120,7 +1105,7 @@ export const make = Effect.gen(function* () {
     createsDraftChangeRequests: true,
     createChangeRequest: Effect.fn("GitHubSourceControlProvider.createChangeRequest")(
       function* (input) {
-        const locator = yield* resolveRepository(input);
+        const locator = yield* resolveRepository(input, "create");
         const body = yield* fileSystem
           .readFileString(input.bodyFile)
           .pipe(
