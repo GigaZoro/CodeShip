@@ -255,13 +255,15 @@ const PROVIDER_FAILURE_REASONS: Record<ProviderAdapterFailureReason, string> = {
 };
 
 /**
- * Walks a cause chain for curated text without reading arbitrary provider
- * defect text. `known` is the message of a domain error T3.CodeShip raised itself;
- * `category` is the generic message of the innermost provider wrapper seen.
+ * Walks a cause chain for curated text, never arbitrary provider defect text. `known` is a
+ * domain error T3.CodeShip raised itself; `category` is the innermost provider wrapper's generic
+ * message; `refusal` is T3.CodeShip's own reason for refusing a turn before its prompt, which
+ * replaces the category's text but keeps its code and leaves the failure unexplained.
  */
 function curatedCauseMessages(cause: unknown): {
   readonly failure?: OrchestrationV2ProviderFailure;
   readonly known: string | undefined;
+  readonly refusal?: string;
   readonly category: string | undefined;
   readonly knownCode?: string;
   readonly categoryCode?: string;
@@ -352,6 +354,19 @@ function curatedCauseMessages(cause: unknown): {
             detail: AUTO_ACCOUNT_CHECK_OFFLINE_FAILURE_DETAIL,
           });
           return { known: failure.message, category: categoryMessage(), failure };
+        }
+        // A start right after a wake still retries these, as an unexplained failure.
+        case "TurnStartRefusedError":
+        case "ProviderResumeUnsupportedError":
+        case "AutoQuotaFundingUnverified": {
+          const refusal = stringField(cause, "message");
+          if (refusal === undefined) break;
+          return {
+            known: undefined,
+            refusal,
+            category: categoryMessage(),
+            ...(category === undefined ? {} : { categoryCode: category.code }),
+          };
         }
         // Setup errors carry text written for the user, never provider output.
         case "ProviderSetupError":
@@ -680,7 +695,11 @@ export function makeProviderFailure(input: {
     return makeProviderFailure({ ...curated.failure, resetAt: curated.failure.resetAt ?? null });
   const rawMessage = requestTooLarge
     ? REQUEST_TOO_LARGE_MESSAGE
-    : (input.message ?? curated.known ?? curated.category ?? DEFAULT_PROVIDER_FAILURE_MESSAGE);
+    : (input.message ??
+      curated.known ??
+      curated.refusal ??
+      curated.category ??
+      DEFAULT_PROVIDER_FAILURE_MESSAGE);
   // Caller-supplied text takes precedence. A process exit can retain its structured exit status
   // alongside curated guidance because describeCause excludes its stderr.
   const detail =

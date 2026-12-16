@@ -22,8 +22,10 @@ import {
   MAX_PROVIDER_FAILURE_MESSAGE_LENGTH,
   ContextHandoffBudgetError,
   ContextHandoffBackgroundWorkError,
+  promptNotSentFailure,
   providerErrorClass,
   providerFailureDiagnostic,
+  providerFailureExplained,
 } from "./failure.ts";
 import * as IdAllocator from "./IdAllocator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -603,6 +605,56 @@ it("stamps modelScope on AcpModelSelectionError and classifies AcpCatalogUnavail
   assert.equal(catalogUnavailable.retryable, true);
   assert.equal(catalogUnavailable.detail, "AcpCatalogUnavailableError");
   assert.isUndefined(catalogUnavailable.modelScope);
+});
+
+it("shows T3.CodeShip's own refusal before the prompt instead of blaming the provider (AB#13506)", () => {
+  const refuse = (cause: unknown) =>
+    ProviderAdapter.executionProfileRefusal(
+      ProviderDriverKind.make("claudeAgent"),
+      {
+        threadId: ThreadId.make("thread:refused"),
+        providerThread: { id: ProviderThreadId.make("provider-thread:refused") },
+        runId: RunId.make("run:refused"),
+      },
+      cause,
+    );
+  for (const { cause, message, detail } of [
+    {
+      cause: {
+        _tag: "AutoQuotaFundingUnverified",
+        message: "Auto could not verify the active provider account.",
+      },
+      message: "Auto could not verify the active provider account.",
+      detail: "ProviderAdapterTurnStartError > AutoQuotaFundingUnverified",
+    },
+    {
+      cause: "Claude did not acknowledge the required model and options.",
+      message: "Claude did not acknowledge the required model and options.",
+      detail: "ProviderAdapterTurnStartError > TurnStartRefusedError",
+    },
+  ]) {
+    const refused = refuse(cause);
+    for (const wrapped of [refused, Cause.fail(refused)]) {
+      const failure = makeProviderFailure({ cause: wrapped, class: "provider_error" });
+      assert.equal(failure.message, message);
+      assert.equal(failure.code, "turn_start_failed");
+      assert.equal(failure.detail, detail);
+      assert.equal(promptNotSentFailure(undefined, wrapped).message, message);
+      // Unexplained as before, so a start right after a wake still retries it.
+      assert.isFalse(providerFailureExplained(wrapped));
+    }
+  }
+  // Text that did not come through the refusal stays hidden: it can be provider output.
+  assert.equal(
+    makeProviderFailure({
+      cause: {
+        _tag: "ProviderAdapterTurnStartError",
+        beforePrompt: true,
+        cause: "provider said: secret",
+      },
+    }).message,
+    "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.",
+  );
 });
 
 it("classifies an offline Auto account check as retryable transport prompt_not_sent (AB#13127)", () => {

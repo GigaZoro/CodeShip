@@ -353,6 +353,12 @@ export class ProviderResumeUnsupportedError extends Schema.TaggedError<ProviderR
   }
 }
 
+/** T3.CodeShip's own reason for refusing a turn before its prompt, written for the user. */
+export class TurnStartRefusedError extends Schema.TaggedError<TurnStartRefusedError>()(
+  "TurnStartRefusedError",
+  { message: Schema.String },
+) {}
+
 export class ProviderCompactionUnsupportedError extends Schema.TaggedError<ProviderCompactionUnsupportedError>()(
   "ProviderCompactionUnsupportedError",
   {
@@ -661,9 +667,12 @@ export function executionProfileMatches(
   );
 }
 
+/** A text `cause` is T3.CodeShip's own reason, which the thread shows; never pass provider output. */
 export function executionProfileRefusal(
   driver: ProviderDriverKind,
-  input: Pick<ProviderAdapterV2TurnInput, "threadId" | "providerThread" | "runId">,
+  input: Pick<ProviderAdapterV2TurnInput, "threadId" | "runId"> & {
+    readonly providerThread: Pick<OrchestrationV2ProviderThread, "id">;
+  },
   cause: unknown,
 ) {
   return new ProviderAdapterTurnStartError({
@@ -672,7 +681,7 @@ export function executionProfileRefusal(
     providerThreadId: input.providerThread.id,
     runId: input.runId,
     beforePrompt: true,
-    cause,
+    cause: typeof cause === "string" ? new TurnStartRefusedError({ message: cause }) : cause,
   });
 }
 

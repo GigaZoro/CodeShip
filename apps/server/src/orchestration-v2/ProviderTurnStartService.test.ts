@@ -137,6 +137,7 @@ import {
 } from "effect-codex-app-server/errors";
 import * as ServerSettings from "../serverSettings.ts";
 import { AutoQuotaRouting, QuotaRouteUnavailable } from "./AutoQuotaRouting.ts";
+import { AutoQuotaFundingUnverified } from "./autoQuotaRetry.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import {
@@ -6281,6 +6282,25 @@ effectIt.effect.each([
     class: "provider_error",
     code: null,
   },
+  // Auto's own account check names its reason and, as before, still retries right after a wake.
+  {
+    case: "30 seconds after a wake, for an Auto account check that could not confirm the account",
+    cause: "Auto account unverified",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: 30_000,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "10 minutes after a wake, for an Auto account check that could not confirm the account",
+    cause: "Auto account unverified",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: 10 * 60_000,
+    class: "provider_error",
+    code: "turn_start_failed",
+  },
   // Refusals only the user can fix win over a sleep or a wake.
   {
     case: "30 seconds after a wake, for an account the provider turned away",
@@ -6333,6 +6353,9 @@ effectIt.effect.each([
         phase: "account-worker",
         kind: "nonzero-exit",
       }),
+      "Auto account unverified": new AutoQuotaFundingUnverified({
+        message: "Auto could not verify the active provider account.",
+      }),
     } as const;
     const cause = Object.hasOwn(causes, row.cause)
       ? causes[row.cause as keyof typeof causes]
@@ -6372,6 +6395,10 @@ effectIt.effect.each([
       "missing --append-system-prompt text": { message: cause.message },
       "settings read timed out": { message: cause.message },
       "settings read failed": { message: cause.message },
+      "Auto account unverified": {
+        message: cause.message,
+        detail: "ProviderAdapterTurnStartError > AutoQuotaFundingUnverified",
+      },
     } as const;
     expect(failures).toEqual([
       expect.objectContaining({

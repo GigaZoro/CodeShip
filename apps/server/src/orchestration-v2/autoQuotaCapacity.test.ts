@@ -1,6 +1,6 @@
 import { it as effectIt } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, ProviderThreadId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ServerProviderFunding } from "@t3tools/contracts/model";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -9,7 +9,11 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { AutoAccountCheckOfflineError } from "@t3tools/provider-core/server/failure";
+import {
+  AutoAccountCheckOfflineError,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
+import { executionProfileRefusal } from "@t3tools/provider-core/server/ProviderAdapter";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
 import { describe, expect, it } from "vite-plus/test";
@@ -217,7 +221,7 @@ describe("autoQuotaCapacities", () => {
   );
 
   effectIt.effect(
-    "defers an Auto account it cannot check while offline and still refuses it online (AB#13127)",
+    "defers an Auto account it cannot check while offline and refuses it online with its reason (AB#13127, AB#13506)",
     () =>
       Effect.gen(function* () {
         const account = provider("claudeAgent", "claudeAgent_school");
@@ -249,7 +253,21 @@ describe("autoQuotaCapacities", () => {
         const offline = yield* verify(false);
         expect(offline).toBeInstanceOf(AutoAccountCheckOfflineError);
         expect(offline).toMatchObject({ instanceId: account.instanceId });
-        expect((yield* verify(true))._tag).toBe("AutoQuotaFundingUnverified");
+        const online = yield* verify(true);
+        expect(online._tag).toBe("AutoQuotaFundingUnverified");
+        const refused = executionProfileRefusal(
+          account.driver,
+          {
+            threadId: ThreadId.make("thread:auto-offline"),
+            providerThread: { id: ProviderThreadId.make("provider-thread:auto-offline") },
+            runId: RunId.make("run:auto-offline"),
+          },
+          online,
+        );
+        expect(makeProviderFailure({ cause: refused, class: "provider_error" })).toMatchObject({
+          message: "Auto could not verify the active provider account.",
+          code: "turn_start_failed",
+        });
       }),
   );
 

@@ -3523,16 +3523,13 @@ export const layerWithOptions = (
                     marked
                       ? Effect.void
                       : Effect.fail(
-                          new ProviderAdapter.ProviderAdapterTurnStartError({
-                            driver: runtime.driver,
-                            threadId: input.threadId,
-                            providerThreadId: input.providerThread.id,
-                            runId: input.runId,
-                            beforePrompt: true,
-                            cause: changingCredentials.has(runtime.instanceId)
+                          ProviderAdapter.executionProfileRefusal(
+                            runtime.driver,
+                            input,
+                            changingCredentials.has(runtime.instanceId)
                               ? "Provider sign-in is changing. Try again after it finishes."
                               : "The provider session was released while the turn started.",
-                          }),
+                          ),
                         ),
                   ),
                 ),
