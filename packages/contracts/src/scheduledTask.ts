@@ -454,7 +454,10 @@ export type ScheduledTaskRunUnresolvedFallback = typeof ScheduledTaskRunUnresolv
 export const SCHEDULED_TASK_OUTCOME_LIMIT = 10;
 export const ScheduledTaskRunSummary = Schema.Struct({
   latestAt: Schema.NullOr(IsoDateTime),
+  /** Dispatch history, retained for older clients. An accepted message can still fail. */
   lastSucceededAt: Schema.NullOr(IsoDateTime),
+  /** A completion report backed by its own completed run chain. Absent on older servers. */
+  lastWorkedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   /** Newest first, including skips. Older clients tolerate new outcomes. */
   outcomes: Schema.Array(Schema.String).check(Schema.isMaxLength(SCHEDULED_TASK_OUTCOME_LIMIT)),
 });

@@ -13594,6 +13594,10 @@ describe("OrchestratorMcpService thread list", () => {
       ],
     },
   ];
+  const archivedShells = [
+    { ...shell("thread:a-archived", "project:a", false), settledOverride: "settled" as const },
+    { ...shell("thread:b-archived", "project:b", true), activityRunStatus: "waiting" as const },
+  ].map((thread) => ({ ...thread, archivedAt: DateTime.makeUnsafe("2026-02-01T00:00:00Z") }));
   const shellRequests: Array<ReadonlyArray<ThreadId>> = [];
   const service = layerOrchestratorService.pipe(
     Layer.provide(
@@ -13604,7 +13608,7 @@ describe("OrchestratorMcpService thread list", () => {
           getThreadEventSequence: () => Effect.succeed(0),
           listProjectThreads: (input) =>
             Effect.succeed(
-              shells.filter(
+              (input.location === "archive" ? archivedShells : shells).filter(
                 (thread) => input.projectId === undefined || thread.projectId === input.projectId,
               ),
             ),
@@ -13651,6 +13655,57 @@ describe("OrchestratorMcpService thread list", () => {
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
       ),
     ),
+  );
+
+  it.effect("pages the same archived records it counts, without consulting active shells", () =>
+    Effect.gen(function* () {
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      shellRequests.length = 0;
+      const query = { archived: true, allProjects: true, limit: 1 };
+      const first = yield* mcp.listThreads(client, query);
+      assert.deepEqual(
+        [first.total, first.nextCursor, first.threads.map((row) => row.threadId)],
+        [2, 1, ["thread:a-archived"]],
+      );
+      const second = yield* mcp.listThreads(client, { ...query, cursor: 1, fields: "full" });
+      assert.deepEqual(
+        [second.total, second.nextCursor, second.threads.map((row) => [row.threadId, row.snoozed])],
+        [2, null, [["thread:b-archived", true]]],
+      );
+      for (const limit of [2, 3]) {
+        const page = yield* mcp.listThreads(client, { ...query, limit });
+        assert.deepEqual(
+          page.threads.map((row) => row.threadId),
+          ["thread:a-archived", "thread:b-archived"],
+        );
+        assert.equal(page.total, 2);
+        assert.isNull(page.nextCursor);
+      }
+      const settled = yield* mcp.listThreads(client, { ...query, settled: true });
+      assert.deepEqual(settled.threads, first.threads);
+      assert.equal(settled.total, 1);
+      assert.deepEqual(shellRequests, []);
+    }).pipe(Effect.provide(service)),
+  );
+
+  it.effect("applies project, live status and snooze filters to the archive itself", () =>
+    Effect.gen(function* () {
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const query = { archived: true, snoozed: true, statuses: ["waiting"] } as const;
+      const matching = yield* mcp.listThreads(client, {
+        ...query,
+        projectId: ProjectId.make("project:b"),
+      });
+      assert.deepEqual(
+        [matching.total, matching.threads.map((row) => row.threadId)],
+        [1, ["thread:b-archived"]],
+      );
+      const other = yield* mcp.listThreads(client, {
+        ...query,
+        projectId: ProjectId.make("project:a"),
+      });
+      assert.equal(other.total, 0);
+    }).pipe(Effect.provide(service)),
   );
 
   it.effect("lists a compact row by default and every field with fields: full", () =>
@@ -13735,6 +13790,13 @@ describe("OrchestratorMcpService thread list", () => {
       }
       assert.equal(listed.failure.code, "invalid_request");
       assert.include(listed.failure.message, "not found");
+      const archived = yield* mcp
+        .listThreads(client, {
+          projectId: ProjectId.make("project:missing"),
+          archived: true,
+        })
+        .pipe(Effect.flip);
+      assert.equal(archived.code, "invalid_request");
     }).pipe(Effect.provide(service)),
   );
 

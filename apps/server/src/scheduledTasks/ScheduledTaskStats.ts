@@ -17,45 +17,13 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { priceTurns } from "../usage/TurnPricing.ts";
 import * as UsageService from "../usage/UsageService.ts";
 
-const SQL_CHUNK = 400;
-// A run is stamped just before its message is dispatched.
-const ORIGIN_SLACK_MS = 5_000;
-const CONTINUATION_PREFIXES = [
-  "limit-resume:",
-  "message:restart-continuation:",
-  "async-answer:",
-] as const;
-const FAILED_STATUSES: ReadonlySet<string> = new Set(["failed", "interrupted", "cancelled"]);
-
-interface ScheduledRunRow {
-  readonly run_id: string;
-  readonly task_id: string;
-  readonly started_at: string;
-  readonly outcome: string;
-  readonly thread_id: string | null;
-}
-
-interface OrchestrationRun {
-  readonly runId: string;
-  readonly ordinal: number;
-  readonly status: string;
-  readonly requestedAtMs: number;
-  readonly messageId: string | null;
-  readonly continuationOf: ReadonlyArray<string>;
-  readonly model: string | null;
-}
-
-interface OrchestrationRunRow {
-  readonly run_id: string;
-  readonly thread_id: string;
-  readonly ordinal: number;
-  readonly status: string;
-  readonly requested_at: string;
-  readonly message_id: string | null;
-  readonly automatic_of: string | null;
-  readonly restart_of: string | null;
-  readonly model: string | null;
-}
+import {
+  FAILED_STATUSES,
+  ORIGIN_SLACK_MS,
+  SQL_CHUNK,
+  readScheduledRunChains,
+  type ScheduledRunRow,
+} from "./ScheduledRunChains.ts";
 
 interface Counters {
   runs: number;
@@ -64,103 +32,6 @@ interface Counters {
   costUsd: number;
   unpricedRuns: number;
 }
-
-const toOrchestrationRun = (row: OrchestrationRunRow): OrchestrationRun => ({
-  runId: row.run_id,
-  ordinal: row.ordinal,
-  status: row.status,
-  requestedAtMs: Date.parse(row.requested_at),
-  messageId: row.message_id,
-  continuationOf: [row.automatic_of, row.restart_of].filter((id): id is string => id !== null),
-  model: row.model,
-});
-
-/**
- * Each scheduled run's own orchestration run in one thread. An exact message id wins; a webhook or
- * catch-up run, whose message id differs from its record, takes the earliest unclaimed run of its
- * task requested from its start on. Both lists are in time order, so one pass matches them.
- */
-const matchOrigins = (
-  threadRuns: ReadonlyArray<OrchestrationRun>,
-  scheduledRuns: ReadonlyArray<ScheduledRunRow>,
-): ReadonlyMap<string, OrchestrationRun> => {
-  const byMessageId = new Map<string, OrchestrationRun>();
-  for (const run of threadRuns) if (run.messageId !== null) byMessageId.set(run.messageId, run);
-  const origins = new Map<string, OrchestrationRun>();
-  const claimed = new Set<string>();
-  for (const run of scheduledRuns) {
-    const exact = byMessageId.get(`scheduled-task-message:${run.run_id}`);
-    if (exact === undefined) continue;
-    origins.set(run.run_id, exact);
-    claimed.add(exact.runId);
-  }
-  const taskIds = [...new Set(scheduledRuns.map((run) => run.task_id))];
-  const candidatesByTask = new Map<string, OrchestrationRun[]>();
-  for (const run of threadRuns) {
-    const messageId = run.messageId;
-    if (messageId === null || claimed.has(run.runId)) continue;
-    const taskId = taskIds.find((id) => messageId.startsWith(`scheduled-task-message:${id}:`));
-    if (taskId === undefined) continue;
-    const list = candidatesByTask.get(taskId) ?? [];
-    list.push(run);
-    candidatesByTask.set(taskId, list);
-  }
-  for (const list of candidatesByTask.values())
-    list.sort((a, b) => a.requestedAtMs - b.requestedAtMs);
-  const next = new Map<string, number>();
-  const byStart = [...scheduledRuns].sort(
-    (a, b) => Date.parse(a.started_at) - Date.parse(b.started_at),
-  );
-  for (const run of byStart) {
-    if (origins.has(run.run_id)) continue;
-    const candidates = candidatesByTask.get(run.task_id) ?? [];
-    const startedMs = Date.parse(run.started_at) - ORIGIN_SLACK_MS;
-    let index = next.get(run.task_id) ?? 0;
-    while (index < candidates.length && candidates[index]!.requestedAtMs < startedMs) index += 1;
-    const origin = candidates[index];
-    next.set(run.task_id, index + 1);
-    if (origin !== undefined) origins.set(run.run_id, origin);
-  }
-  return origins;
-};
-
-/**
- * Every run that continues another, keyed by the run it continues: its explicit link, else, for a
- * continuation message without one, the run before it in the thread.
- */
-const continuationsOf = (
-  threadRuns: ReadonlyArray<OrchestrationRun>,
-): ReadonlyMap<string, ReadonlyArray<OrchestrationRun>> => {
-  const loaded = new Set(threadRuns.map((run) => run.runId));
-  const children = new Map<string, OrchestrationRun[]>();
-  threadRuns.forEach((run, index) => {
-    const explicit = run.continuationOf.find((id) => loaded.has(id));
-    const parent =
-      explicit ??
-      (run.continuationOf.length === 0 &&
-      run.messageId !== null &&
-      CONTINUATION_PREFIXES.some((prefix) => run.messageId!.startsWith(prefix))
-        ? threadRuns[index - 1]?.runId
-        : undefined);
-    if (parent === undefined) return;
-    const list = children.get(parent) ?? [];
-    list.push(run);
-    children.set(parent, list);
-  });
-  return children;
-};
-
-/** The origin and every run that continues it, in thread order. */
-const chainFrom = (
-  continuations: ReadonlyMap<string, ReadonlyArray<OrchestrationRun>>,
-  origin: OrchestrationRun,
-): ReadonlyArray<OrchestrationRun> => {
-  const chain = [origin];
-  for (let index = 0; index < chain.length; index += 1) {
-    chain.push(...(continuations.get(chain[index]!.runId) ?? []));
-  }
-  return chain.sort((a, b) => a.ordinal - b.ordinal);
-};
 
 export class ScheduledTaskStats extends Context.Service<
   ScheduledTaskStats,
@@ -201,54 +72,14 @@ const make = Effect.gen(function* () {
           ORDER BY t.task_id
         `;
         const scheduledRuns = yield* sql<ScheduledRunRow>`
-          SELECT run_id, task_id, started_at, outcome, thread_id FROM scheduled_task_runs
+          SELECT run_id, task_id, started_at, outcome, thread_id, prompt_message_id FROM scheduled_task_runs
           WHERE started_at >= ${since} AND started_at < ${until} AND outcome <> 'skipped'
         `;
-        const threadIds = [
-          ...new Set(
-            scheduledRuns.flatMap((run) => (run.thread_id === null ? [] : [run.thread_id])),
-          ),
-        ];
         const floor = DateTime.formatIso(
           DateTime.subtract(sinceTime.value, { milliseconds: ORIGIN_SLACK_MS }),
         );
 
-        const runsByThread = new Map<string, Array<OrchestrationRun>>();
-        for (const chunk of Arr.chunksOf(threadIds, SQL_CHUNK)) {
-          const rows = yield* sql<OrchestrationRunRow>`
-            SELECT run_id, thread_id, ordinal, status, requested_at,
-              json_extract(payload_json, '$.userMessageId') AS message_id,
-              json_extract(payload_json, '$.automaticContinuationOfRunId') AS automatic_of,
-              json_extract(payload_json, '$.restartContinuationOfRunId') AS restart_of,
-              json_extract(payload_json, '$.modelSelection.model') AS model
-            FROM orchestration_v2_projection_runs
-            WHERE thread_id IN ${sql.in(chunk)} AND requested_at >= ${floor}
-            ORDER BY thread_id, ordinal
-          `;
-          for (const row of rows) {
-            const list = runsByThread.get(row.thread_id) ?? [];
-            list.push(toOrchestrationRun(row));
-            runsByThread.set(row.thread_id, list);
-          }
-        }
-
-        const scheduledByThread = new Map<string, ScheduledRunRow[]>();
-        for (const run of scheduledRuns) {
-          if (run.thread_id === null) continue;
-          const list = scheduledByThread.get(run.thread_id) ?? [];
-          list.push(run);
-          scheduledByThread.set(run.thread_id, list);
-        }
-        const chains = new Map<string, ReadonlyArray<OrchestrationRun>>();
-        for (const [threadId, runs] of scheduledByThread) {
-          const threadRuns = runsByThread.get(threadId) ?? [];
-          const origins = matchOrigins(threadRuns, runs);
-          const continuations = continuationsOf(threadRuns);
-          for (const run of runs) {
-            const origin = origins.get(run.run_id);
-            chains.set(run.run_id, origin === undefined ? [] : chainFrom(continuations, origin));
-          }
-        }
+        const chains = yield* readScheduledRunChains(sql, scheduledRuns, floor, "legacy-stats");
         const chainRunIds = [
           ...new Set([...chains.values()].flatMap((chain) => chain.map((r) => r.runId))),
         ];

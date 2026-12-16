@@ -10991,6 +10991,7 @@ const catalog: MessageCatalog = {
   "No compatible agents found": "Сумісних агентів не знайдено",
   "No completed turns yet.": "Завершених ходів ще немає.",
   "No computer connected": "Жоден комп’ютер не підключено",
+  "No confirmed work": "Немає підтверджених результатів",
   "No conflicts": "Немає конфліктів",
   "No conflicts with {branch}": "Немає конфліктів з {branch}",
   "No connected devices": "Немає підключених пристроїв",
@@ -11277,7 +11278,6 @@ const catalog: MessageCatalog = {
   "No starred messages": "Немає позначених повідомлень",
   "No startup crashes": "Збоїв під час запуску немає",
   "No subscription limits available.": "Ліміти підписки недоступні.",
-  "No successful run": "Успішних запусків немає",
   "No suggestions": "Немає пропозицій",
   "No supported browsers found": "Підтримуваних браузерів не знайдено",
   "No supported open-source themes found": "Підтримуваних тем з відкритим кодом не знайдено",
@@ -11328,6 +11328,7 @@ const catalog: MessageCatalog = {
   "No weak points found.": "Слабких місць не знайдено.",
   "No weekly limit reported": "Тижневий ліміт не вказано",
   "No window was selected.": "Вікно не вибрано.",
+  "No work": "Немає роботи",
   "No workflow runs yet": "Запусків робочих процесів ще немає",
   "No workflows yet. Make the first file here, or ask an agent to write one in that folder.":
     "Робочих процесів ще немає. Створіть перший файл тут або попросіть агента записати його в цю папку.",

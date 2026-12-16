@@ -23,8 +23,14 @@ export function useNormalGroupExpansion() {
 
 function outcomeDisplay(outcome: string) {
   switch (outcome) {
+    case "completed":
+      return { symbol: "✓", label: t("completed"), color: "text-success-foreground" };
+    case "no_work":
+      return { symbol: "–", label: t("No work"), color: "text-muted-foreground" };
+    case "unknown":
+      return { symbol: "?", label: t("Unknown"), color: "text-muted-foreground" };
     case "succeeded":
-      return { symbol: "✓", label: t("started"), color: "text-success-foreground" };
+      return { symbol: "·", label: t("started"), color: "text-muted-foreground" };
     case "skipped":
       return { symbol: "–", label: t("skipped"), color: "text-muted-foreground" };
     case "failed":
@@ -36,7 +42,7 @@ function outcomeDisplay(outcome: string) {
   }
 }
 
-const severity = { down: 3, late: 2, paused: 1, up: 0 };
+const severity = { down: 4, late: 3, unknown: 2, paused: 1, up: 0 };
 
 export function TaskHealth({
   tasks,
@@ -53,6 +59,7 @@ export function TaskHealth({
     .reduce((a, b) => (severity[b.state] > severity[a.state] ? b : a));
   const state = {
     up: t("Up"),
+    unknown: t("Unknown"),
     late: t("Late"),
     down: t("Down"),
     paused: t("Paused"),
@@ -65,7 +72,7 @@ export function TaskHealth({
     health.lastWorkedAt === null && outcomes.length === 0
       ? t("Not run yet")
       : health.lastWorkedAt === null
-        ? t("No successful run")
+        ? t("No confirmed work")
         : t("Worked {ago}", { ago: formatTimeAgo(health.lastWorkedAt, nowMs) });
   return (
     <span

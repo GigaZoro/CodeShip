@@ -2430,6 +2430,17 @@ it.effect("a machine waiting its turn stops its own last-run chat once it stalle
           const id = "scheduled-task:shared" as ScheduledTaskId;
           yield* scenario.service.runNow({ id });
           yield* Queue.take(scenario.launches);
+          yield* scenario.sql`
+            INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at, outcome, thread_id)
+            VALUES ('earlier', ${id}, 'manual', ${iso(NOW - 2 * HOUR_MS)}, 'succeeded', 'thread-1')
+          `;
+          yield* scenario.sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            SELECT 'run-1', thread_id, 1, 'codex', 'running', started_at,
+              json_object('userMessageId', prompt_message_id)
+            FROM scheduled_task_runs WHERE task_id = ${id} AND run_id <> 'earlier'
+          `;
           // Quiet for two hours on Claude when it first looks, so it stops the chat as it waits.
           yield* scenario.tick(DUE + 1_000);
           yield* scenario.settled;
@@ -2440,7 +2451,10 @@ it.effect("a machine waiting its turn stops its own last-run chat once it stalle
             expect.objectContaining({ type: "thread.stop", threadId: "thread-1", reason }),
           ]);
           const { runs } = yield* scenario.service.listRuns({ id });
-          expect(runs).toEqual([expect.objectContaining({ outcome: "failed", error: reason })]);
+          expect(runs).toEqual([
+            expect.objectContaining({ outcome: "failed", error: reason }),
+            expect.objectContaining({ id: "earlier", outcome: "succeeded" }),
+          ]);
         }),
       undefined,
       undefined,

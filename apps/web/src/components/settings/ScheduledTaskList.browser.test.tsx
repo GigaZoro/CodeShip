@@ -274,17 +274,36 @@ describe("ScheduledTaskList", () => {
     await expect.element(screen.getByText("Up", { exact: true })).toBeVisible();
     await expect.element(screen.getByRole("img", { name: /started, skipped/ })).toBeVisible();
     await header.click();
+    // A linked machine without the new summary still knows its latest actual run failed.
     seed(ctx.registry, laptop, [
       {
         ...care,
+        lastRunAt: base.createdAt,
         runSummary: {
           latestAt: base.createdAt,
           lastSucceededAt: base.createdAt,
-          outcomes: ["failed"],
+          outcomes: ["succeeded"],
         },
       },
     ]);
     await expect.element(screen.getByText("Down", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("No confirmed work")).toBeVisible();
+    seed(ctx.registry, laptop, [
+      {
+        ...care,
+        lastRunStatus: "succeeded",
+        runSummary: {
+          latestAt: base.createdAt,
+          lastSucceededAt: base.createdAt,
+          lastWorkedAt: null,
+          outcomes: ["unknown", "no_work", "failed"],
+        },
+      },
+    ]);
+    await expect.element(screen.getByText("Unknown", { exact: true })).toBeVisible();
+    await expect
+      .element(screen.getByRole("img", { name: /failed, No work, Unknown/ }))
+      .toBeVisible();
   });
 
   it("orders folders by their most urgent task, keeping the folder order among equals", async () => {

@@ -4086,8 +4086,11 @@ const make = Effect.gen(function* () {
             "Only the chat of a scheduled run can report its result.",
           );
         }
+        const { parent } = yield* loadThreadCaller(scope, "report_scheduled_run");
+        const run = ThreadManagementService.latestActiveRun(parent);
+        if (!run) return yield* failure("invalid_request", "No active scheduled run to report.");
         return yield* scheduledTasks
-          .reportRunResult({ threadId: scope.thread.threadId, ...input })
+          .reportRunResult({ ...input, threadId: scope.thread.threadId, runId: run.id })
           .pipe(
             Effect.mapError((error) =>
               failure("invalid_request", `Could not report the run: ${error.message}`),
@@ -6606,6 +6609,7 @@ const make = Effect.gen(function* () {
       // A live status needs a source the index's mayBeLive covers, so a live-only filter
       // skips building shells for every thread that cannot match.
       const mayBeLiveIds =
+        input.archived !== true &&
         statuses !== null &&
         [...statuses].every((status) => LIVE_LISTED_THREAD_STATUSES.has(status))
           ? new Set(
@@ -6632,19 +6636,21 @@ const make = Effect.gen(function* () {
             input.snoozed !== true ||
             (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs),
         );
-      // Shells are the costly part, so build them only for the threads the page needs.
-      const shellsOf = (threads: ReadonlyArray<{ readonly id: ThreadId }>) =>
-        threads.length === 0
-          ? Effect.succeed([])
-          : threadManagement
-              .getShellSnapshot({ location: "active", threadIds: threads.map(({ id }) => id) })
-              .pipe(
-                Effect.map((snapshot) => {
-                  const shellsById = new Map(snapshot.threads.map((shell) => [shell.id, shell]));
-                  return threads.flatMap(({ id }) => shellsById.get(id) ?? []);
-                }),
-                Effect.mapError(listFailure),
-              );
+      // Archive candidates came from one full snapshot. Only the active index needs hydration.
+      const shellsOf = (threads: typeof candidates) =>
+        input.archived === true
+          ? Effect.succeed(threads.filter((thread) => "archivedAt" in thread))
+          : threads.length === 0
+            ? Effect.succeed([])
+            : threadManagement
+                .getShellSnapshot({ location: "active", threadIds: threads.map(({ id }) => id) })
+                .pipe(
+                  Effect.map((snapshot) => {
+                    const shellsById = new Map(snapshot.threads.map((shell) => [shell.id, shell]));
+                    return threads.flatMap(({ id }) => shellsById.get(id) ?? []);
+                  }),
+                  Effect.mapError(listFailure),
+                );
       const cursor = input.cursor ?? 0;
       const limit = input.limit ?? DEFAULT_THREAD_LIST_LIMIT;
       let page: ReadonlyArray<OrchestrationV2ThreadShell>;

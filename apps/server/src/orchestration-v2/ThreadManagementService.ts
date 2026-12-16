@@ -633,12 +633,15 @@ export interface ThreadManagementServiceShape {
   readonly listReviewRecords: Orchestrator.OrchestratorV2["Service"]["listReviewRecords"];
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
   readonly getThreadTitles: Orchestrator.OrchestratorV2["Service"]["getThreadTitles"];
-  /** Omit `projectId` to list every project's threads. Side chats are never listed. */
+  /** The archive already returns full shells. Active listings use the lightweight index. */
   readonly listProjectThreads: (input: {
     readonly projectId?: ProjectId | undefined;
     readonly includeSubagents: boolean;
     readonly location?: "active" | "archive" | undefined;
-  }) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ThreadManagementError>;
+  }) => Effect.Effect<
+    ReadonlyArray<ActiveThreadListEntry | OrchestrationV2ThreadShell>,
+    ThreadManagementError
+  >;
   readonly sendToThread: (
     input: ThreadManagementSendInput,
   ) => Effect.Effect<ThreadManagementSendResult, ThreadManagementFailure>;

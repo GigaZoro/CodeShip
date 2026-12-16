@@ -54,8 +54,6 @@ import {
   ScheduledTaskDescription,
   ScheduledTaskError,
   ScheduledTaskFailingCheck,
-  ScheduledTaskRunSummary,
-  SCHEDULED_TASK_OUTCOME_LIMIT,
   type ScheduledTaskGetWebhookDeliveryInput,
   type ScheduledTaskGetWebhookDeliveryResult,
   type ScheduledTaskListResult,
@@ -169,6 +167,8 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import { isDraining as isUpdateDraining, tryAdmitStart } from "../cloud/updateDrain.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { readScheduledRunHealth } from "./ScheduledRunHealth.ts";
+import { launchKey, readScheduledRunChains, type ScheduledRunRow } from "./ScheduledRunChains.ts";
 import * as LaunchJournal from "./LaunchJournal.ts";
 import { scheduledTaskWorkKey } from "./scheduledTaskWorkKey.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -494,7 +494,6 @@ const decodeRunConditionJson = Schema.decodeUnknownEffect(
 const decodeNoWorkSkipJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTaskNoWorkSkip),
 );
-const decodeRunSummary = Schema.decodeUnknownEffect(Schema.fromJsonString(ScheduledTaskRunSummary));
 const decodeFailingCheckJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTaskFailingCheck),
 );
@@ -661,7 +660,6 @@ interface ScheduledTaskRow {
   readonly run_condition_json?: string | null;
   /** The newest no-work skip from scheduled_task_runs; it outlives the condition that made it. */
   readonly no_work_skip_json?: string | null;
-  readonly run_summary_json?: string;
   /** The newest check from scheduled_task_runs while the task's condition keeps failing, else null. */
   readonly failing_check_json?: string | null;
   /** From scheduled_task_prompt_files: null when the task runs its own prompt. */
@@ -870,12 +868,12 @@ export class ScheduledTaskService extends Context.Service<
       input: ScheduledTaskApplySharedInput,
     ) => Effect.Effect<ScheduledTaskApplySharedResult, ScheduledTaskError>;
     /**
-     * The agent of a scheduled run reports how that occurrence ended. The occurrence is the thread's
-     * latest run; its report is final, so a later turn or chat cannot change it. `incomplete` makes
+     * A scheduled run reports on its own occurrence. The report is final. `incomplete` makes
      * the occurrence failed, and the task's last run too while it is still the latest.
      */
     readonly reportRunResult: (input: {
       readonly threadId: ThreadId;
+      readonly runId?: string;
       readonly outcome: "completed" | "incomplete" | "no_work";
       readonly summary: string;
     }) => Effect.Effect<ScheduledTaskId, ScheduledTaskError>;
@@ -953,8 +951,6 @@ const UNSUCCESSFUL_RUN_ERRORS = {
   rolled_back: "The run was rolled back.",
 } as const;
 
-/** A catch-up run launches under the key of the scheduled fire it makes up. */
-const launchKey = (runRecordId: string) => runRecordId.replace(/:catch_up$/, ":scheduled");
 const promptMessageId = (fireKey: string) => MessageId.make(`scheduled-task-message:${fireKey}`);
 
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
@@ -1170,9 +1166,6 @@ const decodeRow = Effect.fnUntraced(
       updatedAt: row.updated_at,
       nextRunAt: row.next_run_at,
       lastRunAt: row.last_run_at,
-      ...(row.run_summary_json === undefined
-        ? {}
-        : { runSummary: yield* decodeRunSummary(row.run_summary_json) }),
       lastRunStatus: row.last_run_status,
       lastRunError: row.last_run_error,
       runCount: row.run_count,
@@ -1420,11 +1413,9 @@ export const layer = Layer.effect(
     const fleetHoldLock = yield* Semaphore.make(1);
     const isFleetHeld = Ref.get(fleetHeldSince).pipe(Effect.map((since) => since !== null));
     const pendingWebhooks = DueHint.make();
-    // Every scheduled_tasks write that can change next_run_at, enabled or run state notifies.
-    const notifyChanged = dueTasks.invalidate.pipe(
-      Effect.andThen(PubSub.publish(changesPubSub, undefined)),
-      Effect.asVoid,
-    );
+    // A terminal turn can change the displayed history without changing the next due time.
+    const publishList = PubSub.publish(changesPubSub, undefined).pipe(Effect.asVoid);
+    const notifyChanged = dueTasks.invalidate.pipe(Effect.andThen(publishList));
 
     // Not a numbered migration: this fork's ids would collide with upstream's, and an
     // upstream rebuild of scheduled_tasks would drop fork-only columns.
@@ -1807,25 +1798,9 @@ export const layer = Layer.effect(
         WHERE rc.task_id = scheduled_tasks.task_id)
     )`;
 
-    // oxlint-disable-next-line t3code/require-json-wrapped-subquery -- lastSucceededAt is a timestamp string, not nested JSON.
-    const runSummaryColumn = sql`(
-      SELECT json_object(
-        'latestAt', max(recent.started_at),
-        'lastSucceededAt', (SELECT r.started_at FROM scheduled_task_runs r
-          WHERE r.task_id = scheduled_tasks.task_id AND r.outcome = 'succeeded'
-          ORDER BY r.started_at DESC LIMIT 1),
-        'outcomes', json_group_array(recent.outcome ORDER BY recent.started_at DESC, recent.run_id DESC)
-      ) FROM (
-        SELECT started_at, run_id, outcome FROM scheduled_task_runs
-        WHERE task_id = scheduled_tasks.task_id
-        ORDER BY started_at DESC, run_id DESC LIMIT ${SCHEDULED_TASK_OUTCOME_LIMIT}
-      ) recent
-    ) AS run_summary_json,`;
-
-    const selectAllRows = (includeSummary = false) =>
+    const selectAllRows = () =>
       sql<ScheduledTaskRow>`
       SELECT
-        ${includeSummary ? runSummaryColumn : sql``}
         task_id,
         last_run_id,
         title,
@@ -1928,7 +1903,16 @@ export const layer = Layer.effect(
     `.pipe(NodeSqliteClient.readOnly);
 
     const listRows = Effect.fn("ScheduledTaskService.listRows")(function* (resolveModels = true) {
-      const rows = yield* selectAllRows(true);
+      // Read task state and its run evidence at the same point in time.
+      const { rows, health } = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* selectAllRows();
+            const health = yield* readScheduledRunHealth(sql, rows, HELD_OCCURRENCE_ERROR);
+            return { rows, health };
+          }),
+        )
+        .pipe(NodeSqliteClient.readOnly);
       const origin = yield* readWebhookOrigin;
       const resolveModel = withDefaultModel(yield* readSettings);
       const withCheck = withRunCheck(yield* Ref.get(runChecks));
@@ -1937,7 +1921,10 @@ export const layer = Layer.effect(
         (row) =>
           decodeRow(row, origin).pipe(
             Effect.map((task) =>
-              withCheck(resolveModels ? resolveModel(withPolicy(task)) : withPolicy(task)),
+              withCheck({
+                ...(resolveModels ? resolveModel(withPolicy(task)) : withPolicy(task)),
+                ...health.get(row.task_id),
+              }),
             ),
           ),
         { concurrency: 1 },
@@ -3178,7 +3165,7 @@ export const layer = Layer.effect(
     // thread stays. A paused task always has a NULL next_run_at, so that alone proves nothing.
     const recordRunOutcome = Effect.fn("ScheduledTaskService.recordRunOutcome")(function* (
       taskId: ScheduledTaskId,
-      startedAtIso: string,
+      runRecordId: string,
       threadId: ThreadId,
       messageId: MessageId,
     ) {
@@ -3210,13 +3197,13 @@ export const layer = Layer.effect(
         );
         const removed = yield* sql`
           DELETE FROM scheduled_tasks
-          WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+          WHERE task_id = ${taskId} AND last_run_id = ${runRecordId}
             AND last_run_status = 'succeeded' AND next_run_at IS NULL
             AND json_extract(schedule_json, '$.type') = 'once'
             AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
           RETURNING task_id
         `;
-        if (removed.length > 0) yield* notifyChanged;
+        yield* removed.length > 0 ? notifyChanged : publishList;
         return;
       }
       // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
@@ -3246,7 +3233,7 @@ export const layer = Layer.effect(
           const rows = yield* sql`
             UPDATE scheduled_tasks
             SET last_run_status = 'failed', last_run_error = ${error}
-            WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+            WHERE task_id = ${taskId} AND last_run_id = ${runRecordId}
               AND (last_run_status = 'succeeded'
                 OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
             RETURNING task_id
@@ -3256,7 +3243,7 @@ export const layer = Layer.effect(
           return true;
         }),
       );
-      if (updated) yield* notifyChanged;
+      yield* updated ? notifyChanged : publishList;
     });
 
     const holdForUpdate = Effect.fn("ScheduledTaskService.holdForUpdate")(function* (
@@ -3889,7 +3876,7 @@ export const layer = Layer.effect(
           );
         if (written) yield* notifyChanged;
         if (written && threadId !== null) {
-          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
+          yield* recordRunOutcome(active.id, runRecordId, threadId, messageId).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Could not record scheduled run outcome", {
                 taskId: active.id,
@@ -4707,7 +4694,13 @@ export const layer = Layer.effect(
             }).pipe(Effect.as(undefined)),
           ),
         );
-        return [{ threadId, stalled }];
+        const runId = stalled?.stoppable
+          ? (
+              ThreadManagementService.latestActiveRun(records) ??
+              ThreadManagementService.latestRun(records)
+            )?.id
+          : undefined;
+        return [{ threadId, stalled, runId }];
       });
       const live = yield* Effect.forEach(
         rows,
@@ -4728,12 +4721,37 @@ export const layer = Layer.effect(
       return live.flat();
     });
 
+    const occurrenceForRun = Effect.fnUntraced(function* (threadId: ThreadId, runId?: string) {
+      const rows = yield* sql<
+        ScheduledRunRow & {
+          readonly task_id: ScheduledTaskId;
+          readonly completed_at: string | null;
+          readonly trigger: string;
+          readonly reported_outcome: string | null;
+        }
+      >`
+        SELECT run_id, task_id, outcome, completed_at, trigger, reported_outcome,
+          started_at, thread_id, prompt_message_id
+        FROM scheduled_task_runs WHERE thread_id = ${threadId} AND outcome <> 'skipped'
+      `;
+      if (runId === undefined) return rows.length === 1 ? rows[0] : undefined;
+      const chains = yield* readScheduledRunChains(sql, rows, "", "exact");
+      const matches = rows.filter((row) =>
+        chains.get(row.run_id)?.some((run) => run.runId === runId),
+      );
+      return matches.length === 1 ? matches[0] : undefined;
+    });
+
     // Nobody may be watching the chat, and waiting for it would hold back every later run.
     const stopStalledRun = Effect.fnUntraced(function* (
       taskId: ScheduledTaskId,
       threadId: ThreadId,
       stalled: StalledWork,
+      runId: string | undefined,
     ) {
+      if (runId === undefined) return false;
+      const occurrence = yield* occurrenceForRun(threadId, runId);
+      if (occurrence?.task_id !== taskId) return false;
       const hours = Math.floor(stalled.quietMs / (60 * MINUTE_MS));
       const reason = `Stopped: nothing happened in this chat for ${hours} hours, so it no longer holds back the runs of this scheduled task.`;
       yield* threadManagement.dispatch({
@@ -4747,7 +4765,8 @@ export const layer = Layer.effect(
       yield* keepRunHistory(
         sql`
           UPDATE scheduled_task_runs SET outcome = 'failed', error = ${reason}
-          WHERE task_id = ${taskId} AND thread_id = ${threadId} AND outcome = 'succeeded'
+          WHERE run_id = ${occurrence.run_id} AND task_id = ${taskId}
+            AND thread_id = ${threadId} AND outcome = 'succeeded'
         `,
         taskId,
       );
@@ -4757,18 +4776,24 @@ export const layer = Layer.effect(
         quietMs: stalled.quietMs,
       });
       yield* notifyChanged;
+      return true;
     });
 
     /**
-     * The chats of the task's runs here that still work. A stalled one no longer counts and is
-     * stopped; one with nothing left to stop, such as a held queue, is left as it is.
+     * Count a stalled chat as busy if we cannot prove the task owns its current run.
+     * A held queue has nothing to stop and does not count as a working run.
      */
     const workingRunsHere = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
       const live = yield* liveRunThreads(taskId);
-      for (const { threadId, stalled } of live) {
-        if (stalled?.stoppable === true) yield* stopStalledRun(taskId, threadId, stalled);
+      const working: ThreadId[] = [];
+      for (const { threadId, stalled, runId } of live) {
+        if (
+          stalled === undefined ||
+          (stalled.stoppable && !(yield* stopStalledRun(taskId, threadId, stalled, runId)))
+        )
+          working.push(threadId);
       }
-      return live.flatMap(({ threadId, stalled }) => (stalled === undefined ? [threadId] : []));
+      return working;
     });
 
     const liveRunLimitOf = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
@@ -7710,20 +7735,7 @@ export const layer = Layer.effect(
       const taskId = yield* sql
         .withTransaction(
           Effect.gen(function* () {
-            const [run] = yield* sql<{
-              readonly run_id: string;
-              readonly task_id: ScheduledTaskId;
-              readonly outcome: string;
-              readonly completed_at: string | null;
-              readonly trigger: string;
-              readonly reported_outcome: string | null;
-            }>`
-              SELECT run_id, task_id, outcome, completed_at, trigger, reported_outcome
-              FROM scheduled_task_runs
-              WHERE thread_id = ${input.threadId} AND outcome <> 'skipped'
-              ORDER BY started_at DESC
-              LIMIT 1
-            `;
+            const run = yield* occurrenceForRun(input.threadId, input.runId);
             if (run === undefined) {
               return yield* taskError("This chat is not a scheduled task run.", {});
             }
@@ -8074,10 +8086,6 @@ export const layer = Layer.effect(
         tasks: result.tasks.map((task) => ({
           ...task,
           ...(skippedWithError.has(task.id) ? { lastOccurrenceSkippedWithError: true } : {}),
-          // Only a held-occurrence skip writes this error onto the row, and never over a run that
-          // failed; a run that fails afterwards replaces it. Later quiet skips leave the row alone.
-          lastActualRunFailed:
-            task.lastRunStatus === "failed" && task.lastRunError !== HELD_OCCURRENCE_ERROR,
           recentRunCounts: counts.get(task.id)?.last7Days ?? { outcomes: {}, skipReasons: {} },
         })),
       };
