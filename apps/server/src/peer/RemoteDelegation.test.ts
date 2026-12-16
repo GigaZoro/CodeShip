@@ -6429,6 +6429,7 @@ it.effect.each([
         const seen: Array<[string | undefined, string]> = [];
         const responseReady = yield* Deferred.make<void>();
         const releaseResponse = Promise.withResolvers<void>();
+        let replayProbe: Promise<void> | undefined;
         const scans = yield* Queue.unbounded<void>();
         const settleFinished = yield* Deferred.make<void>();
         const tracer = Tracer.make({
@@ -6446,6 +6447,7 @@ it.effect.each([
           },
         });
         const fetch: typeof globalThis.fetch = async (input, init) => {
+          if (init?.method === "GET" && replayProbe) await replayProbe;
           const body =
             init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
           const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
@@ -6550,7 +6552,13 @@ it.effect.each([
               if (!strip) expect(yield* pending).toEqual([]);
               if (online) {
                 expect(yield* pending).toEqual([{ receipt: seen[0]![1] }]);
-                yield* TestClock.adjust("31 minutes");
+                // The replay checks the peer's identity before reading. Even a slow probe must
+                // get its full timeout, so stop the clock exactly when the scan starts.
+                const releaseProbe = Promise.withResolvers<void>();
+                replayProbe = releaseProbe.promise;
+                yield* TestClock.adjust("30 minutes").pipe(
+                  Effect.ensuring(Effect.sync(() => releaseProbe.resolve())),
+                );
                 yield* Queue.take(scans);
                 expect(yield* pending).toEqual([]);
                 expect(seen).toEqual([seen[0], seen[0]]);
@@ -6558,7 +6566,7 @@ it.effect.each([
                 expect(
                   yield* sql`SELECT run_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${child}`,
                 ).toEqual([{ run_id: boxRunId, fingerprint: seen[0]?.[1] }]);
-                yield* TestClock.adjust("31 minutes");
+                yield* TestClock.adjust("30 minutes");
                 yield* Queue.take(scans);
                 expect(seen).toHaveLength(2);
                 expect(yield* Ref.get(thread.settles)).toHaveLength(0);
