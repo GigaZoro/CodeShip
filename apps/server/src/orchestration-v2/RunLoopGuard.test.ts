@@ -463,11 +463,29 @@ describe("RunLoopGuard", () => {
       }),
     },
     {
-      kind: "file change",
+      kind: "file change with a different replacement",
       item: (input: string) => ({
         type: "file_change",
         fileName: "document.txt",
         newStr: input,
+      }),
+    },
+    {
+      kind: "file change with a different target but the same replacement and error",
+      item: (input: string) => ({
+        type: "file_change",
+        fileName: "document.txt",
+        oldStr: input,
+        newStr: "",
+        diffStr: "Target not found",
+      }),
+    },
+    {
+      kind: "file change with only a patch",
+      item: (input: string) => ({
+        type: "file_change",
+        fileName: "document.txt",
+        diffStr: `@@ -1 +1 @@\n-before\n+${input}\n`,
       }),
     },
     {
@@ -522,6 +540,19 @@ describe("RunLoopGuard", () => {
       assert.isNull(decisions[1]);
       assert.equal(decisions[2]?.code, "thrash_circuit_breaker");
     });
+  });
+
+  it("counts the same failed edit when the provider reports different timings", () => {
+    const { decisions } = runFailedCalls(
+      [15, 20, 25].map((duration) => ({
+        type: "file_change",
+        fileName: "document.txt",
+        oldStr: "before",
+        newStr: "",
+        diffStr: `Target not found after ${duration}ms`,
+      })),
+    );
+    assert.equal(decisions[2]?.code, "thrash_circuit_breaker");
   });
 
   it("recognizes equivalent nested MCP arguments with different key order", () => {

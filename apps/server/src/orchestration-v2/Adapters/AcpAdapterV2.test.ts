@@ -4328,6 +4328,119 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect.each([
+    {
+      label: "single edits",
+      inputs: [
+        { Target: "first", Replacement: "fixed" },
+        { Target: "second", Replacement: "fixed" },
+        { Target: "second", Replacement: "" },
+      ],
+    },
+    {
+      label: "batches with the same first edit",
+      inputs: ["first", "second", "third"].map((Target) => ({
+        Edits: [
+          { Target: "common", Replacement: "fixed" },
+          { Target, Replacement: "" },
+        ],
+      })),
+    },
+    {
+      label: "serialized batches from transcripts",
+      inputs: ["first", "second", "third"].map((Target) => ({
+        Edits: JSON.stringify([{ Target, Replacement: "fixed" }]),
+      })),
+    },
+    {
+      label: "range targets with the same replacement",
+      inputs: [1, 2, 3].map((line) => ({
+        Target: { start: line, end: line + 1 },
+        Replacement: "fixed",
+      })),
+    },
+  ])("counts failed ACP $label on one file by the attempted edit", ({ inputs }) =>
+    Effect.gen(function* () {
+      const path = "/repo/README.md";
+      const attempts = [...inputs, inputs[2], inputs[2]];
+      const events = yield* runScriptedTextTurn(
+        attempts.flatMap((input, index): ScriptedTextStep[] => [
+          thought(`thought-${index}`, "Retry"),
+          {
+            sessionUpdate: "tool_call",
+            toolCallId: `edit-${index}`,
+            kind: "edit",
+            title: "Running edit_file",
+            status: "in_progress",
+            rawInput: { Path: path, ...input },
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: `edit-${index}`,
+            status: "failed",
+            rawOutput: { error: { message: "Target not found" } },
+          },
+        ]),
+      );
+      const guard = makeRunLoopGuardState({ role: "delegated" });
+      const decisions = events.flatMap((event) => {
+        if (event.type !== "turn_item.updated") return [];
+        const item = event.turnItem;
+        if (item.type !== "file_change" || item.status !== "failed") return [];
+        assert.equal(item.fileName, path);
+        assert.equal(item.diffStr, "Target not found");
+        assert(item.runId !== null && item.providerThreadId !== null);
+        const decision = stepRunLoopGuard(guard, {
+          event,
+          attemptId: RunAttemptId.make("attempt:acp-edits"),
+          rootThreadId: item.threadId,
+          rootRunId: item.runId,
+          rootProviderThreadId: item.providerThreadId,
+        });
+        return [decision?.code ?? null];
+      });
+      assert.deepEqual(decisions, [null, null, null, null, "thrash_circuit_breaker"]);
+      assert.equal(guard.failuresBySignature.size, 3);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps the failed edit and error alongside structured ACP changes", () =>
+    Effect.gen(function* () {
+      const path = "/repo/README.md";
+      const changes = [{ operation: "modify" as const, path }];
+      const events = yield* runScriptedTextTurn([
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "edit",
+          kind: "edit",
+          title: "Running edit_file",
+          status: "failed",
+          content: [
+            {
+              type: "diff",
+              changes,
+              patch: { format: "git_patch", text: "@@ -1 +0,0 @@\n-old\n" },
+            },
+          ],
+          rawInput: { old_string: "old\n", new_string: "" },
+          rawOutput: { error: { message: "Target not found" } },
+        },
+      ]);
+      const edits = events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "file_change"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.deepInclude(edits.at(-1)!, {
+        fileName: path,
+        changes,
+        oldStr: "old\n",
+        newStr: "",
+        diffStr: "Target not found",
+      });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   const failingCall = (id: string): ReadonlyArray<ScriptedTextStep> => [
     {
       sessionUpdate: "tool_call",

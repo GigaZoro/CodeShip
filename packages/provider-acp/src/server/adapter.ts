@@ -48,12 +48,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { modelSelectionsEqual, withLegacyThinkingLevelOption } from "@t3tools/shared/model";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
   compactDynamicToolOutput,
   compactT3McpToolOutput,
   htmlRenderFromToolItem,
   mcpToolResultOutput,
+  toolResultErrorText,
 } from "@t3tools/shared/toolOutput";
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import * as Cause from "effect/Cause";
@@ -1531,6 +1533,32 @@ export function acpToolCallSnippetEdit(content: unknown) {
     : undefined;
 }
 
+// Failed edits often have no diff. Keep the attempted text so different retries on one
+// file have different loop-guard signatures, even when the error is the same.
+function failedEditInput(input: Record<string, unknown> | undefined) {
+  if (!input) return undefined;
+  const edits = input.Edits ?? input.edits;
+  if (Array.isArray(edits) && edits.length > 0) return { oldStr: stableStringify(edits) };
+  if (typeof edits === "string" && edits.length > 0) return { oldStr: edits };
+  const text = (...values: unknown[]) => values.find((value) => typeof value === "string");
+  const oldStr =
+    typeof input.Target === "object" && input.Target !== null
+      ? stableStringify(input.Target)
+      : text(input.Target, input.old_string, input.oldText, input.TargetContent, input.old_str);
+  const newStr = text(
+    input.Replacement,
+    input.new_string,
+    input.newText,
+    input.ReplacementContent,
+    input.new_str,
+  );
+  if (oldStr === undefined && newStr === undefined) return undefined;
+  return {
+    ...(oldStr === undefined ? {} : { oldStr }),
+    ...(newStr === undefined ? {} : { newStr }),
+  };
+}
+
 /**
  * No preview when a flavor marked a diff `omitted` (too large) or `snippet` (line unknown);
  * the checkpoint diff shows it.
@@ -2291,9 +2319,6 @@ function buildAcpStandardToolTurnItem(input: {
   readonly rawInput: unknown;
   readonly rawInputRecord: Record<string, unknown> | undefined;
   readonly rawOutput: unknown;
-  readonly changes: ReturnType<typeof structuredFileChanges>;
-  readonly path: string | undefined;
-  readonly diffText: string | undefined;
   readonly monitorCommand: string | undefined;
   readonly projectAsCommandExecution: boolean;
   readonly inputVariant: string;
@@ -2306,21 +2331,42 @@ function buildAcpStandardToolTurnItem(input: {
     rawInput,
     rawInputRecord,
     rawOutput,
-    changes,
-    path,
-    diffText,
     monitorCommand,
     projectAsCommandExecution,
     inputVariant,
   } = input;
-  if (changes.length > 0) {
-    return {
+  const changes = structuredFileChanges(toolCall);
+  const path = changes[0]?.path ?? pathFromToolCall(toolCall);
+  if (
+    changes.length > 0 ||
+    toolCall.kind === "edit" ||
+    toolCall.kind === "delete" ||
+    toolCall.kind === "move"
+  ) {
+    const fileChange = {
       ...base,
-      type: "file_change",
-      fileName: changes[0]!.path,
-      changes,
-      ...(diffText === undefined ? {} : { diffStr: diffText }),
+      type: "file_change" as const,
+      fileName: path ?? nonEmptyText(rawInputRecord?.Path, toolCall.title ?? "File change"),
+      ...(changes.length > 0 ? { changes } : {}),
     };
+    const content = toolCall.data.content;
+    if (status === "failed") {
+      const edit = acpToolCallSnippetEdit(content) ?? failedEditInput(rawInputRecord);
+      const error =
+        toolResultErrorText(rawOutput) ?? textFromUnknown(rawOutput) ?? textFromUnknown(content);
+      // Some providers supply only a patch as input. Keep it separate from the failure text.
+      const patch = edit === undefined ? acpToolCallDiffPatch(content) : undefined;
+      return {
+        ...fileChange,
+        ...(edit ?? (patch === undefined ? {} : { oldStr: patch })),
+        ...(error === undefined ? {} : { diffStr: error }),
+      };
+    }
+    if (changes.length === 0 && acpToolCallDiffUnpreviewable(content)) {
+      return { ...fileChange, ...acpToolCallSnippetEdit(content) };
+    }
+    const diffStr = acpToolCallDiffPatch(content) ?? textFromUnknown(rawOutput);
+    return { ...fileChange, ...(diffStr === undefined ? {} : { diffStr }) };
   }
   switch (toolCall.kind) {
     case "read":
@@ -2400,18 +2446,6 @@ function buildAcpStandardToolTurnItem(input: {
         input: toolCall.command ?? monitorCommand ?? "",
         ...(textFromUnknown(rawOutput) === undefined ? {} : { output: textFromUnknown(rawOutput) }),
         ...(exitCode === undefined ? {} : { exitCode }),
-      };
-    }
-    case "edit":
-    case "delete":
-    case "move": {
-      const snippet = acpToolCallSnippetEdit(toolCall.data.content);
-      const unpreviewable = acpToolCallDiffUnpreviewable(toolCall.data.content);
-      return {
-        ...base,
-        type: "file_change",
-        fileName: path ?? toolCall.title ?? "File change",
-        ...(snippet ?? (unpreviewable || diffText === undefined ? {} : { diffStr: diffText })),
       };
     }
     case "fetch": {
@@ -4553,10 +4587,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               } as const;
               const rawInput = toolCall.data.rawInput;
               const rawOutput = toolCall.data.rawOutput ?? toolCall.data.content;
-              const changes = structuredFileChanges(toolCall);
-              const path = changes[0]?.path ?? pathFromToolCall(toolCall);
-              const diffText =
-                acpToolCallDiffPatch(toolCall.data.content) ?? textFromUnknown(rawOutput);
               const rawInputRecord = unknownRecord(rawInput);
               const inputVariant =
                 typeof rawInputRecord?.variant === "string"
@@ -4609,9 +4639,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       rawInput,
                       rawInputRecord,
                       rawOutput,
-                      changes,
-                      path,
-                      diffText,
                       monitorCommand,
                       projectAsCommandExecution,
                       inputVariant,
@@ -5901,10 +5928,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           } as const;
           const rawInput = toolCall.data.rawInput;
           const rawOutput = toolCall.data.rawOutput ?? toolCall.data.content;
-          const changes = structuredFileChanges(toolCall);
-          const path = changes[0]?.path ?? pathFromToolCall(toolCall);
-          const diffText =
-            acpToolCallDiffPatch(toolCall.data.content) ?? textFromUnknown(rawOutput);
           const rawInputRecord = unknownRecord(rawInput);
           const inputVariant =
             typeof rawInputRecord?.variant === "string"
@@ -6127,9 +6150,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               rawInput,
               rawInputRecord,
               rawOutput,
-              changes,
-              path,
-              diffText,
               monitorCommand,
               projectAsCommandExecution,
               inputVariant,

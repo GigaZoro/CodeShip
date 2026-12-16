@@ -277,7 +277,10 @@ function toolInput(item: OrchestrationV2TurnItem): unknown {
       return [
         item.fileName,
         item.changes?.map(({ operation, path, oldPath }) => [operation, path, oldPath]),
-        item.diffStr,
+        // A failed edit's diagnostic can vary on every retry. Some providers only supply a patch.
+        item.status === "failed" && (item.oldStr !== undefined || item.newStr !== undefined)
+          ? undefined
+          : item.diffStr,
         item.oldStr,
         item.newStr,
       ];
