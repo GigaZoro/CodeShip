@@ -192,6 +192,8 @@ export interface CreateWorktreeProgress {
 }
 
 export interface CreateWorktreeOptions {
+  /** Restore a released ref only after checking the final checkout directory. */
+  readonly prepareBranch?: Effect.Effect<void, GitCommandError>;
   readonly progress?: CreateWorktreeProgress;
   /** A released family has a durable receipt for interrupted checkout recovery. */
   readonly releasedFamily?: boolean;
@@ -540,10 +542,14 @@ export class GitVcsDriver extends Context.Service<
       input: VcsListRefsInput,
     ) => Effect.Effect<VcsListRefsResult, GitCommandError>;
     readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
-    readonly checkManagedWorktreeSpace: (
-      cwd: string,
-      worktreesDirectory: string,
-    ) => Effect.Effect<void, GitCommandError>;
+    /** Prepare a branch under the same lease and disk preflight as its checkout. */
+    readonly withManagedWorktree: <A, E, R>(
+      input: VcsCreateWorktreeInput,
+      options: CreateWorktreeOptions,
+      use: (
+        checkout: Effect.Effect<VcsCreateWorktreeResult, GitCommandError>,
+      ) => Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E | GitCommandError, R>;
     readonly createWorktree: (
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,

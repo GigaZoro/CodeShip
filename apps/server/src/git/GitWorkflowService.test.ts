@@ -89,33 +89,70 @@ const unmergedWorkRepo = Effect.gen(function* () {
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowService", (it) => {
-  it.effect("refuses a released worktree before restoring its branch on a full disk", () =>
-    Effect.gen(function* () {
-      const { cwd, root, git, driver, workflow } = yield* unmergedWorkRepo;
-      const { commitSha } = yield* driver.resolveCommit({ cwd, revision: "HEAD" });
-      const result = yield* workflow
-        .createWorktree(
-          { cwd, path: root + "/resumed", refName: "main", newRefName: "task" },
-          {
-            releasedBranch: {
-              previousHead: commitSha,
-              baseRef: "main",
-              durableRefs: ["refs/heads/main"],
-              recordedBase: { name: "main", ref: "refs/heads/main", receiptHash: "a".repeat(64) },
+  it.effect.each([0, 1])(
+    "refuses a released worktree before restoring its branch after %i healthy disk checks",
+    (healthyReads) => {
+      let destinationReads = 0;
+      return Effect.gen(function* () {
+        const { cwd, root, git, driver, workflow } = yield* unmergedWorkRepo;
+        const { commitSha } = yield* driver.resolveCommit({ cwd, revision: "HEAD" });
+        const result = yield* workflow
+          .createWorktree(
+            { cwd, path: root + "/resumed", refName: "main", newRefName: "task" },
+            {
+              releasedBranch: {
+                previousHead: commitSha,
+                baseRef: "main",
+                durableRefs: ["refs/heads/main"],
+                recordedBase: { name: "main", ref: "refs/heads/main", receiptHash: "a".repeat(64) },
+              },
             },
-          },
+          )
+          .pipe(Effect.result);
+        assert.equal((yield* git(cwd, ["branch", "--list", "task"])).stdout, "");
+        assert.equal(result._tag, "Failure");
+        if (result._tag === "Failure")
+          assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+      }).pipe(
+        Effect.provide(layerUnmergedWork()),
+        Effect.provideService(WorkspaceStatFs, async (target) => ({
+          blocks: 2 ** 22,
+          bsize: 1024,
+          bavail: target.endsWith("resumed") && ++destinationReads > healthyReads ? 0 : 2 ** 21,
+        })),
+        Effect.scoped,
+      );
+    },
+  );
+
+  it.effect("keeps an existing released tip when disk space drops before checkout", () => {
+    let reads = 0;
+    return Effect.gen(function* () {
+      const { cwd, root, git, driver, workflow, change } = yield* unmergedWorkRepo;
+      const { commitSha: previousHead } = yield* driver.resolveCommit({ cwd, revision: "HEAD" });
+      yield* git(cwd, ["branch", "task"]);
+      yield* change("new-base");
+      const error = yield* workflow
+        .createWorktree(
+          { cwd, path: root + "/resumed", refName: "task" },
+          { releasedBranch: { previousHead, baseRef: "main", durableRefs: ["refs/heads/main"] } },
         )
-        .pipe(Effect.result);
-      assert.equal((yield* git(cwd, ["branch", "--list", "task"])).stdout, "");
-      assert.equal(result._tag, "Failure");
-      if (result._tag === "Failure")
-        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+        .pipe(Effect.flip);
+      assert.equal(error.reason, "disk_full");
+      assert.equal(
+        (yield* driver.resolveCommit({ cwd, revision: "refs/heads/task" })).commitSha,
+        previousHead,
+      );
     }).pipe(
       Effect.provide(layerUnmergedWork()),
-      Effect.provideService(WorkspaceStatFs, async () => ({ blocks: 1, bsize: 4096, bavail: 0 })),
+      Effect.provideService(WorkspaceStatFs, async (target) => ({
+        blocks: 2 ** 22,
+        bsize: 1024,
+        bavail: target.endsWith("resumed") && ++reads > 1 ? 0 : 2 ** 21,
+      })),
       Effect.scoped,
-    ),
-  );
+    );
+  });
 
   it.effect(
     "finishes a released branch configuration after an interruption without replacing a live base",
@@ -648,8 +685,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
             Layer.provide(VcsDriverRegistry.layer),
             Layer.provide(
               Layer.mock(GitManager.GitManager)({
-                createWorktree: (input) =>
-                  Effect.sync(() => {
+                createWorktree: (input, options) =>
+                  Effect.gen(function* () {
+                    if (options?.prepareBranch) yield* options.prepareBranch;
                     created.push(input.refName);
                     return { worktree: { path: input.path ?? "", refName: input.refName } };
                   }),

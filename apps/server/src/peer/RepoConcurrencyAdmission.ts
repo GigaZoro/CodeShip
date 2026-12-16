@@ -41,7 +41,12 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
-import { makeGitDirectories, makeWorktreesDirectoryReader } from "../worktreesDirectory.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import {
+  diskMetadataDirectories,
+  makeGitDiskDirectoryReader,
+  makeWorktreesDirectoryReader,
+} from "../worktreesDirectory.ts";
 import { implementationGateFailure } from "./ImplementationGates.ts";
 import { makeMainBranchHealth } from "./MainBranchHealth.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
@@ -1048,7 +1053,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       input.projectId,
       checkout,
     );
-    return [{ ...repo, workspaceRoot: checkout ?? repo.workspaceRoot }];
+    return [{ ...repo, checkoutPath: checkout ?? null }];
   });
 
   const capacityTargets = (repositories: ReadonlyArray<MachinePlacement.SlotRepository>) => {
@@ -1069,9 +1074,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const repositories = yield* resolveTarget(input);
     const targets = capacityTargets(repositories);
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
-    const roots = repositories.map(({ workspaceRoot }) => workspaceRoot).filter(Boolean);
+    const roots = repositories
+      .map(({ workspaceRoot, checkoutPath }) => checkoutPath ?? workspaceRoot)
+      .filter(Boolean);
     const metadata = options.commonGitDir
-      ? yield* Effect.forEach(roots, options.commonGitDir, { concurrency: 2 })
+      ? yield* diskMetadataDirectories(roots, options.commonGitDir)
       : [];
     const destination =
       input.createsWorktree && options.worktreesDirectory
@@ -2070,10 +2077,10 @@ export const layerLive = (options?: RepoConcurrencyAdmissionOptions) =>
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
-    const { commonGitDir } = yield* makeGitDirectories;
+    const commonGitDir = yield* makeGitDiskDirectoryReader;
     return layerLive({ worktreesDirectory: yield* makeWorktreesDirectoryReader, commonGitDir });
   }),
-);
+).pipe(Layer.provide(VcsProcess.layer));
 
 export const layerTest = (
   impl?:

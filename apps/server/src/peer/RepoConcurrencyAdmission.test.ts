@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -18,12 +19,17 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   type ActiveTurnWorkspace,
@@ -1099,6 +1105,96 @@ describe("RepoConcurrencyAdmission.check", () => {
           assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.live("finds the common volume from a subfolder of a local linked worktree", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const processes = yield* VcsProcess.VcsProcess;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "disk-worktree-" }),
+      );
+      const linked = path.join(root, "linked");
+      const git = (...args: string[]) =>
+        processes.run({ operation: "test", command: "git", args, cwd: root });
+      yield* git("init", "-b", "main");
+      yield* git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+      );
+      yield* git("worktree", "add", "-b", "feature", linked);
+      const checkoutPath = path.join(linked, "src");
+      yield* fs.makeDirectory(checkoutPath);
+      const input = { projectId: NONGIT_PROJECT_ID, checkoutPath };
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        assert.deepEqual((yield* admission.check(input)).diskShortage, {
+          volume: "repository",
+          freeBytes: 7,
+        });
+        assert.isFalse(
+          (yield* admission.withReservation(input, () => Effect.die("started"))).admitted,
+        );
+      }).pipe(
+        Effect.provide(
+          RepoConcurrencyAdmission.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerConfig.layerTest(root, root),
+                ServerSettings.layerTest(),
+                makeAdmissionDependencies({
+                  statfs: async (target) => ({
+                    blocks: 2 * GIB,
+                    bsize: 1,
+                    bavail: path.normalize(target) === path.join(root, ".git") ? 7 : GIB,
+                  }),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    ),
+  );
+
+  it.effect("continues checking the destination when metadata discovery stalls", () =>
+    Effect.gen(function* () {
+      const warnings: unknown[] = [];
+      const logger = Logger.make(({ message }) => warnings.push(message));
+      const layer = makeAdmissionLayer({
+        options: {
+          commonGitDir: () => Effect.never,
+          worktreesDirectory: Effect.succeed("/checkout"),
+        },
+        statfs: async (target) => ({
+          blocks: 2 * GIB,
+          bsize: 1,
+          bavail: target === "/checkout" ? 0 : GIB,
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const fiber = yield* admission
+          .check({ projectId: TARGET_PROJECT_ID, createsWorktree: true })
+          .pipe(Effect.timeout("3 seconds"), Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("3 seconds");
+        assert.deepEqual((yield* Fiber.join(fiber)).diskShortage, {
+          volume: "worktree",
+          freeBytes: 0,
+        });
+        assert.include(JSON.stringify(warnings), "Git metadata");
+      }).pipe(Effect.provide(Layer.merge(layer, Logger.layer([logger]))));
+    }),
   );
 
   it.effect.each(["local-only", "linked worktree"])(

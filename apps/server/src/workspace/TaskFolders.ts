@@ -58,7 +58,11 @@ import {
   removeEmptyDirectory,
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
-import { makeGitDirectories, makeWorktreesDirectoryReader } from "../worktreesDirectory.ts";
+import {
+  diskMetadataDirectories,
+  makeGitDiskDirectoryReader,
+  makeWorktreesDirectoryReader,
+} from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -328,6 +332,7 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const readWorktreesDirectory = yield* makeWorktreesDirectoryReader;
   const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
+  const locateMetadata = yield* makeGitDiskDirectoryReader;
   const settings = yield* ServerSettings.ServerSettingsService;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const git = yield* GitWorkflowService.GitWorkflowService;
@@ -519,7 +524,23 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const { gitDirPointer, commonGitDir } = yield* makeGitDirectories;
+  /** Where a folder's `.git` file points, or null when `.git` is a directory or absent. */
+  const gitDirPointer = Effect.fnUntraced(function* (folder: string) {
+    const pointer = yield* fileSystem
+      .readFileString(path.join(folder, ".git"))
+      .pipe(Effect.orElseSucceed(() => ""));
+    const gitDir = /^gitdir:\s*(.+?)\s*$/m.exec(pointer)?.[1];
+    return gitDir === undefined ? null : path.resolve(folder, gitDir);
+  });
+  // A repository that is itself a linked worktree registers worktrees under the Git dir it shares.
+  const commonGitDir = Effect.fnUntraced(function* (repositoryPath: string) {
+    const gitDir = yield* gitDirPointer(repositoryPath);
+    if (gitDir === null) return path.join(repositoryPath, ".git");
+    const common = (yield* fileSystem
+      .readFileString(path.join(gitDir, "commondir"))
+      .pipe(Effect.orElseSucceed(() => ""))).trim();
+    return common === "" ? gitDir : path.resolve(gitDir, common);
+  });
 
   // What a layout command leaves must be a checkout this service can later remove, restore and
   // rename: a worktree linked to the repository, on the thread's branch. Null when it is.
@@ -814,9 +835,7 @@ const make = Effect.gen(function* () {
     destination: string,
     repositories: ReadonlyArray<string>,
   ) {
-    const metadata = yield* Effect.forEach(repositories, commonGitDir, {
-      concurrency: REPOSITORY_CONCURRENCY,
-    });
+    const metadata = yield* diskMetadataDirectories(repositories, locateMetadata);
     const shortage = yield* checkWorkspaceDisk([projectRoot, ...metadata], destination);
     if (shortage) {
       return yield* new TaskFolderError({
@@ -1677,14 +1696,9 @@ const make = Effect.gen(function* () {
         [taskFolder.projectPath, ...repositories.map((entry) => entry.worktreePath)],
         exists,
       );
-      const missing = present.includes(false);
-      if (missing) {
-        yield* checkFolderSpace(taskFolder.projectRoot, taskFolder.root, [
-          ...(taskFolder.projectIsWorktree ? [taskFolder.projectRoot] : []),
-          ...repositories.map((repository) => repository.repositoryPath),
-        ]);
-      }
-      const layout = missing ? yield* layoutCommand(taskFolder, "create", projectCommands) : null;
+      const layout = present.includes(false)
+        ? yield* layoutCommand(taskFolder, "create", projectCommands)
+        : null;
       if (layout !== null && "refusal" in layout) {
         yield* Effect.logInfo(
           "Restoring plain checkouts in place of the project's worktree layout",
@@ -1694,17 +1708,31 @@ const make = Effect.gen(function* () {
           },
         );
       } else if (layout !== null) {
-        yield* fileSystem
-          .makeDirectory(taskFolder.root, { recursive: true })
-          .pipe(Effect.mapError(restoreFailed));
+        const paths = repositories.map((repository) => repository.repositoryPath);
         yield* runLayoutCommand(
           "create",
           layout.command,
           taskFolder,
           branch,
           undefined,
-          repositories.map((repository) => repository.repositoryPath),
-        ).pipe(Effect.ignoreCause({ log: true }));
+          paths,
+          checkFolderSpace(taskFolder.projectRoot, taskFolder.root, [
+            ...(taskFolder.projectIsWorktree ? [taskFolder.projectRoot] : []),
+            ...paths,
+          ]).pipe(
+            Effect.andThen(
+              fileSystem
+                .makeDirectory(taskFolder.root, { recursive: true })
+                .pipe(Effect.mapError(restoreFailed)),
+            ),
+            Effect.as(() => {}),
+          ),
+        ).pipe(
+          Effect.catchIf(
+            (error) => error.reason !== "disk_full",
+            (cause) => Effect.logWarning("Could not restore the project layout", { cause }),
+          ),
+        );
       }
       const recreateMissing = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
         if (yield* isRepository(checkout.worktreePath)) {
@@ -1715,6 +1743,9 @@ const make = Effect.gen(function* () {
             detail: `${checkout.worktreePath} holds a checkout that is not a worktree of ${checkout.repositoryPath}. Move it away to restore the thread's worktree.`,
           });
         }
+        yield* checkFolderSpace(checkout.repositoryPath, checkout.worktreePath, [
+          checkout.repositoryPath,
+        ]);
         yield* fileSystem
           .makeDirectory(path.dirname(checkout.worktreePath), { recursive: true })
           .pipe(Effect.mapError(restoreFailed));

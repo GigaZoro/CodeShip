@@ -3,6 +3,7 @@ import {
   GitCommandError,
   type GitCommandFailureReason,
   type VcsCreateWorktreeInput,
+  type VcsCreateWorktreeResult,
   type VcsRef,
 } from "@t3tools/contracts/git";
 import type {
@@ -293,7 +294,43 @@ interface GitRefsSnapshot {
   readonly worktreeStamp: string | null;
 }
 
+interface CheckoutVolumes {
+  readonly repository: string;
+  readonly worktree: string;
+}
+
+function gitWriteVolume(line: string, volumes: CheckoutVolumes | undefined, windows: boolean) {
+  if (volumes) {
+    const normalize = (value: string) =>
+      windows ? value.replaceAll("\\", "/").toLowerCase() : value;
+    const diagnostic = normalize(line);
+    // Compare the more specific root first when the checkout sits inside the repository.
+    const roots = (["worktree", "repository"] as const).toSorted(
+      (a, b) => volumes[b].length - volumes[a].length,
+    );
+    for (const volume of roots) {
+      const root = normalize(volumes[volume]);
+      const index = diagnostic.indexOf(root);
+      if (index >= 0 && /[/:'"\s]/.test(diagnostic.charAt(index + root.length))) return volume;
+    }
+  }
+  if (
+    /^(?:error|fatal): (?:unable to (?:write file|create (?:file|symlink))|cannot create directory at) /i.test(
+      line,
+    )
+  )
+    return "worktree";
+  if (
+    /^(?:error|fatal): (?:cannot lock ref|failed to write ref|(?:unable to|could not) (?:write|create) .*\b(?:index|object)\b)/i.test(
+      line,
+    )
+  )
+    return "repository";
+  return "unknown";
+}
+
 interface ExecuteGitOptions {
+  checkoutVolumes?: CheckoutVolumes;
   stdin?: string | undefined;
   timeoutMs?: number | null | undefined;
   allowNonZeroExit?: boolean | undefined;
@@ -2075,21 +2112,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...options.progress,
           onStderrLine: (line: string) => {
             if (GIT_OWN_DIAGNOSTIC_LINE.test(line) && GIT_DISK_FULL.test(line)) {
-              if (
-                /^(?:error|fatal): (?:unable to (?:write file|create (?:file|symlink))|cannot create directory at) /i.test(
-                  line,
-                )
-              ) {
-                fullVolume = "worktree";
-              } else if (
-                /^(?:error|fatal): (?:cannot lock ref|failed to write ref|(?:unable to|could not) (?:write|create) .*\b(?:index|object)\b)/i.test(
-                  line,
-                )
-              ) {
-                fullVolume = "repository";
-              } else {
-                fullVolume ??= "unknown";
-              }
+              const volume = gitWriteVolume(
+                line,
+                options.checkoutVolumes,
+                hostPlatform === "win32",
+              );
+              if (!fullVolume || fullVolume === "unknown") fullVolume = volume;
             }
             return options.progress?.onStderrLine?.(line) ?? Effect.void;
           },
@@ -7300,9 +7328,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     options?: GitVcsDriver.CreateWorktreeOptions,
   ) {
     const targetBranch = input.newRefName ?? input.refName;
-    // Later steps run git inside the worktree, so resolve a relative path the way worktree add does.
-    worktreePath = path.resolve(input.cwd, worktreePath);
-    yield* checkWorktreeSpace(input.cwd, commonDir, worktreePath);
+    if (options?.prepareBranch) yield* options.prepareBranch;
     // Read before the branch exists, so a missing pattern file leaves nothing behind.
     const sparsePatterns = yield* readWorktreeSparsePatterns(input.cwd, input.refName);
     const newRefName = input.newRefName;
@@ -7334,6 +7360,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "git branch failed",
       );
     }
+    const checkoutVolumes = { repository: commonDir ?? input.cwd, worktree: worktreePath };
     const checkoutRef = newRefName ?? input.refName;
     const progress = options?.progress;
     const onCheckoutProgress = progress?.onCheckoutProgress;
@@ -7382,6 +7409,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         checkoutRef,
       ],
       {
+        checkoutVolumes,
         fallbackErrorDetail: "git worktree add failed",
         quoteGitLines: true,
         // Large checkouts and post-checkout hooks can legitimately run for many
@@ -7436,6 +7464,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               worktreePath,
               ["-c", `checkout.workers=${checkoutWorkers}`, "checkout"],
               {
+                checkoutVolumes,
                 fallbackErrorDetail: "git checkout failed",
                 timeoutMs: null,
                 appendTruncationMarker: true,
@@ -7795,29 +7824,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return yield* new GitCommandError({
         operation: "GitVcsDriver.createWorktree",
         command: "git worktree add",
-        cwd: cwd,
+        cwd,
         detail: `The worktree location "${setting}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
       });
     }
     return path.join(parentDir, repoName);
   });
 
-  const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
-    "createWorktree",
-  )(function* (input, options) {
+  const withManagedWorktree = Effect.fn("GitVcsDriver.withManagedWorktree")(function* <A, E, R>(
+    input: VcsCreateWorktreeInput,
+    options: GitVcsDriver.CreateWorktreeOptions,
+    use: (
+      checkout: Effect.Effect<VcsCreateWorktreeResult, GitCommandError>,
+    ) => Effect.Effect<A, E, R>,
+  ) {
     yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.refName);
     yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.newRefName);
-    if (input.path != null) {
-      return yield* addAndInvalidate(
-        input,
-        input.path,
-        yield* worktreeCommonDir(input.cwd),
-        options,
-      );
-    }
     const targetBranch = input.newRefName ?? input.refName;
-    const parentDir = yield* managedWorktreeParent(input.cwd, options?.worktreesDirectory ?? "");
+    const parentDir = yield* managedWorktreeParent(input.cwd, options.worktreesDirectory ?? "");
     const commonDir = yield* readGitCommonDir(input.cwd);
+    // Reserving a managed path may wait behind another checkout.
+    yield* checkWorktreeSpace(input.cwd, commonDir, parentDir);
     const identity = `${commonDir}\0${targetBranch}`;
     const hash = yield* digest.digest(Digest.sha256, new TextEncoder().encode(identity));
     // UTF-8 bytes bound UTF-16 length too, leaving room for files on Windows.
@@ -7843,7 +7870,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           candidate,
           Effect.gen(function* () {
             if ((yield* directoryEntryExists(candidate)) || (yield* reserved)) return null;
-            return yield* addAndInvalidate(input, candidate, commonDir, options);
+            yield* checkWorktreeSpace(input.cwd, commonDir, candidate);
+            return yield* Effect.result(
+              use(addAndInvalidate(input, candidate, commonDir, options)),
+            );
           }),
         );
       }).pipe(
@@ -7859,8 +7889,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               }),
         ),
       );
-      if (created !== null) return created;
+      if (created !== null) return yield* Effect.fromResult(created);
     }
+  });
+
+  const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
+    "createWorktree",
+  )(function* (input, options) {
+    if (input.path == null)
+      return yield* withManagedWorktree(input, options ?? {}, (checkout) => checkout);
+    yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.refName);
+    yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.newRefName);
+    // Later steps run git inside the worktree, so resolve a relative path the way worktree add does.
+    const worktreePath = path.resolve(input.cwd, input.path);
+    const commonDir = yield* worktreeCommonDir(input.cwd);
+    yield* checkWorktreeSpace(input.cwd, commonDir, worktreePath);
+    return yield* addAndInvalidate(input, worktreePath, commonDir, options);
   });
 
   const fetchRefIntoBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchRefIntoBranch"] = Effect.fn(
@@ -9109,12 +9153,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     readBranchBaseRef,
     resolveBranchName,
     listRefs,
-    checkManagedWorktreeSpace: Effect.fn("GitVcsDriver.checkManagedWorktreeSpace")(
-      function* (cwd, setting) {
-        const parent = yield* managedWorktreeParent(cwd, setting);
-        yield* checkWorktreeSpace(cwd, yield* readGitCommonDir(cwd), parent);
-      },
-    ),
+    withManagedWorktree,
     createWorktree,
     clearWorktreeCheckoutCache: checkoutCache?.clear ?? Effect.void,
     fetchRefIntoBranch: Effect.fnUntraced(function* (input) {

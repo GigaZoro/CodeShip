@@ -852,9 +852,11 @@ export const make = Effect.gen(function* () {
       );
       if (!input.newRefName) {
         const { commitSha } = yield* git.resolveCommit({ cwd, revision: branchRef });
-        yield* finishBranchConfig();
         if (commitSha !== released.previousHead)
-          return yield* gitManager.createWorktree(input, releasedOptions);
+          return yield* gitManager.createWorktree(input, {
+            ...releasedOptions,
+            prepareBranch: finishBranchConfig(),
+          });
       }
 
       const { commitSha: base } = yield* git.resolveCommit({ cwd, revision: released.baseRef });
@@ -915,25 +917,27 @@ export const make = Effect.gen(function* () {
           });
         const create = { ...input, refName: base };
         if (restoreLog) {
-          yield* git.execute({
-            cwd,
-            operation,
-            args: [
-              "update-ref",
-              "--no-deref",
-              "--create-reflog",
-              "-m",
-              restoreLog,
-              branchRef,
-              base,
-              "",
-            ],
+          const prepareBranch = Effect.gen(function* () {
+            yield* git.execute({
+              cwd,
+              operation,
+              args: [
+                "update-ref",
+                "--no-deref",
+                "--create-reflog",
+                "-m",
+                restoreLog,
+                branchRef,
+                base,
+                "",
+              ],
+            });
+            yield* finishBranchConfig();
           });
-          yield* finishBranchConfig();
           delete create.newRefName;
           delete create.baseRefName;
           create.refName = branch;
-          return yield* gitManager.createWorktree(create, releasedOptions);
+          return yield* gitManager.createWorktree(create, { ...releasedOptions, prepareBranch });
         }
         return yield* gitManager.createWorktree(create, releasedOptions);
       }
@@ -962,40 +966,43 @@ export const make = Effect.gen(function* () {
             refspec,
           ],
         });
-      if (isAncestorOfBase) {
-        if (base !== released.previousHead) {
+      const prepareBranch = Effect.gen(function* () {
+        yield* finishBranchConfig();
+        if (isAncestorOfBase) {
+          if (base !== released.previousHead) {
+            yield* fetchIntoBranch(
+              base + ":" + branchRef,
+              [],
+              "Git could not fast-forward the released branch to the project's current base.",
+            );
+          }
+        } else if (!(yield* isPreservedByDurableRef())) {
+          // Moving the branch would lose the head; keeping it costs only a stale starting point.
+          yield* Effect.logWarning("released branch head is no longer durable; keeping its tip", {
+            branch,
+            head: released.previousHead,
+          });
+        } else {
           yield* fetchIntoBranch(
-            base + ":" + branchRef,
-            [],
-            "Git could not fast-forward the released branch to the project's current base.",
+            "+" + base + ":" + branchRef,
+            ["--dry-run"],
+            "Git would not move the released branch; another worktree may be using it.",
           );
+          yield* git.execute({
+            operation,
+            cwd,
+            args: [
+              "update-ref",
+              "-m",
+              "t3: restart released branch",
+              branchRef,
+              base,
+              released.previousHead,
+            ],
+          });
         }
-      } else if (!(yield* isPreservedByDurableRef())) {
-        // Moving the branch would lose the head; keeping it costs only a stale starting point.
-        yield* Effect.logWarning("released branch head is no longer durable; keeping its tip", {
-          branch,
-          head: released.previousHead,
-        });
-      } else {
-        yield* fetchIntoBranch(
-          "+" + base + ":" + branchRef,
-          ["--dry-run"],
-          "Git would not move the released branch; another worktree may be using it.",
-        );
-        yield* git.execute({
-          operation,
-          cwd,
-          args: [
-            "update-ref",
-            "-m",
-            "t3: restart released branch",
-            branchRef,
-            base,
-            released.previousHead,
-          ],
-        });
-      }
-      return yield* gitManager.createWorktree(input, releasedOptions);
+      });
+      return yield* gitManager.createWorktree(input, { ...releasedOptions, prepareBranch });
     }),
     listLocalBranchNames: Effect.fn("GitWorkflowService.listLocalBranchNames")(function (cwd) {
       return ensureGitCommand("GitWorkflowService.listLocalBranchNames", cwd).pipe(

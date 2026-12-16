@@ -4223,27 +4223,6 @@ export const make = Effect.gen(function* () {
           .pipe(Effect.map((result) => result.onTarget));
       });
 
-      const creationSettings = yield* readWorktreeCreationSettings;
-      const createPullRequestWorktree = Effect.fn("createPullRequestWorktree")(function* (
-        onWorktreeClaimed?: (path: string) => Effect.Effect<void>,
-      ) {
-        return yield* gitCore.createWorktree(
-          {
-            cwd: input.cwd,
-            refName: localPullRequestBranch,
-            path: null,
-          },
-          {
-            ...(onWorktreeClaimed ? { progress: { onWorktreeClaimed } } : {}),
-            ...creationSettings,
-            submodules: yield* projectSettingsFor(input).pipe(
-              Effect.map(({ settings }) => settings.worktreeSubmodules),
-              Effect.orElseSucceed(() => null),
-            ),
-          },
-        );
-      });
-
       const existingBranchBeforeFetch = yield* findLocalHeadBranch(input.cwd);
       const existingBranchBeforeFetchPath = existingBranchBeforeFetch?.worktreePath
         ? yield* canonicalizeExistingPath(existingBranchBeforeFetch.worktreePath)
@@ -4265,28 +4244,40 @@ export const make = Effect.gen(function* () {
             "This PR branch is already checked out in the main repo. Use Local, or switch the main repo off that branch before creating a worktree thread.",
         });
       }
+      const worktreeInput = { cwd: input.cwd, refName: localPullRequestBranch, path: null };
+      const creationSettings = {
+        ...(yield* readWorktreeCreationSettings),
+        submodules: yield* projectSettingsFor(input).pipe(
+          Effect.map(({ settings }) => settings.worktreeSubmodules),
+          Effect.orElseSucceed(() => null),
+        ),
+      };
       // Materializing would force this branch onto the head.
       if (existingBranchBeforeFetch !== null) {
         let isOnPullRequestHead = false;
-        const worktree = yield* createPullRequestWorktree((cwd) =>
-          refreshNewWorktree(cwd).pipe(
-            Effect.catch((error) =>
-              Effect.logWarning(
-                "GitManager.preparePullRequestThread existing branch refresh failed",
-                {
-                  localBranch: localPullRequestBranch,
-                  cause: error,
-                },
-              ).pipe(Effect.as(false)),
-            ),
-            Effect.tap((onTarget) =>
-              Effect.sync(() => {
-                isOnPullRequestHead = onTarget;
-              }),
-            ),
-            Effect.asVoid,
-          ),
-        );
+        const worktree = yield* gitCore.createWorktree(worktreeInput, {
+          ...creationSettings,
+          progress: {
+            onWorktreeClaimed: (cwd) =>
+              refreshNewWorktree(cwd).pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning(
+                    "GitManager.preparePullRequestThread existing branch refresh failed",
+                    {
+                      localBranch: localPullRequestBranch,
+                      cause: error,
+                    },
+                  ).pipe(Effect.as(false)),
+                ),
+                Effect.tap((onTarget) =>
+                  Effect.sync(() => {
+                    isOnPullRequestHead = onTarget;
+                  }),
+                ),
+                Effect.asVoid,
+              ),
+          },
+        });
         yield* maybeRunSetupScript(worktree.worktree.path);
         return {
           pullRequest,
@@ -4296,36 +4287,45 @@ export const make = Effect.gen(function* () {
         };
       }
 
-      yield* gitCore.checkManagedWorktreeSpace(input.cwd, creationSettings.worktreesDirectory);
-      yield* materializePullRequestHeadBranch(
-        input.cwd,
-        pullRequestWithRemoteInfo,
-        localPullRequestBranch,
+      const prepared = yield* gitCore.withManagedWorktree(
+        worktreeInput,
+        creationSettings,
+        (checkout) =>
+          Effect.gen(function* () {
+            yield* materializePullRequestHeadBranch(
+              input.cwd,
+              pullRequestWithRemoteInfo,
+              localPullRequestBranch,
+            );
+
+            const existingBranchAfterFetch = yield* findLocalHeadBranch(input.cwd);
+            const existingBranchAfterFetchPath = existingBranchAfterFetch?.worktreePath
+              ? yield* canonicalizeExistingPath(existingBranchAfterFetch.worktreePath)
+              : null;
+            if (
+              existingBranchAfterFetch?.worktreePath &&
+              existingBranchAfterFetchPath !== rootWorktreePath
+            ) {
+              return {
+                reuse: existingBranchAfterFetch.worktreePath,
+                branch: existingBranchAfterFetch.name,
+              } as const;
+            }
+            if (existingBranchAfterFetchPath === rootWorktreePath) {
+              return yield* new GitManagerError({
+                operation: "preparePullRequestThread",
+                cwd: input.cwd,
+                detail:
+                  "This PR branch is already checked out in the main repo. Use Local, or switch the main repo off that branch before creating a worktree thread.",
+              });
+            }
+
+            return { created: yield* checkout } as const;
+          }),
       );
-
-      const existingBranchAfterFetch = yield* findLocalHeadBranch(input.cwd);
-      const existingBranchAfterFetchPath = existingBranchAfterFetch?.worktreePath
-        ? yield* canonicalizeExistingPath(existingBranchAfterFetch.worktreePath)
-        : null;
-      if (
-        existingBranchAfterFetch?.worktreePath &&
-        existingBranchAfterFetchPath !== rootWorktreePath
-      ) {
-        return yield* reuseExistingWorktree(
-          existingBranchAfterFetch.worktreePath,
-          existingBranchAfterFetch.name,
-        );
-      }
-      if (existingBranchAfterFetchPath === rootWorktreePath) {
-        return yield* new GitManagerError({
-          operation: "preparePullRequestThread",
-          cwd: input.cwd,
-          detail:
-            "This PR branch is already checked out in the main repo. Use Local, or switch the main repo off that branch before creating a worktree thread.",
-        });
-      }
-
-      const worktree = yield* createPullRequestWorktree();
+      if (prepared.reuse !== undefined)
+        return yield* reuseExistingWorktree(prepared.reuse, prepared.branch);
+      const worktree = prepared.created;
       yield* ensureExistingWorktreeUpstream(worktree.worktree.path);
       yield* maybeRunSetupScript(worktree.worktree.path);
 

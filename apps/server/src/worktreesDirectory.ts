@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 
 import { resolveWorkspacePath } from "./workspace/workspaceLease.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServerSettings from "./serverSettings.ts";
 
@@ -28,29 +29,45 @@ export function isFilesystemRoot(directory: string, path: Path.Path): boolean {
   return path.dirname(directory) === directory;
 }
 
-export const makeGitDirectories = Effect.gen(function* () {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  /** Where a folder's `.git` file points, or null when `.git` is a directory or absent. */
-  const gitDirPointer = Effect.fnUntraced(function* (folder: string) {
-    const pointer = yield* fileSystem
-      .readFileString(path.join(folder, ".git"))
-      .pipe(Effect.orElseSucceed(() => ""));
-    const gitDir = /^gitdir:\s*(.+?)\s*$/m.exec(pointer)?.[1];
-    return gitDir === undefined ? null : path.resolve(folder, gitDir);
-  });
-  // A repository that is itself a linked worktree registers worktrees under the Git dir it shares.
-  const commonGitDir = Effect.fnUntraced(function* (repositoryPath: string) {
-    const gitDir = yield* gitDirPointer(repositoryPath);
-    if (gitDir === null) return path.join(repositoryPath, ".git");
-    const common = (yield* fileSystem
-      .readFileString(path.join(gitDir, "commondir"))
-      .pipe(Effect.orElseSucceed(() => ""))).trim();
-    return common === "" ? gitDir : path.resolve(gitDir, common);
-  });
-
-  return { gitDirPointer, commonGitDir };
+// A command's cwd can be several folders below a linked worktree's .git pointer.
+export const makeGitDiskDirectoryReader = Effect.gen(function* () {
+  const processes = yield* VcsProcess.VcsProcess;
+  return (cwd: string) =>
+    processes
+      .run({
+        operation: "worktreesDirectory.gitCommonDir",
+        command: "git",
+        args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd,
+        timeoutMs: 1000,
+        concurrency: { key: "workspace-disk-metadata", limit: 2 },
+        allowNonZeroExit: true,
+      })
+      .pipe(
+        Effect.map(({ exitCode, stdout }) =>
+          exitCode === 0 ? stdout.replace(/\r?\n$/, "") || cwd : cwd,
+        ),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not locate Git metadata", { cause }).pipe(Effect.as(cwd)),
+        ),
+      );
 });
+
+export const diskMetadataDirectories = (
+  roots: ReadonlyArray<string>,
+  locate: (root: string) => Effect.Effect<string>,
+) =>
+  Effect.forEach(
+    new Set(roots),
+    (root) =>
+      locate(root).pipe(
+        Effect.timeout("1 second"),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not locate Git metadata", { cause }).pipe(Effect.as(root)),
+        ),
+      ),
+    { concurrency: 2 },
+  );
 
 export const makeWorktreesDirectoryReader = Effect.gen(function* () {
   const { worktreesDir } = yield* ServerConfig.ServerConfig;

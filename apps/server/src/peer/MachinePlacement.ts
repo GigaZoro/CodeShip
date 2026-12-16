@@ -252,6 +252,7 @@ export interface SlotRepository {
   readonly identity: RepositoryIdentity | null;
   /** The checkout the identity was read from, or the project's root. */
   readonly workspaceRoot: string;
+  readonly checkoutPath?: string | null;
 }
 
 /** The repository of `checkoutPath`, or of the project when the checkout has none to read. */
@@ -394,7 +395,7 @@ export function makeSlotRepositoryResolver(
   const repositoriesOf = (thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">) =>
     Effect.forEach(checkoutsOf(thread), (checkout) =>
       ofCheckout(thread.projectId, checkout).pipe(
-        Effect.map((repo) => ({ ...repo, workspaceRoot: checkout ?? repo.workspaceRoot })),
+        Effect.map((repo) => ({ ...repo, checkoutPath: checkout })),
       ),
     );
   /**

@@ -1610,6 +1610,76 @@ const afterWaitingItsTurn = <A, E, R, E1, E2, R2>(
     return yield* Fiber.await(waiting);
   });
 
+it.live("checks disk again when a waiting restore gets its layout turn", () => {
+  let free = 2 ** 21;
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { project, run, writeLayout, createFor, fileSystem } = yield* layoutProject;
+      state.workspaceRoot = project;
+      yield* writeLayout("rebuild", "remove");
+      yield* approveLayoutCommands;
+      const created = yield* createFor("restore");
+      const folders = yield* TaskFolders.TaskFolders;
+      const taskFolder = (yield* folders.find(created!.worktree.path))!;
+      yield* removeFixtureDirectory(created!.worktree.path);
+      yield* run(project, "worktree", "prune");
+      const exit = yield* afterWaitingItsTurn(
+        state,
+        createFor("other"),
+        folders.restore({
+          taskFolder,
+          branch: "restore",
+          projectCommands: "permitted",
+          recreate: () => Effect.die("unexpected plain checkout"),
+        }),
+        Effect.sync(() => {
+          free = 0;
+        }),
+      );
+      assert.isFalse(yield* fileSystem.exists(created!.worktree.path));
+      assert.deepInclude(yield* Effect.flip(exit), { reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async () => ({
+      blocks: 2 ** 22,
+      bsize: 1024,
+      bavail: free,
+    })),
+  );
+});
+
+it.live("restores a missing checkout when an intact sibling has a full metadata volume", () => {
+  let full = "";
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, run, fileSystem } = yield* fixture;
+      const api = yield* repository("shop/api");
+      const web = yield* repository("shop/web");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api, web);
+      const { taskFolder } = yield* create("restore");
+      const missing = path.join(taskFolder.root, "api");
+      yield* removeFixtureDirectory(missing);
+      yield* run(api, "worktree", "prune");
+      full = path.join(web, ".git");
+      yield* (yield* TaskFolders.TaskFolders).restore({
+        taskFolder,
+        branch: "restore",
+        projectCommands: "permitted",
+        recreate: ({ repositoryPath, worktreePath }) =>
+          run(repositoryPath, "worktree", "add", "-q", worktreePath, "restore"),
+      });
+      assert.isTrue(yield* fileSystem.exists(missing));
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => ({
+      blocks: 2 ** 22,
+      bsize: 1024,
+      bavail: target === full ? 0 : 2 ** 21,
+    })),
+  );
+});
+
 it.live(
   "leaves a layout command unrun when its approval is withdrawn while it waits its turn",
   () =>

@@ -753,6 +753,20 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     },
   };
 
+  it.effect("keeps the capacity root when the checkout has no repository identity", () =>
+    Effect.gen(function* () {
+      const [repo] = yield* MachinePlacement.makeSlotRepositoryResolver(
+        slotDeps,
+        [],
+      ).repositoriesOf({
+        id: ThreadId.make("thread:local"),
+        projectId: PARENT_PROJECT_ID,
+        worktreePath: "/checkout/no-remote",
+      });
+      assert.equal(repo?.workspaceRoot, `/workspace/${PARENT_PROJECT_ID}`);
+    }),
+  );
+
   interface FixtureThread {
     readonly name: string;
     readonly projectId?: ProjectId;
