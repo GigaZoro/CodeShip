@@ -69,7 +69,7 @@ import {
   type ApprovalResponder,
   type ThreadUserInputQuestion,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { useDeadlinePassed } from "../../lib/clock";
+import { useDeadlinePassed, useNowMinuteMs } from "../../lib/clock";
 import {
   BACKGROUND_WORK_STOP_RETRY_AFTER_MS,
   type BackgroundWorkStopRequest,
@@ -145,7 +145,7 @@ import {
 } from "../../state/use-composer-drafts";
 import { assistantCitationDraftWithinLimit } from "../../lib/composerContext";
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
-import type { AssistantCitation } from "@t3tools/contracts";
+import type { AssistantCitation, AutoRouteDecision, ServerProvider } from "@t3tools/contracts";
 import { RenderErrorBoundary, RenderFailureView } from "../../components/RenderErrorBoundary";
 import {
   ANDROID_READING_MAX_WIDTH,
@@ -357,6 +357,19 @@ export interface ThreadDetailScreenProps {
 
 // iOS questions overlay the controls; Android questions stack with child approvals.
 const ComposerPanels = Platform.OS === "android" ? Animated.ScrollView : Animated.View;
+
+/** Ticks on its own each minute, so the decision's age and its account's limit stay current. */
+function AutoRouteReceipt(props: {
+  readonly decision: AutoRouteDecision;
+  readonly providers: readonly ServerProvider[];
+}) {
+  const nowMs = useNowMinuteMs();
+  return (
+    <Text className="px-3 pb-1 text-xs text-foreground-muted">
+      {describeAutoRoute(props.decision, props.providers, nowMs)}
+    </Text>
+  );
+}
 
 /**
  * Hands the feed the screen width measured for a native column; elsewhere keeps the inherited one.
@@ -2000,9 +2013,10 @@ function ThreadDetailBody(
 
                 <View style={composerSlotHidden ? { display: "none" } : undefined}>
                   {props.serverConfig && autoRoute && props.selectedThread.latestRun ? (
-                    <Text className="px-3 pb-1 text-xs text-foreground-muted">
-                      {describeAutoRoute(autoRoute, props.serverConfig.providers)}
-                    </Text>
+                    <AutoRouteReceipt
+                      decision={autoRoute}
+                      providers={props.serverConfig.providers}
+                    />
                   ) : null}
                   {archivedAt !== null || isProviderSubagent ? (
                     <View

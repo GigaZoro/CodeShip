@@ -3541,8 +3541,9 @@ const catalog: MessageCatalog = {
   "Auto balance unavailable": "Автобалансування недоступне",
   "Auto chooses a provider when work starts, using available allowance and reset times.":
     "На початку роботи автоматичний режим вибирає провайдера з урахуванням залишку квоти й часу її поновлення.",
+  "Auto chose {route} ({duration} ago)": "Автоматично вибрано {route} ({duration} тому)",
+  "Auto chose {route} (just now)": "Автоматично вибрано {route} (щойно)",
   "auto pin automations": "автозакріплення автоматизацій",
-  "Auto selected {route}": "Автоматично вибрано {route}",
   "Auto uses the environment’s GPU when it has one.":
     "Auto використовує GPU середовища, якщо він є.",
   "Auto-accept edits": "Автоприйняття змін",
@@ -17596,6 +17597,10 @@ const catalog: MessageCatalog = {
     "Ця збірка {build} не може самостійно оновлюватися з каналу {saved}. Поверніть канал оновлень на {build} або натисніть «Переглянути» біля параметра «Канал оновлень», щоб повторити перехід на {saved}.",
   "This {build} build ignores {track} releases. Review the update track in Settings to finish the switch.":
     "Ця збірка {build} ігнорує випуски з каналу {track}. Щоб завершити перехід, перевірте канал оновлень у налаштуваннях.",
+  "This {provider} account is out of usage until {time}; the next message will be routed again":
+    "Цей обліковий запис {provider} вичерпав ліміт до {time}; наступне повідомлення буде спрямовано заново",
+  "This {provider} account is turned off; the next message will be routed again":
+    "Цей обліковий запис {provider} вимкнено; наступне повідомлення буде спрямовано заново",
   "This {term} has been merged.": "Цей {term} злито.",
   "This {term} is no longer in the stack. Refresh it.":
     "Цей {term} більше не входить до стека. Оновіть його.",

@@ -1397,6 +1397,11 @@ export default function ChatView(props: ChatViewProps) {
     threadHasStarted(activeThread),
   );
   const selectedProviderByThreadId = composerModelSelectionApplies ? composerActiveProvider : null;
+  // A model picked in the composer, not yet sent, replaces Auto for the next message.
+  const composerPinsModel =
+    composerModelSelectionApplies &&
+    composerSelectedModelSelection !== null &&
+    composerSelectedModelSelection.quotaAwareAuto !== true;
   const threadProvider =
     activeThread?.modelSelection.instanceId ??
     activeProjectDefaultModelSelection?.instanceId ??
@@ -4159,9 +4164,13 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
-                    {autoReceipt ? (
+                    {autoReceipt && !composerPinsModel ? (
                       <p className="px-3 pb-1 text-xs text-muted-foreground">
-                        {describeAutoRoute(autoReceipt, providerStatuses)}
+                        {describeAutoRoute(
+                          autoReceipt,
+                          providerStatuses,
+                          Date.parse(`${nowMinute}:00Z`),
+                        )}
                       </p>
                     ) : null}
                     <div className="relative">

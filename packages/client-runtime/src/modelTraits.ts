@@ -1,5 +1,9 @@
 import { getFormattingLocale, msg, t, type Message } from "@t3tools/shared/i18n";
-import { formatDuration } from "@t3tools/shared/usageLimits";
+import {
+  exhaustedUsageWindow,
+  formatDuration,
+  usageWindowLimitEnd,
+} from "@t3tools/shared/usageLimits";
 import {
   type AutoRouteDecision,
   type ServerProvider,
@@ -63,24 +67,50 @@ export function threadAutoRouteDecision(
   return ownerId ? projection?.runs.find((run) => run.id === ownerId)?.autoRoute : undefined;
 }
 
+function autoRouteProvider(decision: AutoRouteDecision, providers: readonly ServerProvider[]) {
+  return providers.find(
+    (entry) =>
+      entry.instanceId === decision.selection.instanceId && entry.driver === decision.driver,
+  );
+}
+
 /** The model Auto routed a run to, among the providers the client knows. */
 export function autoRouteModel(
   decision: AutoRouteDecision,
   providers: readonly ServerProvider[],
 ): ServerProvider["models"][number] | undefined {
-  return providers
-    .find(
-      (entry) =>
-        entry.instanceId === decision.selection.instanceId && entry.driver === decision.driver,
-    )
-    ?.models.find((entry) => entry.slug === decision.selection.model);
+  return autoRouteProvider(decision, providers)?.models.find(
+    (entry) => entry.slug === decision.selection.model,
+  );
 }
 
+/** Why the account Auto chose cannot take a message now; Auto routes the next one again anyway. */
+function autoRouteBlock(
+  decision: AutoRouteDecision,
+  provider: ServerProvider | undefined,
+  nowMs: number,
+): { readonly kind: "off" } | { readonly kind: "limited"; readonly untilMs: number } | undefined {
+  if (provider === undefined) return undefined;
+  if (!provider.enabled || provider.status === "disabled") return { kind: "off" };
+  // Authorized credits, not plan usage, paid for this route.
+  if (decision.onCredits || provider.usageLimits === undefined) return undefined;
+  const window = exhaustedUsageWindow(provider, nowMs, decision.selection.model);
+  return window === undefined
+    ? undefined
+    : { kind: "limited", untilMs: usageWindowLimitEnd(provider.usageLimits, window) };
+}
+
+/**
+ * The composer's account of the last Auto decision. It describes a past run, so it says when the
+ * decision was made and whether its account can still take work: Auto routes every message again.
+ */
 export function describeAutoRoute(
   decision: AutoRouteDecision,
   providers: readonly ServerProvider[],
+  nowMs: number,
 ): string {
-  const model = autoRouteModel(decision, providers);
+  const provider = autoRouteProvider(decision, providers);
+  const model = provider?.models.find((entry) => entry.slug === decision.selection.model);
   const descriptor = model?.capabilities?.optionDescriptors?.find(isReasoningSelect);
   const option = decision.selection.options?.find(
     (o) => o.id === descriptor?.id || REASONING_EFFORT_OPTION_IDS.includes(o.id),
@@ -95,15 +125,37 @@ export function describeAutoRoute(
       ? option.value
       : undefined;
   const level = decision.effort ?? advertised ?? legacy;
-  const selected = [
-    PROVIDER_DISPLAY_NAMES[decision.driver] ?? decision.driver,
-    model?.name ?? decision.selection.model,
-    level,
-  ]
+  const providerName = PROVIDER_DISPLAY_NAMES[decision.driver] ?? decision.driver;
+  const route = [providerName, model?.name ?? decision.selection.model, level]
     .filter(Boolean)
     .join(" · ");
+  const age = nowMs - Date.parse(decision.decidedAt);
+  const chosen =
+    age < 60_000
+      ? t("Auto chose {route} (just now)", { route })
+      : t("Auto chose {route} ({duration} ago)", { route, duration: formatDuration(age) });
+  const block = autoRouteBlock(decision, provider, nowMs);
+  if (block !== undefined) {
+    // The reasons explain a choice that no longer applies; the warning is what matters now.
+    const why =
+      block.kind === "off"
+        ? t("This {provider} account is turned off; the next message will be routed again", {
+            provider: providerName,
+          })
+        : t(
+            "This {provider} account is out of usage until {time}; the next message will be routed again",
+            {
+              provider: providerName,
+              time: new Intl.DateTimeFormat(getFormattingLocale(), {
+                dateStyle: "medium",
+                timeStyle: "short",
+              }).format(block.untilMs),
+            },
+          );
+    return [chosen, why].join(" · ");
+  }
   const detail = [
-    t("Auto selected {route}", { route: selected }),
+    chosen,
     decision.reason === "provider_rotation" && decision.comparisonUnavailable
       ? t("Rotates because available usage cannot yet be compared")
       : t(AUTO_ROUTE_REASONS[decision.reason]),
