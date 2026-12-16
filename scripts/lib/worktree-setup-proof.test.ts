@@ -10,6 +10,42 @@ import * as setup from "./worktree-setup-proof.ts";
 import { inspectPosixMetadata } from "./posix-worktree-metadata.ts";
 
 it.skipIf(isWindowsHost)(
+  "binds independent file backups to their original provenance",
+  async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "backup-provenance-"));
+    try {
+      const saved = NodePath.join(root, "saved");
+      await NodeFSP.mkdir(saved);
+      const name = "package";
+      await NodeFSP.writeFile(NodePath.join(root, name), "data");
+      const signal = AbortSignal.timeout(10_000);
+      const stamp = await inspectPosixMetadata(root, { files: [name], copyTo: saved }, signal);
+      expect(stamp).toBeDefined();
+      const inspect = (cwd: string, expected: string) =>
+        inspectPosixMetadata(
+          cwd,
+          { files: [name], provenance: new Map([[name, expected]]) },
+          signal,
+        );
+      expect(await inspect(root, stamp!)).toBeDefined();
+      expect(await inspect(saved, stamp!)).toBeDefined();
+      expect(await inspect(saved, "0".repeat(64))).toBeUndefined();
+      if (isDarwinHost) {
+        await NodeUtil.promisify(NodeChildProcess.execFile)("/usr/bin/xattr", [
+          "-w",
+          "user.codeship",
+          "different",
+          NodePath.join(saved, name),
+        ]);
+        expect(await inspect(saved, stamp!)).toBeUndefined();
+      }
+    } finally {
+      await NodeFSP.rm(root, { force: true, recursive: true });
+    }
+  },
+);
+
+it.skipIf(isWindowsHost)(
   "inspects tracked parent directories and symlinks without following their targets",
   async () => {
     const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "tracked-metadata-"));

@@ -64,7 +64,7 @@ import * as ServerConfig from "./config.ts";
 import { countSpans } from "./observability/spanCounts.testkit.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
-import { BackupLinks } from "./workspace/worktreeBackup.ts";
+import { BackupLinks, verifyCopies } from "./workspace/worktreeBackup.ts";
 import * as ParkedWork from "./orchestration-v2/ParkedWork.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import {
@@ -1441,6 +1441,32 @@ it.live.each(["last free link", "two names", "mid-capture EMLINK"] as const)(
           expect(yield* fs.readFileString(NodePath.join(recovered, "nested", "second"))).toBe(
             "later edits",
           );
+      }),
+    ),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "rechecks a retained package's provenance after its source is gone",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { input, ownershipStore, worktree, fs, source } = yield* packageRelease();
+        const { savedFiles } = yield* queueWorktreeRelease(input).pipe(withLinkLimit(2n));
+        const row = yield* ownershipStore.getWorkspace(worktree);
+        const request = yield* decodeReleaseRequest(row!.requestJson!);
+        const [copy] = request.savedCopiesV1!;
+        expect(copy!.provenance).toMatch(/^[a-f0-9]{64}$/);
+        yield* fs.remove(source);
+        const verify = (provenance: string) =>
+          verifyCopies(
+            worktree,
+            savedFiles!,
+            [{ ...copy!, provenance }],
+            AbortSignal.timeout(10000),
+            () => false,
+          );
+        yield* Effect.promise(() => verify(copy!.provenance!));
+        yield* Effect.promise(() => expect(verify("0".repeat(64))).rejects.toThrow(/metadata/));
       }),
     ),
 );

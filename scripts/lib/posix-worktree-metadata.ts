@@ -265,7 +265,7 @@ if spec.get("copyTo"):
         raise InterruptedError()
     signal.signal(signal.SIGTERM, cancelled)
 
-def copy_file(source, st, parent, name):
+def copy_file(source, st, parent, name, provenance):
     # Node's utimes loses sub-microsecond precision. Create exclusively under pinned directories
     # and set the original timestamp through the descriptor, never through a replaceable name.
     require(st.st_uid == os.geteuid() and not (st.st_mode & 0o7000))
@@ -284,6 +284,7 @@ def copy_file(source, st, parent, name):
         os.fchmod(target, stat.S_IMODE(st.st_mode))
         os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
         os.fsync(target)
+        require(stable_metadata(target, os.fstat(target)) == provenance, "backup provenance differs")
         require(os.fstat(source).st_ctime_ns == st.st_ctime_ns)
         require(os.path.samestat(os.fstat(target), os.stat(name, dir_fd=parent, follow_symlinks=False)))
     except BaseException:
@@ -300,7 +301,9 @@ def copy_file(source, st, parent, name):
 def inspect_files(root, destination):
     data = sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
     require(len(data) <= 64 * 1024 * 1024 and data.endswith(b"\0"))
-    for path in data[:-1].split(b"\0"):
+    fields = data[:-1].split(b"\0")
+    require(len(fields) == 2 if destination else len(fields) % 2 == 0)
+    for path, expected in zip(fields[::2], fields[1::2]):
         parts = path.split(b"/")
         require(len(parts) <= 128 and all(p and p not in (b".", b"..") and p.lower() != b".git" for p in parts))
         with contextlib.ExitStack() as stack:
@@ -313,11 +316,16 @@ def inspect_files(root, destination):
                     # A read lease fails if a writer has any alias open, even before its first write.
                     fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
                     fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-                require(not stable_metadata(fd, st), "extended file metadata")
+                provenance = stable_metadata(fd, st)
                 if destination:
                     saved, ds = stack.enter_context(opened(destination, None, True))
                     require(ds.st_dev == root_st.st_dev and not os.path.samestat(ds, root_st))
-                    copy_file(fd, st, parent(saved), parts[-1])
+                    copy_file(fd, st, parent(saved), parts[-1], provenance)
+                    digest.update(provenance)
+                else:
+                    # A legacy receipt without a fingerprint was only issued for unstamped files.
+                    require(hashlib.sha256(provenance).hexdigest().encode("ascii") == expected
+                            if expected else not provenance, "file provenance changed")
 
 with opened(".", None, True) as (root, root_st):
     if spec.get("tracked"):
@@ -394,7 +402,11 @@ export async function inspectPosixMetadata(
   cwd: string,
   selection:
     | { modules: Record<string, string[]> }
-    | { files: readonly string[]; copyTo?: string }
+    | {
+        files: readonly string[];
+        copyTo?: string;
+        provenance?: ReadonlyMap<string, string | undefined>;
+      }
     | { marker: "setup-running" | "setup-done" }
     | { tracked: string; allowFlagged?: boolean; symlinks?: boolean },
   signal: AbortSignal,
@@ -428,7 +440,14 @@ export async function inspectPosixMetadata(
       "tracked" in selection
         ? NodeStreamPromises.pipeline([selection.tracked], command.child.stdin!)
         : "files" in selection
-          ? NodeStreamPromises.pipeline([selection.files.join("\0") + "\0"], command.child.stdin!)
+          ? NodeStreamPromises.pipeline(
+              [
+                selection.files
+                  .map((name) => `${name}\0${selection.provenance?.get(name) ?? ""}\0`)
+                  .join(""),
+              ],
+              command.child.stdin!,
+            )
           : undefined,
     ]);
     if (processResult.status === "rejected") throw processResult.reason;

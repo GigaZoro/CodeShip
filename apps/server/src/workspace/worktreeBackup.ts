@@ -52,6 +52,8 @@ export const SavedCopy = Schema.Struct({
   source: fingerprint,
   saved: fingerprint,
   digest: fingerprint,
+  // Older POSIX captures required no extended metadata.
+  provenance: Schema.optional(fingerprint),
 });
 export type SavedCopy = typeof SavedCopy.Type;
 
@@ -153,10 +155,15 @@ const verifyContents = async (
     throw new Error("Independent backup contents changed");
 };
 
-const checkMetadata = async (root: string, names: readonly string[], signal: AbortSignal) => {
+const checkMetadata = async (
+  root: string,
+  provenance: ReadonlyMap<string, string | undefined>,
+  signal: AbortSignal,
+) => {
+  const names = [...provenance.keys()];
   if (windowsSetupHost)
     return checkWindowsWorktreeFiles(root, { targets: names, noWriters: true, signal });
-  if (!(await inspectPosixMetadata(root, { files: names }, signal)))
+  if (!(await inspectPosixMetadata(root, { files: names, provenance }, signal)))
     throw new Error("Independent backup metadata cannot be verified");
 };
 
@@ -168,13 +175,13 @@ export async function verifyCopies(
   sourcePresent: (name: string) => boolean = () => true,
 ) {
   const seen = new Set<string>();
-  const originals: string[] = [];
-  const retained: string[] = [];
+  const originals = new Map<string, string | undefined>();
+  const retained = new Map<string, string | undefined>();
   for (const copy of copies) {
     const first = copy.names[0];
-    retained.push(first);
+    retained.set(first, copy.provenance);
     const live = copy.names.find(sourcePresent);
-    if (live) originals.push(live);
+    if (live) originals.set(live, copy.provenance);
     for (const name of copy.names) {
       signal.throwIfAborted();
       if (seen.has(name)) throw new Error("Duplicate independent backup name");
@@ -194,8 +201,8 @@ export async function verifyCopies(
     if (live) await verifyContents(NodePath.join(cwd, live), copy.source, copy, signal);
     await verifyContents(NodePath.join(saved, first), copy.saved, copy, signal);
   }
-  if (originals.length) await checkMetadata(cwd, originals, signal);
-  if (retained.length) await checkMetadata(saved, retained, signal);
+  if (originals.size) await checkMetadata(cwd, originals, signal);
+  if (retained.size) await checkMetadata(saved, retained, signal);
 }
 
 export type BackupGroup = {
@@ -246,10 +253,12 @@ const copyGroup = async (
   if (inodeKey(stat) !== group.inode) throw new Error("File changed before independent backup");
   await checkParent(target);
   const digest = await fileDigest(source, stat, signal);
+  let provenance: string | undefined;
   if (windowsSetupHost) {
     await NodeFSP.copyFile(source, target, NodeFS.constants.COPYFILE_EXCL);
-  } else if (!(await inspectPosixMetadata(cwd, { files: [names[0]], copyTo: saved }, signal))) {
-    throw new Error("Independent file backup could not preserve metadata");
+  } else {
+    provenance = await inspectPosixMetadata(cwd, { files: [names[0]], copyTo: saved }, signal);
+    if (!provenance) throw new Error("Independent file backup could not preserve metadata");
   }
   const retained = await regular(target);
   if (
@@ -265,7 +274,13 @@ const copyGroup = async (
     throw new Error("Independent file backup lost metadata");
   // Keep the rollback inventory current even if creating a later alias fails.
   const placed: [string, ...string[]] = [names[0]];
-  copies.push({ names: placed, source: stamp(stat), saved: stamp(retained), digest });
+  copies.push({
+    names: placed,
+    source: stamp(stat),
+    saved: stamp(retained),
+    digest,
+    ...(provenance === undefined ? {} : { provenance }),
+  });
   for (const name of names.slice(1)) {
     signal.throwIfAborted();
     const alias = NodePath.join(saved, name);
