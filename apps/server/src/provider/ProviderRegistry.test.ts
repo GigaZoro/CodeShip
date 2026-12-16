@@ -5491,137 +5491,138 @@ it.layer(
         }),
     );
 
-    it.effect("allows a fresh Codex account check but never a cached login", () =>
-      Effect.gen(function* () {
-        const codexDriver = ProviderDriverKind.make("codex");
-        const codexInstanceId = ProviderInstanceId.make("codex");
-        const cachedProvider = {
-          instanceId: codexInstanceId,
-          driver: codexDriver,
-          status: "ready",
-          enabled: true,
-          installed: true,
-          auth: { status: "authenticated" },
-          checkedAt: "2026-04-29T10:00:00.000Z",
-          version: "1.0.0",
-          models: [],
-          slashCommands: [],
-          skills: [],
-        } as const satisfies ServerProvider;
-        let refresh: Effect.Effect<ServerProvider> = Effect.die(
-          new Error("simulated refresh failure"),
-        );
-        const unobserved: Array<unknown> = [];
-        const unobservedLogger = Logger.make(({ logLevel, message }) => {
-          // The text comes first, then the details logged with it.
-          if (
-            logLevel === "Warn" &&
-            Array.isArray(message) &&
-            message[0] === "provider auto-start account not observed"
-          )
-            unobserved.push(message[1]);
-        });
-        const instance = {
-          autoStartAccountTimeoutMs: 60_000,
-          instanceId: codexInstanceId,
-          driverKind: codexDriver,
-          continuationIdentity: {
-            driverKind: codexDriver,
-            continuationKey: "codex:instance:codex",
-          },
-          displayName: undefined,
-          enabled: true,
-          snapshot: {
-            resolveMaintenance: () =>
-              Effect.succeed(
-                makeManualOnlyProviderMaintenanceCapabilities({
-                  provider: codexDriver,
-                  packageName: null,
+    it.effect.each(["codex", "claudeAgent"] as const)(
+      "gives the selected %s account a full fresh check but never a cached login",
+      (driverKind) =>
+        Effect.gen(function* () {
+          const driver = ProviderDriverKind.make(driverKind);
+          const selectedInstanceId = ProviderInstanceId.make(driverKind);
+          const cachedProvider = {
+            instanceId: selectedInstanceId,
+            driver,
+            status: "ready",
+            enabled: true,
+            installed: true,
+            auth: { status: "authenticated" },
+            checkedAt: "2026-04-29T10:00:00.000Z",
+            version: "1.0.0",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          } as const satisfies ServerProvider;
+          let refresh: Effect.Effect<ServerProvider> = Effect.die(
+            new Error("simulated refresh failure"),
+          );
+          const unobserved: Array<unknown> = [];
+          const unobservedLogger = Logger.make(({ logLevel, message }) => {
+            // The text comes first, then the details logged with it.
+            if (
+              logLevel === "Warn" &&
+              Array.isArray(message) &&
+              message[0] === "provider auto-start account not observed"
+            )
+              unobserved.push(message[1]);
+          });
+          const instance = {
+            instanceId: selectedInstanceId,
+            driverKind: driver,
+            continuationIdentity: {
+              driverKind: driver,
+              continuationKey: `${driverKind}:instance:${driverKind}`,
+            },
+            displayName: undefined,
+            enabled: true,
+            snapshot: {
+              resolveMaintenance: () =>
+                Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: driver,
+                    packageName: null,
+                  }),
+                ),
+              getSnapshot: Effect.succeed(cachedProvider),
+              refresh: Effect.suspend(() => refresh),
+              streamChanges: Stream.empty,
+              bindUsageLimits: Effect.succeed(() => Effect.void),
+              refreshAfterRedemption: Effect.die("unused"),
+            },
+            orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+            textGeneration: {} as ProviderInstance["textGeneration"],
+          } satisfies ProviderInstance;
+          const layerInstanceRegistry = Layer.succeed(
+            ProviderInstanceRegistry.ProviderInstanceRegistry,
+            {
+              getInstance: (instanceId) =>
+                Effect.succeed(instanceId === selectedInstanceId ? instance : undefined),
+              listInstances: Effect.succeed([instance]),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                PubSub.subscribe(pubsub),
+              ),
+            },
+          );
+          const scope = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+          const runtimeServices = yield* Layer.build(
+            ProviderRegistry.layer.pipe(
+              Layer.provide(layerUnusedMutator),
+              Layer.provideMerge(layerInstanceRegistry),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), {
+                  prefix: "t3-provider-registry-refresh-failure-",
                 }),
               ),
-            getSnapshot: Effect.succeed(cachedProvider),
-            refresh: Effect.suspend(() => refresh),
-            streamChanges: Stream.empty,
-            bindUsageLimits: Effect.succeed(() => Effect.void),
-            refreshAfterRedemption: Effect.die("unused"),
-          },
-          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
-          textGeneration: {} as ProviderInstance["textGeneration"],
-        } satisfies ProviderInstance;
-        const layerInstanceRegistry = Layer.succeed(
-          ProviderInstanceRegistry.ProviderInstanceRegistry,
-          {
-            getInstance: (instanceId) =>
-              Effect.succeed(instanceId === codexInstanceId ? instance : undefined),
-            listInstances: Effect.succeed([instance]),
-            listUnavailable: Effect.succeed([]),
-            streamChanges: Stream.empty,
-            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
-              PubSub.subscribe(pubsub),
+              Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
             ),
-          },
-        );
-        const scope = yield* Scope.make();
-        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
-        const runtimeServices = yield* Layer.build(
-          ProviderRegistry.layer.pipe(
-            Layer.provide(layerUnusedMutator),
-            Layer.provideMerge(layerInstanceRegistry),
-            Layer.provideMerge(
-              ServerConfig.layerTest(process.cwd(), {
-                prefix: "t3-provider-registry-refresh-failure-",
-              }),
-            ),
-            Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
-            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-          ),
-        ).pipe(Scope.provide(scope));
+          ).pipe(Scope.provide(scope));
 
-        yield* Effect.gen(function* () {
-          const registry = yield* ProviderRegistry.ProviderRegistry;
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
 
-          assert.deepStrictEqual(yield* registry.getProviders, [
-            withBundledCompatibility(cachedProvider),
-          ]);
-          assert.deepStrictEqual(yield* registry.refresh(codexDriver), [
-            withBundledCompatibility(cachedProvider),
-          ]);
-          assert.deepStrictEqual(yield* registry.refreshInstance(codexInstanceId), [
-            withBundledCompatibility(cachedProvider),
-          ]);
-          assert.isNull(yield* registry.observeAutoStartAccount!(codexInstanceId));
-          const observe = registry.observeAutoStartAccount!(codexInstanceId);
-          refresh = Effect.never;
-          const stalled = yield* observe.pipe(Effect.forkChild);
-          yield* TestClock.adjust("60 seconds");
-          assert.isDefined(stalled.pollUnsafe());
-          assert.isNull(yield* Fiber.join(stalled));
-          // Each account Auto could not observe says why (AB#13127).
-          expect(unobserved).toMatchObject([
-            {
-              instanceId: codexInstanceId,
-              reason: "refresh failed",
-              cause: expect.stringContaining("simulated refresh failure"),
-            },
-            {
-              instanceId: codexInstanceId,
-              reason: "refresh timed out",
-              cause: expect.any(String),
-            },
-          ]);
+            assert.deepStrictEqual(yield* registry.getProviders, [
+              withBundledCompatibility(cachedProvider),
+            ]);
+            assert.deepStrictEqual(yield* registry.refresh(driver), [
+              withBundledCompatibility(cachedProvider),
+            ]);
+            assert.deepStrictEqual(yield* registry.refreshInstance(selectedInstanceId), [
+              withBundledCompatibility(cachedProvider),
+            ]);
+            assert.isNull(yield* registry.observeAutoStartAccount!(selectedInstanceId));
+            const observe = registry.observeAutoStartAccount!(selectedInstanceId);
+            refresh = Effect.never;
+            const stalled = yield* observe.pipe(Effect.forkChild);
+            yield* TestClock.adjust("60 seconds");
+            assert.isDefined(stalled.pollUnsafe());
+            assert.isNull(yield* Fiber.join(stalled));
+            // Each account Auto could not observe says why (AB#13127).
+            expect(unobserved).toMatchObject([
+              {
+                instanceId: selectedInstanceId,
+                reason: "refresh failed",
+                cause: expect.stringContaining("simulated refresh failure"),
+              },
+              {
+                instanceId: selectedInstanceId,
+                reason: "refresh timed out",
+                cause: expect.any(String),
+              },
+            ]);
 
-          refresh = Effect.succeed({ ...cachedProvider, version: "2.0.0" }).pipe(
-            Effect.delay("12 seconds"),
+            refresh = Effect.succeed({ ...cachedProvider, version: "2.0.0" }).pipe(
+              Effect.delay("20 seconds"),
+            );
+            const observation = yield* observe.pipe(Effect.forkChild);
+            yield* TestClock.adjust("20 seconds");
+            assert.equal((yield* Fiber.join(observation))?.version, "2.0.0");
+            assert.lengthOf(unobserved, 2);
+          }).pipe(
+            Effect.provide(runtimeServices),
+            Effect.provide(Logger.layer([unobservedLogger], { mergeWithExisting: false })),
           );
-          const observation = yield* observe.pipe(Effect.forkChild);
-          yield* TestClock.adjust("12 seconds");
-          assert.equal((yield* Fiber.join(observation))?.version, "2.0.0");
-          assert.lengthOf(unobserved, 2);
-        }).pipe(
-          Effect.provide(runtimeServices),
-          Effect.provide(Logger.layer([unobservedLogger], { mergeWithExisting: false })),
-        );
-      }),
+        }),
     );
 
     describe("update results across refreshes", () => {

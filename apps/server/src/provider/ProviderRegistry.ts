@@ -209,6 +209,9 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
   (model.capabilities?.optionDescriptors?.length ?? 0) > 0;
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
+// The selected account's check is a full snapshot refresh, which can queue behind another refresh
+// and run well past 10 seconds on a loaded machine; a timeout fails the turn instead of waiting.
+const AUTO_START_ACCOUNT_TIMEOUT = "60 seconds";
 
 function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): ServerProvider {
   return provider.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd)
@@ -2132,7 +2135,7 @@ export const layer = Layer.effect(
           const source = buildSnapshotSource(instance);
           const fresh = yield* source.refresh.pipe(
             Effect.flatMap((row) => correlateSnapshotWithSource(source, row)),
-            Effect.timeout(instance.autoStartAccountTimeoutMs ?? 8_000),
+            Effect.timeout(AUTO_START_ACCOUNT_TIMEOUT),
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.interrupt

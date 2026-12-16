@@ -97,8 +97,6 @@ export interface ProviderInstance {
   readonly accentColor?: string | undefined;
   readonly enabled: boolean;
   readonly snapshot: ManagedServerProvider;
-  /** Budget for a fresh account observation after Auto has selected this instance. */
-  readonly autoStartAccountTimeoutMs?: number;
   /** Set by the registry from its driver's `privateAccountHomes`; clients read it on the snapshot. */
   readonly sharesAddedAccounts?: boolean;
   /** Optional config secret fields currently reading or unreadable from their secret provider. */

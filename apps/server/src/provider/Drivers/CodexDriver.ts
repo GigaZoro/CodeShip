@@ -197,19 +197,15 @@ export const CodexDriver: ProviderDriver<
     enabled,
     config,
   }) {
-    // A fresh snapshot includes a 20s auth probe and can queue behind another refresh.
-    const autoStartAccountTimeoutMs = 60_000;
-    if (config.setupMode === "managed") {
-      const managed = yield* makeManagedCodexProvider({
+    if (config.setupMode === "managed")
+      return (yield* makeManagedCodexProvider({
         instanceId,
         displayName,
         accentColor,
         environment,
         enabled,
         config,
-      });
-      return { ...managed, autoStartAccountTimeoutMs } satisfies CodexProviderInstance;
-    }
+      })) satisfies CodexProviderInstance;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -601,7 +597,6 @@ export const CodexDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot,
-      autoStartAccountTimeoutMs,
       fundingForWorkspace: (input) =>
         openClientIn(effectiveConfig.homePath, input.cwd).pipe(
           Effect.flatMap((client) => codexWorkspaceFunding(client, input, processEnv)),
