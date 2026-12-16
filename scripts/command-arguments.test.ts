@@ -34,6 +34,8 @@ const landingUsage =
 const metadataPackageUsage = "Usage: node package.mjs <helpers|verify> <directory> <rust-target>";
 const metadataSigningUsage = "Usage: node scripts/sign-macos.ts --verify-codex-metadata";
 const wakeUsageUsage = "Usage: node scripts/wake-usage.mjs <statev2.sqlite> <YYYY-MM-DD UTC>";
+const receiptUsage =
+  "Usage: node .github/scripts/check-changed-receipt.cjs verify <local-sha> [<remote-sha>] | covers <sha>";
 const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
   "../.agents/skills/launch-video/scripts/capture.mjs": [
     [[UNREAD], 1, unknownOption(UNREAD)],
@@ -96,11 +98,8 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["--help", UNREAD], 1, "--help must be used alone."],
   ],
   "../.github/scripts/check-changed-receipt.cjs": [
-    [
-      ["verify", "HEAD", "HEAD", UNREAD],
-      1,
-      "Usage: node .github/scripts/check-changed-receipt.cjs verify",
-    ],
+    [["verify", "HEAD", "HEAD", UNREAD], 2, receiptUsage],
+    [["covers", "HEAD", UNREAD], 2, receiptUsage],
   ],
   [gateReporter]: [
     [[UNREAD, "1"], 2, gateUsage],

@@ -1,6 +1,7 @@
 // `vp run check:changed` records each pass here, keyed by the tree it checked, and the tracked
 // pre-push hook (.vite-hooks/pre-push) refuses a push to main whose tree has no pass that compared
-// it with the commit main is at. Plain Node with no dependencies, so the hook needs no install.
+// it with the commit main is at. `covers` answers a review's admission the same way, against the
+// commit's own base. Plain Node with no dependencies, so the hook needs no install.
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -67,7 +68,18 @@ const git = (cwd, args, env = process.env) =>
     maxBuffer: GIT_OUTPUT_MAX_BYTES,
     stdio: ["ignore", "pipe", "pipe"],
     ...GIT_CALL_LIMITS,
+    windowsHide: true,
   }).trim();
+
+// Git's answer, or undefined where git exits 1: a ref that does not exist, or commits with no shared history.
+function gitUnlessAbsent(cwd, args) {
+  try {
+    return rerunAfterTimeout(() => git(cwd, args));
+  } catch (error) {
+    if (error.status === 1) return undefined;
+    throw error;
+  }
+}
 
 // Every worktree of a repository shares its git directory, so a pass in one worktree covers a push from another.
 const receiptDirectory = (cwd) =>
@@ -138,6 +150,14 @@ function recordPass(cwd, tree, base) {
   fs.writeFileSync(path.join(directory, `${tree}.${base}`), "");
 }
 
+// The commits each recorded pass of `tree` was compared against.
+function passedBases(cwd, tree) {
+  const directory = receiptDirectory(cwd);
+  return (fs.existsSync(directory) ? fs.readdirSync(directory) : [])
+    .filter((name) => name.startsWith(`${tree}.`))
+    .map((name) => name.slice(tree.length + 1));
+}
+
 // Throws unless check:changed passed for `localSha`'s tree compared with `remoteSha`, the commit main is at:
 // against an older main, a file main changed and the push changes back looks unchanged and goes unchecked.
 // `remoteSha` is empty when the push creates the branch.
@@ -145,10 +165,7 @@ function requirePass(cwd, localSha, remoteSha) {
   const tree = rerunAfterTimeout(() =>
     git(cwd, ["rev-parse", "--verify", "--end-of-options", `${localSha}^{tree}`]),
   );
-  const directory = receiptDirectory(cwd);
-  const bases = (fs.existsSync(directory) ? fs.readdirSync(directory) : [])
-    .filter((name) => name.startsWith(`${tree}.`))
-    .map((name) => name.slice(tree.length + 1));
+  const bases = passedBases(cwd, tree);
   const commit = localSha.slice(0, 12);
   if (bases.length === 0) {
     throw new Error(
@@ -165,25 +182,102 @@ function requirePass(cwd, localSha, remoteSha) {
   );
 }
 
+// Whether a pass covers `sha` for a review: one of its tree against its merge-base with a remote's main, the base a
+// `vp run check:changed` with no ref picks (scripts/check-changed.ts, comparisonBase). A review does not wait for main,
+// so the base is the commit's own; a pass against the commit itself (`vp run check:changed HEAD`) checked nothing.
+// Exit code 0: covered; 1: not covered; 2: it cannot tell, or the commit is on a remote's main already.
+function reviewCoverage(cwd, sha) {
+  const commit = gitUnlessAbsent(cwd, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    "--end-of-options",
+    `${sha}^{commit}`,
+  ]);
+  if (!commit) {
+    return { exitCode: 2, message: `check-changed-receipt: ${sha} names no commit in this clone.` };
+  }
+  const short = commit.slice(0, 12);
+  const tree = rerunAfterTimeout(() =>
+    git(cwd, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`]),
+  );
+  const bases = new Set();
+  for (const remote of rerunAfterTimeout(() => git(cwd, ["remote"]))
+    .split("\n")
+    .filter(Boolean)) {
+    const main = `refs/remotes/${remote}/main`;
+    if (!gitUnlessAbsent(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", main])) {
+      continue;
+    }
+    const base = gitUnlessAbsent(cwd, ["merge-base", commit, main]);
+    if (base === undefined) continue;
+    if (base === commit) {
+      return {
+        exitCode: 2,
+        message: `check-changed-receipt: ${short} is on ${remote}/main already, so it has nothing to review.`,
+      };
+    }
+    bases.add(base);
+  }
+  if (bases.size === 0) {
+    return {
+      exitCode: 2,
+      message: `check-changed-receipt: no remote's main shares history with ${short}, so its base is unknown. Run git fetch.`,
+    };
+  }
+  const passed = passedBases(cwd, tree);
+  const base = passed.find((candidate) => bases.has(candidate));
+  if (base) {
+    return {
+      exitCode: 0,
+      message: `\`vp run check:changed\` passed for ${short}'s tree against ${base.slice(0, 12)}.`,
+    };
+  }
+  const rerun = `Run \`vp run check:changed\` with no ref, with ${short} checked out and nothing else uncommitted or untracked.`;
+  const list = (commits) => [...commits].map((each) => each.slice(0, 12)).join(", ");
+  return {
+    exitCode: 1,
+    message:
+      passed.length === 0
+        ? `\`vp run check:changed\` has not passed for ${short}'s tree. ${rerun}`
+        : `\`vp run check:changed\` passed for ${short}'s tree only against ${list(passed)}, not against its merge-base ` +
+          `with a remote's main (${list(bases)}), so the commit's own changes went unchecked. ${rerun}`,
+  };
+}
+
 module.exports = {
   alternateObjectDirectory,
   recordPass,
   requirePass,
+  reviewCoverage,
   sweepStaleTempDirs,
   workingTree,
 };
 
 if (require.main === module) {
-  try {
-    const [command, localSha, remoteSha = "", ...rest] = process.argv.slice(2);
-    if (command !== "verify" || !localSha || rest.length > 0) {
-      throw new Error(
-        "Usage: node .github/scripts/check-changed-receipt.cjs verify <local-sha> [<remote-sha>]",
-      );
+  const [command, sha, ...rest] = process.argv.slice(2);
+  if (command === "verify" && sha && rest.length <= 1) {
+    try {
+      requirePass(process.cwd(), sha, rest[0] ?? "");
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
     }
-    requirePass(process.cwd(), localSha, remoteSha);
-  } catch (error) {
-    console.error(error.message);
-    process.exitCode = 1;
+  } else if (command === "covers" && sha && rest.length === 0) {
+    try {
+      const { exitCode, message } = reviewCoverage(process.cwd(), sha);
+      (exitCode === 0 ? console.log : console.error)(message);
+      process.exitCode = exitCode;
+    } catch (error) {
+      console.error(
+        `check-changed-receipt: cannot tell whether a pass covers ${sha}: ${error.message}`,
+      );
+      process.exitCode = 2;
+    }
+  } else {
+    console.error(
+      "Usage: node .github/scripts/check-changed-receipt.cjs verify <local-sha> [<remote-sha>] | covers <sha>",
+    );
+    process.exitCode = 2;
   }
 }

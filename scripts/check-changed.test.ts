@@ -77,7 +77,7 @@ import { localVitePlusCommand } from "./check-changed-command.ts";
 import { cachedTestTasks, changedTestRequestEnv, hostUncachedTests } from "./lib/cached-tests.ts";
 import { stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
-import { workingTree } from "../.github/scripts/check-changed-receipt.cjs";
+import { recordPass, workingTree } from "../.github/scripts/check-changed-receipt.cjs";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -3998,6 +3998,52 @@ it("compares against an explicit ref instead of the closest remote main", async 
   assert.strictEqual(result.ref, "origin/main");
 });
 
+// A review's admission asks the receipt CLI whether a pass covers the commit, and that CLI works out the
+// commit's base on its own, so it must accept the base a run with no ref picks, whichever remotes there are.
+it.each([{ origin: "A" }, { origin: "A", upstream: "B" }, { "team/upstream": "B" }] as const)(
+  "picks a base whose recorded pass the review admission's covers accepts, with remote mains %o",
+  async (remotes) => {
+    using project = fixture(remotes);
+    const { base } = await compare(project.root, Option.none());
+    const objects = NodePath.join(project.root, ".git", "check-changed-objects");
+    NodeFS.mkdirSync(objects);
+    recordPass(project.root, workingTree(project.root, objects), base);
+    const covers = NodeChildProcess.spawnSync(
+      process.execPath,
+      [
+        NodePath.join(import.meta.dirname, "../.github/scripts/check-changed-receipt.cjs"),
+        "covers",
+        "HEAD",
+      ],
+      { cwd: project.root, encoding: "utf8", env },
+    );
+    assert.deepStrictEqual(
+      { status: covers.status, stderr: covers.stderr },
+      { status: 0, stderr: "" },
+    );
+  },
+);
+
+it("records the pass of a run with no ref where the review admission's covers finds it", () => {
+  using project = launcherFixture();
+  project.git("remote", "add", "origin", NodePath.join(project.root, "missing"));
+  project.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  project.write(project.source, "export const value = 2;\n");
+  project.commit("change");
+  const run = project.run("", "", project.source, [], {}, project.root, null);
+  expect(run.status, run.stdout + run.stderr).toBe(0);
+  expect(run.stdout).toContain("push gate: recorded this pass for HEAD");
+  const covers = NodeChildProcess.spawnSync(
+    process.execPath,
+    [".github/scripts/check-changed-receipt.cjs", "covers", "HEAD"],
+    { cwd: project.root, encoding: "utf8", env },
+  );
+  expect({ status: covers.status, stderr: covers.stderr }).toStrictEqual({
+    status: 0,
+    stderr: "",
+  });
+});
+
 it("lists the ignored inputs that main's pathspecs list, without entering node_modules", async () => {
   using project = fixture({});
   const git = (...args: Array<string>) =>
@@ -4474,14 +4520,14 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       checkArgs: ReadonlyArray<string> = [],
       extraEnv?: Record<string, string>,
       checkout = root,
-      base = "HEAD",
+      base: string | null = "HEAD",
     ) {
       countCheckRun();
       return spawnCheckRun(
         process.execPath,
         [
           "scripts/check-changed.ts",
-          base,
+          ...(base === null ? [] : [base]),
           ...(checkArgs.includes("--concurrency") ? [] : ["--concurrency", "6"]),
           ...checkArgs,
         ],

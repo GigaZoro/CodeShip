@@ -1,6 +1,6 @@
 ---
 name: ship
-description: Finish a T3.CodeShip branch end to end without a PR. Commit the work, land it on main under the landing turn (`vp run check:changed` runs before the wait), confirm it landed, verify the requested delivery, then release its disposable worktree and retire its topic branch. Use for "commit, push, merge to main", "ship it", "land this", "merge and delete the branch", "finish this branch" or "/ship", and when a task in this repository is done (AGENTS.md, "Ship finished work"). Not for when the developer asked for a PR or review first, or asked only to commit.
+description: Finish a T3.CodeShip branch end to end without a PR. Commit the work, land it on main under the landing turn (`land` runs `vp run check:changed`; a commit sent to review runs it first), confirm it landed, verify the requested delivery, then release its disposable worktree and retire its topic branch. Use for "commit, push, merge to main", "ship it", "land this", "merge and delete the branch", "finish this branch" or "/ship", and when a task in this repository is done (AGENTS.md, "Ship finished work"). Not for when the developer asked for a PR or review first, or asked only to commit.
 ---
 
 # Ship
@@ -27,13 +27,14 @@ On a resumed handoff with a confirmed landing SHA, start at step 6. Use the reco
 ## 3. Pre-check
 
 - For code changes, run the harness's pre-commit step (such as `/simplify`) first when it has one. Skip it when only docs or tests changed.
-- Before you land, run `vp test run <files>` on the test files you touched and those beside the source files you changed, and `vp run typecheck` in each package you touched (`node --test <file>` for `.github/scripts/*.test.cjs`). When you added, removed or stopped using an export or a file, also run `vp run knip:check`: an unused export fails `land` otherwise. `land` is not the first test run: its `check:changed` takes a check slot every other lander waits for. Don't run `vp run check:changed` yourself first: `land` runs it and does not reuse yours.
+- Before you land, run `vp test run <files>` on the test files you touched and those beside the source files you changed, and `vp run typecheck` in each package you touched (`node --test <file>` for `.github/scripts/*.test.cjs`). When you added, removed or stopped using an export or a file, also run `vp run knip:check`: an unused export fails `land` otherwise. `land` is not the first test run: its `check:changed` takes a check slot every other lander waits for.
 - Fix what they find before you commit. The check that counts runs in step 5.
 
 ## 4. Commit
 
 - Conventional title in plain language (`fix(web): new threads no longer spike CPU`). In the body, give the problem in a sentence or two, then the fix.
 - End with the attribution trailer the harness gives. Pass the message through a heredoc.
+- Before any review round, run `vp run check:changed` on the committed head, so the review starts on a commit that passes; `node .github/scripts/check-changed-receipt.cjs covers <sha>` tells a review's admission whether a pass covers it. A ship with no review skips this: `land` runs its own and does not reuse yours.
 
 ## 5. Land
 
@@ -94,6 +95,6 @@ Grouped work, a Story with several Tasks, lands as one linear stack from one int
 
 - **One commit per Task.** Each Task's commit carries its own release note fragment and `AB#<id>` in its subject, so each Task's change and SHA stand alone.
 - **Children only commit.** A delegated child commits its Task on its own branch and never lands it. The integrator cherry-picks the children's commits in Predecessor order, so each builds on the Tasks it needs.
-- **Test between Tasks, check once.** After each cherry-pick, run the targeted tests for that Task (`vp test run <files>`). Run `vp run check:changed` and `land` (step 5) once, for the whole stack.
+- **Test between Tasks, check once.** After each cherry-pick, run the targeted tests for that Task (`vp test run <files>`). Run `vp run check:changed` on the stack's head before its review round, then `land` (step 5) once, for the whole stack.
 - **Drop a Task that fails twice.** When a Task's commit fails its tests or checks a second time, drop it from the stack (`git rebase --onto <commit>^ <commit>`), and drop the Tasks that name it as their Predecessor with it. Set each dropped Task back to New with the failure: `node ~/.agents/tools/long-term-fix.mjs set <id> New --comment "<failure>"`. Land the rest.
 - **Close each Task with its landed SHA.** Once the stack is on main, close each landed Task with the SHA of its own commit there: `node ~/.agents/tools/long-term-fix.mjs set <id> Closed --comment "<sha on main> <checks>"`.

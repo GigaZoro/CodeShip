@@ -146,6 +146,13 @@ hooks itself because `core.hooksPath` is `.vite-hooks`: `machine-config.json` de
 install still runs the push gate. Nothing runs `vp config`: it would point `core.hooksPath` at its
 generated `.vite-hooks/_` shims, which exist only after an install.
 
+Run `vp run check:changed` on the committed head before any review round, so a review starts on a
+commit that can land. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
+a pass covers a commit for review: it exits 0 when one does, 1 when none does, and 2 when it cannot
+tell or the commit is on a remote's `main` already. A review does not wait for `main`, so the pass
+it accepts compared the commit's tree with its merge-base with a remote's `main`, the base a run with
+no ref picks.
+
 Use `*.browser.test.{ts,tsx}` for tests in `apps/web` and `apps/server` that need bundled Chromium.
 Web tests run inside Chromium with the React Compiler on. Server browser tests run in Node and
 launch Chromium through Playwright Core. `vp run check:changed` installs the Chromium build for
@@ -240,7 +247,7 @@ Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a t
 A landing notes each `check:changed` it passes by tree and base in `t3-landing/passed/` in the clone's common Git folder,
 and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:
 a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
-Only a landing's own passes count, since they read a private checkout; a `vp run check:changed` in a worktree is not reused, so don't run one just before `land`.
+Only a landing's own passes count, since they read a private checkout; a `vp run check:changed` in a worktree is not reused, so a ship with no review skips one just before `land`.
 When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check,
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;
 the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority,
