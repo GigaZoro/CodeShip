@@ -284,6 +284,31 @@ describe("parseLinuxMeminfo", () => {
 });
 
 describe("makeDiskSpaceReader", () => {
+  it.effect("bounds stalled native probes across paths and readers until they really finish", () =>
+    Effect.gen(function* () {
+      const stalled = Promise.withResolvers<{ blocks: number; bsize: number; bavail: number }>();
+      const calls: string[] = [];
+      const statfs = (path: string) => {
+        calls.push(path);
+        return stalled.promise;
+      };
+      const first = HostResources.makeDiskSpaceReader(statfs);
+      const other = HostResources.makeDiskSpaceReader(statfs);
+      const attempts = yield* Effect.all([first("/one"), other("/two"), first("/three")], {
+        concurrency: "unbounded",
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(yield* Fiber.join(attempts), [null, null, null]);
+      const later = yield* other("/four").pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.isNull(yield* Fiber.join(later));
+      assert.lengthOf(calls, 2);
+      stalled.resolve({ blocks: 2, bsize: 1024, bavail: 1 });
+      assert.equal((yield* first("/healthy"))?.availableBytes, 1024);
+      assert.lengthOf(calls, 3);
+    }),
+  );
+
   it.effect("gives up on a stalled drive and reuses the stuck probe", () =>
     Effect.gen(function* () {
       let calls = 0;

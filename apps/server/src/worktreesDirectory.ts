@@ -28,6 +28,30 @@ export function isFilesystemRoot(directory: string, path: Path.Path): boolean {
   return path.dirname(directory) === directory;
 }
 
+export const makeGitDirectories = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  /** Where a folder's `.git` file points, or null when `.git` is a directory or absent. */
+  const gitDirPointer = Effect.fnUntraced(function* (folder: string) {
+    const pointer = yield* fileSystem
+      .readFileString(path.join(folder, ".git"))
+      .pipe(Effect.orElseSucceed(() => ""));
+    const gitDir = /^gitdir:\s*(.+?)\s*$/m.exec(pointer)?.[1];
+    return gitDir === undefined ? null : path.resolve(folder, gitDir);
+  });
+  // A repository that is itself a linked worktree registers worktrees under the Git dir it shares.
+  const commonGitDir = Effect.fnUntraced(function* (repositoryPath: string) {
+    const gitDir = yield* gitDirPointer(repositoryPath);
+    if (gitDir === null) return path.join(repositoryPath, ".git");
+    const common = (yield* fileSystem
+      .readFileString(path.join(gitDir, "commondir"))
+      .pipe(Effect.orElseSucceed(() => ""))).trim();
+    return common === "" ? gitDir : path.resolve(gitDir, common);
+  });
+
+  return { gitDirPointer, commonGitDir };
+});
+
 export const makeWorktreesDirectoryReader = Effect.gen(function* () {
   const { worktreesDir } = yield* ServerConfig.ServerConfig;
   const settings = yield* ServerSettings.ServerSettingsService;

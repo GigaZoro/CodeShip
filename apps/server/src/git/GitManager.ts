@@ -4223,6 +4223,7 @@ export const make = Effect.gen(function* () {
           .pipe(Effect.map((result) => result.onTarget));
       });
 
+      const creationSettings = yield* readWorktreeCreationSettings;
       const createPullRequestWorktree = Effect.fn("createPullRequestWorktree")(function* (
         onWorktreeClaimed?: (path: string) => Effect.Effect<void>,
       ) {
@@ -4234,7 +4235,7 @@ export const make = Effect.gen(function* () {
           },
           {
             ...(onWorktreeClaimed ? { progress: { onWorktreeClaimed } } : {}),
-            ...(yield* readWorktreeCreationSettings),
+            ...creationSettings,
             submodules: yield* projectSettingsFor(input).pipe(
               Effect.map(({ settings }) => settings.worktreeSubmodules),
               Effect.orElseSucceed(() => null),
@@ -4295,6 +4296,7 @@ export const make = Effect.gen(function* () {
         };
       }
 
+      yield* gitCore.checkManagedWorktreeSpace(input.cwd, creationSettings.worktreesDirectory);
       yield* materializePullRequestHeadBranch(
         input.cwd,
         pullRequestWithRemoteInfo,

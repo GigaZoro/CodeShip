@@ -9,6 +9,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -154,36 +155,54 @@ export const WorkspaceStatFs = Context.Reference<StatFs>("t3/resourceTelemetry/W
   defaultValue: () => NodeFSP.statfs,
 });
 
-/** Free space on the nearest existing directory's drive, or null if unavailable within a second. */
-export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
-  // A hung network mount parks a libuv thread per call; reuse the stuck probe instead of stacking more.
+// A timeout cannot stop statfs. Keep two of libuv's default four workers available even
+// when different worktrees on a network drive all stall. Only a native completion frees a slot.
+function makeProbePool(statfs: StatFs) {
   const inFlight = new Map<string, ReturnType<StatFs>>();
-  const probe = (path: string, dirname?: Path.Path["dirname"]): ReturnType<StatFs> => {
-    const pending = inFlight.get(path);
-    if (pending) return pending;
-    const read = statfs(path)
-      .finally(() => inFlight.delete(path))
-      .catch((cause: unknown) => {
-        const parent = dirname?.(path);
-        if (
-          parent !== undefined &&
-          parent !== path &&
-          cause instanceof Error &&
-          "code" in cause &&
-          cause.code === "ENOENT"
-        ) {
-          return probe(parent, dirname);
-        }
-        throw cause;
-      });
-    inFlight.set(path, read);
-    return read;
-  };
-  return (path: string, dirname?: Path.Path["dirname"]) =>
+  const available = Latch.makeUnsafe(true);
+  const probe = (path: string): Effect.Effect<Awaited<ReturnType<StatFs>>, DiskSpaceCheckError> =>
     Effect.tryPromise({
-      try: () => probe(path, dirname),
+      try: (): Promise<Awaited<ReturnType<StatFs>> | null> => {
+        const pending = inFlight.get(path);
+        if (pending) return pending;
+        if (inFlight.size >= 2) return Promise.resolve(null);
+        const read = statfs(path).finally(() => {
+          inFlight.delete(path);
+          available.openUnsafe();
+        });
+        inFlight.set(path, read);
+        if (inFlight.size >= 2) available.closeUnsafe();
+        return read;
+      },
       catch: (cause) => new DiskSpaceCheckError({ path, cause }),
     }).pipe(
+      Effect.filterOrElse(
+        (stats) => stats !== null,
+        () => Effect.andThen(available.await, probe(path)),
+      ),
+    );
+  return probe;
+}
+
+const diskProbes = new WeakMap<StatFs, ReturnType<typeof makeProbePool>>();
+
+/** Free space on the nearest existing directory's drive, or null if unavailable within a second. */
+export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
+  const probe = diskProbes.get(statfs) ?? makeProbePool(statfs);
+  diskProbes.set(statfs, probe);
+  const read = (path: string, dirname?: Path.Path["dirname"]): ReturnType<typeof probe> =>
+    probe(path).pipe(
+      Effect.catch((error) => {
+        const cause = error.cause;
+        if (dirname && cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
+          const parent = dirname(path);
+          if (parent !== path) return read(parent, dirname);
+        }
+        return Effect.fail(error);
+      }),
+    );
+  return (path: string, dirname?: Path.Path["dirname"]) =>
+    read(path, dirname).pipe(
       Effect.timeout("1 second"),
       Effect.map((stats) => spaceUsage(stats.blocks * stats.bsize, stats.bavail * stats.bsize)),
       Effect.catch((cause) =>
@@ -209,18 +228,21 @@ export const makeWorkspaceDiskCheck = Effect.gen(function* () {
   const path = yield* Path.Path;
   const readDisk = makeDiskSpaceReader(yield* WorkspaceStatFs);
   return Effect.fn("HostResources.checkWorkspaceDisk")(function* (
-    repository: string,
+    repository: string | ReadonlyArray<string>,
     worktree?: string,
   ): Effect.fn.Return<DiskShortage | null> {
-    const [source, destination] = yield* Effect.all(
+    const roots = typeof repository === "string" ? [repository] : new Set(repository);
+    const [sources, destination] = yield* Effect.all(
       [
-        readDisk(repository),
+        Effect.forEach(roots, (root) => readDisk(root, path.dirname), { concurrency: 2 }),
         worktree === undefined ? Effect.succeed(null) : readDisk(worktree, path.dirname),
       ],
       { concurrency: "unbounded" },
     );
-    if (source && source.availableBytes < MIN_WORKSPACE_FREE_BYTES) {
-      return { volume: "repository", freeBytes: source.availableBytes };
+    for (const source of sources) {
+      if (source && source.availableBytes < MIN_WORKSPACE_FREE_BYTES) {
+        return { volume: "repository", freeBytes: source.availableBytes };
+      }
     }
     if (destination && destination.availableBytes < MIN_WORKSPACE_FREE_BYTES) {
       return { volume: "worktree", freeBytes: destination.availableBytes };

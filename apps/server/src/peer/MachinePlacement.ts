@@ -390,18 +390,13 @@ export function makeSlotRepositoryResolver(
   /** The keys a thread is counted under before any wake moves it. */
   const heldKeysOf = (thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">) =>
     keysOfCheckouts(thread.projectId, heldCheckoutsOf(thread));
-  /** The repositories `keysOf` names, kept apart so each is checked against its own cap. */
-  const repositoriesOf = Effect.fnUntraced(function* (
-    thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">,
-  ) {
-    const byKeys = new Map<string, SlotRepository>();
-    for (const checkout of checkoutsOf(thread)) {
-      const repository = yield* ofCheckout(thread.projectId, checkout);
-      const keys = keysOfRepository(repository).join("\n");
-      if (keys !== "" && !byKeys.has(keys)) byKeys.set(keys, repository);
-    }
-    return [...byKeys.values()];
-  });
+  // Keep each physical checkout, even when it shares capacity keys or has no remote.
+  const repositoriesOf = (thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">) =>
+    Effect.forEach(checkoutsOf(thread), (checkout) =>
+      ofCheckout(thread.projectId, checkout).pipe(
+        Effect.map((repo) => ({ ...repo, workspaceRoot: checkout ?? repo.workspaceRoot })),
+      ),
+    );
   /**
    * The keys a root chat stays counted under until its turn ends whatever its commands do: its
    * turn's commands' checkouts, or its root while its turn has none.

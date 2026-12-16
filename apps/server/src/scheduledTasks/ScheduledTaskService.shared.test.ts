@@ -2330,6 +2330,59 @@ it.effect(
     }).pipe(Effect.provide(OUT_OF_USAGE)),
 );
 
+it.effect(
+  "hands a claimed occurrence to the next machine if disk space runs out during its check",
+  () =>
+    Effect.gen(function* () {
+      const checks = yield* Ref.make(0);
+      yield* runScenario(
+        [HERE_ENVIRONMENT_ID, OTHER],
+        NO_RUN_THERE,
+        (scenario) =>
+          Effect.gen(function* () {
+            yield* scenario.tick(NOW + MINUTE_MS + 15_000);
+            yield* scenario.settled;
+            expect(yield* Ref.get(checks)).toBe(1);
+            expect(yield* Queue.size(scenario.launches)).toBe(0);
+            const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+            expect(runs[0]).toMatchObject({ skipReason: "disk_full", check: { outcome: "run" } });
+            const occurrence = iso(NOW + MINUTE_MS);
+            expect(yield* claimsOf(scenario.sql)).toEqual([
+              { occurrence_at: occurrence, holder_environment_id: HERE_ENVIRONMENT_ID },
+            ]);
+            expect(
+              yield* scenario.service.claimOccurrence({
+                taskId: SHARED_TASK_ID,
+                occurrence,
+                holder: OTHER as never,
+                replaces: HERE_ENVIRONMENT_ID,
+                by: OTHER as never,
+              }),
+            ).toBe(OTHER);
+          }),
+        { type: "interval", everyMs: MINUTE_MS },
+        checks,
+        undefined,
+        undefined,
+        RepoConcurrencyAdmission.layerTest(() =>
+          Ref.get(checks).pipe(
+            Effect.map((count) => ({
+              allowed: count === 0,
+              activeCount: 0,
+              requestedCount: 1,
+              limit: 4,
+              repoKey: "github.com/pingdotgg/t3code",
+              breakdown: [],
+              ...(count === 0
+                ? {}
+                : { diskShortage: { volume: "worktree" as const, freeBytes: 0 } }),
+            })),
+          ),
+        ),
+      );
+    }),
+);
+
 // Only a skip after the claim gives it up: a run claimed after an earlier skip may be starting.
 it.effect("a skip recorded before this machine claimed the occurrence keeps its claim", () =>
   runScenario([HERE_ENVIRONMENT_ID, OTHER], NO_RUN_THERE, (scenario) =>

@@ -947,7 +947,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
 
         assert.equal(yield* Ref.get(spawned), 1);
         assert.deepInclude(error, { reason: "disk_full", exitCode: 128 });
-        assert.match(error.message, /volume.*out of space/i);
+        assert.match(error.message, /worktree volume.*out of space/i);
         assert.equal(
           gitErrorLines(`error: unable to write file private-name: ${reason}`),
           "error: No space left on device",
@@ -955,6 +955,27 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         assert.notInclude(error.message, "message withheld");
         assert.notInclude(yield* encodeGitCommandError(error), "private-name");
         assert.notInclude(yield* git(cwd, ["branch", "--list"]), "feature/full");
+      }),
+  );
+
+  it.effect(
+    "keeps a late disk error after worktree stderr truncation without quoting filenames",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const { driver } = yield* raceOnce(
+          (args) => isWorktreeAdd(args) && !args.includes("-h"),
+          "x".repeat(1_000_100) +
+            "\nfatal: cannot lock ref 'refs/heads/private-name': No space left on device\n",
+        );
+        const error = yield* driver
+          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/late" })
+          .pipe(Effect.flip);
+        assert.equal(error.reason, "disk_full");
+        assert.match(error.message, /repository volume.*out of space/i);
+        assert.notInclude(error.message, "message withheld");
+        assert.notInclude(yield* encodeGitCommandError(error), "private-name");
       }),
   );
 

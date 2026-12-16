@@ -630,7 +630,7 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
 
 // Reasons the user can act on get a sentence in place of the generic detail.
 const GIT_FAILURE_REASON_DETAILS: Partial<Record<GitCommandFailureReason, string>> = {
-  disk_full: "The volume Git is writing to is out of space. Free up space and retry.",
+  disk_full: "The repository or worktree volume is out of space. Free up space and retry.",
   push_rejected_by_remote:
     "The remote rejected the push. Push this branch from a terminal to see the server's message.",
   push_rejected_non_fast_forward:
@@ -935,9 +935,9 @@ export function gitFailureFacts(
     readonly stdout: string;
     readonly stderr: string;
   },
-  options: { readonly quoteGitLines?: boolean | undefined } = {},
+  options: { readonly quoteGitLines?: boolean | undefined; readonly diskFull?: boolean } = {},
 ) {
-  const reason = classifyGitFailure(result.stderr);
+  const reason = options.diskFull ? "disk_full" : classifyGitFailure(result.stderr);
   const lines = reason === null && options.quoteGitLines ? gitErrorLines(result.stderr) : "";
   const diagnostics = [
     result.exitCode === null ? "" : `Exit code ${result.exitCode}.`,
@@ -2062,13 +2062,40 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     execute,
   });
 
-  const executeGit = (
+  const executeGit = Effect.fnUntraced(function* (
     operation: string,
     cwd: string,
     args: readonly string[],
     options: ExecuteGitOptions = {},
-  ): Effect.Effect<GitVcsDriver.ExecuteGitResult, GitCommandError> =>
-    execute({
+  ): Effect.fn.Return<GitVcsDriver.ExecuteGitResult, GitCommandError> {
+    // Checkout filters can fill the stderr buffer before Git reports the failing write.
+    let fullVolume: "repository" | "worktree" | "unknown" | undefined;
+    const progress = options.keepLineCallbacksAfterTruncation
+      ? {
+          ...options.progress,
+          onStderrLine: (line: string) => {
+            if (GIT_OWN_DIAGNOSTIC_LINE.test(line) && GIT_DISK_FULL.test(line)) {
+              if (
+                /^(?:error|fatal): (?:unable to (?:write file|create (?:file|symlink))|cannot create directory at) /i.test(
+                  line,
+                )
+              ) {
+                fullVolume = "worktree";
+              } else if (
+                /^(?:error|fatal): (?:cannot lock ref|failed to write ref|(?:unable to|could not) (?:write|create) .*\b(?:index|object)\b)/i.test(
+                  line,
+                )
+              ) {
+                fullVolume = "repository";
+              } else {
+                fullVolume ??= "unknown";
+              }
+            }
+            return options.progress?.onStderrLine?.(line) ?? Effect.void;
+          },
+        }
+      : options.progress;
+    const result = yield* execute({
       operation,
       cwd,
       args,
@@ -2083,24 +2110,24 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...(options.keepLineCallbacksAfterTruncation
         ? { keepLineCallbacksAfterTruncation: true }
         : {}),
-      ...(options.progress ? { progress: options.progress } : {}),
+      ...(progress ? { progress } : {}),
       ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
       ...(options.pushes ? { pushes: true } : {}),
-    }).pipe(
-      Effect.flatMap((result) => {
-        if (options.allowNonZeroExit || result.exitCode === 0) {
-          return Effect.succeed(result);
-        }
-        const facts = gitFailureFacts(result, { quoteGitLines: options.quoteGitLines });
-        return Effect.fail(
-          new GitCommandError({
-            ...gitCommandContext({ operation, cwd, args }),
-            ...facts,
-            detail: gitFailureDetail(facts.reason ?? null, options.fallbackErrorDetail),
-          }),
-        );
-      }),
-    );
+    });
+    if (options.allowNonZeroExit || result.exitCode === 0) return result;
+    const facts = gitFailureFacts(result, {
+      quoteGitLines: options.quoteGitLines,
+      diskFull: fullVolume !== undefined,
+    });
+    return yield* new GitCommandError({
+      ...gitCommandContext({ operation, cwd, args }),
+      ...facts,
+      detail:
+        fullVolume && fullVolume !== "unknown"
+          ? `The ${fullVolume} volume is out of space. Free up space and retry.`
+          : gitFailureDetail(facts.reason ?? null, options.fallbackErrorDetail),
+    });
+  });
 
   const unexpectedExit = (
     operation: string,
@@ -7756,6 +7783,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
 
+  const managedWorktreeParent = Effect.fnUntraced(function* (cwd: string, setting: string) {
+    const repoName = path.basename(path.resolve(cwd));
+    const parentDir = resolveWorktreesDirectory(
+      setting,
+      worktreesDir,
+      path,
+      yield* HostProcess.HomeDirectory,
+    );
+    if (parentDir === null) {
+      return yield* new GitCommandError({
+        operation: "GitVcsDriver.createWorktree",
+        command: "git worktree add",
+        cwd: cwd,
+        detail: `The worktree location "${setting}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
+      });
+    }
+    return path.join(parentDir, repoName);
+  });
+
   const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
     "createWorktree",
   )(function* (input, options) {
@@ -7770,21 +7816,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }
     const targetBranch = input.newRefName ?? input.refName;
-    const repoName = path.basename(path.resolve(input.cwd));
-    const parentDir = resolveWorktreesDirectory(
-      options?.worktreesDirectory ?? "",
-      worktreesDir,
-      path,
-      yield* HostProcess.HomeDirectory,
-    );
-    if (parentDir === null) {
-      return yield* new GitCommandError({
-        operation: "GitVcsDriver.createWorktree",
-        command: "git worktree add",
-        cwd: input.cwd,
-        detail: `The worktree location "${options?.worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
-      });
-    }
+    const parentDir = yield* managedWorktreeParent(input.cwd, options?.worktreesDirectory ?? "");
     const commonDir = yield* readGitCommonDir(input.cwd);
     const identity = `${commonDir}\0${targetBranch}`;
     const hash = yield* digest.digest(Digest.sha256, new TextEncoder().encode(identity));
@@ -7799,7 +7831,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const suffix = number === 1 ? "" : `-${number}`;
       const leaf =
         directoryName.slice(0, 40 - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix;
-      const candidate = path.join(parentDir, repoName, leaf);
+      const candidate = path.join(parentDir, leaf);
       const reserved = Option.isSome(ownershipStore)
         ? ownershipStore.value.isReserved(candidate)
         : typeof dbPath === "string"
@@ -9077,6 +9109,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     readBranchBaseRef,
     resolveBranchName,
     listRefs,
+    checkManagedWorktreeSpace: Effect.fn("GitVcsDriver.checkManagedWorktreeSpace")(
+      function* (cwd, setting) {
+        const parent = yield* managedWorktreeParent(cwd, setting);
+        yield* checkWorktreeSpace(cwd, yield* readGitCommonDir(cwd), parent);
+      },
+    ),
     createWorktree,
     clearWorktreeCheckoutCache: checkoutCache?.clear ?? Effect.void,
     fetchRefIntoBranch: Effect.fnUntraced(function* (input) {

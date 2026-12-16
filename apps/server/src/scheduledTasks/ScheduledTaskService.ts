@@ -5274,7 +5274,7 @@ export const layer = Layer.effect(
                     r.skip_reason IN ('unconfirmed', 'ran_elsewhere', 'other_version')
                     -- A check that found work runs before these gates, so they can skip a held occurrence.
                     OR (
-                      r.skip_reason IN ('memory', 'usage_limited', 'auto_route_unavailable')
+                      r.skip_reason IN ('memory', 'disk_full', 'usage_limited', 'auto_route_unavailable')
                       AND r.started_at >= (
                         SELECT c.claimed_at FROM scheduled_task_occurrence_claims c
                         WHERE c.task_id = r.task_id AND c.occurrence_at = ${occurrence}

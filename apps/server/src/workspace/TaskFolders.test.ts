@@ -513,6 +513,48 @@ it.live("treats a project folder inside a larger repository as plain", () =>
   ),
 );
 
+it.live("refuses a layout command before it can create a branch in a full linked repository", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const shop = path.join(tmp, "shop");
+      const source = yield* repository("separate");
+      const api = path.join(shop, "api");
+      yield* run(source, "worktree", "add", "-b", "api", api);
+      yield* fileSystem.writeFileString(
+        path.join(shop, "t3.json"),
+        JSON.stringify({
+          worktreeLayout: {
+            create: yield* layoutScript(
+              tmp,
+              "create",
+              `
+fs.writeFileSync(path.join(project, "started"), "");
+git("-C", path.join(project, "api"), "worktree", "add", "-q", "-b", branch, path.join(checkout, "api"), base);
+`,
+            ),
+          },
+        }),
+      );
+      state.workspaceRoot = shop;
+      state.trackedFolders = tracked(api);
+      yield* approveLayoutCommands;
+      const result = yield* create("feature", undefined, "main").pipe(Effect.result);
+      assert.isFalse(yield* fileSystem.exists(path.join(shop, "started")));
+      assert.equal(yield* run(source, "branch", "--list", "feature"), "");
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => ({
+      blocks: 2 ** 22,
+      bsize: 1024,
+      bavail: /separate[\\/]\.git$/.test(target) ? 0 : 2 ** 21,
+    })),
+  ),
+);
+
 it.live("adopts the checkouts a project's own layout command makes, and runs its teardown", () =>
   withState((state) =>
     Effect.gen(function* () {
@@ -1356,6 +1398,44 @@ fs.writeFileSync(${JSON.stringify(path.join(tmp, remove))}, "");
       .pipe(Effect.map(({ commands }) => commands.map((command) => command.approved))),
   );
   return { fileSystem, path, tmp, run, project, ran, writeLayout, createFor, approved };
+});
+
+it.live("refuses a layout command before restoring a missing worktree on a full disk", () => {
+  let free = 2 ** 21;
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { project, run, ran, writeLayout, createFor } = yield* layoutProject;
+      state.workspaceRoot = project;
+      yield* writeLayout("original", "remove");
+      yield* approveLayoutCommands;
+      const created = yield* createFor("restore");
+      const folders = yield* TaskFolders.TaskFolders;
+      const taskFolder = (yield* folders.find(created!.worktree.path))!;
+      yield* removeFixtureDirectory(created!.worktree.path);
+      yield* run(project, "worktree", "prune");
+      yield* writeLayout("rebuild", "remove");
+      yield* approveLayoutCommands;
+      free = 0;
+      const result = yield* folders
+        .restore({
+          taskFolder,
+          branch: "restore",
+          projectCommands: "permitted",
+          recreate: () => Effect.die("unexpected plain checkout"),
+        })
+        .pipe(Effect.result);
+      assert.isFalse(yield* ran("rebuild"));
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async () => ({
+      blocks: 2 ** 22,
+      bsize: 1024,
+      bavail: free,
+    })),
+  );
 });
 
 it.live("runs a project's layout command only once its exact text is approved", () =>

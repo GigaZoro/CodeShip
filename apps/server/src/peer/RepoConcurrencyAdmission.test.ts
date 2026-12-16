@@ -1101,6 +1101,38 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
+  it.effect.each(["local-only", "linked worktree"])(
+    "checks the Git metadata volume independently of remote identity for a %s repository",
+    (kind) =>
+      Effect.gen(function* () {
+        const input = {
+          projectId: kind === "local-only" ? NONGIT_PROJECT_ID : TARGET_PROJECT_ID,
+          createsWorktree: true,
+        };
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const refusal = yield* admission.check(input);
+        assert.deepEqual(refusal.diskShortage, { volume: "repository", freeBytes: 42 });
+        const held = yield* admission.withReservation(input, () => Effect.die("started"));
+        assert.isFalse(held.admitted);
+        assert.deepEqual(held.decision.diskShortage, refusal.diskShortage);
+      }).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            options: {
+              commonGitDir: (root: string) =>
+                Effect.succeed(kind === "local-only" ? root + "/.git" : "/other/main/.git"),
+              worktreesDirectory: Effect.succeed("/checkout"),
+            },
+            statfs: async (target) => ({
+              blocks: 2 * GIB,
+              bsize: 1,
+              bavail: target.endsWith("/.git") ? 42 : GIB,
+            }),
+          }),
+        ),
+      ),
+  );
+
   it.effect.each(["healthy", "unreadable"])(
     "checks a separate volume only for a new worktree when the repository drive is %s",
     (repository) =>

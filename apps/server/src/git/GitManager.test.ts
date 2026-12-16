@@ -72,6 +72,7 @@ import type {
 } from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as ServerConfig from "../config.ts";
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -7545,7 +7546,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const localBranches = (yield* runGit(repoDir, ["branch", "--list"])).stdout;
       expect(localBranches).not.toContain("feature/no-pull-ref");
 
-      const { manager } = yield* makeManager({
+      const scenario = {
         providerScenario: {
           pullRequest: {
             number: 78,
@@ -7557,8 +7558,26 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
             isCrossRepository: false,
           },
         },
-      });
-
+      } as const;
+      const destination = yield* makeTempDir("pr-destination-");
+      const { manager: full } = yield* makeManager({
+        ...scenario,
+        serverSettings: { worktreesDirectory: destination },
+      }).pipe(
+        Effect.provideService(WorkspaceStatFs, async (target) => ({
+          blocks: 2 ** 22,
+          bsize: 1024,
+          bavail: target.startsWith(destination) ? 0 : 2 ** 21,
+        })),
+      );
+      const refused = yield* preparePullRequestThread(full, {
+        cwd: repoDir,
+        reference: "78",
+        mode: "worktree",
+      }).pipe(Effect.flip);
+      expect((yield* runGit(repoDir, ["branch", "--list", "feature/no-pull-ref"])).stdout).toBe("");
+      expect(refused).toMatchObject({ reason: "disk_full", freeBytes: 0 });
+      const { manager } = yield* makeManager(scenario);
       const result = yield* preparePullRequestThread(manager, {
         cwd: repoDir,
         reference: "78",

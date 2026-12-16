@@ -41,7 +41,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
-import { makeWorktreesDirectoryReader } from "../worktreesDirectory.ts";
+import { makeGitDirectories, makeWorktreesDirectoryReader } from "../worktreesDirectory.ts";
 import { implementationGateFailure } from "./ImplementationGates.ts";
 import { makeMainBranchHealth } from "./MainBranchHealth.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
@@ -218,6 +218,7 @@ export interface RepoConcurrencyAdmissionOptions {
   readonly limit?: number;
   readonly probeTimeout?: Duration.Input;
   readonly worktreesDirectory?: Effect.Effect<string | null>;
+  readonly commonGitDir?: (root: string) => Effect.Effect<string>;
 }
 
 /** What a peer published for this repository, by its first matching key. */
@@ -1017,7 +1018,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 
   const resolveTarget = Effect.fn("RepoConcurrencyAdmission.resolveTarget")(function* (
     input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
-  ): Effect.fn.Return<ReadonlyArray<AdmissionTarget>> {
+  ): Effect.fn.Return<ReadonlyArray<MachinePlacement.SlotRepository>> {
     const woken =
       input.wakeThreadId === undefined || Option.isNone(projections)
         ? null
@@ -1039,16 +1040,70 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         turnCommands,
         wake: { threadId: woken.id },
       });
-      return (yield* repositories.repositoriesOf(woken)).flatMap(({ identity, workspaceRoot }) =>
-        identity === null ? [] : [{ keys: repositoryKeysOf(identity), workspaceRoot }],
-      );
+      return yield* repositories.repositoriesOf(woken);
     }
-    const { identity, workspaceRoot } = yield* MachinePlacement.resolveSlotRepository(
+    const checkout = woken?.worktreePath ?? input.checkoutPath;
+    const repo = yield* MachinePlacement.resolveSlotRepository(
       slotRepositoryDeps,
       input.projectId,
-      woken?.worktreePath ?? input.checkoutPath,
+      checkout,
     );
-    return identity === null ? [] : [{ keys: repositoryKeysOf(identity), workspaceRoot }];
+    return [{ ...repo, workspaceRoot: checkout ?? repo.workspaceRoot }];
+  });
+
+  const capacityTargets = (repositories: ReadonlyArray<MachinePlacement.SlotRepository>) => {
+    const targets = new Map<string, AdmissionTarget>();
+    for (const { identity, workspaceRoot } of repositories) {
+      if (identity === null) continue;
+      const keys = repositoryKeysOf(identity);
+      const key = keys.join("\n");
+      if (key !== "" && !targets.has(key)) targets.set(key, { keys, workspaceRoot });
+    }
+    return [...targets.values()];
+  };
+
+  const checkDisks = Effect.fn("RepoConcurrencyAdmission.checkDisks")(function* (
+    input: RepoConcurrencyCheckInput,
+    requestedCount: number,
+  ) {
+    const repositories = yield* resolveTarget(input);
+    const targets = capacityTargets(repositories);
+    const startedAtNanos = yield* Clock.monotonicTimeNanos;
+    const roots = repositories.map(({ workspaceRoot }) => workspaceRoot).filter(Boolean);
+    const metadata = options.commonGitDir
+      ? yield* Effect.forEach(roots, options.commonGitDir, { concurrency: 2 })
+      : [];
+    const destination =
+      input.createsWorktree && options.worktreesDirectory
+        ? yield* options.worktreesDirectory
+        : null;
+    const diskShortage = yield* checkWorkspaceDisk(
+      [...roots, ...metadata],
+      destination ?? undefined,
+    );
+    if (!diskShortage) return { targets };
+    const keys = targets[0]?.keys ?? [];
+    yield* journal.record({
+      mode: enforce ? "enforce" : "shadow",
+      repoKey: keys[0],
+      wakeThreadId: input.wakeThreadId,
+      purpose: input.scheduledPurpose,
+      gateFailure: "disk_full",
+      ...diskShortage,
+      requested: requestedCount,
+      wouldAdmit: false,
+      evaluationMs: Number((yield* Clock.monotonicTimeNanos) - startedAtNanos) / 1e6,
+    });
+    const refusal: RepoConcurrencyDecision = {
+      allowed: false,
+      activeCount: 0,
+      requestedCount,
+      limit: yield* capFor(keys),
+      repoKey: keys[0] ?? null,
+      breakdown: [],
+      diskShortage,
+    };
+    return { targets, refusal };
   });
 
   const probePeer = (
@@ -1226,7 +1281,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     input: Pick<
       RepoConcurrencyCheckInput,
       | "scheduledPurpose"
-      | "createsWorktree"
       | "senderThreadIds"
       | "linkedSenderDrains"
       | "slotHolderOnly"
@@ -1238,36 +1292,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const { scheduledPurpose, senderThreadIds } = input;
     const linkedSenderDrains = input.linkedSenderDrains === true;
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
-    if (workspaceRoot !== "") {
-      const destination =
-        input.createsWorktree && options.worktreesDirectory
-          ? yield* options.worktreesDirectory
-          : null;
-      const diskShortage = yield* checkWorkspaceDisk(workspaceRoot, destination ?? undefined);
-      if (diskShortage) {
-        yield* journal.record({
-          mode: enforce ? "enforce" : "shadow",
-          repoKey: targetKeys[0],
-          wakeThreadId: wake?.threadId,
-          purpose: scheduledPurpose,
-          gateFailure: "disk_full",
-          ...diskShortage,
-          requested: requestedCount,
-          wouldAdmit: false,
-          evaluationMs: Number((yield* Clock.monotonicTimeNanos) - startedAtNanos) / 1e6,
-        });
-        const decision: RepoConcurrencyDecision = {
-          allowed: false,
-          activeCount: 0,
-          requestedCount,
-          limit: yield* capFor(targetKeys),
-          repoKey: targetKeys[0] ?? null,
-          breakdown: [],
-          diskShortage,
-        };
-        return { decision, seats: 0, slots: 0, viaUnit: false, seat: undefined };
-      }
-    }
     const inFlight = inFlightForKeys(targetKeys);
     const pendingSeats = machineReservations;
     const inThisRepository = (keys: Iterable<string>) =>
@@ -1855,7 +1879,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       yield* journalStart(input, requestedCount, "exempt");
       return exemptDecision(requestedCount);
     }
-    const targets = yield* resolveTarget(input);
+    const { targets, refusal } = yield* checkDisks(input, requestedCount);
+    if (refusal) return refusal;
     if (targets.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
       yield* journalStart(input, requestedCount, "no_repository");
       return {
@@ -1884,7 +1909,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       yield* journalStart(input, requestedCount, "exempt");
       return yield* withExemptSeats(requestedCount, use);
     }
-    const targets = yield* resolveTarget(input);
+    const { targets, refusal } = yield* checkDisks(input, requestedCount);
+    if (refusal) return { admitted: false, decision: refusal };
     const targetKeys = [...new Set(targets.flatMap((target) => target.keys))];
     const unitHead = yield* unitHeadOf(input, requestedCount, targets);
     if (targets.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
@@ -1983,7 +2009,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const repositoryOf = Effect.fn("RepoConcurrencyAdmission.repositoryOf")(function* (
     input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
   ) {
-    const keys = (yield* resolveTarget(input)).flatMap((target) => target.keys);
+    const keys = capacityTargets(yield* resolveTarget(input)).flatMap((target) => target.keys);
     return keys.length === 0 ? projectRepositoryKey(input.projectId) : keys.join("\n");
   });
 
@@ -2043,9 +2069,10 @@ export const layerLive = (options?: RepoConcurrencyAdmissionOptions) =>
   Layer.effect(RepoConcurrencyAdmission, make(options)).pipe(Layer.provide(NodePath.layer));
 
 export const layer = Layer.unwrap(
-  Effect.map(makeWorktreesDirectoryReader, (worktreesDirectory) =>
-    layerLive({ worktreesDirectory }),
-  ),
+  Effect.gen(function* () {
+    const { commonGitDir } = yield* makeGitDirectories;
+    return layerLive({ worktreesDirectory: yield* makeWorktreesDirectoryReader, commonGitDir });
+  }),
 );
 
 export const layerTest = (
