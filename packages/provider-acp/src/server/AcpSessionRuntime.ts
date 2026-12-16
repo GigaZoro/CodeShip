@@ -163,6 +163,8 @@ export interface AcpSessionRuntimeOptions {
    * limit for as long as it keeps changing.
    */
   readonly sessionOpenProgress?: Effect.Effect<unknown>;
+  /** Check agent-generated files after setup, before prompts can target the new session. */
+  readonly sessionPreflight?: (sessionId: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   /** Sent on every session/new, load, resume and fork; omitting them clears an agent's stored roots. */
   readonly additionalDirectories?: ReadonlyArray<string>;
@@ -2054,6 +2056,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       | EffectAcpSchema.ResumeSessionResponse,
   ): Effect.fn.Return<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError> {
     const current = yield* getStartedState;
+    if (options.sessionPreflight) yield* options.sessionPreflight(sessionId);
     const meta = sessionSetupResult._meta;
     const syntheticReplayIdle =
       meta !== null &&
@@ -2612,6 +2615,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
     );
 
+    if (options.sessionPreflight) yield* options.sessionPreflight(sessionId);
     yield* Ref.set(modeStateRef, parseSessionModeState(sessionSetupResult));
     observeProfile(
       sessionId,

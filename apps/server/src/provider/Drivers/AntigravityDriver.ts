@@ -417,6 +417,7 @@ export const AntigravityDriver: ProviderDriver<
         spawn: toolFiles?.additionalDirectory
           ? { ...spawn, args: [...spawn.args, "--add-dir", toolFiles.additionalDirectory] }
           : spawn,
+        ...(toolFiles ? { sessionPreflight: toolFiles.preflight } : {}),
         sessionOpenProgress: antigravityToolFilesSavedAt(profileDirectory).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),

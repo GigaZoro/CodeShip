@@ -1185,6 +1185,32 @@ describe("AcpSessionRuntime", () => {
     );
   });
 
+  it.effect("keeps prompts on the original session when the next session fails preflight", () =>
+    Effect.gen(function* () {
+      const rejected = new EffectAcpErrors.AcpTransportError({
+        detail: "Unreadable tool catalog",
+        cause: undefined,
+      });
+      const requests: Array<AcpSessionRuntime.AcpSessionRequestLogEvent> = [];
+      const runtime = yield* AcpSessionRuntime.make({
+        ...mockRuntimeOptions,
+        spawn: { ...mockRuntimeOptions.spawn, env: { T3_ACP_SESSION_LIFECYCLE: "1" } },
+        sessionPreflight: (id) => (id === "mock-session-1" ? Effect.void : Effect.fail(rejected)),
+        requestLogger: (event) =>
+          Effect.sync(() => {
+            requests.push(event);
+          }),
+      });
+      const original = yield* runtime.start();
+      const result = yield* runtime.resumeSession("other-session").pipe(Effect.result);
+      yield* runtime.prompt({ prompt: [{ type: "text", text: "still here" }] });
+      expect(requests.find(isPromptStarted)?.payload).toMatchObject({
+        sessionId: original.sessionId,
+      });
+      expect(Result.isFailure(result) && result.failure).toBe(rejected);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("rejects unauthenticated ACP session lifecycle requests", () =>
     Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime.AcpSessionRuntime;

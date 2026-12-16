@@ -143,7 +143,9 @@ export const prepareAntigravityToolFiles = Effect.fn("AntigravityClientFiles.pre
       "antigravity-acp",
       "brain",
     );
-    yield* fileSystem.makeDirectory(localBrain, { recursive: true, mode: 0o700 });
+    if (profileDirectory === instanceDirectory) {
+      yield* fileSystem.makeDirectory(localBrain, { recursive: true, mode: 0o700 });
+    }
     const brain = yield* fileSystem.realPath(localBrain);
     if (brain !== localBrain && brain !== sharedBrain) return yield* toolFileError(instanceId);
 

@@ -72,6 +72,17 @@ it.layer(NodeServices.layer)("Antigravity tool files", (it) => {
     }),
   );
 
+  it.effect("does not replace a missing sign-in link with a separate brain", () =>
+    Effect.gen(function* () {
+      const { fs, base, home, brain } = yield* login();
+      yield* fs.remove(brain);
+      expect(yield* Effect.isFailure(prepareAntigravityToolFiles(instanceId, base, home))).toBe(
+        true,
+      );
+      expect(yield* fs.exists(brain)).toBe(false);
+    }),
+  );
+
   it.effect("refuses a redirected brain or a tool directory linked into another profile", () =>
     Effect.gen(function* () {
       const { fs, path, base, home, brain } = yield* login();

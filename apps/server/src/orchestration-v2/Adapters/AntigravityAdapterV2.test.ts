@@ -460,6 +460,7 @@ describe("AntigravityAdapterV2 client file system", () => {
         makeRuntime: (input) =>
           makeAntigravityAcpRuntime({
             ...input,
+            sessionPreflight: toolFiles.preflight,
             childProcessSpawner,
             spawn: {
               command: process.execPath,

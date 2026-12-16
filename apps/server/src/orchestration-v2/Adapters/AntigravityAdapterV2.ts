@@ -339,7 +339,6 @@ export function makeAntigravityAcpAdapterFlavor(
         activation: Effect.Effect<AcpSessionRuntime.AcpSessionRuntimeStartResult, E>,
       ) =>
         activation.pipe(
-          Effect.tap((started) => runtime.toolFiles?.preflight(started.sessionId) ?? Effect.void),
           Effect.tap((started) =>
             Effect.sync(() => {
               activeSessionId = started.sessionId;
