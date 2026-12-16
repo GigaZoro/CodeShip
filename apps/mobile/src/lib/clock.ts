@@ -40,6 +40,9 @@ export function useNowMinuteMs(): number {
 const usageMinuteClock = usageClock();
 const subscribeIdle = () => () => {};
 
+/** The minute an active `useUsageNow` shows, read in a handler so it acts on what the screen shows. */
+export const readUsageNow = usageMinuteClock.getSnapshot;
+
 export function useUsageNow(active: boolean): number {
   const [last, setLast] = useState(usageMinuteClock.getSnapshot);
   const read = active ? usageMinuteClock.getSnapshot : () => last;
