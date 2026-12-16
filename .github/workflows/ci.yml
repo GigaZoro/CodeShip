@@ -341,6 +341,9 @@ jobs:
       - name: Test preview artifact validation
         run: python3 -B .github/scripts/stage-preview-bundle.test.py
 
+      - name: Test lost replies to landing lease pushes
+        run: node --test .github/scripts/landing-turn.lost-answer.test.cjs
+
       - name: Test release checks
         run: node --test .github/scripts/check-nightly-release.test.cjs .github/scripts/fork-release.test.cjs .github/scripts/fork-release.runners.test.cjs .github/scripts/vercel-deployment-output.test.cjs .github/scripts/mobile-preview-comment.test.cjs .github/scripts/mobile-ios-preview-record.test.cjs .github/scripts/test-delta.test.cjs .github/scripts/workflow-credentials.test.cjs
 

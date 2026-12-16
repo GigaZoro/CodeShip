@@ -1,11 +1,8 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
-const path = require("node:path");
-const zlib = require("node:zlib");
 
 const {
   LEASE_REF,
@@ -311,11 +308,11 @@ test("a renewal whose answer was lost keeps the turn, and the turn gives back th
     let renew;
     // Origin takes a renewal, but neither its answer nor the next read of the lease gets back.
     const renewUnheard = () => {
-      const { reconnect } = loseNextAnswer(holder, origin, git, true);
+      const { uninstall } = loseNextAnswer(holder, origin, git, true);
       const before = git(origin, "rev-parse", LEASE_REF);
       wall += LEASE_RENEW_MS;
       stderrOf(renew);
-      reconnect();
+      uninstall();
       assert.notEqual(git(origin, "rev-parse", LEASE_REF), before, "origin did not take it");
     };
     await withTurn(
@@ -347,47 +344,6 @@ test("a renewal whose answer was lost keeps the turn, and the turn gives back th
       "",
       "kept the lease of the unheard renewal",
     );
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("loseNextAnswer's origin answers a push while it advertises a commit whose id holds 0000", () => {
-  const { root, origin, git, clone, commit } = setup();
-  try {
-    // The flush that ends a ref advertisement is the packet 0000, and a commit id can hold those digits too.
-    const base = git(origin, "cat-file", "commit", "main");
-    let zero;
-    for (let n = 0; !zero; n++) {
-      const object = Buffer.from(`${base}\nzero ${n}\n`);
-      const stored = Buffer.concat([Buffer.from(`commit ${object.length}\0`), object]);
-      const id = createHash("sha1").update(stored).digest("hex");
-      if (!id.includes("0000")) continue;
-      fs.mkdirSync(path.join(origin, "objects", id.slice(0, 2)), { recursive: true });
-      fs.writeFileSync(
-        path.join(origin, "objects", id.slice(0, 2), id.slice(2)),
-        zlib.deflateSync(stored),
-      );
-      zero = id;
-    }
-    git(origin, "update-ref", "refs/heads/zero", zero);
-    const lander = clone("lander");
-    commit(lander, "answered.txt");
-    const { marker } = loseNextAnswer(lander, origin, git);
-    fs.rmSync(marker);
-
-    const pushed = spawnSync(
-      "git",
-      ["-C", lander, "push", "-q", "origin", "HEAD:refs/heads/answered"],
-      {
-        encoding: "utf8",
-        timeout: 60_000,
-      },
-    );
-
-    assert.equal(pushed.error, undefined, "the push got no answer");
-    assert.equal(pushed.status, 0, pushed.stderr);
-    assert.equal(git(origin, "rev-parse", "answered"), git(lander, "rev-parse", "HEAD"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
