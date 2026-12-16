@@ -30,7 +30,7 @@ import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { expect, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -6427,8 +6427,24 @@ it.effect.each([
       Effect.gen(function* () {
         const nativeFetch = yield* FetchHttpClient.Fetch;
         const seen: Array<[string | undefined, string]> = [];
-        const receiptSent = yield* Deferred.make<void>();
-        const replayed = yield* Deferred.make<void>();
+        const responseReady = yield* Deferred.make<void>();
+        const releaseResponse = Promise.withResolvers<void>();
+        const scans = yield* Queue.unbounded<void>();
+        const settleFinished = yield* Deferred.make<void>();
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              if (span.name === "RemoteDelegation.replayReceipts")
+                Queue.offerUnsafe(scans, undefined);
+              if (span.name === "RemoteDelegation.settleThere")
+                Deferred.doneUnsafe(settleFinished, Effect.void);
+            };
+            return span;
+          },
+        });
         const fetch: typeof globalThis.fetch = async (input, init) => {
           const body =
             init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
@@ -6437,9 +6453,13 @@ it.effect.each([
           const receipt = headers.get("t3-delegate-receipt");
           if (receipt === null) return nativeFetch(input, init);
           seen.push([rpc.params?.name, receipt]);
-          if (strip && seen.length === 1) headers.delete("t3-delegate-receipt");
+          const first = seen.length === 1;
+          if (strip && first) headers.delete("t3-delegate-receipt");
           const response = await nativeFetch(input, { ...init, headers });
-          Deferred.doneUnsafe(seen.length === 1 ? receiptSent : replayed, Effect.void);
+          if (online && first) {
+            Deferred.doneUnsafe(responseReady, Effect.void);
+            await releaseResponse.promise;
+          }
           return response;
         };
         return yield* Effect.gen(function* () {
@@ -6458,16 +6478,16 @@ it.effect.each([
           const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
           const result = "Checked the actual checkout.\n" + "x".repeat(22_000);
           const local = Context.get(database, SqlClient.SqlClient);
-          const drained = local`SELECT receipt FROM pending_delegate_result_receipts`.pipe(
-            Effect.tap(() => Effect.yieldNow),
-            Effect.repeat({ while: (rows) => rows.length > 0, times: 512 }),
-          );
+          const pending = local`SELECT receipt FROM pending_delegate_result_receipts`;
           const sql = remoteDatabase && Context.get(remoteDatabase, SqlClient.SqlClient);
           const linking = yield* Layer.build(layerLinkingEnvironment(laptop));
           const saved = yield* Effect.scoped(
             Effect.gen(function* () {
               const a = yield* makeLaptop(database, offers, linking);
               yield* a.remote.start();
+              yield* Queue.take(scans);
+              // Reach the first periodic scan while the read is in flight, before its two-minute timeout.
+              if (online) yield* TestClock.adjust("29 minutes");
               yield* linkTo(a.links, b, "full-access");
               yield* seedParent(a);
               const delegated = yield* delegateToBox(a);
@@ -6488,7 +6508,15 @@ it.effect.each([
               yield* Ref.set(thread.status, "completed");
               yield* Deferred.succeed(thread.finished, undefined);
               expect((yield* taskResult(a, delegated.taskId))?.result).toBe(result);
-              yield* Deferred.await(settledCheckout ? receiptSent : thread.settledOnce);
+              if (online) {
+                yield* Deferred.await(responseReady);
+                yield* TestClock.adjust("1 minute").pipe(
+                  Effect.andThen(Queue.take(scans)),
+                  Effect.ensuring(Effect.sync(() => releaseResponse.resolve())),
+                );
+              }
+              // A scan skips an active settlement. Receiving the headers alone does not finish it.
+              yield* Deferred.await(settleFinished);
               expect(yield* Ref.get(thread.settles)).toHaveLength(settledCheckout ? 0 : 1);
               if (sql) {
                 expect(
@@ -6519,13 +6547,19 @@ it.effect.each([
                   ),
                 ],
               ]);
-              if (!strip) expect(yield* drained).toEqual([]);
+              if (!strip) expect(yield* pending).toEqual([]);
               if (online) {
+                expect(yield* pending).toEqual([{ receipt: seen[0]![1] }]);
                 yield* TestClock.adjust("31 minutes");
-                yield* Deferred.await(replayed);
-                expect(yield* drained).toEqual([]);
+                yield* Queue.take(scans);
+                expect(yield* pending).toEqual([]);
                 expect(seen).toEqual([seen[0], seen[0]]);
+                assert(sql);
+                expect(
+                  yield* sql`SELECT run_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${child}`,
+                ).toEqual([{ run_id: boxRunId, fingerprint: seen[0]?.[1] }]);
                 yield* TestClock.adjust("31 minutes");
+                yield* Queue.take(scans);
                 expect(seen).toHaveLength(2);
                 expect(yield* Ref.get(thread.settles)).toHaveLength(0);
               }
@@ -6535,22 +6569,19 @@ it.effect.each([
           if (strip && sql && !online) {
             // A shutdown after storing the result must not lose a dropped confirmation. The
             // restarted follower only reads status, even if the checkout now looks unsettled.
-            expect(yield* local`SELECT receipt FROM pending_delegate_result_receipts`).toEqual([
-              { receipt: seen[0]![1] },
-            ]);
+            expect(yield* pending).toEqual([{ receipt: seen[0]![1] }]);
             if (changed) {
               yield* local`UPDATE pending_delegate_result_receipts SET receipt=${"c".repeat(64)}`;
             }
             const after = yield* makeLaptop(database, offers, linking);
             yield* after.remote.start();
+            yield* Queue.take(scans);
+            expect(yield* pending).toEqual([]);
             if (changed) {
-              expect(yield* drained).toEqual([]);
               expect(seen).toHaveLength(1);
               expect(yield* sql`SELECT run_id FROM delegate_result_receipts`).toEqual([]);
               return;
             }
-            yield* Deferred.await(replayed);
-            expect(yield* drained).toEqual([]);
             expect(seen).toEqual([seen[0], seen[0]]);
             expect(yield* Ref.get(thread.settles)).toHaveLength(0);
             expect(
@@ -6558,7 +6589,7 @@ it.effect.each([
             ).toEqual([{ run_id: boxRunId, fingerprint: seen[0]?.[1] }]);
             expect((yield* taskResult(after, saved.taskId))?.result).toBe(result);
           }
-        }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+        }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch), Effect.withTracer(tracer));
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
