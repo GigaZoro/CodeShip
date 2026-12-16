@@ -46,8 +46,8 @@ export const readScheduledRunHealth = Effect.fn("ScheduledRunHealth.read")(funct
   tasks: ReadonlyArray<TaskRow>,
   heldError: string,
 ) {
-  // Older reported work can precede a long series of skips. Only fetch chains for the
-  // strip, the last actual occurrence and possible work, not every historical dispatch.
+  // Keep the recent reports separate from the strip so skips cannot push them out.
+  // Bound both per task before loading chat histories on each subscription refresh.
   const occurrences = yield* sql<Occurrence>`
     WITH selected AS (
       SELECT r.run_id FROM scheduled_tasks t JOIN scheduled_task_runs r
@@ -57,7 +57,11 @@ export const readScheduledRunHealth = Effect.fn("ScheduledRunHealth.read")(funct
       UNION ALL SELECT (SELECT run_id FROM scheduled_task_runs
         WHERE task_id = t.task_id AND outcome = 'succeeded'
         ORDER BY started_at DESC, run_id DESC LIMIT 1) FROM scheduled_tasks t
-      UNION ALL SELECT run_id FROM scheduled_task_runs WHERE reported_outcome = 'completed'
+      UNION ALL SELECT r.run_id FROM scheduled_tasks t JOIN scheduled_task_runs r
+        ON r.run_id IN (SELECT run_id FROM scheduled_task_runs
+          WHERE task_id = t.task_id AND outcome = 'succeeded' AND reported_outcome = 'completed'
+            AND thread_id IS NOT NULL
+          ORDER BY started_at DESC, run_id DESC LIMIT ${SCHEDULED_TASK_OUTCOME_LIMIT})
     )
     SELECT run_id, task_id, started_at, outcome, thread_id, prompt_message_id, reported_outcome
     FROM scheduled_task_runs WHERE run_id IN (SELECT run_id FROM selected)

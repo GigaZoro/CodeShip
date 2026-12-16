@@ -42,6 +42,7 @@ interface OrchestrationRunRow {
   readonly message_id: string | null;
   readonly automatic_of: string | null;
   readonly restart_of: string | null;
+  readonly wake_of: string | null;
   readonly model: string | null;
 }
 
@@ -51,7 +52,9 @@ const toOrchestrationRun = (row: OrchestrationRunRow): OrchestrationRun => ({
   status: row.status,
   requestedAtMs: Date.parse(row.requested_at),
   messageId: row.message_id,
-  continuationOf: [row.automatic_of, row.restart_of].filter((id): id is string => id !== null),
+  continuationOf: [row.automatic_of, row.restart_of, row.wake_of].filter(
+    (id): id is string => id !== null,
+  ),
   model: row.model,
 });
 
@@ -164,15 +167,28 @@ export const readScheduledRunChains = Effect.fn("ScheduledRunChains.read")(funct
   ];
   const runsByThread = new Map<string, Array<OrchestrationRun>>();
   for (const chunk of Arr.chunksOf(threadIds, SQL_CHUNK)) {
+    // A command or delegate wakes its parent through a server message. An async answer
+    // points to the request's node. Neither case implies ownership by the previous turn.
     const rows = yield* sql<OrchestrationRunRow>`
-      SELECT run_id, thread_id, ordinal, status, requested_at,
-        json_extract(payload_json, '$.userMessageId') AS message_id,
-        json_extract(payload_json, '$.automaticContinuationOfRunId') AS automatic_of,
-        json_extract(payload_json, '$.restartContinuationOfRunId') AS restart_of,
-        json_extract(payload_json, '$.modelSelection.model') AS model
-      FROM orchestration_v2_projection_runs
-      WHERE thread_id IN ${sql.in(chunk)} AND requested_at >= ${floor}
-      ORDER BY thread_id, ordinal
+      SELECT r.run_id, r.thread_id, r.ordinal, r.status, r.requested_at,
+        json_extract(r.payload_json, '$.userMessageId') AS message_id,
+        json_extract(r.payload_json, '$.automaticContinuationOfRunId') AS automatic_of,
+        json_extract(r.payload_json, '$.restartContinuationOfRunId') AS restart_of,
+        coalesce(json_extract(m.payload_json, '$.delegatedCompletion.parentRunId'), n.run_id) AS wake_of,
+        json_extract(r.payload_json, '$.modelSelection.model') AS model
+      FROM orchestration_v2_projection_runs r
+      LEFT JOIN orchestration_v2_projection_messages m
+        ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+        AND m.thread_id = r.thread_id AND m.run_id = r.run_id
+        AND json_extract(m.payload_json, '$.creationSource') = 'server'
+      LEFT JOIN orchestration_v2_projection_runtime_requests q
+        ON m.message_id GLOB 'async-answer:*'
+        AND q.runtime_request_id = substr(m.message_id, length('async-answer:') + 1)
+        AND q.thread_id = r.thread_id AND q.kind = 'user_input' AND q.status = 'resolved'
+      LEFT JOIN orchestration_v2_projection_nodes n
+        ON n.node_id = q.node_id AND n.thread_id = r.thread_id
+      WHERE r.thread_id IN ${sql.in(chunk)} AND r.requested_at >= ${floor}
+      ORDER BY r.thread_id, r.ordinal
     `;
     for (const row of rows) {
       const list = runsByThread.get(row.thread_id) ?? [];
