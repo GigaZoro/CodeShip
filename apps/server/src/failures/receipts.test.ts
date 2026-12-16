@@ -440,6 +440,22 @@ it("recognizes a watched landing receipt and detects a missing admission trigger
   expect(Object.values(checkCapture(db, now).drills)).toContain(false);
 });
 
+it("fails every drill when retention would remove records without evidence", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  const now = Date.parse(at);
+  const failed = Array(5).fill(false);
+  using untriggered = openAuditLedger();
+  untriggered.exec("DROP TRIGGER failure_event_pruned");
+  expect(Object.values(checkCapture(untriggered, now).drills)).toEqual(failed);
+  using stateless = openAuditLedger();
+  stateless.exec("DELETE FROM failure_ledger_state");
+  expect(Object.values(checkCapture(stateless, now).drills)).toEqual(failed);
+  using tableless = openAuditLedger();
+  tableless.exec("DROP TABLE failure_ledger_state");
+  expect(Object.values(checkCapture(tableless, now).drills)).toEqual(failed);
+  expect(() => receiptPage(stateless, 0)).toThrow("Missing ledger generation");
+});
+
 it("keeps a missing delegate in the audit behind 100 newer command cards with no runner rows", async () => {
   const { checkCapture } = await import("./captureCheck.ts");
   using db = openAuditLedger();
@@ -798,4 +814,42 @@ it("counts records removed before the ledger kept retention evidence and gives e
   for (const statement of ledgerStateSchema) empty.exec(statement);
   expect(receiptPage(empty, 0)).toMatchObject({ prunedThrough: 1, head: 1, receipts: [] });
   expect(receiptPage(empty, 0).generation).not.toBe(receiptPage(db, 0).generation);
+});
+
+it("repeats a page for a repeated cursor and keeps the evidence after retention empties the ledger", () => {
+  using db = openLedger();
+  for (const attempt of ["one", "two", "three"]) addEvent(db, attempt, "2000-01-01T00:00:00.000Z");
+  const delivered = receiptPage(db, 1);
+  expect(receiptPage(db, 1)).toEqual(delivered);
+  expect(receiptPage(db, 0).receipts.slice(1)).toEqual(delivered.receipts);
+  for (const statement of failureRetention) db.exec(statement);
+  expect(receiptPage(db, 3)).toMatchObject({
+    generation: delivered.generation,
+    prunedThrough: 3,
+    anchor: null,
+    head: 3,
+    receipts: [],
+  });
+});
+
+it("gives a cursor from a newer copy of the ledger no anchor or a different one after a backup is restored", () => {
+  using dir = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "failure-backup-"));
+  const live = NodePath.join(dir.path, "live.sqlite"),
+    backup = NodePath.join(dir.path, "backup.sqlite");
+  using db = openLedger(live);
+  addEvent(db, "one");
+  NodeFS.copyFileSync(live, backup);
+  addEvent(db, "two");
+  const acknowledged = receiptPage(db, 2);
+  using restored = new NodeSqlite.DatabaseSync(backup);
+  expect(receiptPage(restored, 2)).toMatchObject({
+    generation: acknowledged.generation,
+    anchor: null,
+    head: 1,
+  });
+  addEvent(restored, "other");
+  const reused = receiptPage(restored, 2);
+  expect(reused).toMatchObject({ generation: acknowledged.generation, head: 2 });
+  expect(reused.anchor).toMatch(/^[a-f0-9]{64}$/);
+  expect(reused.anchor).not.toBe(acknowledged.anchor);
 });

@@ -71,6 +71,25 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect("counts failure records retention removed before the ledger kept evidence", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toCodeShipMigrationInclusive: 95 });
+      for (const attempt of ["one", "two", "three"])
+        yield* sql`INSERT INTO failure_events (attempt_id, producer, stage, class, code, occurred_at)
+          VALUES (${attempt}, 'codeship_gate', 'landing', 'required_operation_failed', 'exit_1', '2026-12-02T10:00:00.000Z')`;
+      yield* sql`DELETE FROM failure_events WHERE seq = 1`;
+      yield* runMigrations();
+      const state = sql<{ readonly pruned: number }>`
+        SELECT pruned_through AS pruned FROM failure_ledger_state WHERE id = 1
+      `;
+      assert.deepEqual(yield* state, [{ pruned: 1 }]);
+      yield* sql`DELETE FROM failure_events WHERE seq = 3`;
+      assert.deepEqual(yield* state, [{ pruned: 3 }]);
+      assert.deepEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("keeps exact Windows identity separate from legacy millisecond evidence", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

@@ -187,9 +187,11 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
   return {
     source,
     generation: state.generation,
-    // Everything at or below this sequence is gone. A cursor below it has lost coverage.
+    // The highest sequence retention deleted, estimated from the oldest retained row for deletions
+    // before this table existed. A cursor below it has lost coverage.
     prunedThrough: Number(state.pruned_through),
-    // Lets the consumer prove its cursor still names the record it acknowledged, which a restored backup does not.
+    // Proves the cursor still names the record the consumer acknowledged. It is null when no record holds
+    // the cursor: a zero cursor, a pruned record or a rolled-back insert, or a cursor past a restored backup's head.
     anchor: typeof cursorAttempt === "string" ? local("attempt", cursorAttempt) : null,
     receipts,
     deadLetters: Number(dead?.depth),

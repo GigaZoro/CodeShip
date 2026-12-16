@@ -57,9 +57,23 @@ function exercise(source: NodeSqlite.DatabaseSync, stamp: string) {
     });
   }
   const page = receiptPage(db, 0);
+  // Every drill needs retention evidence. Without it the relay acknowledges past a pruned prefix.
+  const oldest = Number(db.prepare("SELECT min(seq) AS seq FROM failure_events").get()?.seq);
+  db.prepare("DELETE FROM failure_events WHERE seq=?").run(oldest);
+  const retained =
+    !missing.has("failure_event_pruned") &&
+    Boolean(
+      source
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='failure_ledger_state'")
+        .get(),
+    ) &&
+    typeof source.prepare("SELECT generation FROM failure_ledger_state WHERE id=1").get()
+      ?.generation === "string" &&
+    receiptPage(db, 0).prunedThrough === oldest;
   const detected = (component: string, operation: string, code: string, kind: string) => {
     const key = identifyFailureCause({ component, operation, code })?.key.slice(5);
     return (
+      retained &&
       !missing.has("failure_event_admission") &&
       !missing.has("failure_event_compact") &&
       page.receipts.filter((r) => r.kind === kind && r.cause === key && r.at === Date.parse(stamp))
