@@ -29,6 +29,11 @@ export const WINDOWS_JOB_START_TIMEOUT_SECONDS = 30;
 /** Why a launch failed whose job host did not report its child within that time. */
 export const WINDOWS_JOB_START_TIMEOUT_MESSAGE = `The Windows job host did not start the command within ${WINDOWS_JOB_START_TIMEOUT_SECONDS} s of awake time and was stopped.`;
 
+/** Awake time a job host has to empty its job and exit once asked to stop. */
+export const WINDOWS_JOB_STOP_TIMEOUT_SECONDS = 30;
+
+const WINDOWS_JOB_STOP_TIMEOUT_MESSAGE = `The Windows job host did not stop the command within ${WINDOWS_JOB_STOP_TIMEOUT_SECONDS} s of awake time and was ended.`;
+
 /** Native spawners retain the same ownership protocol without another enclosing job. */
 export const markWindowsJobSpawner = (spawner: Spawner): Spawner => {
   owned.add(spawner);
@@ -76,6 +81,7 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
           PlatformError.PlatformError
         >();
         const references: Array<Deferred.Deferred<void, PlatformError.PlatformError>> = [];
+        let stopping: Deferred.Deferred<void, PlatformError.PlatformError> | undefined;
         const env = yield* HostProcess.Environment;
         let target = command.command;
         let args = command.args;
@@ -148,6 +154,14 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
                 return;
               }
               const [kind, value, detail] = line.split(" ");
+              if (kind === "K") {
+                if (stopping === undefined) return;
+                if (value === undefined) return yield* Deferred.succeed(stopping, undefined);
+                return yield* Deferred.fail(
+                  stopping,
+                  failed(`Could not stop Windows job: ${Buffer.from(value, "base64").toString()}`),
+                );
+              }
               const identity = parseWindowsProcessIdentity(detail);
               if (
                 kind === "S" &&
@@ -196,28 +210,39 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
           yield* Queue.offer(input, new Uint8Array([referenced ? 82 : 85]));
           yield* Deferred.await(acknowledged);
         });
+        const hostEnded = Effect.asVoid(Effect.exit(child.exitCode));
+        // Concurrent kills that fail together end the host once.
+        const endHost = Effect.flatMap(child.isRunning, (running) =>
+          running ? child.kill() : Effect.void,
+        ).pipe(Effect.ignore({ log: "Error" }));
+        // One K per job, shared by every kill: the host empties its job, answers, then exits. A host
+        // that fails or outlasts the stop is ended, which closes its job, as is one whose control
+        // pipe closed with its scope.
+        const stop = Effect.gen(function* () {
+          if (!(yield* child.isRunning)) return;
+          if (closed) return yield* child.kill();
+          if (stopping === undefined) {
+            stopping = yield* Deferred.make<void, PlatformError.PlatformError>();
+            yield* Queue.offer(input, new Uint8Array([75]));
+          }
+          yield* Effect.raceFirst(Deferred.await(stopping), hostEnded);
+          yield* hostEnded;
+        }).pipe(
+          Effect.tapError(() => endHost),
+          timeoutAwakeOrElse({
+            duration: `${WINDOWS_JOB_STOP_TIMEOUT_SECONDS} seconds`,
+            orElse: () =>
+              Effect.andThen(
+                endHost,
+                Effect.fail(failed(WINDOWS_JOB_STOP_TIMEOUT_MESSAGE, "TimedOut")),
+              ),
+          }),
+        );
+        job.stop = stop;
         const handle = ChildProcessSpawner.makeHandle({
           ...child,
           pid: ChildProcessSpawner.ProcessId(identity.pid),
-          kill: () =>
-            Effect.scoped(
-              Effect.gen(function* () {
-                const stop = yield* spawner.spawn(
-                  ChildProcess.make(
-                    job.host,
-                    ["stop", job.name, String(identity.pid), String(identity.created)],
-                    { stdin: "ignore" },
-                  ),
-                );
-                const [code, stderr] = yield* Effect.all(
-                  [stop.exitCode, stop.stderr.pipe(Stream.decodeText(), Stream.mkString)],
-                  { concurrency: "unbounded" },
-                );
-                if (code !== 0)
-                  return yield* failed(`Could not stop Windows job: ${stderr.trim()}`);
-                yield* child.exitCode;
-              }),
-            ),
+          kill: () => stop,
           unref: Effect.gen(function* () {
             yield* reference(false);
             const reref = yield* child.unref;

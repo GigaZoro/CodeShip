@@ -16,6 +16,11 @@ import {
   WINDOWS_JOB_START_TIMEOUT_MESSAGE,
   WINDOWS_JOB_START_TIMEOUT_SECONDS,
 } from "@t3tools/shared/windowsJobSpawner";
+import {
+  releaseWindowsSpawnLock,
+  spawnLockedInWorker,
+  windowsSpawnLock,
+} from "@t3tools/shared/windowsSpawnLock";
 import type * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -40,8 +45,8 @@ const STOP_TREE_TIMEOUT_MS = 30_000;
 // on a loaded Windows machine. Children start on this worker and their stdio is relayed, so a slow
 // start stalls only the worker. Inline source also runs in bundles and single-executable builds.
 const workerSource = `
-const { parentPort } = require("node:worker_threads");
-const { spawn, execFile } = require("node:child_process");
+const { parentPort, threadId, workerData } = require("node:worker_threads");
+const { spawn } = require("node:child_process");
 const { performance } = require("node:perf_hooks");
 const GRACE_MS = 1000;
 const POLL_MS = 10;
@@ -49,6 +54,7 @@ const HIGH_WATER_BYTES = 1 << 20;
 const HOLDER_LINES = ${JSON.stringify(HOLDER_LINES)};
 const STOP_TREE_TIMEOUT_MS = ${STOP_TREE_TIMEOUT_MS};
 const hostSpawnError = ${windowsHostSpawnError.toString()};
+const spawnLocked = ${spawnLockedInWorker.toString()};
 const parseIdentity = ${parseWindowsProcessIdentity.toString()};
 const children = new Map();
 const post = (message, transfer) => parentPort.postMessage(message, transfer);
@@ -85,13 +91,30 @@ const isAlive = (entry) => {
     return false;
   }
 };
-const stopTree = ({ job }, done) => {
-  if (!job || !job.child) return done(new Error("Windows process ownership is missing"));
-  try {
-    execFile(job.host, ["stop", job.name, String(job.child.pid), String(job.child.created)], { windowsHide: true, timeout: STOP_TREE_TIMEOUT_MS }, (error, _stdout, stderr) => {
-      done(error ? new Error("Could not stop Windows job " + job.name + ": " + error.message + ": " + String(stderr).trim()) : undefined);
-    });
-  } catch (error) { done(error); }
+// One K per child, whose host empties its job and answers "K", or "K <message>" when it could not.
+// Its exit also ends the stop; one that outlasts STOP_TREE_TIMEOUT_MS fails, and the host is ended.
+const stopJob = (entry, done) => {
+  if (entry.exit !== null || entry.jobStopped) return done(undefined);
+  if (entry.stopping !== undefined) return void entry.stopping.push(done);
+  const waiters = (entry.stopping = [done]);
+  const settle = (error) => {
+    if (entry.stopping !== waiters) return;
+    entry.stopping = undefined;
+    entry.stopAnswered = undefined;
+    if (error === undefined) entry.jobStopped = true;
+    clearTimeout(timer);
+    entry.child.off("exit", exited);
+    for (const waiter of waiters) waiter(error);
+  };
+  const exited = () => settle(undefined);
+  const timer = setTimeout(
+    () => settle(new Error("Windows job " + entry.root.job.name + " did not stop within " + STOP_TREE_TIMEOUT_MS + " ms")),
+    STOP_TREE_TIMEOUT_MS,
+  );
+  entry.child.once("exit", exited);
+  entry.stopAnswered = settle;
+  // A failed write fails the ownership pipe, whose handler ends the host.
+  entry.ownership.write("K");
 };
 const signalGroup = (entry, signal, done) => {
   const fallback = () =>
@@ -101,7 +124,7 @@ const signalGroup = (entry, signal, done) => {
       if (entry.exit === null) entry.child.kill(signal);
       return done(undefined);
     }
-    return stopTree(entry.root, (error) => {
+    return stopJob(entry, (error) => {
       if ((error !== undefined || signal === "SIGKILL") && entry.exit === null) {
         entry.child.kill(signal);
       }
@@ -201,7 +224,7 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
   }
   try {
     child = job
-      ? spawn(job.host, [raw ? "owned-raw" : "owned", job.name, String(ownershipFd), target, ...targetArgs], { ...options, shell: false, stdio: [...options.stdio, "pipe", "pipe"] })
+      ? spawnLocked(workerData.lock, threadId, () => spawn(job.host, [raw ? "owned-raw" : "owned", job.name, String(ownershipFd), target, ...targetArgs], { ...options, shell: false, stdio: [...options.stdio, "pipe", "pipe"] }))
       : spawn(command, args, options);
   } catch (error) {
     post({ type: "spawnFailed", id, error: describe(job ? hostSpawnError(job.host, error) : error) });
@@ -214,6 +237,9 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
     root: { pid: child.pid, job },
     ownership: job ? child.stdio[ownershipFd] : undefined,
     refReplies: [],
+    stopping: undefined,
+    stopAnswered: undefined,
+    jobStopped: false,
     holder,
     held: holder !== null,
     exit: null,
@@ -279,6 +305,10 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
         if (line === "W") { entry.ownership.write("R"); continue; }
         if (line === "R" || line === "U") { reply(id, entry.refReplies.shift(), undefined); continue; }
         const fields = line.split(" ");
+        if (fields[0] === "K") {
+          entry.stopAnswered?.(fields.length === 1 ? undefined : new Error("Could not stop Windows job " + job.name + ": " + Buffer.from(fields[1], "base64").toString()));
+          continue;
+        }
         const identity = parseIdentity(fields[2]);
         if (fields[0] === "S" && Number.isSafeInteger(Number(fields[1])) && Number(fields[1]) > 0 && identity !== undefined) {
           job.child = { pid: Number(fields[1]), created: identity };
@@ -543,7 +573,8 @@ const systemErrorTags: Partial<Record<string, PlatformError.SystemErrorTag>> = {
   EBUSY: "Busy",
 };
 
-// The same errors NodeChildProcessSpawner reports, so callers classify both spawners alike.
+// The same error tags NodeChildProcessSpawner reports, so callers classify both spawners alike. The
+// arguments stay out: they can carry secrets, and errors reach logs and clients.
 const toPlatformError = (
   method: string,
   error: NodeJS.ErrnoException,
@@ -553,7 +584,7 @@ const toPlatformError = (
     _tag: systemErrorTags[error.code ?? ""] ?? "Unknown",
     module: "ChildProcess",
     method,
-    pathOrDescriptor: error.path ?? `${command.command} ${command.args.join(" ")}`,
+    pathOrDescriptor: error.path ?? command.command,
     description: error.message,
     syscall: error.syscall,
     cause: error,
@@ -768,6 +799,8 @@ const receive = (connection: Connection, event: WorkerEvent) => {
       return;
     }
     case "exit":
+      // The host empties its job before it exits, so nothing of the tree is left to stop.
+      if (child.root?.job !== undefined) child.root.job.hostExited = true;
       Deferred.doneUnsafe(child.exit, Exit.succeed([event.code, event.signal] as const));
       if (child.holdsWorker) {
         child.holdsWorker = false;
@@ -787,7 +820,10 @@ const connect = (): Connection => {
   const worker = new NodeWorkerThreads.Worker(workerSource, {
     eval: true,
     env: NodeWorkerThreads.SHARE_ENV,
+    workerData: { lock: windowsSpawnLock },
   });
+  // Node sets worker.threadId to -1 after exit, but the lock still names its original id.
+  const threadId = worker.threadId;
   worker.unref();
   const connection: Connection = {
     worker,
@@ -799,9 +835,10 @@ const connect = (): Connection => {
   };
   worker.on("message", (event: WorkerEvent) => receive(connection, event));
   worker.on("error", (cause) => stop(connection, cause));
-  worker.on("exit", (code) =>
-    stop(connection, new Error(`The process spawner worker exited with code ${code}`)),
-  );
+  worker.on("exit", (code) => {
+    releaseWindowsSpawnLock(threadId);
+    stop(connection, new Error(`The process spawner worker exited with code ${code}`));
+  });
   current = connection;
   return connection;
 };
@@ -1254,7 +1291,11 @@ const make = Effect.gen(function* () {
       getInputFd: (fd) => inputSinks.get(fd) ?? Sink.drain,
       getOutputFd: (fd) => outputStreams.get(fd) ?? Stream.empty,
     });
-    if (child.root?.job !== undefined) attachWindowsJob(handle, child.root.job);
+    const job = child.root?.job;
+    if (job !== undefined) {
+      job.stop = Effect.suspend(() => (job.hostExited ? Effect.void : handle.kill()));
+      attachWindowsJob(handle, job);
+    }
     return handle;
   });
 
@@ -1347,6 +1388,11 @@ export const __testing = {
   stopWorker: Effect.promise(async () => {
     await current?.worker.terminate();
   }),
+  /** The current worker holds the Windows spawn lock, as one that dies inside a spawn does. */
+  holdSpawnLock: Effect.sync(() => {
+    if (current !== undefined) Atomics.store(windowsSpawnLock, 0, current.worker.threadId);
+  }),
+  toPlatformError,
 };
 
 export const layer: Layer.Layer<

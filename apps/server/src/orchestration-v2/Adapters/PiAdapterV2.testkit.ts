@@ -338,10 +338,6 @@ const REPLAY_PID = 999_999_999;
 
 const REPLAY_JOB_HOST = "fake-job-host.exe";
 
-function isWindowsJobStop(command: ChildProcess.Command): boolean {
-  return command._tag === "StandardCommand" && command.command === REPLAY_JOB_HOST;
-}
-
 function makePiReplaySpawner(
   controller: PiReplayController,
 ): ChildProcessSpawner.ChildProcessSpawner["Service"] {
@@ -349,23 +345,6 @@ function makePiReplaySpawner(
   return markWindowsJobSpawner(
     ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
-        // On win32 PiRpc stops its tree through the synthetic job host; it is not a replayed
-        // process, so it exits at once instead of counting as an unexpected process start.
-        if (isWindowsJobStop(command)) {
-          return ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(REPLAY_PID + 1),
-            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-            isRunning: Effect.succeed(false),
-            kill: () => Effect.void,
-            unref: Effect.succeed(Effect.void),
-            stdin: Sink.drain,
-            stdout: Stream.empty,
-            stderr: Stream.empty,
-            all: Stream.empty,
-            getInputFd: () => Sink.drain,
-            getOutputFd: () => Stream.empty,
-          });
-        }
         const process = controller.spawn(command, yield* Queue.unbounded<Uint8Array, Cause.Done>());
         yield* Effect.addFinalizer(() => Effect.sync(() => controller.close(process)));
         const split = makeLineSplitter();
@@ -390,6 +369,7 @@ function makePiReplaySpawner(
           host: REPLAY_JOB_HOST,
           name: "Global\\CodeShip.Job.pi-replay",
           child: { pid: handle.pid, created: "134396649968103675" },
+          stop: Effect.void,
         });
         return handle;
       }),

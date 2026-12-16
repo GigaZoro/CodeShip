@@ -4,12 +4,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 
-// On Windows a kill ends only a `.cmd` launcher; what a command left running ends with it
-// once something shows it did.
+// On Windows a kill, or a scope that closes while the command runs, ends what it started too,
+// through the job its host owns; a `.cmd` launcher's own kill ends only the launcher.
 export const layerChildProcessSpawner = Layer.effect(
   ChildProcessSpawner.ChildProcessSpawner,
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    return endingWindowsTrees(spawner, yield* HostProcess.Platform, "leftBehind");
+    return endingWindowsTrees(spawner, yield* HostProcess.Platform);
   }),
 );

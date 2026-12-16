@@ -1,9 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import type * as PlatformError from "effect/PlatformError";
-import type * as Scope from "effect/Scope";
+import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -13,11 +11,11 @@ import { isWindowsHost } from "./testing/hostPlatform.ts";
 import { attachWindowsJob, type WindowsJob } from "./windowsJob.ts";
 import { markWindowsJobSpawner } from "./windowsJobSpawner.ts";
 import {
-  stopWindowsProcessTree,
   endingWindowsTrees,
-  type WindowsTreeEnding,
+  stopWindowsProcessTree,
   withoutWindowsTreeEnding,
   withWindowsTreeRoot,
+  withWindowsTreeStop,
 } from "./windowsProcessTree.ts";
 
 it.effect("endingWindowsTrees refuses a pipeline, whose earlier processes it cannot reach", () =>
@@ -33,240 +31,179 @@ it.effect("endingWindowsTrees refuses a pipeline, whose earlier processes it can
   }),
 );
 
-/** A Windows spawner whose process has exited unless `running`; it records each kill and walk. */
-const fakeWindowsSpawner = (options: {
-  readonly running: boolean;
-  readonly output: "ends" | "held";
-  readonly job?: WindowsJob;
-  readonly stopCodes?: Array<number>;
-}) => {
-  const job = options.job ?? {
+const stopFailure = PlatformError.systemError({
+  _tag: "Unknown",
+  module: "ChildProcess",
+  method: "kill",
+  description: "Could not stop Windows job: access denied",
+});
+
+/**
+ * A Windows job spawner whose process has exited unless `running`. Its kills and its job's in-band
+ * stops are recorded; the first `failingStops` stops fail. Any second spawn, such as a stop helper,
+ * fails the test.
+ */
+const fakeWindowsSpawner = (options: { readonly running: boolean; failingStops?: number }) => {
+  const kills: Array<"kill"> = [];
+  const stops: Array<"stop"> = [];
+  let failingStops = options.failingStops ?? 0;
+  const job: WindowsJob = {
     host: "job-host.exe",
     name: "Global\\CodeShip.Job.fake",
     child: { pid: 1, created: "134395200001234567" },
+    stop: Effect.suspend(() => {
+      stops.push("stop");
+      if (failingStops === 0) return Effect.void;
+      failingStops -= 1;
+      return Effect.fail(stopFailure);
+    }),
   };
-  const events: Array<"kill" | "walk"> = [];
-  const jobsStopped: Array<string> = [];
   let running = options.running;
-  const handle = (output: Stream.Stream<Uint8Array>) =>
-    ChildProcessSpawner.makeHandle({
-      pid: ChildProcessSpawner.ProcessId(1),
-      exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-      isRunning: Effect.sync(() => running),
-      kill: () =>
-        Effect.sync(() => {
-          running = false;
-          events.push("kill");
-        }),
-      stdin: Sink.drain,
-      stdout: output,
-      stderr: Stream.empty,
-      all: output,
-      getInputFd: () => Sink.drain,
-      getOutputFd: () => output,
-      unref: Effect.succeed(Effect.void),
-    });
-  const byte = Stream.make(new Uint8Array([1]));
+  let spawns = 0;
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
-      if (command._tag === "StandardCommand" && command.command === job.host) {
-        assert.deepEqual(command.args, [
-          "stop",
-          job.name,
-          String(job.child?.pid),
-          String(job.child?.created),
-        ]);
-        jobsStopped.push(job.name);
-        if (options.job === undefined) events.push("walk");
-        return {
-          ...handle(Stream.empty),
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(options.stopCodes?.shift() ?? 0)),
-        };
-      }
-      if (command._tag === "StandardCommand" && command.command === "powershell.exe") {
-        events.push("walk");
-        return handle(Stream.empty);
-      }
-      // What a leader left running holds a pipe it inherited open.
-      const child = handle(options.output === "ends" ? byte : Stream.concat(byte, Stream.never));
+      spawns += 1;
+      assert.equal(spawns, 1, `unexpected second spawn of ${JSON.stringify(command)}`);
+      const child = ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+        isRunning: Effect.sync(() => running),
+        kill: () =>
+          Effect.sync(() => {
+            running = false;
+            kills.push("kill");
+          }),
+        stdin: Sink.drain,
+        stdout: Stream.empty,
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+        unref: Effect.succeed(Effect.void),
+      });
       attachWindowsJob(child, job);
       return child;
     }),
   );
-  return { events, jobsStopped, spawner: markWindowsJobSpawner(spawner) };
+  return { job, kills, stops, spawner: markWindowsJobSpawner(spawner) };
 };
 
-type Use = (
-  handle: ChildProcessSpawner.ChildProcessHandle,
-) => Effect.Effect<unknown, PlatformError.PlatformError, Scope.Scope>;
-const readToEnd: Use = (handle) => Stream.runDrain(handle.all);
-const readNothing: Use = () => Effect.void;
-
-describe("endingWindowsTrees stops a Windows tree", () => {
-  it.effect("retries a failed job stop and shares its later successful cleanup", () =>
-    Effect.gen(function* () {
-      const fake = fakeWindowsSpawner({ running: false, output: "ends", stopCodes: [1, 0] });
-      const child = yield* endingWindowsTrees(fake.spawner, "win32").spawn(
-        ChildProcess.make("leader"),
-      );
-      const failed = yield* Effect.flip(child.kill());
-      assert.include(failed.message, "Stop helper exited 1");
-      yield* child.kill();
-      yield* child.kill();
-      assert.lengthOf(fake.jobsStopped, 2);
-    }).pipe(Effect.scoped),
-  );
+describe("stopWindowsProcessTree", () => {
   it.effect("refuses to infer membership from an unowned pid", () =>
     Effect.gen(function* () {
-      const spawner = ChildProcessSpawner.make(() =>
-        Effect.die("an unowned family must not be probed or stopped"),
-      );
-      const error = yield* stopWindowsProcessTree({ pid: 10 }).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.flip,
-      );
+      const error = yield* Effect.flip(stopWindowsProcessTree({ pid: 10 }));
+
       assert.equal(error.reason._tag, "BadResource");
     }),
   );
 
-  it.effect("retains the owned job through wrappers and stops its members without a PID walk", () =>
+  it.effect("returns at once for a job whose host exited, which emptied and closed it", () =>
     Effect.gen(function* () {
-      const job = {
+      const job: WindowsJob = {
         host: "job-host.exe",
-        name: "Global\\CodeShip.Job.test",
-        child: { pid: 1, created: "134395200001234567" },
+        name: "Global\\CodeShip.Job.exited",
+        hostExited: true,
+        stop: Effect.die("an exited host's job needs no stop"),
       };
-      const fake = fakeWindowsSpawner({ running: false, output: "ends", job });
-      const outer = endingWindowsTrees(endingWindowsTrees(fake.spawner, "win32"), "win32");
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const { handle, root } = yield* outer
-            .spawn(ChildProcess.make("leader"))
-            .pipe(withWindowsTreeRoot);
-          assert.deepEqual(root.job, job);
-          yield* handle.kill();
-        }),
-      );
-      assert.deepEqual(fake.jobsStopped, [job.name]);
-      assert.deepEqual(fake.events, ["kill"]);
+
+      yield* stopWindowsProcessTree({ pid: 1, job });
     }),
   );
 
-  it.effect.each<
-    [string, WindowsTreeEnding, { running: boolean; output: "ends" | "held" }, Use, number]
-  >([
-    [
-      "never, leftBehind, for an exited process whose output was read to its end",
-      "leftBehind",
-      { running: false, output: "ends" },
-      readToEnd,
-      0,
-    ],
-    [
-      "never, leftBehind, for an exited process whose output nobody read",
-      "leftBehind",
-      { running: false, output: "held" },
-      readNothing,
-      0,
-    ],
-    [
-      "once, leftBehind, for an exited process with a read of its output not ended",
-      "leftBehind",
-      { running: false, output: "held" },
-      (handle) => Stream.runHead(handle.stdout),
-      1,
-    ],
-    [
-      "once, leftBehind, when a reader of its output is interrupted at the scope's close",
-      "leftBehind",
-      { running: false, output: "held" },
-      (handle) =>
-        Effect.gen(function* () {
-          const reading = yield* Deferred.make<void>();
-          yield* Effect.forkScoped(
-            Stream.runDrain(
-              Stream.tap(handle.getOutputFd(3), () => Deferred.succeed(reading, undefined)),
-            ),
-          );
-          yield* Deferred.await(reading);
-        }),
-      1,
-    ],
-    [
-      "once, leftBehind, for a process killed after it exited, with the scope's close",
-      "leftBehind",
-      { running: false, output: "ends" },
-      (handle) => handle.kill(),
-      1,
-    ],
-    [
-      "once, after killing it, leftBehind, for a process still running at the scope's close",
-      "leftBehind",
-      { running: true, output: "ends" },
-      readToEnd,
-      1,
-    ],
-    [
-      "once, always, for an exited process whose output was read to its end",
-      "always",
-      { running: false, output: "ends" },
-      readToEnd,
-      1,
-    ],
-    [
-      "never, always, for a process unreferenced at the scope's close",
-      "always",
-      { running: false, output: "ends" },
-      (handle) => handle.unref,
-      0,
-    ],
-  ])("%s", ([, ending, process, use, walks]) =>
+  it.effect("stops a running tree through its owner's in-band stop, without a helper", () =>
     Effect.gen(function* () {
-      const fake = fakeWindowsSpawner(process);
+      const fake = fakeWindowsSpawner({ running: true });
+      const { root } = yield* withWindowsTreeRoot(fake.spawner.spawn(ChildProcess.make("leader")));
 
-      yield* Effect.scoped(
-        Effect.flatMap(
-          endingWindowsTrees(fake.spawner, "win32", ending).spawn(ChildProcess.make("leader")),
-          use,
-        ),
+      yield* stopWindowsProcessTree(root);
+
+      assert.deepEqual(fake.stops, ["stop"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("retries a failed in-band stop and shares its later successful cleanup", () =>
+    Effect.gen(function* () {
+      const fake = fakeWindowsSpawner({ running: true, failingStops: 1 });
+      const { stopTree } = yield* withWindowsTreeStop(
+        fake.spawner.spawn(ChildProcess.make("leader")),
       );
 
-      assert.deepEqual(fake.events.filter((event) => event === "walk").length, walks);
-      if (process.running) assert.deepEqual(fake.events, ["kill", "walk"]);
+      const failed = yield* Effect.flip(stopTree);
+      yield* stopTree;
+      yield* stopTree;
+
+      assert.include(failed.message, "access denied");
+      assert.deepEqual(fake.stops, ["stop", "stop"]);
+    }).pipe(Effect.scoped),
+  );
+});
+
+describe("endingWindowsTrees", () => {
+  it.effect("kills a process still running when its scope closes, once", () =>
+    Effect.gen(function* () {
+      const fake = fakeWindowsSpawner({ running: true });
+
+      yield* Effect.scoped(endingWindowsTrees(fake.spawner, "win32").spawn(ChildProcess.make("a")));
+
+      assert.deepEqual(fake.kills, ["kill"]);
     }),
   );
 
-  it.effect("once, leftBehind, when its scope closes by interruption", () =>
+  it.effect("kills a process still running when its scope is interrupted", () =>
     Effect.gen(function* () {
-      const fake = fakeWindowsSpawner({ running: false, output: "ends" });
+      const fake = fakeWindowsSpawner({ running: true });
 
       yield* Effect.exit(
         Effect.scoped(
           Effect.andThen(
-            endingWindowsTrees(fake.spawner, "win32", "leftBehind").spawn(
-              ChildProcess.make("leader"),
-            ),
+            endingWindowsTrees(fake.spawner, "win32").spawn(ChildProcess.make("a")),
             Effect.interrupt,
           ),
         ),
       );
 
-      assert.deepEqual(fake.events, ["walk"]);
+      assert.deepEqual(fake.kills, ["kill"]);
     }),
   );
 
-  it.effect("by the outer policy alone when wrapped twice, through the spawner beneath both", () =>
+  it.effect("starts no stop for a process that exited, whose host already emptied its job", () =>
     Effect.gen(function* () {
-      const fake = fakeWindowsSpawner({ running: false, output: "ends" });
-      const outer = endingWindowsTrees(
-        endingWindowsTrees(fake.spawner, "win32"),
-        "win32",
-        "leftBehind",
+      const fake = fakeWindowsSpawner({ running: false });
+
+      yield* Effect.scoped(endingWindowsTrees(fake.spawner, "win32").spawn(ChildProcess.make("a")));
+
+      assert.deepEqual([...fake.kills, ...fake.stops], []);
+    }),
+  );
+
+  it.effect("leaves a process unreferenced when its scope closes running", () =>
+    Effect.gen(function* () {
+      const fake = fakeWindowsSpawner({ running: true });
+
+      yield* Effect.scoped(
+        Effect.flatMap(
+          endingWindowsTrees(fake.spawner, "win32").spawn(ChildProcess.make("a")),
+          (handle) => Effect.asVoid(handle.unref),
+        ),
       );
 
-      yield* Effect.scoped(Effect.flatMap(outer.spawn(ChildProcess.make("leader")), readToEnd));
+      assert.deepEqual(fake.kills, []);
+    }),
+  );
 
-      assert.deepEqual(fake.events, []);
+  it.effect("keeps one owner and its job when wrapped twice, so one kill ends the tree", () =>
+    Effect.gen(function* () {
+      const fake = fakeWindowsSpawner({ running: true });
+      const outer = endingWindowsTrees(endingWindowsTrees(fake.spawner, "win32"), "win32");
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { root } = yield* withWindowsTreeRoot(outer.spawn(ChildProcess.make("leader")));
+          assert.strictEqual(root.job, fake.job);
+        }),
+      );
+
+      assert.deepEqual(fake.kills, ["kill"]);
       assert.strictEqual(withoutWindowsTreeEnding(outer), fake.spawner);
     }),
   );
@@ -293,73 +230,33 @@ describe.runIf(isWindowsHost)("a Windows process tree", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  const spawnEndingTree = (command: ChildProcess.Command, ending?: WindowsTreeEnding) =>
+  const spawnEndingTree = (command: ChildProcess.Command) =>
     Effect.flatMap(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
-      endingWindowsTrees(spawner, "win32", ending).spawn(command),
+      endingWindowsTrees(spawner, "win32").spawn(command),
     );
 
-  it.live("ends what its leader left running when its scope closes after the leader exited", () =>
-    Effect.gen(function* () {
-      const leftover = yield* leaderLeavingChild({ untilInputEnds: true });
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const leader = yield* spawnEndingTree(leftover.command);
-          yield* leftover.started;
-          yield* Stream.run(Stream.empty, leader.stdin);
-          assert.equal(yield* leader.exitCode, ChildProcessSpawner.ExitCode(0));
-        }),
-      );
-
-      yield* leftover.ended;
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.live("ends what its leader left running when killed after the leader exited", () =>
+  it.live("ends what its leader left running once the leader exits", () =>
     Effect.gen(function* () {
       const leftover = yield* leaderLeavingChild({ untilInputEnds: true });
       const leader = yield* spawnEndingTree(leftover.command);
       yield* leftover.started;
+
       yield* Stream.run(Stream.empty, leader.stdin);
+
       assert.equal(yield* leader.exitCode, ChildProcessSpawner.ExitCode(0));
-
-      yield* leader.kill();
-
       yield* leftover.ended;
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("leftBehind ends what its leader left holding its output when the scope closes", () =>
+  it.live("ends the output of a leader whose leftover held it once the leader exits", () =>
     Effect.gen(function* () {
       const leftover = yield* leaderLeavingChild({ holdsOutput: true, untilInputEnds: true });
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const leader = yield* spawnEndingTree(leftover.command, "leftBehind");
-          yield* Effect.forkScoped(Stream.runDrain(leader.stdout));
-          yield* leftover.started;
-          yield* Stream.run(Stream.empty, leader.stdin);
-          assert.equal(yield* leader.exitCode, ChildProcessSpawner.ExitCode(0));
-        }),
-      );
+      const leader = yield* spawnEndingTree(leftover.command);
+      yield* leftover.started;
 
-      yield* leftover.ended;
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
+      yield* Stream.run(Stream.empty, leader.stdin);
 
-  it.live("leftBehind ends what its leader left running when the scope is interrupted", () =>
-    Effect.gen(function* () {
-      const leftover = yield* leaderLeavingChild({ untilInputEnds: true });
-      yield* Effect.exit(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const leader = yield* spawnEndingTree(leftover.command, "leftBehind");
-            yield* leftover.started;
-            yield* Stream.run(Stream.empty, leader.stdin);
-            assert.equal(yield* leader.exitCode, ChildProcessSpawner.ExitCode(0));
-            return yield* Effect.interrupt;
-          }),
-        ),
-      );
-
+      yield* Stream.runDrain(leader.stdout);
       yield* leftover.ended;
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

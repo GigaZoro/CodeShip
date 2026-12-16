@@ -15,6 +15,11 @@ import {
   windowsStopTreeArgs,
 } from "@t3tools/shared/windowsProcessTreeScript";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+import {
+  releaseWindowsSpawnLock,
+  spawnLockedInWorker,
+  windowsSpawnLock,
+} from "@t3tools/shared/windowsSpawnLock";
 
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
@@ -75,32 +80,18 @@ type FromWorker =
     }
   | { readonly type: "close"; readonly id: number };
 
-// Windows makes a child's stdio pipes inheritable for the length of its CreateProcess, so a child
-// another worker launches meanwhile inherits them and holds the first child's output open. Every
-// pool's workers take this lock around spawn(); it holds the owning worker's threadId.
-const windowsSpawnLock = new Int32Array(new SharedArrayBuffer(4));
-
 // Inline source runs from bundles, asar archives and single-executable builds without module files.
 const workerSource = `
 const { parentPort, threadId, workerData } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
-const { lock } = workerData;
-const locked = (launch) => {
-  if (lock === undefined) return launch();
-  // Wait on the owner compareExchange saw: an unlock after it changes the value, so no wakeup is lost.
-  for (let owner; (owner = Atomics.compareExchange(lock, 0, 0, threadId)) !== 0; ) Atomics.wait(lock, 0, owner);
-  try {
-    return launch();
-  } finally {
-    Atomics.store(lock, 0, 0);
-    Atomics.notify(lock, 0, 1);
-  }
-};
+const spawnLocked = ${spawnLockedInWorker.toString()};
+const locked = (launch) => spawnLocked(workerData.lock, threadId, launch);
 const children = new Map();
 const post = (message, transfer) => parentPort.postMessage(message, transfer);
 const serialize = (error) => {
   const out = { message: String(error && error.message) };
-  for (const key of ["code", "errno", "syscall", "path", "spawnargs"]) {
+  // Not spawnargs: the arguments can carry secrets.
+  for (const key of ["code", "errno", "syscall", "path"]) {
     if (error && error[key] !== undefined) out[key] = error[key];
   }
   return out;
@@ -509,9 +500,11 @@ class SpawnWorker {
       this.#failure = error;
     });
     // Node emits exit last, after any spawn or exit messages that carry a child's identity.
-    this.worker.on("exit", () =>
-      this.fail(this.#failure ?? new Error("The process launcher thread exited.")),
-    );
+    this.worker.on("exit", () => {
+      // The thread may have died holding the spawn lock.
+      releaseWindowsSpawnLock(this.threadId);
+      this.fail(this.#failure ?? new Error("The process launcher thread exited."));
+    });
     this.worker.unref();
   }
 
@@ -666,12 +659,7 @@ class SpawnWorker {
     if (this.closed) return;
     this.closed = true;
     this.pool.workers.delete(this);
-    void this.worker.terminate().then(() => {
-      // The thread may have died holding the lock, or between its unlock and notify, or after
-      // a notify woke it: free the lock and wake every waiter so none sleeps on a free lock.
-      Atomics.compareExchange(windowsSpawnLock, 0, this.threadId, 0);
-      Atomics.notify(windowsSpawnLock, 0);
-    });
+    void this.worker.terminate();
   }
 }
 

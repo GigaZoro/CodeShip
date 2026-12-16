@@ -472,6 +472,10 @@
       "types": "./src/windowsJob.ts",
       "import": "./src/windowsJob.ts"
     },
+    "./windowsSpawnLock": {
+      "types": "./src/windowsSpawnLock.ts",
+      "import": "./src/windowsSpawnLock.ts"
+    },
     "./testing/longTempDir": {
       "types": "./src/testing/longTempDir.ts",
       "import": "./src/testing/longTempDir.ts"

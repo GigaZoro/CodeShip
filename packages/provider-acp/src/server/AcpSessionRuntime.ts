@@ -1687,7 +1687,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           pid: Number(child.pid),
         }),
     ),
-    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
   );
   const terminateWindowsProcessTree =
     options.windowsProcessTreeTerminator?.(Number(child.pid)) ?? stopChildTree;

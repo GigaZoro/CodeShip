@@ -6,9 +6,11 @@ import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as HostProcess from "./HostProcess.ts";
+import { withWindowsSpawnLock } from "./windowsSpawnLock.ts";
 
 // The native host creates the child inside the job; its private handle survives a server restart.
 const SOURCE = String.raw`using System;
@@ -77,12 +79,28 @@ public static class CodeShipJobHost {
    if(written!=bytes.Length) throw new IOException("Incomplete ownership reply.");
   }
  }
+ // Main publishes its job here, and clears it before closing the handle, under jobGate.
+ static readonly object jobGate = new object();
+ static IntPtr ownedJob = IntPtr.Zero;
+ static bool stopRequested;
+ // K stops the job in band: no process joins it afterwards, and "K" answers once it is empty, or
+ // "K <message>" when it could not be emptied. The answer goes out under jobGate, before Main can exit.
+ static void StopOwned(IntPtr reply) {
+  lock(jobGate) {
+   stopRequested=true;
+   string failure=null;
+   try { if(ownedJob!=IntPtr.Zero) Stop(ownedJob); }
+   catch(Exception error) { failure=error.Message; }
+   SendControl(reply, failure==null ? "K" : "K " + Convert.ToBase64String(Encoding.UTF8.GetBytes(failure)));
+  }
+ }
  // Synchronous reads and writes on one inherited pipe can block one another's completion.
  static void WatchOwner(IntPtr control, IntPtr reply, bool referenced) {
   try {
    for(;;) {
     int next=ReadControl(control);
     if(next==-1) { if(referenced) Environment.Exit(125); return; }
+    if(next=='K') { StopOwned(reply); continue; }
     if(next!='R' && next!='U') throw new IOException("Invalid ownership message.");
     referenced=next=='R';
     SendControl(reply, referenced ? "R" : "U");
@@ -372,6 +390,10 @@ public static class CodeShipJobHost {
    Check(job!=IntPtr.Zero);
    if(Marshal.GetLastWin32Error()==183) throw new InvalidOperationException("Job name already exists");
    Limits(job,false);
+   lock(jobGate) {
+    if(stopRequested) throw new InvalidOperationException("The command was stopped before it started.");
+    ownedJob=job;
+   }
    startup.cb=Marshal.SizeOf(typeof(StartupEx));
    startup.flags|=0x100;
    startup.input=GetStdHandle(-10); startup.output=GetStdHandle(-11); startup.error=GetStdHandle(-12);
@@ -432,6 +454,7 @@ public static class CodeShipJobHost {
    if(jobList!=IntPtr.Zero)Marshal.FreeHGlobal(jobList);
    if(inheritedList!=IntPtr.Zero)Marshal.FreeHGlobal(inheritedList);
    if(descriptors!=IntPtr.Zero)Marshal.FreeHGlobal(descriptors);
+   lock(jobGate) { ownedJob=IntPtr.Zero; }
    if(job!=IntPtr.Zero)CloseHandle(job);
   }
  }
@@ -450,9 +473,13 @@ export class WindowsJobError extends Schema.TaggedError<WindowsJobError>()("Wind
 /** A job's global name also reaches a WMI-created command in another Windows session. */
 export const windowsJobName = (nonce: string) => `Global\\CodeShip.Job.${nonce}`;
 
-/** Shared with the inline spawn worker; this function must not capture module state. */
+/**
+ * Shared with the inline spawn worker; this function must not capture module state. It strips the
+ * host's argv, which carries the command's arguments, from a Node spawn error's `spawnargs`.
+ */
 export const windowsHostSpawnError = (host: string, cause: unknown) => {
   const error = cause instanceof Error ? cause : new Error(String(cause));
+  Reflect.deleteProperty(error, "spawnargs");
   const code = "code" in error ? error.code : undefined;
   const policy =
     code === "EACCES" ||
@@ -493,13 +520,15 @@ const COMPILE_ATTEMPTS = 3;
 
 const compileHost = (systemRoot: string, binary: string, source: string) =>
   new Promise<void>((resolve, reject) => {
-    NodeChildProcess.execFile(
-      windowsFrameworkCompiler(systemRoot),
-      ["/nologo", "/target:exe", "/platform:anycpu", `/out:${binary}`, source],
-      { windowsHide: true, timeout: 120_000 },
-      (error, stdout, stderr) =>
-        error === null ? resolve() : reject(new Error(`${error.message}: ${stdout}${stderr}`)),
-    );
+    void withWindowsSpawnLock(() =>
+      NodeChildProcess.execFile(
+        windowsFrameworkCompiler(systemRoot),
+        ["/nologo", "/target:exe", "/platform:anycpu", `/out:${binary}`, source],
+        { windowsHide: true, timeout: 120_000 },
+        (error, stdout, stderr) =>
+          error === null ? resolve() : reject(new Error(`${error.message}: ${stdout}${stderr}`)),
+      ),
+    ).catch(reject);
   });
 
 const prepareHost = async (
@@ -621,6 +650,11 @@ export interface WindowsJob {
   readonly name: string;
   child?: { readonly pid: number; readonly created: string };
   hostExited?: true;
+  /**
+   * The owning handle's in-band stop: the host empties its job and exits. Absent where nothing owns
+   * the host's control pipe, as on a job read back after a server restart.
+   */
+  stop?: Effect.Effect<void, PlatformError.PlatformError>;
 }
 
 const jobs = new WeakMap<object, WindowsJob>();

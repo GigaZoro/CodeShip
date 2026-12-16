@@ -252,10 +252,7 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   // Windows process.kill leaves extension children and pipes alive, also after Pi exited.
   const terminateProcess =
     platform === "win32"
-      ? stopTree.pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.ignore({ log: "Error" }),
-        )
+      ? stopTree.pipe(Effect.ignore({ log: "Error" }))
       : terminatePiProcess(child, processGroupGone);
 
   // Register teardown immediately after spawn so interrupted setup cannot leak a detached process.

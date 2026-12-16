@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- compiles a test native host on Windows.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeStreamConsumers from "node:stream/consumers";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -13,7 +14,9 @@ import {
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { leaderLeavingChild, processPipe } from "@t3tools/shared/testing/leftoverChild";
 import { windowsFrameworkCompiler, WindowsJobHost } from "@t3tools/shared/windowsJob";
+import { windowsJobSpawn } from "@t3tools/shared/windowsJobNode";
 import { WINDOWS_JOB_START_TIMEOUT_SECONDS } from "@t3tools/shared/windowsJobSpawner";
+import { windowsSpawnLock } from "@t3tools/shared/windowsSpawnLock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -33,6 +36,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import { timeoutProcessOption } from "./processDeadline.ts";
+import * as SpawnWorker from "./SpawnWorker.ts";
 import * as WorkerProcessSpawner from "./WorkerProcessSpawner.ts";
 
 // The worker records its signals to freed process groups while watchFreedGroupSignals is in scope.
@@ -174,70 +178,136 @@ describe("WorkerProcessSpawner", () => {
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
   );
 
-  it.live.runIf(isWindowsHost)("stops the Windows job before ending its host", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-job-stop-order-" });
-      const sourcePath = path.join(directory, "Host.cs");
-      const exePath = path.join(directory, "Host.exe");
-      const stopSawPath = path.join(directory, "stop-saw.txt");
-      // Mock native host: records its PID, announces a started child on the replies fd, and
-      // stays alive until "stop" runs. If signalGroup kills the host before spawning "stop",
-      // "stop" observes the host already dead and bypasses the Job Object drain barrier.
-      yield* fs.writeFileString(
-        sourcePath,
-        [
-          "using System;",
-          "using System.Diagnostics;",
-          "using System.IO;",
-          "using System.Runtime.InteropServices;",
-          "using System.Text;",
-          "using System.Threading;",
-          "class Host {",
-          "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
-          "  struct Startup { public int cb; public IntPtr r1,d,t; public int x,y,xs,ys,xc,yc,fa,fl; public short sw,r2; public IntPtr rd,i,o,e; }",
-          '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern void GetStartupInfo(out Startup s);',
-          '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, byte[] b, int n, out int w, IntPtr ov);',
-          "  static int Main(string[] args) {",
-          "    string dir = Path.GetDirectoryName(typeof(Host).Assembly.Location);",
-          '    string pidFile = Path.Combine(dir, "host.pid");',
-          '    string sawFile = Path.Combine(dir, "stop-saw.txt");',
-          '    if (args[0] == "stop") {',
-          "      int pid = int.Parse(File.ReadAllText(pidFile).Trim());",
-          "      bool alive = false;",
-          "      try { using (var p = Process.GetProcessById(pid)) { alive = !p.HasExited; } } catch {}",
-          '      File.WriteAllText(sawFile, alive ? "host-alive" : "host-dead");',
-          "      if (alive) { try { using (var p = Process.GetProcessById(pid)) { p.Kill(); p.WaitForExit(5000); } } catch {} }",
-          "      return 0;",
-          "    }",
-          "    File.WriteAllText(pidFile, Process.GetCurrentProcess().Id.ToString());",
-          "    Startup st; GetStartupInfo(out st);",
-          "    int fd = int.Parse(args[2]);",
-          "    int count = Marshal.ReadInt32(st.rd);",
-          "    IntPtr reply = Marshal.ReadIntPtr(st.rd, 4 + count + (fd + 1) * IntPtr.Size);",
-          '    byte[] msg = Encoding.UTF8.GetBytes("S 4242 12345\\n");',
-          "    int w; WriteFile(reply, msg, msg.Length, out w, IntPtr.Zero);",
-          "    Thread.Sleep(Timeout.Infinite);",
-          "    return 0;",
-          "  }",
-          "}",
-        ].join("\n"),
-      );
-      const compiled = NodeChildProcess.spawnSync(
-        windowsFrameworkCompiler((yield* HostProcess.Environment).SystemRoot ?? "C:\\Windows"),
-        ["/nologo", "/optimize+", "/platform:x64", `/out:${exePath}`, sourcePath],
-        { encoding: "utf8", windowsHide: true },
-      );
-      assert.equal(compiled.status, 0, compiled.stderr || compiled.stdout);
-      const handle = yield* ChildProcess.make("provider.exe", [], {
-        ...quiet,
-        cwd: directory,
-      }).pipe(Effect.provideService(WindowsJobHost, Effect.succeed(exePath)));
-      yield* handle.kill();
-      const saw = yield* fs.readFileString(stopSawPath);
-      assert.equal(saw, "host-alive");
-    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
+  it.live.runIf(isWindowsHost)(
+    "stops a Windows job in band once for concurrent kills, with no stop helper",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-job-stop-" });
+        const sourcePath = path.join(directory, "Host.cs");
+        const exePath = path.join(directory, "Host.exe");
+        // Mock native host: reports a started child, then answers each K on its control pipe and
+        // exits shortly after the first, so a second K would still be counted. Any other operation,
+        // such as a named stop helper, is recorded instead.
+        yield* fs.writeFileString(
+          sourcePath,
+          [
+            "using System;",
+            "using System.IO;",
+            "using System.Runtime.InteropServices;",
+            "using System.Text;",
+            "using System.Threading;",
+            "class Host {",
+            "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
+            "  struct Startup { public int cb; public IntPtr r1,d,t; public int x,y,xs,ys,xc,yc,fa,fl; public short sw,r2; public IntPtr rd,i,o,e; }",
+            '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern void GetStartupInfo(out Startup s);',
+            '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, byte[] b, int n, out int w, IntPtr ov);',
+            '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadFile(IntPtr h, byte[] b, int n, out int r, IntPtr ov);',
+            "  static void Send(IntPtr h, string text) { byte[] b = Encoding.ASCII.GetBytes(text); int w; WriteFile(h, b, b.Length, out w, IntPtr.Zero); }",
+            "  static int Main(string[] args) {",
+            "    string dir = Path.GetDirectoryName(typeof(Host).Assembly.Location);",
+            '    if (args[0] != "owned") { File.AppendAllText(Path.Combine(dir, "helpers.txt"), args[0] + "\\n"); return 0; }',
+            "    Startup st; GetStartupInfo(out st);",
+            "    int fd = int.Parse(args[2]);",
+            "    int count = Marshal.ReadInt32(st.rd);",
+            "    IntPtr control = Marshal.ReadIntPtr(st.rd, 4 + count + fd * IntPtr.Size);",
+            "    IntPtr reply = Marshal.ReadIntPtr(st.rd, 4 + count + (fd + 1) * IntPtr.Size);",
+            '    Send(reply, "S 4242 134395200001234567\\n");',
+            "    byte[] b = new byte[1]; int r;",
+            "    while (ReadFile(control, b, 1, out r, IntPtr.Zero) && r == 1) {",
+            "      if (b[0] != (byte)'K') continue;",
+            '      File.AppendAllText(Path.Combine(dir, "stops.txt"), "K");',
+            '      Send(reply, "K\\n");',
+            "      new Thread(() => { Thread.Sleep(500); Environment.Exit(1); }).Start();",
+            "    }",
+            "    return 125;",
+            "  }",
+            "}",
+          ].join("\n"),
+        );
+        const compiled = NodeChildProcess.spawnSync(
+          windowsFrameworkCompiler((yield* HostProcess.Environment).SystemRoot ?? "C:\\Windows"),
+          ["/nologo", "/optimize+", "/platform:x64", `/out:${exePath}`, sourcePath],
+          { encoding: "utf8", windowsHide: true },
+        );
+        assert.equal(compiled.status, 0, compiled.stderr || compiled.stdout);
+        const handle = yield* ChildProcess.make("provider.exe", [], {
+          ...quiet,
+          cwd: directory,
+        }).pipe(Effect.provideService(WindowsJobHost, Effect.succeed(exePath)));
+
+        yield* Effect.all([handle.kill(), handle.kill()], { concurrency: "unbounded" });
+
+        assert.equal(yield* fs.readFileString(path.join(directory, "stops.txt")), "K");
+        assert.isFalse(yield* fs.exists(path.join(directory, "helpers.txt")));
+      }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
+  );
+
+  // Before libuv 1.53 a spawn on one thread inherits the stdio pipes of a spawn running on
+  // another, which holds a short child's output open while a sibling outlives it.
+  it.live.runIf(isWindowsHost)(
+    "a short child's output ends while siblings run, with every spawn pool launching at once",
+    () =>
+      Effect.gen(function* () {
+        const host = yield* yield* WindowsJobHost;
+        const sdkSpawn = windowsJobSpawn(host);
+        const spawner = (pool: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>) =>
+          Effect.map(Layer.build(pool), Context.get(ChildProcessSpawner.ChildProcessSpawner));
+        const pools = [
+          yield* spawner(layer),
+          yield* spawner(SpawnWorker.layer.pipe(Layer.provide(NodeServices.layer))),
+        ];
+        const untilStdin = "process.stdin.resume()";
+        const short = "process.stdout.write('ok')";
+        const sdkChild = (script: string) =>
+          Effect.acquireRelease(
+            Effect.sync(() => sdkSpawn(process.execPath, ["-e", script], { windowsHide: true })),
+            (child) =>
+              Effect.sync(() => {
+                child.kill();
+              }),
+          );
+        const sibling = (pool: ChildProcessSpawner.ChildProcessSpawner["Service"]) =>
+          Effect.map(
+            pool.spawn(node(untilStdin, { stdin: { stream: Stream.never } })),
+            (child) => child.isRunning,
+          );
+        const output = (pool: ChildProcessSpawner.ChildProcessSpawner["Service"]) =>
+          Effect.flatMap(pool.spawn(node(short)), (child) =>
+            child.stdout.pipe(Stream.decodeText(), Stream.mkString),
+          );
+        // Each round's siblings are stopped as its scope closes, so stops overlap the next launches.
+        for (let round = 0; round < 10; round++) {
+          yield* Effect.gen(function* () {
+            const [outputs, siblings] = yield* Effect.all(
+              [
+                Effect.all(
+                  [
+                    ...pools.map(output),
+                    Effect.flatMap(sdkChild(short), (child) =>
+                      Effect.promise(() => NodeStreamConsumers.text(child.stdout!)),
+                    ),
+                  ],
+                  { concurrency: "unbounded" },
+                ),
+                Effect.all(
+                  [
+                    ...pools.map(sibling),
+                    Effect.map(sdkChild(untilStdin), (child) =>
+                      Effect.sync(() => child.exitCode === null),
+                    ),
+                  ],
+                  { concurrency: "unbounded" },
+                ),
+              ],
+              { concurrency: "unbounded" },
+            );
+            assert.deepEqual(outputs, ["ok", "ok", "ok"]);
+            assert.deepEqual(yield* Effect.all(siblings), [true, true, true]);
+          }).pipe(Effect.scoped);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.live.runIf(isWindowsHost)(
@@ -349,6 +419,32 @@ describe("WorkerProcessSpawner", () => {
       assert.equal(error.value.reason._tag, "NotFound");
     }).pipe(Effect.provide(layer)),
   );
+
+  it.live("frees the Windows spawn lock of a worker that died holding it", () =>
+    Effect.gen(function* () {
+      yield* Effect.scoped(Effect.flatMap(node("", quiet), (child) => child.exitCode));
+      yield* WorkerProcessSpawner.__testing.holdSpawnLock;
+      assert.notEqual(Atomics.load(windowsSpawnLock, 0), 0);
+
+      yield* WorkerProcessSpawner.__testing.stopWorker;
+
+      assert.equal(Atomics.load(windowsSpawnLock, 0), 0);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it("keeps a command's arguments out of its spawn error when Node names no path", () => {
+    const secret = "t3-secret-canary-7c1d";
+    const cause = Object.assign(new Error("spawn EINVAL"), { code: "EINVAL", syscall: "spawn" });
+
+    const error = WorkerProcessSpawner.__testing.toPlatformError(
+      "spawn",
+      cause,
+      ChildProcess.make("tool.cmd", ["--token", secret]),
+    );
+
+    assert.notInclude(`${error.message} ${JSON.stringify(error.reason)}`, secret);
+    assert.include(error.message, "tool.cmd");
+  });
 
   it.live("kills a child that was unreferenced and whose scope closed", () =>
     Effect.gen(function* () {
