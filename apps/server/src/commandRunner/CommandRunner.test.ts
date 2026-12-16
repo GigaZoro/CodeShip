@@ -899,6 +899,15 @@ const SPAWNS_ON_STOP_SCRIPT = [
   "",
 ].join("\n");
 
+/** Ignores SIGTERM in the command's group and records its pid once it does. */
+const IGNORES_SIGTERM_SCRIPT = [
+  "process.on('SIGTERM', () => {});",
+  "require('fs').writeFileSync('member.pid.tmp', String(process.pid));",
+  "require('fs').renameSync('member.pid.tmp', 'member.pid');",
+  "setInterval(() => {}, 60000);",
+  "",
+].join("\n");
+
 /** A running command's deadline passes, for the next server to find it overdue. */
 const passDeadline = (taskId: string) =>
   SqlClient.SqlClient.pipe(
@@ -2227,6 +2236,46 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         assert.equal((yield* commandRow(started.taskId))?.status, "stopped");
         yield* childExited;
         assert.isTrue(NodeFS.existsSync(NodePath.join(chat.workspace, "stopped")));
+      }),
+    );
+
+    it.effect("keeps cleanup pending for what a stop followed once ps cannot list processes", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-unlisted-followed");
+        const started = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: `${STOP_NOTING_CHILD} wait` })),
+        );
+        yield* awaitFile(NodePath.join(chat.workspace, "ready"));
+        // As a stop a restart cut short saved it; no process has a pid above Linux's largest.
+        NodeFS.writeFileSync(
+          NodePath.join(NodePath.dirname(started.logPath), "followed"),
+          "4194305 946684800\n",
+        );
+        yield* passDeadline(started.taskId);
+        const processRunner = yield* ProcessRunner.ProcessRunner;
+        const reported = yield* Deferred.make<void>();
+        yield* withServer(() => Deferred.await(reported)).pipe(
+          Effect.provideService(
+            Statement.CurrentTransformer,
+            observeDelivery(started.taskId, reported, "reported_at"),
+          ),
+          // Nothing ends what is followed, so each of the stop's waits lasts the whole grace.
+          Effect.provideService(CommandRunner.KillGrace, Duration.millis(200)),
+          Effect.provideService(ProcessRunner.ProcessRunner, {
+            run: (input) =>
+              input.command === "ps"
+                ? processRunner
+                    .run(input)
+                    .pipe(
+                      Effect.map((result) => ({ ...result, stdout: "Sat Jan  1 00:00:00 2000\n" })),
+                    )
+                : processRunner.run(input),
+          }),
+        );
+
+        const result = (yield* taskOf(chat.threadId, started.taskId))?.result ?? "";
+        assert.match(result, /^Timed out after .*; cleanup is still pending\./);
+        assert.include(result, "process 4194305 (not confirmed stopped)");
       }),
     );
 
@@ -3761,6 +3810,146 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         assert.match(
           (yield* taskOf(chat.threadId, started.taskId))?.result ?? "",
           /^Timed out and was stopped after /,
+        );
+      }),
+    );
+
+    it.effect("stops a timed-out command when the list of what it started cannot be saved", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-deadline-unsaved-list");
+        const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
+        const started = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: SLOW_TO_STOP_COMMAND })),
+        );
+        yield* ready;
+        yield* passDeadline(started.taskId);
+        const fs = yield* FileSystem.FileSystem;
+        const reported = yield* Deferred.make<void>();
+        yield* withServer(() => Deferred.await(reported)).pipe(
+          Effect.provideService(
+            Statement.CurrentTransformer,
+            observeDelivery(started.taskId, reported, "reported_at"),
+          ),
+          // A loaded machine must not turn its 2 s stop into a kill.
+          Effect.provideService(CommandRunner.KillGrace, Duration.minutes(1)),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            writeFileString: (target, data, options) =>
+              target.endsWith(`${NodePath.sep}followed.tmp`)
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "writeFileString",
+                      description: "no space left on device",
+                      pathOrDescriptor: target,
+                    }),
+                  )
+                : fs.writeFileString(target, data, options),
+          }),
+        );
+
+        assert.match(
+          (yield* taskOf(chat.threadId, started.taskId))?.result ?? "",
+          /^Timed out and was stopped after /,
+        );
+      }),
+    );
+
+    it.effect("leaves cleanup pending for a member of its group that runs as another user", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-deadline-foreign-member");
+        NodeFS.writeFileSync(NodePath.join(chat.workspace, "member.cjs"), IGNORES_SIGTERM_SCRIPT);
+        const pidFile = NodePath.join(chat.workspace, "member.pid");
+        const memberReady = awaitFile(pidFile);
+        const started = yield* withServer((runner) =>
+          runner.run(
+            callerOf(chat.threadId),
+            keyed({ command: `'${process.execPath}' member.cjs` }),
+          ),
+        );
+        yield* memberReady;
+        const member = Number(NodeFS.readFileSync(pidFile, "utf8"));
+        const memberStart = posixStartOf(member);
+        assert.isDefined(memberStart);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            // still runs here: ps lists the member's pid with the start it had.
+            if (posixStartOf(member) === memberStart) process.kill(member, "SIGKILL");
+          }),
+        );
+        // As for a process of another user: signals sent to it fail, and its group's skip it.
+        const kill = process.kill.bind(process);
+        const refused = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+          if (pid !== member) return kill(pid, signal);
+          throw Object.assign(new Error(`kill EPERM ${pid}`), { code: "EPERM" });
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => refused.mockRestore()));
+        yield* passDeadline(started.taskId);
+        const reported = yield* Deferred.make<void>();
+        yield* withServer(() => Deferred.await(reported)).pipe(
+          Effect.provideService(
+            Statement.CurrentTransformer,
+            observeDelivery(started.taskId, reported, "reported_at"),
+          ),
+        );
+
+        const result = (yield* taskOf(chat.threadId, started.taskId))?.result ?? "";
+        assert.match(result, /^Timed out after .*; cleanup is still pending\./);
+        assert.include(
+          result,
+          `process ${member} (runs as another user, which CodeShip may not signal)`,
+        );
+      }),
+    );
+
+    it.effect("still reports a kill when the first delivery of its result fails", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-deadline-killed-redelivered");
+        NodeFS.writeFileSync(NodePath.join(chat.workspace, "escape.cjs"), ESCAPING_CHILD_SCRIPT);
+        const pidFile = NodePath.join(chat.workspace, "escaped.pid");
+        const escapedReady = awaitFile(pidFile);
+        const started = yield* withServer((runner) =>
+          runner.run(
+            callerOf(chat.threadId),
+            keyed({ command: `'${process.execPath}' escape.cjs` }),
+          ),
+        );
+        yield* escapedReady;
+        const escaped = Number(NodeFS.readFileSync(pidFile, "utf8"));
+        const escapedStart = posixStartOf(escaped);
+        assert.isDefined(escapedStart);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            // still runs here: ps lists the escaped child's pid with the start it had.
+            if (posixStartOf(escaped) === escapedStart) process.kill(escaped, "SIGKILL");
+          }),
+        );
+        yield* passDeadline(started.taskId);
+        const reported = yield* Deferred.make<void>();
+        const observed = observeDelivery(started.taskId, reported, "reported_at");
+        let failed = false;
+        yield* withServer(() => Deferred.await(reported)).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (...args) => {
+            const [statement, sql] = args;
+            const [query, params] = statement.compile();
+            // Its result's hash is written first, before the task hears of it.
+            if (
+              failed ||
+              !query.includes("UPDATE command_runs") ||
+              params.at(-1) !== started.taskId ||
+              params[21] === null
+            )
+              return observed(...args);
+            failed = true;
+            return Effect.succeed(sql`SELECT * FROM command_runs_unreadable`);
+          }),
+        );
+
+        assert.isTrue(failed);
+        assert.match(
+          (yield* taskOf(chat.threadId, started.taskId))?.result ?? "",
+          /^Timed out and was killed after .*: it was still running 5s after CodeShip asked it to stop\./,
         );
       }),
     );
@@ -6293,6 +6482,38 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         assert.isFalse(fixture.groups.has(2147483000));
         assert.deepEqual(fixture.groupSignals, []);
       }),
+  );
+
+  it.effect("reports the scope's stop timeout as how long a command systemd killed ran on", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("unit-stop-killed");
+      const fixture = yield* windowsFixture;
+      const first = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "echo scoped" })),
+      ).pipe(Effect.provide(fixture.layer));
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE command_runs SET unit = 't3code-command-owned.scope', status = 'stopped' WHERE task_id = ${first.taskId}`;
+      fixture.processes.get(2147483000)!.alive = false;
+      const delivered = yield* Deferred.make<void>();
+      const agentScope = yield* AgentScope;
+      yield* withServer(() => Deferred.await(delivered)).pipe(
+        Effect.provideService(
+          Statement.CurrentTransformer,
+          observeDelivery(first.taskId, delivered),
+        ),
+        Effect.provideService(AgentScope, {
+          ...agentScope,
+          stopCommand: () => Effect.succeed("killed" as const),
+        }),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provide(fixture.layer),
+      );
+
+      assert.match(
+        (yield* taskOf(chat.threadId, first.taskId))?.result ?? "",
+        /^Cancelled and killed after .*: it was still running 10s after CodeShip asked it to stop\./,
+      );
+    }),
   );
 
   it.effect("adopts the POSIX wrapper's published identity despite rounded ps wall time", () =>

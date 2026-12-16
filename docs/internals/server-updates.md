@@ -511,9 +511,10 @@ unreadable, and its result arrives through normal task delivery. Recovery retrie
 and database failures after a restart too. Missing legacy evidence proves neither execution
 nor non-execution. A deadline stops the command and reports once that stop has ended or failed, so
 the result carries what the command printed while it stopped and says whether it stopped on
-SIGTERM, was killed after the grace, or still has cleanup pending. `task_cancel` hands a command to its runner, which closes the gate, stops the
-command and reports the result with the cancel's reason. The result says the command was stopped,
-that cleanup is still pending (when stopping fails or takes over 15 seconds), or that the
+SIGTERM, was killed after the grace (or after the scope's stop timeout, when systemd killed it),
+or still has cleanup pending. `task_cancel` hands a command to its runner, which closes the gate, stops the
+command and reports the result with the cancel's reason. The result says the command was stopped
+or killed, that cleanup is still pending (when stopping fails or takes over 15 seconds), or that the
 command was cancelled before it started, and the cancel's response gives the same outcome as its
 `cleanup`. A command that already wrote its exit status keeps it: a cancel or deadline reports it
 as exited with its code. One whose exit status cannot be read is stopped anyway, and its result
@@ -555,11 +556,12 @@ Without a scope, a process that left the command's group, as a spawner's `detach
 escapes the group's signals and is reparented once its parent ends, after which nothing ties it to
 the command. So each look during the stop reads the process table, follows what the wrapper and the
 followed processes started by PID and start time, and saves that list in the run folder before it
-signals anything; a stop a restart cuts short resumes from that list. It signals the followed
+signals anything; a stop a restart cuts short resumes from that list, and one that cannot save it
+signals anyway. It signals the followed
 processes outside the group itself and treats zombies as ended. A process that leaves the group and
 loses its parent between two looks escapes, and so does everything outside the group where `ps`
-cannot list processes. A followed process that SIGKILL did not end, that runs as another user, or
-that `ps` stopped listing keeps cleanup pending, and the result names it. A
+cannot list processes. What SIGKILL did not end, what runs as another user, in the group or out of
+it, and a followed process `ps` stopped listing keep cleanup pending, and the result names each. A
 running holder also proves the machine did not restart since launch, whatever step the wall clock
 took. Neither platform treats an I/O failure as a missing status file or a delay as proof that a
 launch cannot execute.
