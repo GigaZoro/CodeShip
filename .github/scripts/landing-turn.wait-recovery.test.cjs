@@ -163,13 +163,14 @@ test("a take whose push fails or times out is the lander's when origin took it, 
   const { root, origin, git, clone } = setup();
   try {
     const lander = clone("lander");
-    const { marker, uninstall } = loseNextAnswer(lander, origin, git);
+    const { marker, cuts, uninstall } = loseNextAnswer(lander, origin, git);
 
     const turn = acquire({ cwd: lander, remote: "origin", maxWaitMs: 0 });
     assert.deepEqual(
       [fs.existsSync(marker), git(origin, "rev-parse", "landing-lease/main")],
       [false, turn],
     );
+    assert.equal(cuts().length, 1);
     uninstall();
     // The lease is its wait's by the run id that wait made: another wait that names the same id does not get it.
     const { run_id: runId } = JSON.parse(
@@ -247,10 +248,11 @@ test("a take that reached origin but lost its answer is the lander's although an
   try {
     const lander = clone("lander");
     const other = clone("other");
-    const { uninstall } = loseNextAnswer(lander, origin, git, true);
+    const { cuts, uninstall } = loseNextAnswer(lander, origin, git, true);
     const epoch = Date.parse("2026-01-01T00:00:00Z");
     const pauses = [
       () => {
+        assert.equal(cuts().length, 1);
         uninstall();
         // An entry older than the lander's own joins while the lander cannot tell whether its take applied.
         const sha = entryCommit(other, "other", epoch - 1000);
@@ -288,13 +290,14 @@ test("a take whose answer was lost goes back through the queue when its lease ex
   try {
     const lander = clone("lander");
     const other = clone("other");
-    const { uninstall } = loseNextAnswer(lander, origin, git, true);
+    const { cuts, uninstall } = loseNextAnswer(lander, origin, git, true);
     const epoch = Date.parse("2026-01-01T00:00:00Z");
     let wall = epoch;
     let time = 0;
     let lost;
     const pauses = [
       () => {
+        assert.equal(cuts().length, 1);
         uninstall();
         lost = git(origin, "rev-parse", LEASE_REF);
         // The lease runs out before the lander can tell its take applied, and an older entry joins meanwhile.
@@ -337,7 +340,7 @@ test("a take whose lost answer is confirmed only after its lease expired goes ba
   try {
     const lander = clone("lander");
     const other = clone("other");
-    const { marker, uninstall } = loseNextAnswer(lander, origin, git);
+    const { marker, cuts, uninstall } = loseNextAnswer(lander, origin, git);
     const epoch = Date.parse("2026-01-01T00:00:00Z");
     const expired = epoch + LEASE_TTL_MS + 1000;
     let time = 0;
@@ -375,6 +378,7 @@ test("a take whose lost answer is confirmed only after its lease expired goes ba
     assert.equal(git(origin, "rev-parse", LEASE_REF), turn);
     const holder = JSON.parse(git(origin, "show", "-s", "--format=%B", turn).split("\n")[0]);
     assert.equal(Date.parse(holder.expires_at), expired + LEASE_TTL_MS);
+    assert.equal(cuts().length, 1);
     uninstall();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

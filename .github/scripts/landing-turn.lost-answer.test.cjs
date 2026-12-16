@@ -173,10 +173,11 @@ test("only the lander loses readback and uninstall restores its previous transpo
   const { origin, git, clone, lander, arm, push, commit } = fixture(t);
   const other = clone("reader");
   git(lander, "config", "remote.origin.receivepack", "git receive-pack");
-  const { reconnect, uninstall } = arm(true);
+  const { cuts, reconnect, uninstall } = arm(true);
   reconnect();
   const result = await push(`HEAD:${LEASE_REF}`);
   assert.equal(result.status, 128, result.stderr);
+  assert.equal(cuts().length, 1);
   assert.notEqual((await run(lander, "ls-remote", "origin")).status, 0);
   assert.equal(git(other, "ls-remote", "origin"), git(other, "ls-remote", origin));
   reconnect();
@@ -210,7 +211,7 @@ test("a missing transaction hook fails loudly before receive-pack can move a ref
   assert.ok(fs.existsSync(marker));
 });
 
-test("the transport passes opaque bytes and only originHooks installs the transaction hook", () => {
+test("the transport passes opaque bytes", () => {
   const wrapper = fs.readFileSync(
     require.resolve("./landing-turn.receive-pack.testkit.cjs"),
     "utf8",
@@ -222,6 +223,21 @@ test("the transport passes opaque bytes and only originHooks installs the transa
   );
   assert.doesNotMatch(wrapper, /chunk\s*[.[]|\bBuffer\b|refs\/heads\//);
   assert.match(wrapper, /stdio: \["inherit", "pipe", "inherit"\]/);
-  assert.match(originHooks.toString(), /"reference-transaction"/);
-  assert.doesNotMatch(records.replace(originHooks.toString(), ""), /reference-transaction/);
+});
+
+test("only originHooks installs the origin transaction hook", () => {
+  const records = fs.readFileSync(require.resolve("./landing-turn.records.testkit.cjs"), "utf8");
+  const owner = originHooks.toString();
+  assert.match(owner, /"reference-transaction"/);
+  assert.doesNotMatch(records.replace(owner, ""), /reference-transaction/);
+  for (const file of fs.readdirSync(__dirname).filter((name) => name.endsWith(".cjs"))) {
+    const source = fs.readFileSync(path.join(__dirname, file), "utf8").replace(owner, "");
+    // A local clone's .git/hooks probe is separate from the bare origin.
+    for (const [call] of source.matchAll(
+      /path\.(?:join|resolve)\([^()]*["']reference-transaction["']\s*\)/g,
+    )) {
+      assert.match(call, /["']\.git["']/, file);
+    }
+    assert.doesNotMatch(source, /["']hooks\/reference-transaction["']/, file);
+  }
 });

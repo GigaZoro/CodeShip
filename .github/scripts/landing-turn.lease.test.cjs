@@ -308,10 +308,11 @@ test("a renewal whose answer was lost keeps the turn, and the turn gives back th
     let renew;
     // Origin takes a renewal, but neither its answer nor the next read of the lease gets back.
     const renewUnheard = () => {
-      const { uninstall } = loseNextAnswer(holder, origin, git, true);
+      const { cuts, uninstall } = loseNextAnswer(holder, origin, git, true);
       const before = git(origin, "rev-parse", LEASE_REF);
       wall += LEASE_RENEW_MS;
       stderrOf(renew);
+      assert.equal(cuts().length, 1, "the renewal did not lose its reply");
       uninstall();
       assert.notEqual(git(origin, "rev-parse", LEASE_REF), before, "origin did not take it");
     };

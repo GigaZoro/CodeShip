@@ -460,10 +460,11 @@ test("AB#7666: CANDIDATE_REF fallback and error recovery (deleteLease, pushMain 
       await withTurn(
         { cwd: dir, remote: "origin", every: NO_RENEWAL },
         async (_turn, signal, _pushMain, publishCandidate) => {
-          const { uninstall } = loseNextAnswer(dir, origin, git, true);
+          const { cuts, uninstall } = loseNextAnswer(dir, origin, git, true);
           const pubOut = stderrOf(() => publishCandidate(tip));
           assert.equal(pubOut.result, false);
           assert.equal(signal.aborted, false);
+          assert.equal(cuts().length, 1, "the candidate push did not lose its reply");
           uninstall();
           // The ambiguous push actually applied CANDIDATE_REF and moved LEASE_REF to `pending` on origin.
           assert.equal(git(origin, "rev-parse", CANDIDATE_REF), tip);
