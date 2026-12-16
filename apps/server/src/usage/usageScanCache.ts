@@ -54,12 +54,13 @@ export const isLegacyScanCacheFileName = (name: string): boolean =>
 export const scanCacheSnapshotName = (writerId: string, seq: number) => `${writerId}-${seq}.json`;
 export const claimedLegacyScanCacheName = (claimId: string, legacyName: string) =>
   `legacy-${claimId}-${legacyName}`;
-/** Temporary files of an atomic write never match, so a sync cannot read a half-written file. */
-export function isScanCacheInput(name: string): boolean {
-  if (SNAPSHOT_NAME.test(name)) return true;
+export function isClaimedLegacyScanCacheName(name: string): boolean {
   const legacyName = CLAIMED_LEGACY_NAME.exec(name)?.[1];
   return legacyName !== undefined && isLegacyScanCacheFileName(legacyName);
 }
+/** Temporary files of an atomic write never match, so a sync cannot read a half-written file. */
+export const isScanCacheInput = (name: string): boolean =>
+  SNAPSHOT_NAME.test(name) || isClaimedLegacyScanCacheName(name);
 
 const SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
 

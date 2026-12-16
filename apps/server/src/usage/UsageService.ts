@@ -92,6 +92,7 @@ import {
   decodeScanCache,
   dedupeWithinFile,
   hasRetainedSuperseded,
+  isClaimedLegacyScanCacheName,
   isLegacyScanCacheFileName,
   isRetained,
   isFullSaveDue,
@@ -243,6 +244,7 @@ const decodeCacheShape = Schema.decodeUnknownOption(
     models: Schema.Array(Schema.String),
     sessions: Schema.Array(Schema.String),
     importedV11: Schema.optionalKey(Schema.Array(Schema.String)),
+    importedClaims: Schema.optionalKey(Schema.Array(Schema.String)),
     evictedReads: Schema.optionalKey(Schema.Record(Schema.String, EvictedRead)),
   }),
 );
@@ -689,6 +691,12 @@ export const make = Effect.gen(function* () {
   // snapshot covers so a restart cannot reimport rows after their missing time expires.
   const importedV11 = new Set<string>();
   const unsavedImports = new Set<string>();
+  /**
+   * Claimed older caches merged complete. Every full save names them, so after a stop between
+   * that save and the claim's delete, a restart deletes the claim unread. A new claim of the same
+   * older name has a new id and is imported in full.
+   */
+  const importedClaims = new Set<string>();
   const failedDeletes = new Set<string>();
   /** Characters in each name this process wrote or merged complete, to bound the store. */
   const storedChars = new Map<string, number>();
@@ -886,6 +894,11 @@ export const make = Effect.gen(function* () {
           for (const name of decoded.metadata?.importedV11 ?? []) {
             if (isScanCacheInput(name)) importedV11.add(name);
           }
+          for (const name of decoded.metadata?.importedClaims ?? []) {
+            if (isClaimedLegacyScanCacheName(name)) importedClaims.add(name);
+          }
+        } else if (isClaimedLegacyScanCacheName(path.basename(file))) {
+          importedClaims.add(path.basename(file));
         }
       } else {
         const name = path.basename(file);
@@ -1181,6 +1194,7 @@ export const make = Effect.gen(function* () {
         sources: Object.fromEntries(full ? sources : changedSources),
         coveredSince: Object.fromEntries(coveredSince),
         ...(imports.length === 0 ? {} : { importedV11: imports }),
+        ...(full && importedClaims.size > 0 ? { importedClaims: [...importedClaims] } : {}),
         ...(evictions.size === 0 ? {} : { evictedReads: Object.fromEntries(evictions) }),
       }),
     ).pipe(Effect.result);
@@ -1261,8 +1275,10 @@ export const make = Effect.gen(function* () {
       if (savedUsageGaps.delete(gapKey("list", dir))) recoveredLists.push(dir);
       return listed.success;
     });
+    // Claims come last: a snapshot merged before them can show one is already imported.
     const listStores = Effect.gen(function* () {
       const inputs: string[] = [];
+      const claims: string[] = [];
       for (const dir of [storeDir, previousStoreDir]) {
         const names = yield* list(dir);
         if (names === undefined) continue;
@@ -1270,10 +1286,10 @@ export const make = Effect.gen(function* () {
         for (const name of names.filter(isScanCacheInput)) {
           const file = path.join(dir, name);
           present.add(file);
-          inputs.push(file);
+          (isClaimedLegacyScanCacheName(name) ? claims : inputs).push(file);
         }
       }
-      return inputs;
+      return [...inputs, ...claims];
     });
 
     const listedAtMs = yield* Clock.currentTimeMillis;
@@ -1331,6 +1347,10 @@ export const make = Effect.gen(function* () {
           if (importedV11.has(path.basename(name))) continue;
         }
         if (ownSnapshots.has(name) || mergedInputs.has(name)) continue;
+        if (path.dirname(name) === storeDir && importedClaims.has(path.basename(name))) {
+          if (yield* deleteSavedUsage(name)) present.delete(name);
+          continue;
+        }
         if (unreadInputs.has(name) && !retryDue) continue;
         const outcome = yield* mergeSavedUsage(name);
         if (outcome === "missing") missing = true;
@@ -1375,6 +1395,11 @@ export const make = Effect.gen(function* () {
     if (listedStores.has(previousStoreDir)) {
       for (const name of importedV11) {
         if (!present.has(path.join(previousStoreDir, name))) importedV11.delete(name);
+      }
+    }
+    if (listedStores.has(storeDir)) {
+      for (const name of importedClaims) {
+        if (!present.has(path.join(storeDir, name))) importedClaims.delete(name);
       }
     }
     // A full save after this sync retires every saved input, so nothing but its own rows remains.

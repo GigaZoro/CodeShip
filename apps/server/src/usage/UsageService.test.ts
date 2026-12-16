@@ -5560,6 +5560,80 @@ describe("UsageService", () => {
       );
     }).pipe(Effect.scoped),
   );
+  it.live("retires an imported legacy cache after an interrupted import without reading it", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const archive = NodePath.join(stateDir, "usage-scan-cache-v10.json");
+        const isClaim = (file: string) => NodePath.basename(file).startsWith("legacy-");
+        const seed = yield* UsageService.make;
+        yield* seed.readSummary(WINDOW);
+        yield* seed.awaitPersisted;
+        const { path: snapshot, document: saved } = yield* onlySnapshot(stateDir);
+        yield* fs.writeFileString(archive, encodeUnknownJsonString({ ...saved, version: 10 }));
+        yield* fs.remove(snapshot);
+        yield* fs.remove(transcript);
+
+        // The import's full save lands; the process stops before the claimed archive is deleted.
+        const interrupted = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            remove: (file, options) =>
+              isClaim(file) ? Effect.fail(PERMISSION_DENIED("remove")) : fs.remove(file, options),
+          }),
+        );
+        assert.strictEqual(totalOutputTokens(yield* interrupted.readSummary(WINDOW)), 5);
+        yield* interrupted.awaitPersisted;
+        const [claim] = (yield* readStore(stateDir)).filter(({ name }) => isClaim(name));
+        assert.isDefined(claim);
+
+        const claimReads: string[] = [];
+        const countingClaimReads = {
+          ...fs,
+          readFileString: (file: string, encoding?: string) =>
+            Effect.suspend(() => {
+              if (isClaim(file)) claimReads.push(NodePath.basename(file));
+              return fs.readFileString(file, encoding);
+            }),
+        };
+        const restarted = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, countingClaimReads),
+        );
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 5);
+        yield* restarted.awaitPersisted;
+        assert.deepStrictEqual(claimReads, []);
+        assert.isFalse(yield* fs.exists(claim!.path));
+
+        // An older build that writes the same name again leaves a new archive under a new claim.
+        const sibling = NodePath.join(NodePath.dirname(transcript), "old-build.jsonl");
+        const { nr: _reparse, ...entry } = saved.files[transcript]!;
+        const records = entry.r.map((record) => [...record]);
+        records[0]![6] = 7;
+        records[0]![8] = "other-event";
+        yield* fs.writeFileString(
+          archive,
+          encodeUnknownJsonString({
+            ...saved,
+            version: 10,
+            files: { [sibling]: { ...entry, r: records } },
+          }),
+        );
+        const updated = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, countingClaimReads),
+        );
+        assert.strictEqual(totalOutputTokens(yield* updated.readSummary(WINDOW)), 12);
+        yield* updated.awaitPersisted;
+        assert.lengthOf(claimReads, 1);
+        assert.notStrictEqual(claimReads[0], claim!.name);
+        assert.isEmpty((yield* readStore(stateDir)).filter(({ name }) => isClaim(name)));
+      }).pipe(
+        Effect.provide(layerService({ prefix: "usage-cache-interrupted-import", home, settings })),
+      );
+    }).pipe(Effect.scoped),
+  );
   it.live("keeps the larger legacy row when two older caches observed it at once", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
