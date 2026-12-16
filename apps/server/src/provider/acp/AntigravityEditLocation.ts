@@ -124,6 +124,18 @@ const changedLines = (hunks: ReadonlyArray<StructuredPatchHunk>) =>
     0,
   );
 
+export function antigravityEditChunks(rawInput: unknown, locations?: unknown) {
+  const edit = Option.getOrUndefined(decodeEditInput(pascalKeys(rawInput)));
+  if (edit === undefined) return undefined;
+  const announced = lineOf(Option.getOrUndefined(decodeLocations(locations))?.[0]?.line);
+  const listed = "ReplacementChunks" in edit ? edit.ReplacementChunks : [edit];
+  return listed.map((chunk) => ({
+    ...chunk,
+    StartLine: lineOf(chunk.StartLine) ?? (listed.length === 1 ? announced : undefined),
+    EndLine: lineOf(chunk.EndLine),
+  }));
+}
+
 /**
  * Antigravity reports replacements as bare old/new snippets. `StartLine` only starts the
  * runtime's search range, so a chunk is placed at its unique match in the pre-edit file within
@@ -136,15 +148,8 @@ export function antigravityEditPatch(input: {
   /** Pass only while the edit is pending, when the file still holds the old text. */
   readonly readPreEditFile?: ((path: string) => string | undefined) | undefined;
 }): string | typeof ANTIGRAVITY_EDIT_DIFF_OMITTED | undefined {
-  const edit = Option.getOrUndefined(decodeEditInput(pascalKeys(input.rawInput)));
-  if (edit === undefined) return undefined;
-  const announced = lineOf(Option.getOrUndefined(decodeLocations(input.locations))?.[0]?.line);
-  const listed = "ReplacementChunks" in edit ? edit.ReplacementChunks : [edit];
-  const chunks = listed.map((chunk) => ({
-    ...chunk,
-    StartLine: lineOf(chunk.StartLine) ?? (listed.length === 1 ? announced : undefined),
-    EndLine: lineOf(chunk.EndLine),
-  }));
+  const chunks = antigravityEditChunks(input.rawInput, input.locations);
+  if (chunks === undefined) return undefined;
   let file: string | undefined;
   let fileRead = false;
   const textSize = chunks.reduce(

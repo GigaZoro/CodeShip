@@ -48,7 +48,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { modelSelectionsEqual, withLegacyThinkingLevelOption } from "@t3tools/shared/model";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
-import { stableStringify } from "@t3tools/shared/relaySigning";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
   compactDynamicToolOutput,
@@ -725,6 +724,10 @@ export interface AcpAdapterV2Flavor {
   ) => AcpAdapterV2SubagentUpdate | undefined;
   readonly isProvisionalSubagentTool?: (toolCall: AcpToolCallState) => boolean;
   readonly normalizeToolCall?: (toolCall: AcpToolCallState) => AcpToolCallState;
+  readonly extractEditChunks?: (
+    rawInput: unknown,
+    locations: unknown,
+  ) => ReadonlyArray<unknown> | undefined;
   readonly isCancelledToolCall?: (payload: unknown) => boolean;
   readonly extractProposedPlanMarkdown?: (toolCall: AcpToolCallState) => string | undefined;
   readonly extractBackgroundTaskId?: (toolCall: AcpToolCallState) => string | undefined;
@@ -1533,25 +1536,27 @@ export function acpToolCallSnippetEdit(content: unknown) {
     : undefined;
 }
 
-// Failed edits often have no diff. Keep the attempted text so different retries on one
-// file have different loop-guard signatures, even when the error is the same.
-function failedEditInput(input: Record<string, unknown> | undefined) {
+// A batch or range is an operation, not the contents of the file before an edit.
+function failedEditInput(
+  input: Record<string, unknown> | undefined,
+  chunks: ReadonlyArray<unknown> | undefined,
+) {
   if (!input) return undefined;
-  const edits = input.Edits ?? input.edits;
-  if (Array.isArray(edits) && edits.length > 0) return { oldStr: stableStringify(edits) };
-  if (typeof edits === "string" && edits.length > 0) return { oldStr: edits };
+  const edits = chunks ?? input.Edits ?? input.edits;
+  if ((Array.isArray(edits) || typeof edits === "string") && edits.length > 0) {
+    return { editInputHash: McpProviderSessions.hashToolInput({ edits }) };
+  }
+  if (typeof input.Target === "object" && input.Target !== null) {
+    return {
+      editInputHash: McpProviderSessions.hashToolInput({
+        target: input.Target,
+        replacement: input.Replacement,
+      }),
+    };
+  }
   const text = (...values: unknown[]) => values.find((value) => typeof value === "string");
-  const oldStr =
-    typeof input.Target === "object" && input.Target !== null
-      ? stableStringify(input.Target)
-      : text(input.Target, input.old_string, input.oldText, input.TargetContent, input.old_str);
-  const newStr = text(
-    input.Replacement,
-    input.new_string,
-    input.newText,
-    input.ReplacementContent,
-    input.new_str,
-  );
+  const oldStr = text(input.Target, input.old_string, input.oldText, input.old_str);
+  const newStr = text(input.Replacement, input.new_string, input.newText, input.new_str);
   if (oldStr === undefined && newStr === undefined) return undefined;
   return {
     ...(oldStr === undefined ? {} : { oldStr }),
@@ -2297,6 +2302,7 @@ const ACP_SUBAGENT_TRAILING_DRAIN_POLL_MS = [
 ] as const;
 
 function buildAcpStandardToolTurnItem(input: {
+  readonly extractEditChunks: AcpAdapterV2Flavor["extractEditChunks"];
   readonly base: {
     readonly id: OrchestrationV2TurnItem["id"];
     readonly threadId: ThreadId;
@@ -2351,15 +2357,24 @@ function buildAcpStandardToolTurnItem(input: {
     };
     const content = toolCall.data.content;
     if (status === "failed") {
-      const edit = acpToolCallSnippetEdit(content) ?? failedEditInput(rawInputRecord);
+      const edit = failedEditInput(
+        rawInputRecord,
+        input.extractEditChunks?.(rawInput, toolCall.data.locations),
+      );
+      const snippet = acpToolCallSnippetEdit(content);
       const error =
         toolResultErrorText(rawOutput) ?? textFromUnknown(rawOutput) ?? textFromUnknown(content);
-      // Some providers supply only a patch as input. Keep it separate from the failure text.
-      const patch = edit === undefined ? acpToolCallDiffPatch(content) : undefined;
+      const patch =
+        !snippet && (!edit || !error?.trim()) ? acpToolCallDiffPatch(content) : undefined;
+      const diffStr = error?.trim() ? error : patch;
       return {
         ...fileChange,
-        ...(edit ?? (patch === undefined ? {} : { oldStr: patch })),
-        ...(error === undefined ? {} : { diffStr: error }),
+        ...(edit ??
+          (patch === undefined
+            ? {}
+            : { editInputHash: McpProviderSessions.hashToolInput({ patch }) })),
+        ...snippet,
+        ...(diffStr === undefined ? {} : { diffStr }),
       };
     }
     if (changes.length === 0 && acpToolCallDiffUnpreviewable(content)) {
@@ -4632,6 +4647,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         : { output: acpMcpToolCallOutput(rawOutput) }),
                     }
                   : buildAcpStandardToolTurnItem({
+                      extractEditChunks: flavor.extractEditChunks,
                       base,
                       toolCall,
                       status,
@@ -6143,6 +6159,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return;
           } else {
             turnItem = buildAcpStandardToolTurnItem({
+              extractEditChunks: flavor.extractEditChunks,
               base,
               toolCall,
               status,

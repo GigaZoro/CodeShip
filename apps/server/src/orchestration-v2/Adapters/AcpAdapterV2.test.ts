@@ -39,6 +39,8 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import { normalizeAntigravityToolCall } from "../../provider/acp/AntigravityProtocol.ts";
+import { antigravityEditChunks } from "../../provider/acp/AntigravityEditLocation.ts";
 import { assert, beforeAll, describe, it } from "@effect/vitest";
 import { GrokSettings } from "@t3tools/provider-grok/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -108,7 +110,11 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 import { appendUserInputAttachmentPaths } from "../../provider/userInputAttachments.ts";
-import { makeRunLoopGuardState, stepRunLoopGuard } from "../RunLoopGuard.ts";
+import {
+  extractToolItemErrorSignature,
+  makeRunLoopGuardState,
+  stepRunLoopGuard,
+} from "../RunLoopGuard.ts";
 
 import { makeGrokAcpAdapterFlavor } from "@t3tools/provider-grok/testing";
 import {
@@ -4190,7 +4196,10 @@ describe("AcpAdapterV2", () => {
   });
   type ScriptedTextStep = EffectAcpSchema.SessionUpdate | { readonly advance: Duration.Input };
 
-  const runScriptedTextTurn = Effect.fnUntraced(function* (steps: ReadonlyArray<ScriptedTextStep>) {
+  const runScriptedTextTurn = Effect.fnUntraced(function* (
+    steps: ReadonlyArray<ScriptedTextStep>,
+    flavor: Pick<AcpAdapterV2Flavor, "normalizeToolCall" | "extractEditChunks"> = {},
+  ) {
     type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
     let handler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
     const instanceId = ProviderInstanceId.make("acp-named-text-resume");
@@ -4198,6 +4207,7 @@ describe("AcpAdapterV2", () => {
       instanceId,
       selfInvocation: yield* resolveSelfInvocation(),
       flavor: {
+        ...flavor,
         driver: ACP_TEST_DRIVER,
         capabilities: AcpProviderCapabilitiesV2,
         makeRuntime: makeMockRuntime({
@@ -4359,10 +4369,41 @@ describe("AcpAdapterV2", () => {
         Replacement: "fixed",
       })),
     },
+    {
+      label: "multi_replace_file_content with a different last chunk",
+      inputs: ["first", "second", "third"].map((TargetContent) => ({
+        ReplacementChunks: [
+          { TargetContent: "shared", ReplacementContent: "fixed" },
+          { TargetContent, ReplacementContent: "" },
+        ],
+      })),
+    },
+    {
+      label: "snake case edits with different search ranges",
+      inputs: [1, 2, 3].map((start_line) => ({
+        start_line,
+        end_line: start_line + 1,
+        target_content: "same",
+        replacement_content: "fixed",
+      })),
+    },
+    {
+      label: "snake case replacement chunks",
+      inputs: ["first", "second", "third"].map((replacement_content) => ({
+        replacement_chunks: [{ target_content: "same", replacement_content }],
+      })),
+    },
   ])("counts failed ACP $label on one file by the attempted edit", ({ inputs }) =>
     Effect.gen(function* () {
       const path = "/repo/README.md";
       const attempts = [...inputs, inputs[2], inputs[2]];
+      const errors = [
+        "Target not found",
+        "Target not found",
+        "Target not found",
+        "Retry failed",
+        undefined,
+      ];
       const events = yield* runScriptedTextTurn(
         attempts.flatMap((input, index): ScriptedTextStep[] => [
           thought(`thought-${index}`, "Retry"),
@@ -4378,17 +4419,23 @@ describe("AcpAdapterV2", () => {
             sessionUpdate: "tool_call_update",
             toolCallId: `edit-${index}`,
             status: "failed",
-            rawOutput: { error: { message: "Target not found" } },
+            ...(errors[index] ? { rawOutput: { error: { message: errors[index] } } } : {}),
           },
         ]),
+        {
+          normalizeToolCall: normalizeAntigravityToolCall,
+          extractEditChunks: antigravityEditChunks,
+        },
       );
       const guard = makeRunLoopGuardState({ role: "delegated" });
+      let attempt = 0;
       const decisions = events.flatMap((event) => {
         if (event.type !== "turn_item.updated") return [];
         const item = event.turnItem;
         if (item.type !== "file_change" || item.status !== "failed") return [];
         assert.equal(item.fileName, path);
-        assert.equal(item.diffStr, "Target not found");
+        assert.equal(item.diffStr, errors[attempt++]);
+        if (item.editInputHash !== undefined) assert.notProperty(item, "oldStr");
         assert(item.runId !== null && item.providerThreadId !== null);
         const decision = stepRunLoopGuard(guard, {
           event,
@@ -4401,6 +4448,35 @@ describe("AcpAdapterV2", () => {
       });
       assert.deepEqual(decisions, [null, null, null, null, "thrash_circuit_breaker"]);
       assert.equal(guard.failuresBySignature.size, 3);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps a failed patch distinct from file contents and from its diagnostic", () =>
+    Effect.gen(function* () {
+      const patch = "@@ -1 +1 @@\n-old\n+new\n";
+      const events = yield* runScriptedTextTurn(
+        [undefined, "Edit failed"].map((error, index): ScriptedTextStep => ({
+          sessionUpdate: "tool_call",
+          toolCallId: `patch-${index}`,
+          kind: "edit",
+          title: "Running edit_file",
+          status: "failed",
+          content: [{ type: "diff", changes: [], patch: { format: "git_patch", text: patch } }],
+          rawInput: { path: "/repo/README.md" },
+          ...(error ? { rawOutput: { error } } : {}),
+        })),
+      );
+      const edits = events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "file_change"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.deepEqual(
+        edits.map((edit) => edit.diffStr),
+        [patch, "Edit failed"],
+      );
+      for (const edit of edits) assert.notProperty(edit, "oldStr");
+      assert.equal(new Set(edits.map(extractToolItemErrorSignature)).size, 1);
     }).pipe(Effect.provide(layerTest)),
   );
 

@@ -46,6 +46,7 @@ import {
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
+import { antigravityEditChunks } from "../../provider/acp/AntigravityEditLocation.ts";
 import {
   type AntigravitySessionLogWatcher,
   makeAntigravitySessionLogWatcher,
@@ -813,6 +814,7 @@ export function makeAntigravityAcpAdapterFlavor(
     },
     extractElicitationForm: extractAntigravityElicitationForm,
     normalizeToolCall: normalizeAntigravityToolCall,
+    extractEditChunks: antigravityEditChunks,
     extractSubagentUpdate: extractAntigravitySubagentUpdate,
     supportsImagePrompts: true,
     compactViaAdvertisedCommand: true,

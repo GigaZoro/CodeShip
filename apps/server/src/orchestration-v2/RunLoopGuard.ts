@@ -273,10 +273,12 @@ function toolInput(item: OrchestrationV2TurnItem): unknown {
       return item.input.trim() ? item.input : undefined;
     case "dynamic_tool":
       return item.input;
-    case "file_change":
+    case "file_change": {
+      const paths = item.changes?.map(({ operation, path, oldPath }) => [operation, path, oldPath]);
+      if (item.editInputHash !== undefined) return [item.fileName, paths, item.editInputHash];
       return [
         item.fileName,
-        item.changes?.map(({ operation, path, oldPath }) => [operation, path, oldPath]),
+        paths,
         // A failed edit's diagnostic can vary on every retry. Some providers only supply a patch.
         item.status === "failed" && (item.oldStr !== undefined || item.newStr !== undefined)
           ? undefined
@@ -284,6 +286,7 @@ function toolInput(item: OrchestrationV2TurnItem): unknown {
         item.oldStr,
         item.newStr,
       ];
+    }
     case "file_search": {
       const pattern = nonEmptyTrimmed(item.pattern);
       return pattern === undefined ? undefined : [pattern, nonEmptyTrimmed(item.title)];

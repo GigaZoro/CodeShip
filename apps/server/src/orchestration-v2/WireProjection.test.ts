@@ -624,6 +624,11 @@ describe("orchestration V2 wire projection", () => {
       newStr: "new code",
     });
     expect(projectTurnItemForWire(contentOnly)).not.toHaveProperty("newStr");
+    const attempt = { ...contentOnly, status: "failed" as const, editInputHash: "a".repeat(64) };
+    const stored = decodeTurnItemJson(encodeTurnItemJson(decodeTurnItem(attempt)));
+    expect(stored).toMatchObject({ editInputHash: attempt.editInputHash });
+    expect(projectTurnItemForWire(attempt)).not.toHaveProperty("editInputHash");
+    expect(projectTurnItemForDetail(attempt)).not.toHaveProperty("editInputHash");
     const failed = projectTurnItemForWire({
       ...item,
       status: "failed",
