@@ -61,6 +61,7 @@ import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import * as AdmissionJournal from "./AdmissionJournal.ts";
+import { TEST_MACHINE_SEATS } from "../testUtils/machineSeats.ts";
 
 const GIB = 1024 ** 3;
 const LOCAL_ENV_ID = EnvironmentId.make("env:local");
@@ -3357,7 +3358,10 @@ describe("RepoConcurrencyAdmission.check", () => {
               Layer.provide(
                 ConfigProvider.layer(
                   ConfigProvider.fromEnv({
-                    env: { [RepoCapTuning.REPO_IMPLEMENTATION_CAP_ENV]: "2" },
+                    env: {
+                      [RepoCapTuning.REPO_IMPLEMENTATION_CAP_ENV]: "2",
+                      T3CODE_MACHINE_IMPLEMENTATION_SLOTS: TEST_MACHINE_SEATS,
+                    },
                   }),
                 ),
               ),

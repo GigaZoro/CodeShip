@@ -129,6 +129,7 @@ import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.t
 import * as ReviewAssignmentRegistry from "./ReviewAssignmentRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode } from "./delegatedTaskModes.ts";
+import { TEST_MACHINE_SEATS } from "../testUtils/machineSeats.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -14592,10 +14593,10 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   layer,
                   ConfigProvider.layer(
                     ConfigProvider.fromEnv({
-                      env:
-                        input.localFull === true
-                          ? { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: "0" }
-                          : {},
+                      env: {
+                        T3CODE_MACHINE_IMPLEMENTATION_SLOTS:
+                          input.localFull === true ? "0" : TEST_MACHINE_SEATS,
+                      },
                     }),
                   ),
                 ),

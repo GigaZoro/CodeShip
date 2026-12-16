@@ -197,7 +197,7 @@ export default mergeConfig(
       // Parallel sqlite/git/worktree/orchestration tests introduce load-sensitive flakes.
       fileParallelism: false,
       sequence: { sequencer: WeightedShardSequencer },
-      setupFiles: ["./src/testUtils/managedServiceEnv.setup.ts"],
+      setupFiles: ["./src/testUtils/serverTestEnv.setup.ts"],
       hookTimeout: 120_000,
       testTimeout: 120_000,
       // The upgrade chaos harness boots real servers several times per scenario, so it runs
