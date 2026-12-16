@@ -457,8 +457,7 @@ export const installWorktreeDependencies = async (
     }
     return digests;
   } finally {
-    // Cleanup must not replace published digests or an install error. The setup owner
-    // records the stage before publishing its terminal marker and disposes it afterwards.
+    // The setup owner defers Windows cleanup so a lock cannot mask the install result.
     if (stage && deferCleanup) deferCleanup(stage);
     else if (stage) await removeWindowsDependencyStage(staging, stage.ino);
     else await NodeFSP.rm(staging, { recursive: true, force: true });

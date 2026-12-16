@@ -384,7 +384,8 @@ not download.
 - **Interrupted worktree setup.**
   On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
   A retry also cleans up a recognized `.t3/setup-stage` from a completed or failed run.
-  Keep `.t3/setup-stage-cleanup` with the stage. It records which directory setup can finish removing after an interruption. Storage cleanup holds the worktree while a stage remains.
+  Keep `.t3/setup-stage-cleanup` with the stage. It identifies the directory and tells setup whether to resume removal or leave it alone.
+  Storage cleanup holds the worktree while a stage remains.
   Setup reports why it keeps a stage when it can't confirm ownership or an installer may still be writing.
   Before moving a stage or a `setup-owner-<pid>` directory aside, verify the setup process and its child installers have stopped and preserve any files you need.
   If `.t3/setup-install-in-place` blocks a retry, verify the same processes have stopped, move the named marker aside, and rerun setup.

@@ -3004,10 +3004,15 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               expect(held.output).toContain("stage-entry-changed");
               expect(yield* fs.readFileString(late)).toBe("keep");
               yield* fs.remove(late);
-              const repeated = yield* runSetup(true);
+              const repeated = yield* withLockedWindowsFile(receipt, runSetup(true));
               expect(repeated.success, repeated.output).toBe(true);
               expect(yield* fs.exists(setupStage), repeated.output).toBe(false);
-              expect(yield* fs.exists(receipt)).toBe(false);
+              expect(repeated.output).toContain("Removed dependency stage at");
+              expect(repeated.output).not.toContain("Preserving dependency stage at");
+              expect(yield* fs.exists(receipt)).toBe(true);
+              const finished = yield* runSetup(true);
+              expect(finished.success, finished.output).toBe(true);
+              expect(yield* fs.exists(receipt), finished.output).toBe(false);
               expect(yield* fs.readFileString(sentinel)).toBe("keep");
               break;
             }

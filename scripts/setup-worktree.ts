@@ -90,7 +90,7 @@ type StageIdentity = Pick<NodeFS.BigIntStats, "ino" | "birthtimeNs">;
 const stageKey = (stage: StageIdentity) => `${stage.ino}/${stage.birthtimeNs}`;
 const stageWarning = (error: unknown) => {
   const reason = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`Preserving dependency stage at ${staging}. ${reason}\n`);
+  process.stderr.write(`Dependency stage cleanup incomplete in ${markerDir}. ${reason}\n`);
 };
 
 // A later fallback can publish its own terminal marker while an orphan installer
@@ -169,8 +169,8 @@ const cleanDependencyStage = async (
       ? BigInt(match[3])
       : NodeFS.lstatSync(stageReceipt, { bigint: true }).mtimeNs;
     await removeWindowsDependencyStage(staging, stage.ino, finished);
-    if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
     process.stderr.write(`Removed dependency stage at ${staging}.\n`);
+    if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
   } catch (error) {
     stageWarning(error);
   }
