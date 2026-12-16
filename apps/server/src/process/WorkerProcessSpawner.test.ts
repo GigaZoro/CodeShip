@@ -32,6 +32,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
+import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import { timeoutProcessOption } from "./processDeadline.ts";
 import * as WorkerProcessSpawner from "./WorkerProcessSpawner.ts";
 
@@ -376,15 +377,16 @@ describe("WorkerProcessSpawner", () => {
   );
 
   // Node runs owned.js for the job host's "owned" mode, so the worker's Windows start runs on every
-  // OS. The host reports its own pid as the command's once the delay passed, then ends.
-  const commandOfHostReportingAfter = (delayMs: number) =>
+  // OS. The host reports its own pid as the command's, then ends.
+  const commandOfReportingHost = (scheduleReport: string) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-late-host-" });
       yield* fs.writeFileString(
         path.join(directory, "owned.js"),
-        `setTimeout(() => require("node:fs").writeSync(4, "S " + process.pid + " 133000000000000000\\n"), ${delayMs});`,
+        `const report = () => require("node:fs").writeSync(4, "S " + process.pid + " 133000000000000000\\n");
+         ${scheduleReport}`,
       );
       return ChildProcess.make("provider.exe", [], { ...quiet, cwd: directory }).pipe(
         Effect.provideService(WindowsJobHost, Effect.succeed(process.execPath)),
@@ -393,7 +395,7 @@ describe("WorkerProcessSpawner", () => {
 
   it.live("a start whose host reports after a stall past the deadline is not timed out", () =>
     Effect.gen(function* () {
-      const command = yield* commandOfHostReportingAfter(300);
+      const command = yield* commandOfReportingHost("setTimeout(report, 300);");
       yield* WorkerProcessSpawner.__testing.slowStarts(2_000);
 
       const started = yield* command.pipe(timeoutProcessOption("1 second"));
@@ -412,16 +414,27 @@ describe("WorkerProcessSpawner", () => {
   // takes no time: the start ends during the settle and still has to return to its caller.
   it.effect("a deadline on time waits for a start whose host reports after it", () =>
     Effect.gen(function* () {
-      const command = yield* commandOfHostReportingAfter(300);
+      const host = yield* makeProcessProbe;
+      const command = yield* commandOfReportingHost(`
+        (async () => {
+          ${processProbeSource(host.port)}
+          probe.once("end", report);
+        })();
+      `);
       const start = yield* Effect.forkScoped(command.pipe(timeoutProcessOption("1 second")), {
         startImmediately: true,
       });
 
+      // The cwd check is asynchronous. Wait for the worker to launch the host before expiry.
+      yield* host.started;
       yield* TestClock.adjust("1 second");
+      assert.isUndefined(start.pollUnsafe());
+      yield* host.release;
       const started = yield* Fiber.join(start);
 
       assert.isTrue(Option.isSome(started));
       if (Option.isSome(started)) yield* started.value.exitCode;
+      yield* host.exited;
     }).pipe(
       Effect.scoped,
       Effect.provide(Layer.merge(NodeServices.layer, layer)),
