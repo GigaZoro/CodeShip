@@ -958,22 +958,30 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       }),
   );
 
-  it.effect.each(["ref", "metadata", "checkout"])(
+  it.effect.each([
+    "ref",
+    "metadata",
+    "checkout",
+    "relative metadata",
+    "relative Windows metadata",
+  ] as const)(
     "keeps a late disk error after worktree stderr truncation without quoting filenames (%s)",
     (failure) =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const diagnostic = {
+          ref: "cannot lock ref 'refs/heads/private-name'",
+          metadata: `cannot mkdir ${cwd}/.git/worktrees/private-name`,
+          checkout: `cannot mkdir '${cwd}/checkout/private-name'`,
+          "relative metadata":
+            "could not create leading directories of '.git/worktrees/private-name'",
+          "relative Windows metadata":
+            "could not create leading directories of '.git\\worktrees\\private-name'",
+        }[failure];
         const { driver } = yield* raceOnce(
           (args) => isWorktreeAdd(args) && !args.includes("-h"),
-          "x".repeat(1_000_100) +
-            "\nfatal: " +
-            (failure === "ref"
-              ? "cannot lock ref 'refs/heads/private-name'"
-              : failure === "metadata"
-                ? `cannot mkdir ${cwd}/.git/worktrees/private-name`
-                : `cannot mkdir '${cwd}/checkout/private-name'`) +
-            ": No space left on device\n",
+          "x".repeat(1_000_100) + `\nfatal: ${diagnostic}: No space left on device\n`,
         );
         const error = yield* driver
           .createWorktree({

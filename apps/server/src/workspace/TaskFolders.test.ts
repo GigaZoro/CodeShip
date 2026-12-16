@@ -1648,6 +1648,42 @@ it.live("checks disk again when a waiting restore gets its layout turn", () => {
   );
 });
 
+it.live("restores across three volumes when only the source checkout is full", () => {
+  let full = "";
+  const probes: string[] = [];
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, run, fileSystem } = yield* fixture;
+      const main = yield* repository("metadata-drive");
+      const api = path.join(tmp, "shop", "api");
+      yield* run(main, "worktree", "add", "-b", "api", api);
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api);
+      const { taskFolder } = yield* create("restore");
+      const missing = path.join(taskFolder.root, "api");
+      yield* removeFixtureDirectory(missing);
+      yield* run(api, "worktree", "prune");
+      full = api;
+      yield* (yield* TaskFolders.TaskFolders).restore({
+        taskFolder,
+        branch: "restore",
+        projectCommands: "permitted",
+        recreate: ({ repositoryPath, worktreePath }) =>
+          run(repositoryPath, "worktree", "add", "-q", worktreePath, "restore"),
+      });
+      assert.isTrue(yield* fileSystem.exists(missing));
+      assert.include(probes, path.join(main, ".git"));
+      assert.include(probes, missing);
+      assert.notInclude(probes, api);
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => {
+      if (full) probes.push(target);
+      return { blocks: 2 ** 22, bsize: 1024, bavail: target === full ? 0 : 2 ** 21 };
+    }),
+  );
+});
+
 it.live("restores a missing checkout when an intact sibling has a full metadata volume", () => {
   let full = "";
   return withState((state) =>

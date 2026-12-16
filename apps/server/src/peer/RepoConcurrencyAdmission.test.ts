@@ -25,8 +25,10 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { ChildProcessSpawner } from "effect/process";
+import * as Semaphore from "effect/Semaphore";
 import * as TestClock from "effect/testing/TestClock";
 
+import { makeGitDiskDirectoryReader } from "../worktreesDirectory.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -1167,13 +1169,58 @@ describe("RepoConcurrencyAdmission.check", () => {
     ),
   );
 
+  it.live(
+    "warns without paths on failed Git metadata discovery and stays quiet outside repositories",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const processes = yield* VcsProcess.VcsProcess;
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "private-name-" });
+        const locate = yield* makeGitDiskDirectoryReader;
+        const messages: unknown[] = [];
+        const logger = Logger.make(({ message }) => messages.push(message));
+        const read = locate(cwd).pipe(Effect.provide(Logger.layer([logger])));
+        assert.equal(yield* read, cwd);
+        assert.notInclude(JSON.stringify(messages), "Git metadata");
+        yield* processes.run({
+          operation: "test",
+          command: "git",
+          args: ["init", "-b", "main"],
+          cwd,
+        });
+        yield* fs.writeFileString(path.join(cwd, ".git", "config"), "[invalid private-name\n");
+        assert.equal(yield* read, cwd);
+        const logged = JSON.stringify(messages);
+        assert.include(logged, "Git metadata");
+        assert.notInclude(logged, "private-name");
+        assert.notInclude(logged, ".git/config");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+      ),
+  );
+
   it.effect("continues checking the destination when metadata discovery stalls", () =>
     Effect.gen(function* () {
       const warnings: unknown[] = [];
+      const slot = yield* Semaphore.make(1);
+      const cleanup = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const result = yield* Deferred.make<void>();
       const logger = Logger.make(({ message }) => warnings.push(message));
       const layer = makeAdmissionLayer({
         options: {
-          commonGitDir: () => Effect.never,
+          commonGitDir: () =>
+            slot.withPermit(
+              Effect.never.pipe(
+                Effect.ensuring(
+                  Deferred.succeed(cleanup, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                  ),
+                ),
+              ),
+            ),
           worktreesDirectory: Effect.succeed("/checkout"),
         },
         statfs: async (target) => ({
@@ -1186,8 +1233,17 @@ describe("RepoConcurrencyAdmission.check", () => {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
         const fiber = yield* admission
           .check({ projectId: TARGET_PROJECT_ID, createsWorktree: true })
-          .pipe(Effect.timeout("3 seconds"), Effect.forkChild({ startImmediately: true }));
-        yield* TestClock.adjust("3 seconds");
+          .pipe(
+            Effect.tap(() => Deferred.succeed(result, undefined)),
+            Effect.forkChild({ startImmediately: true }),
+          );
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("1500 millis");
+          assert.isTrue(yield* Deferred.isDone(cleanup));
+          assert.isTrue(Option.isNone(yield* slot.withPermitsIfAvailable(1)(Effect.void)));
+          assert.isTrue(yield* Deferred.isDone(result));
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+        yield* slot.withPermit(Effect.void);
         assert.deepEqual((yield* Fiber.join(fiber)).diskShortage, {
           volume: "worktree",
           freeBytes: 0,

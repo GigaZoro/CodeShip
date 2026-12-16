@@ -831,12 +831,15 @@ const make = Effect.gen(function* () {
     });
 
   const checkFolderSpace = Effect.fnUntraced(function* (
-    projectRoot: string,
     destination: string,
     repositories: ReadonlyArray<string>,
+    layoutRoot?: string,
   ) {
     const metadata = yield* diskMetadataDirectories(repositories, locateMetadata);
-    const shortage = yield* checkWorkspaceDisk([projectRoot, ...metadata], destination);
+    const shortage = yield* checkWorkspaceDisk(
+      layoutRoot ? [layoutRoot, ...metadata] : metadata,
+      destination,
+    );
     if (shortage) {
       return yield* new TaskFolderError({
         operation: "create",
@@ -875,7 +878,7 @@ const make = Effect.gen(function* () {
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
     const allocateFailed = fail("create", "Could not create the worktree folder");
-    yield* checkFolderSpace(taskPlan.projectRoot, base, [
+    yield* checkFolderSpace(base, [
       ...(taskPlan.projectIsRepository ? [taskPlan.projectRoot] : []),
       ...taskPlan.repositories.map((repo) => repo.path),
     ]);
@@ -1237,7 +1240,7 @@ const make = Effect.gen(function* () {
               // delete. Noted only once the command is cleared: one refused after its wait made
               // nothing to roll back.
               // A custom layout may create branches in any tracked repository.
-              checkFolderSpace(taskPlan.projectRoot, root, checkedOutFrom).pipe(
+              checkFolderSpace(root, checkedOutFrom, taskPlan.projectRoot).pipe(
                 Effect.andThen(branchNames(checkedOutFrom).pipe(Effect.mapError(listFailed))),
                 Effect.map((before) => () => {
                   for (const [index, repositoryPath] of checkedOutFrom.entries()) {
@@ -1716,10 +1719,11 @@ const make = Effect.gen(function* () {
           branch,
           undefined,
           paths,
-          checkFolderSpace(taskFolder.projectRoot, taskFolder.root, [
-            ...(taskFolder.projectIsWorktree ? [taskFolder.projectRoot] : []),
-            ...paths,
-          ]).pipe(
+          checkFolderSpace(
+            taskFolder.root,
+            [...(taskFolder.projectIsWorktree ? [taskFolder.projectRoot] : []), ...paths],
+            taskFolder.projectRoot,
+          ).pipe(
             Effect.andThen(
               fileSystem
                 .makeDirectory(taskFolder.root, { recursive: true })
@@ -1743,9 +1747,7 @@ const make = Effect.gen(function* () {
             detail: `${checkout.worktreePath} holds a checkout that is not a worktree of ${checkout.repositoryPath}. Move it away to restore the thread's worktree.`,
           });
         }
-        yield* checkFolderSpace(checkout.repositoryPath, checkout.worktreePath, [
-          checkout.repositoryPath,
-        ]);
+        yield* checkFolderSpace(checkout.worktreePath, [checkout.repositoryPath]);
         yield* fileSystem
           .makeDirectory(path.dirname(checkout.worktreePath), { recursive: true })
           .pipe(Effect.mapError(restoreFailed));

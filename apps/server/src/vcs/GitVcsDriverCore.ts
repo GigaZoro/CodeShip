@@ -74,6 +74,7 @@ import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import {
   DEFAULT_MAX_OUTPUT_BYTES,
   gitConfigEnv,
+  isNonRepositoryGitStderr,
   serverGitConfigEnv,
   unsetInheritedRepositoryEnv,
 } from "./VcsProcess.ts";
@@ -314,6 +315,8 @@ function gitWriteVolume(line: string, volumes: CheckoutVolumes | undefined, wind
       if (index >= 0 && /[/:'"\s]/.test(diagnostic.charAt(index + root.length))) return volume;
     }
   }
+  // Git can report its registration directory relative to the command's cwd.
+  if (/(?:^|[\s'"])(?:\.{1,2}[\\/])*\.git[\\/]/i.test(line)) return "repository";
   if (
     /^(?:error|fatal): (?:unable to (?:write file|create (?:file|symlink))|cannot create directory at) /i.test(
       line,
@@ -760,21 +763,8 @@ export function isMissingGitCwdError(error: GitCommandError): boolean {
   );
 }
 
-// Git 2.56+ and Git for Windows report a `.git` file pointing nowhere as "... does not point to a
-// valid repository"; older releases said "not a git repository". Both mean the cwd is not a repository.
-const NON_REPOSITORY_STDERR_PHRASES = [
-  "not a git repository",
-  "does not point to a valid repository",
-] as const;
+export { isNonRepositoryGitStderr };
 
-export function isNonRepositoryGitStderr(stderr: string): boolean {
-  const normalized = stderr.toLowerCase();
-  return (
-    NON_REPOSITORY_STDERR_PHRASES.some((phrase) => normalized.includes(phrase)) ||
-    // `git -C <dir>` on a folder that is gone, such as a removed worktree a turn still names.
-    (normalized.includes("cannot change to") && normalized.includes("no such file or directory"))
-  );
-}
 const UNTRACKED_FILES_SHOWN_CONFIG_VALUES = new Set(["normal", "all", "true", "yes", "on", "1"]);
 function untrackedFilesHiddenByConfig(value: string | null): boolean {
   return value !== null && !UNTRACKED_FILES_SHOWN_CONFIG_VALUES.has(value.toLowerCase());
