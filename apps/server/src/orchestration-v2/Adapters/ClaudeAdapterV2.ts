@@ -17992,7 +17992,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return yield* ProviderAdapter.executionProfileRefusal(
                   CLAUDE_PROVIDER,
                   turnInput,
-                  "Claude could not verify the payer of its active query.",
+                  "Claude could not confirm which account pays for this turn. Retry the turn.",
                 );
             }
             const expected = turnInput.expectedExecutionProfile;
@@ -18008,7 +18008,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return yield* ProviderAdapter.executionProfileRefusal(
                   CLAUDE_PROVIDER,
                   turnInput,
-                  "Claude did not acknowledge the required model and options.",
+                  "Claude did not confirm the selected model and options. Retry the turn.",
                 );
               }
             }
@@ -18264,7 +18264,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   return yield* ProviderAdapter.executionProfileRefusal(
                     CLAUDE_PROVIDER,
                     turnInput,
-                    "The buffered wake has already been delivered.",
+                    "This wake-up was already delivered. Send a message to continue.",
                   );
                 yield* attachTurn;
                 const buffered = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];

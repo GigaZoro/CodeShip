@@ -3528,7 +3528,7 @@ export const layerWithOptions = (
                             input,
                             changingCredentials.has(runtime.instanceId)
                               ? "Provider sign-in is changing. Try again after it finishes."
-                              : "The provider session was released while the turn started.",
+                              : "The provider session closed while this turn was starting. Retry the turn.",
                           ),
                         ),
                   ),

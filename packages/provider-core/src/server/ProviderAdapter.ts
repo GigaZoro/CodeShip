@@ -693,7 +693,11 @@ export function dispatchProviderTurn(
   const send = operation === "compact" ? runtime.compactThread : runtime.startTurn;
   if (!send)
     return Effect.fail(
-      executionProfileRefusal(runtime.driver, input, "Compaction is unavailable."),
+      executionProfileRefusal(
+        runtime.driver,
+        input,
+        "This provider cannot compact the conversation.",
+      ),
     );
   const admission = verifyProviderPrompt(runtime, input);
   if (
@@ -769,7 +773,7 @@ function verifyProviderPrompt(runtime: ProviderAdapterV2SessionRuntime, input: A
       executionProfileRefusal(
         runtime.driver,
         input,
-        "The selected provider cannot confirm this execution profile.",
+        "The selected provider cannot confirm the chosen model and options. Retry the turn; if it keeps failing, choose another model.",
       ),
     );
   }
@@ -780,7 +784,7 @@ function verifyProviderPrompt(runtime: ProviderAdapterV2SessionRuntime, input: A
         executionProfileRefusal(
           runtime.driver,
           input,
-          "The provider cannot confirm billing on its active session.",
+          "The provider cannot confirm which account pays for this turn. Retry the turn.",
         ),
     ),
   );

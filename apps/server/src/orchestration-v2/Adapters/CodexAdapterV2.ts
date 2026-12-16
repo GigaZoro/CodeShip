@@ -9698,7 +9698,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return yield* ProviderAdapter.executionProfileRefusal(
                   CODEX_PROVIDER,
                   turnInput,
-                  "Codex could not confirm the native compaction payer.",
+                  "Codex could not confirm which account pays to compact this conversation. Try again.",
                 );
               if (turnInput.expectedExecutionProfile)
                 yield* confirmExecutionProfile(turnInput, turnInput.expectedExecutionProfile).pipe(

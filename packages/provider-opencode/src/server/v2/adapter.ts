@@ -5180,7 +5180,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                   return yield* ProviderAdapter.executionProfileRefusal(
                     driver,
                     turnInput,
-                    "OpenCode did not acknowledge the selected model and options.",
+                    "OpenCode did not confirm the selected model and options. Retry the turn.",
                   );
                 }
               }

@@ -622,15 +622,23 @@ it("shows T3.CodeShip's own refusal before the prompt instead of blaming the pro
     {
       cause: {
         _tag: "AutoQuotaFundingUnverified",
-        message: "Auto could not verify the active provider account.",
+        message: "Auto could not check the provider account it chose. Retry the turn.",
       },
-      message: "Auto could not verify the active provider account.",
+      message: "Auto could not check the provider account it chose. Retry the turn.",
       detail: "ProviderAdapterTurnStartError > AutoQuotaFundingUnverified",
     },
     {
-      cause: "Claude did not acknowledge the required model and options.",
-      message: "Claude did not acknowledge the required model and options.",
+      cause: "Claude did not confirm the selected model and options. Retry the turn.",
+      message: "Claude did not confirm the selected model and options. Retry the turn.",
       detail: "ProviderAdapterTurnStartError > TurnStartRefusedError",
+    },
+    {
+      cause: new ProviderAdapter.ProviderResumeUnsupportedError({
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerThreadId: ProviderThreadId.make("provider-thread:refused"),
+      }),
+      message: "This provider cannot resume without a new message. Send a message to continue.",
+      detail: "ProviderAdapterTurnStartError > ProviderResumeUnsupportedError",
     },
   ]) {
     const refused = refuse(cause);

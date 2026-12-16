@@ -6354,7 +6354,7 @@ effectIt.effect.each([
         kind: "nonzero-exit",
       }),
       "Auto account unverified": new AutoQuotaFundingUnverified({
-        message: "Auto could not verify the active provider account.",
+        message: "Auto could not check the provider account it chose. Retry the turn.",
       }),
     } as const;
     const cause = Object.hasOwn(causes, row.cause)

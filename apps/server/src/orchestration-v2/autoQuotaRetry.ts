@@ -61,7 +61,7 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
     const { instanceId, model } = decision.selection;
     if (!cwd)
       return yield* new AutoQuotaFundingUnverified({
-        message: "The initialized provider workspace is unknown.",
+        message: "Auto could not tell which workspace this turn runs in. Retry the turn.",
       });
     const observed = input.registry.observeAutoStartAccount
       ? yield* input.registry.observeAutoStartAccount(instanceId)
@@ -71,7 +71,7 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
       const isOnline = yield* NetworkProbe;
       if (!(yield* isOnline)) return yield* new AutoAccountCheckOfflineError({ instanceId });
       return yield* new AutoQuotaFundingUnverified({
-        message: "Auto could not verify the active provider account.",
+        message: "Auto could not check the provider account it chose. Retry the turn.",
       });
     }
     const context = yield* input.accounts.quotaCandidateContext({
@@ -91,7 +91,7 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
       !context.executableInstanceIds.has(instanceId)
     ) {
       return yield* new AutoQuotaFundingUnverified({
-        message: "The selected account is no longer available.",
+        message: "The account Auto chose is no longer available. Retry the turn.",
       });
     }
     const peers = context.providers.filter(
@@ -160,7 +160,8 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
     );
     if (!allowed)
       return yield* new AutoQuotaFundingUnverified({
-        message: "Auto could not confirm the selected login and funding for this workspace.",
+        message:
+          "Auto could not confirm that the account it chose can pay for this workspace. Retry the turn.",
       });
     return current.auth.fundingScope === "workspace"
       ? {

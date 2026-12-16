@@ -3571,7 +3571,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 return yield* ProviderAdapter.executionProfileRefusal(
                   PI_PROVIDER,
                   turnInput,
-                  "Pi did not acknowledge the selected model and options.",
+                  "Pi did not confirm the selected model and options. Retry the turn.",
                 );
               }
             }

@@ -3012,7 +3012,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 return yield* ProviderAdapter.executionProfileRefusal(
                   CursorAgentSdk.CURSOR_PROVIDER,
                   turnInput,
-                  "Cursor did not acknowledge the selected model and options.",
+                  "Cursor did not confirm the selected model and options. Retry the turn.",
                 );
               }
             }

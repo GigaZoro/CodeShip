@@ -2234,7 +2234,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             hasMuseApiKey(options.environment) ||
             !(yield* probeMuseSubscription(host, hostStartedAt)).included
           )
-            return yield* refusal("Muse could not confirm subscription funding on this host.");
+            return yield* refusal(
+              "Muse could not confirm that its subscription pays for this turn. Check the Muse sign-in on this machine, then retry the turn.",
+            );
           const { session: actual } = yield* request(
             "session/read",
             { excludeItems: true },

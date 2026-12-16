@@ -265,7 +265,7 @@ describe("autoQuotaCapacities", () => {
           online,
         );
         expect(makeProviderFailure({ cause: refused, class: "provider_error" })).toMatchObject({
-          message: "Auto could not verify the active provider account.",
+          message: "Auto could not check the provider account it chose. Retry the turn.",
           code: "turn_start_failed",
         });
       }),

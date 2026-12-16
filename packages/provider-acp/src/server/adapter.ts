@@ -11209,7 +11209,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 return yield* ProviderAdapter.executionProfileRefusal(
                   driver,
                   turnInput,
-                  "ACP did not confirm the selected profile and its required funding in this session.",
+                  "The agent did not confirm the selected model and the account that pays for it. Retry the turn.",
                 );
               }
             }
