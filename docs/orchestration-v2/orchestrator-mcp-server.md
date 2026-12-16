@@ -277,6 +277,7 @@ orchestration_error
 thread_credential_required
 target_required
 memory_short
+disk_full
 auto_mode_unavailable
 no_answer
 unreachable
@@ -286,6 +287,10 @@ peer_envelope_error
 peer_schema_error
 version_mismatch
 ```
+
+`disk_full` means the receiving machine refused the start because the repository
+or worktree volume had too little space. The failure reports `freeBytes`.
+Free space on that machine before retrying.
 
 `no_answer` means the linked environment did not complete its handshake or
 return the tool reply. `executed: "no"` means the tool was never sent.

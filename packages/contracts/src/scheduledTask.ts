@@ -317,6 +317,8 @@ export const ScheduledTaskRunSkipReason = Schema.Literals([
   "live_run_limit",
   /** This machine's memory read short, so nothing new started on it. */
   "memory",
+  /** The repository or checkout volume lacks space. The error gives the available bytes. */
+  "disk_full",
   /** The repository already had its maximum concurrent active or landing implementation threads across linked machines. */
   "repo_capacity",
   /** A machine that would run this one-machine task follows another claim protocol, named in `ranOn`. */

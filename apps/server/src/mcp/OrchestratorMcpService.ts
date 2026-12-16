@@ -929,9 +929,11 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
   },
 );
 
-/** The receiving machine's seats or memory turned the start away. */
+/** The receiving machine declined the start before creating a thread. */
 const isAdmissionRefusal = (error: OrchestratorMcpFailure) =>
-  error.code === "repo_capacity_full" || error.code === "memory_short";
+  error.code === "repo_capacity_full" ||
+  error.code === "memory_short" ||
+  error.code === "disk_full";
 
 /**
  * Refuses another machine's delegated child before anything is created while this machine's
@@ -5913,6 +5915,7 @@ const make = Effect.gen(function* () {
                     projections,
                     projectId: input.target?.projectId ?? parent.thread.projectId,
                     delegatingThreadId: parent.thread.id,
+                    ...(input.isolation === "worktree" ? { createsWorktree: true } : {}),
                     // A local shared child of this project works in its parent's checkout; an
                     // isolated one gets a worktree of the project's own repository.
                     ...(foreignProjectId === undefined && input.isolation !== "worktree"

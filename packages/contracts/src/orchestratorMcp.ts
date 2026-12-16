@@ -2222,6 +2222,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "thread_credential_required",
       "target_required",
       "memory_short",
+      "disk_full",
       /** The repository already reached its per-repo concurrent implementation thread cap across linked machines. */
       "repo_capacity_full",
       /** A thread whose intent holds no repository slot asked to land or run check:changed. */
@@ -2253,6 +2254,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "option_unsupported",
     ]),
     message: Schema.String,
+    freeBytes: Schema.optional(NonNegativeInt),
     /** Whether the requested tool could have executed on the linked environment. */
     executed: Schema.optional(Schema.Literals(["no", "unknown"])),
     tool: Schema.optional(Schema.String),

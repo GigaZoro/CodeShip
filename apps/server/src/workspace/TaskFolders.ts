@@ -46,7 +46,7 @@ import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
-import * as ServerConfig from "../config.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -58,7 +58,7 @@ import {
   removeEmptyDirectory,
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
-import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import { makeWorktreesDirectoryReader } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -326,7 +326,8 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const digest = yield* Digest.Digest;
-  const config = yield* ServerConfig.ServerConfig;
+  const readWorktreesDirectory = yield* makeWorktreesDirectoryReader;
+  const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
   const settings = yield* ServerSettings.ServerSettingsService;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const git = yield* GitWorkflowService.GitWorkflowService;
@@ -385,7 +386,14 @@ const make = Effect.gen(function* () {
   const fail =
     (operation: TaskFolderError["operation"], prefix: string) =>
     (cause: unknown): TaskFolderError =>
-      new TaskFolderError({ operation, detail: `${prefix}: ${failureDetail(cause)}`, cause });
+      new TaskFolderError({
+        operation,
+        detail: `${prefix}: ${failureDetail(cause)}`,
+        ...(isGitCommandError(cause) && cause.reason === "disk_full"
+          ? { reason: cause.reason, freeBytes: cause.freeBytes }
+          : {}),
+        cause,
+      });
 
   // A project that lays its own thread folder out says so in its `t3.json`.
   const projectFile = (projectRoot: string) =>
@@ -821,13 +829,7 @@ const make = Effect.gen(function* () {
     taskPlan: TaskFolderPlan,
     branch: string,
   ) {
-    const parent = resolveWorktreesDirectory(
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
-        .worktreesDirectory,
-      config.worktreesDir,
-      path,
-      yield* HostProcess.HomeDirectory,
-    );
+    const parent = yield* readWorktreesDirectory;
     if (parent === null) {
       return yield* new TaskFolderError({
         operation: "create",
@@ -851,6 +853,16 @@ const make = Effect.gen(function* () {
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
     const allocateFailed = fail("create", "Could not create the worktree folder");
+    // A project layout command can create its own branches without going through the Git driver.
+    const shortage = yield* checkWorkspaceDisk(taskPlan.projectRoot, base);
+    if (shortage) {
+      return yield* new TaskFolderError({
+        operation: "create",
+        reason: "disk_full",
+        freeBytes: shortage.freeBytes,
+        detail: HostResources.describeDiskShortage(shortage),
+      });
+    }
     yield* fileSystem
       .makeDirectory(path.dirname(base), { recursive: true })
       .pipe(Effect.mapError(allocateFailed));
@@ -1179,7 +1191,8 @@ const make = Effect.gen(function* () {
                 (reason) =>
                   Cause.isFailReason(reason) &&
                   isGitCommandError(reason.error) &&
-                  reason.error.operation === "GitVcsDriver.createWorktree.createBranch",
+                  (reason.error.operation === "GitVcsDriver.createWorktree.createBranch" ||
+                    reason.error.operation === "GitVcsDriver.createWorktree.preflight"),
               );
             if (branchMissingIn.has(cwd) && !refused) branchMadeIn.push(cwd);
           });

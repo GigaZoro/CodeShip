@@ -1,3 +1,4 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import {
   type EnvironmentId,
   type ProjectId,
@@ -40,6 +41,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import { makeWorktreesDirectoryReader } from "../worktreesDirectory.ts";
 import { implementationGateFailure } from "./ImplementationGates.ts";
 import { makeMainBranchHealth } from "./MainBranchHealth.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
@@ -151,6 +153,7 @@ export interface RepoConcurrencyDecision {
   readonly breakdown: ReadonlyArray<RepoConcurrencyMachineCount>;
   readonly gateFailure?: NonNullable<ReturnType<typeof implementationGateFailure>>;
   readonly memoryShortage?: MemoryShortage;
+  readonly diskShortage?: HostResources.DiskShortage;
   readonly observedAtMs?: number;
   /**
    * The landing chat whose unit this child joins in a seat a waiting member lends, so it takes
@@ -195,6 +198,8 @@ export interface RepoConcurrencyCheckInput {
    * this checkout when the thread has none, such as a root chat landing another repository.
    */
   readonly checkoutPath?: string | null;
+  /** A fresh checkout also needs space on the configured worktree volume. */
+  readonly createsWorktree?: boolean;
   /** Who sent the messages this wake starts; only a drain sender makes it rework. */
   readonly senderThreadIds?: ReadonlyArray<ThreadId>;
   /**
@@ -212,6 +217,7 @@ export interface RepoConcurrencyCheckInput {
 export interface RepoConcurrencyAdmissionOptions {
   readonly limit?: number;
   readonly probeTimeout?: Duration.Input;
+  readonly worktreesDirectory?: Effect.Effect<string | null>;
 }
 
 /** What a peer published for this repository, by its first matching key. */
@@ -345,6 +351,13 @@ const NO_REPOSITORY_TARGET: AdmissionTarget = { keys: [], workspaceRoot: "" };
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
 ): OrchestratorMcpFailure {
+  if (decision.diskShortage) {
+    return new OrchestratorMcpFailure({
+      code: "disk_full",
+      freeBytes: decision.diskShortage.freeBytes,
+      message: HostResources.describeDiskShortage(decision.diskShortage),
+    });
+  }
   if (decision.memoryShortage !== undefined) {
     return new OrchestratorMcpFailure({
       code: "memory_short",
@@ -404,6 +417,9 @@ const REPO_CAP_QUEUED_ADVICE =
 
 /** Why a send to an idle implementation thread was queued instead of started. */
 export function formatRepoCapQueuedReason(decision: RepoConcurrencyDecision): string {
+  if (decision.diskShortage) {
+    return `This message is queued until disk space is available. The ${decision.diskShortage.volume} volume has ${decision.diskShortage.freeBytes} bytes free.`;
+  }
   return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_QUEUED_ADVICE}`;
 }
 
@@ -510,6 +526,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly wakeThreadId?: ThreadId;
   readonly wakeLeavesPassiveIntent?: boolean;
   readonly checkoutPath?: string | null;
+  readonly createsWorktree?: boolean;
   readonly exempt?: boolean;
   readonly use: (decision: RepoConcurrencyDecision | undefined) => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
@@ -525,6 +542,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
         ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
         ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
         ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
+        ...(input.createsWorktree ? { createsWorktree: true } : {}),
         ...(input.exempt === true ? { exempt: true } : {}),
       },
       (decision) => input.use(decision),
@@ -640,6 +658,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const slotRepositoryDeps = { projects, readRepositoryIdentity };
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
+  const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const worktreeCapacity = Option.getOrUndefined(
     yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
@@ -1207,6 +1226,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     input: Pick<
       RepoConcurrencyCheckInput,
       | "scheduledPurpose"
+      | "createsWorktree"
       | "senderThreadIds"
       | "linkedSenderDrains"
       | "slotHolderOnly"
@@ -1218,6 +1238,36 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const { scheduledPurpose, senderThreadIds } = input;
     const linkedSenderDrains = input.linkedSenderDrains === true;
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
+    if (workspaceRoot !== "") {
+      const destination =
+        input.createsWorktree && options.worktreesDirectory
+          ? yield* options.worktreesDirectory
+          : null;
+      const diskShortage = yield* checkWorkspaceDisk(workspaceRoot, destination ?? undefined);
+      if (diskShortage) {
+        yield* journal.record({
+          mode: enforce ? "enforce" : "shadow",
+          repoKey: targetKeys[0],
+          wakeThreadId: wake?.threadId,
+          purpose: scheduledPurpose,
+          gateFailure: "disk_full",
+          ...diskShortage,
+          requested: requestedCount,
+          wouldAdmit: false,
+          evaluationMs: Number((yield* Clock.monotonicTimeNanos) - startedAtNanos) / 1e6,
+        });
+        const decision: RepoConcurrencyDecision = {
+          allowed: false,
+          activeCount: 0,
+          requestedCount,
+          limit: yield* capFor(targetKeys),
+          repoKey: targetKeys[0] ?? null,
+          breakdown: [],
+          diskShortage,
+        };
+        return { decision, seats: 0, slots: 0, viaUnit: false, seat: undefined };
+      }
+    }
     const inFlight = inFlightForKeys(targetKeys);
     const pendingSeats = machineReservations;
     const inThisRepository = (keys: Iterable<string>) =>
@@ -1990,9 +2040,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 });
 
 export const layerLive = (options?: RepoConcurrencyAdmissionOptions) =>
-  Layer.effect(RepoConcurrencyAdmission, make(options));
+  Layer.effect(RepoConcurrencyAdmission, make(options)).pipe(Layer.provide(NodePath.layer));
 
-export const layer = layerLive();
+export const layer = Layer.unwrap(
+  Effect.map(makeWorktreesDirectoryReader, (worktreesDirectory) =>
+    layerLive({ worktreesDirectory }),
+  ),
+);
 
 export const layerTest = (
   impl?:

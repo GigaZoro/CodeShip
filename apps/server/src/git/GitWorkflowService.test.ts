@@ -10,6 +10,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -88,6 +89,34 @@ const unmergedWorkRepo = Effect.gen(function* () {
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowService", (it) => {
+  it.effect("refuses a released worktree before restoring its branch on a full disk", () =>
+    Effect.gen(function* () {
+      const { cwd, root, git, driver, workflow } = yield* unmergedWorkRepo;
+      const { commitSha } = yield* driver.resolveCommit({ cwd, revision: "HEAD" });
+      const result = yield* workflow
+        .createWorktree(
+          { cwd, path: root + "/resumed", refName: "main", newRefName: "task" },
+          {
+            releasedBranch: {
+              previousHead: commitSha,
+              baseRef: "main",
+              durableRefs: ["refs/heads/main"],
+              recordedBase: { name: "main", ref: "refs/heads/main", receiptHash: "a".repeat(64) },
+            },
+          },
+        )
+        .pipe(Effect.result);
+      assert.equal((yield* git(cwd, ["branch", "--list", "task"])).stdout, "");
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+    }).pipe(
+      Effect.provide(layerUnmergedWork()),
+      Effect.provideService(WorkspaceStatFs, async () => ({ blocks: 1, bsize: 4096, bavail: 0 })),
+      Effect.scoped,
+    ),
+  );
+
   it.effect(
     "finishes a released branch configuration after an interruption without replacing a live base",
     () =>

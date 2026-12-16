@@ -1219,6 +1219,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
                 projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
                 projectId,
+                ...(strategy?.type === "worktree" ? { createsWorktree: true } : {}),
                 ...(workspaceStrategy?.type === "existing_worktree"
                   ? { checkoutPath: workspaceStrategy.worktreePath }
                   : {}),

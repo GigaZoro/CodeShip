@@ -756,7 +756,10 @@ const runHistoryLayer = (
         ServerSettings.layerTest(),
         memory,
         ManagedPolicy.layerTest(),
-        Layer.mock(ThreadLaunchService.ThreadLaunchService)({ launch }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+          launch,
+          isNonGitProject: () => Effect.succeed(false),
+        }),
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
           namedProjectsRoot: "/projects",
           isScratchProject: () => Effect.succeed(false),
@@ -998,15 +1001,15 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       ]);
       expect(runs[1]?.error).toContain("Claude is out of usage until Friday.");
 
-      // Each task keeps its latest 50 runs, and older ones from the last 90 days; the list shows
-      // the newest 110, room for 50 runs and the six quiet skip buckets.
+      // The list has room for 50 runs and ten skips in each of seven quiet skip buckets.
+      const listLimit = 50 + 10 * 7;
       const sql = yield* SqlClient.SqlClient;
       const insertRun = (runId: string, startedAt: string) =>
         sql`INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at, outcome)
           VALUES (${runId}, ${task.id}, 'scheduled', ${startedAt}, 'succeeded')`;
       yield* insertRun("expired", "2026-08-01T00:00:00.000Z");
       yield* insertRun("in-window", "2026-08-13T00:00:00.000Z");
-      for (let index = 0; index < 110; index += 1) {
+      for (let index = 0; index < listLimit; index += 1) {
         yield* insertRun(
           `recent-${index}`,
           DateTime.formatIso(
@@ -1017,14 +1020,14 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       yield* TestClock.adjust("1 minute");
       yield* service.runNow({ id: task.id });
       const kept = (yield* service.listRuns({ id: task.id })).runs;
-      expect(kept).toHaveLength(110);
+      expect(kept).toHaveLength(listLimit);
       expect(kept[0]?.threadId).toBe("thread-second");
       const stored = yield* sql<{ run_id: string }>`
         SELECT run_id FROM scheduled_task_runs WHERE run_id IN ('expired', 'in-window')`;
       expect(stored).toEqual([{ run_id: "in-window" }]);
       const counted = yield* sql<{ count: number }>`
         SELECT COUNT(*) AS count FROM scheduled_task_runs WHERE task_id = ${task.id}`;
-      expect(counted).toEqual([{ count: 114 }]);
+      expect(counted).toEqual([{ count: listLimit + 4 }]);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -2831,6 +2834,9 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
         Ref.update(checked, (inputs) => [...inputs, input]).pipe(
           Effect.as({
             allowed: false,
+            ...(input.createsWorktree
+              ? { diskShortage: { volume: "worktree" as const, freeBytes: 1234 } }
+              : {}),
             activeCount: 4,
             requestedCount: 1,
             limit: 4,
@@ -2849,7 +2855,10 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
         ScheduledTaskService.CHANGED_IN_APP,
       );
       const { task: fresh } = yield* service.upsert(
-        yield* historyTask("Fresh", { schedule: runAt }),
+        yield* historyTask("Fresh", {
+          schedule: runAt,
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        }),
         ScheduledTaskService.CHANGED_IN_APP,
       );
       const { task: inWorktree } = yield* service.upsert(
@@ -2878,6 +2887,12 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
       );
       yield* TestClock.adjust("35 seconds");
       yield* Fiber.join(deferred);
+
+      expect((yield* service.listRuns({ id: fresh.id })).runs[0]).toMatchObject({
+        skipReason: "disk_full",
+        error: expect.stringContaining("1234 bytes"),
+        threadId: null,
+      });
 
       // A bound run wakes its thread where it already works, whatever worktree the task names; a
       // run that starts a new thread has none to wake, and one in an existing worktree is checked

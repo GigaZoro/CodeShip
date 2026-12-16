@@ -144,6 +144,7 @@ const HOST_SNAPSHOT: HostResourcesSnapshot = {
 };
 
 function makeAdmissionDependencies(input: {
+  readonly statfs?: HostResources.StatFs;
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
   readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
@@ -178,6 +179,10 @@ function makeAdmissionDependencies(input: {
   return Layer.mergeAll(
     Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
     MemoryAdmission.layerTest(),
+    Layer.succeed(
+      HostResources.WorkspaceStatFs,
+      input.statfs ?? (async () => ({ blocks: 2 * GIB, bsize: 1, bavail: GIB })),
+    ),
     Layer.succeed(HostResources.HostResources, {
       read: Effect.succeed(HOST_SNAPSHOT),
     }),
@@ -1060,6 +1065,65 @@ describe("RepoConcurrencyAdmission.check", () => {
     availableBytes: 1024,
     reserveBytes: 2 * GIB,
   } as const;
+
+  it.effect.each(["shadow", "enforce"] as const)(
+    "refuses a full repository volume before reserving work and admits it after recovery (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        let freeBytes = 0;
+        const layer = makeAdmissionLayer({
+          statfs: async (target) => ({
+            blocks: 2 * GIB,
+            bsize: 1,
+            bavail: target === "/wt/codeship" ? freeBytes : GIB,
+          }),
+        }).pipe(Layer.provide(gateSettings(mode, 1)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const input = { projectId: TARGET_PROJECT_ID, checkoutPath: "/wt/codeship" };
+          const check = yield* admission.check(input);
+          assert.isFalse(check.allowed);
+          freeBytes = GIB - 1;
+          const reservation = yield* admission.withReservation(input, () => Effect.die("started"));
+          assert.isFalse(reservation.admitted);
+          for (const [decision, bytes] of [
+            [check, 0],
+            [reservation.decision, GIB - 1],
+          ] as const) {
+            const failure = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision);
+            assert.deepInclude(failure, { code: "disk_full", freeBytes: bytes });
+            assert.include(failure.message, `${bytes} bytes`);
+            assert.notInclude(failure.message, "concurrency limit");
+          }
+          freeBytes = GIB;
+          assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.each(["healthy", "unreadable"])(
+    "checks a separate volume only for a new worktree when the repository drive is %s",
+    (repository) =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const input = { projectId: TARGET_PROJECT_ID };
+        assert.isTrue((yield* admission.check(input)).allowed);
+        const refusal = yield* admission.check({ ...input, createsWorktree: true });
+        assert.isFalse(refusal.allowed);
+        assert.deepEqual(refusal.diskShortage, { volume: "worktree", freeBytes: 100 });
+      }).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            options: { worktreesDirectory: Effect.succeed("/separate/worktrees") },
+            statfs: async (target) => {
+              const destination = target === "/separate/worktrees";
+              if (!destination && repository === "unreadable") throw new Error("unavailable");
+              return { blocks: 2 * GIB, bsize: 1, bavail: destination ? 100 : GIB };
+            },
+          }),
+        ),
+      ),
+  );
 
   it.effect.each(["shadow", "enforce"] as const)(
     "checks live memory for a drain without repository keys (%s)",

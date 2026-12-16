@@ -53,6 +53,7 @@ import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { timeoutProcessOption } from "../process/processDeadline.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
   existingWorkspacePath,
@@ -579,7 +580,10 @@ function gitCommandContext(
 const TRANSIENT_FAILURE_RETRIES = 10;
 const TRANSIENT_FAILURE_RETRY_DELAY = "50 millis";
 
+const GIT_DISK_FULL =
+  /(?:^|: )(?:no space left on device|there is not enough space on the disk|ENOSPC)(?:\.?$|[:,] )/im;
 const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFailureReason]> = [
+  [GIT_DISK_FULL, "disk_full"],
   [/would clobber existing tag/i, "tag_would_be_clobbered"],
   [/is already (?:used by worktree at|checked out at)/i, "branch_checked_out_in_worktree"],
   [/a branch named .+ already exists/i, "branch_already_exists"],
@@ -626,6 +630,7 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
 
 // Reasons the user can act on get a sentence in place of the generic detail.
 const GIT_FAILURE_REASON_DETAILS: Partial<Record<GitCommandFailureReason, string>> = {
+  disk_full: "The volume Git is writing to is out of space. Free up space and retry.",
   push_rejected_by_remote:
     "The remote rejected the push. Push this branch from a terminal to see the server's message.",
   push_rejected_non_fast_forward:
@@ -638,7 +643,8 @@ const GIT_FAILURE_REASON_DETAILS: Partial<Record<GitCommandFailureReason, string
     "Git refused while another worktree of this repository was still being created. Retry.",
 };
 
-function gitFailureDetail(reason: GitCommandFailureReason | null): string {
+function gitFailureDetail(reason: GitCommandFailureReason | null, fallback?: string): string {
+  if (fallback !== undefined && reason !== "disk_full") return fallback;
   return (
     (reason === null ? undefined : GIT_FAILURE_REASON_DETAILS[reason]) ??
     "Git command exited with a non-zero status."
@@ -903,6 +909,7 @@ export function gitDiagnosticLine(line: string): string {
   const trimmed = line.trim();
   const severity = GIT_OWN_DIAGNOSTIC_LINE.exec(trimmed)?.[0] ?? "";
   const message = trimmed.slice(severity.length);
+  if (GIT_DISK_FULL.test(message)) return `${severity}No space left on device`;
   const shape = GIT_MESSAGE_SHAPES.find((parts) => fitsShape(message, parts));
   return `${severity}${shape === undefined ? "(message withheld)" : shape.join("…")}`;
 }
@@ -1451,6 +1458,27 @@ export const windowsLongPathConfigEnv = (
 ): NodeJS.ProcessEnv =>
   platform === "win32" ? gitConfigEnv(env, "core.longpaths", "true", platform) : {};
 
+export const makeWorktreeSpaceCheck = Effect.gen(function* () {
+  const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
+  return Effect.fn("GitVcsDriver.checkWorktreeSpace")(function* (
+    cwd: string,
+    commonDir: string | null,
+    worktreePath: string | undefined,
+  ) {
+    const shortage = yield* checkWorkspaceDisk(commonDir ?? cwd, worktreePath);
+    if (shortage) {
+      return yield* new GitCommandError({
+        operation: "GitVcsDriver.createWorktree.preflight",
+        command: "git worktree add",
+        cwd,
+        reason: "disk_full",
+        freeBytes: shortage.freeBytes,
+        detail: HostResources.describeDiskShortage(shortage),
+      });
+    }
+  });
+});
+
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* (
   options: {
     /** How many ref snapshots stay cached; tests lower it to reach eviction in a few Git reads. */
@@ -1462,6 +1490,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const checkWorktreeSpace = yield* makeWorktreeSpaceCheck;
   const { stateDir, dbPath, worktreesDir, worktreeCheckoutCacheDir } =
     yield* ServerConfig.ServerConfig;
   const ownershipStore = yield* Effect.serviceOption(WorktreeOwnershipStore);
@@ -2067,7 +2096,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           new GitCommandError({
             ...gitCommandContext({ operation, cwd, args }),
             ...facts,
-            detail: options.fallbackErrorDetail ?? gitFailureDetail(facts.reason ?? null),
+            detail: gitFailureDetail(facts.reason ?? null, options.fallbackErrorDetail),
           }),
         );
       }),
@@ -7240,11 +7269,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const addWorktree = Effect.fn("GitVcsDriver.addWorktree")(function* (
     input: VcsCreateWorktreeInput,
     worktreePath: string,
+    commonDir: string | null,
     options?: GitVcsDriver.CreateWorktreeOptions,
   ) {
     const targetBranch = input.newRefName ?? input.refName;
     // Later steps run git inside the worktree, so resolve a relative path the way worktree add does.
     worktreePath = path.resolve(input.cwd, worktreePath);
+    yield* checkWorktreeSpace(input.cwd, commonDir, worktreePath);
     // Read before the branch exists, so a missing pattern file leaves nothing behind.
     const sparsePatterns = yield* readWorktreeSparsePatterns(input.cwd, input.refName);
     const newRefName = input.newRefName;
@@ -7692,12 +7723,52 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     };
   });
 
+  const worktreeCommonDir = Effect.fn("GitVcsDriverCore.worktreeCommonDir")(function* (
+    cwd: string,
+  ) {
+    let gitCommonDir = yield* readGitCommonDir(cwd).pipe(
+      Effect.catchTags({ GitCommandError: () => Effect.succeed(null) }),
+    );
+    if (gitCommonDir === null) {
+      gitCommonDir = yield* Cache.getOption(
+        repositoryPathsCache,
+        normalizeRepositoryPathsCacheKey(cwd),
+      ).pipe(
+        Effect.map((cached) => Option.getOrNull(cached)?.gitCommonDir ?? null),
+        Effect.orElseSucceed(() => null),
+      );
+    }
+    return gitCommonDir;
+  });
+
+  const addAndInvalidate = (
+    input: VcsCreateWorktreeInput,
+    worktreePath: string,
+    gitCommonDir: string | null,
+    options?: GitVcsDriver.CreateWorktreeOptions,
+  ) =>
+    addWorktree(input, worktreePath, gitCommonDir, options).pipe(
+      Effect.ensuring(
+        Effect.all([
+          invalidateListRefsSnapshot(input.cwd, gitCommonDir).pipe(Effect.ignore),
+          invalidateStatusStaticCaches(input.cwd, gitCommonDir).pipe(Effect.ignore),
+        ]),
+      ),
+    );
+
   const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
     "createWorktree",
   )(function* (input, options) {
     yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.refName);
     yield* refuseOptionLikeRefName("GitVcsDriver.createWorktree", input.cwd, input.newRefName);
-    if (input.path != null) return yield* addWorktree(input, input.path, options);
+    if (input.path != null) {
+      return yield* addAndInvalidate(
+        input,
+        input.path,
+        yield* worktreeCommonDir(input.cwd),
+        options,
+      );
+    }
     const targetBranch = input.newRefName ?? input.refName;
     const repoName = path.basename(path.resolve(input.cwd));
     const parentDir = resolveWorktreesDirectory(
@@ -7714,7 +7785,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         detail: `The worktree location "${options?.worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
       });
     }
-    const identity = `${yield* readGitCommonDir(input.cwd)}\0${targetBranch}`;
+    const commonDir = yield* readGitCommonDir(input.cwd);
+    const identity = `${commonDir}\0${targetBranch}`;
     const hash = yield* digest.digest(Digest.sha256, new TextEncoder().encode(identity));
     // UTF-8 bytes bound UTF-16 length too, leaving room for files on Windows.
     let prefix = "";
@@ -7739,7 +7811,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           candidate,
           Effect.gen(function* () {
             if ((yield* directoryEntryExists(candidate)) || (yield* reserved)) return null;
-            return yield* addWorktree(input, candidate, options);
+            return yield* addAndInvalidate(input, candidate, commonDir, options);
           }),
         );
       }).pipe(
@@ -8958,26 +9030,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ]),
       ),
     );
-  const invalidateWorktreeCreationCaches = Effect.fn(
-    "GitVcsDriverCore.invalidateWorktreeCreationCaches",
-  )(function* (cwd: string) {
-    let gitCommonDir = yield* readGitCommonDir(cwd).pipe(
-      Effect.catchTags({ GitCommandError: () => Effect.succeed(null) }),
-    );
-    if (gitCommonDir === null) {
-      gitCommonDir = yield* Cache.getOption(
-        repositoryPathsCache,
-        normalizeRepositoryPathsCacheKey(cwd),
-      ).pipe(
-        Effect.map((cached) => Option.getOrNull(cached)?.gitCommonDir ?? null),
-        Effect.orElseSucceed(() => null),
-      );
-    }
-    yield* Effect.all([
-      invalidateListRefsSnapshot(cwd, gitCommonDir).pipe(Effect.ignore),
-      invalidateStatusStaticCaches(cwd, gitCommonDir).pipe(Effect.ignore),
-    ]);
-  });
   const initRepoWithListRefsInvalidation: GitVcsDriver.GitVcsDriver["Service"]["initRepo"] = (
     input,
   ) =>
@@ -9025,11 +9077,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     readBranchBaseRef,
     resolveBranchName,
     listRefs,
-    createWorktree: Effect.fnUntraced(function* (input, options) {
-      return yield* createWorktree(input, options).pipe(
-        Effect.ensuring(invalidateWorktreeCreationCaches(input.cwd)),
-      );
-    }),
+    createWorktree,
     clearWorktreeCheckoutCache: checkoutCache?.clear ?? Effect.void,
     fetchRefIntoBranch: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, fetchRefIntoBranch(input));

@@ -290,7 +290,7 @@ describe("makeDiskSpaceReader", () => {
       const readDisk = HostResources.makeDiskSpaceReader(() => {
         calls += 1;
         return new Promise(() => {});
-      }, "/t3");
+      })("/t3");
 
       const first = yield* readDisk.pipe(Effect.forkChild({ startImmediately: true }));
       yield* TestClock.adjust("1 second");

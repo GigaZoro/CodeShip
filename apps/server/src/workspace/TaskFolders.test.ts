@@ -17,6 +17,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
 import { makeFixtureDirectory, removeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -138,6 +139,24 @@ const withState = <A, E>(
   const state: TaskFoldersTestState = { workspaceRoot: "/unset", trackedFolders: [], thread: null };
   return test(state).pipe(Effect.provide(layerFor(state, policy)), Effect.scoped);
 };
+
+it.live("refuses a task folder before any checkout on a full volume", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, worktreeCount } = yield* fixture;
+      const api = yield* repository("shop/api");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api);
+      const result = yield* create("feature", [{ path: api }]).pipe(Effect.result);
+      assert.equal(yield* worktreeCount(api), 1);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async () => ({ blocks: 1, bsize: 4096, bavail: 0 })),
+  ),
+);
 
 it.live("lays a plain wrapper out as links around its repositories' worktrees", () =>
   withState((state) =>

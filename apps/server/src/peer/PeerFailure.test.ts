@@ -29,6 +29,7 @@ const cases = {
   thread_credential_required: [false, false, true, "refused"],
   target_required: [false, false, true, "refused"],
   memory_short: [false, false, true, "refused"],
+  disk_full: [false, false, false, "refused"],
   repo_capacity_full: [false, false, true, "refused"],
   passive_intent_cannot_land: [false, false, true, "refused"],
   landing_not_allowed: [false, false, true, "refused"],

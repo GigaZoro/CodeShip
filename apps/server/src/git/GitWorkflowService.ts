@@ -39,7 +39,7 @@ import * as GitManager from "./GitManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { gitFailureFacts } from "../vcs/GitVcsDriverCore.ts";
+import { gitFailureFacts, makeWorktreeSpaceCheck } from "../vcs/GitVcsDriverCore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import {
   type CheckoutRecoveryOptions,
@@ -260,6 +260,7 @@ export const make = Effect.gen(function* () {
   const gitManager = yield* GitManager.GitManager;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const checkWorktreeSpace = yield* makeWorktreeSpaceCheck;
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
 
@@ -786,9 +787,17 @@ export const make = Effect.gen(function* () {
         ),
     ),
     createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function* (input, options) {
-      yield* ensureGitCommand("GitWorkflowService.createWorktree", input.cwd);
+      const handle = yield* ensureGitCommand("GitWorkflowService.createWorktree", input.cwd);
       const released = options?.releasedBranch;
       if (!released) return yield* gitManager.createWorktree(input, options);
+      // Restoration may write the ref itself before the driver's worktree add.
+      yield* checkWorktreeSpace(
+        input.cwd,
+        handle.repository.metadataPath
+          ? path.resolve(input.cwd, handle.repository.metadataPath)
+          : null,
+        input.path == null ? undefined : path.resolve(input.cwd, input.path),
+      );
       const releasedOptions = { ...options, fastCheckout: false };
       const { cwd } = input;
       const operation = "GitWorkflowService.advanceReleasedBranch";

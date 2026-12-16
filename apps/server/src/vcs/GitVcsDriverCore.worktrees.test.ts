@@ -41,6 +41,7 @@ import {
   setReleaseStageInDatabase,
 } from "../workspace/WorktreeOwnershipStore.ts";
 import { WORKTREE_OWNERSHIP_SCHEMA_SQL } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
 import {
@@ -930,6 +931,76 @@ it.layer(layerTest)("Git worktree creation", (it) => {
   const isWorktreeAdd = (args: ReadonlyArray<string>) =>
     args.includes("worktree") && args.includes("add");
 
+  it.effect.each(["No space left on device", "There is not enough space on the disk.", "ENOSPC"])(
+    "reports a full volume when git worktree add fails with %s",
+    (reason) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const { driver, spawned } = yield* raceOnce(
+          (args) => isWorktreeAdd(args) && !args.includes("-h"),
+          `error: unable to write file private-name: ${reason}\nfatal: Could not reset index file to revision 'HEAD'.`,
+        );
+        const error = yield* driver
+          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "feature/full" })
+          .pipe(Effect.flip);
+
+        assert.equal(yield* Ref.get(spawned), 1);
+        assert.deepInclude(error, { reason: "disk_full", exitCode: 128 });
+        assert.match(error.message, /volume.*out of space/i);
+        assert.equal(
+          gitErrorLines(`error: unable to write file private-name: ${reason}`),
+          "error: No space left on device",
+        );
+        assert.notInclude(error.message, "message withheld");
+        assert.notInclude(yield* encodeGitCommandError(error), "private-name");
+        assert.notInclude(yield* git(cwd, ["branch", "--list"]), "feature/full");
+      }),
+  );
+
+  it.effect.each(["repository", "worktree"] as const)(
+    "refuses a low-space %s volume before git branch and worktree add",
+    (volume) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const root = yield* makeTmpDir("git-worktrees-");
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const writes: string[] = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            const args = command.args.map(String);
+            if (args[0] === "branch" || isWorktreeAdd(args)) writes.push(args.join(" "));
+          }
+          return delegate.spawn(command);
+        });
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(WorkspaceStatFs, async (target) => {
+            if (target.startsWith(root) && target !== root) {
+              throw Object.assign(new Error("missing"), { code: "ENOENT" });
+            }
+            const low = volume === "worktree" ? target === root : target.startsWith(cwd);
+            return { blocks: 2 ** 22, bsize: 1024, bavail: low ? 3 : 2 ** 20 };
+          }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+        const error = yield* driver
+          .createWorktree({
+            cwd,
+            path: NodePath.join(root, "missing", "checkout"),
+            refName: initialBranch,
+            newRefName: "feature/blocked",
+          })
+          .pipe(Effect.flip);
+
+        assert.deepEqual(writes, []);
+        assert.deepInclude(error, { reason: "disk_full", freeBytes: 3072 });
+        assert.include(error.message, "3072 bytes");
+        assert.include(error.message, volume);
+      }),
+  );
+
   it.effect.each(["its own checkout", "the main checkout"])(
     "keeps the checkout on its branch when a rename run from %s stops after moving the ref",
     (from) =>
@@ -1164,6 +1235,14 @@ it.layer(layerTest)("Git worktree creation", (it) => {
   it.effect("quotes the shape of the Git lines it knows, never a value in them", () =>
     Effect.gen(function* () {
       const email = "review-fixture@example.invalid";
+      assert.equal(
+        gitFailureFacts({
+          exitCode: 1,
+          stdout: "",
+          stderr: "remote: error: No space left on device\nfatal: invalid reference: 'ENOSPC'",
+        }).reason,
+        "ref_not_found",
+      );
       const stderr = [
         `fatal: empty ident name (for <${email}>) not allowed`,
         "fatal: unable to access 'https://user:token@example.com/repo.git?key=secret': Could not resolve host: example.com",

@@ -28,6 +28,22 @@ export function isFilesystemRoot(directory: string, path: Path.Path): boolean {
   return path.dirname(directory) === directory;
 }
 
+export const makeWorktreesDirectoryReader = Effect.gen(function* () {
+  const { worktreesDir } = yield* ServerConfig.ServerConfig;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  return settings.getSettings.pipe(
+    Effect.map(({ worktreesDirectory }) =>
+      resolveWorktreesDirectory(worktreesDirectory, worktreesDir, path, home),
+    ),
+    Effect.tapError((cause) =>
+      Effect.logWarning("Could not read the worktree location", { cause }),
+    ),
+    Effect.orElseSucceed(() => worktreesDir),
+  );
+});
+
 export function managedWorktreesDirectories(
   settings: {
     readonly worktreesDirectory: string;

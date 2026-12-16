@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /** `git` folders are repositories with their own history; `plain` folders are only files. */
 export const WorkspaceFolderState = Schema.Literals(["git", "plain", "missing"]);
@@ -139,11 +139,13 @@ export type WorkspaceApproveLayoutCommandsInput = typeof WorkspaceApproveLayoutC
 
 export class TaskFolderError extends Schema.TaggedError<TaskFolderError>()("TaskFolderError", {
   operation: Schema.Literals(["plan", "create", "add-repository", "remove", "read", "approve"]),
+  reason: Schema.optional(Schema.Literal("disk_full")),
+  freeBytes: Schema.optional(NonNegativeInt),
   detail: Schema.String,
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
-    return this.detail;
+    return this.reason ? `${this.detail} (${this.reason})` : this.detail;
   }
 }
 

@@ -306,6 +306,7 @@ const QUIET_SKIP_REASONS = [
   "auto_route_unavailable",
   "live_run_limit",
   "memory",
+  "disk_full",
   "repo_capacity",
 ] as const satisfies ReadonlyArray<ScheduledTaskRunSkipReason>;
 const QUIET_SKIP_RETENTION = 10;
@@ -4244,7 +4245,9 @@ export const layer = Layer.effect(
         ...(task.threadId === null || scheduledTaskThreadMode(task) === "new_thread"
           ? task.workspaceStrategy.type === "existing_worktree"
             ? { checkoutPath: task.workspaceStrategy.worktreePath }
-            : {}
+            : task.workspaceStrategy.type === "worktree"
+              ? { createsWorktree: true }
+              : {}
           : { wakeThreadId: task.threadId }),
       } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
     });
@@ -4305,23 +4308,30 @@ export const layer = Layer.effect(
             ? retryAt
             : following;
         const { unmoved, details } = gateSkip(task, checked);
+        const disk = decision.diskShortage;
+        const reason = disk ? "disk_full" : decision.allowed ? "older_retry" : "repo_capacity";
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
-          reason: decision.allowed ? "older_retry" : "repo_capacity",
-          repoWaitKey: decision.repoKey,
+          reason,
+          ...(disk
+            ? { error: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message }
+            : { repoWaitKey: decision.repoKey }),
           next,
           now,
           ...details,
         });
         if (skipped) {
           yield* Effect.logInfo(
-            decision.allowed
-              ? "Deferring a schedule task run for an older retry"
-              : "Deferring a schedule task run: repository concurrency cap reached",
+            disk
+              ? "Deferring a scheduled task until disk space is available"
+              : decision.allowed
+                ? "Deferring a schedule task run for an older retry"
+                : "Deferring a schedule task run: repository concurrency cap reached",
             {
               taskId: task.id,
               projectId: task.projectId,
               scheduledFor: fire.scheduledFor ?? task.nextRunAt,
-              gate: decision.allowed ? "older_retry" : (decision.gateFailure ?? "repo_capacity"),
+              gate: decision.gateFailure ?? reason,
+              ...disk,
               activeCount: decision.activeCount,
               limit: decision.limit,
               repoKey: decision.repoKey,

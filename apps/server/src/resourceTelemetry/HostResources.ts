@@ -10,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
@@ -145,29 +146,88 @@ export function parseDarwinSwapUsage(output: string): HostSpaceUsage | null {
   return total === null || free === null ? null : spaceUsage(total, free);
 }
 
-type StatFs = (
+export type StatFs = (
   path: string,
 ) => Promise<{ readonly blocks: number; readonly bsize: number; readonly bavail: number }>;
 
-/** Free space on `path`'s drive, or null when it cannot be read within a second. */
-export function makeDiskSpaceReader(statfs: StatFs, path: string) {
+export const WorkspaceStatFs = Context.Reference<StatFs>("t3/resourceTelemetry/WorkspaceStatFs", {
+  defaultValue: () => NodeFSP.statfs,
+});
+
+/** Free space on the nearest existing directory's drive, or null if unavailable within a second. */
+export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
   // A hung network mount parks a libuv thread per call; reuse the stuck probe instead of stacking more.
-  let inFlight: ReturnType<StatFs> | null = null;
-  const probe = () =>
-    (inFlight ??= statfs(path).finally(() => {
-      inFlight = null;
-    }));
-  return Effect.tryPromise({
-    try: probe,
-    catch: (cause) => new DiskSpaceCheckError({ path, cause }),
-  }).pipe(
-    Effect.timeout("1 second"),
-    Effect.map((stats) => spaceUsage(stats.blocks * stats.bsize, stats.bavail * stats.bsize)),
-    Effect.catch((cause) =>
-      Effect.logWarning("Could not read disk space", { cause }).pipe(Effect.as(null)),
-    ),
-  );
+  const inFlight = new Map<string, ReturnType<StatFs>>();
+  const probe = (path: string, dirname?: Path.Path["dirname"]): ReturnType<StatFs> => {
+    const pending = inFlight.get(path);
+    if (pending) return pending;
+    const read = statfs(path)
+      .finally(() => inFlight.delete(path))
+      .catch((cause: unknown) => {
+        const parent = dirname?.(path);
+        if (
+          parent !== undefined &&
+          parent !== path &&
+          cause instanceof Error &&
+          "code" in cause &&
+          cause.code === "ENOENT"
+        ) {
+          return probe(parent, dirname);
+        }
+        throw cause;
+      });
+    inFlight.set(path, read);
+    return read;
+  };
+  return (path: string, dirname?: Path.Path["dirname"]) =>
+    Effect.tryPromise({
+      try: () => probe(path, dirname),
+      catch: (cause) => new DiskSpaceCheckError({ path, cause }),
+    }).pipe(
+      Effect.timeout("1 second"),
+      Effect.map((stats) => spaceUsage(stats.blocks * stats.bsize, stats.bavail * stats.bsize)),
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not read disk space", { cause }).pipe(Effect.as(null)),
+      ),
+    );
 }
+
+// Leave room for Git's index and the server's own writes even for a small checkout.
+const MIN_WORKSPACE_FREE_GIB = 1;
+const MIN_WORKSPACE_FREE_BYTES = MIN_WORKSPACE_FREE_GIB * 1024 ** 3;
+
+export interface DiskShortage {
+  readonly volume: "repository" | "worktree";
+  readonly freeBytes: number;
+}
+
+export function describeDiskShortage({ volume, freeBytes }: DiskShortage) {
+  return `The ${volume} volume has ${freeBytes} bytes free. Free up space until at least ${MIN_WORKSPACE_FREE_GIB} GiB is available and retry.`;
+}
+
+export const makeWorkspaceDiskCheck = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const readDisk = makeDiskSpaceReader(yield* WorkspaceStatFs);
+  return Effect.fn("HostResources.checkWorkspaceDisk")(function* (
+    repository: string,
+    worktree?: string,
+  ): Effect.fn.Return<DiskShortage | null> {
+    const [source, destination] = yield* Effect.all(
+      [
+        readDisk(repository),
+        worktree === undefined ? Effect.succeed(null) : readDisk(worktree, path.dirname),
+      ],
+      { concurrency: "unbounded" },
+    );
+    if (source && source.availableBytes < MIN_WORKSPACE_FREE_BYTES) {
+      return { volume: "repository", freeBytes: source.availableBytes };
+    }
+    if (destination && destination.availableBytes < MIN_WORKSPACE_FREE_BYTES) {
+      return { volume: "worktree", freeBytes: destination.availableBytes };
+    }
+    return null;
+  });
+});
 
 const make = Effect.fn("makeHostResources")(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -181,7 +241,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       Effect.orElseSucceed(() => ""),
     );
 
-  const readDisk = makeDiskSpaceReader(NodeFSP.statfs, baseDir);
+  const readDisk = makeDiskSpaceReader()(baseDir);
 
   const readFile = (path: string) => fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
 
