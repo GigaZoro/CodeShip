@@ -1001,8 +1001,8 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       ]);
       expect(runs[1]?.error).toContain("Claude is out of usage until Friday.");
 
-      // The list has room for 50 runs and ten skips in each of seven quiet skip buckets.
-      const listLimit = 50 + 10 * 7;
+      // The list has room for 50 runs and ten skips in each of nine quiet skip buckets.
+      const listLimit = 50 + 10 * 9;
       const sql = yield* SqlClient.SqlClient;
       const insertRun = (runId: string, startedAt: string) =>
         sql`INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at, outcome)
@@ -2835,6 +2835,7 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
         Ref.update(checked, (inputs) => [...inputs, input]).pipe(
           Effect.as({
             allowed: false,
+            ...(input.checkoutPath && { gateFailure: "main_red" as const }),
             ...(input.createsWorktree
               ? { diskShortage: { volume: "worktree" as const, freeBytes: 1234 } }
               : {}),
@@ -2894,6 +2895,8 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
         error: expect.stringContaining("1234 bytes"),
         threadId: null,
       });
+
+      expect((yield* service.listRuns({ id: inWorktree.id })).runs[0]?.skipReason).toBe("main_red");
 
       // A bound run wakes its thread where it already works, whatever worktree the task names; a
       // run that starts a new thread has none to wake, and one in an existing worktree is checked
@@ -3283,6 +3286,15 @@ it.effect.each(["sharing change", "project change", "pause", "no work", "success
 
 it.effect.each([
   {
+    name: "a drain checking for work on the last shadow seat",
+    mode: "shadow",
+    seats: 1,
+    shortage: null,
+    reviewOutcome: "skipped",
+    reviewSkip: "no_work",
+    slowCheck: true,
+  },
+  {
     name: "changes waiting to land",
     seats: 4,
     shortage: null,
@@ -3294,7 +3306,7 @@ it.effect.each([
     seats: 0,
     shortage: null,
     reviewOutcome: "skipped",
-    reviewSkip: "repo_capacity",
+    reviewSkip: "machine_full",
   },
   {
     name: "memory pressure",
@@ -3332,10 +3344,11 @@ it.effect.each([
   },
 ])(
   "admits scheduled review work according to its purpose with $name",
-  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode }) =>
+  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode, slowCheck }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const projectId = ProjectId.make("project-run-history");
+      const releaseCondition = yield* Deferred.make<void>();
       const beginReservation = yield* Ref.make(mode !== "shadow");
       const admissionMemory = Layer.mock(MemoryAdmission.MemoryAdmission)({
         shortage: Ref.get(beginReservation).pipe(Effect.map((begun) => (begun ? shortage : null))),
@@ -3401,7 +3414,17 @@ it.effect.each([
           ],
           undefined,
           Layer.mock(RunConditionCheck.RunConditionCheck)({
-            run: () => Effect.succeed({ outcome: "run", failure: null, exitCode: 0, detail: null }),
+            run: () =>
+              slowCheck
+                ? Deferred.await(releaseCondition).pipe(
+                    Effect.as({
+                      outcome: "skip" as const,
+                      failure: null,
+                      exitCode: 10,
+                      detail: null,
+                    }),
+                  )
+                : Effect.succeed({ outcome: "run", failure: null, exitCode: 0, detail: null }),
           }),
         ),
         Layer.mock(ThreadManagementService.ThreadManagementService)({}),
@@ -3414,7 +3437,7 @@ it.effect.each([
         const { task: reviewer } = yield* service.upsert(
           yield* historyTask("PolyBot PR Reviewer", {
             schedule,
-            ...(mode === "shadow"
+            ...(mode === "shadow" && !slowCheck
               ? {}
               : { runCondition: { command: "node review.mjs needs-run" } }),
             ...(interactionMode === undefined ? {} : { interactionMode }),
@@ -3423,7 +3446,7 @@ it.effect.each([
           ScheduledTaskService.CHANGED_IN_APP,
         );
         const implementation =
-          mode === "shadow"
+          mode === "shadow" && !slowCheck
             ? null
             : (yield* service.upsert(
                 yield* historyTask("New implementation", { schedule }),
@@ -3431,17 +3454,32 @@ it.effect.each([
               )).task;
 
         yield* TestClock.adjust("35 seconds");
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        if (slowCheck) {
+          expect(
+            (yield* admission.withReservation({ projectId }, () => Effect.void)).admitted,
+          ).toBe(false);
+          yield* Deferred.succeed(releaseCondition, undefined);
+          yield* service.subscribeList().pipe(
+            Stream.filter(
+              ({ tasks }) =>
+                tasks.find((task) => task.id === reviewer.id)?.runCheckStartedAt === null,
+            ),
+            Stream.runHead,
+          );
+          expect((yield* admission.check({ projectId })).allowed).toBe(true);
+        }
         expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
           { outcome: reviewOutcome, skipReason: reviewSkip },
         ]);
         // Changes waiting to land hold back no start; only a full machine does.
         if (implementation !== null)
           expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
-            seats === 0
-              ? { outcome: "skipped", skipReason: "repo_capacity" }
+            seats === 0 || slowCheck
+              ? { outcome: "skipped", skipReason: "machine_full" }
               : { outcome: "succeeded", skipReason: null },
           ]);
-      }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(Layer.merge(layer, repoAdmission)));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 

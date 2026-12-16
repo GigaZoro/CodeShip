@@ -321,6 +321,10 @@ export const ScheduledTaskRunSkipReason = Schema.Literals([
   "disk_full",
   /** The repository already had its maximum concurrent active or landing implementation threads across linked machines. */
   "repo_capacity",
+  /** No local implementation seat was available for this start. */
+  "machine_full",
+  /** A failing default branch is holding new work. */
+  "main_red",
   /** A machine that would run this one-machine task follows another claim protocol, named in `ranOn`. */
   "other_version",
 ]);

@@ -797,6 +797,62 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
+  it.effect.each(["shadow", "enforce"] as const)(
+    "gives a waiting drain the first safe retry ahead of repeated writers in another repository (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const writer = { projectId: OTHER_PROJECT_ID };
+        const drain = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" } as const;
+        const occupied = yield* admission.withReservation(writer, () => admission.check(drain));
+        assert.isTrue(occupied.admitted);
+        if (occupied.admitted) assert.equal(occupied.value.gateFailure, "machine_full");
+
+        const winners: string[] = [];
+        for (let attempt = 0; attempt < 3; attempt++) {
+          yield* TestClock.adjust("2 minutes");
+          const first = yield* admission.withReservation(writer, () =>
+            Effect.gen(function* () {
+              winners.push("writer");
+              assert.isFalse((yield* admission.withReservation(drain, () => Effect.void)).admitted);
+            }),
+          );
+          if (!first.admitted) {
+            const review = yield* admission.withReservation(drain, () =>
+              Effect.gen(function* () {
+                winners.push("drain");
+                assert.isFalse((yield* admission.check(writer)).allowed);
+              }),
+            );
+            assert.isTrue(review.admitted);
+            break;
+          }
+        }
+        assert.deepEqual(winners, ["drain"]);
+        assert.isTrue((yield* admission.withReservation(writer, () => Effect.void)).admitted);
+      }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(gateSettings(mode, 1))))),
+  );
+
+  it.effect("reserves only the last seat and expires an abandoned drain retry", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const writer = { projectId: OTHER_PROJECT_ID };
+      const batch = { ...writer, requestedCount: 2 };
+      const drain = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" } as const;
+      const occupied = yield* admission.withReservation(batch, () =>
+        Effect.gen(function* () {
+          assert.equal((yield* admission.check(writer)).gateFailure, "machine_full");
+          assert.isFalse((yield* admission.withReservation(drain, () => Effect.void)).admitted);
+        }),
+      );
+      assert.isTrue(occupied.admitted);
+      assert.isTrue((yield* admission.check(writer)).allowed);
+      assert.isFalse((yield* admission.check(batch)).allowed);
+      yield* TestClock.adjust("4 minutes");
+      assert.isTrue((yield* admission.check(batch)).allowed);
+    }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(defaultModeSettings(2))))),
+  );
+
   it.effect("bounds concurrent shadow-mode drains by this machine's seats", () =>
     Effect.gen(function* () {
       const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
@@ -3536,7 +3592,7 @@ describe("RepoConcurrencyAdmission.withReservation", () => {
             )
             .pipe(Effect.forkChild);
 
-          // Wait until f1 is inside its peer probe (holding the per-repo check lock).
+          // Wait until f1 is inside its peer probe (holding the machine lock).
           yield* Deferred.await(firstProbeStarted);
 
           // Start f2 for the same repo while f1 is still probing.
@@ -3616,7 +3672,10 @@ describe("RepoConcurrencyAdmission landing units", () => {
         const deps = makeAdmissionDependencies(fixture);
         const fullLayer = Layer.merge(
           deps,
-          RepoConcurrencyAdmission.layerLive().pipe(Layer.provide(deps)),
+          RepoConcurrencyAdmission.layerLive().pipe(
+            Layer.provide(deps),
+            Layer.provide(gateSettings("shadow", 16)),
+          ),
         );
 
         yield* Effect.gen(function* () {
@@ -3686,8 +3745,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
           assert.isFalse(fifthUnit.admitted);
           assert.equal(fifthUnit.decision.activeCount, 4);
 
-          // Repository slots count units, so more children add no slot; their seats are gated in
-          // enforce mode.
+          // More children take machine seats but no new repository slots.
           assert.equal(admitted(yield* launch("a-child-3", a)).joinsUnitOf, a);
           // A grandchild joins its landing chat's unit.
           assert.equal(admitted(yield* launch("b-grandchild", children[3])).joinsUnitOf, b);
@@ -3888,7 +3946,12 @@ describe("RepoConcurrencyAdmission landing units", () => {
               queue = queue.filter((threadId) => !started.includes(threadId));
               assert.isBelow(queue.length, before);
               assert.isAtMost(fixture.activeWorkspaces.length - blocked, limit);
-              assert.isFalse((yield* admission.check({ projectId: TARGET_PROJECT_ID })).allowed);
+              // Idle units hold the legacy repository slots. Only active work fills the machine.
+              const fresh = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+              assert.equal(
+                fresh.allowed,
+                mode === "enforce" && fixture.activeWorkspaces.length - blocked < limit,
+              );
               const [finished] = fixture.activeWorkspaces.splice(blocked, 1);
               landed.add(finished!.threadId);
             }
@@ -3949,8 +4012,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               }),
             ),
           );
-          // Shadow mode judges repository slots, which the unit's one slot covers.
-          assert.deepEqual(outcomes, mode === "shadow" ? [true, true, true] : [true, false, false]);
+          assert.deepEqual(outcomes, [true, false, false]);
           // Nothing stays reserved once they are done.
           assert.isTrue((yield* admission.check(wake(2))).allowed);
         }).pipe(Effect.provide(layer));
@@ -3961,7 +4023,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
     (["shadow", "enforce"] as const).flatMap((mode) => [
       // Another child takes the last seat while it starts: a woken one, or a delegated one.
       // `seats` is the machine's: one more than the running members take, or, for a delegated
-      // child, than the unit takes. Idle members keep only their unit's one seat.
+      // child, than the unit takes. Idle members keep their repository slot.
       { mode, limit: 2, running: 2, idle: 0, seats: 4, first: "wake" as const },
       { mode, limit: 1, running: 1, idle: 1, seats: 3, first: "delegate" as const },
       { mode, limit: 2, running: 0, idle: 2, seats: 1, first: "wake" as const },
@@ -4012,8 +4074,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
           () => admission.withReservation(wake, () => Effect.void),
         );
         assert.isTrue(starting.admitted);
-        // Shadow mode judges repository slots, which the unit's one slot covers.
-        if (starting.admitted) assert.equal(starting.value.admitted, mode === "shadow");
+        if (starting.admitted) assert.isFalse(starting.value.admitted);
         assert.isTrue((yield* admission.check(wake)).allowed);
       }).pipe(Effect.provide(layer));
     }),
@@ -4268,33 +4329,40 @@ describe("RepoConcurrencyAdmission landing units", () => {
       }),
     );
 
-    it.effect("wakes a clean landing chat to land its idle child's work on a full machine", () =>
-      Effect.gen(function* () {
-        const fixture = makeUnitFixture();
-        const [lander, other] = idleHolders(fixture, ["lander", "other"]);
-        const head = lander!.threadId;
-        const child = fixture.addThread("child", { id: head, relationship: "subagent" });
-        const thread = fixture.threads.get(child)!;
-        fixture.threads.set(child, { ...thread, worktreePath: "/worktrees/child" });
-        const worktrees = [
-          lander!,
-          other!,
-          { threadId: child, projectId: TARGET_PROJECT_ID, revision: "initial", wakeReason: null },
-        ];
-        // The idle unit and the other idle holder take both seats.
-        const layer = makeAdmissionLayer({ ...fixture, worktrees, options: { limit: 2 } }).pipe(
-          Layer.provide(gateSettings("enforce", 2)),
-          Layer.provide(layerUnlandedWork(new Set([head]))),
-        );
-        yield* Effect.gen(function* () {
-          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-          const decision = yield* admission.check({
-            projectId: TARGET_PROJECT_ID,
-            wakeThreadId: head,
-          });
-          assert.isTrue(decision.allowed);
-        }).pipe(Effect.provide(layer));
-      }),
+    it.effect(
+      "wakes a clean landing chat to land its idle child's work with full repository slots",
+      () =>
+        Effect.gen(function* () {
+          const fixture = makeUnitFixture();
+          const [lander, other] = idleHolders(fixture, ["lander", "other"]);
+          const head = lander!.threadId;
+          const child = fixture.addThread("child", { id: head, relationship: "subagent" });
+          const thread = fixture.threads.get(child)!;
+          fixture.threads.set(child, { ...thread, worktreePath: "/worktrees/child" });
+          const worktrees = [
+            lander!,
+            other!,
+            {
+              threadId: child,
+              projectId: TARGET_PROJECT_ID,
+              revision: "initial",
+              wakeReason: null,
+            },
+          ];
+          // Both repository slots are held but no turns run.
+          const layer = makeAdmissionLayer({ ...fixture, worktrees, options: { limit: 2 } }).pipe(
+            Layer.provide(gateSettings("enforce", 2)),
+            Layer.provide(layerUnlandedWork(new Set([head]))),
+          );
+          yield* Effect.gen(function* () {
+            const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+            const decision = yield* admission.check({
+              projectId: TARGET_PROJECT_ID,
+              wakeThreadId: head,
+            });
+            assert.isTrue(decision.allowed);
+          }).pipe(Effect.provide(layer));
+        }),
     );
 
     it.effect("wakes a clean child of a running landing chat as a slot holder", () =>
@@ -4362,7 +4430,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
     it.effect("counts a landing chat waking into its idle unit's seat once while it starts", () =>
       Effect.gen(function* () {
         const { fixture, lander, worktrees, clean } = idleUnit();
-        // The idle unit takes one of two seats; the landing chat runs in it once woken.
+        // The landing chat takes the first seat when it wakes.
         const layer = makeAdmissionLayer({ ...fixture, worktrees }).pipe(
           Layer.provide(gateSettings("enforce", 2)),
           Layer.provide(layerUnlandedWork(new Set([clean]))),
@@ -4388,7 +4456,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
         );
         yield* Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-          // The woken child runs in the idle unit's one seat, so its landing chat needs another.
+          // The woken child takes the only seat, so its landing chat needs another.
           const child = yield* admission.withReservation(
             { projectId: TARGET_PROJECT_ID, wakeThreadId: clean },
             () =>
@@ -5229,7 +5297,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
     }),
   );
 
-  it.effect("counts idle seat holders against a woken chat in a project with no repository", () =>
+  it.effect("leaves an idle holder's seat free for a drain without a repository", () =>
     Effect.gen(function* () {
       // With no repository there is no key it could hold a slot under, so it holds none.
       const holder = thread("no-repo-idle-holder", { worktreePath: "/wt/codeship-held" });
@@ -5249,7 +5317,8 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
           }).pipe(Layer.provide(everyWorktreeUnmerged), Layer.provide(gateSettings("enforce", 1))),
         ),
       );
-      assert.equal(decision.gateFailure, "machine_full");
+      assert.isTrue(decision.allowed);
+      assert.equal(decision.activeCount, 0);
     }),
   );
 

@@ -594,13 +594,13 @@ export interface SeatMember {
 /** A counted member of a landing unit, with the repository keys it works under. */
 interface UnitMember extends SeatMember {
   readonly keys: ReadonlyArray<string>;
+  readonly runningSlot: boolean;
 }
 
 /**
  * The machine seats a landing unit takes: one for each running turn. A member blocked on another
  * thread runs nothing, so a running child it delegated takes its seat; a chain of such waits holds
- * one seat. It takes its own seat only when no child of it runs. Idle members keep only the
- * unit's one seat, so a seat never runs two turns and a waiting chat gets its seat back.
+ * one seat. Idle work keeps its repository slot without consuming a machine seat.
  */
 export function unitSeats(members: ReadonlyArray<SeatMember>): number {
   if (members.length === 0) return 0;
@@ -609,10 +609,9 @@ export function unitSeats(members: ReadonlyArray<SeatMember>): number {
       member.running && member.parentId !== null ? [member.parentId] : [],
     ),
   );
-  const seats = members.filter(
+  return members.filter(
     (member) => member.running && !(member.lends && runningParents.has(member.threadId)),
   ).length;
-  return Math.max(1, seats);
 }
 
 /** `members` with `joining` in place of the members they are, as when those threads start. */
@@ -638,13 +637,9 @@ function unitSlots(
   return slots;
 }
 
-/** Machine seats the landing units take with the members `counts` accepts. */
-function unitSeatCount(
-  units: ReadonlyMap<ThreadId, ReadonlyArray<UnitMember>>,
-  counts: (member: UnitMember) => boolean,
-): number {
+function unitSeatCount(units: ReadonlyMap<ThreadId, ReadonlyArray<UnitMember>>): number {
   let seats = 0;
-  for (const members of units.values()) seats += unitSeats(members.filter(counts));
+  for (const members of units.values()) seats += unitSeats(members);
   return seats;
 }
 
@@ -715,8 +710,6 @@ export interface LocalCapacityWithUnits {
   readonly wakeRunning: WakeDelta | undefined;
   /** Whether `wakeThreadId` itself keeps a slot while idle. */
   readonly wakeHoldsSlot: boolean;
-  /** This machine's occupied seats that only idle threads keep, `wakeThreadId` left out. */
-  readonly idleSeats: number;
   /** Slots under any of `targetRepoKeys`, each unit counted once; 0 without them. */
   readonly targetSlots: number;
   /** Finished units waiting to land under any of `targetRepoKeys`, each counted once. */
@@ -813,7 +806,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           wake: { seats: wakeSlots, slots: wakeSlots },
           wakeRunning: undefined,
           wakeHoldsSlot: false,
-          idleSeats: 0,
           targetSlots,
           targetFinished,
           submittedReleased: 0,
@@ -913,7 +905,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let wakeHoldsSlot = false;
       let wakeUnitHead: ThreadId | undefined;
       let wakeMember: SeatMember | undefined;
-      let idleSeats = 0;
       let submittedReleased = 0;
 
       if (countedThreadIds.size > 0) {
@@ -954,7 +945,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           implementationCandidates,
           Effect.fnUntraced(function* ({ threadId, thread }) {
             const keys = yield* repositories.keysOf({ ...thread, id: threadId });
-            if (threadId !== deps.wakeThreadId && keys.length === 0) return null;
             const worktree = worktreesByThread.get(threadId);
             const usageLimited =
               worktree?.wakeReason === "usage limit" && !commandThreadIds.has(threadId);
@@ -970,6 +960,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
               (waiting && WAITING_ON_THREAD_REASON) ||
               (turning && "active turn") ||
               (landingThreadIds.has(threadId) && "landing or check command") ||
+              (worktree?.wakeReason === "active delegate" && "active delegate") ||
               (commandThreadIds.has(threadId) && "running command") ||
               worktree?.wakeReason ||
               null;
@@ -1043,10 +1034,11 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           }
         }
         const units = new Map<ThreadId, Array<UnitMember>>();
-        const addToUnits = (entry: CountedThread, running: boolean, lends: boolean) => {
+        const addToUnits = (entry: CountedThread, reason: string) => {
           const unit = entry.head ?? entry.threadId;
           const members = units.get(unit) ?? [];
           const { lineage } = entry.thread;
+          const runningSlot = isRunningReason(reason);
           members.push({
             threadId: entry.threadId,
             parentId:
@@ -1054,8 +1046,11 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                 ? (lineage.parentThreadId ?? null)
                 : null,
             keys: entry.keys,
-            running,
-            lends,
+            runningSlot,
+            // A background command has its own CPU and memory admission. Its checkout stays
+            // busy, but the chat needs a turn seat only when it resumes.
+            running: runningSlot && reason !== "running command",
+            lends: LENDING_REASONS.has(reason),
           });
           units.set(unit, members);
         };
@@ -1063,14 +1058,14 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           (entry) => entry !== null && entry.threadId === deps.wakeThreadId,
         );
         const everyKey = () => true;
-        const running = (member: UnitMember) => member.running;
+        const running = (member: UnitMember) => member.runningSlot;
         for (const entry of implementationThreads) {
           if (entry === null || entry.threadId === deps.wakeThreadId) continue;
           if (released.has(entry.threadId)) continue;
           const { threadId, thread, head, reason, parkedReason, keys } = entry;
           const holderReason =
             reason === RepoWorktreeCapacity.SUBMITTED ? parkedReason : (reason ?? "implementation");
-          addToUnits(entry, isRunningReason(holderReason), LENDING_REASONS.has(holderReason));
+          addToUnits(entry, holderReason);
           for (const key of keys) {
             (implementationSlotHoldersByRepo[key] ??= []).push({
               threadId,
@@ -1102,9 +1097,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         };
         countUnits(unitsByHead, everyKey);
         countUnits(runningUnitsByHead, running);
-        occupiedImplementationSeats = unitSeatCount(units, everyKey);
-        const runningSeats = unitSeatCount(units, running);
-        idleSeats = occupiedImplementationSeats - runningSeats;
+        occupiedImplementationSeats = unitSeatCount(units);
         targetSlots = unitSlots(units, (member) => inTarget(member.keys));
         // Counted after the others, so its slots are the difference it makes to its own unit. It
         // runs once started, so it is a running member too.
@@ -1125,17 +1118,17 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             before: ReadonlyArray<number>,
           ) =>
             Math.max(0, ...slotsByKey(counts).map((slots, index) => slots - (before[index] ?? 0)));
-          addToUnits(woken, true, false);
+          addToUnits(woken, "active turn");
           wakeMember = units.get(woken.head ?? woken.threadId)?.at(-1);
           wake = {
-            seats: unitSeatCount(units, everyKey) - occupiedImplementationSeats,
+            seats: unitSeatCount(units) - occupiedImplementationSeats,
             slots:
               targetRepoKeys === undefined
                 ? unitSlots(units, everyKey) - slotsBefore
                 : slotsAdded(everyKey, targetBefore),
           };
           wakeRunning = {
-            seats: unitSeatCount(units, running) - runningSeats,
+            seats: wake.seats,
             slots:
               targetRepoKeys === undefined
                 ? unitSlots(units, running) - runningSlotsBefore
@@ -1171,7 +1164,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         wake,
         wakeRunning,
         wakeHoldsSlot,
-        idleSeats,
         targetSlots,
         targetFinished,
         submittedReleased,
@@ -1220,7 +1212,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       wake: projectionCounts.wake,
       wakeRunning: projectionCounts.wakeRunning,
       wakeHoldsSlot: projectionCounts.wakeHoldsSlot,
-      idleSeats: projectionCounts.idleSeats,
       targetSlots: projectionCounts.targetSlots,
       targetFinished: projectionCounts.targetFinished,
       submittedReleased: projectionCounts.submittedReleased,

@@ -110,11 +110,14 @@ const insertRow = (
 it.effect("loads only due tasks and skips corrupt due rows without decoding settled tasks", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+    yield* sql`INSERT INTO scheduled_task_cap_exemption VALUES ('due-drain', 'drain')`;
     const now = "2026-09-09T12:00:00.000Z";
     const secret = "PROMPT-SECRET-DO-NOT-LOG";
     const credential = "CREDENTIAL-SECRET-DO-NOT-LOG";
     for (const row of [
       { id: "due-now", next: now, enabled: 1, status: "never" },
+      { id: "due-drain", next: now, enabled: 1, status: "never" },
       { id: "", next: now, enabled: 1, status: "never" },
       { id: "   ", next: now, enabled: 1, status: "never" },
       { id: null, next: now, enabled: 1, status: "never" },
@@ -170,7 +173,7 @@ it.effect("loads only due tasks and skips corrupt due rows without decoding sett
     );
     assert.deepEqual(
       tasks.map((task) => task.id),
-      ["due-earlier", "due-now"],
+      ["due-drain", "due-earlier", "due-now"],
     );
     assert.equal(warnings.length, 6);
     const annotations = warnings.map(

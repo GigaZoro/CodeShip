@@ -308,6 +308,8 @@ const QUIET_SKIP_REASONS = [
   "memory",
   "disk_full",
   "repo_capacity",
+  "machine_full",
+  "main_red",
 ] as const satisfies ReadonlyArray<ScheduledTaskRunSkipReason>;
 const QUIET_SKIP_RETENTION = 10;
 // The newest run chats a live-run count reads: room for a full limit plus as many Run now runs.
@@ -523,8 +525,6 @@ const MEMORY_STARVATION_REREAD_NANOS = BigInt(5 * MINUTE_MS) * 1_000_000n;
 // One moment of refusals (a sparse task, or tasks due on the same tick) is not a streak, however
 // long ago it was.
 const MEMORY_STARVATION_MIN_REFUSALS = 2;
-// An automated scheduled occurrence deferred by the per-repo cap retries once a slot can open.
-const REPO_CAPACITY_RETRY = Duration.minutes(2);
 const decodeCapExemption = Schema.decodeUnknownOption(ScheduledTaskCapExemption);
 const RoutingConstraintsJson = Schema.fromJsonString(AutoRoutingConstraints);
 const decodeRoutingConstraintsJson = Schema.decodeUnknownOption(RoutingConstraintsJson);
@@ -1286,10 +1286,11 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
 ) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<ScheduledTaskRow>`
-    SELECT * FROM scheduled_tasks
+    SELECT scheduled_tasks.*, ce.exemption AS cap_exemption FROM scheduled_tasks
+    LEFT JOIN scheduled_task_cap_exemption ce ON ce.task_id = scheduled_tasks.task_id
     WHERE enabled = 1 AND next_run_at IS NOT NULL
       AND next_run_at <= ${iso(now)} AND last_run_status <> 'running'
-    ORDER BY COALESCE(repo_wait_since, next_run_at), task_id
+    ORDER BY (ce.exemption IS 'drain') DESC, COALESCE(repo_wait_since, next_run_at), scheduled_tasks.task_id
   `.pipe(NodeSqliteClient.readOnly);
   const tasks: DueTask[] = [];
   for (const row of rows) {
@@ -4227,6 +4228,7 @@ export const layer = Layer.effect(
       return {
         projectId: task.projectId,
         scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
+        ...(exemption === "drain" && { drainTaskId: task.id }),
         // A bound run wakes its thread in the checkout it already works in; a new thread starts
         // in the worktree the task names.
         ...(task.threadId === null || scheduledTaskThreadMode(task) === "new_thread"
@@ -4238,6 +4240,9 @@ export const layer = Layer.effect(
           : { wakeThreadId: task.threadId }),
       } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
     });
+
+    const finishDrainCheck = (id: ScheduledTaskId) =>
+      Option.getOrUndefined(repoConcurrencyAdmission)?.finishDrainCheck?.(id) ?? Effect.void;
 
     // A retry may still be on its timer or running its check when a newer schedule sees room.
     // Leave one slot for each older waiter, but never hold a spare slot or a wake that needs none.
@@ -4286,7 +4291,7 @@ export const layer = Layer.effect(
           return yield* skippedForMemory(task, fire, checked, decision.memoryShortage);
         }
         const now = yield* localNow;
-        const retryAt = iso(DateTime.addDuration(now, REPO_CAPACITY_RETRY));
+        const retryAt = iso(DateTime.addDuration(now, RepoConcurrencyAdmission.CAPACITY_RETRY));
         const following = nextRunAt(task, now);
         const next =
           task.schedule.type === "once" ||
@@ -4296,12 +4301,16 @@ export const layer = Layer.effect(
             : following;
         const { unmoved, details } = gateSkip(task, checked);
         const disk = decision.diskShortage;
-        const reason = disk ? "disk_full" : decision.allowed ? "older_retry" : "repo_capacity";
+        const reason = disk
+          ? "disk_full"
+          : decision.allowed
+            ? "older_retry"
+            : (decision.gateFailure ?? "repo_capacity");
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
           reason,
           ...(disk
             ? { error: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message }
-            : { repoWaitKey: decision.repoKey }),
+            : { repoWaitKey: decision.gateFailure ? null : decision.repoKey }),
           next,
           now,
           ...details,
@@ -4312,7 +4321,7 @@ export const layer = Layer.effect(
               ? "Deferring a scheduled task until disk space is available"
               : decision.allowed
                 ? "Deferring a schedule task run for an older retry"
-                : "Deferring a schedule task run: repository concurrency cap reached",
+                : "Deferring a scheduled task at its admission gate",
             {
               taskId: task.id,
               projectId: task.projectId,
@@ -4332,9 +4341,8 @@ export const layer = Layer.effect(
     );
 
     /**
-     * Defers an automated scheduled occurrence while the task's repository is at or above its
-     * concurrent implementation thread cap across linked machines. Nothing ran, so the run columns
-     * stay and the occurrence retries shortly once a slot frees.
+     * Check capacity before claiming shared work or starting a background check. A deferral
+     * keeps the previous run columns and retries the occurrence shortly.
      */
     const skippedForRepoCapacity = Effect.fn("ScheduledTaskService.skippedForRepoCapacity")(
       function* (task: ScheduledTask, fire: ScheduledFire, checked?: CheckedOccurrence) {
@@ -4365,8 +4373,8 @@ export const layer = Layer.effect(
 
     /**
      * Serializes an automated scheduled launch against concurrent admissions on the same
-     * repository via `withReservation`. When capacity is full, records a quiet `repo_capacity`
-     * deferral without running `run`. Non-interrupt admission failures fail open so the task
+     * machine via `withReservation`. A refusal records the gate without running `run`.
+     * Non-interrupt admission failures fail open so the task
      * still runs; failures from `run` propagate unchanged.
      */
     const runWithRepoCapacitySlot = Effect.fn("ScheduledTaskService.runWithRepoCapacitySlot")(
@@ -4957,7 +4965,7 @@ export const layer = Layer.effect(
       fire: ScheduledFire,
       options?: { readonly repoCapacityPrechecked?: boolean },
     ) {
-      // Due rows come without either, so look both up.
+      // Due rows omit both the command and prompt file.
       const [condition] = yield* sql<RunConditionRow>`
         SELECT command, timeout_seconds FROM scheduled_task_run_conditions WHERE task_id = ${task.id}
       `.pipe(
@@ -4980,6 +4988,13 @@ export const layer = Layer.effect(
           ),
         );
         if (!readsFile) return yield* run;
+        // A background launch can lose the last seat to the next task on this same poll.
+        if (
+          task.capExemption === "drain" &&
+          !options?.repoCapacityPrechecked &&
+          (yield* skippedForRepoCapacity(task, fire))
+        )
+          return;
         const claimed = yield* Ref.modify(backgroundRuns, (runs) =>
           runs.has(task.id)
             ? ([false, runs] as const)
@@ -4991,11 +5006,15 @@ export const layer = Layer.effect(
             Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
           ),
           Effect.ensuring(
-            Ref.update(backgroundRuns, (runs) => {
-              const next = new Set(runs);
-              next.delete(task.id);
-              return next;
-            }),
+            finishDrainCheck(task.id).pipe(
+              Effect.andThen(
+                Ref.update(backgroundRuns, (runs) => {
+                  const next = new Set(runs);
+                  next.delete(task.id);
+                  return next;
+                }),
+              ),
+            ),
           ),
           Effect.forkIn(serviceScope),
         );
@@ -5022,11 +5041,15 @@ export const layer = Layer.effect(
           ),
         ),
         Effect.ensuring(
-          Ref.update(runChecks, (checks) => {
-            const next = new Map(checks);
-            next.delete(task.id);
-            return next;
-          }),
+          finishDrainCheck(task.id).pipe(
+            Effect.andThen(
+              Ref.update(runChecks, (checks) => {
+                const next = new Map(checks);
+                next.delete(task.id);
+                return next;
+              }),
+            ),
+          ),
         ),
         // A started chat has told lists; anything else tells them once the check is off the list.
         Effect.flatMap((ended) => (ended === "ran" ? Effect.void : notifyChanged)),
@@ -5731,31 +5754,48 @@ export const layer = Layer.effect(
     );
 
     // Due rows come without sharing, so look it up only for tasks that are shared to run on one machine.
-    const runDueOccurrence = Effect.fn("ScheduledTaskService.runDueOccurrence")(function* (
-      task: DueTask & { readonly oneMachine: boolean },
-      now: DateTime.DateTime,
-      catchUp = false,
-    ) {
-      const sharing = task.oneMachine ? (yield* findTask(task.id))?.shared : null;
-      if (sharing != null) return yield* settleOneMachineOccurrence(task, sharing, now, catchUp);
-      const fire = {
-        scheduledFor: task.nextRunAt,
-        catchUp,
-        ...(task.schedule.type === "fixed_time" && task.nextRunAt !== null
-          ? {
-              localFixedTime: {
-                incarnation: task.incarnation,
-                origin: fixedTimeOrigin(task),
-                dispatchAt: currentUsageHold(task)?.dispatchAt ?? task.nextRunAt,
-              },
-            }
-          : {}),
-      };
-      if (yield* skippedAtLiveRunLimit(task, fire, [])) return;
-      if (yield* skippedForMemory(task, fire)) return;
-      if (yield* skippedForUsage(task, fire)) return;
-      return yield* startScheduledRun(task, fire);
-    });
+    const runDueOccurrence = Effect.fn("ScheduledTaskService.runDueOccurrence")(
+      function* (
+        task: DueTask & { readonly oneMachine: boolean },
+        now: DateTime.DateTime,
+        catchUp = false,
+      ) {
+        const sharing = task.oneMachine ? (yield* findTask(task.id))?.shared : null;
+        if (sharing != null) return yield* settleOneMachineOccurrence(task, sharing, now, catchUp);
+        const fire = {
+          scheduledFor: task.nextRunAt,
+          catchUp,
+          ...(task.schedule.type === "fixed_time" && task.nextRunAt !== null
+            ? {
+                localFixedTime: {
+                  incarnation: task.incarnation,
+                  origin: fixedTimeOrigin(task),
+                  dispatchAt: currentUsageHold(task)?.dispatchAt ?? task.nextRunAt,
+                },
+              }
+            : {}),
+        };
+        if (yield* skippedAtLiveRunLimit(task, fire, [])) return;
+        if (yield* skippedForMemory(task, fire)) return;
+        if (yield* skippedForUsage(task, fire)) return;
+        return yield* startScheduledRun(task, fire);
+      },
+      (effect, task) =>
+        effect.pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              // A lost peer claim or a stale occurrence can end here. A background check or launch
+              // takes the precheck with it and releases it in its own finalizer.
+              if (
+                (yield* Ref.get(runChecks)).has(task.id) ||
+                (yield* Ref.get(backgroundRuns)).has(task.id)
+              )
+                return;
+              yield* finishDrainCheck(task.id);
+            }),
+          ),
+        ),
+    );
 
     // A fixed-time run the server reached too late, because the app was off or the machine asleep.
     const settleMissedRun = Effect.fn("ScheduledTaskService.settleMissedRun")(function* (

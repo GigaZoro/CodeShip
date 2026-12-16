@@ -1066,7 +1066,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     it("runs each turn in a seat and a waiting member's seat in a child it delegated", () => {
       const cases: ReadonlyArray<[string, ReadonlyArray<MachinePlacement.SeatMember>, number]> = [
         ["no members", [], 0],
-        ["an idle unit", [member("a", null, "idle"), member("b", "a", "idle")], 1],
+        ["an idle unit", [member("a", null, "idle"), member("b", "a", "idle")], 0],
         [
           "a waiting parent of an idle child",
           [member("a", null, "waits"), member("b", "a", "idle")],
@@ -1105,6 +1105,31 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
 
     const seatsOf = (threads: ReadonlyArray<FixtureThread>) =>
       read({ threads }).pipe(Effect.map(({ capacity }) => capacity.occupiedImplementationSeats));
+
+    it.effect(
+      "keeps repository slots without charging idle or command-only chats a turn seat",
+      () =>
+        Effect.gen(function* () {
+          const { capacity } = yield* read({
+            threads: [
+              { name: "writing" },
+              { name: "limited", turning: false, wakeReason: "usage limit" },
+              {
+                name: "waiting",
+                turning: false,
+                commands: [
+                  {
+                    command: "node tools/machine-test-gate.mjs -- node test",
+                    cwd: "/wt/codeship-a",
+                  },
+                ],
+              },
+            ],
+          });
+          assert.equal(capacity.activeImplementationThreadsByRepo?.[CODESHIP_KEYS[0]!], 3);
+          assert.equal(capacity.occupiedImplementationSeats, 1);
+        }),
+    );
 
     it.effect("gives each concurrently running child its own seat", () =>
       Effect.gen(function* () {
