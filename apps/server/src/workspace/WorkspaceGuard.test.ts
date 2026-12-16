@@ -11,6 +11,7 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { TerminalCwdNotFoundError } from "@t3tools/contracts/terminal";
+import { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
@@ -24,6 +25,7 @@ import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
@@ -416,6 +418,72 @@ it.effect.each(["HEAD", "lock", "unlock"] as const)(
 
 describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
   describe("entry points", () => {
+    it.effect("keeps disk guidance when turn start restores an ordinary worktree", () => {
+      let destination = "";
+      return Effect.gen(function* () {
+        const { thread, worktreePath } = yield* missingWorktree("feat/disk");
+        destination = worktreePath;
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        const error = yield* guard.ensure(thread, { entryPoint: "turn-start" }).pipe(Effect.flip);
+        assert.include(error.message, "worktree volume has 42 bytes free");
+        assert.deepInclude(error, { reason: "disk_full", freeBytes: 42 });
+        assert.isFalse(NodeFS.existsSync(worktreePath));
+      }).pipe(
+        Effect.provide(layerGuard),
+        Effect.provideService(WorkspaceStatFs, async (path) => ({
+          blocks: 2 ** 31,
+          bsize: 1,
+          bavail: path === destination ? 42 : 2 ** 31,
+        })),
+      );
+    });
+
+    it.effect("keeps disk guidance when turn start restores a task folder", () =>
+      Effect.gen(function* () {
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        const error = yield* guard
+          .ensure(threadAt("/task", "feat/task"), {
+            entryPoint: "turn-start",
+          })
+          .pipe(Effect.flip);
+        assert.include(error.message, "repository volume has 42 bytes free");
+        assert.deepInclude(error, { reason: "disk_full", freeBytes: 42 });
+      }).pipe(
+        Effect.provide(
+          WorkspaceGuard.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(TaskFolders.TaskFolders)({
+                  find: () =>
+                    Effect.succeed({
+                      root: "/task",
+                      projectId,
+                      projectRoot: "/project",
+                      anchor: "/project",
+                      projectPath: "/task",
+                      projectIsWorktree: false,
+                      repositories: [],
+                    }),
+                  restore: () =>
+                    Effect.fail(
+                      new TaskFolderError({
+                        operation: "create",
+                        reason: "disk_full",
+                        freeBytes: 42,
+                        detail: "The repository volume has 42 bytes free. Free up space and retry.",
+                      }),
+                    ),
+                }),
+                layerProjects,
+                ServerSettings.layerTest(),
+              ),
+            ),
+            Layer.provideMerge(layerRealGit),
+          ),
+        ),
+      ),
+    );
+
     it.effect.each(["turn-start", "fork", "rollback"] as const)(
       "%s recreates a missing managed worktree on its branch",
       (entryPoint) =>

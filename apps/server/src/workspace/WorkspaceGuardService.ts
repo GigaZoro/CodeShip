@@ -2,6 +2,7 @@ import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2LinkOrigin } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
+import { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -17,6 +18,9 @@ import {
   WorktreeOwnershipStore,
 } from "./WorktreeOwnershipStore.ts";
 
+const isGitCommandError = Schema.is(GitCommandError);
+const isTaskFolderError = Schema.is(TaskFolderError);
+
 export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateError>()(
   "WorktreeRecreateError",
   {
@@ -25,7 +29,24 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
     cause: Schema.Defect(),
   },
 ) {
+  private get diskFailure() {
+    const cause = this.cause;
+    return (isGitCommandError(cause) || isTaskFolderError(cause)) && cause.reason === "disk_full"
+      ? cause
+      : undefined;
+  }
+
+  get reason() {
+    return this.diskFailure ? ("disk_full" as const) : undefined;
+  }
+
+  get freeBytes() {
+    return this.diskFailure?.freeBytes;
+  }
+
   override get message(): string {
+    const disk = this.diskFailure;
+    if (disk) return disk.detail;
     return this.branch === null
       ? `Could not recreate the worktree at ${this.worktreePath}.`
       : `Could not recreate the worktree for branch '${this.branch}' at ${this.worktreePath}.`;
@@ -97,7 +118,6 @@ export class WorkspaceMissingDiagnostic extends Schema.TaggedError<WorkspaceMiss
 
 export const isWorkspaceMissingDiagnostic = Schema.is(WorkspaceMissingDiagnostic);
 
-const isGitCommandError = Schema.is(GitCommandError);
 export type WorkspaceGitTimeout = GitCommandError & { readonly reason: "timed_out" };
 export const isWorkspaceGitTimeout = (cause: unknown): cause is WorkspaceGitTimeout =>
   isGitCommandError(cause) && cause.reason === "timed_out";

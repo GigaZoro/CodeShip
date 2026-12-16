@@ -833,16 +833,16 @@ const make = Effect.gen(function* () {
   const checkFolderSpace = Effect.fnUntraced(function* (
     destination: string,
     repositories: ReadonlyArray<string>,
-    layoutRoot?: string,
+    options?: { readonly layoutRoot?: string; readonly operation?: "create" | "add-repository" },
   ) {
     const metadata = yield* diskMetadataDirectories(repositories, locateMetadata);
     const shortage = yield* checkWorkspaceDisk(
-      layoutRoot ? [layoutRoot, ...metadata] : metadata,
+      options?.layoutRoot ? [options.layoutRoot, ...metadata] : metadata,
       destination,
     );
     if (shortage) {
       return yield* new TaskFolderError({
-        operation: "create",
+        operation: options?.operation ?? "create",
         reason: "disk_full",
         freeBytes: shortage.freeBytes,
         detail: HostResources.describeDiskShortage(shortage),
@@ -1240,7 +1240,7 @@ const make = Effect.gen(function* () {
               // delete. Noted only once the command is cleared: one refused after its wait made
               // nothing to roll back.
               // A custom layout may create branches in any tracked repository.
-              checkFolderSpace(root, checkedOutFrom, taskPlan.projectRoot).pipe(
+              checkFolderSpace(root, checkedOutFrom, { layoutRoot: taskPlan.projectRoot }).pipe(
                 Effect.andThen(branchNames(checkedOutFrom).pipe(Effect.mapError(listFailed))),
                 Effect.map((before) => () => {
                   for (const [index, repositoryPath] of checkedOutFrom.entries()) {
@@ -1512,6 +1512,12 @@ const make = Effect.gen(function* () {
         const wasLinked =
           insideLinkedProject &&
           Option.isSome(yield* fileSystem.readLink(worktreePath).pipe(Effect.option));
+        // A link in the wrapper can still point to the source drive until openLinkedPath.
+        yield* checkFolderSpace(
+          insideLinkedProject ? taskFolder.projectPath : worktreePath,
+          [repositoryPath],
+          { operation: "add-repository" },
+        );
         const opened = insideLinkedProject
           ? yield* openLinkedPath(
               taskFolder.projectRoot,
@@ -1722,7 +1728,7 @@ const make = Effect.gen(function* () {
           checkFolderSpace(
             taskFolder.root,
             [...(taskFolder.projectIsWorktree ? [taskFolder.projectRoot] : []), ...paths],
-            taskFolder.projectRoot,
+            { layoutRoot: taskFolder.projectRoot },
           ).pipe(
             Effect.andThen(
               fileSystem
@@ -1764,6 +1770,7 @@ const make = Effect.gen(function* () {
           (yield* trackedFolders(project)).map((folder) => path.resolve(folder.path)),
           isRepository,
         );
+        yield* checkFolderSpace(taskFolder.projectPath, []);
         // A recorded repository the project no longer tracks still gets its worktree, never a link.
         yield* linkFolder(taskFolder.projectRoot, taskFolder.projectPath, [
           ...tracked,

@@ -1084,10 +1084,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       input.createsWorktree && options.worktreesDirectory
         ? yield* options.worktreesDirectory
         : null;
-    const diskShortage = yield* checkWorkspaceDisk(
-      [...roots, ...metadata],
-      destination ?? undefined,
-    );
+    // A fresh checkout writes to the common Git directory and destination. Discovery
+    // already falls back to the source directory when Git cannot locate its metadata.
+    const writes =
+      input.createsWorktree && metadata.length > 0 ? metadata : [...roots, ...metadata];
+    const diskShortage = yield* checkWorkspaceDisk(writes, destination ?? undefined);
     if (!diskShortage) return { targets };
     const keys = targets[0]?.keys ?? [];
     yield* journal.record({

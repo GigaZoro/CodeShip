@@ -1285,6 +1285,37 @@ describe("RepoConcurrencyAdmission.check", () => {
       ),
   );
 
+  it.effect("admits a fresh worktree when only the source checkout is full", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const input = { projectId: TARGET_PROJECT_ID, createsWorktree: true };
+      assert.isTrue((yield* admission.check(input)).allowed);
+      assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
+      const shared = { projectId: TARGET_PROJECT_ID };
+      assert.deepEqual((yield* admission.check(shared)).diskShortage, {
+        volume: "repository",
+        freeBytes: 0,
+      });
+      assert.isFalse(
+        (yield* admission.withReservation(shared, () => Effect.die("started"))).admitted,
+      );
+    }).pipe(
+      Effect.provide(
+        makeAdmissionLayer({
+          options: {
+            commonGitDir: () => Effect.succeed("/other/main/.git"),
+            worktreesDirectory: Effect.succeed("/destination"),
+          },
+          statfs: async (target) => ({
+            blocks: 2 * GIB,
+            bsize: 1,
+            bavail: target === "/other/main/.git" || target === "/destination" ? 2 * GIB : 0,
+          }),
+        }),
+      ),
+    ),
+  );
+
   it.effect.each(["healthy", "unreadable"])(
     "checks a separate volume only for a new worktree when the repository drive is %s",
     (repository) =>

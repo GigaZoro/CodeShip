@@ -1648,6 +1648,74 @@ it.live("checks disk again when a waiting restore gets its layout turn", () => {
   );
 });
 
+it.live("checks a missing project wrapper before restoring any links or directories", () => {
+  let full = "";
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, fileSystem } = yield* fixture;
+      const api = yield* repository("shop/api");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api);
+      yield* fileSystem.writeFileString(path.join(state.workspaceRoot, "notes"), "keep");
+      const { taskFolder } = yield* create("restore");
+      assert.isFalse(taskFolder.projectIsWorktree);
+      yield* removeFixtureDirectory(taskFolder.root);
+      full = taskFolder.projectPath;
+      const result = yield* (yield* TaskFolders.TaskFolders)
+        .restore({
+          taskFolder,
+          branch: "restore",
+          projectCommands: "permitted",
+          recreate: () => Effect.die("unexpected checkout"),
+        })
+        .pipe(Effect.result);
+      assert.isFalse(yield* fileSystem.exists(taskFolder.root));
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 42 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => ({
+      blocks: 2 ** 31,
+      bsize: 1,
+      bavail: full && target.startsWith(full) ? 42 : 2 ** 31,
+    })),
+  );
+});
+
+it.live("checks space before replacing a task folder link to add a repository", () => {
+  let full = "";
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, fileSystem, isLink } = yield* fixture;
+      const api = yield* repository("shop/api");
+      const tools = path.join(tmp, "shop", "tools");
+      yield* fileSystem.makeDirectory(tools);
+      state.workspaceRoot = path.join(tmp, "shop");
+      const { taskFolder } = yield* create("feature", [{ path: api }]);
+      const linked = path.join(taskFolder.root, "tools");
+      assert.isTrue(yield* isLink(linked));
+      state.thread = { worktreePath: taskFolder.root, branch: "feature" };
+      const late = yield* repository("shop/tools/late");
+      full = taskFolder.root;
+      const error = yield* (yield* TaskFolders.TaskFolders)
+        .addRepository({
+          threadId,
+          repositoryPath: late,
+        })
+        .pipe(Effect.flip);
+      assert.isTrue(yield* isLink(linked));
+      assert.deepInclude(error, { operation: "add-repository", reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => ({
+      blocks: 2 ** 31,
+      bsize: 1,
+      bavail: full && target.startsWith(full) ? 0 : 2 ** 31,
+    })),
+  );
+});
+
 it.live("restores across three volumes when only the source checkout is full", () => {
   let full = "";
   const probes: string[] = [];

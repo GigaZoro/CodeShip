@@ -80,6 +80,7 @@ import { threadCommand } from "../cli/thread.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import {
@@ -2932,6 +2933,7 @@ for (const scenario of [
   "interrupted with local files",
   "unrelated repository",
   "released with a foreign checkout",
+  "released with a full disk",
   "released with a local file",
   "project read failed before restore",
   "released with an empty directory",
@@ -3122,7 +3124,7 @@ for (const scenario of [
         yield* fileSystem.makeDirectory(worktreePath);
         if (scenario === "released with a local file")
           yield* fileSystem.writeFileString(path.join(worktreePath, "tracked"), "local copy");
-      } else if (setupPending || (!isNewThread && !removalInterrupted)) {
+      } else if (setupPending || (!newlyReleased && !removalInterrupted)) {
         yield* git(workspaceRoot, [
           "worktree",
           "add",
@@ -3170,6 +3172,15 @@ for (const scenario of [
         expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(stage);
       }
       yield* scenario === "released with a local file" ? harness.startWithRetry : harness.start;
+      if (scenario === "released with a full disk") {
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(runSetup).not.toHaveBeenCalled();
+        expect(harness.projection().turnItems.at(-1)).toMatchObject({
+          failure: { message: expect.stringContaining("repository volume has 42 bytes free") },
+        });
+        expect(yield* fileSystem.exists(worktreePath)).toBe(false);
+        return;
+      }
       if (
         (removalInterrupted && !intactRemoval) ||
         scenario === "partially restored with an edited file" ||
@@ -3232,7 +3243,17 @@ for (const scenario of [
         }
         expect(harness.open).toHaveBeenCalledOnce();
       }
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(
+      Effect.provide(layerRealGit),
+      scenario === "released with a full disk"
+        ? Effect.provideService(WorkspaceStatFs, async () => ({
+            blocks: 2 ** 31,
+            bsize: 1,
+            bavail: 42,
+          }))
+        : (effect) => effect,
+      Effect.scoped,
+    ),
   );
 }
 
