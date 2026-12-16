@@ -132,7 +132,7 @@ const endReviewerRun = (
   parent: Parent,
   key: string,
   ordinal: number,
-  status: "running" | "completed" | "failed" | "interrupted" | "rolled_back",
+  status: "running" | "completed" | "failed" | "interrupted" | "rolled_back" | "cancelled",
 ) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
@@ -148,9 +148,21 @@ const endReviewerRun = (
       requestedAt: now,
       startedAt: now,
     };
+    const commandId = CommandId.make(`command:reviewer-run:${key}:${ordinal}:${status}`);
     yield* EventSink.EventSinkV2.use((sink) =>
-      sink.write({
-        commandId: CommandId.make(`command:reviewer-run:${key}:${ordinal}:${status}`),
+      sink.writeWithEffects({
+        commandId,
+        effects:
+          status === "cancelled"
+            ? [
+                {
+                  id: `effect:restart-continuation:${run.id}`,
+                  commandId,
+                  threadId,
+                  request: { type: "provider-runtime.continue", sourceRunId: run.id },
+                },
+              ]
+            : [],
         events: [
           {
             id: EventId.make(`event:reviewer-run:${key}:${ordinal}:${status}`),
@@ -460,14 +472,22 @@ const cancelQueuedRun = (threadId: ThreadId, runId: RunId) =>
     }),
   );
 
-/** The task completes with the review it was asked for, and no verdict is recorded for it. */
-const assertNoRecord = (parent: Parent, key: string, head: string) =>
+const assertUnrecorded = (parent: Parent, key: string, head: string, reason = "unverified_turn") =>
   Effect.gen(function* () {
     yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
     const task = yield* taskFor(parent, key);
     assert.equal(task.status, "completed");
     assert.isUndefined(task.review?.outcome);
-    assert.deepEqual(yield* recordsFor(parent, { head }), []);
+    assert.equal(task.review?.unrecorded?.reason, reason);
+    const records = yield* recordsFor(parent, { head });
+    assert.deepInclude(
+      records.find((record) => record.taskId === task.id),
+      {
+        verdict: null,
+        reviewer: null,
+        unrecorded: task.review?.unrecorded,
+      },
+    );
   });
 
 /** Ends a local reviewer's first run and lets the server record it on the parent. */
@@ -673,7 +693,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     // As Claude's buffered wake of native background work is projected: a turn the provider was
     // already running when the server checked the checkout.
     { wake: "provider" as const, head: "6".repeat(40) },
-  ])("record nothing for a reviewer woken by the $wake", ({ wake, head }) =>
+  ])("flag a reviewer woken by the $wake without accepting the verdict", ({ wake, head }) =>
     Effect.gen(function* () {
       const parent = yield* seedLiveParent(`review-record-woken-${wake}`);
       yield* requestLocalReview(parent, `woken-${wake}`, { head });
@@ -688,7 +708,65 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       yield* endReviewerRun(parent, `woken-${wake}`, 2, "running");
       yield* endReviewerRun(parent, `woken-${wake}`, 2, "completed");
 
-      yield* assertNoRecord(parent, `woken-${wake}`, head);
+      yield* assertUnrecorded(parent, `woken-${wake}`, head, "woken");
+    }),
+  );
+
+  it.effect("a reviewer's command wake releases the command and reports the missing verdict", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-own-command");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* requestLocalReview(parent, "own-command", subject);
+      const threadId = (yield* taskFor(parent, "own-command")).childThreadId!;
+      yield* endReviewerRun(parent, "own-command", 1, "running");
+      const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.command.request",
+        commandId: CommandId.make("command:review-tests"),
+        parentThreadId: threadId,
+        parentRunId: run!.id,
+        parentNodeId: run!.rootNodeId!,
+        driver,
+        providerInstanceId: instanceId,
+        command: {
+          command: "vp test run",
+          cwd: "/work",
+          logPath: "/output.log",
+          timeoutMinutes: 10,
+        },
+      });
+      const [command] = (yield* orchestrator.getThreadProjection(threadId)).subagents;
+      yield* endReviewerRun(parent, "own-command", 1, "completed");
+      yield* orchestrator.dispatch({
+        type: "delegated_task.command.complete",
+        commandId: CommandId.make("command:review-tests-ended"),
+        parentThreadId: threadId,
+        taskId: command!.id,
+        status: "completed",
+        result: "Tests passed.",
+      });
+      const [ended] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      const delivery = ended!.delegatedCompletion!.delivery!;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:review-tests-wake"),
+        threadId,
+        messageId: delivery.messageId,
+        text: "Command finished.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: {
+          parentRunId: run!.id,
+          generation: delivery.generation,
+          taskIds: delivery.taskIds,
+        },
+      });
+      const reviewer = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(reviewer.runs, 1);
+      assert.equal(reviewer.subagents[0]?.completionDelivery?.state, "disposed");
+      yield* assertUnrecorded(parent, "own-command", HEAD, "woken");
     }),
   );
 
@@ -715,7 +793,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       yield* endReviewerRun(parent, "foreign", wake.run.ordinal, "running");
       yield* endReviewerRun(parent, "foreign", wake.run.ordinal, "completed");
 
-      yield* assertNoRecord(parent, "foreign", head);
+      yield* assertUnrecorded(parent, "foreign", head, "woken");
     }),
   );
 
@@ -761,7 +839,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       yield* restartAttempt(parent, "restarted");
       yield* endReviewerRun(parent, "restarted", 1, "completed");
 
-      yield* assertNoRecord(parent, "restarted", head);
+      yield* assertUnrecorded(parent, "restarted", head);
     }),
   );
 
@@ -788,7 +866,104 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     }),
   );
 
-  it.effect("record nothing once the reviewer's task has a second run, as a resume adds one", () =>
+  it.effect("a restart cuts a pinned review and a fresh reviewer can answer the same round", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-cut");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* requestLocalReview(parent, "cut", subject);
+      const threadId = (yield* taskFor(parent, "cut")).childThreadId!;
+      yield* reviewerSays(parent, "cut", "Still reviewing.");
+      yield* endReviewerRun(parent, "cut", 1, "cancelled");
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const sourceRunId = before.runs[0]!.id;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:restart-continuation:${sourceRunId}`),
+        messageId: MessageId.make(`message:restart-continuation:${sourceRunId}`),
+        threadId,
+        createdBy: "agent",
+        creationSource: "server",
+        text: "Continue where you left off.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        restartContinuationOfRunId: sourceRunId,
+      });
+      yield* orchestrator.recoverDelegatedTask(threadId, { sourceRunId });
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(after.runs, 1);
+      assert.deepEqual(after.messages, before.messages);
+      const cut = yield* taskFor(parent, "cut");
+      const unrecorded = { reason: "restart", cause: "server" } as const;
+      assert.deepInclude(cut.review, { unrecorded });
+      assert.deepInclude((yield* recordsFor(parent, { head: HEAD }))[0], {
+        taskId: cut.id,
+        unrecorded,
+      });
+      const wake = Orchestrator.delegatedCompletionWakeDetail([cut.id], [cut]);
+      assert.include(wake, "restart");
+      assert.include(wake, "delegate_task");
+      const oversized = Orchestrator.delegatedCompletionWakeDetail(
+        [cut.id],
+        [{ ...cut, result: "x".repeat(20_000) }],
+      );
+      assert.include(oversized, "unrecorded");
+      assert.include(oversized, "task_status");
+
+      yield* requestLocalReview(parent, "fresh", subject);
+      yield* finishLocalReview(parent, "fresh", { verdict: "approved" });
+      const fresh = yield* taskFor(parent, "fresh");
+      assert.deepInclude(fresh.review, { part: 1, round: 1 });
+      assert.equal(fresh.review?.outcome?.verdict, "approved");
+    }),
+  );
+
+  it.effect("only two server cuts in the same round are free", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-restart-cap");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      for (const key of ["cut-one", "cut-two", "cut-three"]) {
+        yield* requestLocalReview(parent, key, subject);
+        const task = yield* taskFor(parent, key);
+        assert.equal(task.review?.round, 1);
+        yield* endReviewerRun(parent, key, 1, "cancelled");
+        const child = yield* orchestrator.getThreadProjection(task.childThreadId!);
+        yield* orchestrator.recoverDelegatedTask(child.thread.id, {
+          sourceRunId: child.runs[0]!.id,
+        });
+      }
+      yield* requestLocalReview(parent, "after-cuts", subject);
+      assert.equal((yield* taskFor(parent, "after-cuts")).review?.round, 2);
+    }),
+  );
+
+  it.effect("a manual continuation never asks for the original review verdict", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-resume-no-schema");
+      yield* requestLocalReview(parent, "manual", subject);
+      yield* endReviewerRun(parent, "manual", 1, "interrupted");
+      const threadId = (yield* taskFor(parent, "manual")).childThreadId!;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const [first] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.isDefined(first!.outputSchema);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:resume-review"),
+        messageId: MessageId.make("message:resume-review"),
+        threadId,
+        createdBy: "user",
+        creationSource: "web",
+        text: "Continue.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        manualContinuationOfRunId: first!.id,
+      });
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(runs, 2);
+      assert.isUndefined(runs[1]!.outputSchema);
+    }),
+  );
+
+  it.effect("leave the round open once the reviewer's task has a second run", () =>
     Effect.gen(function* () {
       const parent = yield* seedLiveParent("review-record-resumed");
       const head = "5".repeat(40);
@@ -800,7 +975,9 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       yield* submitOutput(parent, "resumed", { verdict: "approved" }, 2);
       yield* endReviewerRun(parent, "resumed", 2, "completed");
 
-      yield* assertNoRecord(parent, "resumed", head);
+      yield* assertUnrecorded(parent, "resumed", head);
+      yield* requestLocalReview(parent, "retry", { head });
+      assert.deepInclude((yield* taskFor(parent, "retry")).review, { part: 1, round: 1 });
     }),
   );
 
@@ -819,7 +996,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       yield* submitOutput(parent, "unsent", { verdict: "approved" });
       yield* endReviewerRun(parent, "unsent", 1, "completed");
 
-      yield* assertNoRecord(parent, "unsent", head);
+      yield* assertUnrecorded(parent, "unsent", head);
     }),
   );
 
@@ -832,7 +1009,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       yield* submitOutput(parent, "answered", { verdict: "approved" });
       yield* endReviewerRun(parent, "answered", 1, "completed");
 
-      yield* assertNoRecord(parent, "answered", head);
+      yield* assertUnrecorded(parent, "answered", head);
     }),
   );
 
@@ -893,7 +1070,9 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
           [parent, ["failed-review", "shared-checkout", "linked"]],
           [other, ["steered", "edited"]],
         ] as const) {
-          assert.deepEqual(yield* recordsFor(asker, { head }), []);
+          const records = yield* recordsFor(asker, { head });
+          assert.lengthOf(records, asker === parent ? 1 : 2);
+          for (const record of records) assert.isNull(record.verdict);
           for (const key of keys) {
             assert.isUndefined((yield* taskFor(asker, key)).review?.outcome, key);
           }
@@ -923,7 +1102,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
   );
 
   it.effect(
-    "count a round answered once a reviewer's run completes, before the parent records it",
+    "count an unpinned round answered once a reviewer's run completes, before the parent records it",
     () =>
       Effect.gen(function* () {
         const parent = yield* seedLiveParent("answered-in-its-thread");

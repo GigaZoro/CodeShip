@@ -4,6 +4,7 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import {
   OrchestrationV2AppThreadJson,
   OrchestrationV2ProviderSessionJson,
+  OrchestrationV2SubagentReview,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -426,11 +427,13 @@ export class StorageCleanup extends Context.Service<
 
 const RESULT_CHECK_PAGE_SIZE = 128;
 const decodeStoredTaskResult = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.String));
+const decodeWakeReview = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2SubagentReview),
+);
 
 // Even optional label fields affect the byte budget for every later result in the same wake.
-type WakeMember = Required<
-  Parameters<typeof Orchestrator.delegatedCompletionWakeDetail>[1][number]
->;
+type WakeMember = Parameters<typeof Orchestrator.delegatedCompletionWakeDetail>[1][number];
+type StoredWakeMember = Omit<WakeMember, "review"> & { readonly review: string | null };
 const wakeMemberColumns = Object.entries({
   id: "t.subagent_id",
   status: "t.status",
@@ -438,6 +441,7 @@ const wakeMemberColumns = Object.entries({
   title: "json_extract(t.payload_json, '$.title')",
   result: "json_extract(t.payload_json, '$.result')",
   command: "json_extract(t.payload_json, '$.command')",
+  review: "json_extract(t.payload_json, '$.review')",
 } satisfies Record<keyof WakeMember, string>)
   .map(([name, expression]) => `${expression} AS ${name}`)
   .join(", ");
@@ -595,14 +599,20 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
       )
         continue;
       // A batched wake can contain the whole result for one task and only a read instruction for another.
-      const members = yield* sql<WakeMember>`
+      const stored = yield* sql<StoredWakeMember>`
           SELECT ${sql.literal(wakeMemberColumns)}
           FROM json_each(${wake.taskIds}) member
           JOIN orchestration_v2_projection_subagents t ON t.subagent_id = member.value
           WHERE t.thread_id = ${task.threadId} AND t.run_id = ${task.spawningRun}
           ORDER BY member.key
         `.pipe(NodeSqliteClient.readOnly);
-      if (members.length !== wake.taskCount) continue;
+      if (stored.length !== wake.taskCount) continue;
+      const members: WakeMember[] = [];
+      for (const { review, ...member } of stored) {
+        members.push(
+          review === null ? member : { ...member, review: yield* decodeWakeReview(review) },
+        );
+      }
       const inline = new Set<string>();
       const replays = (rows: ReadonlyArray<WakeMember>) => {
         inline.clear();
@@ -614,14 +624,23 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
         return text === wake.text && inline.has(task.id);
       };
       if (replays(members)) return true;
+      // Before interruption reasons were stored, an unrecorded review had no hint in its wake.
+      const historical = members.some(
+        (member) => member.review?.subject && !member.review.outcome && !member.review.unrecorded,
+      )
+        ? members.map((member) =>
+            member.review?.unrecorded ? member : { ...member, review: undefined },
+          )
+        : members;
+      if (historical !== members && replays(historical)) return true;
       // Servers before child thread labels sent the same batch without them.
       if (
         members.some((member) => member.childThreadId !== null) &&
-        replays(members.map((member) => ({ ...member, childThreadId: null })))
+        replays(historical.map((member) => ({ ...member, childThreadId: null })))
       )
         return true;
       // Migration 091 compacted structured IDs but left the original notification text intact.
-      const member = members[0];
+      const member = historical[0];
       if (
         !wake.primaryInput ||
         task.delivery !== "delivered" ||

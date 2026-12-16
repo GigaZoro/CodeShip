@@ -431,7 +431,7 @@ export function reviewRecordNote(subject: {
           ? `${pinned} This is the requested HEAD of ${markdownCodeSpan(subject.path)}. Review the committed tree in your own checkout.`
           : `Review the full committed change at ${subject.head}${branch} in checkout ${markdownCodeSpan(subject.path)}. Use that checkout explicitly and read the commit by ID.`) +
         ' Verify the commit you reviewed and include its full ID as "head" in your submission.';
-  return `\n\n[T3 review record] ${checkout} Report your findings in your final message and submit the verdict with \`t3_submit_output\`: one written only in the report records nothing. Only a review finished in this first turn is recorded, so wait for your commands and subagents inside it: nothing is recorded once you are woken or resumed, get another message or have a question answered. Submit \`blocked\` if you were asked to review a different commit or could not review all of this change.`;
+  return `\n\n[T3 review record] ${checkout} Submit the verdict with \`t3_submit_output\` before your first turn ends. Report your findings in your final message. Only the first uninterrupted turn counts. Avoid commands or subagents that need a later wake. A restart, extra message or answered question requires a fresh review. Submit \`blocked\` if you were asked to review a different commit or could not review all of this change.`;
 }
 
 /** Whether a stored task prompt is this request's: a review's may also hold the server's notes. */

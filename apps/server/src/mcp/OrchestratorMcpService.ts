@@ -223,7 +223,9 @@ import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
 import {
   instructionDigest,
   openingTurnOf,
+  reviewRetryHint,
   reviewVerdictSchema,
+  unrecordedReview,
 } from "../orchestration-v2/reviewRecord.ts";
 import { makeKeyedGate } from "../keyedGate.ts";
 import { defaultWorktreeStrategy } from "../vcs/defaultWorktreeStrategy.ts";
@@ -1067,6 +1069,16 @@ export const requireModelPreferences = Effect.fn("OrchestratorMcpService.require
     }
   },
 );
+
+function reviewStatus(task: OrchestrationV2Subagent) {
+  const round = reviewRoundText(task.review);
+  if (!round) return {};
+  const missing = unrecordedReview(task);
+  const head = task.review?.subject?.head;
+  return missing && head
+    ? { reviewUnrecorded: missing, reviewRound: `${round} ${reviewRetryHint(missing, head)}` }
+    : { reviewRound: round };
+}
 
 function taskStatusForRun(
   run:
@@ -2998,16 +3010,18 @@ const make = Effect.gen(function* () {
           : delegatedTaskAwaitsWork(followupRuns, childControls)
             ? "waiting_for_children"
             : "result_available";
-    const heldForRestart =
+    // A pinned review's report can precede the parent's verdict decision. Publish them together.
+    const awaitingResult =
       task.result === null &&
       taskWorkState === "result_available" &&
-      (yield* threadManagement
-        .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
-        .pipe(Effect.mapError(threadManagementFailure)));
+      (task.review?.subject !== undefined ||
+        (yield* threadManagement
+          .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
+          .pipe(Effect.mapError(threadManagementFailure))));
     const terminalRun = latestTerminalResultRun(
       childControls,
       childRun,
-      heldForRestart ? taskResultRun : undefined,
+      awaitingResult ? taskResultRun : undefined,
     );
     // Only the task's own result looks back for its report, and only among its own runs.
     const reportRuns =
@@ -3040,7 +3054,7 @@ const make = Effect.gen(function* () {
         run,
       ).text;
     const workState =
-      task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
+      task.result !== null ? "result_available" : awaitingResult ? "working" : taskWorkState;
     const statusRun = taskResultRun ?? childRun;
     const runStatus = taskStatusForRun(statusRun);
     const status =
@@ -3102,7 +3116,6 @@ const make = Effect.gen(function* () {
         instanceId: task.providerInstanceId,
         model: task.model,
       };
-    const reviewRound = reviewRoundText(task.review);
     const reviewEvidence =
       childControls.thread.reviewAssignment === undefined || Option.isNone(reviewAssignments)
         ? undefined
@@ -3111,7 +3124,7 @@ const make = Effect.gen(function* () {
       ...mcpAutoRouteEvidence(childRun?.autoRoute),
       taskId: task.id,
       childThreadId: task.childThreadId,
-      ...(reviewRound === undefined ? {} : { reviewRound }),
+      ...reviewStatus(task),
       ...(reviewEvidence === undefined ? {} : { reviewEvidence }),
       link: formatThreadLink(
         { environmentId: scope.environmentId, threadId: task.childThreadId },
@@ -3322,11 +3335,10 @@ const make = Effect.gen(function* () {
           ? task.status
           : "completed";
     const terminal = isTerminalTaskStatus(status);
-    const reviewRound = reviewRoundText(task.review);
     return {
       taskId: task.id,
       childThreadId: null,
-      ...(reviewRound === undefined ? {} : { reviewRound }),
+      ...reviewStatus(task),
       ...(task.remoteChild === undefined
         ? {}
         : {
@@ -5123,6 +5135,7 @@ const make = Effect.gen(function* () {
                       (task) =>
                         task.review?.head !== undefined &&
                         task.status === "completed" &&
+                        unrecordedReview(task) === undefined &&
                         (reviewTarget === undefined
                           ? task.review.subject?.path === undefined
                           : identity !== undefined &&
@@ -6996,6 +7009,8 @@ const make = Effect.gen(function* () {
         result.timedOut ||
         answered?.status !== "completed" ||
         answered.outputSchema === undefined ||
+        (target.thread.delegatedFrom?.reviewHead !== undefined &&
+          answered.delegatedCompletion?.disposition === "disposed") ||
         target.thread.delegatedFrom == null
           ? undefined
           : yield* openingTurnHere(input.threadId, answered);

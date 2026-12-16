@@ -77,6 +77,7 @@ import {
   OrchestrationV2LaunchedFrom,
   OrchestrationV2OpeningTurn,
   OrchestrationV2ReviewOutcome,
+  OrchestrationV2UnrecordedReview,
   OrchestrationV2ReviewSubject,
   DelegatedWorktreeCommit,
   OrchestrationV2ReviewVerdict,
@@ -503,6 +504,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   }),
   /** A review task's round in its parent thread, such as "Review round 2 of 3 in this chat." */
   reviewRound: Schema.optional(Schema.String),
+  reviewUnrecorded: Schema.optional(OrchestrationV2UnrecordedReview),
   /** Assignment isolation only: each run's verified session and every read the broker served. */
   reviewEvidence: Schema.optional(
     Schema.Struct({
@@ -645,7 +647,7 @@ export const OrchestratorMcpCommandReceiptsResult = Schema.Struct({
 });
 export type OrchestratorMcpCommandReceiptsResult = typeof OrchestratorMcpCommandReceiptsResult.Type;
 
-/** One completed review task, as the server recorded it. */
+/** A pinned review's verdict or the reason it could not be recorded. */
 export const OrchestratorMcpReviewRecord = Schema.Struct({
   taskId: NodeId,
   threadId: ThreadId.annotate({ description: "The thread that asked for the review." }),
@@ -660,11 +662,12 @@ export const OrchestratorMcpReviewRecord = Schema.Struct({
   }),
   tree: Schema.NullOr(Schema.String),
   branch: Schema.NullOr(Schema.String),
-  verdict: OrchestrationV2ReviewVerdict.annotate({
+  verdict: Schema.NullOr(OrchestrationV2ReviewVerdict).annotate({
     description:
-      "What the reviewer submitted; `unstated` if it submitted nothing, which approves nothing.",
+      "A verified turn without a submission is unstated. A null verdict is unrecorded and cannot approve a change.",
   }),
-  reviewer: OrchestrationV2ReviewOutcome.fields.reviewer,
+  reviewer: Schema.NullOr(OrchestrationV2ReviewOutcome.fields.reviewer),
+  unrecorded: Schema.optional(OrchestrationV2UnrecordedReview),
   part: Schema.Int,
   round: Schema.Int,
   completedAt: IsoDateTime,

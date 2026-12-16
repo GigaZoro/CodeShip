@@ -8,6 +8,7 @@ import type {
   OrchestrationV2RuntimeRequest,
   OrchestrationV2Subagent,
   OrchestrationV2SubagentReview,
+  OrchestrationV2UnrecordedReview,
 } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpReviewRecord } from "@t3tools/contracts/orchestratorMcp";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Digest is effectful; these review helpers stay plain functions.
@@ -137,12 +138,22 @@ export function openingTurnOf(input: {
 export function withReviewOutcome(
   task: OrchestrationV2Subagent,
   answer?: OrchestrationV2OpeningTurn,
+  interruption?: OrchestrationV2UnrecordedReview,
 ): OrchestrationV2Subagent {
   if (task.review === undefined) return task;
-  const { outcome: _outcome, ...review } = task.review;
+  const { outcome: _outcome, unrecorded: _unrecorded, ...review } = task.review;
   const { subject } = review;
-  if (task.status !== "completed" || subject === undefined || answer === undefined) {
-    return { ...task, review };
+  if (subject === undefined) return { ...task, review };
+  if (task.status !== "completed" || answer === undefined || interruption !== undefined) {
+    const reason =
+      task.status === "failed" || task.status === "interrupted" || task.status === "cancelled"
+        ? task.status
+        : "unverified_turn";
+    const unrecorded: OrchestrationV2UnrecordedReview = interruption ?? {
+      reason,
+      cause: "unknown",
+    };
+    return { ...task, review: { ...review, unrecorded } };
   }
   const submission =
     subject.path === undefined
@@ -154,10 +165,28 @@ export function withReviewOutcome(
   return { ...task, review: { ...review, outcome: { verdict, reviewer: answer.reviewer } } };
 }
 
-/** A task with a recorded outcome as `t3_review_records` reports it; none for any other task. */
+/** Older servers only wrote the outcome, so its absence is meaningful once a pinned task completed. */
+export function unrecordedReview(task: {
+  readonly status: string;
+  readonly review?: OrchestrationV2SubagentReview | undefined;
+}): OrchestrationV2UnrecordedReview | undefined {
+  const review = task.review;
+  if (review?.subject === undefined || review.outcome !== undefined) return undefined;
+  return (
+    review.unrecorded ??
+    (task.status === "completed" ? { reason: "legacy_unknown", cause: "unknown" } : undefined)
+  );
+}
+
+export function reviewRetryHint(unrecorded: OrchestrationV2UnrecordedReview, head: string) {
+  return `Review verdict unrecorded (${unrecorded.reason}). Start a fresh review with delegate_task on ${head} using a new clientRequestId.`;
+}
+
+/** Only a task with a verified subject can appear in `t3_review_records`. */
 export function reviewRecordOf(task: OrchestrationV2Subagent): OrchestratorMcpReviewRecord[] {
   const review = task.review;
-  if (!review?.outcome || !review.subject || task.completedAt === null) return [];
+  const unrecorded = unrecordedReview(task);
+  if (!review?.subject || task.completedAt === null || (!review.outcome && !unrecorded)) return [];
   return [
     {
       taskId: task.id,
@@ -170,8 +199,9 @@ export function reviewRecordOf(task: OrchestrationV2Subagent): OrchestratorMcpRe
       base: review.subject.base ?? null,
       tree: review.subject.tree ?? null,
       branch: review.subject.branch ?? null,
-      verdict: review.outcome.verdict,
-      reviewer: review.outcome.reviewer,
+      verdict: review.outcome?.verdict ?? null,
+      reviewer: review.outcome?.reviewer ?? null,
+      ...(unrecorded === undefined ? {} : { unrecorded }),
       part: review.part,
       round: review.round,
       completedAt: DateTime.formatIso(task.completedAt),

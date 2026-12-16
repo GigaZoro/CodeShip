@@ -866,7 +866,7 @@ export interface ProjectionStoreV2Shape {
   readonly hasPendingDelegatedCompletion: (
     childThreadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  /** A project's completed review tasks that recorded a verdict, newest first. */
+  /** A project's finished pinned reviews, including attempts without a verdict, newest first. */
   readonly listReviewRecords: (input: {
     readonly projectId: ProjectId;
     readonly branch?: string | undefined;
@@ -9232,18 +9232,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Effect.mapError(controlReadError(childThreadId)),
         ),
       );
-    // A reviewer's answer is readable in its own thread as soon as its run completes, before the
-    // parent records it, so that run answers the round. A rollback there rewrites the run's status,
-    // so the parent's records of completed work in that thread, follow-ups included, keep the round
-    // answered. A reviewer in another environment has no thread here; its own record answers it.
+    // A pinned review can only answer through its parent's verified record. For reviews without
+    // a verdict schema, the child run and the parent's copy still cover either side of a rollback.
+    const freeReviewInterruptions = 2;
     const getLatestReviewRound: ProjectionStoreV2Shape["getLatestReviewRound"] = (threadId) =>
       sql<{ part: number; round: number; newPartReason: string | null; answered: number }>`
         SELECT
           json_extract(reviewer.payload_json, '$.review.part') AS part,
           json_extract(reviewer.payload_json, '$.review.round') AS round,
           MAX(json_extract(reviewer.payload_json, '$.review.newPartReason')) AS newPartReason,
-          MAX(
-            reviewer.status = 'completed'
+          MAX(CASE WHEN json_type(reviewer.payload_json, '$.review.subject') = 'object'
+            THEN json_type(reviewer.payload_json, '$.review.outcome') IS 'object'
+            ELSE reviewer.status = 'completed'
             OR EXISTS (
               SELECT 1 FROM orchestration_v2_projection_subagents AS work
               WHERE work.child_thread_id = reviewer.child_thread_id
@@ -9254,7 +9254,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               SELECT 1 FROM orchestration_v2_projection_runs AS run
               WHERE run.thread_id = reviewer.child_thread_id AND run.status = 'completed'
             )
-          ) AS answered
+          END) OR COUNT(*) FILTER (WHERE
+            json_extract(reviewer.payload_json, '$.review.unrecorded.cause') = 'server'
+          ) > ${freeReviewInterruptions} AS answered
         FROM orchestration_v2_projection_subagents AS reviewer
         WHERE reviewer.thread_id = ${threadId}
           AND json_type(reviewer.payload_json, '$.review') IS NOT NULL
@@ -9274,7 +9276,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         }),
         Effect.mapError(controlReadError(threadId)),
       );
-    // Migration 68 indexes these guarded expressions, which the query repeats exactly.
+    // The review indexes use these guarded expressions, which the query repeats exactly.
     const reviewField = (field: "head" | "branch") =>
       sql.literal(
         `CASE WHEN json_valid(task.payload_json) THEN json_extract(task.payload_json, '$.review.subject.${field}') END`,
@@ -9286,7 +9288,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         CROSS JOIN orchestration_v2_projection_threads AS parent
           ON parent.thread_id = task.thread_id
         WHERE parent.project_id = ${input.projectId} AND parent.deleted_at IS NULL
-          AND CASE WHEN json_valid(task.payload_json) THEN json_type(task.payload_json, '$.review.outcome') END = 'object'
+          AND task.completed_at IS NOT NULL
+          AND CASE WHEN json_valid(task.payload_json) THEN json_type(task.payload_json, '$.review.subject') END = 'object'
+          AND (task.status = 'completed' OR CASE WHEN json_valid(task.payload_json) THEN json_type(task.payload_json, '$.review.unrecorded') END = 'object')
           ${input.head === undefined ? sql`` : sql`AND ${reviewField("head")} = ${input.head}`}
           ${input.branch === undefined ? sql`` : sql`AND ${reviewField("branch")} = ${input.branch}`}
         ORDER BY CASE WHEN json_valid(task.payload_json) THEN json_extract(task.payload_json, '$.completedAt') END DESC, task.subagent_id
@@ -11865,7 +11869,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         -- The live chats' subagents, each payload read once. CROSS JOIN keeps the chats the outer
         -- loop, so only a readable chat's subagent is ever parsed; later steps compare columns.
         subagents AS MATERIALIZED (
-          SELECT subagent.subagent_id, subagent.thread_id, subagent.status, subagent.completed_at,
+          SELECT subagent.subagent_id, subagent.thread_id,
+            CASE WHEN (subagent.status = 'completed'
+                AND json_type(subagent.payload_json, '$.review.subject') = 'object'
+                AND json_type(subagent.payload_json, '$.review.outcome') IS NULL)
+              OR json_extract(subagent.payload_json, '$.review.unrecorded.cause') = 'server'
+              THEN 'interrupted' ELSE subagent.status END AS status, subagent.completed_at,
             subagent.updated_at, subagent.started_at,
             (
               json_type(subagent.payload_json, '$.review') = 'object'

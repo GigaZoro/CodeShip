@@ -94,10 +94,9 @@ main changed meanwhile is touched, imported or imported by the change, the call 
 refused with `review_unchanged` and starts no reviewer or round. When only part of the
 change is new, the reviewer's brief names the delta since the reviewed commit. The check
 does not prove CI is green on the commit. An implicit review run in its own worktree
-always reviews the full change and can [leave a record](#t3_review_records). A round is
-answered once a run in one of its reviewers' threads completes; a failed or
-cancelled reviewer leaves it open for a retry, and follow-up work in a
-reviewer's thread is not a round of its own.
+always reviews the full change and can [leave a record](#t3_review_records). A pinned
+review answers its round when the server records its outcome. An unpinned review
+answers when its reviewer completes. A follow-up in the same thread starts no round.
 
 ## `t3_review_records`
 
@@ -116,11 +115,20 @@ linked environment too. The reviewer reads the committed tree at the requested H
 A verdict is recorded
 only when the reviewer's first turn is all that happened in its thread: one run with one attempt,
 the task as its only instruction, unedited, and no question answered or approval commented on. So a
-wake (from the server or the provider), a resume, a restarted turn, a follow-up or steering message,
-even one cancelled before delivery, records nothing: which later turns are harmless is never judged,
-because each could carry a verdict about another request or an unverified checkout. The reviewer is
-told to finish in that turn, and a review that did not has to be asked again. Assignment-isolated
-reviews, linked ones without `worktreeCommit`, and failed or cancelled runs record nothing.
+wake, a resume, a second attempt, or a follow-up or steering message, even one cancelled
+before delivery, invalidates the turn. Each could carry a verdict about another request or
+an unverified checkout. Assignment-isolated reviews and linked ones without
+`worktreeCommit` have no pinned subject and leave no record.
+
+If a server restart interrupts a pinned review, the server ends the task. The completion
+wake explains the interruption and `task_status` returns `reviewUnrecorded`.
+Start a fresh `delegate_task` with the same commit and a new `clientRequestId`.
+It joins the round if the round is still open. The third server interruption in a
+round uses up that round. An unrecorded review never approves a change, even
+when its report says it did. Its entry in `t3_review_records` has an `unrecorded`
+reason and null verdict and reviewer. Older completed attempts with no outcome
+have the reason `legacy_unknown`.
+
 The record keeps HEAD, where it left the default branch, its tree,
 the branch and the account and model that ran, written in the event that completes the task. A
 linked-environment record keeps only HEAD, so a consumer that compares `base` or `tree` rejects it. Only
@@ -131,7 +139,7 @@ The verdict is data, never read from the report: the server asks a pinned review
 the submission must also name the matching `head`. A mismatched commit is rejected.
 A run that completes without
 submitting is recorded as `unstated`, which approves nothing, and a submission that reaches
-the completed run does not count. Review rounds do not read the verdict yet: a `blocked` reviewer still answers its round.
+the completed run does not count. Both `blocked` and `unstated` answer their round.
 `t3_review_records` lists a project's records, newest first, by `branch` and/or `head` (`projectId`
 defaults to the caller's, `limit` 1 to 100, default 20). A consumer that must not approve more than
 was reviewed also compares `base` or `tree`.

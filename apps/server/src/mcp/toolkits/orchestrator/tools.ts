@@ -213,7 +213,7 @@ const CommandReceiptsTool = Tool.make("t3_command_receipts", {
 
 const ReviewRecordsTool = Tool.make("t3_review_records", {
   description:
-    "List verdicts T3.CodeShip recorded for `delegate_task` reviews with an explicit `reviewTarget` or a pinned reviewer worktree. Filter newest first by `branch` and/or `head`: commit, base, tree, reviewer model and verdict.",
+    "List pinned reviews by `branch` and/or `head`, newest first. Each includes the commit, base, tree and either a reviewer and verdict or an `unrecorded` reason. A null verdict needs a fresh review.",
   parameters: OrchestratorMcpReviewRecordsInput,
   success: OrchestratorMcpReviewRecordsResult,
   failure: OrchestratorMcpFailure,

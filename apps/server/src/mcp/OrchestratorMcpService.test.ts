@@ -1145,6 +1145,7 @@ describe("OrchestratorMcpService", () => {
               model: "gpt-5.6-terra",
               status: finished ? "completed" : "running",
               result: finished ? "done" : null,
+              review: { part: 1, round: 1, subject: { head: "a".repeat(40) } },
               completionDelivery: { state: "pending" },
             },
           ],
@@ -1228,6 +1229,7 @@ describe("OrchestratorMcpService", () => {
         const running = yield* service.taskStatus(scope, taskId);
         assert.equal(running.status, "running");
         assert.equal(running.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+        assert.notProperty(running, "reviewUnrecorded");
         const waiting = yield* service.waitForThread(scope, { threadId: childThreadId });
         assert.isTrue(waiting.timedOut);
         assert.equal(waiting.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
@@ -1258,6 +1260,11 @@ describe("OrchestratorMcpService", () => {
         const completed = yield* service.taskStatus(scope, taskId);
         assert.equal(completed.status, "completed");
         assert.notProperty(completed, "next");
+        assert.deepEqual(completed.reviewUnrecorded, {
+          reason: "legacy_unknown",
+          cause: "unknown",
+        });
+        assert.include(completed.reviewRound, "delegate_task");
         const waited = yield* service.waitForThread(scope, { threadId: childThreadId });
         assert.equal(waited.status, "completed");
         assert.notProperty(waited, "next");
@@ -6307,6 +6314,18 @@ describe("OrchestratorMcpService provider resolution", () => {
           target: { projectId: ProjectId.make("project:elsewhere") },
         });
         assert.equal((yield* Ref.get(dispatched)).length, 1);
+        // A legacy pinned review with no verdict cannot establish that the same HEAD was reviewed.
+        yield* Ref.set(tasks, [
+          {
+            id: NodeId.make("node:unrecorded-review"),
+            origin: "app_owned",
+            status: "completed",
+            childThreadId,
+            review: { part: 1, round: 1, head, subject: { head } },
+          },
+        ]);
+        yield* service.delegateTask(scope, { ...review, clientRequestId: "retry-unrecorded" });
+        assert.equal((yield* Ref.get(dispatched)).length, 2);
       }).pipe(
         Effect.provide(
           layerOrchestratorServiceWithGit({

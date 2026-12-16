@@ -2176,7 +2176,7 @@ it.effect(
         minutesAgo: number,
         status: "running" | "completed" | "failed" | "cancelled",
         updatedMinutesAgo = minutesAgo,
-        verdict: "approved" | "changes_required" | "blocked" | null = "approved",
+        verdict: "approved" | "changes_required" | "blocked" | "unrecorded" | null = "approved",
         round = 1,
         replacedByMinutesAgo?: number,
       ) => {
@@ -2217,20 +2217,29 @@ it.effect(
               : {
                   replacedByTaskId: NodeId.make(`node:${thread.id}:review:${replacedByMinutesAgo}`),
                 }),
-            ...(status !== "completed"
-              ? { review: { part: 1, round } }
-              : verdict === null
-                ? {}
-                : {
-                    review: {
-                      part: 1,
-                      round,
-                      outcome: {
-                        verdict,
-                        reviewer: { driver, providerInstanceId, model: null },
+            ...(verdict === "unrecorded"
+              ? {
+                  review: {
+                    part: 1,
+                    round,
+                    subject: { head: "a".repeat(40) },
+                    unrecorded: { reason: "restart" as const, cause: "server" as const },
+                  },
+                }
+              : status !== "completed"
+                ? { review: { part: 1, round } }
+                : verdict === null
+                  ? {}
+                  : {
+                      review: {
+                        part: 1,
+                        round,
+                        outcome: {
+                          verdict,
+                          reviewer: { driver, providerInstanceId, model: null },
+                        },
                       },
-                    },
-                  }),
+                    }),
           },
         });
       };
@@ -2554,6 +2563,12 @@ it.effect(
       const retried = yield* create("ready:retry-after-failed-reviewer");
       yield* addReview(retried, 40, "failed", 40, null);
       yield* addReview(retried, 30, "completed");
+      const cutReview = yield* create("not-ready:restart-after-approval");
+      yield* addReview(cutReview, 60, "completed");
+      yield* addReview(cutReview, 40, "cancelled", 40, "unrecorded", 2);
+      const retriedReview = yield* create("ready:retry-after-unrecorded");
+      yield* addReview(retriedReview, 40, "completed", 40, "unrecorded");
+      yield* addReview(retriedReview, 30, "completed");
       // One retry replaces one failed reviewer, never two.
       const twoFailedOneRetry = yield* create("not-ready:two-failed-one-retry");
       yield* addReview(twoFailedOneRetry, 42, "failed", 42, null);
@@ -3096,6 +3111,7 @@ it.effect(
         ThreadId.make("ready:parent-shell"),
         ThreadId.make("ready:recorded-retries"),
         ThreadId.make("ready:retry-after-failed-reviewer"),
+        ThreadId.make("ready:retry-after-unrecorded"),
         ThreadId.make("ready:retry-chain-through-cancelled"),
         ThreadId.make("ready:review-30m"),
         ThreadId.make("ready:sibling-repo-child"),

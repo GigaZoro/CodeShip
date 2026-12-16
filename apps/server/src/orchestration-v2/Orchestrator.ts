@@ -264,7 +264,7 @@ import {
   parseThreadSegmentFromAttachmentId,
   toSafeThreadAttachmentSegment,
 } from "../attachmentStore.ts";
-import { withCommandMetrics } from "../observability/Metrics.ts";
+import { increment, unrecordedReviewsTotal, withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -296,7 +296,13 @@ import {
   type ShellSnapshotOptions,
   type ActiveReviewTask,
 } from "./ProjectionStore.ts";
-import { openingTurnOf, withReviewEvidence, withReviewOutcome } from "./reviewRecord.ts";
+import {
+  openingTurnOf,
+  reviewRetryHint,
+  unrecordedReview,
+  withReviewEvidence,
+  withReviewOutcome,
+} from "./reviewRecord.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -1409,6 +1415,7 @@ export function delegatedCompletionWakeDetail(
     readonly result: string | null;
     readonly childThreadId?: ThreadId | null;
     readonly command?: unknown;
+    readonly review?: OrchestrationV2Subagent["review"];
   }>,
   inlineResults?: Set<string>,
 ): string {
@@ -1418,9 +1425,14 @@ export function delegatedCompletionWakeDetail(
       const task = tasks.find((candidate) => candidate.id === taskId);
       // A follow-up gets a fresh task id; the child thread links it to the task delegate_task returned.
       const thread = task?.childThreadId == null ? "" : ` in child thread ${task.childThreadId}`;
-      const label = `${task?.command == null ? "Delegated task" : "Command"} ${taskId}${task?.title == null ? "" : ` (${task.title})`}${thread}${task === undefined ? " reached a terminal state" : ` [${task.status}]`}`;
+      const missing = task && unrecordedReview(task);
+      const hint =
+        missing && task?.review?.subject
+          ? ` ${reviewRetryHint(missing, task.review.subject.head)}`
+          : "";
+      const label = `${task?.command == null ? "Delegated task" : "Command"} ${taskId}${task?.title == null ? "" : ` (${task.title})`}${thread}${task === undefined ? " reached a terminal state" : ` [${task.status}]`}${hint}`;
       if (task?.result != null) {
-        const detail = `${label}:\n${task.result}`;
+        const detail = `${label}${hint ? "" : ":"}\n${task.result}`;
         const bytes = Buffer.byteLength(detail);
         if (bytes <= remainingBytes) {
           remainingBytes -= bytes;
@@ -1428,7 +1440,7 @@ export function delegatedCompletionWakeDetail(
           return detail;
         }
       }
-      return `${label}. Use task_status with taskId ${taskId} to read the result.`;
+      return `${label}${hint ? "" : "."} Use task_status with taskId ${taskId} to read the result.`;
     })
     .join("\n\n");
 }
@@ -9971,6 +9983,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return thread;
   });
 
+  // Only the initial task owns the pinned review. Later work in its thread can recover normally.
+  const isPinnedReviewRun = Effect.fn("Orchestrator.isPinnedReviewRun")(function* (
+    thread: OrchestrationV2AppThread,
+    source: OrchestrationV2Run,
+    options?: { readonly includeSettled: true },
+  ) {
+    if (source.ordinal !== 1) return false;
+    if (thread.delegatedFrom?.reviewHead !== undefined) return true;
+    const { lineage, forkedFrom } = thread;
+    if (
+      lineage.relationshipToParent !== "subagent" ||
+      lineage.parentThreadId === null ||
+      forkedFrom?.type !== "node"
+    )
+      return false;
+    const parent = yield* projectionStore
+      .getThreadRecords(lineage.parentThreadId, ["subagents"], { subagentIds: [forkedFrom.nodeId] })
+      .pipe(
+        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
+      );
+    return parent.subagents.some(
+      (task) =>
+        task.id === forkedFrom.nodeId &&
+        task.childThreadId === thread.id &&
+        task.review?.subject !== undefined &&
+        (options?.includeSettled ||
+          (task.result === null && isOrchestrationV2WorkActive(task.status))),
+    );
+  });
+
   /* dispatchMessage owns the span; this creates the run in whichever branch fits the thread. */
   const dispatchMessageRun = Effect.fnUntraced(function* (
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
@@ -10000,6 +10042,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
+    const wakeSource =
+      command.restartContinuationOfRunId ??
+      command.delegatedCompletion?.parentRunId ??
+      (command.creationSource === "server" && (command.abortWake || command.notification)
+        ? latestExecutedRun(projection.runs)?.id
+        : undefined);
+    if (wakeSource !== undefined) {
+      const source = projection.runs.find((run) => run.id === wakeSource);
+      if (source && (yield* isPinnedReviewRun(projection.thread, source))) {
+        // A command completion must release its claim or the reviewer will wait on it forever.
+        const now = yield* DateTime.now;
+        if (
+          command.delegatedCompletion !== undefined &&
+          command.createdBy === "agent" &&
+          command.creationSource === "server" &&
+          source.delegatedCompletion?.disposition === "open" &&
+          source.delegatedCompletion.delivery?.messageId === command.messageId &&
+          source.delegatedCompletion.delivery.generation === command.delegatedCompletion.generation
+        ) {
+          yield* disposeDelegatedCompletionCohort({
+            command,
+            events,
+            projection,
+            parentRunId: source.id,
+            disposition: "disposed",
+            now,
+          });
+        } else {
+          yield* emit(
+            events,
+            command,
+          )({
+            type: "thread.metadata-updated",
+            threadId: command.threadId,
+            occurredAt: now,
+            payload: projection.thread,
+          });
+        }
+        return;
+      }
+    }
     if (command.abortWake) {
       const { thread, runs, messages } = projection;
       const last = latestExecutedRun(runs);
@@ -10838,12 +10921,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const freshContext = command.freshContext === true;
     // A result is asked of one whole turn, so a send that declares one never joins a running turn.
-    // A run that continues one cut short still owes that run's result.
+    // A continuation still owes the result, except for a verdict only the opening turn can give.
+    const continuedRun =
+      continuedRunId === undefined
+        ? undefined
+        : projection.runs.find((run) => run.id === continuedRunId);
     const outputSchema =
       command.outputSchema ??
-      (continuedRunId === undefined
-        ? undefined
-        : projection.runs.find((run) => run.id === continuedRunId)?.outputSchema);
+      (continuedRun?.outputSchema !== undefined &&
+      !(yield* isPinnedReviewRun(projection.thread, continuedRun, { includeSettled: true }))
+        ? continuedRun.outputSchema
+        : undefined);
     const schemaProblem =
       command.outputSchema === undefined
         ? null
@@ -17927,6 +18015,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     const target = projection.runs.find((candidate) => candidate.id === command.runId);
     if (target?.status === "cancelled") {
+      if (command.automatic && (yield* isPinnedReviewRun(projection.thread, target))) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "A pinned review needs a fresh reviewer after a restart.",
+        });
+      }
       return yield* dispatchRestartCutRunRetry(command, projection, target, events, effects);
     }
     const undeliveredItem = projection.turnItems.find(
@@ -20099,6 +20194,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly now: DateTime.Utc;
   }) {
     const taskDelivery = input.updatedTask.completionDelivery;
+    const missing = input.updatedTask.review?.unrecorded;
+    if (missing && input.task.review?.unrecorded === undefined) {
+      yield* increment(unrecordedReviewsTotal, { reason: missing.reason });
+      yield* Effect.logInfo("orchestration-v2.review-unrecorded", { taskId: input.task.id });
+    }
     if (
       taskDelivery?.state === "acknowledged" ||
       taskDelivery?.state === "delivered" ||
@@ -20616,6 +20716,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(executedModel === undefined ? {} : { executedModel }),
           },
         }),
+        options.settledContinuationOf === childRun.id &&
+          childRun.status === "cancelled" &&
+          !cancelled
+          ? { reason: "restart", cause: "server" }
+          : childRun.delegatedCompletion?.disposition === "disposed" ||
+              thread.messages.some(
+                (message) =>
+                  message.text !== task.prompt &&
+                  (message.creationSource === "server" || message.creationSource === "provider"),
+              )
+            ? { reason: "woken", cause: "unknown" }
+            : undefined,
       );
       const completionPlan = yield* planDelegatedCompletionDelivery({
         parentProjection,

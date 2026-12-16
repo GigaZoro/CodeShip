@@ -1596,6 +1596,21 @@ export const OrchestrationV2ReviewOutcome = Schema.Struct({
 });
 export type OrchestrationV2ReviewOutcome = typeof OrchestrationV2ReviewOutcome.Type;
 
+/** An attempt that could not establish a review verdict, even if the report claimed one. */
+export const OrchestrationV2UnrecordedReview = Schema.Struct({
+  reason: Schema.Literals([
+    "restart",
+    "woken",
+    "unverified_turn",
+    "failed",
+    "interrupted",
+    "cancelled",
+    "legacy_unknown",
+  ]),
+  cause: Schema.Literals(["server", "unknown"]),
+});
+export type OrchestrationV2UnrecordedReview = typeof OrchestrationV2UnrecordedReview.Type;
+
 /**
  * A run that answered its thread's only instruction in that one turn, as judged where it ran: what
  * it submitted against its `outputSchema` before it ended, and who answered.
@@ -1623,6 +1638,7 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
   serverNote: Schema.optional(Schema.String),
   /** Set while the task is completed and its verdict is about `subject`. */
   outcome: Schema.optional(OrchestrationV2ReviewOutcome),
+  unrecorded: Schema.optional(OrchestrationV2UnrecordedReview),
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 

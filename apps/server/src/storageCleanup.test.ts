@@ -3754,6 +3754,26 @@ it.effect("requires the approved child's result and a completed parent run that 
       VALUES ('wake','parent','reader','user',0,${now},${now},${JSON.stringify(wake)})`;
     const setWake = (message: typeof wake) =>
       sql`UPDATE orchestration_v2_projection_messages SET payload_json = ${JSON.stringify(message)} WHERE message_id = 'wake'`;
+    const review = {
+      part: 1,
+      round: 1,
+      subject: { head: "a".repeat(40) },
+      unrecorded: { reason: "woken", cause: "unknown" },
+    } as const;
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json =
+      json_set(payload_json, '$.review', json(${JSON.stringify(review)})) WHERE subagent_id = ${taskId}`;
+    expect(yield* consumed()).toBe(false);
+    yield* setWake({
+      ...wake,
+      text: Orchestrator.delegatedCompletionWakeDetail([taskId], [{ ...member, review }]),
+    });
+    expect(yield* consumed()).toBe(true);
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json =
+      json_remove(payload_json, '$.review.unrecorded') WHERE subagent_id = ${taskId}`;
+    yield* setWake(wake);
+    expect(yield* consumed()).toBe(true);
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json =
+      json_remove(payload_json, '$.review') WHERE subagent_id = ${taskId}`;
     for (const other of [
       { ...member, childThreadId: ThreadId.make("different-child") },
       { ...member, result: "A different result" },

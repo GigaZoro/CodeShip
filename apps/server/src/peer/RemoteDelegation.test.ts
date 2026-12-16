@@ -3735,20 +3735,26 @@ it.effect.each([
       expect(task?.review?.subject).toEqual({ head: reviewedCommit });
       expect(task?.review?.outcome?.verdict).toBe(verdict);
       const records = yield* a.call("t3_review_records", { head: reviewedCommit });
+      if (verdict === undefined) {
+        const status = yield* a.call("task_status", { taskId });
+        const unrecorded = { reason: "unverified_turn", cause: "unknown" };
+        expect(status.structuredContent).toMatchObject({ reviewUnrecorded: unrecorded });
+        expect(records.structuredContent).toMatchObject({
+          records: [{ taskId, head: reviewedCommit, verdict: null, unrecorded }],
+        });
+        return;
+      }
       expect(records.structuredContent).toMatchObject({
-        records:
-          verdict === undefined
-            ? []
-            : [
-                {
-                  taskId,
-                  reviewerThreadId: remoteChild.threadId,
-                  reviewerEnvironmentId: box.environmentId,
-                  head: reviewedCommit,
-                  verdict,
-                  reviewer: { driver },
-                },
-              ],
+        records: [
+          {
+            taskId,
+            reviewerThreadId: remoteChild.threadId,
+            reviewerEnvironmentId: box.environmentId,
+            head: reviewedCommit,
+            verdict,
+            reviewer: { driver },
+          },
+        ],
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
