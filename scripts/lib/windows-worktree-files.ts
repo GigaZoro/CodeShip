@@ -24,7 +24,7 @@ public static class WorktreeFiles {
   const uint SafeAttributes = Directory | Reparse | 0x02 | 0x20 | 0x80;
   const uint Junction = 0xa0000003, Symlink = 0xa000000c;
   const int FileStreamInfo = 7, FileAttributeTagInfo = 9, FileEaInformation = 7;
-  const int FileIdInfo = 18, FileDispositionInfoEx = 21;
+  const int FileBasicInfo = 0, FileIdInfo = 18, FileDispositionInfoEx = 21;
   const uint Delete = 0x10000, DispositionDelete = 1, PosixSemantics = 2, IgnoreReadOnly = 0x10;
   const uint ReadControl = 0x20000, ReadAttributes = 0x80, ReadEa = 8;
   const uint ShareReadWrite = 3, OpenExisting = 3, BackupSemanticsAndOpenReparse = 0x02200000;
@@ -79,13 +79,13 @@ public static class WorktreeFiles {
     if (!ok) throw new Refusal(check, code);
   }
 
-  public static string Run(string root, string[] links, string[] modules, bool privateStage, string[] targets, bool noWriters, string removeStageId) {
+  public static string Run(string root, string[] links, string[] modules, bool privateStage, string[] targets, bool noWriters, string removeStageId, string finished) {
     try {
       var drive = new DriveInfo(Path.GetPathRoot(root));
       Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
       using (var user = WindowsIdentity.GetCurrent()) {
         var scan = new Scan(links, modules, privateStage, targets, user, noWriters);
-        try { scan.Root(root, removeStageId); }
+        try { scan.Root(root, removeStageId, finished); }
         finally { Marshal.FreeHGlobal(scan.Status); }
       }
       return "verified";
@@ -106,6 +106,7 @@ public static class WorktreeFiles {
     public readonly IntPtr Status = Marshal.AllocHGlobal(2 * IntPtr.Size);
     int Count;
     ulong StageId;
+    long Finished;
 
     public Scan(string[] links, string[] modules, bool privateStage, string[] targets, WindowsIdentity user, bool noWriters) {
       NoWriters = noWriters;
@@ -149,9 +150,13 @@ public static class WorktreeFiles {
       return new RawSecurityDescriptor(Buffer, 0);
     }
 
-    public void Root(string root, string removeStageId) {
+    public void Root(string root, string removeStageId, string finished) {
       if (!String.IsNullOrEmpty(removeStageId))
         Require(UInt64.TryParse(removeStageId, out StageId) && StageId != 0, "stage-id");
+      if (!String.IsNullOrEmpty(finished)) {
+        Require(Int64.TryParse(finished, out Finished) && Finished > 0, "stage-time");
+        Finished += new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
+      }
       const string extended = @"\\?\";
       using (var parent = Open(extended + Path.GetDirectoryName(root), ReadControl | ReadAttributes)) {
         uint tag;
@@ -242,6 +247,11 @@ public static class WorktreeFiles {
           Require(directory && GetFileInformationByHandleEx(handle, FileIdInfo, Buffer, Buffer.Length)
             && BitConverter.ToUInt64(Buffer, 8) == StageId, "stage-changed");
         }
+        // Partial removal changes directory write times, but cannot create new entries.
+        if (Finished != 0)
+          Require(GetFileInformationByHandleEx(handle, FileBasicInfo, Buffer, Buffer.Length)
+            && BitConverter.ToInt64(Buffer, 0) <= Finished
+            && (directory || BitConverter.ToInt64(Buffer, 16) <= Finished), "stage-entry-changed");
         if (directory) Children(path, relative, false, true, depth, null);
         uint flags = DispositionDelete | PosixSemantics | IgnoreReadOnly;
         Require(SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4),
@@ -285,7 +295,7 @@ Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64S
 [Console]::Out.Flush()
 $inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$inputData.targets) }
-[Console]::Write([WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, $inputData.privateStage, $targets, $inputData.noWriters, $inputData.removeStageId))
+[Console]::Write([WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, $inputData.privateStage, $targets, $inputData.noWriters, $inputData.removeStageId, $inputData.finished))
 } catch {
   [Console]::Write('powershell-bootstrap')
 }
@@ -313,6 +323,7 @@ const runWindowsWorktreeFiles = (
     signal?: AbortSignal;
   },
   removeStageId?: bigint,
+  finishedNs?: bigint,
 ) =>
   new Promise<void>((resolve, reject) => {
     const systemRoot = process.env.SystemRoot;
@@ -356,6 +367,7 @@ const runWindowsWorktreeFiles = (
       targets,
       noWriters: options.noWriters,
       removeStageId: removeStageId?.toString(),
+      finished: finishedNs === undefined ? undefined : (finishedNs / 100n).toString(),
     }).replace(
       /[^\x20-\x7e]/g,
       (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
@@ -386,5 +398,5 @@ export const checkWindowsWorktreeFiles = (
   options: Parameters<typeof runWindowsWorktreeFiles>[1] = {},
 ) => runWindowsWorktreeFiles(root, options);
 
-export const removeWindowsDependencyStage = (stage: string, id: bigint) =>
-  runWindowsWorktreeFiles(stage, {}, id);
+export const removeWindowsDependencyStage = (stage: string, id: bigint, finishedNs?: bigint) =>
+  runWindowsWorktreeFiles(stage, {}, id, finishedNs);

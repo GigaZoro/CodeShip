@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
   checkWindowsWorktreeFiles,
+  removeWindowsDependencyStage,
   WindowsWorktreeInspectionError,
   windowsSetupHost,
 } from "./windows-worktree-files.ts";
@@ -360,7 +361,7 @@ export const installWorktreeDependencies = async (
   staging: string,
   owner: string,
   install: (cwd: string) => Promise<void>,
-  deferCleanup?: (stageId: bigint) => void,
+  deferCleanup?: (stage: { ino: bigint; birthtimeNs: bigint }) => void,
 ) => {
   if (
     !cleanSetupInputs(setupStatus(worktree)) ||
@@ -380,49 +381,21 @@ export const installWorktreeDependencies = async (
   // A dead setup leaves at most one private copy, inside its worktree. It may still have an installer.
   await NodeFSP.mkdir(staging, { mode: 0o700 });
   const stage = windowsSetupHost ? await NodeFSP.lstat(staging, { bigint: true }) : undefined;
-  const requireOwnStage = async () => {
-    if (!stage) return;
-    const current = await NodeFSP.lstat(staging, { bigint: true });
-    if (
-      !current.isDirectory() ||
-      !stage.ino ||
-      current.dev !== stage.dev ||
-      current.ino !== stage.ino
-    )
-      throw new Error("Dependency stage changed during setup");
-  };
-  const inspectWindowsStage = () =>
-    checkWindowsWorktreeFiles(staging, { privateStage: true }).then(
-      () => true,
-      (error) => {
-        if (!(error instanceof WindowsWorktreeInspectionError)) throw error;
-        process.stderr.write(`${error.message} for the dependency stage.\n`);
-        if (stage) deferCleanup?.(stage.ino);
-        return false;
-      },
-    );
-  let stageInspected = windowsSetupHost ? undefined : true;
   try {
     const cwd = NodePath.join(staging, "repo");
     git(staging, "clone", "--quiet", "--shared", "--no-checkout", "--", worktree, cwd);
     // Vendored references are for readers in the real checkout, never inputs to the private install.
     git(cwd, "-c", "core.hooksPath=", "sparse-checkout", "set", "--no-cone", "/*", "!/.repos/");
     git(cwd, "-c", "core.hooksPath=", "checkout", "--quiet", "--detach", head);
-    // A later in-place run can publish its own success marker while an orphan installer
-    // is still writing this copy. Leave that copy distinguishable across further retries.
-    const installing = NodePath.join(staging, "installing");
-    if (windowsSetupHost) await NodeFSP.writeFile(installing, "", { flag: "wx" });
-    try {
-      await install(cwd);
-    } finally {
-      if (windowsSetupHost) {
-        await requireOwnStage();
-        await NodeFSP.unlink(installing);
+    await install(cwd);
+    if (stage) {
+      try {
+        await checkWindowsWorktreeFiles(staging, { privateStage: true });
+      } catch (error) {
+        if (!(error instanceof WindowsWorktreeInspectionError)) throw error;
+        process.stderr.write(`${error.message} for the dependency stage.\n`);
+        return null;
       }
-    }
-    if (windowsSetupHost) {
-      stageInspected = await inspectWindowsStage();
-      if (!stageInspected) return null;
     }
     const modules: string[] = [];
     for (const name of expectedRoots) {
@@ -484,9 +457,10 @@ export const installWorktreeDependencies = async (
     }
     return digests;
   } finally {
-    if (stageInspected ?? (await inspectWindowsStage())) {
-      await requireOwnStage();
-      await NodeFSP.rm(staging, { recursive: true, force: true });
-    }
+    // Cleanup must not replace published digests or an install error. The setup owner
+    // records the stage before publishing its terminal marker and disposes it afterwards.
+    if (stage && deferCleanup) deferCleanup(stage);
+    else if (stage) await removeWindowsDependencyStage(staging, stage.ino);
+    else await NodeFSP.rm(staging, { recursive: true, force: true });
   }
 };

@@ -53,6 +53,7 @@ const inPlaceMarker = NodePath.join(markerDir, "setup-install-in-place");
 const claimName = `setup-owner-${process.pid}`;
 const claim = NodePath.join(markerDir, claimName);
 const staging = NodePath.join(markerDir, setupStageName);
+const stageReceipt = NodePath.join(markerDir, "setup-stage-cleanup");
 
 // A killed setup leaves its records behind and the OS reuses its pid, so a live pid alone proves nothing.
 const ownerAlive = (pid: number, record: string) => {
@@ -85,40 +86,93 @@ const readMarker = (file: string, limit: number, allowHardlink = false) => {
   return NodeFS.readFileSync(file, "utf8");
 };
 
-// Older setups left no stage receipt. Only reclaim their detached private clone,
-// never a directory that merely shares its name or still has an installer.
-const previousStageId = async (head: string) => {
-  const stage = NodeFS.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
-  if (!stage) return;
-  if (!stage.isDirectory() || stage.ino === 0n) throw new Error("Unrecognized stage root");
+type StageIdentity = Pick<NodeFS.BigIntStats, "ino" | "birthtimeNs">;
+const stageKey = (stage: StageIdentity) => `${stage.ino}/${stage.birthtimeNs}`;
+const stageWarning = (error: unknown) => {
+  const reason = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`Preserving dependency stage at ${staging}. ${reason}\n`);
+};
+
+// A later fallback can publish its own terminal marker while an orphan installer
+// is still writing. Remember that hold outside the stage, just like a removal in progress.
+const receiptPattern = /^(remove|keep) ([1-9]\d*\/\d+)(?: (\d+))?\n$/;
+const recordStage = (stage: StageIdentity, action: "keep" | "remove", finished?: bigint) => {
+  const record = `${action} ${stageKey(stage)}${finished === undefined ? "" : " " + finished}\n`;
+  NodeFS.writeFileSync(stageReceipt, record, { flag: "wx", mode: 0o600 });
+  return record;
+};
+
+// Legacy stages have no receipt. Recognize the local shared, sparse clone made by
+// this setup script. Its detached commit can predate the current worktree HEAD.
+const verifyLegacyStage = async (admin: string) => {
   const config = "repo/.git/config";
   const revision = "repo/.git/HEAD";
-  await checkWindowsWorktreeFiles(staging, { targets: [config, revision] });
+  const alternate = "repo/.git/objects/info/alternates";
+  const sparse = "repo/.git/info/sparse-checkout";
+  await checkWindowsWorktreeFiles(staging, { targets: [config, revision, alternate, sparse] });
   const names = NodeFS.readdirSync(staging);
-  const origin = readMarker(NodePath.join(staging, config), 64 * 1024)?.match(
-    /^\[remote "origin"\]\r?\n\s*url = (.+)$/m,
-  )?.[1];
+  const read = (file: string) => readMarker(NodePath.join(staging, file), 64 * 1024)?.trimEnd();
+  const origin = read(config)?.match(/^\[remote "origin"\]\r?\n\s*url = (.+)$/m)?.[1];
+  const objects = read(alternate);
+  // Some older private copies retained just HEAD and config in .git.
+  const minimal =
+    NodeFS.readdirSync(NodePath.join(staging, "repo/.git")).length === 2 &&
+    NodeFS.lstatSync(NodePath.join(staging, "repo/node_modules"), {
+      throwIfNoEntry: false,
+    })?.isDirectory();
+  const shared =
+    objects &&
+    NodePath.isAbsolute(objects) &&
+    NodePath.relative(NodePath.resolve(admin, "../../objects"), objects) === "" &&
+    read(sparse)?.replaceAll("\r\n", "\n") === "/*\n!/.repos/";
   if (
     names.length !== 1 ||
     names[0] !== "repo" ||
     !origin ||
     !NodePath.isAbsolute(origin) ||
     NodePath.relative(worktree, origin) !== "" ||
-    readMarker(NodePath.join(staging, revision), 128)?.trim() !== head
+    (!minimal && !shared) ||
+    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(read(revision) ?? "")
   )
     throw new Error("Unrecognized or unfinished private clone");
-  return stage.ino;
 };
 
-const cleanDependencyStage = async (stage: { id: bigint } | { head: string }) => {
+const cleanDependencyStage = async (
+  source: { owned: StageIdentity } | { terminal: string | undefined; admin: string },
+) => {
   try {
-    const id = "id" in stage ? stage.id : await previousStageId(stage.head);
-    if (id === undefined) return;
-    await removeWindowsDependencyStage(staging, id);
+    const stage = NodeFS.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
+    let receipt = readMarker(stageReceipt, 128);
+    if (!stage) {
+      if (receipt && receiptPattern.test(receipt)) NodeFS.unlinkSync(stageReceipt);
+      return;
+    }
+    if (!stage.isDirectory() || stage.ino === 0n) throw new Error("Unrecognized stage root");
+    if ("owned" in source) {
+      if (stageKey(source.owned) !== stageKey(stage)) throw new Error("Dependency stage changed");
+    } else {
+      const finished =
+        source.terminal && NodeFS.lstatSync(source.terminal, { bigint: true }).mtimeNs;
+      if (!finished || stage.birthtimeNs > finished || receipt?.startsWith("keep ")) {
+        if (receipt === undefined) recordStage(stage, "keep");
+        throw new Error("An interrupted installer may still be writing");
+      }
+      if (receipt === undefined) {
+        await verifyLegacyStage(source.admin);
+        receipt = recordStage(stage, "remove", finished);
+      }
+    }
+    const match = receipt?.match(receiptPattern);
+    if (match?.[1] !== "remove" || match[2] !== stageKey(stage))
+      throw new Error("Dependency stage ownership changed");
+    const finished = match[3]
+      ? BigInt(match[3])
+      : NodeFS.lstatSync(stageReceipt, { bigint: true }).mtimeNs;
+    await removeWindowsDependencyStage(staging, stage.ino, finished);
+    if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
     process.stderr.write(`Removed dependency stage at ${staging}.\n`);
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`Preserving dependency stage at ${staging}. ${reason}\n`);
+    stageWarning(error);
   }
 };
 
@@ -302,8 +356,8 @@ const setup = async () => {
   if (isWindows) {
     try {
       await checkWindowsWorktreeFiles(markerDir, {
-        targets: [runningMarker, doneMarker, failedMarker, inPlaceMarker].map((file) =>
-          NodePath.basename(file),
+        targets: [runningMarker, doneMarker, failedMarker, inPlaceMarker, stageReceipt].map(
+          (file) => NodePath.basename(file),
         ),
       });
     } catch (error) {
@@ -322,7 +376,15 @@ const setup = async () => {
   NodeFS.mkdirSync(claim, { mode: 0o700 });
   const ownClaim = isWindows ? NodeFS.lstatSync(claim, { bigint: true }) : undefined;
   let running = false;
-  let deferredStage: bigint | undefined;
+  let deferredStage: StageIdentity | undefined;
+  const deferCleanup = (stage: StageIdentity) => {
+    try {
+      recordStage(stage, "remove");
+      deferredStage = stage;
+    } catch (error) {
+      stageWarning(error);
+    }
+  };
   try {
     let preservedClaim: string | undefined;
     for (const name of NodeFS.readdirSync(markerDir)) {
@@ -376,13 +438,15 @@ const setup = async () => {
 
     if (!canRecordProof && (previous !== undefined || previousFailure !== undefined))
       throw new Error("Existing setup markers could not be verified. Keeping them in place.");
-    if (
-      isWindows &&
-      canRecordProof &&
-      context &&
-      (previousDone !== undefined || previousFailure !== undefined)
-    )
-      await cleanDependencyStage({ head: priorProof?.head ?? context.head });
+    if (isWindows && canRecordProof && context) {
+      const terminal =
+        previousFailure !== undefined
+          ? failedMarker
+          : previousDone !== undefined
+            ? doneMarker
+            : undefined;
+      await cleanDependencyStage({ terminal, admin: context.admin });
+    }
     if (previous !== undefined) NodeFS.unlinkSync(runningMarker);
     if (previousFailure !== undefined) NodeFS.unlinkSync(failedMarker);
     NodeFS.writeFileSync(runningMarker, `${process.pid}\n`, { flag: "wx" });
@@ -445,9 +509,7 @@ const setup = async () => {
         staging,
         claimName,
         install,
-        (id) => {
-          deferredStage = id;
-        },
+        deferCleanup,
       ));
     if (!sealed) {
       if (deferredStage !== undefined)
@@ -509,7 +571,7 @@ const setup = async () => {
     throw error;
   } finally {
     if (running && readMarker(runningMarker, 32) === `${process.pid}\n`) {
-      if (deferredStage !== undefined) await cleanDependencyStage({ id: deferredStage });
+      if (deferredStage !== undefined) await cleanDependencyStage({ owned: deferredStage });
       NodeFS.unlinkSync(runningMarker);
     }
     if (isWindows) {

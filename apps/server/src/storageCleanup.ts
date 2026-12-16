@@ -892,7 +892,6 @@ const make = Effect.gen(function* () {
           if (
             isWindows &&
             inspectRepositories &&
-            !measureBytes &&
             pathKey(result.target) === pathKey(path.join(root, ".t3")) &&
             result.names.some((name) => name.toLowerCase() === setupStageName)
           )
