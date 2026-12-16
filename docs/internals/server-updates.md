@@ -243,6 +243,16 @@ without `updateDrain` fall back to `server.watchRestartHold` and `untilListedRes
 
 ## Recovering interrupted threads
 
+Every automatic resumer (network and overload recovery, usage-limit recovery, restart
+continuation, and another agent's resume such as Chat Doctor's) passes one gate,
+[`resumeVerdict`](../../apps/server/src/orchestration-v2/ResumeEligibility.ts), which the
+orchestrator applies when the continuation is dispatched. A new resumer marks its command as a
+continuation of the run instead of checking eligibility itself. The gate refuses a closed chat, a
+run that a Stop reached, a scope key that a later chat took over, and a run whose own worktree
+branch moved after it stopped. It reads the move from the reflog, so `main` moving does not count.
+A refusal is recorded on the run and is final. A check that cannot run defers the resume instead of
+admitting it.
+
 Restart continuation is an environment-owned preference, on by default. A
 `settings.json` that fails to decode keeps the default unless its raw text still shows
 `"continueThreadsAfterServerUpdate": false`: settings writes are atomic, so only a hand

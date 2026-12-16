@@ -7957,6 +7957,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return { commitSha };
   });
 
+  const readHeadMoves: GitVcsDriver.GitVcsDriver["Service"]["readHeadMoves"] = Effect.fn(
+    "GitVcsDriver.readHeadMoves",
+  )(function* (cwd) {
+    const result = yield* executeGit(
+      "GitVcsDriver.readHeadMoves",
+      cwd,
+      GitVcsDriver.HEAD_MOVES_ARGS,
+      {
+        allowNonZeroExit: true,
+      },
+    );
+    return result.exitCode === 0 ? GitVcsDriver.parseHeadMoves(result.stdout) : [];
+  });
+
   const countUnmergedCommits: GitVcsDriver.GitVcsDriver["Service"]["countUnmergedCommits"] =
     Effect.fn("GitVcsDriver.countUnmergedCommits")(function* (input) {
       const { cwd } = input;
@@ -9269,6 +9283,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     fetchCommit,
     resolveCommit,
     countUnmergedCommits,
+    readHeadMoves,
     refreshCheckedOutBranch: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, refreshCheckedOutBranch(input));
     }),

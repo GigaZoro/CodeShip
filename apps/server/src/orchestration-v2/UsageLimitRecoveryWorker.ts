@@ -834,6 +834,7 @@ const makeSweep = Effect.gen(function* () {
           ThreadManagementProviderInstanceDisabledError: () => Effect.succeed("refused" as const),
           OrchestratorContinuationSnoozedError: () => Effect.succeed("refused" as const),
           OrchestratorRecoveryLimitReachedError: () => Effect.succeed("refused" as const),
+          OrchestratorResumeRefusedError: () => Effect.succeed("refused" as const),
           OrchestratorRecoveryDeferredError: (error) =>
             Effect.sync(() => {
               const notBeforeMs =

@@ -117,7 +117,8 @@ export const dispatchFailure = (
   error._tag === "ThreadManagementProviderInstanceDisabledError" ||
   error._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
   error._tag === "OrchestratorProviderSelectionBusyError" ||
-  error._tag === "OrchestratorRepoCapQueueHeldError"
+  error._tag === "OrchestratorRepoCapQueueHeldError" ||
+  error._tag === "OrchestratorResumeRefusedError"
     ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })
     : (error._tag === "OrchestratorDispatchError" ||
           error._tag === "OrchestratorCommandRejectedError") &&

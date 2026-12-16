@@ -15103,16 +15103,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             threadId,
             snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
           });
-          const refused = yield* orchestrator
-            .dispatch({
-              type: "prepared-run.retry",
-              automatic: true,
-              commandId: CommandId.make(`command:restart-retry:${work.id}:1`),
-              threadId,
-              runId: work.id,
-            })
-            .pipe(Effect.flip);
-          assert.equal(refused._tag, "OrchestratorDispatchError");
+          // The resume gate holds it, and the restart's delivery ends without a retry or a failure.
+          yield* orchestrator.dispatch({
+            type: "prepared-run.retry",
+            automatic: true,
+            commandId: CommandId.make(`command:restart-retry:${work.id}:1`),
+            threadId,
+            runId: work.id,
+          });
         } else {
           yield* send(
             "later",

@@ -508,10 +508,12 @@ export class ThreadManagementRunNotResumedError extends Schema.TaggedError<Threa
   {
     threadId: ThreadId,
     runId: RunId,
+    /** Why the resume gate refused it, when it was the gate. */
+    detail: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
-    return `Thread ${this.threadId} was not resumed from run ${this.runId}: it is settled, or the chat that delegated it already has its result or cancelled it.`;
+    return `Thread ${this.threadId} was not resumed from run ${this.runId}: ${this.detail ?? "it is settled, or the chat that delegated it already has its result or cancelled it."}`;
   }
 }
 
@@ -2143,6 +2145,12 @@ const make = Effect.gen(function* () {
         requestedAtMs,
       ).pipe(
         Effect.mapError((error) => {
+          if (error._tag === "OrchestratorResumeRefusedError")
+            return new ThreadManagementRunNotResumedError({
+              threadId: input.threadId,
+              runId: error.runId,
+              detail: error.detail,
+            });
           if (error._tag !== "OrchestratorSendTargetUnavailableError") return error;
           return error.reason === "archived"
             ? new ThreadManagementThreadArchivedError({ threadId: input.threadId })

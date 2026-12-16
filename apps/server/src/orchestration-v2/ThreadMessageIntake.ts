@@ -37,6 +37,7 @@ function dispatchWasNotAccepted(
     case "OrchestratorContinuationSnoozedError":
     case "OrchestratorRecoveryLimitReachedError":
     case "OrchestratorRecoveryDeferredError":
+    case "OrchestratorResumeRefusedError":
     case "OrchestratorReviewRoundLimitError":
     case "OrchestratorRepoCapAdmissionRequiredError":
     case "OrchestratorAutoRouteUnavailableError":
