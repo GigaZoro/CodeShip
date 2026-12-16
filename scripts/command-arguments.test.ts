@@ -139,13 +139,6 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [[UNREAD], 2, "usage: worktree-lock.cjs [--ref-transaction]"],
     [["--ref-transaction", UNREAD], 2, "usage: worktree-lock.cjs [--ref-transaction]"],
   ],
-  "../.github/scripts/release-macos-run.cjs": [
-    [
-      ["GigaZoro/CodeShip", "1", UNREAD],
-      2,
-      "usage: node .github/scripts/release-macos-run.cjs <owner/repo> <Release (fork) run id>",
-    ],
-  ],
   "../.github/scripts/process-tree.cjs": [
     [["anchor", "{}", UNREAD], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
     [["stop", "4194304", UNREAD], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
