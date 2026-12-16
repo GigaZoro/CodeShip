@@ -24,7 +24,7 @@ const isProcessTableRow = Schema.is(
 );
 
 /** Parses the C-locale, UTC output of `ps -A -o pid=,ppid=,pgid=,lstart=`. */
-export function parseProcessTable(table: string): ReadonlyArray<ProcessTableRow> {
+function parseProcessTable(table: string): ReadonlyArray<ProcessTableRow> {
   return table.split("\n").flatMap((line) => {
     const [pid, ppid, pgid, ...started] = line.trim().split(/\s+/);
     const start = DateTime.make(started.join(" ") + " GMT");
