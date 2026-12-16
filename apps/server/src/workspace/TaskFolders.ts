@@ -772,11 +772,9 @@ const make = Effect.gen(function* () {
     },
   );
 
-  /**
-   * Makes room for a worktree at `relative` inside a linked folder: a link on the way becomes a
-   * real folder linking its other entries. Anything there that this service did not link stays.
-   */
-  const openLinkedPath = Effect.fnUntraced(function* (
+  // Stop at the first link. Its parent holds the entry we will replace, whereas
+  // following the link would measure the original project's drive.
+  const firstLinkedEntry = Effect.fnUntraced(function* (
     source: string,
     target: string,
     relative: string,
@@ -785,17 +783,10 @@ const make = Effect.gen(function* () {
     for (const [index, segment] of segments.entries()) {
       source = path.join(source, segment);
       target = path.join(target, segment);
-      const last = index === segments.length - 1;
       const link = yield* fileSystem.readLink(target).pipe(Effect.option);
-      if (Option.isSome(link)) {
-        if (path.resolve(path.dirname(target), link.value) !== source) return false;
-        yield* fileSystem.remove(target);
-        if (!last) yield* linkFolder(source, target, [], segments[index + 1]);
-      } else if (!last) {
-        yield* fileSystem.makeDirectory(target, { recursive: true });
-      }
+      if (Option.isSome(link)) return { source, target, next: segments[index + 1] };
     }
-    return true;
+    return null;
   });
 
   /** Unlinks links and removes the folders that leaves empty; files and checkouts stay. */
@@ -1509,33 +1500,44 @@ const make = Effect.gen(function* () {
           !taskFolder.projectIsWorktree &&
           isWithinRoot(path, repositoryPath, taskFolder.projectRoot) &&
           repositoryPath !== taskFolder.projectRoot;
-        const wasLinked =
-          insideLinkedProject &&
-          Option.isSome(yield* fileSystem.readLink(worktreePath).pipe(Effect.option));
-        // A link in the wrapper can still point to the source drive until openLinkedPath.
-        yield* checkFolderSpace(
-          insideLinkedProject ? taskFolder.projectPath : worktreePath,
-          [repositoryPath],
-          { operation: "add-repository" },
-        );
-        const opened = insideLinkedProject
-          ? yield* openLinkedPath(
+        const link = insideLinkedProject
+          ? yield* firstLinkedEntry(
               taskFolder.projectRoot,
               taskFolder.projectPath,
               path.relative(taskFolder.projectRoot, repositoryPath),
-            ).pipe(Effect.mapError(fail("add-repository", "Could not prepare the folder")))
-          : true;
-        if (!opened || (yield* occupied(worktreePath)))
-          return yield* refuse(`${worktreePath} already holds files, so no worktree can go there.`);
-        // The link the worktree took the place of comes back when the worktree does not stay.
-        const relink = wasLinked
-          ? // Git may or may not have left an empty folder where the link was.
-            removeEmptyDirectory(worktreePath).pipe(
-              Effect.ignore,
-              Effect.andThen(fileSystem.symlink(repositoryPath, worktreePath)),
-              Effect.ignoreCause({ log: true }),
             )
-          : Effect.void;
+          : null;
+        yield* checkFolderSpace(link ? path.dirname(link.target) : worktreePath, [repositoryPath], {
+          operation: "add-repository",
+        });
+        const occupiedError = () =>
+          refuse(`${worktreePath} already holds files, so no worktree can go there.`);
+        if (link) {
+          // Check ownership after the disk probe, immediately before removing anything.
+          const current = yield* fileSystem.readLink(link.target).pipe(Effect.option);
+          if (
+            Option.isNone(current) ||
+            path.resolve(path.dirname(link.target), current.value) !== link.source
+          )
+            return yield* occupiedError();
+          const prepareFailed = fail("add-repository", "Could not prepare the folder");
+          yield* fileSystem.remove(link.target).pipe(Effect.mapError(prepareFailed));
+          if (link.next !== undefined)
+            yield* linkFolder(link.source, link.target, [], link.next).pipe(
+              Effect.mapError(prepareFailed),
+            );
+        }
+        if (yield* occupied(worktreePath)) return yield* occupiedError();
+        // The link the worktree took the place of comes back when the worktree does not stay.
+        const relink =
+          link?.target === worktreePath
+            ? // Git may or may not have left an empty folder where the link was.
+              removeEmptyDirectory(worktreePath).pipe(
+                Effect.ignore,
+                Effect.andThen(fileSystem.symlink(repositoryPath, worktreePath)),
+                Effect.ignoreCause({ log: true }),
+              )
+            : Effect.void;
         const existing = (yield* git
           .listLocalBranchNames(repositoryPath)
           .pipe(Effect.mapError(fail("add-repository", "Could not list branches")))).includes(

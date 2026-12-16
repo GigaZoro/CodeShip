@@ -1716,6 +1716,51 @@ it.live("checks space before replacing a task folder link to add a repository", 
   );
 });
 
+it.live.each(["link", "missing"] as const)(
+  "checks the nested mount before adding a repository (%s)",
+  (kind) => {
+    let full = "";
+    let missing = "";
+    const probes: string[] = [];
+    return withState((state) =>
+      Effect.gen(function* () {
+        const { path, tmp, repository, fileSystem, isLink, run } = yield* fixture;
+        const api = yield* repository("shop/api");
+        state.workspaceRoot = path.join(tmp, "shop");
+        const { taskFolder } = yield* create("feature", [{ path: api }]);
+        state.thread = { worktreePath: taskFolder.root, branch: "feature" };
+        const late = yield* repository("shop/tools/late");
+        state.trackedFolders = tracked(api, late);
+        const mount = path.join(taskFolder.root, "tools");
+        const checkout = path.join(mount, "late");
+        yield* fileSystem.makeDirectory(mount);
+        if (kind === "link") yield* fileSystem.symlink(late, checkout);
+        else missing = checkout;
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const add = taskFolders.addRepository({ threadId, repositoryPath: late });
+        full = mount;
+        const result = yield* add.pipe(Effect.result);
+        assert.deepEqual(yield* fileSystem.readDirectory(mount), kind === "link" ? ["late"] : []);
+        assert.equal(yield* isLink(checkout), kind === "link");
+        assert.equal(yield* run(late, "branch", "--list", "feature"), "");
+        assert.include(probes, mount);
+        assert.equal(result._tag, "Failure");
+        if (result._tag === "Failure")
+          assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 42 });
+        full = taskFolder.root;
+        yield* add;
+        assert.equal(yield* run(checkout, "symbolic-ref", "--short", "HEAD"), "feature");
+      }),
+    ).pipe(
+      Effect.provideService(WorkspaceStatFs, async (target) => {
+        if (full) probes.push(target);
+        if (target === missing) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        return { blocks: 2 ** 31, bsize: 1, bavail: full === target ? 42 : 2 ** 31 };
+      }),
+    );
+  },
+);
+
 it.live("restores across three volumes when only the source checkout is full", () => {
   let full = "";
   const probes: string[] = [];

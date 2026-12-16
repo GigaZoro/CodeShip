@@ -15,6 +15,7 @@ import { makeWorktreeRecovery } from "./restoreMissingWorktree.ts";
 import { canonicalize, foldedWorkspacePath, withWorkspaceLease } from "./workspaceLease.ts";
 import {
   formatWorkspaceRecoveryNotice,
+  isWorkspaceDiskFull,
   isWorkspaceGitTimeout,
   makeOwnershipReads,
   WorkspaceGuard,
@@ -188,7 +189,9 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       })
       .pipe(
         Effect.tapError((cause) =>
-          isWorkspaceGitTimeout(cause) ? Effect.void : writeBreaker(worktreePath, epoch),
+          isWorkspaceGitTimeout(cause) || isWorkspaceDiskFull(cause)
+            ? Effect.void
+            : writeBreaker(worktreePath, epoch),
         ),
       );
     yield* writeBreaker(worktreePath, null);

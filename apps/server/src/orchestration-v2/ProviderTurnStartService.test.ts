@@ -3171,7 +3171,9 @@ for (const scenario of [
         expect(harness.open).not.toHaveBeenCalled();
         expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(stage);
       }
-      yield* scenario === "released with a local file" ? harness.startWithRetry : harness.start;
+      yield* scenario === "released with a local file" || scenario === "released with a full disk"
+        ? harness.startWithRetry
+        : harness.start;
       if (scenario === "released with a full disk") {
         expect(harness.open).not.toHaveBeenCalled();
         expect(runSetup).not.toHaveBeenCalled();
@@ -4222,6 +4224,49 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
       }),
     );
   }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+effectIt.effect(
+  "settles an automatic start on its first disk refusal even with retries enabled",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-recovery-disk-",
+      });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const workspaceRoot = path.join(worktreesDir, "repo");
+      yield* fileSystem.makeDirectory(workspaceRoot);
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        automaticContinuation: true,
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      harness.createWorktree.mockImplementation(() =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "GitVcsDriver.createWorktree.preflight",
+            command: "git worktree add",
+            cwd: workspaceRoot,
+            reason: "disk_full",
+            freeBytes: 42,
+            detail: "The worktree volume has 42 bytes free. Free up space and retry.",
+          }),
+        ),
+      );
+      yield* harness.startWithRetry;
+      expect(harness.createWorktree).toHaveBeenCalledOnce();
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(harness.projection().turnItems.at(-1)).toMatchObject({
+        failure: { message: expect.stringContaining("worktree volume has 42 bytes free") },
+      });
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 effectIt.effect(

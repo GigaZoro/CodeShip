@@ -53,6 +53,10 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
   }
 }
 
+const isWorktreeRecreateError = Schema.is(WorktreeRecreateError);
+export const isWorkspaceDiskFull = (cause: unknown) =>
+  isWorktreeRecreateError(cause) && cause.reason === "disk_full";
+
 export class WorktreeRecreateNoBaseError extends Schema.TaggedError<WorktreeRecreateNoBaseError>()(
   "WorktreeRecreateNoBaseError",
   { worktreePath: Schema.String, branch: Schema.NullOr(Schema.String) },

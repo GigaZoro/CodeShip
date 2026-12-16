@@ -428,6 +428,13 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         assert.include(error.message, "worktree volume has 42 bytes free");
         assert.deepInclude(error, { reason: "disk_full", freeBytes: 42 });
         assert.isFalse(NodeFS.existsSync(worktreePath));
+        destination = "";
+        const next = yield* guard.ensure(thread, {
+          entryPoint: "turn-start",
+          explicitRetry: false,
+        });
+        assert.equal(next._tag, "recovered");
+        assert.isTrue(isLive(worktreePath));
       }).pipe(
         Effect.provide(layerGuard),
         Effect.provideService(WorkspaceStatFs, async (path) => ({

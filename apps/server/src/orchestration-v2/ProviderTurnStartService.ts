@@ -503,11 +503,12 @@ const isRetryableSetupError = (cause: object) =>
   Predicate.hasProperty(cause, "retryable") &&
   cause.retryable === true;
 
-/** A sign-in, an account the provider turns away (HTTP 401 or 403), or a setup refusal: no retry fixes it. */
+/** A full drive, an account refusal or a setup refusal needs a change before retrying. */
 const refusedUntilChanged = (error: unknown): boolean =>
   causedBy(
     error,
     (cause) =>
+      WorkspaceGuard.isWorkspaceDiskFull(cause) ||
       (isProviderAdapterOpenSessionError(cause) &&
         (cause.requiresSignIn === true ||
           cause.failure?.code === AUTH_REFRESH_FAILED_FAILURE_CODE)) ||
