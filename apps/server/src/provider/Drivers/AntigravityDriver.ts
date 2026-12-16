@@ -59,6 +59,7 @@ import {
   OPEN_MODEL_ACCESS_RELEASE,
 } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { prepareAntigravityToolFiles } from "../acp/AntigravityClientFiles.ts";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   antigravityToolFilesSavedAt,
@@ -69,6 +70,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
   makeAntigravityAdapterV2,
+  type AntigravityAdapterV2Runtime,
   type AntigravityAdapterV2RuntimeInput,
 } from "../../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
@@ -384,7 +386,7 @@ export const AntigravityDriver: ProviderDriver<
       input: AntigravityAdapterV2RuntimeInput,
       profileDirectory = profiles.active,
     ): Effect.fn.Return<
-      AcpSessionRuntime.AcpSessionRuntime["Service"],
+      AntigravityAdapterV2Runtime,
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
@@ -398,11 +400,23 @@ export const AntigravityDriver: ProviderDriver<
           : { ...processEnvironment, ...threadEnvironment },
         profileDirectory,
       );
+      const toolFiles = runtimeInput.clientFileReads
+        ? yield* prepareAntigravityToolFiles(
+            instanceId,
+            directories.profile,
+            profileDirectory,
+          ).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          )
+        : undefined;
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
-        spawn,
+        spawn: toolFiles?.additionalDirectory
+          ? { ...spawn, args: [...spawn.args, "--add-dir", toolFiles.additionalDirectory] }
+          : spawn,
         sessionOpenProgress: antigravityToolFilesSavedAt(profileDirectory).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
@@ -437,6 +451,7 @@ export const AntigravityDriver: ProviderDriver<
           : Effect.void;
       return {
         ...runtime,
+        toolFiles,
         setMode: (modeId: string) =>
           runtime.getModeState.pipe(
             Effect.flatMap((modeState) =>

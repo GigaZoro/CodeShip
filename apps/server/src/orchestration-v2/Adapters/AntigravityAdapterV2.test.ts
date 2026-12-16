@@ -52,8 +52,12 @@ import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
+import { prepareAntigravityToolFiles } from "../../provider/acp/AntigravityClientFiles.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
-import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
+import {
+  ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
+  makeAntigravityLoginProfiles,
+} from "../../provider/antigravityAuthSupport.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
@@ -63,6 +67,7 @@ import {
   ANTIGRAVITY_PROMPT_STALL_FAILURE_CODE,
   ANTIGRAVITY_PROMPT_STALL_TIMEOUT,
   type AntigravityAdapterV2Options,
+  type AntigravityAdapterV2Runtime,
   type AntigravityAdapterV2RuntimeInput,
   makeAntigravityAcpAdapterFlavor,
   makeAntigravityAdapterV2,
@@ -441,6 +446,14 @@ describe("AntigravityAdapterV2 client file system", () => {
       const requestLog = path.join(logs, "requests.ndjson");
       const crypto = yield* SecureRandom.SecureRandom;
       const instanceId = ProviderInstanceId.make("antigravity-containment-test");
+      const base = path.join(logs, "instance");
+      const profiles = yield* makeAntigravityLoginProfiles(base, instanceId);
+      const { home } = yield* profiles.stage("d81024f1-0675-4660-9f22-e04c8ed0bd32");
+      const toolFiles = yield* prepareAntigravityToolFiles(instanceId, base, home);
+      const tools = path.join(home, "antigravity-acp", "brain", "mock-session-1", "mcp", "t3-code");
+      yield* fileSystem.makeDirectory(tools, { recursive: true });
+      const tool = path.join(tools, "t3_command_run.json");
+      yield* fileSystem.writeFileString(tool, "{}");
       const adapter = yield* makeAntigravityAdapterV2({
         instanceId,
         selfInvocation: yield* resolveSelfInvocation(),
@@ -456,8 +469,9 @@ describe("AntigravityAdapterV2 client file system", () => {
             },
           }).pipe(
             Effect.provideService(SecureRandom.SecureRandom, crypto),
-            Effect.map((runtime): RuntimeService => ({
+            Effect.map((runtime): AntigravityAdapterV2Runtime => ({
               ...runtime,
+              toolFiles,
               handleReadTextFile: (handler) =>
                 Effect.sync(() => {
                   readTextFile = handler;
@@ -538,6 +552,11 @@ describe("AntigravityAdapterV2 client file system", () => {
         context("fs/read_text_file"),
       );
       assert.equal(pasted.content, "pasted");
+      const catalog = yield* readTextFile(
+        { sessionId: "mock-session-1", path: tool },
+        context("fs/read_text_file"),
+      );
+      assert.equal(catalog.content, "{}");
       yield* fileSystem.writeFileString(insidePath, "\uFEFFfirst\né中🙂\nlast");
       const sliced = yield* readTextFile(
         { sessionId: "mock-session-1", path: insidePath, line: 2, limit: 1 },
@@ -581,6 +600,13 @@ describe("AntigravityAdapterV2 client file system", () => {
       );
       assert.equal(viaInsideDirLink.content, "inside");
       if (symlinksSupported) {
+        const redirected = path.join(tools, "redirected.json");
+        yield* fileSystem.symlink(outsideFile, redirected);
+        const redirectedRead = yield* readTextFile(
+          { sessionId: "mock-session-1", path: redirected },
+          context("fs/read_text_file"),
+        ).pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(redirectedRead));
         const linkPath = path.join(workspace, "linked-secret.txt");
         yield* fileSystem.symlink(outsideFile, linkPath);
         const linkedRead = yield* readTextFile(

@@ -28,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -42,6 +43,7 @@ import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import {
   ANTIGRAVITY_AUTH_BROWSER_MARKER,
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  makeAntigravityLoginProfiles,
   resolveAntigravityInstanceDirectories,
 } from "../antigravityAuthSupport.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -83,6 +85,24 @@ const blockedCredentialKeys = new Set([
   "GOOGLE_GENAI_USE_VERTEXAI",
 ]);
 
+const USAGE_JSON = JSON.stringify({
+  status: "SUCCESS",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            { id: "gemini-5h", window: "5h", remaining_fraction: 0.8 },
+            { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+  },
+});
+
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
@@ -91,6 +111,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   options: {
     readonly config?: Partial<AntigravitySettings>;
     readonly enabled?: boolean;
+    readonly signIn?: boolean;
     /** Extra instance variables, such as ones a parent T3 turn already exported. */
     readonly environment?: ReadonlyArray<{ readonly name: string; readonly value: string }>;
     readonly source?: AntigravityInstallation.AntigravityExecutable["source"];
@@ -115,6 +136,14 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const requestLog = path.join(root, "requests.jsonl");
   const directories = yield* resolveAntigravityInstanceDirectories(config.stateDir, instanceId);
   const profileDirectory = directories.profile;
+  let activeProfile = profileDirectory;
+  if (options.signIn) {
+    const profiles = yield* makeAntigravityLoginProfiles(profileDirectory, instanceId);
+    const staged = yield* profiles.stage("d81024f1-0675-4660-9f22-e04c8ed0bd32");
+    yield* fs.writeFileString(path.join(staged.home, "antigravity-acp", "acp_token.json"), "{}");
+    yield* staged.persist;
+    activeProfile = staged.home;
+  }
   const instancePath = `${path.join(root, "instance-bin")}:${baseEnv.PATH ?? ""}`;
 
   const agentExecutables = new Set<string>();
@@ -138,6 +167,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       executablePath,
       [
         "#!/bin/sh",
+        `if [ "$1" = usage ]; then printf '%s\\n' ${shellQuote(USAGE_JSON)}; exit 0; fi`,
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
           : []),
@@ -299,7 +329,11 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     for (const launch of launches) {
       yield* launch.handle.exitCode.pipe(Effect.ignore);
       expect(yield* launch.handle.isRunning).toBe(false);
-      if (launch.cwd) expect(yield* fs.exists(launch.cwd)).toBe(false);
+      if (launch.args[0] === "usage") {
+        expect(launch.cwd).toBe(path.join(profileDirectory, "usage-home"));
+      } else if (launch.cwd) {
+        expect(yield* fs.exists(launch.cwd)).toBe(false);
+      }
       if (launch.tempDirectory) expect(yield* fs.exists(launch.tempDirectory)).toBe(false);
     }
   });
@@ -310,6 +344,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     fs,
     path,
     profileDirectory,
+    activeProfile,
     userMcpConfig,
     directories,
     instancePath,
@@ -547,6 +582,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness({
+          signIn: true,
           environment: [
             { name: "T3CODE_THREAD_ID", value: "thread-antigravity-ambient" },
             { name: "T3_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:9/ambient" },
@@ -556,6 +592,10 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           ],
         });
         yield* h.refresh();
+        const brain = h.path.join(h.activeProfile, "antigravity-acp", "brain");
+        const tools = h.path.join(brain, "mock-session-1", "mcp", "t3-code");
+        yield* h.fs.makeDirectory(tools, { recursive: true });
+        yield* h.fs.writeFileString(h.path.join(tools, "t3_command_run.json"), "{}");
         const endpoint = "http://127.0.0.1:43126/mcp";
         const threadId = ThreadId.make("thread-antigravity-process-environment");
         yield* (yield* McpProviderSessions.McpProviderSessions).set({
@@ -593,9 +633,19 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         // Gemini Enterprise can strip the native MCP servers, and the documented `acp-mcp-call`
         // fallback reads these from the shell.
         const agentLaunches = h.launches.filter(
-          (launch) => launch.command === h.first.executablePath,
+          (launch) => launch.command === h.first.executablePath && launch.args[0] === "acp",
         );
         expect(agentLaunches).toHaveLength(2);
+        expect(agentLaunches[0]?.args).not.toContain("--add-dir");
+        expect(agentLaunches[1]?.args).toEqual([
+          "acp",
+          "--gemini-dir",
+          h.activeProfile,
+          "--app-data-dir",
+          "antigravity-acp",
+          "--add-dir",
+          yield* h.fs.realPath(brain),
+        ]);
         expect(agentLaunches[1]?.environment).toMatchObject({
           T3CODE_THREAD_ID: threadId,
           T3_ACP_MCP_ENDPOINT: endpoint,
@@ -611,6 +661,44 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           T3_ACP_MCP_NODE: "/ambient/node",
           T3_ACP_MCP_ENTRYPOINT: "/ambient/entrypoint.mjs",
         });
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "stops an Antigravity chat before the first prompt when its brain tool file is unreadable",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ signIn: true });
+        const tools = h.path.join(h.activeProfile, "antigravity-acp", "brain", "mcp", "t3-code");
+        yield* h.fs.makeDirectory(tools, { recursive: true });
+        yield* h.fs.writeFile(h.path.join(tools, "t3_command_run.json"), new Uint8Array([0xff]));
+        const threadId = ThreadId.make("thread-antigravity-tool-preflight");
+        const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+        const opened = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: yield* h.fs.makeTempDirectoryScoped(),
+            });
+            const session = yield* h.instance.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make(
+                "provider-session-antigravity-tool-preflight",
+              ),
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+          }),
+        ).pipe(Effect.result);
+        expect(Result.isFailure(opened) && knownProviderFailureMessage(opened.failure)).toContain(
+          "Antigravity could not read its MCP tool files",
+        );
+        expect((yield* h.readRequests).map((request) => request.method)).not.toContain(
+          "session/prompt",
+        );
         yield* h.assertClosed;
       }),
   );
@@ -1030,24 +1118,6 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         yield* h.assertClosed;
       }),
   );
-
-  const USAGE_JSON = JSON.stringify({
-    status: "SUCCESS",
-    command: {
-      name: "usage",
-      data: {
-        groups: [
-          {
-            name: "Gemini Models",
-            buckets: [
-              { id: "gemini-5h", window: "5h", remaining_fraction: 0.8 },
-              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.9 },
-            ],
-          },
-        ],
-      },
-    },
-  });
 
   const makeManagedAntigravityInstallation = Effect.fn("makeManagedAntigravityInstallation")(
     function* (baseDir: string) {

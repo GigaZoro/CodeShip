@@ -1,9 +1,12 @@
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import type * as FileSystem from "effect/FileSystem";
-import type * as Path from "effect/Path";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import { antigravityManagedPathState } from "./AntigravityProfilePaths.ts";
 
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -18,6 +21,7 @@ const resolveClientFilePath = Effect.fn("AntigravityClientFiles.resolveClientFil
     readonly fileSystem: FileSystem.FileSystem;
     readonly path: Path.Path;
     readonly allowedRoots: ReadonlyArray<string>;
+    readonly expectedToolPath?: string;
     readonly requestPath: string;
   }) {
     const { path } = input;
@@ -49,7 +53,7 @@ const resolveClientFilePath = Effect.fn("AntigravityClientFiles.resolveClientFil
     const roots = yield* Effect.forEach(input.allowedRoots, (root) =>
       input.fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)),
     );
-    if (!roots.some((root) => isInsideRoot(path, root, real))) {
+    if (real !== input.expectedToolPath && !roots.some((root) => isInsideRoot(path, root, real))) {
       return yield* outside;
     }
     return real;
@@ -61,6 +65,7 @@ export const readAntigravityClientTextFile = Effect.fn("AntigravityClientFiles.r
     readonly fileSystem: FileSystem.FileSystem;
     readonly path: Path.Path;
     readonly allowedRoots: ReadonlyArray<string>;
+    readonly expectedToolPath?: string;
     readonly request: EffectAcpSchema.ReadTextFileRequest;
   }): Effect.fn.Return<EffectAcpSchema.ReadTextFileResponse, EffectAcpErrors.AcpError> {
     const filePath = yield* resolveClientFilePath({ ...input, requestPath: input.request.path });
@@ -109,3 +114,98 @@ export const readAntigravityClientTextFile = Effect.fn("AntigravityClientFiles.r
     return { content: lines.slice(start, end).join("\n") };
   },
 );
+
+const toolFileError = (instanceId: ProviderInstanceId, cause?: unknown) =>
+  new ProviderSetupError({
+    instanceId,
+    operation: "start",
+    retryable: false,
+    detail:
+      "Antigravity could not read its MCP tool files. Check the Antigravity profile folder permissions and sign in again.",
+    cause,
+  });
+
+const isToolFile = (name: string) => /^[\w.-]+\.json$/u.test(name);
+
+/** The sign-in shares the instance's history. Only that exact brain may be a native workspace. */
+export const prepareAntigravityToolFiles = Effect.fn("AntigravityClientFiles.prepareToolFiles")(
+  function* (instanceId: ProviderInstanceId, instanceDirectory: string, profileDirectory: string) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = path.dirname(instanceDirectory);
+    const root = yield* fileSystem.realPath(parent);
+    const acp = path.join(root, path.relative(parent, profileDirectory), "antigravity-acp");
+    if ((yield* fileSystem.realPath(acp)) !== acp) return yield* toolFileError(instanceId);
+    const localBrain = path.join(acp, "brain");
+    const sharedBrain = path.join(
+      root,
+      path.basename(instanceDirectory),
+      "antigravity-acp",
+      "brain",
+    );
+    yield* fileSystem.makeDirectory(localBrain, { recursive: true, mode: 0o700 });
+    const brain = yield* fileSystem.realPath(localBrain);
+    if (brain !== localBrain && brain !== sharedBrain) return yield* toolFileError(instanceId);
+
+    // Older agents put the catalog inside the session's brain. Newer ones share it per login.
+    const catalog = (root: string, ...prefix: string[]) => {
+      const parts = [...prefix, "mcp", "t3-code"];
+      const local = path.join(root === brain ? localBrain : acp, ...parts);
+      const alias = path.join(profileDirectory, "antigravity-acp", path.relative(acp, local));
+      return { root, parts, real: path.join(root, ...parts), local, alias };
+    };
+    const directories = (sessionId: string) => [
+      ...(/^[\w-]+$/u.test(sessionId) ? [catalog(brain, sessionId)] : []),
+      catalog(brain),
+      catalog(acp),
+    ];
+    const read = (request: EffectAcpSchema.ReadTextFileRequest, sessionId: string | undefined) => {
+      if (sessionId === undefined || request.sessionId !== sessionId) return undefined;
+      const name = path.basename(request.path);
+      if (!isToolFile(name)) return undefined;
+      const directory = path.dirname(request.path);
+      for (const { real, local, alias } of directories(sessionId)) {
+        if (directory !== real && directory !== local && directory !== alias) continue;
+        return readAntigravityClientTextFile({
+          fileSystem,
+          path,
+          allowedRoots: [],
+          expectedToolPath: path.join(real, name),
+          request,
+        });
+      }
+      return undefined;
+    };
+    const preflight = Effect.fn("AntigravityClientFiles.preflight")(
+      function* (sessionId: string) {
+        for (const entry of directories(sessionId)) {
+          const state = yield* Effect.promise(() =>
+            antigravityManagedPathState(entry.root, entry.parts, "directory"),
+          );
+          if (state._tag === "foreign") return yield* toolFileError(instanceId);
+          if (state._tag === "absent") continue;
+          const name = (yield* fileSystem.readDirectory(state.path)).find(isToolFile);
+          if (name === undefined) continue;
+          const probe = read({ sessionId, path: path.join(entry.alias, name) }, sessionId);
+          if (!probe) return yield* toolFileError(instanceId);
+          yield* probe;
+          return;
+        }
+      },
+      Effect.mapError((error) => {
+        const cause =
+          error._tag === "ProviderSetupError" ? error : toolFileError(instanceId, error);
+        return new EffectAcpErrors.AcpTransportError({ detail: cause.detail, cause });
+      }),
+    );
+    return { additionalDirectory: brain === localBrain ? undefined : brain, preflight, read };
+  },
+  (effect, instanceId) =>
+    effect.pipe(
+      Effect.catchTags({
+        PlatformError: (cause) => Effect.fail(toolFileError(instanceId, cause)),
+      }),
+    ),
+);
+
+export type AntigravityToolFiles = Effect.Success<ReturnType<typeof prepareAntigravityToolFiles>>;

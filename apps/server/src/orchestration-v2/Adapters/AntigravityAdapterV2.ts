@@ -45,7 +45,10 @@ import {
   readAntigravityPendingReply,
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
-import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
+import {
+  type AntigravityToolFiles,
+  readAntigravityClientTextFile,
+} from "../../provider/acp/AntigravityClientFiles.ts";
 import { antigravityEditChunks } from "../../provider/acp/AntigravityEditLocation.ts";
 import {
   type AntigravitySessionLogWatcher,
@@ -217,13 +220,17 @@ export type AntigravityAdapterV2RuntimeInput = Omit<
   "spawn" | "childProcessSpawner"
 > & { readonly processEnvironment?: NodeJS.ProcessEnv };
 
+export type AntigravityAdapterV2Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"] & {
+  readonly toolFiles?: AntigravityToolFiles | undefined;
+};
+
 export interface AntigravityAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly selfInvocation: SelfInvocation;
   readonly makeRuntime: (
     input: AntigravityAdapterV2RuntimeInput,
   ) => Effect.Effect<
-    AcpSessionRuntime.AcpSessionRuntime["Service"],
+    AntigravityAdapterV2Runtime,
     EffectAcpErrors.AcpError | ProviderSetupError,
     Scope.Scope
   >;
@@ -332,6 +339,7 @@ export function makeAntigravityAcpAdapterFlavor(
         activation: Effect.Effect<AcpSessionRuntime.AcpSessionRuntimeStartResult, E>,
       ) =>
         activation.pipe(
+          Effect.tap((started) => runtime.toolFiles?.preflight(started.sessionId) ?? Effect.void),
           Effect.tap((started) =>
             Effect.sync(() => {
               activeSessionId = started.sessionId;
@@ -510,7 +518,9 @@ export function makeAntigravityAcpAdapterFlavor(
         handleReadTextFile: (handler) =>
           runtime.handleReadTextFile((request, context) =>
             signalProgress(true).pipe(
-              Effect.andThen(handler(request, context)),
+              Effect.andThen(
+                runtime.toolFiles?.read(request, activeSessionId) ?? handler(request, context),
+              ),
               Effect.onExit((exit) => {
                 const attempted = reads.attempted(request.path, Exit.isSuccess(exit));
                 if (attempted !== undefined) {
