@@ -320,6 +320,9 @@ const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
   { status: 403, headers: { "cache-control": "no-store" } },
 );
 
+// Traced lookups took 155 ms at most.
+const FORGE_LOOKUP_TIMEOUT = Duration.seconds(1);
+
 const makeMcpAuthMiddleware = Effect.gen(function* () {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
@@ -376,6 +379,11 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
                 ? Effect.undefined
                 : pullRequests.value.servesProject(thread.projectId),
             ),
+            // Runs inside the tool discovery deadline; unknown shows the forge tools.
+            Effect.timeoutOrElse({
+              duration: FORGE_LOOKUP_TIMEOUT,
+              orElse: () => Effect.undefined,
+            }),
             Effect.orElseSucceed(() => undefined),
           ),
   });
@@ -431,6 +439,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
+    const arrival = yield* Clock.monotonicTimeNanos;
     const request = yield* HttpServerRequest.HttpServerRequest;
     // The transport allows no browser Origin; refuse it before credentials, as the MCP spec requires.
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
@@ -440,6 +449,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+      Effect.provideService(McpToolCatalog.RequestArrival, arrival),
       Effect.map(normalizeMcpHttpResponse),
       Effect.map((response) => endWithSession(response, request, admitted.client)),
       Effect.map((response) =>

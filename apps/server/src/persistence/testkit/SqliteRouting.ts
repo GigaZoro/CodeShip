@@ -18,14 +18,17 @@ export const layerReaderDatabase = Layer.unwrap(
   }),
 ).pipe(Layer.provide(NodeServices.layer));
 
-export const traceSqlRouting = () => {
+/** `observe` sees each span start and end, so a test can await a step inside the traced code. */
+export const traceSqlRouting = (observe?: (phase: "start" | "end", span: Tracer.Span) => void) => {
   const queries: Array<{ query: string; connection: unknown }> = [];
   const tracer = Tracer.make({
     span(options) {
       const span = new Tracer.NativeSpan(options);
+      observe?.("start", span);
       const end = span.end.bind(span);
       span.end = (endTime, exit) => {
         end(endTime, exit);
+        observe?.("end", span);
         const query = span.attributes.get("db.query.text");
         if (typeof query === "string") {
           let owner: Tracer.AnySpan | undefined = span;

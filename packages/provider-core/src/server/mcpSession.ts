@@ -12,6 +12,13 @@ import * as Schema from "effect/Schema";
  */
 export const MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
 
+/**
+ * The longest the T3 MCP server takes, from a request's arrival, to answer a
+ * thread's `tools/list`: past it the client gets a retryable JSON-RPC error.
+ * A client's tool discovery timeout must exceed it, or it gives up first.
+ */
+export const MCP_TOOL_DISCOVERY_DEADLINE_MS = 8_000;
+
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;

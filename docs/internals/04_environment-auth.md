@@ -67,9 +67,12 @@ model.
   still use current handlers and permission checks, so changes to input schemas must continue to
   accept arguments that an existing thread can produce. The catalog tests retain the original
   input fingerprints. Keep the existing entry point when introducing a changed input contract.
-  Explicit tool search can load more tools from that snapshot. A completed provider compaction
-  releases the pin and asks connected clients to list again. Clients that keep a local list pick
-  up the current catalog when they reconnect.
+  Explicit tool search can load more tools from that snapshot. A thread's list answers within
+  `MCP_TOOL_DISCOVERY_DEADLINE_MS` of the request's arrival, with a retryable error if the pin is
+  still waiting for the database writer; the pin keeps going, so the retry finds it. A provider's
+  tool discovery timeout must exceed that deadline, or the client gives up before the error that
+  would make it retry. A completed provider compaction releases the pin and asks connected clients
+  to list again. Clients that keep a local list pick up the current catalog when they reconnect.
   After rollback, a tool introduced by the reverted release may stay listed and return
   “tool not found” until that release is restored or the thread refreshes its catalog.
   Outside MCP clients discover the current catalog at each request.

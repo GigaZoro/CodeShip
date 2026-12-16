@@ -1,8 +1,13 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -11,7 +16,10 @@ import { McpSchema } from "effect/ai";
 import type { AnyProtocolAdapter, ProtocolAdapter } from "effect/ai/McpProtocol";
 import { HttpServerRequest } from "effect/http";
 import * as SqlClient from "effect/sql/SqlClient";
-import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
+import {
+  MCP_TOOL_DISCOVERY_DEADLINE_MS,
+  MCP_TOOL_EXPOSURE_HEADER,
+} from "@t3tools/provider-core/server/mcpSession";
 
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { isDirectTool, TOOL_SEARCH } from "./McpToolExposure.ts";
@@ -23,6 +31,10 @@ const ToolNamesJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const encodeToolNames = Schema.encodeEffect(ToolNamesJson);
 const decodeToolNames = Schema.decodeUnknownEffect(ToolNamesJson);
 const UNPINNED_REVISIONS_TO_KEEP = 4;
+// A busy writer would otherwise queue one pin per new thread without limit.
+const MAX_PENDING_PINS = 64;
+// Long enough for a client's retries and a reconnect to join the pin a deadline cut off.
+const PIN_TIMEOUT = Duration.minutes(2);
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
 
@@ -30,6 +42,24 @@ type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
 export interface PinnedCatalog {
   readonly tools: ReadonlyArray<McpSchema.Tool>;
   readonly direct: ReadonlySet<string>;
+}
+
+/** When the server received the MCP request: a thread's `tools/list` answers within the discovery deadline from then. */
+export class RequestArrival extends Context.Reference<bigint | undefined>(
+  "t3/mcp/McpToolCatalog/RequestArrival",
+  { defaultValue: () => undefined },
+) {}
+
+export class CatalogPinFailed extends Schema.TaggedError<CatalogPinFailed>()("CatalogPinFailed", {
+  reason: Schema.Literals(["nothing-to-list", "too-many-pending", "reset", "storage"]),
+  cause: Schema.optional(Schema.Defect()),
+}) {}
+const isCatalogPinFailed = Schema.is(CatalogPinFailed);
+
+interface PendingPin {
+  readonly threadId: ThreadId;
+  readonly done: Deferred.Deferred<PinnedCatalog, CatalogPinFailed>;
+  fenced: boolean;
 }
 
 // The SDK keeps its RequestRejected class internal; adapters read only these fields and send a JSON-RPC error.
@@ -55,6 +85,8 @@ const listingProfile = (scope: ThreadScope) =>
     scope.forge !== false,
     Array.from(scope.capabilities).sort(),
   ]);
+const pendingPinKey = (scope: ThreadScope) =>
+  JSON.stringify([scope.thread.threadId, listingProfile(scope)]);
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -92,9 +124,13 @@ const make = Effect.gen(function* () {
     };
     return pinned;
   });
-  const pin = Effect.fn("McpToolCatalog.pin")(function* (
+  const layerScope = yield* Effect.scope;
+  // One pin per thread and profile at a time: a list or search that misses joins it instead of queueing another.
+  const pending = new Map<string, PendingPin>();
+  const write = Effect.fn("McpToolCatalog.write")(function* (
     scope: ThreadScope,
     tools: ReadonlyArray<McpSchema.Tool>,
+    entry: PendingPin,
   ) {
     const ordered = tools.toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const catalog = yield* encodeCatalog(ordered);
@@ -103,6 +139,8 @@ const make = Effect.gen(function* () {
     const directTools = yield* encodeToolNames(direct);
     return yield* sql.withTransaction(
       Effect.gen(function* () {
+        // Checked holding the writer: a reset that started first must not see this pin come back after it.
+        if (entry.fenced) return yield* new CatalogPinFailed({ reason: "reset" });
         yield* sql`
           INSERT INTO mcp_tool_catalog_revisions (id, catalog)
           VALUES (${revisionId}, ${catalog}) ON CONFLICT DO NOTHING
@@ -119,6 +157,53 @@ const make = Effect.gen(function* () {
         return pinned;
       }),
     );
+  });
+  const pin = Effect.fn("McpToolCatalog.pin")(function* (
+    scope: ThreadScope,
+    tools: ReadonlyArray<McpSchema.Tool>,
+  ) {
+    // A pin without one listable tool would leave the thread with no tools until compaction.
+    if (!tools.some((tool) => tool.name !== TOOL_SEARCH)) {
+      return yield* new CatalogPinFailed({ reason: "nothing-to-list" });
+    }
+    const { threadId } = scope.thread;
+    const key = pendingPinKey(scope);
+    // Uninterruptible until the writer is forked: an entry left without one would hold every later list of the thread.
+    const done = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        const joined = pending.get(key);
+        if (joined !== undefined) return joined.done;
+        if (pending.size >= MAX_PENDING_PINS) {
+          return yield* new CatalogPinFailed({ reason: "too-many-pending" });
+        }
+        const entry: PendingPin = {
+          threadId,
+          done: Deferred.makeUnsafe<PinnedCatalog, CatalogPinFailed>(),
+          fenced: false,
+        };
+        pending.set(key, entry);
+        // Forked into the service's scope, so the pin lands after the request that started it gives up.
+        yield* write(scope, tools, entry).pipe(
+          Effect.timeout(PIN_TIMEOUT),
+          Effect.onExit((exit) =>
+            Effect.suspend(() => {
+              if (pending.get(key) === entry) pending.delete(key);
+              if (Exit.isSuccess(exit)) return Deferred.succeed(entry.done, exit.value);
+              const cause = Cause.squash(exit.cause);
+              return Deferred.fail(
+                entry.done,
+                isCatalogPinFailed(cause)
+                  ? cause
+                  : new CatalogPinFailed({ reason: "storage", cause }),
+              );
+            }),
+          ),
+          Effect.forkIn(layerScope, { startImmediately: true }),
+        );
+        return entry.done;
+      }),
+    );
+    return yield* Deferred.await(done);
   });
   const loaded = Effect.fn("McpToolCatalog.loaded")(function* (threadId: ThreadId) {
     const rows = yield* sql<{ readonly name: string }>`
@@ -139,6 +224,14 @@ const make = Effect.gen(function* () {
     `;
   });
   const reset = Effect.fn("McpToolCatalog.reset")(function* (threadId: ThreadId) {
+    // Fenced before the delete queues for the writer, so a list after the reset pins afresh.
+    yield* Effect.sync(() => {
+      for (const [key, entry] of pending) {
+        if (entry.threadId !== threadId) continue;
+        entry.fenced = true;
+        pending.delete(key);
+      }
+    });
     yield* sql.withTransaction(
       Effect.gen(function* () {
         yield* sql`DELETE FROM mcp_thread_tool_catalogs WHERE thread_id = ${threadId}`;
@@ -203,12 +296,28 @@ export const withThreadCatalog = <
                   }).pipe(Effect.andThen(Effect.fail(catalogUnavailable()))),
                 ),
               );
-            const { tools, direct } =
-              (yield* stored(catalog.read(threadScope))) ??
-              (yield* stored(catalog.pin(threadScope, yield* core.tools.list(invocation))));
-            if (!deferred) return tools.filter((tool) => tool.name !== TOOL_SEARCH);
-            const loaded = yield* stored(catalog.loaded(threadId));
-            return tools.filter((tool) => direct.has(tool.name) || loaded.has(tool.name));
+            const listed = Effect.gen(function* () {
+              const { tools, direct } =
+                (yield* stored(catalog.read(threadScope))) ??
+                (yield* stored(catalog.pin(threadScope, yield* core.tools.list(invocation))));
+              if (!deferred) return tools.filter((tool) => tool.name !== TOOL_SEARCH);
+              const loaded = yield* stored(catalog.loaded(threadId));
+              return tools.filter((tool) => direct.has(tool.name) || loaded.has(tool.name));
+            });
+            // Clients stop waiting for tools well before a busy writer frees up, and retry only an error.
+            const arrival = yield* RequestArrival;
+            const now = yield* Clock.monotonicTimeNanos;
+            const elapsedMs = arrival === undefined ? 0 : Number((now - arrival) / 1_000_000n);
+            return yield* listed.pipe(
+              Effect.timeoutOrElse({
+                duration: Duration.millis(Math.max(0, MCP_TOOL_DISCOVERY_DEADLINE_MS - elapsedMs)),
+                orElse: () =>
+                  Effect.logError("Timed out listing the thread's MCP tools", {
+                    threadId,
+                    deadlineMs: MCP_TOOL_DISCOVERY_DEADLINE_MS,
+                  }).pipe(Effect.andThen(Effect.fail(catalogUnavailable()))),
+              }),
+            );
           }),
         },
       },
