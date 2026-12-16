@@ -78,10 +78,10 @@ import {
   isGone,
   listTranscriptFiles,
   isPathCallPending,
+  matchListedFiles,
   readDirectoryVolumeId,
   readPhysicalSourceId,
   readTranscriptRecords,
-  sameFile,
   STAT_CONCURRENCY,
   statTranscriptFiles,
   type TranscriptPathFailure,
@@ -237,6 +237,19 @@ function mergeEviction(held: EvictedRead | undefined, incoming: EvictedRead): Ev
     Math.max(evictedRecordTime(held), evictedRecordTime(incoming)),
   ];
 }
+
+/**
+ * Spellings a volume may open as one name. Upper case after lower case folds final sigma with
+ * sigma; APFS also ignores normalization. Only a file id proves a match.
+ */
+const caseKey = (filePath: string) => filePath.normalize("NFC").toLowerCase().toUpperCase();
+
+const holdsUsage = (entry: CachedFile) =>
+  entry.records.length > 0 ||
+  entry.tailRecords.length > 0 ||
+  entry.malformedRecords.length > 0 ||
+  (entry.superseded?.length ?? 0) > 0 ||
+  (entry.peerTails?.length ?? 0) > 0;
 
 const decodeCacheShape = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -1785,47 +1798,68 @@ export const make = Effect.gen(function* () {
   };
 
   /**
-   * A volume that ignores case lists a transcript renamed only in case under its new spelling
-   * alone, so the row cached under the old one would count again as a deleted transcript. The
-   * row moves to the listed spelling only when both spellings open one file now, and the old
-   * path keeps an eviction, so saved copies of its row stay gone after a restart.
+   * A case-insensitive volume lists a transcript renamed only in case under the new spelling, so
+   * the old spelling's row moves into the listed row, to be reread before reuse. The old spelling
+   * keeps an empty, later-observed row, not an eviction, whose through time would drop the history
+   * a rename back brings home; it outranks saved copies after a restart, and size 0 forces a read.
    */
   const foldCaseAliases = Effect.fn("UsageService.foldCaseAliases")(function* (
     provider: UsageProviderKind,
     dir: string,
     listed: Listing["files"],
-    retentionCutoffMs: number,
     onProgress: () => void,
   ) {
     const listedPaths = new Set(listed.map((file) => file.path));
-    const listedByCase = new Map(listed.map((file) => [file.path.toLowerCase(), file.path]));
-    const aliases: Array<readonly [alias: string, listedPath: string]> = [];
+    let listedByKey: Map<string, string[]> | undefined;
+    const candidates = new Map<string, readonly string[]>();
     for (const [filePath, entry] of fileCache) {
-      if (entry.provider !== provider || listedPaths.has(filePath)) continue;
-      const listedPath = listedByCase.get(filePath.toLowerCase());
-      if (listedPath !== undefined && isWithinDirectory(filePath, dir)) {
-        aliases.push([filePath, listedPath]);
+      if (entry.provider !== provider || listedPaths.has(filePath) || !holdsUsage(entry)) continue;
+      if (listedByKey === undefined) {
+        listedByKey = new Map();
+        for (const { path: listedPath } of listed) {
+          const key = caseKey(listedPath);
+          const spellings = listedByKey.get(key);
+          if (spellings === undefined) listedByKey.set(key, [listedPath]);
+          else spellings.push(listedPath);
+        }
+      }
+      const spellings = listedByKey.get(caseKey(filePath));
+      if (spellings !== undefined && isWithinDirectory(filePath, dir)) {
+        candidates.set(filePath, spellings);
       }
     }
-    if (aliases.length === 0) return;
-    const proven = yield* Effect.forEach(
-      aliases,
-      (pair) =>
-        Effect.promise(() => sameFile(...pair)).pipe(
-          Effect.map((same) => {
-            onProgress();
-            return same ? [pair] : [];
-          }),
-        ),
-      { concurrency: STAT_CONCURRENCY },
+    if (candidates.size === 0) return;
+    const matches = yield* Effect.promise((signal) =>
+      matchListedFiles(candidates, { signal, onProgress }),
     );
     const nowMs = yield* Clock.currentTimeMillis;
-    for (const [alias, listedPath] of proven.flat()) {
+    for (const [alias, listedPath] of matches) {
       // Read again: another scan may have replaced or dropped the row while the stats ran.
       const entry = fileCache.get(alias);
       if (entry?.provider !== provider) continue;
-      mergeIntoMemory(new Map([[listedPath, entry]]), new Map(), false);
-      evictFile(alias, markMissing(entry, nowMs), retentionCutoffMs);
+      fileCache.set(alias, {
+        size: 0,
+        needsReparse: true,
+        mtimeMs: entry.mtimeMs,
+        observedAtMs: observedAt(alias, nowMs),
+        provider,
+        records: [],
+        tailRecords: [],
+        malformedRecords: [],
+        position: entry.position,
+      });
+      // Presence times describe the old spelling; the listing marks the listed path itself.
+      const { missingSinceMs: _missing, presentSinceMs: _present, ...contents } = entry;
+      const moved: CachedFile = {
+        ...contents,
+        needsReparse: true,
+        // An eviction of the listed path predates this read of the file it opens now.
+        observedAtMs: Math.max(
+          entry.observedAtMs,
+          evictedThrough(evictedReads.get(listedPath)) + 1,
+        ),
+      };
+      mergeIntoMemory(new Map([[listedPath, moved]]), new Map(), false);
       generation += 1;
     }
   });
@@ -1833,7 +1867,6 @@ export const make = Effect.gen(function* () {
   const scanTranscriptDir = Effect.fn("UsageService.scanTranscriptDir")(function* (
     source: TranscriptSource,
     windowStartMs: number,
-    retentionCutoffMs: number,
     scanListings: Map<string, Listing>,
     onProgress: () => void,
   ) {
@@ -1865,7 +1898,7 @@ export const make = Effect.gen(function* () {
     const listing =
       scanListings.get(key) ?? (yield* transcriptListing(key, dir, fileName, onProgress));
     scanListings.set(key, listing);
-    yield* foldCaseAliases(provider, dir, listing.files, retentionCutoffMs, onProgress);
+    yield* foldCaseAliases(provider, dir, listing.files, onProgress);
     const listedAtMs = yield* Clock.currentTimeMillis;
     recordPresent(provider, listing.files, listedAtMs);
     // A listing that could not read every path cannot tell which files are gone.
@@ -2113,7 +2146,7 @@ export const make = Effect.gen(function* () {
     }
     const scanListings = new Map<string, Listing>();
     const transcripts = yield* Effect.forEach(dirs, (dir) =>
-      scanTranscriptDir(dir, windowStartMs, retentionCutoffMs, scanListings, onProgress),
+      scanTranscriptDir(dir, windowStartMs, scanListings, onProgress),
     );
     const latestRetention = yield* settingsService.getSettings.pipe(Effect.option);
     if (Option.isSome(latestRetention)) {
@@ -2179,7 +2212,7 @@ export const make = Effect.gen(function* () {
             Effect.provideContext(readerContext),
             Effect.flatMap(({ dirs, pending }) =>
               Effect.forEach(dirs, (dir) =>
-                scanTranscriptDir(dir, windowStartMs, retentionCutoffMs, scanListings, onProgress),
+                scanTranscriptDir(dir, windowStartMs, scanListings, onProgress),
               ).pipe(Effect.map((scanned) => [...scanned, ...pending])),
             ),
           );
@@ -2760,7 +2793,7 @@ export const make = Effect.gen(function* () {
     const windowStartMs = earliestSinceMs - MTIME_SLACK_MS;
     const listings = new Map<string, Listing>();
     const scannedDirs = yield* Effect.forEach([...transcriptDirs.values()], (source) =>
-      scanTranscriptDir(source, windowStartMs, retainedSince, listings, () => {}),
+      scanTranscriptDir(source, windowStartMs, listings, () => {}),
     );
     const summary = yield* aggregateSummary(
       {

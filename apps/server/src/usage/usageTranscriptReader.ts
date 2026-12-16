@@ -207,14 +207,47 @@ export async function statTranscriptFiles(
 }
 
 /**
- * Whether two paths open one file now. Ids are read as bigints, since NTFS file ids pass a
- * double's exact range, and a volume that reports no file id (0) proves nothing. `listed` is
- * statted only once `other` has an id, and never past the answer: a stat still running on it
- * would turn the scan's read of it away as pending.
+ * For each cached path, the listed path it opens now. Bigint ids: NTFS ids pass a double's exact
+ * range, and an id of 0 proves nothing. Each path is statted once, and none left running: a second
+ * or leftover stat of a path would turn the scan's read of it away as pending.
  */
-export async function sameFile(other: string, listed: string): Promise<boolean> {
-  const otherId = await fileIdentity(other);
-  return otherId !== undefined && otherId === (await fileIdentity(listed));
+export async function matchListedFiles(
+  candidates: ReadonlyMap<string, readonly string[]>,
+  options?: TranscriptIoOptions,
+): Promise<ReadonlyMap<string, string>> {
+  const cachedIds = await fileIdentities([...candidates.keys()], options);
+  const listedIds = await fileIdentities(
+    [
+      ...new Set(
+        [...candidates].flatMap(([cached, listed]) =>
+          cachedIds.get(cached) === undefined ? [] : listed,
+        ),
+      ),
+    ],
+    options,
+  );
+  const matches = new Map<string, string>();
+  for (const [cached, listed] of candidates) {
+    const id = cachedIds.get(cached);
+    const match = id === undefined ? undefined : listed.find((path) => listedIds.get(path) === id);
+    if (match !== undefined) matches.set(cached, match);
+  }
+  return matches;
+}
+
+async function fileIdentities(paths: readonly string[], options: TranscriptIoOptions | undefined) {
+  const ids = new Map<string, string | undefined>();
+  const queue = paths.values();
+  const progress = progressUntilAborted(options);
+  const statQueued = async (): Promise<void> => {
+    for (const path of queue) {
+      options?.signal?.throwIfAborted();
+      ids.set(path, await fileIdentity(path));
+      progress();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(STAT_CONCURRENCY, paths.length) }, statQueued));
+  return ids;
 }
 
 async function fileIdentity(path: string): Promise<string | undefined> {

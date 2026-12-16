@@ -15,10 +15,10 @@ import { vi } from "vite-plus/test";
 import { TEST_FORMATS } from "./usageTestFormats.ts";
 import {
   listTranscriptFiles,
+  matchListedFiles,
   physicalSourceIdOf,
   readPhysicalSourceId,
   readTranscriptRecords,
-  sameFile,
   transcriptLineGate,
 } from "./usageTranscriptReader.ts";
 
@@ -612,7 +612,7 @@ describe("readTranscriptRecords resume", () => {
   });
 });
 
-describe("sameFile", () => {
+describe("matchListedFiles", () => {
   async function linkedPair() {
     const file = NodePath.join(dir, "session.jsonl");
     const link = NodePath.join(dir, "linked.jsonl");
@@ -621,9 +621,12 @@ describe("sameFile", () => {
     return { file, link };
   }
 
-  it("proves two paths that open one file", async () => {
+  it("matches a cached path to the listed path that opens the same file", async () => {
     const { file, link } = await linkedPair();
-    assert.isTrue(await sameFile(file, link));
+    const other = NodePath.join(dir, "other.jsonl");
+    await NodeFSP.writeFile(other, claudeLine(1, 7));
+    const matches = await matchListedFiles(new Map([[link, [other, file]]]));
+    assert.deepStrictEqual([...matches], [[link, file]]);
   });
 
   it("keeps apart two files with the same contents", async () => {
@@ -631,15 +634,16 @@ describe("sameFile", () => {
     const right = NodePath.join(dir, "right.jsonl");
     await NodeFSP.writeFile(left, claudeLine(1, 7));
     await NodeFSP.writeFile(right, claudeLine(1, 7));
-    assert.isFalse(await sameFile(left, right));
+    assert.strictEqual((await matchListedFiles(new Map([[left, [right]]]))).size, 0);
   });
 
-  it("keeps apart a path that is gone", async () => {
+  it("keeps apart a cached path that is gone", async () => {
     const { file } = await linkedPair();
-    assert.isFalse(await sameFile(NodePath.join(dir, "gone.jsonl"), file));
+    const gone = NodePath.join(dir, "gone.jsonl");
+    assert.strictEqual((await matchListedFiles(new Map([[gone, [file]]]))).size, 0);
   });
 
-  it("leaves no call running on the listed path once it answers", async () => {
+  it("leaves no call running on a listed path once it answers", async () => {
     const { file } = await linkedPair();
     const actual = await vi.importActual<typeof NodeFSP>("node:fs/promises");
     const release = Promise.withResolvers<void>();
@@ -648,14 +652,42 @@ describe("sameFile", () => {
       if (answering && args[0] === file) await release.promise;
       return actual.stat(...args);
     });
-    const same = await sameFile(NodePath.join(dir, "gone.jsonl"), file);
+    const matches = await matchListedFiles(new Map([[NodePath.join(dir, "gone.jsonl"), [file]]]));
     answering = false;
     const read = await readTranscriptRecords(file, TEST_FORMATS.claude).then(
       (result) => result.records.length,
       (cause: unknown) => cause,
     );
     release.resolve();
-    assert.deepStrictEqual({ same, read }, { same: false, read: 1 });
+    assert.deepStrictEqual({ matched: matches.size, read }, { matched: 0, read: 1 });
+  });
+
+  it("stats a listed path once for every cached path that may open it", async () => {
+    const { file, link } = await linkedPair();
+    const second = NodePath.join(dir, "second.jsonl");
+    await NodeFSP.link(file, second);
+    const actual = await vi.importActual<typeof NodeFSP>("node:fs/promises");
+    let listedStats = 0;
+    using _stat = vi.spyOn(NodeFSP, "stat").mockImplementation(async (...args) => {
+      if (args[0] === file) listedStats += 1;
+      return actual.stat(...args);
+    });
+    const matches = await matchListedFiles(
+      new Map([
+        [link, [file]],
+        [second, [file]],
+      ]),
+    );
+    assert.deepStrictEqual(
+      { matches: [...matches], listedStats },
+      {
+        matches: [
+          [link, file],
+          [second, file],
+        ],
+        listedStats: 1,
+      },
+    );
   });
 
   it("proves nothing on a volume that reports no file ids", async () => {
@@ -665,7 +697,7 @@ describe("sameFile", () => {
       const stats = await actual.stat(...args);
       return Object.defineProperty(stats, "ino", { value: 0n });
     });
-    assert.isFalse(await sameFile(file, link));
+    assert.strictEqual((await matchListedFiles(new Map([[link, [file]]]))).size, 0);
   });
 });
 
