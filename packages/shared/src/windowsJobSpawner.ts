@@ -6,6 +6,7 @@ import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -60,7 +61,7 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
             pathOrDescriptor: command.command,
             description,
           });
-        const host = yield* (yield* WindowsJobHost).pipe(
+        const hostPath = yield* (yield* WindowsJobHost).pipe(
           Effect.mapError((error) => failed(error.message)),
         );
         const nonce = yield* Effect.flatMap(SecureRandom.SecureRandom, (random) =>
@@ -69,7 +70,7 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
           Effect.provide(NodeCrypto.layer),
           Effect.mapError((cause) => failed(String(cause))),
         );
-        const job: WindowsJob = { host, name: windowsJobName(nonce) };
+        const job: WindowsJob = { host: hostPath, name: windowsJobName(nonce) };
         const fd =
           Math.max(
             2,
@@ -81,7 +82,8 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
           PlatformError.PlatformError
         >();
         const references: Array<Deferred.Deferred<void, PlatformError.PlatformError>> = [];
-        let stopping: Deferred.Deferred<void, PlatformError.PlatformError> | undefined;
+        let answer: Deferred.Deferred<void, PlatformError.PlatformError> | undefined;
+        let stopped: Deferred.Deferred<void, PlatformError.PlatformError> | undefined;
         const env = yield* HostProcess.Environment;
         let target = command.command;
         let args = command.args;
@@ -95,10 +97,10 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
           raw = /cmd(?:\.exe)?$/i.test(target);
           args = raw ? ["/d", "/s", "/c", `"${content}"`] : ["-c", content];
         }
-        const child = yield* spawner
+        const host = yield* spawner
           .spawn(
             ChildProcess.make(
-              host,
+              hostPath,
               [raw ? "owned-raw" : "owned", job.name, String(fd), target, ...args],
               {
                 ...command.options,
@@ -114,15 +116,37 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
           .pipe(
             Effect.mapError((error) => {
               if (error.reason._tag === "BadArgument") return error;
-              const diagnostic = windowsHostSpawnError(host, error.reason.cause ?? error);
+              const diagnostic = windowsHostSpawnError(hostPath, error.reason.cause ?? error);
               return PlatformError.systemError({
                 ...error.reason,
-                pathOrDescriptor: host,
+                pathOrDescriptor: hostPath,
                 description: diagnostic.message,
                 cause: diagnostic,
               });
             }),
           );
+        // Effect's spawner names the whole host command line, the command's arguments included, in
+        // each error it reports for the host.
+        const redact = (error: PlatformError.PlatformError) =>
+          error.reason._tag === "BadArgument"
+            ? error
+            : PlatformError.systemError({ ...error.reason, pathOrDescriptor: command.command });
+        const child = ChildProcessSpawner.makeHandle({
+          pid: host.pid,
+          exitCode: Effect.mapError(host.exitCode, redact),
+          isRunning: Effect.mapError(host.isRunning, redact),
+          kill: (options) => Effect.mapError(host.kill(options), redact),
+          stdin: Sink.mapError(host.stdin, redact),
+          stdout: Stream.mapError(host.stdout, redact),
+          stderr: Stream.mapError(host.stderr, redact),
+          all: Stream.mapError(host.all, redact),
+          getInputFd: (fd) => Sink.mapError(host.getInputFd(fd), redact),
+          getOutputFd: (fd) => Stream.mapError(host.getOutputFd(fd), redact),
+          unref: host.unref.pipe(
+            Effect.map((reref) => Effect.mapError(reref, redact)),
+            Effect.mapError(redact),
+          ),
+        });
         const failPending = (error: PlatformError.PlatformError) =>
           Effect.sync(() => {
             Deferred.doneUnsafe(started, Effect.fail(error));
@@ -155,10 +179,10 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
               }
               const [kind, value, detail] = line.split(" ");
               if (kind === "K") {
-                if (stopping === undefined) return;
-                if (value === undefined) return yield* Deferred.succeed(stopping, undefined);
+                if (answer === undefined) return;
+                if (value === undefined) return yield* Deferred.succeed(answer, undefined);
                 return yield* Deferred.fail(
-                  stopping,
+                  answer,
                   failed(`Could not stop Windows job: ${Buffer.from(value, "base64").toString()}`),
                 );
               }
@@ -210,22 +234,20 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
           yield* Queue.offer(input, new Uint8Array([referenced ? 82 : 85]));
           yield* Deferred.await(acknowledged);
         });
-        const hostEnded = Effect.asVoid(Effect.exit(child.exitCode));
-        // Concurrent kills that fail together end the host once.
         const endHost = Effect.flatMap(child.isRunning, (running) =>
           running ? child.kill() : Effect.void,
         ).pipe(Effect.ignore({ log: "Error" }));
-        // One K per job, shared by every kill: the host empties its job, answers, then exits. A host
-        // that fails or outlasts the stop is ended, which closes its job, as is one whose control
-        // pipe closed with its scope.
-        const stop = Effect.gen(function* () {
+        // The exit status settles early when an input stream fails, so a host still running then is
+        // ended rather than taken for gone.
+        const hostEnded = Effect.andThen(Effect.exit(child.exitCode), endHost);
+        // One K per job: the host empties its job, answers, then exits. A host that fails or outlasts
+        // the stop is ended, which closes its job, as is one whose control pipe closed with its scope.
+        const stopping = Effect.gen(function* () {
           if (!(yield* child.isRunning)) return;
           if (closed) return yield* child.kill();
-          if (stopping === undefined) {
-            stopping = yield* Deferred.make<void, PlatformError.PlatformError>();
-            yield* Queue.offer(input, new Uint8Array([75]));
-          }
-          yield* Effect.raceFirst(Deferred.await(stopping), hostEnded);
+          answer = yield* Deferred.make<void, PlatformError.PlatformError>();
+          yield* Queue.offer(input, new Uint8Array([75]));
+          yield* Effect.raceFirst(Deferred.await(answer), hostEnded);
           yield* hostEnded;
         }).pipe(
           Effect.tapError(() => endHost),
@@ -238,6 +260,16 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
               ),
           }),
         );
+        // Every kill shares the one stop, which runs on when they are interrupted: one bound and one
+        // fallback for the job.
+        const stop = Effect.suspend(() => {
+          if (stopped !== undefined) return Deferred.await(stopped);
+          const result = (stopped = Deferred.makeUnsafe<void, PlatformError.PlatformError>());
+          return Effect.andThen(
+            Effect.forkDetach(Deferred.into(stopping, result)),
+            Deferred.await(result),
+          );
+        });
         job.stop = stop;
         const handle = ChildProcessSpawner.makeHandle({
           ...child,

@@ -77,6 +77,7 @@ export const windowsJobSpawn = (host: string): typeof NodeChildProcess.spawn => 
     }
     child.prependListener("error", (error) => {
       if (child.pid === undefined) {
+        clearTimeout(startup);
         // Also strips the host's argv, which carries the command's arguments.
         const diagnostic = windowsHostSpawnError(host, error);
         error.message = diagnostic.message;
@@ -101,11 +102,14 @@ export const windowsJobSpawn = (host: string): typeof NodeChildProcess.spawn => 
     const control = child.stdio[fd] as NodeStream.Writable;
     const replies = child.stdio[fd + 1] as NodeStream.Readable;
     const lines = NodeReadline.createInterface({ input: replies });
-    const ended = () => child.exitCode !== null || child.signalCode !== null;
+    // A host that failed to start has no pid and reports an error in place of its exit.
+    const ended = () =>
+      child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
     let stopAnswered: ((error?: Error) => void) | undefined;
     let stopping: Promise<void> | undefined;
+    let stopReported = false;
     // One stop per job: K once the child is published, else the host's end, which closes the job.
-    // The host's exit or its "K" answer ends it; a failed or slow stop ends the host.
+    // The host's exit ends it; a failed answer or a slow stop ends the host.
     const stop = () =>
       (stopping ??= new Promise<void>((resolve, reject) => {
         if (ended()) return resolve();
@@ -125,7 +129,9 @@ export const windowsJobSpawn = (host: string): typeof NodeChildProcess.spawn => 
         child.once("exit", exited);
         if (job.child === undefined) hostKill();
         else {
-          stopAnswered = settle;
+          stopAnswered = (error) => {
+            if (error !== undefined) settle(error);
+          };
           control.write("K");
         }
       }));
@@ -143,7 +149,11 @@ export const windowsJobSpawn = (host: string): typeof NodeChildProcess.spawn => 
     });
     child.kill = (signal?: NodeJS.Signals | number) => {
       if (signal === 0 || job.child === undefined || ended()) return hostKill(signal);
-      stop().catch((error: Error) => child.emit("error", error));
+      const stopped = stop();
+      if (!stopReported) {
+        stopReported = true;
+        stopped.catch((error: Error) => child.emit("error", error));
+      }
       Object.assign(child, { killed: true });
       return true;
     };
@@ -181,7 +191,10 @@ export const windowsJobSpawn = (host: string): typeof NodeChildProcess.spawn => 
         );
       }
     });
-    child.once("close", () => lines.close());
+    child.once("close", () => {
+      clearTimeout(startup);
+      lines.close();
+    });
     return child;
   };
   // All Node spawn overloads retain their stdio shape, with ownership descriptors appended.

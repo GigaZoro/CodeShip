@@ -2512,9 +2512,9 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     }),
   );
 
-  // Each walk of a Windows process tree spawns the Windows job host, which adds overhead on a loaded machine, and
-  // a run makes many git calls, one after another.
-  it.effect("walks the tree of each step on Windows, and of no git call that exited", () =>
+  // A run makes many git calls, one after another, and each extra job host start costs seconds on a
+  // loaded Windows machine.
+  it.effect("starts no stop helper on Windows for a git call or a step that exited", () =>
     Effect.gen(function* () {
       const spawned: Array<string> = [];
       const fake = fakeGit(() => ({ exitCode: exited(0), stdout: "a.ts\n" }));
@@ -2545,7 +2545,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       assert.deepStrictEqual(listed, ["a.ts"]);
       assert.deepStrictEqual(spawned, ["git"]);
       yield* spawnVp(spawner, "win32", ["lint"], "/repo", {}, () => {});
-      assert.deepStrictEqual(spawned, ["git", process.execPath, job.host]);
+      assert.deepStrictEqual(spawned, ["git", process.execPath]);
     }),
   );
 

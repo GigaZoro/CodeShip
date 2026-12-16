@@ -15,6 +15,7 @@ import {
   markWindowsJobSpawner,
   WINDOWS_JOB_START_TIMEOUT_MESSAGE,
   WINDOWS_JOB_START_TIMEOUT_SECONDS,
+  WINDOWS_JOB_STOP_TIMEOUT_SECONDS,
 } from "@t3tools/shared/windowsJobSpawner";
 import {
   releaseWindowsSpawnLock,
@@ -39,7 +40,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-const STOP_TREE_TIMEOUT_MS = 30_000;
+const STOP_TREE_TIMEOUT_MS = WINDOWS_JOB_STOP_TIMEOUT_SECONDS * 1000;
 
 // Spawning blocks the calling thread until the child exists, for seconds when CreateProcessW is slow
 // on a loaded Windows machine. Children start on this worker and their stdio is relayed, so a slow
@@ -52,7 +53,6 @@ const GRACE_MS = 1000;
 const POLL_MS = 10;
 const HIGH_WATER_BYTES = 1 << 20;
 const HOLDER_LINES = ${JSON.stringify(HOLDER_LINES)};
-const STOP_TREE_TIMEOUT_MS = ${STOP_TREE_TIMEOUT_MS};
 const hostSpawnError = ${windowsHostSpawnError.toString()};
 const spawnLocked = ${spawnLockedInWorker.toString()};
 const parseIdentity = ${parseWindowsProcessIdentity.toString()};
@@ -91,28 +91,35 @@ const isAlive = (entry) => {
     return false;
   }
 };
-// One K per child, whose host empties its job and answers "K", or "K <message>" when it could not.
-// Its exit also ends the stop; one that outlasts STOP_TREE_TIMEOUT_MS fails, and the host is ended.
+// One K per child: its host empties its job, answers "K" ("K <message>" when it could not), then
+// exits, which ends the stop. A failed answer or one that outlasts its bound ends the host once,
+// closing its job, and fails every waiter once the host has exited.
 const stopJob = (entry, done) => {
-  if (entry.exit !== null || entry.jobStopped) return done(undefined);
+  if (entry.exit !== null) return done(undefined);
   if (entry.stopping !== undefined) return void entry.stopping.push(done);
   const waiters = (entry.stopping = [done]);
-  const settle = (error) => {
-    if (entry.stopping !== waiters) return;
+  let failure;
+  const settle = () => {
     entry.stopping = undefined;
     entry.stopAnswered = undefined;
-    if (error === undefined) entry.jobStopped = true;
     clearTimeout(timer);
-    entry.child.off("exit", exited);
-    for (const waiter of waiters) waiter(error);
+    entry.child.off("exit", settle);
+    for (const waiter of waiters) waiter(failure);
   };
-  const exited = () => settle(undefined);
+  const fail = (error) => {
+    if (failure !== undefined) return;
+    failure = error;
+    clearTimeout(timer);
+    if (!entry.child.kill("SIGKILL")) settle();
+  };
   const timer = setTimeout(
-    () => settle(new Error("Windows job " + entry.root.job.name + " did not stop within " + STOP_TREE_TIMEOUT_MS + " ms")),
-    STOP_TREE_TIMEOUT_MS,
+    () => fail(new Error("Windows job " + entry.root.job.name + " did not stop within " + entry.stopTimeoutMs + " ms")),
+    entry.stopTimeoutMs,
   );
-  entry.child.once("exit", exited);
-  entry.stopAnswered = settle;
+  entry.child.once("exit", settle);
+  entry.stopAnswered = (error) => {
+    if (error !== undefined) fail(error);
+  };
   // A failed write fails the ownership pipe, whose handler ends the host.
   entry.ownership.write("K");
 };
@@ -124,12 +131,7 @@ const signalGroup = (entry, signal, done) => {
       if (entry.exit === null) entry.child.kill(signal);
       return done(undefined);
     }
-    return stopJob(entry, (error) => {
-      if ((error !== undefined || signal === "SIGKILL") && entry.exit === null) {
-        entry.child.kill(signal);
-      }
-      done(error);
-    });
+    return stopJob(entry, done);
   }
   if (!entry.detached) return entry.exit === null ? fallback() : done(undefined);
   if (entry.exit !== null && !entry.held) return done(undefined);
@@ -210,7 +212,7 @@ const relayOutput = (entry, fd) => {
   stream.on("error", (error) => close({ type: "streamError", id: entry.id, fd, error: describe(error) }));
 };
 
-const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding, killSignal, forceKillAfterMs, stallMs, jobHost }) => {
+const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding, killSignal, forceKillAfterMs, stallMs, stopTimeoutMs, jobHost }) => {
   if (stallMs > 0) Atomics.wait(nap, 0, 0, stallMs);
   let child;
   const job = jobHost ? { host: jobHost, name: "Global\\\\CodeShip.Job." + require("node:crypto").randomUUID() } : undefined;
@@ -239,7 +241,7 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
     refReplies: [],
     stopping: undefined,
     stopAnswered: undefined,
-    jobStopped: false,
+    stopTimeoutMs,
     holder,
     held: holder !== null,
     exit: null,
@@ -590,6 +592,22 @@ const toPlatformError = (
     cause: error,
   });
 
+const plain = (value: string | Redacted.Redacted<string>) =>
+  Redacted.isRedacted(value) ? Redacted.value(value) : value;
+
+// Node's own check quotes the value it rejects, which can carry a secret, so a NUL is refused here
+// as NodeChildProcessSpawner refuses it.
+const nulCharacter = (command: ChildProcess.StandardCommand) => {
+  if (command.command.includes("\0")) return "The command contains a NUL character";
+  const index = command.args.findIndex((arg) => plain(arg).includes("\0"));
+  if (index !== -1) return `Argument ${index + 1} contains a NUL character`;
+  for (const [name, value] of Object.entries(command.options.env ?? {})) {
+    if (value !== undefined && plain(value).includes("\0"))
+      return `The environment variable ${name} contains a NUL character`;
+  }
+  return undefined;
+};
+
 const fromWorkerError = (error: WorkerError): NodeJS.ErrnoException =>
   Object.assign(new Error(error.message), {
     code: error.code,
@@ -680,6 +698,7 @@ let current: Connection | undefined;
 let nextId = 0;
 let nextSeq = 0;
 let startStallMs = 0;
+let stopTimeoutMs = STOP_TREE_TIMEOUT_MS;
 let workerStartsFail = false;
 
 // An idle worker must not keep the process alive; a referenced child or a pending request does.
@@ -1020,6 +1039,7 @@ const launch = (
       type: "spawn",
       id,
       stallMs: startStallMs,
+      stopTimeoutMs,
     });
     return Effect.sync(() => {
       abandon();
@@ -1070,6 +1090,13 @@ const make = Effect.gen(function* () {
 
   // Each spawn already sits inside the caller's git or process span.
   const spawnStandard = Effect.fnUntraced(function* (command: ChildProcess.StandardCommand) {
+    const rejected = nulCharacter(command);
+    if (rejected !== undefined)
+      return yield* PlatformError.badArgument({
+        module: "ChildProcess",
+        method: "spawn",
+        description: rejected,
+      });
     const options = command.options;
     const jobHost =
       platform === "win32"
@@ -1101,13 +1128,11 @@ const make = Effect.gen(function* () {
         : Object.fromEntries(
             Object.entries(options.env).map(([key, value]) => [
               key,
-              value !== undefined && Redacted.isRedacted(value) ? Redacted.value(value) : value,
+              value === undefined ? value : plain(value),
             ]),
           );
     const env = options.extendEnv ? { ...process.env, ...plainEnv } : plainEnv;
-    const plainArgs = command.args.map((word) =>
-      Redacted.isRedacted(word) ? Redacted.value(word) : word,
-    );
+    const plainArgs = command.args.map(plain);
     const holderFd = stdio.length;
     const held =
       platform === "win32" || !detached
@@ -1372,6 +1397,17 @@ export const __testing = {
       () =>
         Effect.sync(() => {
           startStallMs = 0;
+        }),
+    ),
+  /** A Windows job host started within the scope has this long to stop once asked. */
+  shortStops: (ms: number) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        stopTimeoutMs = ms;
+      }),
+      () =>
+        Effect.sync(() => {
+          stopTimeoutMs = STOP_TREE_TIMEOUT_MS;
         }),
     ),
   /** Within the scope, starting a worker fails, as when its thread cannot be created. */

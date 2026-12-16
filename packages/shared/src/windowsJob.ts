@@ -475,7 +475,8 @@ export const windowsJobName = (nonce: string) => `Global\\CodeShip.Job.${nonce}`
 
 /**
  * Shared with the inline spawn worker; this function must not capture module state. It strips the
- * host's argv, which carries the command's arguments, from a Node spawn error's `spawnargs`.
+ * host's argv, which carries the command's arguments, from a Node spawn error's `spawnargs` and
+ * from the message of one Node raised for an invalid argument.
  */
 export const windowsHostSpawnError = (host: string, cause: unknown) => {
   const error = cause instanceof Error ? cause : new Error(String(cause));
@@ -488,8 +489,11 @@ export const windowsHostSpawnError = (host: string, cause: unknown) => {
     code === 5 ||
     code === "1260" ||
     code === "5";
-  const message = `Could not start the Windows process host ${host}${code === undefined ? "" : ` (${String(code)})`}: ${error.message}${policy ? " AppLocker or WDAC may block this unsigned executable in the user cache." : ""}`;
-  return Object.assign(new Error(message, { cause }), {
+  // Node quotes a value it rejects, such as an argument with a NUL character, after "Received".
+  const rejected = typeof code === "string" && code.startsWith("ERR_INVALID_ARG");
+  const detail = rejected ? error.message.replace(/\. Received[\s\S]*$/u, ".") : error.message;
+  const message = `Could not start the Windows process host ${host}${code === undefined ? "" : ` (${String(code)})`}: ${detail}${policy ? " AppLocker or WDAC may block this unsigned executable in the user cache." : ""}`;
+  return Object.assign(new Error(message, rejected ? undefined : { cause }), {
     path: host,
     ...("code" in error ? { code: error.code } : {}),
     ...("errno" in error ? { errno: error.errno } : {}),

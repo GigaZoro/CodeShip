@@ -1693,7 +1693,7 @@ export const spawnVp = (
       const [command, commandArgs] = vitePlusCommand(args, platform);
       // A step's tools start workers and servers, which end with the step, also after it exited, as
       // its process group does on POSIX.
-      const handle = yield* endingWindowsTrees(spawner, platform, "always").spawn(
+      const handle = yield* endingWindowsTrees(spawner, platform).spawn(
         ChildProcess.make(command, commandArgs, {
           cwd,
           env: {
@@ -2262,7 +2262,7 @@ const loadConfig = Effect.fn("checkChanged.loadConfig")(function* (
   const started = yield* Clock.currentTimeMillis;
   const run = Effect.scoped(
     Effect.gen(function* () {
-      const handle = yield* endingWindowsTrees(spawner, platform, "always").spawn(
+      const handle = yield* endingWindowsTrees(spawner, platform).spawn(
         ChildProcess.make(
           process.execPath,
           [
@@ -3357,14 +3357,12 @@ export const checkChangedCommand = Command.make(
     ),
 ).pipe(Command.withDescription("Run CI's fast checks for this branch's changes."));
 
-// A walk of a Windows process tree starts PowerShell, which takes seconds on a loaded machine, so a git
-// call's tree is walked only when it is killed or a process it started still holds its output. What git
-// leaves once it exited with its output closed, such as its fsmonitor or credential-cache daemon, is
-// meant to outlive it, as it does on POSIX. Each step's tree is walked (spawnVp).
+// On Windows each git call runs in a job its host empties when git exits, and a kill stops that job in
+// band, so no call starts a stop helper of its own.
 export const runSpawner = (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
   platform: NodeJS.Platform,
-) => endingWindowsTrees(spawner, platform, "leftBehind");
+) => endingWindowsTrees(spawner, platform);
 
 const spawnerLayer = Layer.effect(
   ChildProcessSpawner.ChildProcessSpawner,

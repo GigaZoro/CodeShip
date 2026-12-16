@@ -11,10 +11,8 @@ import * as NodeUtil from "node:util";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
-import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -264,7 +262,8 @@ it.effect(
       assert.isTrue(child.kill());
       assert.isTrue(child.kill());
       yield* Effect.promise(() => host.reply("K"));
-      // The kills' shared stop: it settles only on the host's answer or its exit.
+      // The kills' shared stop settles on the host's exit, which follows its answer.
+      host.fake.emit("exit", 0, null);
       yield* windowsJobOf(child)!.stop!;
       assert.equal(host.stops(), 1);
       assert.equal(host.hostKill.mock.calls.length, 0);
@@ -277,17 +276,81 @@ it("ends an SDK command's host that does not answer a stop within its bound", as
     using host = sdkHost();
     const child = windowsJobSpawn("C:/cache/job-host.exe")("provider.exe", []);
     await host.reply(STARTED);
+    const errors: Array<Error> = [];
+    child.on("error", (error) => errors.push(error));
     const failure = nextError(child);
+    child.kill();
     child.kill();
     vi.advanceTimersByTime(WINDOWS_JOB_STOP_TIMEOUT_SECONDS * 1000 - 1);
     assert.equal(host.hostKill.mock.calls.length, 0);
     vi.advanceTimersByTime(1);
     assert.include((await failure).message, "did not stop the command within 30 s");
+    assert.equal(errors.length, 1);
     assert.equal(host.hostKill.mock.calls.length, 1);
     assert.equal(host.stops(), 1);
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("ends an SDK command's host that answers a stop with a failure", async () => {
+  using host = sdkHost();
+  const child = windowsJobSpawn("C:/cache/job-host.exe")("provider.exe", []);
+  await host.reply(STARTED);
+  const failure = nextError(child);
+  child.kill();
+  await host.reply(`K ${Buffer.from("Access is denied.").toString("base64")}`);
+  assert.include((await failure).message, "Could not stop Windows job: Access is denied.");
+  assert.equal(host.hostKill.mock.calls.length, 1);
+});
+
+it("reports once an SDK command's host that fails to start", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const fake = Object.assign(new NodeChildProcess.ChildProcess(), {
+      stdio: Array.from({ length: 5 }, () => new NodeStream.PassThrough()),
+    });
+    using _spawn = vi.spyOn(NodeChildProcess, "spawn").mockImplementationOnce(() => fake);
+    const child = windowsJobSpawn("C:/cache/job-host.exe")("provider.exe", []);
+    const errors: Array<Error> = [];
+    child.on("error", (error) => errors.push(error));
+    // Node reports a host it could not start with an error and a close, and no exit.
+    fake.emit(
+      "error",
+      Object.assign(new Error("spawn C:/cache/job-host.exe ENOENT"), { code: "ENOENT" }),
+    );
+    fake.emit("close", -4058, null);
+    vi.advanceTimersByTime(WINDOWS_JOB_START_TIMEOUT_SECONDS * 1000);
+    for (const stream of fake.stdio) stream?.destroy();
+    assert.equal(errors.length, 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.effect("stops at once an SDK command whose host did not start", () =>
+  Effect.gen(function* () {
+    const fake = Object.assign(new NodeChildProcess.ChildProcess(), {
+      stdio: Array.from({ length: 5 }, () => new NodeStream.PassThrough()),
+    });
+    using _spawn = vi.spyOn(NodeChildProcess, "spawn").mockImplementationOnce(() => fake);
+    const child = windowsJobSpawn("C:/cache/job-host.exe")("provider.exe", []);
+    yield* windowsJobOf(child)!.stop!;
+    for (const stream of fake.stdio) stream?.destroy();
+  }),
+);
+
+it("keeps an SDK command's argument with a NUL character out of its spawn error", () => {
+  const error = (() => {
+    try {
+      windowsJobSpawn("C:/cache/job-host.exe")("provider.exe", ["--token", `${SECRET}\0`]);
+    } catch (cause) {
+      return cause;
+    }
+  })();
+  assert.instanceOf(error, Error);
+  assert.include(String(error), "must be a string without null bytes");
+  assert.notInclude(NodeUtil.inspect(error, { depth: 10 }), SECRET);
 });
 
 it("ends an SDK command's host that does not report its child within its bound", async () => {
@@ -306,10 +369,21 @@ it("ends an SDK command's host that does not report its child within its bound",
   }
 });
 
-/** A job host behind a native spawner: its control bytes, its kills, and whether it answers K. */
-const nativeHost = Effect.fn("WindowsJobTest.nativeHost")(function* (answers: boolean) {
+/**
+ * A job host behind a native spawner, recording its control bytes and kills. `onStop` is what it
+ * does with a K. A kill ends it at once, or with `killEnds: false` only once the test calls `exit`.
+ */
+const nativeHost = Effect.fn("WindowsJobTest.nativeHost")(function* (options: {
+  readonly onStop: "exit" | "answer" | "ignore";
+  readonly killEnds?: boolean;
+  /** In place of the host's exit status, as when Effect's settles early for a failed input. */
+  readonly exitCode?: Effect.Effect<ChildProcessSpawner.ExitCode, PlatformError.PlatformError>;
+  readonly args?: ReadonlyArray<string>;
+}) {
   const replies = yield* Queue.unbounded<string>();
   const ended = yield* Deferred.make<void>();
+  const asked = yield* Deferred.make<void>();
+  const killed = yield* Deferred.make<void>();
   const control: Array<number> = [];
   let kills = 0;
   const spawner = ChildProcessSpawner.make((command) =>
@@ -321,21 +395,27 @@ const nativeHost = Effect.fn("WindowsJobTest.nativeHost")(function* (answers: bo
           Stream.runForEach((bytes) =>
             Effect.gen(function* () {
               control.push(...bytes);
-              if (!answers || !bytes.includes(75)) return;
+              if (!bytes.includes(75)) return;
+              yield* Deferred.succeed(asked, undefined);
+              if (options.onStop === "ignore") return;
               yield* Queue.offer(replies, "K");
-              yield* Deferred.succeed(ended, undefined);
+              if (options.onStop === "exit") yield* Deferred.succeed(ended, undefined);
             }),
           ),
           Effect.forkScoped,
         );
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.as(Deferred.await(ended), ChildProcessSpawner.ExitCode(1)),
+        exitCode:
+          options.exitCode ?? Effect.as(Deferred.await(ended), ChildProcessSpawner.ExitCode(1)),
         isRunning: Effect.map(Deferred.isDone(ended), (done) => !done),
+        // Effect's kill waits for the exit.
         kill: () =>
-          Effect.sync(() => {
+          Effect.suspend(() => {
             kills++;
-            Deferred.doneUnsafe(ended, Effect.void);
+            Deferred.doneUnsafe(killed, Effect.void);
+            if (options.killEnds !== false) Deferred.doneUnsafe(ended, Effect.void);
+            return Deferred.await(ended);
           }),
         stdin: Sink.drain,
         stdout: Stream.never,
@@ -355,39 +435,102 @@ const nativeHost = Effect.fn("WindowsJobTest.nativeHost")(function* (answers: bo
   );
   yield* Queue.offer(replies, STARTED);
   const handle = yield* owningWindowsJobs(spawner, "win32")
-    .spawn(ChildProcess.make("provider.exe"))
+    .spawn(ChildProcess.make("provider.exe", options.args ?? []))
     .pipe(Effect.provideService(WindowsJobHost, Effect.succeed("C:/cache/job-host.exe")));
-  return { handle, stops: () => control.filter((byte) => byte === 75).length, kills: () => kills };
+  return {
+    handle,
+    /** The host read a K. */
+    asked: Deferred.await(asked),
+    /** Something killed the host. */
+    killed: Deferred.await(killed),
+    ended: Deferred.await(ended),
+    exit: Deferred.succeed(ended, undefined),
+    stops: () => control.filter((byte) => byte === 75).length,
+    kills: () => kills,
+  };
 });
 
 it.effect("stops a native command's job in band once for concurrent kills", () =>
   Effect.gen(function* () {
-    const host = yield* nativeHost(true);
+    const host = yield* nativeHost({ onStop: "exit" });
     yield* Effect.all([host.handle.kill(), host.handle.kill()], { concurrency: "unbounded" });
     assert.equal(host.stops(), 1);
     assert.equal(host.kills(), 0);
   }).pipe(Effect.scoped),
 );
 
-it.effect("ends a native command's host that does not answer a stop within its bound", () =>
+it.effect("ends a native command's host once when concurrent kills outlast their bound", () =>
   Effect.gen(function* () {
-    const host = yield* nativeHost(false);
+    const host = yield* nativeHost({ onStop: "ignore", killEnds: false });
     const kills = yield* Effect.all(
-      [Effect.exit(host.handle.kill()), Effect.exit(host.handle.kill())],
+      [Effect.flip(host.handle.kill()), Effect.flip(host.handle.kill())],
       {
         concurrency: "unbounded",
       },
     ).pipe(Effect.forkChild);
+    yield* host.asked;
     yield* TestClock.adjust(`${WINDOWS_JOB_STOP_TIMEOUT_SECONDS - 1} seconds`);
     assert.equal(host.kills(), 0);
     yield* TestClock.adjust("1 second");
-    // The first kill to time out ends the host, which also ends a kill still waiting beside it.
-    const timedOut = (yield* Fiber.join(kills)).filter(
-      (exit) => Exit.isFailure(exit) && String(Cause.squash(exit.cause)).includes("within 30 s"),
-    );
-    assert.isAtLeast(timedOut.length, 1);
+    yield* host.killed;
+    yield* host.exit;
+    const errors = yield* Fiber.join(kills);
+    for (const error of errors)
+      assert.include(error.message, "did not stop the command within 30 s");
     assert.equal(host.stops(), 1);
     assert.equal(host.kills(), 1);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("keeps stopping a native command's job after the kill waiting on it is interrupted", () =>
+  Effect.gen(function* () {
+    const host = yield* nativeHost({ onStop: "ignore" });
+    const kill = yield* Effect.forkChild(host.handle.kill());
+    yield* host.asked;
+    yield* Fiber.interrupt(kill);
+    yield* TestClock.adjust(`${WINDOWS_JOB_STOP_TIMEOUT_SECONDS} seconds`);
+    yield* host.ended;
+    assert.equal(host.kills(), 1);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ends a native command's host whose exit status settled for a failed input", () =>
+  Effect.gen(function* () {
+    const host = yield* nativeHost({
+      onStop: "answer",
+      exitCode: Effect.fail(
+        PlatformError.systemError({
+          _tag: "Unknown",
+          module: "ChildProcess",
+          method: "fromWritable(stdin)",
+        }),
+      ),
+    });
+    yield* host.handle.kill();
+    assert.isFalse(yield* host.handle.isRunning);
+    assert.equal(host.kills(), 1);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("keeps a native command's arguments out of its host's errors", () =>
+  Effect.gen(function* () {
+    const host = yield* nativeHost({
+      onStop: "exit",
+      args: ["--token", SECRET],
+      // What Effect's spawner reports for a host ended by a signal: its whole command line.
+      exitCode: Effect.fail(
+        PlatformError.systemError({
+          _tag: "Unknown",
+          module: "ChildProcess",
+          method: "exitCode",
+          pathOrDescriptor: `C:/cache/job-host.exe owned job 3 provider.exe --token ${SECRET}`,
+          cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
+        }),
+      ),
+    });
+    const error = yield* Effect.flip(host.handle.exitCode);
+    assert.include(error.message, "provider.exe");
+    assert.notInclude(NodeUtil.inspect(error, { depth: 10 }), SECRET);
   }).pipe(Effect.scoped),
 );
 

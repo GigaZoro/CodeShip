@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- compiles a test native host on Windows.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeStreamConsumers from "node:stream/consumers";
+import * as NodeUtil from "node:util";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -70,6 +71,67 @@ const logsAt = (level: LogLevel.LogLevel) => {
 
 // Where a POSIX host holds no group, nothing may signal one once its leader exited.
 const unheldPosix = !isWindowsHost && !hostHoldsProcessGroups(process.env);
+
+/**
+ * A mock native job host built in `directory`. It reports a started child, records each K in
+ * stops.txt and any other operation, such as a stop helper, in helpers.txt. "exit" answers K and
+ * exits at the next reference change, "answers" keeps running after it, "silent" never answers.
+ */
+const mockJobHost = Effect.fn("WorkerProcessSpawnerTest.mockJobHost")(function* (
+  directory: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const sourcePath = path.join(directory, "Host.cs");
+  const exePath = path.join(directory, "Host.exe");
+  yield* fs.writeFileString(
+    sourcePath,
+    [
+      "using System;",
+      "using System.IO;",
+      "using System.Runtime.InteropServices;",
+      "using System.Text;",
+      "class Host {",
+      "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
+      "  struct Startup { public int cb; public IntPtr r1,d,t; public int x,y,xs,ys,xc,yc,fa,fl; public short sw,r2; public IntPtr rd,i,o,e; }",
+      '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern void GetStartupInfo(out Startup s);',
+      '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, byte[] b, int n, out int w, IntPtr ov);',
+      '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadFile(IntPtr h, byte[] b, int n, out int r, IntPtr ov);',
+      "  static void Send(IntPtr h, string text) { byte[] b = Encoding.ASCII.GetBytes(text); int w; WriteFile(h, b, b.Length, out w, IntPtr.Zero); }",
+      "  static int Main(string[] args) {",
+      "    string dir = Path.GetDirectoryName(typeof(Host).Assembly.Location);",
+      '    if (args[0] != "owned") { File.AppendAllText(Path.Combine(dir, "helpers.txt"), args[0] + "\\n"); return 0; }',
+      '    string mode = args.Length > 4 ? args[4] : "";',
+      "    Startup st; GetStartupInfo(out st);",
+      "    int fd = int.Parse(args[2]);",
+      "    int count = Marshal.ReadInt32(st.rd);",
+      "    IntPtr control = Marshal.ReadIntPtr(st.rd, 4 + count + fd * IntPtr.Size);",
+      "    IntPtr reply = Marshal.ReadIntPtr(st.rd, 4 + count + (fd + 1) * IntPtr.Size);",
+      '    Send(reply, "S 4242 134395200001234567\\n");',
+      "    byte[] b = new byte[1]; int r;",
+      "    while (ReadFile(control, b, 1, out r, IntPtr.Zero) && r == 1) {",
+      "      if (b[0] == (byte)'R' || b[0] == (byte)'U') {",
+      '        Send(reply, (char)b[0] + "\\n");',
+      '        if (mode == "exit") return 1;',
+      "        continue;",
+      "      }",
+      "      if (b[0] != (byte)'K') continue;",
+      '      File.AppendAllText(Path.Combine(dir, "stops.txt"), "K");',
+      '      if (mode != "silent") Send(reply, "K\\n");',
+      "    }",
+      "    return 125;",
+      "  }",
+      "}",
+    ].join("\n"),
+  );
+  const compiled = NodeChildProcess.spawnSync(
+    windowsFrameworkCompiler((yield* HostProcess.Environment).SystemRoot ?? "C:\\Windows"),
+    ["/nologo", "/optimize+", "/platform:x64", `/out:${exePath}`, sourcePath],
+    { encoding: "utf8", windowsHide: true },
+  );
+  assert.equal(compiled.status, 0, compiled.stderr || compiled.stdout);
+  return exePath;
+});
 
 describe("layerCommands", () => {
   class FirstConsumer extends Context.Service<
@@ -185,64 +247,52 @@ describe("WorkerProcessSpawner", () => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-job-stop-" });
-        const sourcePath = path.join(directory, "Host.cs");
-        const exePath = path.join(directory, "Host.exe");
-        // Mock native host: reports a started child, then answers each K on its control pipe and
-        // exits shortly after the first, so a second K would still be counted. Any other operation,
-        // such as a named stop helper, is recorded instead.
-        yield* fs.writeFileString(
-          sourcePath,
-          [
-            "using System;",
-            "using System.IO;",
-            "using System.Runtime.InteropServices;",
-            "using System.Text;",
-            "using System.Threading;",
-            "class Host {",
-            "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
-            "  struct Startup { public int cb; public IntPtr r1,d,t; public int x,y,xs,ys,xc,yc,fa,fl; public short sw,r2; public IntPtr rd,i,o,e; }",
-            '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern void GetStartupInfo(out Startup s);',
-            '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr h, byte[] b, int n, out int w, IntPtr ov);',
-            '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadFile(IntPtr h, byte[] b, int n, out int r, IntPtr ov);',
-            "  static void Send(IntPtr h, string text) { byte[] b = Encoding.ASCII.GetBytes(text); int w; WriteFile(h, b, b.Length, out w, IntPtr.Zero); }",
-            "  static int Main(string[] args) {",
-            "    string dir = Path.GetDirectoryName(typeof(Host).Assembly.Location);",
-            '    if (args[0] != "owned") { File.AppendAllText(Path.Combine(dir, "helpers.txt"), args[0] + "\\n"); return 0; }',
-            "    Startup st; GetStartupInfo(out st);",
-            "    int fd = int.Parse(args[2]);",
-            "    int count = Marshal.ReadInt32(st.rd);",
-            "    IntPtr control = Marshal.ReadIntPtr(st.rd, 4 + count + fd * IntPtr.Size);",
-            "    IntPtr reply = Marshal.ReadIntPtr(st.rd, 4 + count + (fd + 1) * IntPtr.Size);",
-            '    Send(reply, "S 4242 134395200001234567\\n");',
-            "    byte[] b = new byte[1]; int r;",
-            "    while (ReadFile(control, b, 1, out r, IntPtr.Zero) && r == 1) {",
-            "      if (b[0] != (byte)'K') continue;",
-            '      File.AppendAllText(Path.Combine(dir, "stops.txt"), "K");',
-            '      Send(reply, "K\\n");',
-            "      new Thread(() => { Thread.Sleep(500); Environment.Exit(1); }).Start();",
-            "    }",
-            "    return 125;",
-            "  }",
-            "}",
-          ].join("\n"),
-        );
-        const compiled = NodeChildProcess.spawnSync(
-          windowsFrameworkCompiler((yield* HostProcess.Environment).SystemRoot ?? "C:\\Windows"),
-          ["/nologo", "/optimize+", "/platform:x64", `/out:${exePath}`, sourcePath],
-          { encoding: "utf8", windowsHide: true },
-        );
-        assert.equal(compiled.status, 0, compiled.stderr || compiled.stdout);
-        const handle = yield* ChildProcess.make("provider.exe", [], {
+        const host = yield* mockJobHost(directory);
+        const handle = yield* ChildProcess.make("provider.exe", ["exit"], {
           ...quiet,
           cwd: directory,
-        }).pipe(Effect.provideService(WindowsJobHost, Effect.succeed(exePath)));
+        }).pipe(Effect.provideService(WindowsJobHost, Effect.succeed(host)));
 
-        yield* Effect.all([handle.kill(), handle.kill()], { concurrency: "unbounded" });
+        const first = yield* Effect.forkChild(handle.kill(), { startImmediately: true });
+        const second = yield* Effect.forkChild(handle.kill(), { startImmediately: true });
+        // The host exits once it reads this reference change, which reaches it after the K.
+        yield* Effect.asVoid(handle.unref);
+        yield* Fiber.join(first);
+        yield* Fiber.join(second);
 
         assert.equal(yield* fs.readFileString(path.join(directory, "stops.txt")), "K");
         assert.isFalse(yield* fs.exists(path.join(directory, "helpers.txt")));
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
   );
+
+  describe.runIf(isWindowsHost)("a Windows job host that does not exit when asked to stop", () => {
+    it.live.each(["answers", "silent"] as const)(
+      "is ended once, when its bound passes, for concurrent kills (%s)",
+      (mode) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-job-linger-" });
+          const host = yield* mockJobHost(directory);
+          yield* WorkerProcessSpawner.__testing.shortStops(200);
+          const handle = yield* ChildProcess.make("provider.exe", [mode], {
+            ...quiet,
+            cwd: directory,
+          }).pipe(Effect.provideService(WindowsJobHost, Effect.succeed(host)));
+
+          const errors = yield* Effect.all(
+            [Effect.flip(handle.kill()), Effect.flip(handle.kill())],
+            {
+              concurrency: "unbounded",
+            },
+          );
+
+          for (const error of errors) assert.include(error.message, "did not stop within 200 ms");
+          assert.isFalse(yield* handle.isRunning);
+          assert.equal(yield* fs.readFileString(path.join(directory, "stops.txt")), "K");
+        }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
+    );
+  });
 
   // Before libuv 1.53 a spawn on one thread inherits the stdio pipes of a spawn running on
   // another, which holds a short child's output open while a sibling outlives it.
@@ -446,6 +496,23 @@ describe("WorkerProcessSpawner", () => {
     assert.include(error.message, "tool.cmd");
   });
 
+  it.live.each([
+    { place: "an argument", command: (secret: string) => node(`// ${secret}\0`, quiet) },
+    {
+      place: "an environment variable",
+      command: (secret: string) => node("", { ...quiet, env: { TOKEN: `${secret}\0` } }),
+    },
+  ])("refuses $place with a NUL character without quoting its value", ({ command }) =>
+    Effect.gen(function* () {
+      const secret = "t3-secret-canary-4e0a";
+
+      const error = yield* Effect.flip(Effect.scoped(command(secret)));
+
+      assert.notInclude(NodeUtil.inspect(error, { depth: null }), secret);
+      assert.equal(error.reason._tag, "BadArgument");
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.live("kills a child that was unreferenced and whose scope closed", () =>
     Effect.gen(function* () {
       const scope = yield* Scope.make();
@@ -487,6 +554,18 @@ describe("WorkerProcessSpawner", () => {
       );
     });
 
+  // Checking the working folder is a start's only I/O before its launch. Answered at once, the start
+  // is in flight when test time moves, however slow the disk is.
+  const spawnerCheckingCwdAtOnce = WorkerProcessSpawner.layer.pipe(
+    Layer.provide(
+      Layer.effect(
+        FileSystem.FileSystem,
+        Effect.map(FileSystem.FileSystem, (fs) => ({ ...fs, access: () => Effect.void })),
+      ),
+    ),
+    Layer.provide(NodeServices.layer),
+  );
+
   it.live("a start whose host reports after a stall past the deadline is not timed out", () =>
     Effect.gen(function* () {
       const command = yield* commandOfHostReportingAfter(300);
@@ -520,7 +599,7 @@ describe("WorkerProcessSpawner", () => {
       if (Option.isSome(started)) yield* started.value.exitCode;
     }).pipe(
       Effect.scoped,
-      Effect.provide(Layer.merge(NodeServices.layer, layer)),
+      Effect.provide(Layer.merge(NodeServices.layer, spawnerCheckingCwdAtOnce)),
       Effect.provideService(HostProcess.Platform, "win32"),
     ),
   );

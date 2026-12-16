@@ -38,10 +38,12 @@ export const awaitDetachedSpawn = (spawn: () => NodeChildProcess.ChildProcess) =
     watchDetached(child, resume);
   });
 
-// The spawn lock keeps the long-lived child from inheriting a pipe a worker's spawn has open.
+// The spawn lock keeps the long-lived child from inheriting a pipe a worker's spawn has open. A caller
+// interrupted while it waited for the lock no longer wants the child.
 const spawnDetachedVerbatim: WindowsVerbatimSpawner = (command, args) =>
-  Effect.callback<void, Error>((resume) => {
-    void withWindowsSpawnLock(() =>
+  Effect.callback<void, Error>((resume, signal) => {
+    void withWindowsSpawnLock(() => {
+      if (signal.aborted) return;
       watchDetached(
         NodeChildProcess.spawn(command, args, {
           detached: true,
@@ -49,8 +51,8 @@ const spawnDetachedVerbatim: WindowsVerbatimSpawner = (command, args) =>
           windowsVerbatimArguments: true,
         }),
         resume,
-      ),
-    ).catch((error: unknown) => resume(Effect.fail(toError(error))));
+      );
+    }).catch((error: unknown) => resume(Effect.fail(toError(error))));
   });
 
 export const WindowsVerbatimSpawn = Context.Reference<WindowsVerbatimSpawner>(
