@@ -32,7 +32,7 @@ export const modeError = (cwd: string, detail: string, cause?: unknown) =>
     operation: "WorktreeRelease.trackedModes",
     command: "release-worktree",
     cwd,
-    detail: `Cannot preserve tracked POSIX metadata. ${detail} Inspect the checkout and retry release-worktree.`,
+    detail: `Cannot preserve tracked POSIX metadata. ${detail}`,
     ...(cause === undefined ? {} : { cause }),
   });
 
@@ -40,9 +40,10 @@ export const inspectTrackedModes = Effect.fn("WorktreeRelease.inspectTrackedMode
   cwd: string,
   tracked: string,
   captureModes: true | "all" = true,
+  serverUmask?: number,
 ) {
   const report = yield* Effect.tryPromise({
-    try: (signal) => inspectPosixMetadata(cwd, { tracked, captureModes }, signal),
+    try: (signal) => inspectPosixMetadata(cwd, { tracked, captureModes, serverUmask }, signal),
     catch: (cause) =>
       modeError(cwd, cause instanceof Error ? cause.message : "Inspection failed.", cause),
   });
@@ -96,6 +97,7 @@ export const reproduceTrackedModes = Effect.fn("WorktreeRelease.reproduceTracked
   index: string,
   checkout: (args: string[], stdin: string) => Effect.Effect<string, GitCommandError, R>,
   trial: boolean,
+  serverUmask?: number,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -109,7 +111,8 @@ export const reproduceTrackedModes = Effect.fn("WorktreeRelease.reproduceTracked
     files.map((file) => file.path + "\0").join(""),
   );
   yield* Effect.tryPromise({
-    try: (signal) => inspectPosixMetadata(stage, { modeFiles: files, destination }, signal),
+    try: (signal) =>
+      inspectPosixMetadata(stage, { modeFiles: files, destination, serverUmask }, signal),
     catch: (cause) =>
       modeError(cwd, cause instanceof Error ? cause.message : "Restoration failed.", cause),
   });

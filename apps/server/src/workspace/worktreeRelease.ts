@@ -305,6 +305,12 @@ type RestoreThread = Pick<
   "id" | "lineage" | "projectId" | "worktreePath" | "branch"
 >;
 
+const umaskHold = ({ posixUmask }: ReleaseRequest) => {
+  if (posixUmask === undefined || (!windowsSetupHost && posixUmask === process.umask()))
+    return null;
+  return `Server umask changed. This release requires umask ${posixUmask.toString(8).padStart(4, "0")}. Check the server's permissions before retrying.`;
+};
+
 export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(function* <E, E2>(
   canonical: string,
   thread: RestoreThread,
@@ -352,10 +358,21 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
     return yield* new WorktreeReleaseReceiptError({ receipt: canonical });
   }
   const stage = row.releaseStage;
-  const result = { request, contents, stage, workspace: row };
+  const owned = Effect.gen(function* () {
+    const hold = umaskHold(request);
+    // Git can recreate a released checkout in an existing empty directory.
+    if (hold && (!checkoutExists || stage === "released" || stage === "restoring"))
+      return yield* new GitCommandError({
+        operation: "WorktreeRelease.readReceipt",
+        command: "restore",
+        cwd: canonical,
+        detail: hold,
+      });
+    return { request, contents, stage, workspace: row };
+  });
   if (request.branch === thread.branch) {
     if (!request.family) {
-      if (request.threadId === thread.id) return result;
+      if (request.threadId === thread.id) return yield* owned;
     } else {
       // Forks copy the source checkout. Roots, paths or branches alone can also belong to strangers.
       const members = new Map(request.family.map((member) => [member.threadId, member]));
@@ -363,7 +380,7 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
       let current: RestoreThread | null = thread;
       while (current && !seen.has(current.id) && current.projectId === thread.projectId) {
         const member = members.get(current.id);
-        if (member?.projectId === thread.projectId) return result;
+        if (member?.projectId === thread.projectId) return yield* owned;
         const { parentThreadId, relationshipToParent, rootThreadId }: RestoreThread["lineage"] =
           current.lineage;
         if (
@@ -380,7 +397,7 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
           parentMember?.projectId === thread.projectId &&
           parentMember.lineage.rootThreadId === rootThreadId
         )
-          return result;
+          return yield* owned;
         seen.add(current.id);
         current = yield* getParent(parentThreadId);
         if (current?.id !== parentThreadId) break;
@@ -474,26 +491,43 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
 const trackedIndex = (cwd: string) =>
   readGit(cwd, ["ls-files", "-v", "--stage", "-z"], { maxOutputBytes: 64 * 1024 * 1024 });
 
-const reproduceModes = (cwd: string, files: TrackedFiles, index: string, trial: boolean) =>
-  reproduceTrackedModes(cwd, files, index, (args, stdin) => readGit(cwd, args, { stdin }), trial);
+const reproduceModes = (
+  cwd: string,
+  files: TrackedFiles,
+  index: string,
+  trial: boolean,
+  serverUmask?: number,
+) =>
+  reproduceTrackedModes(
+    cwd,
+    files,
+    index,
+    (args, stdin) => readGit(cwd, args, { stdin }),
+    trial,
+    serverUmask,
+  );
 
 const captureModes = Effect.fn("WorktreeRelease.captureModes")(function* (request: ReleaseRequest) {
   if (windowsSetupHost) return request;
   const cwd = request.worktreePath;
   const index = yield* trackedIndex(cwd);
-  const files = yield* inspectTrackedModes(cwd, index);
+  const files = yield* inspectTrackedModes(cwd, index, true, request.posixUmask);
   if (!files.length) return request;
   if (!(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args))))
     return yield* modeError(cwd, familyHookUnavailable);
   const registration = yield* registeredReleaseCheckout(request, cwd);
   if (typeof registration === "string") return yield* modeError(cwd, registration);
-  yield* readGit(cwd, ["diff-index", "--cached", "--quiet", request.head, "--"]);
+  yield* readGit(cwd, ["diff-index", "--cached", "--quiet", request.head, "--"]).pipe(
+    Effect.mapError((cause) =>
+      modeError(cwd, "Cannot verify the index against HEAD. Check for staged changes.", cause),
+    ),
+  );
   if (index.split("\0").some((row) => row.endsWith("\t" + T3_PROJECT_FILE_NAME))) {
     const config = yield* readGit(cwd, ["show", request.head + ":" + T3_PROJECT_FILE_NAME]);
     if (parseT3ProjectFile(config)?.worktreeSparsePatternsPath !== undefined)
       return yield* modeError(cwd, "Sparse checkout cannot guarantee the saved permissions.");
   }
-  yield* reproduceModes(cwd, files, index, true);
+  yield* reproduceModes(cwd, files, index, true, request.posixUmask);
   const captured = {
     ...request,
     directoryIdentity: yield* checkoutDirectoryIdentity(cwd),
@@ -517,6 +551,8 @@ const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
   ) {
     const saved = request.trackedModesV1;
     const cwd = request.worktreePath;
+    const hold = umaskHold(request);
+    if (hold) return hold;
     if (!saved) return yield* trackedPosixMetadataHold(cwd, index);
     if (
       windowsSetupHost ||
@@ -1553,6 +1589,7 @@ const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(funct
 
 export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function* (input: {
   stateDir: string;
+  serverUmask?: number;
   dbPath?: string;
   threadId: string;
   runId: string;
@@ -1623,6 +1660,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     ...(input.alsoDurable?.length ? { alsoDurable: input.alsoDurable } : {}),
     head: (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim(),
     identity,
+    ...(windowsSetupHost ? {} : { posixUmask: input.serverUmask ?? process.umask() }),
     ...((yield* HostProcess.isWindows)
       ? { directoryIdentity: yield* checkoutDirectoryIdentity(cwd) }
       : {}),
@@ -1699,7 +1737,13 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     ...(savedSetupCaches ? { savedSetupCaches } : {}),
     ...(extras?.records === "" ? { requiresSetupProof: true as const } : {}),
   };
-  const approved = yield* captureModes(savedRequest);
+  const approved = yield* captureModes(savedRequest).pipe(
+    Effect.mapError((error) =>
+      error._tag === "GitCommandError" && error.operation === "WorktreeRelease.trackedModes"
+        ? error
+        : modeError(cwd, "Cannot verify the checkout or restore a trial copy.", error),
+    ),
+  );
   const body = yield* encodeRequest(approved);
   const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
   const dbPath = input.dbPath ?? path.join(input.stateDir, STATE_DB_FILENAME);
@@ -1850,6 +1894,8 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
   const { admin } = registration;
   const restore = options.restore;
   const modes = restore?.trackedModesV1;
+  const maskHold = restore && umaskHold(restore);
+  if (maskHold) return yield* refuse(maskHold);
   if (
     restore &&
     (!modes ||
@@ -2230,6 +2276,8 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const cwd = request.worktreePath;
+  const maskHold = umaskHold(request);
+  if (maskHold) return maskHold;
   if (
     (request.family || request.trackedModesV1) &&
     !(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args)))

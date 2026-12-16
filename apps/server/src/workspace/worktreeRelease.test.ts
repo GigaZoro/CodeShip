@@ -186,6 +186,56 @@ it.effect("tests case folding only with names whose case change converts back", 
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+it.live.skipIf(isWindowsHost)("holds a released checkout after the server umask changes", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const store = yield* WorktreeOwnershipStore;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-released-mask-" }),
+    );
+    const checkout = path.join(root, "checkout");
+    const request = {
+      threadId: receiptOwner,
+      runId: RunId.make("finished"),
+      branch: "feature",
+      worktreePath: checkout,
+      identity: "original",
+      head: "1".repeat(40),
+      durableRef: "refs/heads/main",
+      posixUmask: process.umask() ^ 0o020,
+    };
+    yield* store.queueRelease({ request });
+    yield* store.setReleaseStage({
+      worktreePath: checkout,
+      state: "released",
+      releaseStage: "released",
+    });
+    const thread = {
+      id: receiptOwner,
+      projectId: receiptProject,
+      branch: request.branch,
+      lineage: receiptLineage,
+      worktreePath: checkout,
+    };
+    for (const exists of [false, true]) {
+      if (exists) yield* fs.makeDirectory(checkout);
+      const error = yield* Effect.flip(
+        releasedWorktree(
+          checkout,
+          thread,
+          () => Effect.die("unexpected lineage lookup"),
+          exists,
+          () => Effect.die("unexpected replacement"),
+        ),
+      );
+      expect(error.message).toContain("umask changed");
+      expect(yield* fs.exists(checkout)).toBe(exists);
+    }
+    expect(yield* fs.readDirectory(checkout)).toEqual([]);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
 it.live("holds a damaged release record in SQLite and accepts a valid setup record", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

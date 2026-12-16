@@ -625,6 +625,7 @@ describe("automatic updates in the server runtime file", () => {
       assert.deepInclude(
         Option.getOrThrow(yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath)),
         {
+          ...((yield* HostProcess.isWindows) ? {} : { umask: process.umask() }),
           serverCommitSha: "a".repeat(40),
           buildDirty: false,
           gitVersion: "v2026.1214.1",
@@ -632,6 +633,7 @@ describe("automatic updates in the server runtime file", () => {
       );
 
       const {
+        umask: _mask,
         serverCommitSha: _commit,
         buildDirty: _dirty,
         gitVersion: _version,
@@ -642,6 +644,7 @@ describe("automatic updates in the server runtime file", () => {
         yield* ServerRuntimeState.readPersistedServerRuntimeState(statePath),
       );
       assert.notProperty(olderRead, "serverCommitSha");
+      assert.notProperty(olderRead, "umask");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

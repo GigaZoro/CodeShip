@@ -22,6 +22,8 @@ import * as ProcessRunner from "./processRunner.ts";
 export const PersistedServerRuntimeState = Schema.Struct({
   version: Schema.Literal(1),
   pid: Schema.Int,
+  // The release CLI may run in a login shell with a different mask from the checkout worker.
+  umask: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0o777 }))),
   ownerId: Schema.optional(Schema.String),
   host: Schema.optional(Schema.String),
   privateNetworkOnly: Schema.optional(Schema.Boolean),
@@ -96,6 +98,7 @@ export const makePersistedServerRuntimeState = Effect.fn(
   const state: PersistedServerRuntimeState = {
     version: 1,
     pid: process.pid,
+    ...((yield* HostProcess.isWindows) ? {} : { umask: process.umask() }),
     ...(input.config.host ? { host: input.config.host } : {}),
     ...(input.config.privateNetworkOnly ? { privateNetworkOnly: true } : {}),
     port: input.port,

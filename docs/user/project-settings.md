@@ -797,7 +797,9 @@ For a local no-change handoff, use the primary checkout's branch, such as `refs/
 If earlier commits are preserved elsewhere, repeat `--also-durable-ref <full-ref>` for each
 additional local branch, remote-tracking branch or archive ref that covers them.
 
-On Linux and macOS, the release command checks tracked file permissions before queueing.
+On Linux and macOS, the release command checks tracked file permissions against the
+running server's umask before queueing. With the server offline, the command records the
+shell's umask. If the server's umask changes, CodeShip pauses removal and recovery.
 If a regular file has stricter permissions than Git would create, CodeShip saves its mode
 in the release receipt and tests a fresh copy. The server checks again before removal.
 On a follow-up, CodeShip restores those permissions only for the same path and Git blob.

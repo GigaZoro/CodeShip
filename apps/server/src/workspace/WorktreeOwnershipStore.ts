@@ -79,6 +79,7 @@ const releaseData = Schema.Struct({
   head: Schema.String.check(Schema.isPattern(gitObjectIdPattern)),
   identity: Schema.String,
   directoryIdentity: Schema.optional(Schema.String),
+  posixUmask: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0o777 }))),
   trackedModesV1: Schema.optional(
     Schema.Struct({
       common: Schema.NonEmptyString,
@@ -117,7 +118,9 @@ export const ReleaseRequest = releaseData.check(
   Schema.makeFilter(
     (request) =>
       !request.trackedModesV1 ||
-      (!!request.directoryIdentity && request.trackedModesV1.binding === modeBinding(request)) ||
+      (!!request.directoryIdentity &&
+        request.posixUmask !== undefined &&
+        request.trackedModesV1.binding === modeBinding(request)) ||
       "Tracked permissions do not belong to this release.",
   ),
 );

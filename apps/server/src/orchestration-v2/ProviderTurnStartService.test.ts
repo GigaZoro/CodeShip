@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The release CLI reads its thread bindings from SQLite.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeUtil from "node:util";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -78,6 +79,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { Command } from "effect/cli";
 
 import { threadCommand } from "../cli/thread.ts";
+import { publishServer } from "../cli/service.testkit.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
@@ -2721,7 +2723,7 @@ effectIt.live.each([
           id + "-finished",
         );
       }
-      const queueRelease = Command.runWith(threadCommand, { version: "0.0.0" })([
+      const releaseArgs = [
         "release-worktree",
         thread.id,
         "--run",
@@ -2732,7 +2734,8 @@ effectIt.live.each([
         archive,
         "--base-dir",
         baseDir,
-      ]).pipe(
+      ];
+      const queueRelease = Command.runWith(threadCommand, { version: "0.0.0" })(releaseArgs).pipe(
         Effect.provide(
           Layer.merge(NetService.layer, ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
         ),
@@ -2768,19 +2771,44 @@ effectIt.live.each([
       const ordinary = yield* permissions("README");
       const executable = modes ? yield* permissions("run") : undefined;
       if (modes) {
+        yield* publishServer(fs, baseDir);
         yield* fs.chmod(path.join(worktreePath, "README"), 0o666);
         const hold = yield* Effect.flip(queueRelease);
         expect(hold.message).toMatch(/nonstandard permissions.*README/);
+        expect(hold.message).toContain(`umask ${process.umask().toString(8).padStart(4, "0")}`);
         expect(yield* getWorkspaceInDatabase(dbPath, worktreePath)).toBeNull();
         expect(yield* permissions("README")).toBe(0o666);
         yield* fs.chmod(path.join(worktreePath, "README"), 0o644);
         yield* fs.chmod(path.join(worktreePath, "tools/run"), 0o755);
-      }
-      yield* queueRelease;
+        // Change only the CLI child's umask. The test process owns the sweep and the follow-up.
+        const shellMask = process.umask() === 0o002 ? "0022" : "0002";
+        yield* Effect.promise((signal) =>
+          NodeUtil.promisify(NodeChildProcess.execFile)(
+            "/bin/sh",
+            [
+              "-c",
+              'umask "$1" && shift && exec "$@"',
+              "release",
+              shellMask,
+              process.execPath,
+              path.join(import.meta.dirname, "../bin.ts"),
+              "thread",
+              ...releaseArgs,
+            ],
+            { signal },
+          ),
+        );
+      } else yield* queueRelease;
       const queuedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
       expect(queuedRow?.releaseStage).toBe("queued");
       const request = yield* decodeReleaseRequest(queuedRow!.requestJson!);
       expect(request.branch).toBe(branch);
+      if (modes) {
+        expect(request.posixUmask).toBe(process.umask());
+        const afterRestart = { ...request, posixUmask: process.umask() ^ 0o020 };
+        expect(yield* releaseHold(afterRestart, workspaceRoot)).toContain("umask changed");
+        expect(yield* permissions("README")).toBe(0o644);
+      }
       if (singleton) expect(request.family).toBeUndefined();
       else expect(request.family).toHaveLength(2);
       expect(yield* releaseHold(request, workspaceRoot)).toBeNull();

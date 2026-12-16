@@ -157,6 +157,7 @@ def inspect_tracked(root, root_st):
     global current_path
     mask = os.umask(0)
     os.umask(mask)
+    mask = spec.get("serverUmask", mask)
     current_path = b".git"
     git_st = os.stat(".git", dir_fd=root, follow_symlinks=False)
     if stat.S_ISLNK(git_st.st_mode):
@@ -332,7 +333,10 @@ def restore_modes(root, destination):
     data = sys.stdin.buffer.read(limit + 1)
     require(len(data) <= limit, "permission record exceeds inspection limit")
     files = json.loads(data)
-    mask = os.umask(0)
+    # Git staged the trial files under the CLI's mask. Only this private copy runs
+    # under the server's mask, the same one used when restoring a released checkout.
+    stage_mask = os.umask(0)
+    mask = spec.get("serverUmask", stage_mask)
     os.umask(mask)
     with opened(destination, None, True) as (target, ts):
         require(ts.st_dev == root_st.st_dev and not os.path.samestat(ts, root_st))
@@ -344,7 +348,8 @@ def restore_modes(root, destination):
             parts = current_path.split(b"/")
             require(len(parts) <= 128 and all(p and p not in (b".", b"..") and p.lower() != b".git" for p in parts))
             mode = item["mode"]
-            expected = (0o777 if mode & 0o100 else 0o666) & ~mask
+            base = 0o777 if mode & 0o100 else 0o666
+            expected = base & ~mask
             require(mode & ~expected == 0 and (mode ^ expected) & 0o700 == 0, "nonstandard permissions")
             require(item["uid"] == os.geteuid() and item["gid"] == ts.st_gid, "unexpected owner or group")
             with contextlib.ExitStack() as stack:
@@ -362,7 +367,7 @@ def restore_modes(root, destination):
                 name = parts[-1]
                 oid = item["blob"].encode("ascii")
                 with opened(name, src, False) as (fd, st):
-                    require(st.st_nlink == 1 and st.st_gid == item["gid"] and stat.S_IMODE(st.st_mode) == expected)
+                    require(st.st_nlink == 1 and st.st_gid == item["gid"] and stat.S_IMODE(st.st_mode) == base & ~stage_mask)
                     verify_blob(fd, st, oid)
                     copy_file(fd, st, dst, name, stable_metadata(fd, st), mode)
                 with opened(name, dst, False) as (fd, st):
@@ -455,6 +460,8 @@ async function trackedInspectionError(cause: unknown): Promise<Error> {
       typeof cause.code === "string" &&
       /^[A-Z][A-Z0-9_]{1,48}$/.test(cause.code)
     ) {
+      if (cause.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+        return new Error("The tracked metadata report exceeds the inspection limit.");
       if (cause.code === "ENOENT") {
         const available = await NodeFSP.access(inspectorPath).then(
           () => true,
@@ -482,8 +489,14 @@ export async function inspectPosixMetadata(
         provenance?: ReadonlyMap<string, string | undefined>;
       }
     | { marker: "setup-running" | "setup-done" }
-    | { tracked: string; allowFlagged?: boolean; symlinks?: boolean; captureModes?: true | "all" }
-    | { modeFiles: readonly object[]; destination: string },
+    | {
+        tracked: string;
+        allowFlagged?: boolean;
+        symlinks?: boolean;
+        captureModes?: true | "all";
+        serverUmask?: number | undefined;
+      }
+    | { modeFiles: readonly object[]; destination: string; serverUmask?: number | undefined },
   signal: AbortSignal,
   legacyDevice?: string,
 ): Promise<string | undefined> {
@@ -500,11 +513,16 @@ export async function inspectPosixMetadata(
             ? {
                 tracked: true,
                 captureModes: selection.captureModes,
+                serverUmask: selection.serverUmask,
                 ...(selection.allowFlagged ? { allowFlagged: true } : {}),
                 ...(selection.symlinks === undefined ? {} : { symlinks: selection.symlinks }),
               }
             : "modeFiles" in selection
-              ? { modeFiles: true, destination: selection.destination }
+              ? {
+                  modeFiles: true,
+                  destination: selection.destination,
+                  serverUmask: selection.serverUmask,
+                }
               : "files" in selection
                 ? { files: true, copyTo: selection.copyTo }
                 : { ...selection, legacyDevice },

@@ -1139,6 +1139,18 @@ const threadShowCommand = Command.make("show", {
   ),
 );
 
+const releaseUmask = Effect.fn("cli.thread.releaseUmask")(function* (path: string) {
+  if (yield* HostProcess.isWindows) return undefined;
+  const runtime = yield* readLiveServerRuntimeState(path);
+  if (Option.isSome(runtime) && runtime.value.umask !== undefined) return runtime.value.umask;
+  const fs = yield* FileSystem.FileSystem;
+  if (Option.isNone(runtime) && !(yield* fs.exists(path))) return process.umask();
+  return yield* new ThreadUsageError({
+    detail:
+      "Cannot confirm the server's umask. Start an up-to-date server before releasing this checkout.",
+  });
+});
+
 const releaseWorktreeCommand = Command.make("release-worktree", {
   ...projectLocationFlags,
   thread: threadArgument,
@@ -1159,8 +1171,12 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel);
+      const serverUmask = yield* releaseUmask(config.serverRuntimeStatePath).pipe(
+        reportThreadErrors,
+      );
       const request = yield* queueWorktreeRelease({
         stateDir: config.stateDir,
+        ...(serverUmask === undefined ? {} : { serverUmask }),
         dbPath: config.dbPath,
         threadId: flags.thread,
         runId: flags.run,
@@ -1170,12 +1186,15 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
         saveIgnored: flags.saveIgnored,
       }).pipe(
         Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))),
-        Effect.catchIf(
-          (error) =>
-            error._tag === "GitCommandError" && error.operation === "WorktreeRelease.trackedModes",
-          (error) => Effect.fail(new ThreadUsageError({ detail: error.message })),
-        ),
         Effect.catchTags({
+          GitCommandError: (error) =>
+            Effect.fail(
+              error.operation === "WorktreeRelease.trackedModes"
+                ? new ThreadUsageError({
+                    detail: `${error.detail} (umask ${serverUmask?.toString(8).padStart(4, "0")}). Inspect the checkout and retry release-worktree.`,
+                  })
+                : error,
+            ),
           WorktreeBackupError: (error) =>
             Effect.fail(new ThreadUsageError({ detail: error.message })),
         }),
