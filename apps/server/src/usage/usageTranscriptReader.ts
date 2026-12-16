@@ -206,6 +206,28 @@ export async function statTranscriptFiles(
   return { files: found.filter((file) => file !== undefined), failures };
 }
 
+/**
+ * Whether two paths open one file now. Ids are read as bigints, since NTFS file ids pass a
+ * double's exact range, and a volume that reports no file id (0) proves nothing. `listed` is
+ * statted only once `other` has an id, and never past the answer: a stat still running on it
+ * would turn the scan's read of it away as pending.
+ */
+export async function sameFile(other: string, listed: string): Promise<boolean> {
+  const otherId = await fileIdentity(other);
+  return otherId !== undefined && otherId === (await fileIdentity(listed));
+}
+
+async function fileIdentity(path: string): Promise<string | undefined> {
+  try {
+    const stats = await callUnlessPending(path, () => NodeFSP.stat(path, { bigint: true }));
+    return stats.isFile() && stats.ino !== 0n ? `${stats.dev}:${stats.ino}` : undefined;
+  } catch {
+    // A path gone or unreadable proves nothing, so the paths stay apart; a failure that matters
+    // shows when the scan reads the listed path.
+    return undefined;
+  }
+}
+
 export async function readDirectoryVolumeId(path: string): Promise<string> {
   try {
     const stats = await NodeFSP.stat(path);

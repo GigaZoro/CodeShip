@@ -18,6 +18,7 @@ import {
   physicalSourceIdOf,
   readPhysicalSourceId,
   readTranscriptRecords,
+  sameFile,
   transcriptLineGate,
 } from "./usageTranscriptReader.ts";
 
@@ -608,6 +609,63 @@ describe("readTranscriptRecords resume", () => {
     assert.strictEqual(result.records[0]?.model, "gpt-5.2-codex");
     assert.strictEqual(result.records[0]?.sessionId, "codex-session-1");
     assert.strictEqual(result.position.resumeOffset, Buffer.byteLength(content));
+  });
+});
+
+describe("sameFile", () => {
+  async function linkedPair() {
+    const file = NodePath.join(dir, "session.jsonl");
+    const link = NodePath.join(dir, "linked.jsonl");
+    await NodeFSP.writeFile(file, claudeLine(1, 7));
+    await NodeFSP.link(file, link);
+    return { file, link };
+  }
+
+  it("proves two paths that open one file", async () => {
+    const { file, link } = await linkedPair();
+    assert.isTrue(await sameFile(file, link));
+  });
+
+  it("keeps apart two files with the same contents", async () => {
+    const left = NodePath.join(dir, "left.jsonl");
+    const right = NodePath.join(dir, "right.jsonl");
+    await NodeFSP.writeFile(left, claudeLine(1, 7));
+    await NodeFSP.writeFile(right, claudeLine(1, 7));
+    assert.isFalse(await sameFile(left, right));
+  });
+
+  it("keeps apart a path that is gone", async () => {
+    const { file } = await linkedPair();
+    assert.isFalse(await sameFile(NodePath.join(dir, "gone.jsonl"), file));
+  });
+
+  it("leaves no call running on the listed path once it answers", async () => {
+    const { file } = await linkedPair();
+    const actual = await vi.importActual<typeof NodeFSP>("node:fs/promises");
+    const release = Promise.withResolvers<void>();
+    let answering = true;
+    using _stat = vi.spyOn(NodeFSP, "stat").mockImplementation(async (...args) => {
+      if (answering && args[0] === file) await release.promise;
+      return actual.stat(...args);
+    });
+    const same = await sameFile(NodePath.join(dir, "gone.jsonl"), file);
+    answering = false;
+    const read = await readTranscriptRecords(file, TEST_FORMATS.claude).then(
+      (result) => result.records.length,
+      (cause: unknown) => cause,
+    );
+    release.resolve();
+    assert.deepStrictEqual({ same, read }, { same: false, read: 1 });
+  });
+
+  it("proves nothing on a volume that reports no file ids", async () => {
+    const { file, link } = await linkedPair();
+    const actual = await vi.importActual<typeof NodeFSP>("node:fs/promises");
+    using _stat = vi.spyOn(NodeFSP, "stat").mockImplementation(async (...args) => {
+      const stats = await actual.stat(...args);
+      return Object.defineProperty(stats, "ino", { value: 0n });
+    });
+    assert.isFalse(await sameFile(file, link));
   });
 });
 

@@ -81,6 +81,7 @@ import {
   readDirectoryVolumeId,
   readPhysicalSourceId,
   readTranscriptRecords,
+  sameFile,
   STAT_CONCURRENCY,
   statTranscriptFiles,
   type TranscriptPathFailure,
@@ -1783,9 +1784,56 @@ export const make = Effect.gen(function* () {
     }
   };
 
+  /**
+   * A volume that ignores case lists a transcript renamed only in case under its new spelling
+   * alone, so the row cached under the old one would count again as a deleted transcript. The
+   * row moves to the listed spelling only when both spellings open one file now, and the old
+   * path keeps an eviction, so saved copies of its row stay gone after a restart.
+   */
+  const foldCaseAliases = Effect.fn("UsageService.foldCaseAliases")(function* (
+    provider: UsageProviderKind,
+    dir: string,
+    listed: Listing["files"],
+    retentionCutoffMs: number,
+    onProgress: () => void,
+  ) {
+    const listedPaths = new Set(listed.map((file) => file.path));
+    const listedByCase = new Map(listed.map((file) => [file.path.toLowerCase(), file.path]));
+    const aliases: Array<readonly [alias: string, listedPath: string]> = [];
+    for (const [filePath, entry] of fileCache) {
+      if (entry.provider !== provider || listedPaths.has(filePath)) continue;
+      const listedPath = listedByCase.get(filePath.toLowerCase());
+      if (listedPath !== undefined && isWithinDirectory(filePath, dir)) {
+        aliases.push([filePath, listedPath]);
+      }
+    }
+    if (aliases.length === 0) return;
+    const proven = yield* Effect.forEach(
+      aliases,
+      (pair) =>
+        Effect.promise(() => sameFile(...pair)).pipe(
+          Effect.map((same) => {
+            onProgress();
+            return same ? [pair] : [];
+          }),
+        ),
+      { concurrency: STAT_CONCURRENCY },
+    );
+    const nowMs = yield* Clock.currentTimeMillis;
+    for (const [alias, listedPath] of proven.flat()) {
+      // Read again: another scan may have replaced or dropped the row while the stats ran.
+      const entry = fileCache.get(alias);
+      if (entry?.provider !== provider) continue;
+      mergeIntoMemory(new Map([[listedPath, entry]]), new Map(), false);
+      evictFile(alias, markMissing(entry, nowMs), retentionCutoffMs);
+      generation += 1;
+    }
+  });
+
   const scanTranscriptDir = Effect.fn("UsageService.scanTranscriptDir")(function* (
     source: TranscriptSource,
     windowStartMs: number,
+    retentionCutoffMs: number,
     scanListings: Map<string, Listing>,
     onProgress: () => void,
   ) {
@@ -1817,6 +1865,7 @@ export const make = Effect.gen(function* () {
     const listing =
       scanListings.get(key) ?? (yield* transcriptListing(key, dir, fileName, onProgress));
     scanListings.set(key, listing);
+    yield* foldCaseAliases(provider, dir, listing.files, retentionCutoffMs, onProgress);
     const listedAtMs = yield* Clock.currentTimeMillis;
     recordPresent(provider, listing.files, listedAtMs);
     // A listing that could not read every path cannot tell which files are gone.
@@ -2064,7 +2113,7 @@ export const make = Effect.gen(function* () {
     }
     const scanListings = new Map<string, Listing>();
     const transcripts = yield* Effect.forEach(dirs, (dir) =>
-      scanTranscriptDir(dir, windowStartMs, scanListings, onProgress),
+      scanTranscriptDir(dir, windowStartMs, retentionCutoffMs, scanListings, onProgress),
     );
     const latestRetention = yield* settingsService.getSettings.pipe(Effect.option);
     if (Option.isSome(latestRetention)) {
@@ -2130,7 +2179,7 @@ export const make = Effect.gen(function* () {
             Effect.provideContext(readerContext),
             Effect.flatMap(({ dirs, pending }) =>
               Effect.forEach(dirs, (dir) =>
-                scanTranscriptDir(dir, windowStartMs, scanListings, onProgress),
+                scanTranscriptDir(dir, windowStartMs, retentionCutoffMs, scanListings, onProgress),
               ).pipe(Effect.map((scanned) => [...scanned, ...pending])),
             ),
           );
@@ -2711,7 +2760,7 @@ export const make = Effect.gen(function* () {
     const windowStartMs = earliestSinceMs - MTIME_SLACK_MS;
     const listings = new Map<string, Listing>();
     const scannedDirs = yield* Effect.forEach([...transcriptDirs.values()], (source) =>
-      scanTranscriptDir(source, windowStartMs, listings, () => {}),
+      scanTranscriptDir(source, windowStartMs, retainedSince, listings, () => {}),
     );
     const summary = yield* aggregateSummary(
       {

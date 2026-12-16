@@ -126,6 +126,40 @@ function claudeCopy(usage: Readonly<Record<string, number>>): string {
   })}\n`;
 }
 
+/** A Claude line with neither a message nor a request id, so no copy of it can be told apart. */
+function unkeyedClaudeLine(outputTokens: number): string {
+  return `${JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-08-01T10:00:00Z",
+    sessionId: "session-1",
+    message: { model: "claude-fable-5", usage: { input_tokens: 10, output_tokens: outputTokens } },
+  })}\n`;
+}
+
+/**
+ * Makes `stat` find the names in `dir` as a volume that does or does not fold case would, since
+ * the temp volume folds case on macOS and Windows and not on Linux. Listings stay real.
+ */
+const statNamesAs = Effect.fnUntraced(function* (dir: string, foldsCase: boolean) {
+  const actual = yield* Effect.promise(() => vi.importActual<typeof NodeFSP>("node:fs/promises"));
+  const stat = vi.spyOn(NodeFSP, "stat").mockImplementation(async (...args) => {
+    const [target, options] = args;
+    if (typeof target !== "string" || NodePath.dirname(target) !== dir) return actual.stat(...args);
+    const names = await actual.readdir(dir);
+    const name = NodePath.basename(target);
+    const found = names.includes(name)
+      ? name
+      : foldsCase
+        ? names.find((other) => other.toLowerCase() === name.toLowerCase())
+        : undefined;
+    if (found === undefined) {
+      throw Object.assign(new Error(`ENOENT: no such file, stat '${target}'`), { code: "ENOENT" });
+    }
+    return actual.stat(NodePath.join(dir, found), options);
+  });
+  yield* Effect.addFinalizer(() => Effect.sync(() => stat.mockRestore()));
+});
+
 // A subagent message: its stream-start copy, then its final copy.
 const PARTIAL_USAGE = {
   input_tokens: 2,
@@ -7426,6 +7460,90 @@ describe("UsageService", () => {
           }),
         ),
       );
+    }),
+  );
+
+  it.effect("counts a transcript renamed only in case once, through restarts", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const original = NodePath.join(dir, "Session.jsonl");
+      yield* statNamesAs(dir, true);
+      yield* Effect.promise(() => NodeFSP.writeFile(original, unkeyedClaudeLine(7)));
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 7);
+        yield* service.awaitPersisted;
+        yield* Effect.promise(() => NodeFSP.rename(original, transcript));
+
+        const restarted = yield* UsageService.make;
+        const renamed = yield* restarted.readSummary(WINDOW);
+        assert.strictEqual(totalOutputTokens(renamed), 7);
+        assert.strictEqual(renamed.sources[0]?.distinctSessions, 1);
+        yield* restarted.awaitPersisted;
+
+        const again = yield* UsageService.make;
+        const saved = yield* again.readSummary({ ...WINDOW, provisional: true });
+        assert.isTrue(saved.sources.some((source) => source.refreshing === true));
+        assert.deepStrictEqual(saved.buckets, renamed.buckets);
+        assert.deepStrictEqual((yield* again.readSummary(WINDOW)).buckets, renamed.buckets);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-case-rename", home, settings })));
+    }),
+  );
+
+  it.effect("keeps a deleted transcript apart from a new one named in another case", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const deleted = NodePath.join(dir, "Session.jsonl");
+      yield* statNamesAs(dir, false);
+      yield* Effect.promise(() => NodeFSP.writeFile(deleted, unkeyedClaudeLine(7)));
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 7);
+        yield* service.awaitPersisted;
+        yield* Effect.promise(async () => {
+          await NodeFSP.rm(deleted);
+          await NodeFSP.writeFile(transcript, unkeyedClaudeLine(7));
+        });
+
+        const restarted = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 14);
+        yield* restarted.awaitPersisted;
+        const again = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* again.readSummary(WINDOW)), 14);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-case-distinct", home, settings })));
+    }),
+  );
+
+  it.effect("counts a case-only rename once after an earlier scan saved it twice", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const dir = NodePath.dirname(transcript);
+      const original = NodePath.join(dir, "Session.jsonl");
+      yield* Effect.promise(() => NodeFSP.writeFile(original, unkeyedClaudeLine(7)));
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        yield* service.readSummary(WINDOW);
+        yield* service.awaitPersisted;
+        yield* Effect.promise(() => NodeFSP.rename(original, transcript));
+        // A scan that cannot prove both spellings open one file counts and saves them apart, as
+        // builds without the fix did on every volume.
+        const doubled = yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* statNamesAs(dir, false);
+            const unproven = yield* UsageService.make;
+            const summary = yield* unproven.readSummary(WINDOW);
+            yield* unproven.awaitPersisted;
+            return totalOutputTokens(summary);
+          }),
+        );
+        yield* statNamesAs(dir, true);
+
+        const restarted = yield* UsageService.make;
+        const healed = totalOutputTokens(yield* restarted.readSummary(WINDOW));
+        assert.deepStrictEqual({ doubled, healed }, { doubled: 14, healed: 7 });
+      }).pipe(Effect.provide(layerService({ prefix: "usage-case-heal", home, settings })));
     }),
   );
 
