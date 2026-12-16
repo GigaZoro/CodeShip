@@ -7081,6 +7081,62 @@ describe("UsageService", () => {
       }).pipe(Effect.provide(layerService({ prefix: "usage-packed-corrected", home, settings })));
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
+  it.live("keeps the records a request read through a pass that runs before its summary", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* TestClock.setTime(CURSOR_NOW);
+      const codexSessions = NodePath.join(home, "codex", "sessions");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(codexSessions, { recursive: true });
+        await NodeFSP.writeFile(
+          transcript,
+          [1, 2, 3, 4].map((line) => claudeLine(line, 5)).join(""),
+        );
+      });
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        let gate:
+          | { readonly entered: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+          | undefined;
+        // Codex transcripts are scanned after Claude's, so this holds a request between them.
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: (file) => {
+              const held = gate;
+              if (held === undefined || file !== codexSessions) return fs.exists(file);
+              gate = undefined;
+              return Deferred.succeed(held.entered, undefined).pipe(
+                Effect.andThen(Deferred.await(held.release)),
+                Effect.andThen(fs.exists(file)),
+              );
+            },
+          }),
+        );
+        yield* service.readSummary(WINDOW);
+        yield* service.awaitPersisted;
+        // The pass at 10 minutes finds the row; the one at 20 packs it.
+        yield* TestClock.adjust("21 minutes");
+
+        const held = {
+          entered: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        gate = held;
+        const decodesBefore = packedRecordDecodes();
+        const request = yield* service.readSummary(WINDOW).pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(held.entered);
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 1);
+        // The pass at 30 minutes runs while the request waits to sum what it read.
+        yield* TestClock.adjust("10 minutes");
+        yield* Deferred.succeed(held.release, undefined);
+        yield* Fiber.join(request);
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 20);
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 20);
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 1);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-packed-in-flight", home, settings })));
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
   it.live("keeps two services that share a state directory to the rows each one saw change", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;

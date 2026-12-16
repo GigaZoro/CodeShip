@@ -5,6 +5,7 @@ import {
   decodeScanCache,
   hasRetainedSuperseded,
   isFullSaveDue,
+  MAX_PACKED_RECORDS,
   markMissing,
   markPresent,
   pruneSuperseded,
@@ -1186,6 +1187,14 @@ describe("packed usage records", () => {
 
   const saved = (entry: CachedFile) =>
     [...scanCacheDocumentPieces([["/a.jsonl", entry]], {})].join("");
+  const manyRecords = (count: number) =>
+    Array.from({ length: count }, (_, index) =>
+      record({ timestampMs: 1_785_000_000_000 + index, dedupeKey: `msg_${index}:` }),
+    );
+  const peerCopy = (entry: CachedFile): CachedFile => ({
+    ...entry,
+    records: entry.records.map((item) => ({ ...item })),
+  });
 
   it("decodes a packed row's records unchanged on first read and keeps them until released", () => {
     const packed = packRecords(packableRow())!;
@@ -1218,6 +1227,27 @@ describe("packed usage records", () => {
     expect(releaseRecords(packed)).toBe(false);
   });
 
+  it("keeps an idle packed row idle through a merge with an identical peer copy", () => {
+    const entry = packableRow();
+    const packed = packRecords(entry)!;
+
+    expect(mergeScanEntry(packed, peerCopy(entry))).toBe(packed);
+    expect(releaseRecords(packed)).toBe(false);
+  });
+
+  it("keeps the records a request decoded through a merge with an identical peer copy", () => {
+    const entry = packableRow();
+    const packed = packRecords(entry)!;
+    expect(packed.records).toEqual(RECORDS);
+
+    expect(mergeScanEntry(packed, peerCopy(entry))).toBe(packed);
+    expect(releaseRecords(packed)).toBe(true);
+  });
+
+  it("packs a row of as many records as one step packs", () => {
+    expect(packRecords(packableRow({ records: manyRecords(MAX_PACKED_RECORDS) }))).toBeDefined();
+  });
+
   it("keeps every other field and turns a spread copy back into a plain row", () => {
     const entry = packableRow();
     const packed = packRecords(entry)!;
@@ -1232,6 +1262,10 @@ describe("packed usage records", () => {
   it.each([
     ["no records", packableRow({ records: [] })],
     ["three records", packableRow({ records: RECORDS.slice(0, 3) })],
+    [
+      "more records than one step packs",
+      packableRow({ records: manyRecords(MAX_PACKED_RECORDS + 1) }),
+    ],
     [
       "an unresolved service tier",
       packableRow({ records: [...RECORDS, record({ unresolvedServiceTierTurnId: "t" })] }),

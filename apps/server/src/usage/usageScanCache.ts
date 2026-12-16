@@ -743,6 +743,14 @@ export function carrySuperseded(
  */
 export function mergeScanEntry(held: CachedFile, incoming: CachedFile): CachedFile {
   if (held === incoming) return held;
+  const idle = [held, incoming].filter(isIdlePacked);
+  const merged = mergeRows(held, incoming);
+  // Comparing rows decodes packed records; a row no request had decoded stays that way.
+  for (const row of idle) releaseRecords(row);
+  return merged;
+}
+
+function mergeRows(held: CachedFile, incoming: CachedFile): CachedFile {
   const picked = pickScanEntry(held, incoming);
   const winner =
     picked === undefined
@@ -911,6 +919,12 @@ function decodeRecordBatch(
 /** Measured on a real history: a row of fewer records takes more memory packed than plain. */
 const MIN_PACKED_RECORDS = 4;
 
+/**
+ * Packing or decoding a row is one synchronous step of about 2 microseconds a record, so a longer
+ * transcript's row stays plain and no step takes much more than 2 ms.
+ */
+export const MAX_PACKED_RECORDS = 1_000;
+
 export interface PackedRecordStats {
   readonly count: number;
   readonly latestMs: number;
@@ -960,6 +974,7 @@ export function packRecords(entry: CachedFile): CachedFile | undefined {
   const { records, provider, ...rest } = entry;
   if (
     records.length < MIN_PACKED_RECORDS ||
+    records.length > MAX_PACKED_RECORDS ||
     records.some((record) => record.provider !== provider) ||
     unresolvedTurns(entry).length > 0
   )
@@ -987,6 +1002,11 @@ export function packRecords(entry: CachedFile): CachedFile | undefined {
   };
   packedRows.set(row, packed);
   return row;
+}
+
+function isIdlePacked(entry: CachedFile): boolean {
+  const packed = packedRows.get(entry);
+  return packed !== undefined && packed.decoded === undefined;
 }
 
 /** Drops a packed row's decoded records until something reads them again. */

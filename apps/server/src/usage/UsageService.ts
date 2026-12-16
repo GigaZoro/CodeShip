@@ -99,6 +99,7 @@ import {
   isScanCacheInput,
   markMissing,
   markPresent,
+  MAX_PACKED_RECORDS,
   mergeCachedSource,
   mergeScanEntry,
   packedRecordDecodes,
@@ -154,8 +155,6 @@ const CACHE_GAP_RETRY_MS = 60_000;
 const SAVED_USAGE_LOAD_WAIT_MS = 20_000;
 // A row no summary used for one pass's interval keeps its records packed until a summary needs them.
 const IDLE_ROW_PACK_INTERVAL_MS = 10 * 60 * 1000;
-// Packing a real history cost about 2 microseconds a record: a pass yields about every 4 ms.
-const IDLE_ROW_PACK_YIELD_RECORDS = 2_000;
 const MAX_STORE_RELISTS = 3;
 const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
 
@@ -1560,7 +1559,8 @@ export const make = Effect.gen(function* () {
         }
       }
       passedRows.add(row);
-      if (work >= IDLE_ROW_PACK_YIELD_RECORDS) {
+      // One row packs at most MAX_PACKED_RECORDS, so less than twice that runs between yields.
+      if (work >= MAX_PACKED_RECORDS) {
         work = 0;
         yield* Effect.yieldNow;
       }
@@ -1617,6 +1617,8 @@ export const make = Effect.gen(function* () {
       cached.mtimeMs === mtimeMs &&
       cached.provider === provider
     ) {
+      // The request sums these records later, so a pass in between must not drop them.
+      usedRows.add(cached);
       return {
         records:
           cached.tailRecords.length === 0
