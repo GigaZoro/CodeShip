@@ -49,6 +49,7 @@ import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -2718,13 +2719,15 @@ it.effect(
             ),
           );
           const http = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+          const { queries, trace } = traceSqlRouting();
           yield* HttpRouter.serve(serverLayer, {
             disableListenLog: true,
             disableLogger: true,
-          }).pipe(Layer.build, Effect.provideContext(http));
+          }).pipe(Layer.build, Effect.provideContext(http), trace);
           return {
             client: Context.get(http, HttpClient.HttpClient),
             catalog: Context.get(catalogContext, McpToolCatalog.McpToolCatalog),
+            queries,
           };
         });
         const session = (httpClient: HttpClient.HttpClient, token: string, deferred: boolean) =>
@@ -2820,7 +2823,11 @@ it.effect(
         const before = yield* deferring.definitions;
         const updated = yield* startVersion("Shows the updated preview.");
         const resumed = yield* session(updated.client, "resumedToken", true);
+        const beforeList = updated.queries.length;
         expect(yield* resumed.definitions).toEqual(before);
+        // Check routing before holding the writer so a regression fails without deadlocking.
+        const reads = updated.queries.slice(beforeList);
+        expect(new Set(reads.map(({ connection }) => connection))).toEqual(new Set(["reader"]));
         const sql = yield* SqlClient.SqlClient;
         yield* sql`ALTER TABLE mcp_tool_catalog_revisions RENAME TO unavailable_revisions`;
         expect(
@@ -2850,10 +2857,15 @@ it.effect(
         yield* sql`ALTER TABLE unavailable_deferred_tools RENAME TO mcp_thread_deferred_tools`;
         expect(yield* resumed.listed).toEqual(["delegate_task", "preview_open", "tool_search"]);
         // A pin from a release that deferred delegate_task keeps deferring it after an update promotes it.
-        yield* sql`
-          UPDATE mcp_thread_tool_catalogs SET direct_tools = '["tool_search"]'
-          WHERE thread_id = ${scopeFor("deferringToken").thread.threadId}
-        `;
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              UPDATE mcp_thread_tool_catalogs SET direct_tools = '["tool_search"]'
+              WHERE thread_id = ${scopeFor("deferringToken").thread.threadId}
+            `;
+            expect(yield* resumed.definitions).toEqual(before);
+          }),
+        );
         expect(yield* resumed.listed).toEqual(["preview_open", "tool_search"]);
         const fresh = yield* session(updated.client, "newToken", false);
         expect(
@@ -2893,7 +2905,7 @@ it.effect(
         ]);
       }),
     ).pipe(
-      Effect.provide(Layer.mergeAll(Sqlite.layerMemory, NodeCrypto.layer, NodeServices.layer)),
+      Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer)),
     ),
 );
 
