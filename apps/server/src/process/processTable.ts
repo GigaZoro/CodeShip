@@ -12,6 +12,8 @@ export interface ProcessTableRow {
   readonly pgid: number;
   readonly startTimeSeconds: number;
   readonly startTimeMicros?: number;
+  /** It ended and waits for its parent to collect it: nothing of it runs or takes a signal. */
+  readonly zombie?: boolean;
 }
 
 const isProcessTableRow = Schema.is(
@@ -23,10 +25,10 @@ const isProcessTableRow = Schema.is(
   }),
 );
 
-/** Parses the C-locale, UTC output of `ps -A -o pid=,ppid=,pgid=,lstart=`. */
+/** Parses the C-locale, UTC output of `ps -A -o pid=,ppid=,pgid=,stat=,lstart=`. */
 function parseProcessTable(table: string): ReadonlyArray<ProcessTableRow> {
   return table.split("\n").flatMap((line) => {
-    const [pid, ppid, pgid, ...started] = line.trim().split(/\s+/);
+    const [pid, ppid, pgid, state, ...started] = line.trim().split(/\s+/);
     const start = DateTime.make(started.join(" ") + " GMT");
     if (Option.isNone(start)) return [];
     const row = {
@@ -34,6 +36,7 @@ function parseProcessTable(table: string): ReadonlyArray<ProcessTableRow> {
       ppid: Number(ppid),
       pgid: Number(pgid),
       startTimeSeconds: DateTime.toEpochSeconds(start.value),
+      zombie: state?.startsWith("Z") === true,
     };
     return isProcessTableRow(row) ? [row] : [];
   });
@@ -44,7 +47,7 @@ export const listProcesses = (processRunner: ProcessRunner.ProcessRunner["Servic
   processRunner
     .run({
       command: "ps",
-      args: ["-A", "-o", "pid=,ppid=,pgid=,lstart="],
+      args: ["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="],
       env: { LC_ALL: "C", TZ: "UTC0" },
       timeout: "5 seconds",
     })

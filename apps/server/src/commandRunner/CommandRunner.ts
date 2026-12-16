@@ -103,7 +103,7 @@ import {
   descendantsOf,
   indexProcessTable,
   listProcesses,
-  type ProcessTableRow,
+  type ProcessTable,
 } from "../process/processTable.ts";
 import { failNamingFolderHolders } from "../process/windowsFolderHolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -160,6 +160,8 @@ export const ShortageRecheck = Context.Reference<Duration.Duration>(
 const LOG_FILE = "output.log";
 const STATUS_FILE = "exit-status";
 const PID_FILE = "pid";
+/** What a POSIX stop found the command started, as `<pid> <start second>` lines. */
+const FOLLOWED_FILE = "followed";
 // The wrapper older servers started on Windows, which a row without a job names.
 const LEGACY_WRAPPER_FILE = "run.ps1";
 const WINDOWS_SCRIPT = "command.ps1";
@@ -338,6 +340,9 @@ const stopLeftovers = (text: string | null): ReadonlyArray<StopLeftover> =>
 
 /** Why a POSIX stop left a process: SIGKILL did not end it within the grace. */
 const STILL_RUNNING = "still running after SIGKILL";
+const NOT_PERMITTED = "runs as another user, which CodeShip may not signal";
+/** `ps` stopped listing processes, so the stop cannot tell whether this still runs. */
+const UNCONFIRMED = "not confirmed stopped";
 
 const errnoCode = (cause: unknown) =>
   typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined;
@@ -820,6 +825,10 @@ const make = Effect.gen(function* () {
    * command's scope and its counters; null when the exit was not a memory kill.
    */
   const memoryKills = new Map<string, AgentScopeMemoryKill | null>();
+  /** Stops only SIGKILL ended, so a report a failed delivery retries still says so. */
+  const killedStops = new Set<string>();
+  /** Warnings a stop logged, by task: a pending stop is tried again every wave. */
+  const stopWarnings = new Map<string, Set<string>>();
   // Slow probes and stops have separate limits so an unavailable probe cannot starve a deadline.
   const identitySlots = yield* Semaphore.make(2);
   const stopSlots = yield* Semaphore.make(2);
@@ -1255,9 +1264,9 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * SIGTERM, then SIGKILL after the grace, to the group while it is still the command's, and to each
-   * process it started outside it, followed by pid and start time: without a scope, nothing else
-   * reaches a `detached` child. `killed` when only SIGKILL ended it all.
+   * SIGTERM, then SIGKILL after the grace, to the group while it is still the command's, and to
+   * what it started outside the group, followed by pid and start time in a list a restart resumes.
+   * `killed` when only SIGKILL ended it all; what is left, or `false`, keeps cleanup pending.
    */
   const killGroup = Effect.fn("CommandRunner.killGroup")(function* (row: CommandRunRow) {
     const send = (target: string, name: NodeJS.Signals | 0, kill: () => void) =>
@@ -1282,121 +1291,160 @@ const make = Effect.gen(function* () {
         // oxlint-disable-next-line t3code/no-raw-process-group-signal -- ownsGroup just found its holder or wrapper keeping the number
         signalProcessGroup(row.pid!, name);
       });
+    const scopeless = row.unit === null;
+    const followedPath = path.join(row.directory, FOLLOWED_FILE);
+    const fileError = (cause: PlatformError.PlatformError) =>
+      new CommandStopError({
+        detail: `Could not keep the list of what the command started: ${cause.message}`,
+        cause,
+      });
+    let saved = scopeless
+      ? yield* fs.readFileString(followedPath).pipe(
+          Effect.catchIf(
+            (cause) => cause.reason._tag === "NotFound",
+            () => Effect.succeed(""),
+          ),
+          Effect.mapError(fileError),
+        )
+      : "";
     /** Start times of what the command started, by pid. */
     const followed = new Map<number, number>();
-    for (const left of row.unit === null ? stopLeftovers(row.stop_leftovers) : [])
-      followed.set(left.pid, Number(left.created));
-    /**
-     * What is followed and still the same process, and what it and the wrapper started since;
-     * nothing to signal when the table cannot be read.
-     */
-    const follow = Effect.fn("CommandRunner.killGroup.follow")(function* (fromWrapper: boolean) {
-      if (row.unit !== null) return [];
-      const table = indexProcessTable(yield* listProcesses(processRunner));
-      if (table.byPid.size === 0) {
-        yield* Effect.logWarning("command-runner.process-table-unreadable", {
-          taskId: row.task_id,
-        });
-        return undefined;
-      }
-      const roots = fromWrapper ? [row.pid!] : [];
-      const found: Array<ProcessTableRow> = [];
-      for (const [pid, started] of followed) {
-        const listed = table.byPid.get(pid);
-        if (listed?.startTimeSeconds !== started) followed.delete(pid);
-        else {
-          roots.push(pid);
-          found.push(listed);
-        }
-      }
-      for (const child of descendantsOf(table, roots)) {
-        followed.set(child.pid, child.startTimeSeconds);
-        found.push(child);
-      }
-      return found;
-    });
-    /** Signals each listed process outside the command's group, which the group's signal misses. */
-    const signalStrays = Effect.fn("CommandRunner.killGroup.signalStrays")(function* (
-      listed: ReadonlyArray<ProcessTableRow> | undefined,
-      ours: boolean,
-      name: NodeJS.Signals,
-    ) {
-      let reached = false;
-      for (const stray of listed ?? []) {
-        if (ours && stray.pgid === row.pid) continue;
-        const sent = yield* send(`process ${stray.pid} the command started`, name, () =>
-          process.kill(stray.pid, name),
-        ).pipe(
-          Effect.catchIf(
-            (error) => errnoCode(error.cause) === "EPERM",
-            (error) =>
-              // It runs as another user, as a setuid program does: no wait for what CodeShip cannot stop.
-              Effect.logWarning("command-runner.stray-not-permitted", {
-                taskId: row.task_id,
-                pid: stray.pid,
-                cause: error.detail,
-              }).pipe(
-                Effect.andThen(Effect.sync(() => followed.delete(stray.pid))),
-                Effect.as(false),
-              ),
-          ),
-        );
-        reached ||= sent;
-      }
-      return reached;
-    });
-    const current = watched.get(row.task_id);
-    if (current === undefined || identityKey(current) !== identityKey(row)) return false;
-    const initial = yield* ownsGroup(current);
-    if (initial === "unknown") return false;
-    const started = yield* follow(initial === "owned");
-    if (initial === "not-ours") {
-      // Another program's group may have its number by now, so what the command left runs on.
-      yield* Effect.logWarning("command-runner.group-not-ours", {
-        taskId: row.task_id,
-        pid: row.pid,
+    for (const [, pid, started] of saved.matchAll(/^(\d+) (\d+)$/gm))
+      followed.set(Number(pid), Number(started));
+    /** What runs as another user, as a setuid program does, which CodeShip may not signal. */
+    const denied = new Set<number>();
+    let killedAny = false;
+    /** The latest look could not read the table. */
+    let blind = false;
+    const warnOnce = (
+      event: string,
+      fields: { readonly pid?: number; readonly cause?: string } = {},
+    ) =>
+      Effect.suspend(() => {
+        const seen = stopWarnings.get(row.task_id) ?? new Set<string>();
+        const key = `${event} ${fields.pid ?? ""}`;
+        if (seen.has(key)) return Effect.void;
+        stopWarnings.set(row.task_id, seen.add(key));
+        return Effect.logWarning(event, { taskId: row.task_id, ...fields });
       });
-      if (followed.size === 0) return true;
-    } else yield* signal("SIGTERM");
-    yield* signalStrays(started, initial === "owned", "SIGTERM");
-    const poll = Effect.gen(function* () {
+    const persist = Effect.gen(function* () {
+      const text = Array.from(followed, ([pid, started]) => `${pid} ${started}\n`).join("");
+      if (text === saved) return;
+      const temp = `${followedPath}.tmp`;
+      yield* fs
+        .writeFileString(temp, text)
+        .pipe(Effect.andThen(fs.rename(temp, followedPath)), Effect.mapError(fileError));
+      saved = text;
+    });
+    /** The table, or undefined when `ps` cannot list it, which leaves the group and what is saved. */
+    const readTable = Effect.gen(function* () {
+      if (!scopeless) return undefined;
+      const table = indexProcessTable(yield* listProcesses(processRunner));
+      blind = table.byPid.size === 0;
+      if (!blind) return table;
+      yield* warnOnce("command-runner.process-table-unreadable");
+      return undefined;
+    });
+    const ownership = Effect.gen(function* () {
       const latest = watched.get(row.task_id);
       if (latest === undefined || identityKey(latest) !== identityKey(row)) return "retry" as const;
-      const ownership = yield* ownsGroup(latest);
-      if (ownership === "unknown") return "retry" as const;
-      if (ownership === "owned" && (yield* signal(0))) return "alive" as const;
-      for (const pid of followed.keys())
-        if (probeProcess(pid).state !== "gone") return "alive" as const;
-      return "done" as const;
+      const verdict = yield* ownsGroup(latest);
+      // Another program's group may have its number by now, so only what is followed is signalled.
+      if (verdict === "not-ours")
+        yield* warnOnce("command-runner.group-not-ours", { pid: row.pid! });
+      return verdict === "unknown" ? ("retry" as const) : verdict;
     });
-    const settle = poll.pipe(
-      Effect.repeat({
-        while: (state) => state === "alive",
-        schedule: Schedule.spaced(Duration.millis(200)),
-      }),
-      Effect.timeoutOption(killGrace),
-    );
-    const settled = yield* settle;
-    if (Option.isSome(settled)) return settled.value === "done";
-    const latest = watched.get(row.task_id);
-    if (latest === undefined || identityKey(latest) !== identityKey(row)) return false;
-    const ownership = yield* ownsGroup(latest);
-    if (ownership === "unknown") return false;
-    const ours = ownership === "owned";
-    const remaining = yield* follow(ours);
-    if (!ours && followed.size === 0) return true;
-    const killedGroup = ours && (yield* signal("SIGKILL"));
-    const killedStrays = yield* signalStrays(remaining, ours, "SIGKILL");
-    const ended = yield* settle;
-    if (Option.isSome(ended))
-      return ended.value === "done" && (killedGroup || killedStrays ? ("killed" as const) : true);
-    // A table that cannot be read keeps what the last read verified, for the next stop to check.
-    yield* follow(false);
+    /** Drops what ended or is another process now; follows what the rest and the wrapper started. */
+    const refresh = (table: ProcessTable, fromWrapper: boolean) => {
+      const roots = fromWrapper ? [row.pid!] : [];
+      for (const [pid, started] of followed) {
+        const listed = table.byPid.get(pid);
+        if (listed === undefined || listed.zombie || listed.startTimeSeconds !== started) {
+          followed.delete(pid);
+          denied.delete(pid);
+        } else roots.push(pid);
+      }
+      const found = descendantsOf(table, roots).filter((child) => !child.zombie);
+      for (const child of found) followed.set(child.pid, child.startTimeSeconds);
+      return found;
+    };
+    const signalStray = (pid: number, name: NodeJS.Signals) =>
+      send(`process ${pid} the command started`, name, () => process.kill(pid, name)).pipe(
+        Effect.catchIf(
+          (error) => errnoCode(error.cause) === "EPERM",
+          (error) =>
+            warnOnce("command-runner.stray-not-permitted", { pid, cause: error.detail }).pipe(
+              Effect.andThen(Effect.sync(() => denied.add(pid))),
+              Effect.as(false),
+            ),
+        ),
+      );
+    /**
+     * One look: follows and saves what is new, then sends the group `group` while it is still the
+     * command's, and `strays` to what is outside it: all that is followed, or what this look found.
+     */
+    const look = Effect.fn("CommandRunner.killGroup.look")(function* (
+      group: NodeJS.Signals | 0,
+      strays: NodeJS.Signals,
+      all: boolean,
+    ) {
+      const table = yield* readTable;
+      const before = yield* ownership;
+      if (before === "retry") return before;
+      const found = table === undefined ? [] : refresh(table, before === "owned");
+      yield* persist;
+      // Checked again right before the signal, since saving gave the number time to change hands.
+      const now = before === "owned" ? yield* ownership : before;
+      if (now === "retry") return now;
+      const ours = now === "owned";
+      const reached = ours && (yield* signal(group));
+      if (reached && group === "SIGKILL") killedAny = true;
+      for (const stray of table === undefined
+        ? []
+        : all
+          ? Array.from(followed.keys(), (pid) => table.byPid.get(pid)!)
+          : found) {
+        if (denied.has(stray.pid) || (ours && stray.pgid === row.pid)) continue;
+        if ((yield* signalStray(stray.pid, strays)) && strays === "SIGKILL") killedAny = true;
+      }
+      // A zombie keeps its group signalable, but nothing of it runs.
+      const groupRuns =
+        reached &&
+        (table === undefined ||
+          [...table.byPid.values()].some((listed) => listed.pgid === row.pid && !listed.zombie));
+      return groupRuns || [...followed.keys()].some((pid) => !denied.has(pid))
+        ? ("alive" as const)
+        : ("done" as const);
+    });
+    const settle = (strays: NodeJS.Signals) =>
+      look(0, strays, false).pipe(
+        Effect.repeat({
+          while: (state) => state === "alive",
+          schedule: Schedule.spaced(Duration.millis(200)),
+        }),
+        Effect.timeoutOption(killGrace),
+      );
+    const first = yield* look("SIGTERM", "SIGTERM", true);
+    if (first === "retry") return false;
+    let unended = false;
+    if (first === "alive") {
+      const settled = yield* settle("SIGTERM");
+      if (Option.isSome(settled) && settled.value === "retry") return false;
+      if (Option.isNone(settled)) {
+        if ((yield* look("SIGKILL", "SIGKILL", true)) === "retry") return false;
+        const ended = yield* settle("SIGKILL");
+        if (Option.isSome(ended) && ended.value === "retry") return false;
+        unended = Option.isNone(ended);
+      }
+    }
+    // An unreadable table alone keeps nothing pending: it names nothing a retry could stop.
+    if (!unended && denied.size === 0) return killedAny ? ("killed" as const) : true;
     if (followed.size === 0) return false;
+    const reason = blind ? UNCONFIRMED : STILL_RUNNING;
     return {
       leftovers: Array.from(
         followed,
-        ([pid, started]) => `left ${pid} ${started} ${STILL_RUNNING}`,
+        ([pid, started]) => `left ${pid} ${started} ${denied.has(pid) ? NOT_PERMITTED : reason}`,
       ).join("\n"),
     };
   });
@@ -1418,17 +1466,18 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Whether the command's scope emptied: systemd signals what left the group too, and kills what is
-   * left once the scope's stop timeout passes.
+   * Whether the command's scope emptied, `killed` when that took systemd's kill: it signals what
+   * left the group too, and kills what is left once the scope's stop timeout passes.
    */
   const scopeEmptied = (unit: string) =>
-    agentScope
-      .stopCommand(unit)
-      .pipe(
-        Effect.repeat({ until: (empty) => empty, schedule: Schedule.spaced(Duration.seconds(1)) }),
-        Effect.timeoutOption(Duration.sum(SCOPE_STOP_TIMEOUT, Duration.seconds(2))),
-        Effect.map(Option.isSome),
-      );
+    agentScope.stopCommand(unit).pipe(
+      Effect.repeat({
+        until: (stopped) => stopped !== false,
+        schedule: Schedule.spaced(Duration.seconds(1)),
+      }),
+      Effect.timeoutOption(Duration.sum(SCOPE_STOP_TIMEOUT, Duration.seconds(2))),
+      Effect.map(Option.getOrElse(() => false as const)),
+    );
 
   /**
    * Jobs retain Windows membership; a legacy record proves only its root's identity, so the host
@@ -1438,7 +1487,8 @@ const make = Effect.gen(function* () {
    */
   const killTree = Effect.fn("CommandRunner.killTree")(function* (row: CommandRunRow) {
     const hasScope = !windows && row.unit !== null;
-    if (hasScope && (yield* agentScope.stopCommand(row.unit!))) return true;
+    const scopeStopped = hasScope ? yield* agentScope.stopCommand(row.unit!) : false;
+    if (scopeStopped !== false) return scopeStopped;
     const verdict = watched.get(row.task_id) ?? row;
     if (forbidsSignals(verdict)) return hasScope ? yield* scopeEmptied(row.unit!) : true;
     if (isUnproven(verdict)) return true;
@@ -1511,7 +1561,9 @@ const make = Effect.gen(function* () {
         }
       }
     }
-    return hasScope ? (yield* scopeEmptied(row.unit!)) && outcome : outcome;
+    if (!hasScope) return outcome;
+    const emptied = yield* scopeEmptied(row.unit!);
+    return emptied === true ? outcome : emptied;
   });
 
   const landingReportPath = (row: CommandRunRow) => path.join(row.directory, "landing-report.json");
@@ -1561,6 +1613,8 @@ const make = Effect.gen(function* () {
       cancelReasons.delete(row.task_id);
       closedChats.delete(row.task_id);
       memoryKills.delete(row.task_id);
+      killedStops.delete(row.task_id);
+      stopWarnings.delete(row.task_id);
     }
   };
 
@@ -2388,8 +2442,9 @@ const make = Effect.gen(function* () {
           if (killed._tag === "Failure") return yield* killed.failure;
           return;
         }
-        if (killed.success === "killed" && cleanup === "done") cleanup = "killed";
+        if (killed.success === "killed") killedStops.add(next.task_id);
       }
+      if (cleanup === "done" && killedStops.has(next.task_id)) cleanup = "killed";
       yield* trimLog(next);
       yield* lock.withPermits(1)(
         Effect.gen(function* () {

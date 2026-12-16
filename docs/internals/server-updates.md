@@ -552,10 +552,14 @@ it; once neither does it signals no group, since the number may be another's, an
 started runs on unless it ran in an agent scope unit, whose stop ends it without a group signal; a
 stop waits until the scope is empty, which systemd brings about within the scope's stop timeout.
 Without a scope, a process that left the command's group, as a spawner's `detached` child does,
-escapes the group's signals and is reparented once its parent ends. So before it signals, the stop
-lists what the command started, follows each process by PID and start time, and signals the ones
-outside the group itself. The row keeps what is still running after SIGKILL, its cleanup stays
-pending, its result names them, and the next stop starts from them. A
+escapes the group's signals and is reparented once its parent ends, after which nothing ties it to
+the command. So each look during the stop reads the process table, follows what the wrapper and the
+followed processes started by PID and start time, and saves that list in the run folder before it
+signals anything; a stop a restart cuts short resumes from that list. It signals the followed
+processes outside the group itself and treats zombies as ended. A process that leaves the group and
+loses its parent between two looks escapes, and so does everything outside the group where `ps`
+cannot list processes. A followed process that SIGKILL did not end, that runs as another user, or
+that `ps` stopped listing keeps cleanup pending, and the result names it. A
 running holder also proves the machine did not restart since launch, whatever step the wall clock
 took. Neither platform treats an I/O failure as a missing status file or a delay as proof that a
 launch cannot execute.

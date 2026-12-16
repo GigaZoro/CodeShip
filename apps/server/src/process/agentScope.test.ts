@@ -896,19 +896,23 @@ describe("AgentScope service", () => {
     ),
   );
 
-  it.effect.each(["without a control group", "with an empty control group"] as const)(
+  it.effect.each([
+    ["without a control group", "exit-code", true],
+    ["with an empty control group", "", true],
+    ["whose stop timed out", "timeout", "killed"],
+  ] as const)(
     "counts a failed command scope %s as stopped and resets it",
-    (shape) =>
+    ([shape, result, stopped]) =>
       withFakeSystemd(({ scope, units, cgroupRoot, calls }) =>
         Effect.gen(function* () {
           const unit = "t3code-command-owned.scope";
-          if (shape === "without a control group") {
-            units.set(unit, { activeState: "failed", result: "timeout" });
-          } else {
+          if (shape === "with an empty control group") {
             exitedAgent(units, cgroupRoot, unit, { populated: false, oomKills: undefined });
             units.get(unit)!.activeState = "failed";
+          } else {
+            units.set(unit, { activeState: "failed", result });
           }
-          expect(yield* scope.stopCommand(unit)).toBe(true);
+          expect(yield* scope.stopCommand(unit)).toBe(stopped);
           expect(stopsOf(calls)).toEqual([]);
           expect(calls.filter(([, verb]) => verb === "reset-failed")).toEqual([
             ["--user", "reset-failed", unit],

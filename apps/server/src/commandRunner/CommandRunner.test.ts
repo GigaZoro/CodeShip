@@ -871,11 +871,30 @@ const SLOW_TO_STOP_COMMAND = `trap 'echo stopping on request; sleep 2; echo stop
 
 /**
  * Starts a child in a session of its own, as a spawner with `detached: true` does, which ignores
- * SIGTERM and records its pid once it does; its parent then waits in the command's group.
+ * SIGTERM and records its pid once it does; its parent then waits in the command's group, and on
+ * SIGTERM writes `terminated` and exits, leaving no ancestry that leads to the child.
  */
 const ESCAPING_CHILD_SCRIPT = [
   "const child = \"process.on('SIGTERM', () => {}); require('fs').writeFileSync('escaped.pid.tmp', String(process.pid)); require('fs').renameSync('escaped.pid.tmp', 'escaped.pid'); setInterval(() => {}, 60000);\";",
   'require("node:child_process").spawn(process.execPath, ["-e", child], { detached: true, stdio: "ignore" });',
+  'process.on("SIGTERM", () => { require("node:fs").writeFileSync("terminated", ""); process.exit(0); });',
+  "setInterval(() => {}, 60000);",
+  "",
+].join("\n");
+
+/**
+ * Writes `ready`, then on SIGTERM starts a child in a session of its own, as a cleanup that runs a
+ * helper does, records its pid in `late.pid` and exits once that child has. The child runs until
+ * signalled, or until teardown removes the workspace.
+ */
+const SPAWNS_ON_STOP_SCRIPT = [
+  "const child = \"const dir = process.cwd(); setInterval(() => { if (!require('fs').existsSync(dir)) process.exit(0); }, 200);\";",
+  'process.on("SIGTERM", () => {',
+  '  const late = require("node:child_process").spawn(process.execPath, ["-e", child], { detached: true, stdio: "ignore" });',
+  '  require("node:fs").writeFileSync("late.pid", String(late.pid));',
+  '  late.on("exit", () => process.exit(0));',
+  "});",
+  'require("node:fs").writeFileSync("ready", "");',
   "setInterval(() => {}, 60000);",
   "",
 ].join("\n");
@@ -3669,6 +3688,83 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       }),
     );
 
+    it.effect(
+      "kills what a timed-out command started outside its group once a restart cut its stop short",
+      () =>
+        Effect.gen(function* () {
+          const chat = yield* liveChat("command-deadline-escaped-restart");
+          NodeFS.writeFileSync(NodePath.join(chat.workspace, "escape.cjs"), ESCAPING_CHILD_SCRIPT);
+          const pidFile = NodePath.join(chat.workspace, "escaped.pid");
+          const escapedReady = awaitFile(pidFile);
+          const started = yield* withServer((runner) =>
+            runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: `'${process.execPath}' escape.cjs` }),
+            ),
+          );
+          yield* escapedReady;
+          const escaped = Number(NodeFS.readFileSync(pidFile, "utf8"));
+          const escapedStart = posixStartOf(escaped);
+          assert.isDefined(escapedStart);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              // still runs here: ps lists the escaped child's pid with the start it had.
+              if (posixStartOf(escaped) === escapedStart) process.kill(escaped, "SIGKILL");
+            }),
+          );
+          yield* passDeadline(started.taskId);
+          // Its parent exits on SIGTERM, so only what this server saved still names the child.
+          yield* withServer(() => awaitFile(NodePath.join(chat.workspace, "terminated"))).pipe(
+            Effect.provideService(CommandRunner.KillGrace, Duration.minutes(1)),
+          );
+          const reported = yield* Deferred.make<void>();
+          yield* withServer(() => Deferred.await(reported)).pipe(
+            Effect.provideService(
+              Statement.CurrentTransformer,
+              observeDelivery(started.taskId, reported, "reported_at"),
+            ),
+          );
+
+          assert.notEqual(posixStartOf(escaped), escapedStart);
+          assert.match(
+            (yield* taskOf(chat.threadId, started.taskId))?.result ?? "",
+            /^Timed out and was killed after .*: it was still running 5s after CodeShip asked it to stop\./,
+          );
+        }),
+    );
+
+    it.effect("stops what a timed-out command starts outside its group while it stops", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-deadline-spawns-on-stop");
+        NodeFS.writeFileSync(NodePath.join(chat.workspace, "spawn.cjs"), SPAWNS_ON_STOP_SCRIPT);
+        const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
+        const started = yield* withServer((runner) =>
+          runner.run(
+            callerOf(chat.threadId),
+            keyed({ command: `'${process.execPath}' spawn.cjs` }),
+          ),
+        );
+        yield* ready;
+        yield* passDeadline(started.taskId);
+        const reported = yield* Deferred.make<void>();
+        yield* withServer(() => Deferred.await(reported)).pipe(
+          Effect.provideService(
+            Statement.CurrentTransformer,
+            observeDelivery(started.taskId, reported, "reported_at"),
+          ),
+          // A loaded machine must not turn the child's SIGTERM into a kill.
+          Effect.provideService(CommandRunner.KillGrace, Duration.minutes(1)),
+        );
+
+        const late = Number(NodeFS.readFileSync(NodePath.join(chat.workspace, "late.pid"), "utf8"));
+        assert.isUndefined(posixStartOf(late));
+        assert.match(
+          (yield* taskOf(chat.threadId, started.taskId))?.result ?? "",
+          /^Timed out and was stopped after /,
+        );
+      }),
+    );
+
     describe.skipIf(!holdsGroups)(
       "where a holder keeps the number of a group its wrapper left",
       () => {
@@ -4796,7 +4892,7 @@ const windowsFixture = Effect.gen(function* () {
                 .filter(([, process]) => process.alive)
                 .map(
                   ([pid, process]) =>
-                    `${pid} 1 ${pid} ${DateTime.toDateUtc(DateTime.makeUnsafe(process.identity)).toUTCString().replace(" GMT", "")}`,
+                    `${pid} 1 ${pid} S ${DateTime.toDateUtc(DateTime.makeUnsafe(process.identity)).toUTCString().replace(" GMT", "")}`,
                 )
                 .join("\n"),
             );

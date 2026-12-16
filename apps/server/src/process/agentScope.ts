@@ -552,7 +552,7 @@ export const make = Effect.gen(function* () {
     const systemctl = yield* resolve("systemctl", hostEnvironment);
     if (systemctl === null) return false;
     // A failed scope has stopped like an inactive one; reset-failed releases its name.
-    const isEmpty = Effect.fn("AgentScope.stopCommand.isEmpty")(function* (
+    const emptied = Effect.fn("AgentScope.stopCommand.emptied")(function* (
       state: ScopeState | undefined,
     ) {
       if (state === undefined) return false;
@@ -560,7 +560,7 @@ export const make = Effect.gen(function* () {
       if (state.populated !== false && state.controlGroup !== "") return false;
       if (state.activeState === "failed") {
         yield* clearFailed(systemctl, unit);
-        return true;
+        return state.result === "timeout" ? ("killed" as const) : true;
       }
       return (
         state.loadState === "not-found" ||
@@ -569,11 +569,12 @@ export const make = Effect.gen(function* () {
       );
     });
     const before = yield* readScope(systemctl, unit);
-    if (yield* isEmpty(before)) return true;
+    const already = yield* emptied(before);
+    if (already !== false) return already;
     if (before === undefined || before.loadState !== "loaded") return false;
     const stopped = yield* run(systemctl, ["--user", "stop", "--no-block", unit]);
     if (stopped._tag === "None" || stopped.value.code !== 0) return false;
-    return yield* isEmpty(yield* readScope(systemctl, unit));
+    return yield* emptied(yield* readScope(systemctl, unit));
   });
 
   const cpuSeconds: AgentScopeShape["cpuSeconds"] = Effect.fn("AgentScope.cpuSeconds")(
