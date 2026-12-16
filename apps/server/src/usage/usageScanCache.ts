@@ -859,30 +859,56 @@ function intern(table: string[], index: Map<string, number>, value: string): num
   return next;
 }
 
+const serializeRecord = (record: UsageRecord, tables: InternTables): SerializedRecord => [
+  record.timestampMs,
+  intern(tables.models, tables.modelIndex, record.model),
+  intern(tables.sessions, tables.sessionIndex, record.sessionId),
+  record.totals.uncachedInputTokens,
+  record.totals.cachedInputTokens,
+  record.totals.cacheCreationTokens,
+  record.totals.outputTokens,
+  record.totals.reasoningTokens,
+  record.dedupeKey,
+  record.reportedCostUsd,
+  SPEEDS.indexOf(record.speed),
+  record.rateModel === undefined
+    ? null
+    : intern(tables.models, tables.modelIndex, record.rateModel),
+  ...(record.cacheCreation1hTokens !== undefined
+    ? ([record.unresolvedServiceTierTurnId ?? null, record.cacheCreation1hTokens] as const)
+    : record.unresolvedServiceTierTurnId !== undefined
+      ? ([record.unresolvedServiceTierTurnId] as const)
+      : ([] as const)),
+];
+
+/** One row's records in the saved record format, with model and session tables of their own. */
+export function encodeRecordBatch(records: readonly UsageRecord[]): string {
+  const tables = makeInternTables();
+  const rows = records.map((record) => serializeRecord(record, tables));
+  return JSON.stringify([tables.models, tables.sessions, rows]);
+}
+
+/** Reverses encodeRecordBatch; null when the batch is not one it wrote. */
+export function decodeRecordBatch(
+  batch: string,
+  provider: UsageProviderKind,
+): readonly UsageRecord[] | null {
+  const decoded: unknown = JSON.parse(batch);
+  if (!isRecordArray(decoded) || decoded.length !== 3) return null;
+  const [models, sessions, rows] = decoded;
+  if (!isStringArray(models) || !isStringArray(sessions) || !isRecordArray(rows)) return null;
+  const records: UsageRecord[] = [];
+  for (const row of rows) {
+    const record = decodeRecord(row, provider, models, sessions, USAGE_SCAN_CACHE_VERSION);
+    if (record === null) return null;
+    records.push(record);
+  }
+  return records;
+}
+
 function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile {
   const groups: string[] = [];
   let groupIndex: Map<string, number> | undefined;
-  const serializeRecord = (record: UsageRecord): SerializedRecord => [
-    record.timestampMs,
-    intern(tables.models, tables.modelIndex, record.model),
-    intern(tables.sessions, tables.sessionIndex, record.sessionId),
-    record.totals.uncachedInputTokens,
-    record.totals.cachedInputTokens,
-    record.totals.cacheCreationTokens,
-    record.totals.outputTokens,
-    record.totals.reasoningTokens,
-    record.dedupeKey,
-    record.reportedCostUsd,
-    SPEEDS.indexOf(record.speed),
-    record.rateModel === undefined
-      ? null
-      : intern(tables.models, tables.modelIndex, record.rateModel),
-    ...(record.cacheCreation1hTokens !== undefined
-      ? ([record.unresolvedServiceTierTurnId ?? null, record.cacheCreation1hTokens] as const)
-      : record.unresolvedServiceTierTurnId !== undefined
-        ? ([record.unresolvedServiceTierTurnId] as const)
-        : ([] as const)),
-  ];
   return {
     s: entry.size,
     ...(entry.needsReparse ? { nr: true } : {}),
@@ -892,8 +918,8 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
     ...(entry.missingSinceMs === undefined ? {} : { ms: entry.missingSinceMs }),
     ...(entry.presentSinceMs === undefined ? {} : { ps: entry.presentSinceMs }),
     p: entry.provider,
-    r: entry.records.map(serializeRecord),
-    t: entry.tailRecords.map(serializeRecord),
+    r: entry.records.map((record) => serializeRecord(record, tables)),
+    t: entry.tailRecords.map((record) => serializeRecord(record, tables)),
     ...(entry.priorReads === undefined ? {} : { pr: entry.priorReads }),
     ...(entry.peerTails === undefined
       ? {}
@@ -903,7 +929,7 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
               [
                 seenMs,
                 size,
-                serializeRecord(record),
+                serializeRecord(record, tables),
                 ...(readGroups === undefined
                   ? ([] as const)
                   : ([
@@ -930,7 +956,7 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
               [
                 seenMs,
                 sinceMs,
-                serializeRecord(record),
+                serializeRecord(record, tables),
                 ...(readGroups === undefined
                   ? ([] as const)
                   : ([
@@ -1012,6 +1038,84 @@ function isRecordArray(value: unknown): value is readonly unknown[] {
   return Array.isArray(value);
 }
 
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function decodeRecord(
+  row: unknown,
+  provider: UsageProviderKind,
+  models: readonly string[],
+  sessions: readonly string[],
+  version: number,
+): UsageRecord | null {
+  if (!isRecordArray(row) || row.length < 11) return null;
+  const [
+    timestampMs,
+    modelIndex,
+    sessionIndex,
+    uncached,
+    cached,
+    cacheCreation,
+    output,
+    reasoning,
+    dedupeKey,
+    reportedCostUsd,
+    speedIndex,
+    rateModelIndex,
+    unresolvedServiceTierTurnId,
+    cacheCreation1h = 0,
+  ] = row as SerializedRecord;
+  const speed = typeof speedIndex === "number" ? SPEEDS[speedIndex] : undefined;
+
+  const model = typeof modelIndex === "number" ? models[modelIndex] : undefined;
+  const rateModel = typeof rateModelIndex === "number" ? models[rateModelIndex] : undefined;
+  if (
+    typeof timestampMs !== "number" ||
+    !Number.isFinite(timestampMs) ||
+    model === undefined ||
+    (unresolvedServiceTierTurnId != null && typeof unresolvedServiceTierTurnId !== "string") ||
+    !Number.isFinite(cacheCreation1h) ||
+    (rateModelIndex != null && rateModel === undefined) ||
+    !Number.isFinite(uncached) ||
+    !Number.isFinite(cached) ||
+    !Number.isFinite(cacheCreation) ||
+    !Number.isFinite(output) ||
+    !Number.isFinite(reasoning) ||
+    speed === undefined
+  ) {
+    return null;
+  }
+  return {
+    provider,
+    timestampMs,
+    model,
+    ...(rateModel === undefined ? {} : { rateModel }),
+    sessionId: (typeof sessionIndex === "number" ? sessions[sessionIndex] : undefined) ?? "",
+    totals: {
+      uncachedInputTokens: uncached,
+      cachedInputTokens: cached,
+      cacheCreationTokens: cacheCreation,
+      outputTokens: output,
+      reasoningTokens: reasoning,
+    },
+    ...(cacheCreation1h > 0 ? { cacheCreation1hTokens: cacheCreation1h } : {}),
+    reportedCostUsd: typeof reportedCostUsd === "number" ? reportedCostUsd : null,
+    speed,
+    ...(version >= 7 && unresolvedServiceTierTurnId != null ? { unresolvedServiceTierTurnId } : {}),
+    dedupeKey:
+      typeof dedupeKey !== "string"
+        ? null
+        : // Saved copies of moved transcripts must still match the re-parsed v17 key.
+          provider === "grok" &&
+            version < 17 &&
+            dedupeKey.endsWith(`:${model}`) &&
+            !dedupeKey.endsWith(`:${timestampMs}:${model}`)
+          ? `${dedupeKey.slice(0, -model.length)}${timestampMs}:${model}`
+          : dedupeKey,
+  };
+}
+
 export function decodeScanCache(
   document: unknown,
   formats: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>>,
@@ -1029,13 +1133,10 @@ export function decodeScanCache(
   ) {
     return cache;
   }
-  if (!isRecordArray(root.models) || !isRecordArray(root.sessions)) return cache;
+  if (!isStringArray(root.models) || !isStringArray(root.sessions)) return cache;
   if (typeof root.files !== "object" || root.files === null) return cache;
-
-  if (!root.models.every((value) => typeof value === "string")) return cache;
-  if (!root.sessions.every((value) => typeof value === "string")) return cache;
-  const models = root.models as readonly string[];
-  const sessions = root.sessions as readonly string[];
+  const models = root.models;
+  const sessions = root.sessions;
 
   // Reject entire corrupt entries; partial survivors would appear warm and hide usage until the file changes.
   const decodeRecords = (
@@ -1044,78 +1145,12 @@ export function decodeScanCache(
   ): UsageRecord[] | null => {
     const records: UsageRecord[] = [];
     for (const row of rows) {
-      if (!isRecordArray(row) || row.length < 11) return null;
-      const [
-        timestampMs,
-        modelIndex,
-        sessionIndex,
-        uncached,
-        cached,
-        cacheCreation,
-        output,
-        reasoning,
-        dedupeKey,
-        reportedCostUsd,
-        speedIndex,
-        rateModelIndex,
-        unresolvedServiceTierTurnId,
-        cacheCreation1h = 0,
-      ] = row as SerializedRecord;
-      const speed = typeof speedIndex === "number" ? SPEEDS[speedIndex] : undefined;
-
-      const model = typeof modelIndex === "number" ? models[modelIndex] : undefined;
-      const rateModel = typeof rateModelIndex === "number" ? models[rateModelIndex] : undefined;
-      if (
-        typeof timestampMs !== "number" ||
-        !Number.isFinite(timestampMs) ||
-        model === undefined ||
-        (unresolvedServiceTierTurnId != null && typeof unresolvedServiceTierTurnId !== "string") ||
-        !Number.isFinite(cacheCreation1h) ||
-        (rateModelIndex != null && rateModel === undefined) ||
-        !Number.isFinite(uncached) ||
-        !Number.isFinite(cached) ||
-        !Number.isFinite(cacheCreation) ||
-        !Number.isFinite(output) ||
-        !Number.isFinite(reasoning) ||
-        speed === undefined
-      ) {
-        return null;
-      }
-
+      const record = decodeRecord(row, provider, models, sessions, version);
+      if (record === null) return null;
       // Unchanged and deleted transcripts may only exist in the cache, so the
       // parser cannot remove their previously saved local placeholders.
-      if (provider === "claude" && model === CLAUDE_SYNTHETIC_MODEL) continue;
-
-      records.push({
-        provider,
-        timestampMs,
-        model,
-        ...(rateModel === undefined ? {} : { rateModel }),
-        sessionId: (typeof sessionIndex === "number" ? sessions[sessionIndex] : undefined) ?? "",
-        totals: {
-          uncachedInputTokens: uncached,
-          cachedInputTokens: cached,
-          cacheCreationTokens: cacheCreation,
-          outputTokens: output,
-          reasoningTokens: reasoning,
-        },
-        ...(cacheCreation1h > 0 ? { cacheCreation1hTokens: cacheCreation1h } : {}),
-        reportedCostUsd: typeof reportedCostUsd === "number" ? reportedCostUsd : null,
-        speed,
-        ...(version >= 7 && unresolvedServiceTierTurnId != null
-          ? { unresolvedServiceTierTurnId }
-          : {}),
-        dedupeKey:
-          typeof dedupeKey !== "string"
-            ? null
-            : // Saved copies of moved transcripts must still match the re-parsed v17 key.
-              provider === "grok" &&
-                version < 17 &&
-                dedupeKey.endsWith(`:${model}`) &&
-                !dedupeKey.endsWith(`:${timestampMs}:${model}`)
-              ? `${dedupeKey.slice(0, -model.length)}${timestampMs}:${model}`
-              : dedupeKey,
-      });
+      if (provider === "claude" && record.model === CLAUDE_SYNTHETIC_MODEL) continue;
+      records.push(record);
     }
     return records;
   };

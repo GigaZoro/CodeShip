@@ -20,6 +20,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import {
   USAGE_CONTRACT_VERSION,
   UsageDay,
+  type UsageBucket,
   type UsageSource,
   type UsageSummary,
   type UsageSummaryInput,
@@ -59,6 +60,7 @@ import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
 import * as UsageService from "./UsageService.ts";
+import { packedRecordDecodes } from "./usagePackedRecords.ts";
 import { DESKTOP_HOST_SCOPE_ENV, physicalSourceIdOf } from "./usageTranscriptReader.ts";
 import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
@@ -6889,6 +6891,112 @@ describe("UsageService", () => {
         yield* Effect.forEach(transcripts, (file) => fs.remove(file), { discard: true });
         assert.strictEqual(yield* outputTokensAfterRestart, 107);
       }).pipe(Effect.provide(layerService({ prefix: "usage-cache-delta", home, settings })));
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live("decodes only the idle rows a request reaches, with unchanged usage", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* TestClock.setTime(CURSOR_NOW);
+      const OLD = "2026-06-01T10:00:00Z";
+      const write = (file: string, lines: readonly string[], modified: string) =>
+        Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true });
+          await NodeFSP.writeFile(file, lines.join(""));
+          await NodeFSP.utimes(file, Date.parse(modified) / 1000, Date.parse(modified) / 1000);
+        });
+      const old = (id: number, outputTokens: number) =>
+        claudeLine(id, outputTokens, "claude-fable-5", "session-1", OLD);
+      const codexLine = (input: number, total: number) =>
+        `${JSON.stringify({
+          type: "event_msg",
+          timestamp: OLD,
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: input, output_tokens: 1 },
+              total_token_usage: { input_tokens: total, output_tokens: total / 10 },
+            },
+          },
+        })}\n`;
+      const dir = NodePath.dirname(transcript);
+      // The message both old transcripts hold is counted once, and the jump in Codex totals is malformed.
+      yield* write(NodePath.join(dir, "old-a.jsonl"), [old(1, 3), old(2, 5)], OLD);
+      yield* write(NodePath.join(dir, "old-b.jsonl"), [old(2, 5), old(3, 7)], OLD);
+      yield* write(
+        NodePath.join(home, "codex", "sessions", "rollout.jsonl"),
+        [
+          `${JSON.stringify({ type: "turn_context", payload: { model: "gpt-6-astra" } })}\n`,
+          codexLine(10, 10),
+          codexLine(10, 40),
+        ],
+        OLD,
+      );
+      yield* write(transcript, [claudeLine(10, 11)], "2026-08-01T10:00:00Z");
+      const wide: UsageSummaryInput = { ...WINDOW, sinceDay: UsageDay.make("2026-05-20") };
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        const read = (input: UsageSummaryInput) =>
+          Effect.map(service.readSummary(input), ({ buckets, sources }) => ({ buckets, sources }));
+        yield* read(wide);
+        yield* service.awaitPersisted;
+        const wideUsage = yield* read(wide);
+        const narrowUsage = yield* read(WINDOW);
+        const claudeOutput = ({ buckets }: { readonly buckets: readonly UsageBucket[] }) =>
+          totalOutputTokens({ buckets: buckets.filter((bucket) => bucket.provider === "claude") });
+        assert.strictEqual(claudeOutput(wideUsage), 26);
+        assert.strictEqual(claudeOutput(narrowUsage), 11);
+        assert.strictEqual(
+          wideUsage.sources.find((s) => s.fingerprint.provider === "codex")?.malformedRecords,
+          1,
+        );
+
+        // A pass waits for the saves these reads started. The first pass finds every row just read;
+        // the second packs them all.
+        yield* service.awaitPersisted;
+        yield* TestClock.adjust("21 minutes");
+        const decodesBefore = packedRecordDecodes();
+        assert.deepStrictEqual(yield* read(WINDOW), narrowUsage);
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 1);
+        assert.deepStrictEqual(yield* read(wide), wideUsage);
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 4);
+        yield* read(wide);
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 4);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-packed-rows", home, settings })));
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live("saves only the grown row after idle rows were packed", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* TestClock.setTime(CURSOR_NOW);
+      const transcripts = Array.from({ length: 5 }, (_, index) =>
+        NodePath.join(NodePath.dirname(transcript), `session-${index}.jsonl`),
+      );
+      yield* Effect.forEach(
+        transcripts,
+        (file, index) => Effect.promise(() => NodeFSP.writeFile(file, claudeLine(index + 1, 5))),
+        { discard: true },
+      );
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const service = yield* UsageService.make;
+        yield* service.readSummary(WINDOW);
+        yield* service.awaitPersisted;
+        const full = yield* onlySnapshot(stateDir);
+        yield* TestClock.adjust("21 minutes");
+
+        yield* Effect.promise(() => NodeFSP.appendFile(transcripts[1]!, claudeLine(100, 7)));
+        const decodesBefore = packedRecordDecodes();
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 32);
+        // Every row was packed; the grown one extends its saved records with the appended line.
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 5);
+        yield* service.awaitPersisted;
+        const saved = yield* newestSnapshot(stateDir);
+        assert.notStrictEqual(saved.path, full.path);
+        assert.deepStrictEqual(Object.keys(saved.document.files), [transcripts[1]]);
+        yield* Effect.forEach(transcripts, (file) => fs.remove(file), { discard: true });
+        assert.strictEqual(yield* outputTokensAfterRestart, 32);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-packed-delta", home, settings })));
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
   it.live("keeps two services that share a state directory to the rows each one saw change", () =>

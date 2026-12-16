@@ -113,6 +113,12 @@ import {
   type CachedSource,
   type ScanCache,
 } from "./usageScanCache.ts";
+import {
+  packedRecordDecodes,
+  packedRecordStats,
+  packRecords,
+  releaseRecords,
+} from "./usagePackedRecords.ts";
 
 const LITELLM_RATES_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -148,6 +154,9 @@ const CACHE_GAP_RETRY_MS = 60_000;
 // Past this a sync is taken as stuck on disk, and the scan goes on with what memory holds
 // in the rest of the caller's deadline.
 const SAVED_USAGE_LOAD_WAIT_MS = 20_000;
+// A row no summary used for one pass's interval keeps its records packed until a summary needs them.
+const IDLE_ROW_PACK_INTERVAL_MS = 10 * 60 * 1000;
+const IDLE_ROW_PACK_YIELD_ROWS = 64;
 const MAX_STORE_RELISTS = 3;
 const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
 
@@ -347,6 +356,8 @@ export const make = Effect.gen(function* () {
       .digest("base64url");
 
   const fileCache: ScanCache = new Map();
+  /** Rows a summary read since the last idle pass; the pass packs the records of every other row. */
+  let usedRows = new WeakSet<CachedFile>();
   // A peer can publish an arbitrarily old read under a new name, even after compaction.
   // Keep its per-path cutoff after the records themselves have been evicted.
   const evictedReads = new Map<string, EvictedRead>();
@@ -382,7 +393,10 @@ export const make = Effect.gen(function* () {
     return latest;
   };
   const latestFileUsage = (entry: CachedFile) =>
-    Math.max(latestRecordTime(entry.records), latestRecordTime(entry.tailRecords));
+    Math.max(
+      packedRecordStats(entry)?.latestMs ?? latestRecordTime(entry.records),
+      latestRecordTime(entry.tailRecords),
+    );
   const reachesWindow = (entry: CachedFile, windowStartMs: number) =>
     entry.mtimeMs >= windowStartMs || latestFileUsage(entry) >= windowStartMs;
   const resolvedRecords = new WeakMap<UsageRecord, UsageRecord>();
@@ -640,7 +654,9 @@ export const make = Effect.gen(function* () {
             ([filePath, entry]) =>
               entry.provider === provider &&
               ((isRetained(entry, retentionCutoffMs) &&
-                (entry.records.length + entry.tailRecords.length > 0 ||
+                ((packedRecordStats(entry)?.count ?? entry.records.length) +
+                  entry.tailRecords.length >
+                  0 ||
                   entry.malformedRecords.length > 0)) ||
                 hasRetainedSuperseded(entry, retentionCutoffMs)) &&
               isWithinDirectory(filePath, dir),
@@ -1513,6 +1529,47 @@ export const make = Effect.gen(function* () {
       });
     }),
   );
+  /**
+   * Packs the records of rows no summary used since the last pass, and drops what summaries
+   * decoded from packed rows they no longer use. It holds the sync lock so that a save's record of
+   * which rows are durable follows each row it replaces.
+   */
+  const packIdleRows = Effect.gen(function* () {
+    const recent = usedRows;
+    usedRows = new WeakSet();
+    let packed = 0;
+    let released = 0;
+    let visited = 0;
+    for (const [filePath, entry] of fileCache) {
+      visited += 1;
+      if (visited % IDLE_ROW_PACK_YIELD_ROWS === 0) yield* Effect.yieldNow;
+      if (recent.has(entry) || usedRows.has(entry) || fileCache.get(filePath) !== entry) continue;
+      if (releaseRecords(entry)) {
+        released += 1;
+        continue;
+      }
+      const row = packRecords(entry);
+      if (row === undefined) continue;
+      fileCache.set(filePath, row);
+      if (durableFiles.get(filePath) === entry) durableFiles.set(filePath, row);
+      packed += 1;
+    }
+    if (packed + released === 0) return;
+    yield* Effect.logDebug("Packed idle transcript usage", {
+      packed,
+      released,
+      decodes: packedRecordDecodes(),
+    });
+  });
+  // Forked after the finalizer so a shutdown stops it before the final sync.
+  yield* Effect.sleep(IDLE_ROW_PACK_INTERVAL_MS).pipe(
+    Effect.andThen(syncLock.withPermit(packIdleRows)),
+    Effect.catchDefect((defect) =>
+      Effect.logError("Could not pack idle transcript usage", { cause: defect }),
+    ),
+    Effect.forever,
+    Effect.forkIn(scope),
+  );
   // Claim older caches promptly, before an older build sharing this directory rewrites them.
   // Forked after the finalizer so a shutdown stops this fiber before the final sync.
   yield* Effect.suspend(() => fileSystem.readDirectory(config.stateDir)).pipe(
@@ -2195,6 +2252,7 @@ export const make = Effect.gen(function* () {
       for (const [filePath, entry] of fileCache) {
         if (entry.provider !== provider) continue;
         const index = liveIndex.get(filePath);
+        if (index !== undefined) usedRows.add(entry);
         const includeCached =
           index === undefined &&
           reachesWindow(entry, windowStartMs) &&
@@ -2207,6 +2265,7 @@ export const make = Effect.gen(function* () {
           const file = retainedFiles[index]!;
           retainedFiles[index] = { ...file, records: [...file.records, ...superseded] };
         } else if (includeCached) {
+          usedRows.add(entry);
           retainedFiles.push({
             path: filePath,
             records: [...entry.records, ...entry.tailRecords, ...superseded],
@@ -2442,6 +2501,8 @@ export const make = Effect.gen(function* () {
       // A resolved tier derives from the same read, so the row keeps its read time and a
       // peer's later read of the file still wins the merge.
       for (const [filePath, entry] of fileCache) {
+        // A packed row holds no unresolved tier, and reading it would decode it.
+        if (packedRecordStats(entry) !== undefined) continue;
         const records = correctedBatch(entry.records);
         const tailRecords = correctedBatch(entry.tailRecords);
         if (records === entry.records && tailRecords === entry.tailRecords) continue;
