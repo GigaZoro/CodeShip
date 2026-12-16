@@ -156,6 +156,111 @@ function makeTurnEvent(input: {
 }
 
 describe("RunLoopGuard", () => {
+  it("gives a launched root chat the interactive budget, not the delegate one", () => {
+    const launchedRoot = {
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      createdBy: "agent" as const,
+      launchedFrom: { threadId: ThreadId.make("thread:launcher") },
+    };
+    const launchedRole = resolveRunLoopRole({
+      appThread: launchedRoot,
+      run: {},
+      message: { createdBy: "agent" },
+    });
+    assert.equal(launchedRole, "interactive");
+    assert.isAbove(
+      makeRunLoopGuardState({ role: launchedRole }).limits.maxToolCalls,
+      DEFAULT_RUN_LOOP_GUARD_SETTINGS.limits.delegated.maxToolCalls,
+    );
+    // MCP-launched threads store `delegatedFrom: null` at runtime; null is not a delegate.
+    assert.equal(
+      resolveRunLoopRole({
+        appThread: { ...launchedRoot, delegatedFrom: null as never },
+        run: {},
+        message: { createdBy: "agent" },
+      }),
+      "interactive",
+    );
+  });
+
+  it("keeps only the run a schedule starts on the scheduled budget", () => {
+    assert.equal(
+      resolveRunLoopRole({
+        appThread: {
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          createdBy: "agent",
+        },
+        run: {},
+        message: { createdBy: "agent", scheduledTaskId: ScheduledTaskId.make("sched:1") },
+      }),
+      "scheduled",
+    );
+    // Later wakes of a scheduled task's thread carry no scheduledTaskId and are continuation work,
+    // which can far outrun the scheduled cap, whoever created the thread.
+    for (const createdBy of ["user", "agent"] as const) {
+      assert.equal(
+        resolveRunLoopRole({
+          appThread: {
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            createdBy,
+          },
+          run: {},
+          message: { createdBy: "agent" },
+        }),
+        "interactive",
+        createdBy,
+      );
+    }
+    assert.equal(
+      resolveRunLoopRole({
+        appThread: {
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          createdBy: "agent",
+        },
+        run: { delegatedTaskId: NodeId.make("task:2") },
+        message: { createdBy: "agent" },
+      }),
+      "delegated",
+    );
+  });
+
+  it("gives workflow agent threads the delegated budget, not the maintenance one", () => {
+    for (const message of [{ createdBy: "system" as const }, { createdBy: "agent" as const }]) {
+      assert.equal(
+        resolveRunLoopRole({
+          appThread: {
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            createdBy: "system",
+            workflowRun: {
+              environmentId: EnvironmentId.make("env:local"),
+              runId: "wf_run1",
+              workflow: "review-changes",
+              step: "review:bugs",
+            },
+          },
+          run: {},
+          message,
+        }),
+        "delegated",
+        message.createdBy,
+      );
+    }
+  });
+
+  it("gives a person's prompt in a server-created thread the interactive budget", () => {
+    assert.equal(
+      resolveRunLoopRole({
+        appThread: {
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          createdBy: "system",
+        },
+        run: {},
+        message: { createdBy: "user" },
+      }),
+      "interactive",
+    );
+  });
+
   it("classifies interactive, scheduled, maintenance, and delegated runs accurately", () => {
     const baseMessage = {
       createdBy: "user" as const,
