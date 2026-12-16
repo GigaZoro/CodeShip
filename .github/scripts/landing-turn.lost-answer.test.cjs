@@ -234,7 +234,7 @@ test("only originHooks installs the origin transaction hook", () => {
     const source = fs.readFileSync(path.join(__dirname, file), "utf8").replace(owner, "");
     // A local clone's .git/hooks probe is separate from the bare origin.
     for (const [call] of source.matchAll(
-      /path\.(?:join|resolve)\([^()]*["']reference-transaction["']\s*\)/g,
+      /path\.(?:join|resolve)\([^()]*["']reference-transaction["']\s*,?\s*\)/g,
     )) {
       assert.match(call, /["']\.git["']/, file);
     }
