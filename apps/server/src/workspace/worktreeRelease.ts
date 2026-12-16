@@ -9,6 +9,8 @@ import { gitOutputLine } from "@t3tools/shared/git";
 import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
+import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import {
   OrchestrationV2AppThreadLineage,
   type OrchestrationV2ThreadShell,
@@ -36,6 +38,7 @@ import {
   gitObjectIdPattern as oid,
   listBackupsInDatabase,
   listPendingReleasesInDatabase,
+  modeBinding,
   queueReleaseInDatabase,
   releaseDigest,
   releaseReceiptPath,
@@ -53,6 +56,14 @@ export {
 } from "./WorktreeOwnershipStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { matchesSavedCaches, savedCacheDigest } from "./setupCacheBackup.ts";
+import {
+  inspectTrackedModes,
+  modeError,
+  reproduceTrackedModes,
+  trackedFiles,
+  verifyRestoredModes,
+  type TrackedFiles,
+} from "./worktreeModes.ts";
 import {
   BackupLinks,
   discardCopies,
@@ -128,18 +139,9 @@ export function worktreeOwner<T extends Pick<OrchestrationV2ThreadShell, "id" | 
 
 export interface CheckoutRecoveryOptions {
   readonly followUpAt?: number;
+  readonly restore?: ReleaseRequest;
   /** A claimed removal may resume the original checkout only after a read-only verification. */
-  readonly original?: Pick<
-    ReleaseRequest,
-    | "head"
-    | "identity"
-    | "directoryIdentity"
-    | "savedFiles"
-    | "savedCopiesV1"
-    | "savedSetupExtras"
-    | "savedSetupCaches"
-    | "requiresSetupProof"
-  > & {
+  readonly original?: ReleaseRequest & {
     readonly backupDirectory: string;
   };
   /** The checkout was materialized before setup. Setup may already have edited tracked files. */
@@ -471,6 +473,75 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
 
 const trackedIndex = (cwd: string) =>
   readGit(cwd, ["ls-files", "-v", "--stage", "-z"], { maxOutputBytes: 64 * 1024 * 1024 });
+
+const reproduceModes = (cwd: string, files: TrackedFiles, index: string, trial: boolean) =>
+  reproduceTrackedModes(cwd, files, index, (args, stdin) => readGit(cwd, args, { stdin }), trial);
+
+const captureModes = Effect.fn("WorktreeRelease.captureModes")(function* (request: ReleaseRequest) {
+  if (windowsSetupHost) return request;
+  const cwd = request.worktreePath;
+  const index = yield* trackedIndex(cwd);
+  const files = yield* inspectTrackedModes(cwd, index);
+  if (!files.length) return request;
+  if (!(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args))))
+    return yield* modeError(cwd, familyHookUnavailable);
+  const registration = yield* registeredReleaseCheckout(request, cwd);
+  if (typeof registration === "string") return yield* modeError(cwd, registration);
+  yield* readGit(cwd, ["diff-index", "--cached", "--quiet", request.head, "--"]);
+  if (index.split("\0").some((row) => row.endsWith("\t" + T3_PROJECT_FILE_NAME))) {
+    const config = yield* readGit(cwd, ["show", request.head + ":" + T3_PROJECT_FILE_NAME]);
+    if (parseT3ProjectFile(config)?.worktreeSparsePatternsPath !== undefined)
+      return yield* modeError(cwd, "Sparse checkout cannot guarantee the saved permissions.");
+  }
+  yield* reproduceModes(cwd, files, index, true);
+  const captured = {
+    ...request,
+    directoryIdentity: yield* checkoutDirectoryIdentity(cwd),
+    trackedModesV1: {
+      ...registration,
+      registration: yield* gitFileIdentity(NodePath.join(registration.admin, "gitdir")),
+      files,
+      binding: "",
+    },
+  };
+  captured.trackedModesV1.binding = modeBinding(captured);
+  return captured;
+});
+
+const sameTrackedFiles = Schema.toEquivalence(trackedFiles);
+const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
+  function* (
+    request: ReleaseRequest,
+    registration: { admin: string; common: string },
+    index: string,
+  ) {
+    const saved = request.trackedModesV1;
+    const cwd = request.worktreePath;
+    if (!saved) return yield* trackedPosixMetadataHold(cwd, index);
+    if (
+      windowsSetupHost ||
+      saved.binding !== modeBinding(request) ||
+      saved.common !== registration.common ||
+      saved.admin !== registration.admin ||
+      saved.registration !== (yield* gitFileIdentity(NodePath.join(registration.admin, "gitdir")))
+    )
+      return "tracked permissions belong to a different checkout or release request";
+    yield* readGit(cwd, ["diff-index", "--cached", "--quiet", request.head, "--"]);
+    const current = yield* inspectTrackedModes(cwd, index);
+    if (!sameTrackedFiles(current, saved.files))
+      return "tracked files or their permissions changed since release was queued";
+    return null;
+  },
+  Effect.catch((error) =>
+    Effect.succeed(
+      failedCheckHold(
+        "tracked POSIX metadata could not be preserved",
+        "verifying tracked permissions",
+        error,
+      ),
+    ),
+  ),
+);
 
 export const trackedPosixMetadataHold = Effect.fn("WorktreeRelease.trackedPosixMetadataHold")(
   function* (cwd: string, index?: string, options?: { readonly allowFlagged?: boolean }) {
@@ -1628,15 +1699,16 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     ...(savedSetupCaches ? { savedSetupCaches } : {}),
     ...(extras?.records === "" ? { requiresSetupProof: true as const } : {}),
   };
-  const body = yield* encodeRequest(savedRequest);
+  const approved = yield* captureModes(savedRequest);
+  const body = yield* encodeRequest(approved);
   const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
   const dbPath = input.dbPath ?? path.join(input.stateDir, STATE_DB_FILENAME);
   yield* Effect.uninterruptible(
     Effect.gen(function* () {
       if (Option.isSome(store)) {
-        yield* store.value.queueRelease({ request: savedRequest, requestJson: body });
+        yield* store.value.queueRelease({ request: approved, requestJson: body });
       } else {
-        yield* queueReleaseInDatabase(dbPath, savedRequest, body);
+        yield* queueReleaseInDatabase(dbPath, approved, body);
       }
       unpublished = false;
     }),
@@ -1776,6 +1848,19 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
   )
     return yield* refuse("The restored checkout belongs to another repository or branch.");
   const { admin } = registration;
+  const restore = options.restore;
+  const modes = restore?.trackedModesV1;
+  if (
+    restore &&
+    (!modes ||
+      windowsSetupHost ||
+      restore.worktreePath !== cwd ||
+      restore.branch !== branch ||
+      modes.common !== registration.common ||
+      modes.binding !== modeBinding(restore) ||
+      matchesFilesystemIdentity(identity, restore.identity))
+  )
+    return yield* refuse("The restored checkout does not match the permission receipt.");
   if (options.original && (yield* HostProcess.isWindows)) yield* clearWindowsRemovalLock(admin);
   const head = (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
   // The release belongs to a different checkout. Its receipt cannot authorize changes
@@ -1847,12 +1932,14 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
       return yield* refuse("Interrupted checkout contains local files.");
     yield* verifyRepair();
     yield* hook("prepare");
-    yield* readGit(cwd, ["read-tree", "-m", "-u", "HEAD"]);
+    // Permission-bound files must be born private, before a hook can observe them.
+    yield* readGit(cwd, modes ? ["read-tree", "HEAD"] : ["read-tree", "-m", "-u", "HEAD"]);
   }
   if (!(yield* fs.exists(index))) return yield* refuse("The restored checkout has no index.");
   yield* readGit(cwd, ["diff-index", "--cached", "--quiet", "HEAD", "--"]);
   yield* verifyVisibleTrackedFiles;
   const finish = Effect.fnUntraced(function* () {
+    if (modes) yield* verifyRestoredModes(cwd, modes.files, yield* trackedIndex(cwd));
     if (!pendingHook) return;
     const before = (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
     yield* hook("finish");
@@ -1865,10 +1952,15 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
       (yield* trackedStatus)
     )
       return yield* refuse("The restored checkout changed during its post-checkout hook.");
+    if (modes) yield* verifyRestoredModes(cwd, modes.files, yield* trackedIndex(cwd));
   });
   const changes = yield* trackedStatus;
   if (!changes && options.original) {
     const original = options.original;
+    if (original.trackedModesV1) {
+      const hold = yield* verifyOriginalModes(original, registration, yield* trackedIndex(cwd));
+      if (hold) return yield* refuse(hold);
+    }
     const saved = original.savedFiles;
     if (
       (original.savedSetupExtras && saved === undefined) ||
@@ -1930,10 +2022,17 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
     ) {
       // A failed hook may itself have removed these files. Repair is only safe before its first run.
       yield* verifyRepair();
+      const missing = new Set(entries.map((entry) => entry.slice(3)));
+      if (modes) {
+        if (!pendingHook) return yield* refuse("The restored checkout lost tracked files.");
+        const files = modes.files.filter((file) => missing.delete(file.path));
+        if (files.length) yield* reproduceModes(cwd, files, yield* trackedIndex(cwd), false);
+      }
       // The index still matches HEAD. Write only its missing paths and never replace existing files.
-      yield* readGit(cwd, ["checkout-index", "-z", "--stdin"], {
-        stdin: entries.map((entry) => entry.slice(3) + "\0").join(""),
-      });
+      if (missing.size)
+        yield* readGit(cwd, ["checkout-index", "-z", "--stdin"], {
+          stdin: [...missing].join("\0") + "\0",
+        });
       if (!(yield* trackedStatus)) return yield* finish();
     }
   }
@@ -2131,7 +2230,10 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const cwd = request.worktreePath;
-  if (request.family && !(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args))))
+  if (
+    (request.family || request.trackedModesV1) &&
+    !(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args)))
+  )
     return familyHookUnavailable;
   const registration = yield* registeredReleaseCheckout(request, projectRoot);
   if (typeof registration === "string") return registration;
@@ -2238,7 +2340,35 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
       }
     }
   }
-  const metadataHold = yield* trackedPosixMetadataHold(cwd, index);
+  if (request.trackedModesV1) {
+    if (request.trackedModesV1.binding !== modeBinding(request))
+      return "tracked permissions belong to a different release request";
+    const trial = yield* Effect.result(
+      reproduceModes(cwd, request.trackedModesV1.files, index, true),
+    );
+    if (Result.isFailure(trial))
+      return failedCheckHold(
+        "tracked permissions could not be restored",
+        "testing permission recovery",
+        trial.failure,
+      );
+  }
+  return yield* finalReleaseHold(request, projectRoot, registration, index);
+});
+
+export const finalReleaseHold = Effect.fn("WorktreeRelease.finalHold")(function* (
+  request: ReleaseRequest,
+  projectRoot: string,
+  registration: { admin: string; common: string },
+  index?: string,
+) {
+  const { admin, common } = registration;
+  const cwd = request.worktreePath;
+  const metadataHold = yield* verifyOriginalModes(
+    request,
+    registration,
+    index ?? (yield* trackedIndex(cwd)),
+  );
   if (metadataHold) return metadataHold;
 
   // Filesystem and history inspection may take minutes. Bind the resulting clearance to the

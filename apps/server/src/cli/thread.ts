@@ -1170,6 +1170,11 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
         saveIgnored: flags.saveIgnored,
       }).pipe(
         Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))),
+        Effect.catchIf(
+          (error) =>
+            error._tag === "GitCommandError" && error.operation === "WorktreeRelease.trackedModes",
+          (error) => Effect.fail(new ThreadUsageError({ detail: error.message })),
+        ),
         Effect.catchTags({
           WorktreeBackupError: (error) =>
             Effect.fail(new ThreadUsageError({ detail: error.message })),

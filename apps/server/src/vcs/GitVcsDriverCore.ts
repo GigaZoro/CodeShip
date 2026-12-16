@@ -7476,6 +7476,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ? Effect.gen(function* () {
           const cwd = worktreePath;
           const operation = "GitVcsDriver.createWorktree";
+          if (options.restoreWithModes) {
+            if (sparsePatterns !== null)
+              return yield* new GitCommandError({
+                operation,
+                cwd,
+                command: "git read-tree",
+                detail: "Sparse checkout cannot guarantee the saved permissions.",
+              });
+            return yield* options.restoreWithModes(cwd);
+          }
           const admin = yield* existingWorkspacePath(
             gitOutputLine(yield* runGitStdout(operation, cwd, ["rev-parse", "--absolute-git-dir"])),
           );

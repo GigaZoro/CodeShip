@@ -1284,7 +1284,8 @@ export const layer: Layer.Layer<
         );
         // WorkspaceGuard owns every checkout without a release record.
         if (!released) return "unreserved" as const;
-        const worktreePath = released.request.family ? canonical : input.worktreePath;
+        const verifiedRestore = !!(released.request.family || released.request.trackedModesV1);
+        const worktreePath = verifiedRestore ? canonical : input.worktreePath;
         if (input.readOnly) return yield* new ReadOnlyWorktreeRecoveryError();
         // Recover a verified setup plan or finish a stage Git has already unregistered.
         if (!exists && released?.stage === "releasing" && (yield* HostProcess.isWindows)) {
@@ -1384,10 +1385,13 @@ export const layer: Layer.Layer<
           yield* gitWorkflow.createWorktree({ cwd, refName: commitSha, path: worktreePath });
           return { plainRecreated: { project, worktreePath } } as const;
         }
-        const retryHook = input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt };
+        const retryHook = {
+          ...(input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt }),
+          ...(released.request.trackedModesV1 ? { restore: released.request } : {}),
+        };
         const prepareSetup = Effect.fnUntraced(function* (current: NonNullable<typeof released>) {
           if (current.stage !== "setup") {
-            yield* updateReleaseStage({
+            const prepared = yield* updateReleaseStage({
               worktreePath: canonical,
               state: "active",
               releaseStage: "setup",
@@ -1395,6 +1399,8 @@ export const layer: Layer.Layer<
               holdReason: null,
               expectedRequestJson: current.contents,
             });
+            if (!prepared)
+              return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
           }
           yield* rememberWorktreeBackup(current.request, config.dbPath);
           return {
@@ -1460,19 +1466,18 @@ export const layer: Layer.Layer<
           .pipe(Effect.orElseSucceed(() => null));
         const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
         if (!base) return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
-        // The family stage verifies Git registration and files before its setup stage is published.
-        // A singleton may already owe setup if Git added its checkout just before interruption.
-        if (released.request.family) {
-          if (released.stage !== "restoring") {
-            yield* updateReleaseStage({
-              worktreePath: canonical,
-              state: "released",
-              releaseStage: "restoring",
-              expectedRequestJson: released.contents,
-            });
-          }
+        // A receipt with permissions must survive interruption until the new files are verified.
+        if (verifiedRestore && released.stage !== "restoring") {
+          const reserved = yield* updateReleaseStage({
+            worktreePath: canonical,
+            state: "released",
+            releaseStage: "restoring",
+            expectedRequestJson: released.contents,
+          });
+          if (!reserved)
+            return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
         }
-        const singletonSetup = released.request.family ? undefined : yield* prepareSetup(released);
+        const singletonSetup = verifiedRestore ? undefined : yield* prepareSetup(released);
         const restoreOptions = {
           releasedBranch: {
             previousHead: released.request.head,
@@ -1487,7 +1492,14 @@ export const layer: Layer.Layer<
             baseRef: base.refName,
             durableRefs: [released.request.durableRef, ...(released.request.alsoDurable ?? [])],
           },
-          ...(released.request.family ? { releasedFamily: true, ...retryHook } : {}),
+          ...(verifiedRestore ? { releasedFamily: true } : {}),
+          ...(input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt }),
+          ...(retryHook.restore
+            ? {
+                restoreWithModes: (target: string) =>
+                  gitWorkflow.recoverInterruptedWorktree(target, cwd, branch, retryHook),
+              }
+            : {}),
         };
         if (localBranchNames.includes(branch)) {
           yield* gitWorkflow.createWorktree(
@@ -1506,7 +1518,7 @@ export const layer: Layer.Layer<
             restoreOptions,
           );
         }
-        if (released.request.family) {
+        if (verifiedRestore) {
           yield* gitWorkflow.recoverInterruptedWorktree(worktreePath, cwd, branch, retryHook);
           return yield* prepareSetup(released);
         }

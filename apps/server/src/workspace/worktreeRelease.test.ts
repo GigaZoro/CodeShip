@@ -368,6 +368,8 @@ it.live.skipIf(isWindowsHost)(
       const tracked = path.join(checkout, ".gitignore");
       const darwin = (yield* HostProcess.Platform) === "darwin";
       const fork = tracked + "/..namedfork/rsrc";
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
       if (darwin) yield* fs.writeFileString(fork, "owner data");
       else
         yield* Effect.promise(() =>
@@ -378,8 +380,11 @@ it.live.skipIf(isWindowsHost)(
             tracked,
           ]),
         );
-      yield* queueRelease(fixture);
-      const request = yield* readQueuedRequest(checkout);
+      const failure = yield* Effect.flip(queueRelease(fixture));
+      expect(failure.message).toContain(
+        darwin ? 'resource fork at ".gitignore"' : 'extended attributes or ACL at ".gitignore"',
+      );
+      expect(yield* readQueuedRequest(checkout)).toEqual(request);
       expect(yield* releaseHold(request, project)).toContain(
         darwin ? 'resource fork at ".gitignore"' : 'extended attributes or ACL at ".gitignore"',
       );
@@ -398,6 +403,57 @@ it.live.skipIf(isWindowsHost)(
           ]),
         );
       expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "binds stricter permissions to the exact release and tracked blob",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { checkout, fs, project, path } = fixture;
+      const file = path.join(checkout, ".gitignore");
+      const original = yield* fs.readFileString(file);
+      yield* fs.chmod(file, 0o600);
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(request, project)).toBeNull();
+      expect(
+        yield* releaseHold({ ...request, runId: RunId.make("other") }, project),
+      ).not.toBeNull();
+      const saved = request.trackedModesV1!;
+      for (const change of [{ path: "other" }, { uid: saved.files[0]!.uid + 1 }, { mode: 0o644 }]) {
+        const altered = {
+          ...request,
+          trackedModesV1: { ...saved, files: [{ ...saved.files[0]!, ...change }] },
+        };
+        expect(yield* Effect.isFailure(decodeReleaseRequest(JSON.stringify(altered)))).toBe(true);
+      }
+      const pointer = path.join(fixture.admin, "gitdir");
+      yield* fs.rename(pointer, path.join(fixture.root, "old-pointer"));
+      yield* fs.writeFileString(
+        pointer,
+        yield* fs.readFileString(path.join(fixture.root, "old-pointer")),
+      );
+      expect(yield* releaseHold(request, project)).toContain("different checkout");
+      expect((yield* fs.stat(file)).mode & 0o777).toBe(0o600);
+      yield* queueRelease(fixture);
+      const refreshed = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(refreshed, project)).toBeNull();
+      const alias = path.join(fixture.root, "alias");
+      yield* fs.link(file, alias);
+      expect(yield* releaseHold(refreshed, project)).toContain("hard links");
+      yield* fs.remove(alias);
+      yield* fs.remove(file);
+      yield* fs.writeFileString(file, original);
+      yield* fs.chmod(file, 0o600);
+      expect(yield* releaseHold(refreshed, project)).not.toBeNull();
+      yield* fs.writeFileString(file, original + "local\n");
+      const error = yield* Effect.flip(queueRelease(fixture));
+      expect(error.message).toContain("blob");
+      expect((yield* fs.stat(file)).mode & 0o777).toBe(0o600);
+      expect(yield* fs.readFileString(file)).toBe(original + "local\n");
+      expect(yield* readQueuedRequest(checkout)).toEqual(refreshed);
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 

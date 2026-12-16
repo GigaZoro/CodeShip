@@ -34,7 +34,7 @@ def report_hold(kind, error, trace):
     if len(display) > 360:
         display = display[:140] + "..." + display[-217:]
     print(json.dumps({"path": display, "reason": reason}), file=sys.stderr)
-if spec.get("tracked"):
+if spec.get("tracked") or spec.get("modeFiles"):
     sys.excepthook = report_hold
     def timed_out(signum, frame):
         raise MetadataHold("POSIX metadata inspection timed out")
@@ -136,9 +136,23 @@ def tracked_entries():
         parts = name.split(b"/")
         require(len(parts) <= 128 and all(p and p not in (b".", b"..") and p.lower() != b".git" for p in parts))
         current_path = before
-        yield parts, mode, tag
+        yield parts, mode, tag, oid
         offset = end + 1
 
+def verify_blob(fd, st, oid):
+    h = hashlib.new("sha1" if len(oid) == 40 else "sha256")
+    h.update(b"blob %d\0" % st.st_size)
+    remaining = st.st_size
+    while remaining:
+        data = os.read(fd, min(remaining, 128 * 1024))
+        require(data, "incomplete tracked file")
+        h.update(data)
+        remaining -= len(data)
+    require(h.hexdigest().encode("ascii") == oid, "tracked bytes differ from Git blob")
+    require(st.st_ctime_ns == os.fstat(fd).st_ctime_ns, "tracked file changed")
+    os.lseek(fd, 0, os.SEEK_SET)
+
+saved_modes = []
 def inspect_tracked(root, root_st):
     global current_path
     mask = os.umask(0)
@@ -172,7 +186,7 @@ def inspect_tracked(root, root_st):
         global current_path
         for name, related in itertools.groupby(entries, lambda entry: entry[0][depth]):
             first = next(related)
-            parts, mode, tag = first
+            parts, mode, tag, oid = first
             current_path = b"/".join(parts[:depth + 1])
             if len(parts) > depth + 1:
                 group = [first, *related]
@@ -225,7 +239,21 @@ def inspect_tracked(root, root_st):
                 directory = mode == b"160000"
                 with opened(name, parent, directory) as (fd, st):
                     perms = 0o666 if mode == b"100644" else 0o777
-                    plain(st, perms & ~mask, stable_metadata(fd, st))
+                    expected = perms & ~mask
+                    actual = stat.S_IMODE(st.st_mode)
+                    capture = spec.get("captureModes")
+                    if capture and not directory and (actual != expected or capture == "all"):
+                        # Git can only retain owner execute. Never excuse added bits or a
+                        # change to the owner's ability to read, write or execute the file.
+                        require(actual & ~expected == 0 and (actual ^ expected) & 0o700 == 0,
+                                "nonstandard permissions")
+                        plain(st, actual, stable_metadata(fd, st))
+                        require(st.st_dev == root_st.st_dev and st.st_ino)
+                        verify_blob(fd, st, oid)
+                        saved_modes.append(dict(path=current_path.decode("utf8"), blob=oid.decode("ascii"),
+                            mode=actual, uid=st.st_uid, gid=st.st_gid, source="%d/%d" % (st.st_ino, st.st_ctime_ns)))
+                    else:
+                        plain(st, expected, stable_metadata(fd, st))
     plain(root_st, 0o777 & ~mask, stable_metadata(root, root_st))
     walk(root, tracked_entries(), 0)
     current_path = b"."
@@ -265,7 +293,7 @@ if spec.get("copyTo"):
         raise InterruptedError()
     signal.signal(signal.SIGTERM, cancelled)
 
-def copy_file(source, st, parent, name, provenance):
+def copy_file(source, st, parent, name, provenance, mode=None):
     # Node's utimes loses sub-microsecond precision. Create exclusively under pinned directories
     # and set the original timestamp through the descriptor, never through a replaceable name.
     require(st.st_uid == os.geteuid() and not (st.st_mode & 0o7000))
@@ -281,7 +309,7 @@ def copy_file(source, st, parent, name, provenance):
             else:
                 require(os.write(target, data) == len(data))
         os.ftruncate(target, st.st_size)
-        os.fchmod(target, stat.S_IMODE(st.st_mode))
+        os.fchmod(target, stat.S_IMODE(st.st_mode) if mode is None else mode)
         os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
         os.fsync(target)
         require(stable_metadata(target, os.fstat(target)) == provenance, "backup provenance differs")
@@ -297,6 +325,50 @@ def copy_file(source, st, parent, name, provenance):
         raise
     finally:
         os.close(target)
+
+def restore_modes(root, destination):
+    global current_path
+    limit = 4 * 1024 * 1024
+    data = sys.stdin.buffer.read(limit + 1)
+    require(len(data) <= limit, "permission record exceeds inspection limit")
+    files = json.loads(data)
+    mask = os.umask(0)
+    os.umask(mask)
+    with opened(destination, None, True) as (target, ts):
+        require(ts.st_dev == root_st.st_dev and not os.path.samestat(ts, root_st))
+        require(ts.st_uid == os.geteuid(), "unexpected checkout owner")
+        require(stat.S_IMODE(ts.st_mode) in (0o700, 0o777 & ~mask), "nonstandard permissions")
+        stable_metadata(target, ts)
+        for item in files:
+            current_path = item["path"].encode("utf8")
+            parts = current_path.split(b"/")
+            require(len(parts) <= 128 and all(p and p not in (b".", b"..") and p.lower() != b".git" for p in parts))
+            mode = item["mode"]
+            expected = (0o777 if mode & 0o100 else 0o666) & ~mask
+            require(mode & ~expected == 0 and (mode ^ expected) & 0o700 == 0, "nonstandard permissions")
+            require(item["uid"] == os.geteuid() and item["gid"] == ts.st_gid, "unexpected owner or group")
+            with contextlib.ExitStack() as stack:
+                src, dst = root, target
+                for part in parts[:-1]:
+                    src, _ = stack.enter_context(opened(part, src, True))
+                    try:
+                        os.mkdir(part, dir_fd=dst)
+                    except FileExistsError:
+                        pass
+                    dst, ds = stack.enter_context(opened(part, dst, True))
+                    require(ds.st_uid == item["uid"] and ds.st_gid == item["gid"] and ds.st_dev == ts.st_dev)
+                    require(stat.S_IMODE(ds.st_mode) == 0o777 & ~mask)
+                    stable_metadata(dst, ds)
+                name = parts[-1]
+                oid = item["blob"].encode("ascii")
+                with opened(name, src, False) as (fd, st):
+                    require(st.st_nlink == 1 and st.st_gid == item["gid"] and stat.S_IMODE(st.st_mode) == expected)
+                    verify_blob(fd, st, oid)
+                    copy_file(fd, st, dst, name, stable_metadata(fd, st), mode)
+                with opened(name, dst, False) as (fd, st):
+                    require(st.st_nlink == 1 and st.st_uid == item["uid"] and st.st_gid == item["gid"])
+                    require(stat.S_IMODE(st.st_mode) == mode, "restored permissions differ")
+                    verify_blob(fd, st, oid)
 
 def inspect_files(root, destination):
     data = sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
@@ -330,6 +402,8 @@ def inspect_files(root, destination):
 with opened(".", None, True) as (root, root_st):
     if spec.get("tracked"):
         inspect_tracked(root, root_st)
+    elif spec.get("modeFiles"):
+        restore_modes(root, spec["destination"])
     elif spec.get("files"):
         inspect_files(root, spec.get("copyTo"))
     elif "modules" in spec:
@@ -352,7 +426,7 @@ with opened(".", None, True) as (root, root_st):
                 record(str((fs.st_mode, fs.st_uid, fs.st_gid)).encode("ascii"))
                 record(dmeta)
                 record(fmeta)
-print(digest.hexdigest())
+print(json.dumps(saved_modes) if spec.get("captureModes") else digest.hexdigest())
 `;
 
 const inspectorPath = "/usr/bin/python3";
@@ -408,7 +482,8 @@ export async function inspectPosixMetadata(
         provenance?: ReadonlyMap<string, string | undefined>;
       }
     | { marker: "setup-running" | "setup-done" }
-    | { tracked: string; allowFlagged?: boolean; symlinks?: boolean },
+    | { tracked: string; allowFlagged?: boolean; symlinks?: boolean; captureModes?: true | "all" }
+    | { modeFiles: readonly object[]; destination: string },
   signal: AbortSignal,
   legacyDevice?: string,
 ): Promise<string | undefined> {
@@ -424,41 +499,55 @@ export async function inspectPosixMetadata(
           "tracked" in selection
             ? {
                 tracked: true,
+                captureModes: selection.captureModes,
                 ...(selection.allowFlagged ? { allowFlagged: true } : {}),
                 ...(selection.symlinks === undefined ? {} : { symlinks: selection.symlinks }),
               }
-            : "files" in selection
-              ? { files: true, copyTo: selection.copyTo }
-              : { ...selection, legacyDevice },
+            : "modeFiles" in selection
+              ? { modeFiles: true, destination: selection.destination }
+              : "files" in selection
+                ? { files: true, copyTo: selection.copyTo }
+                : { ...selection, legacyDevice },
         ),
         String(inspectorTimeoutMs / 1000 - 1),
       ],
-      { cwd, signal, timeout: inspectorTimeoutMs, maxBuffer: 1024, encoding: "utf8" },
+      {
+        cwd,
+        signal,
+        timeout: inspectorTimeoutMs,
+        maxBuffer: "tracked" in selection && selection.captureModes ? 4 * 1024 * 1024 : 1024,
+        encoding: "utf8",
+      },
     );
     const [processResult, inputResult] = await Promise.allSettled([
       command,
       "tracked" in selection
         ? NodeStreamPromises.pipeline([selection.tracked], command.child.stdin!)
-        : "files" in selection
-          ? NodeStreamPromises.pipeline(
-              [
-                selection.files
-                  .map((name) => `${name}\0${selection.provenance?.get(name) ?? ""}\0`)
-                  .join(""),
-              ],
-              command.child.stdin!,
-            )
-          : undefined,
+        : "modeFiles" in selection
+          ? NodeStreamPromises.pipeline([JSON.stringify(selection.modeFiles)], command.child.stdin!)
+          : "files" in selection
+            ? NodeStreamPromises.pipeline(
+                [
+                  selection.files
+                    .map((name) => `${name}\0${selection.provenance?.get(name) ?? ""}\0`)
+                    .join(""),
+                ],
+                command.child.stdin!,
+              )
+            : undefined,
     ]);
     if (processResult.status === "rejected") throw processResult.reason;
     if (inputResult.status === "rejected") throw inputResult.reason;
     const { stdout, stderr } = processResult.value;
+    if (!stderr && "tracked" in selection && selection.captureModes && stdout.endsWith("]\n"))
+      return stdout;
     if (!stderr && /^[a-f0-9]{64}\n$/.test(stdout)) return stdout.slice(0, -1);
   } catch (error) {
     signal.throwIfAborted();
-    if ("tracked" in selection) throw await trackedInspectionError(error);
+    if ("tracked" in selection || "modeFiles" in selection)
+      throw await trackedInspectionError(error);
   }
-  if ("tracked" in selection)
+  if ("tracked" in selection || "modeFiles" in selection)
     throw new Error("POSIX metadata inspector returned an incomplete report");
   return undefined;
 }

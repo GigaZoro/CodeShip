@@ -59,6 +59,7 @@ import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import { AwakeSinceWake } from "@t3tools/shared/AwakeTime";
 import { gitOutputLine } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NetService from "@t3tools/shared/Net";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -2575,6 +2576,7 @@ effectIt.live.each([
   "local base ref",
   "significant Unicode branch suffix",
   "significant Unicode base suffix",
+  ...(!isWindowsHost ? (["singleton stricter modes", "family stricter modes"] as const) : []),
 ] as const)(
   "preserves the recorded pull request base from CLI release through provider start: %s",
   (scenario) =>
@@ -2627,6 +2629,15 @@ effectIt.live.each([
       yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
       yield* fs.writeFileString(path.join(workspaceRoot, "README"), "shared history\n");
       yield* git(workspaceRoot, ["add", "README"]);
+      const modes = scenario.endsWith("stricter modes");
+      if (modes) {
+        yield* fs.makeDirectory(path.join(workspaceRoot, "tools"));
+        yield* fs.writeFileString(path.join(workspaceRoot, "tools/README"), "shared history\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, "tools/run"), "executable\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, "run"), "executable\n");
+        yield* git(workspaceRoot, ["add", "tools/README"]);
+        yield* git(workspaceRoot, ["add", "--chmod=+x", "tools/run", "run"]);
+      }
       yield* git(workspaceRoot, ["commit", "-m", "common root"]);
       const common = yield* git(workspaceRoot, ["rev-parse", "HEAD"]);
       yield* git(root, ["init", "--bare", path.join(root, "upstream.git")]);
@@ -2752,6 +2763,19 @@ effectIt.live.each([
           },
         });
       }
+      const permissions = (file: string) =>
+        fs.stat(path.join(worktreePath, file)).pipe(Effect.map((stat) => stat.mode & 0o777));
+      const ordinary = yield* permissions("README");
+      const executable = modes ? yield* permissions("run") : undefined;
+      if (modes) {
+        yield* fs.chmod(path.join(worktreePath, "README"), 0o666);
+        const hold = yield* Effect.flip(queueRelease);
+        expect(hold.message).toMatch(/nonstandard permissions.*README/);
+        expect(yield* getWorkspaceInDatabase(dbPath, worktreePath)).toBeNull();
+        expect(yield* permissions("README")).toBe(0o666);
+        yield* fs.chmod(path.join(worktreePath, "README"), 0o644);
+        yield* fs.chmod(path.join(worktreePath, "tools/run"), 0o755);
+      }
       yield* queueRelease;
       const queuedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
       expect(queuedRow?.releaseStage).toBe("queued");
@@ -2801,6 +2825,13 @@ effectIt.live.each([
       expect(harness.startTurn).toHaveBeenCalledOnce();
       expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(main);
       expect(yield* git(worktreePath, ["symbolic-ref", "HEAD"])).toBe("refs/heads/" + branch);
+      if (modes) {
+        expect(yield* permissions("README")).toBe(0o644);
+        expect(yield* permissions("tools/run")).toBe(0o755);
+        expect(yield* permissions("tools/README")).toBe(ordinary);
+        expect(yield* permissions("run")).toBe(executable);
+        expect(yield* fs.readFileString(path.join(worktreePath, "tools/run"))).toBe("executable\n");
+      }
       if (unicode) {
         expect(yield* gitWorkflow.currentBranch(worktreePath)).toBe(branch);
         expect(yield* git(workspaceRoot, ["rev-parse", "refs/heads/" + plainBranch])).toBe(main);

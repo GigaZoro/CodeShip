@@ -24,6 +24,7 @@ import {
 } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import { foldedWorkspacePath, resolveWorkspacePath } from "./workspaceLease.ts";
 import { SavedCopy } from "./worktreeBackup.ts";
+import { trackedFiles } from "./worktreeModes.ts";
 import { missingSetupPath, sameSetupFile } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
 export const CODESHIP_WORKTREE_OWNERS_V1 = "codeship_worktree_owners_v1" as const;
@@ -47,7 +48,7 @@ export const decodeReleaseMemberRow = Schema.decodeUnknownEffect(
 );
 
 const baseBranchName = Schema.NonEmptyString.check(Schema.isPattern(/^[^-]/));
-export const ReleaseRequest = Schema.Struct({
+const releaseData = Schema.Struct({
   threadId: ThreadId,
   runId: RunId,
   worktreePath: Schema.String,
@@ -78,6 +79,15 @@ export const ReleaseRequest = Schema.Struct({
   head: Schema.String.check(Schema.isPattern(gitObjectIdPattern)),
   identity: Schema.String,
   directoryIdentity: Schema.optional(Schema.String),
+  trackedModesV1: Schema.optional(
+    Schema.Struct({
+      common: Schema.NonEmptyString,
+      admin: Schema.NonEmptyString,
+      registration: Schema.NonEmptyString,
+      files: trackedFiles.check(Schema.isMinLength(1)),
+      binding: Schema.String,
+    }),
+  ),
 }).check(
   Schema.makeFilter(
     ({ savedCopiesV1, savedFiles }) =>
@@ -92,6 +102,25 @@ export const ReleaseRequest = Schema.Struct({
     );
   }),
 );
+export const releaseDigest = (value: string) =>
+  NodeCrypto.createHash("sha256").update(value).digest("hex");
+
+const encodeReleaseData = Schema.encodeSync(Schema.fromJsonString(releaseData));
+export const modeBinding = (request: typeof releaseData.Type) =>
+  releaseDigest(
+    encodeReleaseData({
+      ...request,
+      trackedModesV1: { ...request.trackedModesV1!, binding: "" },
+    }),
+  );
+export const ReleaseRequest = releaseData.check(
+  Schema.makeFilter(
+    (request) =>
+      !request.trackedModesV1 ||
+      (!!request.directoryIdentity && request.trackedModesV1.binding === modeBinding(request)) ||
+      "Tracked permissions do not belong to this release.",
+  ),
+);
 export type ReleaseRequest = typeof ReleaseRequest.Type;
 const requestJsonSchema = Schema.fromJsonString(ReleaseRequest);
 export const validateRequest = Schema.decodeEffect(ReleaseRequest);
@@ -99,8 +128,6 @@ export const encodeRequest = Schema.encodeEffect(requestJsonSchema);
 export const decodeReleaseRequest = Schema.decodeUnknownEffect(requestJsonSchema, {
   onExcessProperty: "error",
 });
-export const releaseDigest = (value: string) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex");
 
 export const worktreeReleaseName = (cwd: string) => workspaceIdForPath(cwd) + ".json";
 

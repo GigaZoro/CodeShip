@@ -797,6 +797,13 @@ For a local no-change handoff, use the primary checkout's branch, such as `refs/
 If earlier commits are preserved elsewhere, repeat `--also-durable-ref <full-ref>` for each
 additional local branch, remote-tracking branch or archive ref that covers them.
 
+On Linux and macOS, the release command checks tracked file permissions before queueing.
+If a regular file has stricter permissions than Git would create, CodeShip saves its mode
+in the release receipt and tests a fresh copy. The server checks again before removal.
+On a follow-up, CodeShip restores those permissions only for the same path and Git blob.
+If a check fails, inspect the reported path and preserve any local changes before retrying.
+You do not need to grant group write access to release the checkout.
+
 For a checkout with verified CodeShip setup, the release command can recreate the verified
 dependencies and environment links. It keeps additional ignored files in a private backup
 and reports the retained file allocation. A checkout whose installed files

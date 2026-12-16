@@ -96,6 +96,7 @@ import {
   releasePath,
   releaseReceiptPath,
   releaseHold,
+  finalReleaseHold,
   trackedPosixMetadataHold,
   type ReleaseRequest,
 } from "./workspace/worktreeRelease.ts";
@@ -3325,6 +3326,34 @@ const make = Effect.gen(function* () {
                   allowedOwnerThreadIds: group.map((member) => member.id),
                 });
                 if (!claimed.claimed) return claimed.reason;
+                // Claiming can wait on another writer. Recheck the permission receipt after that wait.
+                if (release.request.trackedModesV1) {
+                  const hold = yield* finalReleaseHold(
+                    release.request,
+                    project.workspaceRoot,
+                    release.request.trackedModesV1,
+                  ).pipe(Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))));
+                  const current = yield* ownershipStore.getWorkspace(release.canonicalPath);
+                  if (current?.state !== "releasing") return withdrawn;
+                  if (current.requestJson !== release.contents) {
+                    yield* ownershipStore.quarantineRelease({
+                      worktreePath: release.canonicalPath,
+                      expectedRequestJson: release.contents,
+                      holdReason: withdrawn,
+                    });
+                    return withdrawn;
+                  }
+                  if (hold) {
+                    yield* ownershipStore.setReleaseStage({
+                      worktreePath: release.canonicalPath,
+                      state: "active",
+                      releaseStage: "queued",
+                      expectedRequestJson: release.contents,
+                      holdReason: hold,
+                    });
+                    return hold;
+                  }
+                }
                 yield* prepared.success.pipe(
                   Effect.onError((cause) =>
                     ownershipStore

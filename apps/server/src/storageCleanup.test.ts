@@ -1297,6 +1297,51 @@ const packageRelease = Effect.fn("test.packageRelease")(function* () {
 const withLinkLimit = (limit: bigint, link = NodeFSP.link) =>
   Effect.provideService(BackupLinks, { limit: async () => limit, link });
 
+it.live.skipIf(isWindowsHost)("releases stricter tracked modes only as queued", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const store = yield* WorktreeOwnershipStore;
+      const local = yield* FileSystem.FileSystem;
+      let changeAtClaim = true;
+      const { fs, worktree, command, repo, input, service } = yield* packageRelease().pipe(
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...store,
+          claimRelease: (claim) =>
+            store.claimRelease(claim).pipe(
+              Effect.tap((result) =>
+                Effect.gen(function* () {
+                  if (!changeAtClaim || !result.claimed || claim.stage !== "releasing") return;
+                  changeAtClaim = false;
+                  yield* local
+                    .chmod(NodePath.join(claim.worktreePath, "tracked.txt"), 0o644)
+                    .pipe(Effect.orDie);
+                }),
+              ),
+            ),
+        }),
+      );
+      const regular = NodePath.join(worktree, "tracked.txt");
+      const executable = NodePath.join(worktree, "run");
+      yield* fs.writeFileString(executable, "run\n");
+      yield* fs.chmod(executable, 0o755);
+      yield* command(worktree, ["add", "--chmod=+x", "run"]);
+      yield* command(worktree, ["commit", "-m", "executable"]);
+      yield* command(repo, ["merge", "--ff-only", "feature"]);
+      yield* fs.chmod(regular, 0o600);
+      yield* queueWorktreeRelease(input);
+      expect((yield* service.runNow).entries[0]?.outcome).toBe("kept");
+      expect(changeAtClaim).toBe(false);
+      expect((yield* fs.stat(regular)).mode & 0o777).toBe(0o644);
+      expect((yield* fs.stat(executable)).mode & 0o777).toBe(0o755);
+      yield* queueWorktreeRelease(input);
+      const entry = (yield* service.runNow).entries[0];
+      expect(entry?.outcome, entry?.reason).toBe("removed");
+      expect(yield* fs.exists(worktree)).toBe(false);
+      expect((yield* store.getWorkspace(worktree))?.releaseStage).toBe("released");
+    }),
+  ),
+);
+
 it.live("releases linked and copied package aliases together during Windows removal", () =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -3212,7 +3257,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             latestRunCompletedAt: at(0),
           });
           fixture.setThreads([owner]);
-          const { savedFiles } = yield* queueWorktreeRelease({
+          const queue = queueWorktreeRelease({
             stateDir: fixture.config.stateDir,
             threadId: owner.id,
             runId,
@@ -3222,6 +3267,22 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               ? { saveIgnored: true }
               : {}),
           });
+          const alias = NodePath.join(worktree, "apps/server/node_modules/hardlinked.txt");
+          const linked = inPlace && !isWindowsHost;
+          if (linked) {
+            const before = yield* fixture.ownershipStore.getWorkspace(worktree);
+            const hold = yield* Effect.flip(queue);
+            expect(hold.message).toContain(
+              'unverified hard links at "apps/server/local-source.txt"',
+            );
+            expect(yield* fixture.ownershipStore.getWorkspace(worktree)).toEqual(before);
+            expect(yield* fs.readFileString(alias)).toBe("linked package source");
+            // Exercise the same setup hold when the installer creates its alias after queueing.
+            yield* fs.remove(alias);
+          }
+          const { savedFiles } = yield* queue;
+          if (linked)
+            yield* fs.link(NodePath.join(worktree, "apps/server/local-source.txt"), alias);
           const expiredCache = scenario === "idle dependencies removed after saving a build cache";
           if (scenario === "idle dependencies removed after queueing" || expiredCache) {
             const receipt = (yield* fixture.ownershipStore.getWorkspace(worktree))!.requestJson!;
