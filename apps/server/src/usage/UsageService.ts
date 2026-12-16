@@ -101,7 +101,11 @@ import {
   markPresent,
   mergeCachedSource,
   mergeScanEntry,
+  packedRecordDecodes,
+  packedRecordStats,
+  packRecords,
   pruneSuperseded,
+  releaseRecords,
   retainedSuperseded,
   settleTailGroups,
   PREVIOUS_SCAN_CACHE_DIRECTORY_NAME,
@@ -113,12 +117,6 @@ import {
   type CachedSource,
   type ScanCache,
 } from "./usageScanCache.ts";
-import {
-  packedRecordDecodes,
-  packedRecordStats,
-  packRecords,
-  releaseRecords,
-} from "./usagePackedRecords.ts";
 
 const LITELLM_RATES_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -156,7 +154,8 @@ const CACHE_GAP_RETRY_MS = 60_000;
 const SAVED_USAGE_LOAD_WAIT_MS = 20_000;
 // A row no summary used for one pass's interval keeps its records packed until a summary needs them.
 const IDLE_ROW_PACK_INTERVAL_MS = 10 * 60 * 1000;
-const IDLE_ROW_PACK_YIELD_ROWS = 64;
+// Packing a real history cost about 2 microseconds a record: a pass yields about every 4 ms.
+const IDLE_ROW_PACK_YIELD_RECORDS = 2_000;
 const MAX_STORE_RELISTS = 3;
 const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
 
@@ -356,7 +355,8 @@ export const make = Effect.gen(function* () {
       .digest("base64url");
 
   const fileCache: ScanCache = new Map();
-  /** Rows a summary read since the last idle pass; the pass packs the records of every other row. */
+  // A row the last idle pass found that no summary has read since stayed idle a whole interval.
+  let passedRows = new WeakSet<CachedFile>();
   let usedRows = new WeakSet<CachedFile>();
   // A peer can publish an arbitrarily old read under a new name, even after compaction.
   // Keep its per-path cutoff after the records themselves have been evicted.
@@ -1530,29 +1530,40 @@ export const make = Effect.gen(function* () {
     }),
   );
   /**
-   * Packs the records of rows no summary used since the last pass, and drops what summaries
-   * decoded from packed rows they no longer use. It holds the sync lock so that a save's record of
-   * which rows are durable follows each row it replaces.
+   * Packs the records of rows that stayed idle since the last pass, and drops what summaries
+   * decoded from packed rows they no longer use. A row stored since then, such as one a summary
+   * corrected after reading it, waits for the next pass. It holds the sync lock so that a save's
+   * record of which rows are durable follows each row it replaces.
    */
   const packIdleRows = Effect.gen(function* () {
-    const recent = usedRows;
+    const passed = passedRows;
+    const used = usedRows;
+    passedRows = new WeakSet();
     usedRows = new WeakSet();
     let packed = 0;
     let released = 0;
-    let visited = 0;
+    let work = 0;
     for (const [filePath, entry] of fileCache) {
-      visited += 1;
-      if (visited % IDLE_ROW_PACK_YIELD_ROWS === 0) yield* Effect.yieldNow;
-      if (recent.has(entry) || usedRows.has(entry) || fileCache.get(filePath) !== entry) continue;
-      if (releaseRecords(entry)) {
-        released += 1;
-        continue;
+      let row = entry;
+      work += 1;
+      if (passed.has(entry) && !used.has(entry) && !usedRows.has(entry)) {
+        if (packedRecordStats(entry) !== undefined) {
+          if (releaseRecords(entry)) released += 1;
+        } else {
+          work += entry.records.length;
+          row = packRecords(entry) ?? entry;
+          if (row !== entry) {
+            fileCache.set(filePath, row);
+            if (durableFiles.get(filePath) === entry) durableFiles.set(filePath, row);
+            packed += 1;
+          }
+        }
       }
-      const row = packRecords(entry);
-      if (row === undefined) continue;
-      fileCache.set(filePath, row);
-      if (durableFiles.get(filePath) === entry) durableFiles.set(filePath, row);
-      packed += 1;
+      passedRows.add(row);
+      if (work >= IDLE_ROW_PACK_YIELD_RECORDS) {
+        work = 0;
+        yield* Effect.yieldNow;
+      }
     }
     if (packed + released === 0) return;
     yield* Effect.logDebug("Packed idle transcript usage", {

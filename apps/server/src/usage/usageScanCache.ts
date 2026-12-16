@@ -1,3 +1,5 @@
+import * as NodeZlib from "node:zlib";
+
 import type { UsageProviderKind } from "@t3tools/contracts/usage";
 import type {
   TranscriptUsageFormat,
@@ -882,14 +884,14 @@ const serializeRecord = (record: UsageRecord, tables: InternTables): SerializedR
 ];
 
 /** One row's records in the saved record format, with model and session tables of their own. */
-export function encodeRecordBatch(records: readonly UsageRecord[]): string {
+function encodeRecordBatch(records: readonly UsageRecord[]): string {
   const tables = makeInternTables();
   const rows = records.map((record) => serializeRecord(record, tables));
   return JSON.stringify([tables.models, tables.sessions, rows]);
 }
 
 /** Reverses encodeRecordBatch; null when the batch is not one it wrote. */
-export function decodeRecordBatch(
+function decodeRecordBatch(
   batch: string,
   provider: UsageProviderKind,
 ): readonly UsageRecord[] | null {
@@ -906,7 +908,99 @@ export function decodeRecordBatch(
   return records;
 }
 
+/** Measured on a real history: a row of fewer records takes more memory packed than plain. */
+const MIN_PACKED_RECORDS = 4;
+
+export interface PackedRecordStats {
+  readonly count: number;
+  readonly latestMs: number;
+}
+
+interface PackedRecords {
+  readonly provider: UsageProviderKind;
+  readonly stats: PackedRecordStats;
+  readonly bytes: Uint8Array;
+  decoded: readonly UsageRecord[] | undefined;
+}
+
+const packedRows = new WeakMap<CachedFile, PackedRecords>();
+let packedDecodes = 0;
+
+/** Times this process decoded packed records; a request that reads only plain rows adds none. */
+export const packedRecordDecodes = (): number => packedDecodes;
+
+/** The count and latest time of a packed row's records, read without decoding them. */
+export const packedRecordStats = (entry: CachedFile): PackedRecordStats | undefined =>
+  packedRows.get(entry)?.stats;
+
+function unpackRecords(packed: PackedRecords): readonly UsageRecord[] {
+  if (packed.decoded !== undefined) return packed.decoded;
+  packedDecodes += 1;
+  const records = decodeRecordBatch(
+    NodeZlib.inflateRawSync(packed.bytes).toString("utf8"),
+    packed.provider,
+  );
+  if (records === null) throw new Error("Packed transcript usage records did not decode.");
+  return records;
+}
+
+/**
+ * A copy of the row whose records stay deflated in the saved record format until something reads
+ * them. A spread of the copy is a plain row again. Rows whose history makes every summary read
+ * their records stay plain, as do rows holding a tier a later summary resolves in place.
+ */
+export function packRecords(entry: CachedFile): CachedFile | undefined {
+  if (
+    packedRows.has(entry) ||
+    entry.superseded !== undefined ||
+    entry.peerTails !== undefined ||
+    entry.peerTailGroups !== undefined
+  )
+    return undefined;
+  const { records, provider, ...rest } = entry;
+  if (
+    records.length < MIN_PACKED_RECORDS ||
+    records.some((record) => record.provider !== provider) ||
+    unresolvedTurns(entry).length > 0
+  )
+    return undefined;
+  const batch = encodeRecordBatch(records);
+  // A record the saved format cannot carry keeps its row plain, so reading a packed row never fails.
+  if (decodeRecordBatch(batch, provider) === null) return undefined;
+  const packed: PackedRecords = {
+    provider,
+    stats: {
+      count: records.length,
+      latestMs: records.reduce((latest, record) => Math.max(latest, record.timestampMs), -Infinity),
+    },
+    // zlib returns a view into a larger output chunk; the copy keeps only the packed bytes.
+    bytes: new Uint8Array(NodeZlib.deflateRawSync(batch)),
+    decoded: undefined,
+  };
+  const row: CachedFile = {
+    ...rest,
+    provider,
+    get records() {
+      packed.decoded = unpackRecords(packed);
+      return packed.decoded;
+    },
+  };
+  packedRows.set(row, packed);
+  return row;
+}
+
+/** Drops a packed row's decoded records until something reads them again. */
+export function releaseRecords(entry: CachedFile): boolean {
+  const packed = packedRows.get(entry);
+  if (packed?.decoded === undefined) return false;
+  packed.decoded = undefined;
+  return true;
+}
+
 function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile {
+  const packed = packedRows.get(entry);
+  // A save decodes packed records without keeping them, so a full save leaves every row packed.
+  const records = packed === undefined ? entry.records : unpackRecords(packed);
   const groups: string[] = [];
   let groupIndex: Map<string, number> | undefined;
   return {
@@ -918,7 +1012,7 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
     ...(entry.missingSinceMs === undefined ? {} : { ms: entry.missingSinceMs }),
     ...(entry.presentSinceMs === undefined ? {} : { ps: entry.presentSinceMs }),
     p: entry.provider,
-    r: entry.records.map((record) => serializeRecord(record, tables)),
+    r: records.map((record) => serializeRecord(record, tables)),
     t: entry.tailRecords.map((record) => serializeRecord(record, tables)),
     ...(entry.priorReads === undefined ? {} : { pr: entry.priorReads }),
     ...(entry.peerTails === undefined

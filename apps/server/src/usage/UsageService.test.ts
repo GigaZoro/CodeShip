@@ -60,7 +60,6 @@ import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
 import * as UsageService from "./UsageService.ts";
-import { packedRecordDecodes } from "./usagePackedRecords.ts";
 import { DESKTOP_HOST_SCOPE_ENV, physicalSourceIdOf } from "./usageTranscriptReader.ts";
 import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
@@ -68,6 +67,7 @@ import {
   isLegacyScanCacheFileName,
   LEGACY_SCAN_CACHE_DIRECTORY_NAMES,
   isScanCacheInput,
+  packedRecordDecodes,
   SCAN_CACHE_DIRECTORY_NAME,
   SCAN_CACHE_PIECE_CHARS,
   scanCacheDocumentPieces,
@@ -6919,19 +6919,35 @@ describe("UsageService", () => {
           },
         })}\n`;
       const dir = NodePath.dirname(transcript);
-      // The message both old transcripts hold is counted once, and the jump in Codex totals is malformed.
-      yield* write(NodePath.join(dir, "old-a.jsonl"), [old(1, 3), old(2, 5)], OLD);
-      yield* write(NodePath.join(dir, "old-b.jsonl"), [old(2, 5), old(3, 7)], OLD);
+      // Every row holds enough records to pack. The message both old transcripts hold is counted
+      // once, and the jump in Codex totals is malformed.
+      yield* write(
+        NodePath.join(dir, "old-a.jsonl"),
+        [old(1, 3), old(2, 5), old(4, 1), old(5, 1)],
+        OLD,
+      );
+      yield* write(
+        NodePath.join(dir, "old-b.jsonl"),
+        [old(2, 5), old(3, 7), old(6, 1), old(7, 1)],
+        OLD,
+      );
       yield* write(
         NodePath.join(home, "codex", "sessions", "rollout.jsonl"),
         [
           `${JSON.stringify({ type: "turn_context", payload: { model: "gpt-6-astra" } })}\n`,
           codexLine(10, 10),
+          codexLine(10, 20),
+          codexLine(10, 30),
           codexLine(10, 40),
+          codexLine(10, 70),
         ],
         OLD,
       );
-      yield* write(transcript, [claudeLine(10, 11)], "2026-08-01T10:00:00Z");
+      yield* write(
+        transcript,
+        [claudeLine(10, 11), claudeLine(11, 1), claudeLine(12, 1), claudeLine(13, 1)],
+        "2026-08-01T10:00:00Z",
+      );
       const wide: UsageSummaryInput = { ...WINDOW, sinceDay: UsageDay.make("2026-05-20") };
       yield* Effect.gen(function* () {
         const service = yield* UsageService.make;
@@ -6943,8 +6959,8 @@ describe("UsageService", () => {
         const narrowUsage = yield* read(WINDOW);
         const claudeOutput = ({ buckets }: { readonly buckets: readonly UsageBucket[] }) =>
           totalOutputTokens({ buckets: buckets.filter((bucket) => bucket.provider === "claude") });
-        assert.strictEqual(claudeOutput(wideUsage), 26);
-        assert.strictEqual(claudeOutput(narrowUsage), 11);
+        assert.strictEqual(claudeOutput(wideUsage), 33);
+        assert.strictEqual(claudeOutput(narrowUsage), 14);
         assert.strictEqual(
           wideUsage.sources.find((s) => s.fingerprint.provider === "codex")?.malformedRecords,
           1,
@@ -6973,7 +6989,14 @@ describe("UsageService", () => {
       );
       yield* Effect.forEach(
         transcripts,
-        (file, index) => Effect.promise(() => NodeFSP.writeFile(file, claudeLine(index + 1, 5))),
+        (file, index) =>
+          Effect.promise(() =>
+            NodeFSP.writeFile(
+              file,
+              // Four records, the fewest a pass packs.
+              [1, 2, 3, 4].map((line) => claudeLine(index * 10 + line, 5)).join(""),
+            ),
+          ),
         { discard: true },
       );
       yield* Effect.gen(function* () {
@@ -6987,7 +7010,7 @@ describe("UsageService", () => {
 
         yield* Effect.promise(() => NodeFSP.appendFile(transcripts[1]!, claudeLine(100, 7)));
         const decodesBefore = packedRecordDecodes();
-        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 32);
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 107);
         // Every row was packed; the grown one extends its saved records with the appended line.
         assert.strictEqual(packedRecordDecodes() - decodesBefore, 5);
         yield* service.awaitPersisted;
@@ -6995,8 +7018,67 @@ describe("UsageService", () => {
         assert.notStrictEqual(saved.path, full.path);
         assert.deepStrictEqual(Object.keys(saved.document.files), [transcripts[1]]);
         yield* Effect.forEach(transcripts, (file) => fs.remove(file), { discard: true });
-        assert.strictEqual(yield* outputTokensAfterRestart, 32);
+        assert.strictEqual(yield* outputTokensAfterRestart, 107);
       }).pipe(Effect.provide(layerService({ prefix: "usage-packed-delta", home, settings })));
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live("waits a whole idle interval before packing a row a summary corrected", () =>
+    Effect.gen(function* () {
+      const { settings, home } = yield* setup;
+      yield* TestClock.setTime(CURSOR_NOW);
+      const sessions = NodePath.join(home, "codex", "sessions");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(sessions, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(sessions, "run.jsonl"),
+          [
+            { type: "session_meta", payload: { id: "session", model_provider: "openai" } },
+            { type: "turn_context", payload: { model: "gpt-6-astra", turn_id: "turn" } },
+            ...[1, 2, 3, 4].map((outputTokens) => ({
+              type: "event_msg",
+              timestamp: `2026-08-01T10:0${outputTokens}:00Z`,
+              payload: {
+                type: "token_count",
+                info: { last_token_usage: { input_tokens: 0, output_tokens: outputTokens } },
+              },
+            })),
+          ]
+            .map((record) => encodeUnknownJsonString(record))
+            .join("\n") + "\n",
+        );
+      });
+      yield* Effect.gen(function* () {
+        let tiersKnown = false;
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(CodexUsageHistory.CodexUsageHistory, {
+            resolve: (requests) =>
+              Effect.succeed(
+                new Map(tiersKnown ? requests.map((request) => [request, "fast"] as const) : []),
+              ),
+          }),
+        );
+        const readCodex = Effect.map(service.readSummary(WINDOW), totalOutputTokens);
+        const decodesOfRead = Effect.gen(function* () {
+          const before = packedRecordDecodes();
+          assert.strictEqual(yield* readCodex, 10);
+          return packedRecordDecodes() - before;
+        });
+        yield* readCodex;
+        yield* service.awaitPersisted;
+        // The pass at 10 minutes finds the row while its tier is unresolved.
+        yield* TestClock.adjust("11 minutes");
+        tiersKnown = true;
+        yield* readCodex;
+        yield* service.awaitPersisted;
+
+        // The pass at 20 minutes finds the row the resolved tier replaced for the first time.
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(yield* decodesOfRead, 0);
+        yield* service.awaitPersisted;
+        // The pass at 30 minutes finds the row read since; the one at 40 packs it.
+        yield* TestClock.adjust("20 minutes");
+        assert.strictEqual(yield* decodesOfRead, 1);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-packed-corrected", home, settings })));
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
   it.live("keeps two services that share a state directory to the rows each one saw change", () =>
