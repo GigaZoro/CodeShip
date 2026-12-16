@@ -5,6 +5,11 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import {
+  balanceByDuration,
+  readServerDurations,
+  serverDurationMs,
+} from "./server-test-durations.ts";
 import { GIT_OUTPUT_MAX_BYTES, rerunAfterTimeout } from "../../.github/scripts/git-history.cjs";
 
 // vp test supplies these defaults before Node loads Vitest, preserving even empty overrides.
@@ -645,36 +650,6 @@ export function countServerTestGroups(
   ).length;
 }
 
-// Median duration (ms) of an unrecorded apps/server test file, matching WeightedShardSequencer.
-const UNRECORDED_SERVER_FILE_WEIGHT_MS = 600;
-const SERVER_SHARD_WEIGHTS_RELATIVE = NodePath.join(
-  "apps",
-  "server",
-  "src",
-  "testUtils",
-  "shardWeights.json",
-);
-
-export function loadServerTestWeightsMs(root: string): ReadonlyMap<string, number> {
-  const raw = unlessAbsent(() =>
-    NodeFS.readFileSync(NodePath.join(root, SERVER_SHARD_WEIGHTS_RELATIVE), "utf8"),
-  );
-  const weights = new Map<string, number>();
-  if (raw === undefined) return weights;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return weights;
-    for (const [file, seconds] of Object.entries(parsed)) {
-      if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) {
-        weights.set(file, Math.max(1, Math.round(seconds * 1_000)));
-      }
-    }
-  } catch {
-    return weights;
-  }
-  return weights;
-}
-
 // Workspaces whose unused exports `knip:check` reports.
 const KNIP_EXPORT_WORKSPACES = [
   "apps/server",
@@ -900,31 +875,15 @@ export function cachedTestTasks(
       // Balance server groups across K serial chains by duration-weighted LPT, then move each
       // chain's directly affected groups to its front without changing group membership,
       // chain loads, commands, or cache keys.
-      const weightsMs = loadServerTestWeightsMs(normalizedRoot);
-      const weightedGroups = activeGroups
-        .map(({ group, task }, index) => ({
+      const duration = serverDurationMs(readServerDurations(normalizedRoot), platform);
+      const serverChainGroups = balanceByDuration(
+        activeGroups.map(({ group, task }) => ({
           task,
-          index,
           priority: group.some((file) => priorityFiles.has(file)),
-          weight: group.reduce((total, file) => {
-            const key = relativeTestPath(directory, NodePath.join(normalizedRoot, file));
-            return total + (weightsMs.get(key) ?? UNRECORDED_SERVER_FILE_WEIGHT_MS);
-          }, 0),
-        }))
-        .toSorted((left, right) => right.weight - left.weight || left.index - right.index);
-      const serverChainGroups: Array<Array<(typeof weightedGroups)[number]>> = Array.from(
-        { length: serverChains },
-        () => [],
+          weight: group.reduce((total, file) => total + duration(file), 0),
+        })),
+        serverChains,
       );
-      const serverChainLoad: Array<number> = Array.from({ length: serverChains }, () => 0);
-      for (const entry of weightedGroups) {
-        let chain = 0;
-        for (let index = 1; index < serverChains; index += 1) {
-          if (serverChainLoad[index]! < serverChainLoad[chain]!) chain = index;
-        }
-        serverChainGroups[chain]!.push(entry);
-        serverChainLoad[chain]! += entry.weight;
-      }
       for (const chainGroups of serverChainGroups) {
         const ordered = [
           ...chainGroups.filter((entry) => entry.priority),

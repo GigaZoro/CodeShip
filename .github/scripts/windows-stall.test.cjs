@@ -9,28 +9,28 @@ const {
 const MINUTE = 60_000;
 const started = Date.UTC(2026, 11, 11, 17);
 
-test("only recorded durations exceeded by more than fifteen seconds produce outliers", () => {
+test("Windows flags cases strictly above a quarter of their timeout without a file weight", () => {
   const result = {
-    file: "apps/server/src/Example.test.ts",
+    file: "apps/server/src/vcs/GitVcsDriverCore.renamed.test.ts",
     name: "continues after a stall",
     startTime: started + 7 * MINUTE + 200,
-    durationMs: 17_001,
+    durationMs: 2_501,
     state: "failed",
   };
   assert.equal(typeof testDurationOutlier, "function", "Windows needs a duration outlier guard");
-  assert.equal(testDurationOutlier({ ...result, durationMs: 17_000 }, 2000, started), null);
+  assert.equal(testDurationOutlier({ ...result, durationMs: 2_500 }, 10_000, started), null);
   assert.equal(testDurationOutlier(result, undefined, started), null);
-  assert.equal(testDurationOutlier({ ...result, state: "skipped" }, 2000, started), null);
-  assert.deepEqual(testDurationOutlier(result, 2000, started), {
+  assert.equal(testDurationOutlier({ ...result, state: "skipped" }, 10_000, started), null);
+  assert.deepEqual(testDurationOutlier(result, 10_000, started), {
     file: result.file,
     name: result.name,
     failed: true,
     startTime: result.startTime,
     durationMs: result.durationMs,
-    recordedMs: 2000,
+    timeoutMs: 10_000,
     minute: 7,
   });
-  assert.equal(testDurationOutlier({ ...result, state: "passed" }, 2000, started).failed, false);
+  assert.equal(testDurationOutlier({ ...result, state: "passed" }, 10_000, started).failed, false);
 });
 
 test("job minutes are completed minutes since the runner started the job", () => {

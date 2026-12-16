@@ -30,7 +30,7 @@
 // Each pass records the tree it checked, and the pre-push hook refuses a push
 // to main without one.
 import * as NodeCrypto from "node:crypto";
-import { shardFiles } from "./lib/windows-landing.ts";
+import { readServerDurations, shardFiles } from "./lib/server-test-durations.ts";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -95,6 +95,7 @@ import {
   MAX_SERVER_CHAINS,
   nameKey,
   serverTestChainCount,
+  TEST_FILE,
   unlessAbsent,
 } from "./lib/cached-tests.ts";
 import {
@@ -2507,6 +2508,19 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   });
   yield* requireOnDisk(files);
+  const durations = yield* Effect.try({
+    try: () => readServerDurations(root),
+    catch: (cause) => `check:changed cannot read server test durations: ${String(cause)}`,
+  });
+  const stale = Object.keys(durations).filter(
+    (file) =>
+      !file.startsWith("apps/server/") || !TEST_FILE.test(file) || !regularWorkspaceFiles.has(file),
+  );
+  if (stale.length) {
+    return yield* Effect.fail(
+      `Stale server test durations: ${stale.join(", ")}. Remove or rename these keys in shardWeights.json.`,
+    );
+  }
   const invalidUncached = yield* Effect.try({
     try: () =>
       invalidUncachedTests(
@@ -2774,7 +2788,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ? selectedTests
       : shard === "checks"
         ? []
-        : shardFiles(selectedTests, Number(shard.split("/")[0]), Number(shard.split("/")[1]));
+        : shardFiles(
+            selectedTests,
+            Number(shard.split("/")[0]),
+            Number(shard.split("/")[1]),
+            durations,
+            "win32",
+            (file) => file,
+          );
   const vitestSet = new Set(vitestTests);
   const priorityTests = directTests({
     changed: files,

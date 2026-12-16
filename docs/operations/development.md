@@ -75,6 +75,11 @@ executable, and with at least 2 GiB free, under `/tmp` on POSIX when the system 
 otherwise the system temp folder) that is removed when the group ends.
 Within each balanced server chain, groups holding a test the change edits, a test beside an edited file, or a test naming an edited file by non-module relative path or `@test-input` run first.
 All other groups stay heaviest first without changing group membership or cache keys.
+The [duration table](../../apps/server/src/testUtils/shardWeights.json) holds milliseconds by
+platform for both server shards and these chains. When deleting or renaming a measured test,
+remove or rename its key in the same change. A new file uses the platform median until the
+[weekly refresh](../../automations/server-test-durations.md) measures it. A platform without
+any samples uses Linux timings.
 Selected `node --test` suites run ahead of the Vitest step.
 If Vite+ interrupts an in-flight
 group after another group fails, the test step runs it again and reports failures across the full

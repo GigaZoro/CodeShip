@@ -19,7 +19,8 @@
       "needs": "the CodeShip desktop app in use there, which writes ~/.t3/userdata/ui-feedback/ui-feedback.md, and the Azure DevOps sign-in",
       "ready": "ui-feedback-export"
     },
-    "CodeShip: weekly review recall": "one"
+    "CodeShip: weekly review recall": "one",
+    "CodeShip: refresh server test durations": "one"
   },
   "$scheduled_tasks": "The weekly sync is gated by scripts/upstream-drift-radar.mjs --needs-run so clean upstream merges without conflicts or security advisories skip with 0 LLM calls. Translations are gated by scripts/i18n-diff-gate.mjs --needs-run so zero-drift days skip with 0 LLM calls. Weekly UI feedback triage runs on Zoro-PC, with MacBook-Pro-Andrii as its backup, because only a machine that runs the Electron desktop app has ~/.t3/userdata/ui-feedback/ui-feedback.md (absent on headless Zoro-VPS). Each holds only its own captures, so a run reads the other one's export through Linked environments. Scheduled tasks use quota-aware Auto across eligible providers. Weekly upstream sync requests deep reasoning and the other tasks request the standard tier. The weekly review recall benchmark runs on Saturday and spends only included subscription usage: its runner refuses a Codex account without it. The former weekly dependency upgrade task was retired.",
   "scheduled_tasks": {
@@ -54,6 +55,20 @@
       },
       "model": "auto",
       "routing": { "capabilityTier": "standard" }
+    },
+    "CodeShip: refresh server test durations": {
+      "group": "CodeShip maintenance",
+      "prompt": "automations/server-test-durations.md",
+      "schedule": { "type": "fixed_time", "timeOfDay": "03:43", "weekdays": [0] },
+      "loss": "next-slot",
+      "criticality": 3,
+      "model": "auto",
+      "routing": { "capabilityTier": "standard" },
+      "runCondition": {
+        "command": "node ~/.agents/tools/degraded-mode-gate.mjs check --manifest machine-config.json --task \"CodeShip: refresh server test durations\"",
+        "timeoutSeconds": 60
+      },
+      "filing_cap": { "daily": 1, "exempt": ["Live-Money-Risk", "Security", "Priority 1"] }
     },
     "CodeShip: weekly review recall": {
       "group": "CodeShip maintenance",

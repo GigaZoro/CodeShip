@@ -4067,7 +4067,7 @@ function cachedGroupFixture() {
   const write = (file: string, content: string) => writeUnder(root, file, content);
   for (const file of [
     "scripts/lib/cached-tests.ts",
-    "scripts/lib/windows-landing.ts",
+    "scripts/lib/server-test-durations.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/windows-stall.ts",
@@ -4179,7 +4179,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/check-changed-command.ts",
     "scripts/lib/repository-command-source.ts",
     "scripts/lib/cached-tests.ts",
-    "scripts/lib/windows-landing.ts",
+    "scripts/lib/server-test-durations.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/windows-stall.ts",
@@ -5234,13 +5234,42 @@ it("selectTestTempBase checks /dev/shm directory, mountinfo noexec, free space, 
   expect(shortTmpProbe).not.toHaveBeenCalled();
 });
 
-it("runs apps/server groups in parallel chains with distinct group TMPDIRs and replays cache across chain counts", () => {
+it("rejects stale server duration keys when a test is renamed", () => {
+  using project = launcherFixture();
+  const old = "apps/server/src/old.test.ts";
+  project.write(old, "export {};");
+  project.write(
+    "apps/server/src/testUtils/shardWeights.json",
+    JSON.stringify({ [old]: { linux: 10 } }),
+  );
+  project.commit("record a server test");
+  project.git("mv", old, "apps/server/src/renamed.test.ts");
+  const check = project.run();
+  expect(check.stdout + check.stderr).toContain(`Stale server test durations: ${old}`);
+  expect(check.status).toBe(1);
+});
+
+it("runs apps/server groups in parallel chains with distinct group TMPDIRs and replays cache across chain counts and duration updates", () => {
   using project = launcherFixture();
   project.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n  - apps/*\n");
   project.write(
     "apps/server/package.json",
     JSON.stringify({ name: "@t3tools/server", scripts: { test: "vp test run" } }) + "\n",
   );
+  const sequencer = "apps/server/src/testUtils/weightedShardSequencer.ts";
+  project.write(
+    sequencer,
+    NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", sequencer), "utf8"),
+  );
+  project.write(
+    "apps/server/vite.config.ts",
+    `
+    import { WeightedShardSequencer } from "./src/testUtils/weightedShardSequencer.ts";
+    export default { test: { sequence: { sequencer: WeightedShardSequencer } } };
+  `,
+  );
+  const table = "apps/server/src/testUtils/shardWeights.json";
+  project.write(table, "{}");
   project.commit("add server package");
 
   // These three names each hash-split into their own group under CHANGED_TEST_GROUP_SIZE = 4.
@@ -5292,7 +5321,11 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
   for (const dir of groupTmps) expect(NodeFS.existsSync(dir)).toBe(false);
   expect(NodeFS.existsSync(stepTmp!)).toBe(false);
 
-  // Lowering concurrency changes serverChains (3 -> 1) and task dependsOn, yet every group replays from cache.
+  // Neither the timing data nor the resulting change in chain order is a test input.
+  project.write(
+    table,
+    JSON.stringify({ [serverFiles[0]!]: { linux: 110, win32: 200, darwin: 150 } }),
+  );
   const serial = project.run("", "", project.source, ["--concurrency", "1"]);
   expect(serial.status, serial.stdout + serial.stderr).toBe(0);
   expect(serial.stdout).toContain("pass  test (3 files)");

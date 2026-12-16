@@ -1,0 +1,6 @@
+Refresh server test durations once a week in a clean worktree of the latest `origin/main`. Follow AGENTS.md and use the repository's ship skill. Keep the primary checkout untouched.
+
+1. Run `node scripts/refresh-server-test-durations.ts` to collect the last three successful first attempts of the full Windows suite on main. Use existing runs only. Never dispatch a workflow to collect timings.
+2. On Linux or macOS also run `node ~/.agents/tools/test-slots.mjs run -- node scripts/refresh-server-test-durations.ts --local` with a 600-minute command limit. This measures three complete uncached server runs for the host. Keep each run's exit status. If either command fails, publish no changes and report the failure.
+3. Check the diff of `apps/server/src/testUtils/shardWeights.json`. Keep measurements for other platforms. If nothing changed, report that and stop. Otherwise run the duration, shard allocation and cache replay tests, add a release note and ship just the table and note. If another landing renamed a test, remove its old key before landing.
+4. Report the Windows run IDs, the host measured locally, the file counts, the checks and the landed commit. Keep raw test output out of the report.

@@ -14,12 +14,11 @@ import {
   type TestRunEndReason,
   type TestSpecification,
 } from "vite-plus/test/node";
-import { CHECKOUT_HEAD_ENV, loadServerTestWeightsMs, relativeTestPath } from "./cached-tests.ts";
+import { CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
-import { testDurationOutlier } from "./windows-stall.ts";
+import { SLOW_TEST_TIMEOUT_RATIO, testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
 
-export const SLOW_TEST_TIMEOUT_RATIO = 0.25;
 export const SLOW_TEST_MARKER = "__T3_SLOW_TEST__=";
 
 export interface SlowPassingTest {
@@ -561,9 +560,6 @@ async function runCachedTestGroup(args: string[]) {
   const slowTests = new Map<string, SlowPassingTest>();
   const outliersPath = allowExcluded ? process.env.T3_TEST_WINDOWS_OUTLIERS : undefined;
   const jobStarted = Number(process.env.T3_TEST_WINDOWS_JOB_START);
-  const serverWeights =
-    outliersPath && Number.isFinite(jobStarted) ? loadServerTestWeightsMs(checkout) : undefined;
-  const serverPrefix = "apps/server/";
   let outlierWriteFailed = false;
   let ambiguousModule: string | undefined;
   let completed = false;
@@ -588,9 +584,8 @@ async function runCachedTestGroup(args: string[]) {
     const key = JSON.stringify([test.project.name, file, test.id]);
     const state = test.result().state;
     const diagnostic = test.diagnostic();
-    if (outliersPath && serverWeights && file.startsWith(serverPrefix) && !outlierWriteFailed) {
-      // The shard timing data covers whole files. Using the full file duration avoids
-      // guessing how that time is divided among its tests.
+    const timeoutMs = effectiveTestTimeoutMs(test.options.timeout, test.project.config.testTimeout);
+    if (outliersPath && !outlierWriteFailed) {
       const outlier = testDurationOutlier(
         {
           file,
@@ -599,7 +594,7 @@ async function runCachedTestGroup(args: string[]) {
           startTime: diagnostic?.startTime,
           durationMs: diagnostic?.duration,
         },
-        serverWeights.get(file.slice(serverPrefix.length)),
+        timeoutMs,
         jobStarted,
       );
       if (outlier) {
@@ -616,7 +611,7 @@ async function runCachedTestGroup(args: string[]) {
       file,
       name: test.fullName,
       durationMs: diagnostic?.duration,
-      timeoutMs: effectiveTestTimeoutMs(test.options.timeout, test.project.config.testTimeout),
+      timeoutMs,
     });
     if (slow !== undefined) slowTests.set(key, slow);
     else slowTests.delete(key);

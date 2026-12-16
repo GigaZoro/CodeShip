@@ -23,7 +23,7 @@ test("the report publishes bounded diagnostics from the default and outlier wind
       failed: index < 10,
       startTime: started + 15 * minute,
       durationMs: 20_000,
-      recordedMs: 1000,
+      timeoutMs: 60000,
       minute: 15,
     })),
   );
@@ -89,10 +89,7 @@ test("the report publishes bounded diagnostics from the default and outlier wind
   assert.doesNotMatch(output, /default-0 \||outside-window/);
   const markdown = fs.readFileSync(summary, "utf8");
   assert.match(markdown, /### Windows test duration warnings/);
-  assert.match(
-    markdown,
-    /Job minute 15.*finished 100% ::error::text.*20\.0 s \(recorded file duration 1\.0 s\)/,
-  );
+  assert.match(markdown, /Job minute 15.*finished 100% ::error::text.*20\.0 s \(timeout 60\.0 s\)/);
   assert.equal(markdown.match(/^- Job minute /gm).length, 120);
   assert.match(markdown, /- 2 additional outliers/);
 });
