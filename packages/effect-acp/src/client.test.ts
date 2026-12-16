@@ -30,6 +30,7 @@ import {
   jsonRpcResponse,
 } from "./_internal/shared.ts";
 import { makeInMemoryStdio } from "./_internal/stdio.ts";
+import { receiveSessionUpdates } from "../test/sessionUpdates.ts";
 
 import antigravityInitialize from "../test/fixtures/antigravity-initialize.json" with { type: "json" };
 
@@ -1613,6 +1614,40 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
         originalSessionUpdate: "timeline_update",
         raw: { sessionUpdate: "timeline_update", entries: [] },
       });
+    }),
+  );
+
+  it.effect.each([1, 2] as const)("normalizes null tool fields on ACP v%s updates", (version) =>
+    Effect.gen(function* () {
+      const patch = { sessionUpdate: "tool_call_update", toolCallId: "edit" } as const;
+      const empty = { ...patch, rawInput: {}, rawOutput: {} };
+      const failed = { ...patch, status: "failed" } as const;
+      const cleared = { ...failed, name: null, rawInput: null, rawOutput: null };
+      const updates = yield* receiveSessionUpdates(version, [
+        empty,
+        { ...patch, rawInput: null, rawOutput: false },
+        { ...patch, rawInput: 0, rawOutput: null },
+        cleared,
+      ]);
+      assert.deepEqual(updates, [
+        empty,
+        { ...patch, ...(version === 1 ? {} : { rawInput: null }), rawOutput: false },
+        { ...patch, rawInput: 0, ...(version === 1 ? {} : { rawOutput: null }) },
+        version === 1 ? failed : cleared,
+      ]);
+    }),
+  );
+
+  it.effect("keeps the initial ACP v1 tool payload when the tool name is null", () =>
+    Effect.gen(function* () {
+      const start = {
+        sessionUpdate: "tool_call",
+        toolCallId: "edit",
+        title: "Edit",
+        rawInput: null,
+        rawOutput: null,
+      } as const;
+      assert.deepEqual(yield* receiveSessionUpdates(1, [{ ...start, name: null }]), [start]);
     }),
   );
 

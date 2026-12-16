@@ -530,13 +530,19 @@ function normalizeV1SessionUpdate(
     };
   }
   const update = notification.update;
-  // v1 defines a null tool name as unchanged; v2 consumers read null as a clear.
+  // v1 treats null as omission for these fields. The shared v2 merge would clear them.
   if (
-    (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
-    update.name === null
+    (update.sessionUpdate === "tool_call" && update.name === null) ||
+    (update.sessionUpdate === "tool_call_update" &&
+      (update.name === null || update.rawInput === null || update.rawOutput === null))
   ) {
-    const { name: _name, ...rest } = update;
-    return { ...notification, update: rest } as unknown as AcpSchema.SessionNotification;
+    const normalized = { ...update };
+    if (normalized.name === null) delete normalized.name;
+    if (normalized.sessionUpdate === "tool_call_update") {
+      if (normalized.rawInput === null) delete normalized.rawInput;
+      if (normalized.rawOutput === null) delete normalized.rawOutput;
+    }
+    return { ...notification, update: normalized } as AcpSchema.SessionNotification;
   }
   if (notification.update.sessionUpdate !== "available_commands_update") {
     return notification as unknown as AcpSchema.SessionNotification;

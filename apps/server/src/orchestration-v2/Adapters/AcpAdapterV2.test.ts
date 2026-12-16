@@ -71,6 +71,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpProtocol from "effect-acp/protocol";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import { receiveSessionUpdates } from "effect-acp/testing";
 
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
@@ -4478,6 +4479,75 @@ describe("AcpAdapterV2", () => {
       for (const edit of edits) assert.notProperty(edit, "oldStr");
       assert.equal(new Set(edits.map(extractToolItemErrorSignature)).size, 1);
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each([1, 2] as const)(
+    "projects failed edits after null ACP v%s tool updates",
+    (version) =>
+      Effect.gen(function* () {
+        const initial = {
+          name: "edit_file",
+          rawInput: { Target: "old", Replacement: "new" },
+          rawOutput: { error: "Target not found" },
+        };
+        const start = (toolCallId: string): EffectAcpSchema.SessionUpdate => ({
+          sessionUpdate: version === 1 ? "tool_call" : "tool_call_update",
+          toolCallId,
+          title: "Edit",
+          kind: "edit",
+          status: "in_progress",
+          ...initial,
+        });
+        const patch = { sessionUpdate: "tool_call_update" } as const;
+        const failed = { ...patch, status: "failed" } as const;
+        const nullFields = { name: null, rawInput: null, rawOutput: null };
+        const replacement = {
+          name: "replace",
+          rawInput: { Target: "other" },
+          rawOutput: { error: "Other error" },
+        };
+        const steps = yield* receiveSessionUpdates(version, [
+          start("omitted"),
+          { ...failed, toolCallId: "omitted" },
+          start("null"),
+          { ...failed, toolCallId: "null", ...nullFields },
+          start("later"),
+          { ...patch, toolCallId: "later", ...nullFields },
+          { ...failed, toolCallId: "later" },
+          start("replaced"),
+          { ...failed, toolCallId: "replaced", ...replacement },
+        ]);
+        const merged = new Map<string, Record<string, unknown>>();
+        const events = yield* runScriptedTextTurn(steps, {
+          normalizeToolCall: (call) => {
+            if (call.status === "failed") merged.set(call.toolCallId, call.data);
+            return call;
+          },
+        });
+        assert.deepInclude(merged.get("omitted")!, initial);
+        assert.deepInclude(merged.get("replaced")!, replacement);
+        for (const id of ["null", "later"]) {
+          const data = merged.get(id);
+          assert.isDefined(data);
+          if (version === 1) assert.deepInclude(data, initial);
+          else assert.doesNotHaveAnyKeys(data, Object.keys(nullFields));
+        }
+        const edits = events.flatMap((event) => {
+          if (event.type !== "turn_item.updated") return [];
+          const item = event.turnItem;
+          return item.type === "file_change" && item.status === "failed"
+            ? [[item.oldStr, item.newStr, item.diffStr]]
+            : [];
+        });
+        const original = ["old", "new", "Target not found"];
+        const afterNull = version === 1 ? original : [undefined, undefined, undefined];
+        assert.deepEqual(edits, [
+          original,
+          afterNull,
+          afterNull,
+          ["other", undefined, "Other error"],
+        ]);
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect("keeps the failed edit and error alongside structured ACP changes", () =>
