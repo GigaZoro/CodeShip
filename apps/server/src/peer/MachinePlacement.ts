@@ -594,7 +594,6 @@ export interface SeatMember {
 /** A counted member of a landing unit, with the repository keys it works under. */
 interface UnitMember extends SeatMember {
   readonly keys: ReadonlyArray<string>;
-  readonly runningSlot: boolean;
 }
 
 /**
@@ -891,12 +890,19 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       for (const [key, units] of finishedUnitsByKey) finishedChangesByRepo[key] = units.size;
       targetFinished = finishedTargetUnits.size;
 
+      // A command result wakes its parent without admission. Keep its seat through delivery,
+      // even after the process has stopped using its checkout.
+      const commandWakeIds = new Set(
+        openCommands
+          .filter((command) => command.threadClosed === null)
+          .map((command) => command.parentThreadId),
+      );
       const commandThreadIds = new Set(liveCommands.map((command) => command.parentThreadId));
       const landingThreadIds = new Set(landingCommands.map((command) => command.parentThreadId));
       const worktreesByThread = new Map(worktrees.map((entry) => [entry.threadId, entry]));
       const countedThreadIds = new Set([
         ...turningThreadIds,
-        ...commandThreadIds,
+        ...commandWakeIds,
         ...worktreesByThread.keys(),
       ]);
       if (deps.wakeThreadId !== undefined) countedThreadIds.add(deps.wakeThreadId);
@@ -960,7 +966,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
               (waiting && WAITING_ON_THREAD_REASON) ||
               (turning && "active turn") ||
               (landingThreadIds.has(threadId) && "landing or check command") ||
-              (worktree?.wakeReason === "active delegate" && "active delegate") ||
               (commandThreadIds.has(threadId) && "running command") ||
               worktree?.wakeReason ||
               null;
@@ -998,9 +1003,10 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
               });
               if (checked === RepoWorktreeCapacity.SUBMITTED || reason === null) reason = checked;
             }
-            if (reason === null && threadId !== deps.wakeThreadId) return null;
+            const wakeOnly = reason === null && threadId !== deps.wakeThreadId;
+            if (wakeOnly && !commandWakeIds.has(threadId)) return null;
             const head = yield* repositories.unitHead(thread, readThread);
-            return { threadId, thread, head, reason, parkedReason, keys };
+            return { threadId, thread, head, reason, parkedReason, keys: wakeOnly ? [] : keys };
           }),
           // Each new checkout may run git once; the lookups are cached after that.
           { concurrency: 8 },
@@ -1038,7 +1044,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           const unit = entry.head ?? entry.threadId;
           const members = units.get(unit) ?? [];
           const { lineage } = entry.thread;
-          const runningSlot = isRunningReason(reason);
+          const commandWake = commandWakeIds.has(entry.threadId);
           members.push({
             threadId: entry.threadId,
             parentId:
@@ -1046,11 +1052,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                 ? (lineage.parentThreadId ?? null)
                 : null,
             keys: entry.keys,
-            runningSlot,
-            // A background command has its own CPU and memory admission. Its checkout stays
-            // busy, but the chat needs a turn seat only when it resumes.
-            running: runningSlot && reason !== "running command",
-            lends: LENDING_REASONS.has(reason),
+            running: commandWake || isRunningReason(reason),
+            lends: !commandWake && LENDING_REASONS.has(reason),
           });
           units.set(unit, members);
         };
@@ -1058,7 +1061,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           (entry) => entry !== null && entry.threadId === deps.wakeThreadId,
         );
         const everyKey = () => true;
-        const running = (member: UnitMember) => member.runningSlot;
+        const running = (member: UnitMember) => member.running;
         for (const entry of implementationThreads) {
           if (entry === null || entry.threadId === deps.wakeThreadId) continue;
           if (released.has(entry.threadId)) continue;

@@ -1,7 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
-import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  EnvironmentId,
+  NodeId,
+  ProjectId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type {
   OrchestrationV2AppThread,
@@ -833,12 +839,60 @@ describe("RepoConcurrencyAdmission.check", () => {
       }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(gateSettings(mode, 1))))),
   );
 
+  it.effect.each(["shadow", "enforce"] as const)(
+    "holds one seat through a command wait, delivery and automatic parent resume (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const parent = ThreadId.make("thread:command-parent");
+        const turns: ActiveTurnWorkspace[] = [];
+        const commands: ProjectionOpenCommandTask[] = [
+          {
+            parentThreadId: parent,
+            taskId: NodeId.make("node:command"),
+            threadTitle: "Command parent",
+            threadClosed: null,
+            label: null,
+            command: "node tools/machine-test-gate.mjs -- node test",
+            cwd: `/workspace/${TARGET_PROJECT_ID}`,
+          },
+        ];
+        const layer = makeAdmissionLayer({
+          activeWorkspaces: turns,
+          openCommands: commands,
+          threads: new Map([[parent, gateThread]]),
+        }).pipe(Layer.provide(gateSettings(mode, 2)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const writer = { projectId: OTHER_PROJECT_ID };
+          const drain = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" } as const;
+          const second = yield* admission.withReservation(writer, () =>
+            Effect.gen(function* () {
+              const full = admission.check(drain);
+              assert.equal((yield* full).gateFailure, "machine_full");
+              commands[0] = { ...commands[0]!, processFinished: true };
+              assert.equal((yield* full).gateFailure, "machine_full");
+              commands.pop();
+              turns.push(turnIn(parent));
+              assert.equal((yield* full).activeCount, 2);
+              turns.pop();
+              assert.isTrue((yield* admission.withReservation(drain, () => Effect.void)).admitted);
+            }),
+          );
+          assert.isTrue(second.admitted);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect("reserves only the last seat and expires an abandoned drain retry", () =>
     Effect.gen(function* () {
       const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
       const writer = { projectId: OTHER_PROJECT_ID };
       const batch = { ...writer, requestedCount: 2 };
-      const drain = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" } as const;
+      const drain = {
+        projectId: TARGET_PROJECT_ID,
+        scheduledPurpose: "drain",
+        drainTaskId: ScheduledTaskId.make("reviewer"),
+      } as const;
       const occupied = yield* admission.withReservation(batch, () =>
         Effect.gen(function* () {
           assert.equal((yield* admission.check(writer)).gateFailure, "machine_full");
@@ -847,8 +901,21 @@ describe("RepoConcurrencyAdmission.check", () => {
       );
       assert.isTrue(occupied.admitted);
       assert.isTrue((yield* admission.check(writer)).allowed);
-      assert.isFalse((yield* admission.check(batch)).allowed);
+      const refused = yield* admission.check(batch);
+      assert.isFalse(refused.allowed);
+      assert.equal(refused.activeCount, 0);
+      assert.include(
+        RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refused).message,
+        "reserved for a scheduled drain",
+      );
       yield* TestClock.adjust("4 minutes");
+      assert.isTrue((yield* admission.check(batch)).allowed);
+
+      // A retry that stops at an earlier gate releases its seat immediately.
+      yield* admission.withReservation(batch, () => admission.check(drain));
+      yield* admission.beginDrainRetry!(drain.drainTaskId);
+      assert.isFalse((yield* admission.check(batch)).allowed);
+      yield* admission.finishDrainCheck!(drain.drainTaskId);
       assert.isTrue((yield* admission.check(batch)).allowed);
     }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(defaultModeSettings(2))))),
   );

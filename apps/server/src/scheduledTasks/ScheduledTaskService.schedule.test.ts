@@ -1001,8 +1001,8 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       ]);
       expect(runs[1]?.error).toContain("Claude is out of usage until Friday.");
 
-      // The list has room for 50 runs and ten skips in each of nine quiet skip buckets.
-      const listLimit = 50 + 10 * 9;
+      // The list has room for 50 runs and ten skips in each of eleven quiet skip buckets.
+      const listLimit = 50 + 11 * 10;
       const sql = yield* SqlClient.SqlClient;
       const insertRun = (runId: string, startedAt: string) =>
         sql`INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at, outcome)
@@ -3068,9 +3068,9 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect(
-  "gives a capacity retry the next slot before a recently run schedule can take it again",
-  () =>
+it.effect.each(["repo_capacity", "machine_full", "main_red"] as const)(
+  "gives a %s retry the next slot before a recently run schedule can take it again",
+  (skipReason) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const holder = yield* Ref.make<string | null>(null);
@@ -3097,7 +3097,10 @@ it.effect(
           undefined,
           Layer.mock(RunConditionCheck.RunConditionCheck)({
             run: () =>
-              Deferred.await(releaseCheck).pipe(
+              Ref.get(holder).pipe(
+                Effect.flatMap((active) =>
+                  active === null ? Deferred.await(releaseCheck) : Effect.void,
+                ),
                 Effect.as({ outcome: "run", failure: null, exitCode: 0, detail: null }),
               ),
           }),
@@ -3109,6 +3112,7 @@ it.effect(
               const full = projectId === "project-run-history" && active !== null;
               return {
                 allowed: !full,
+                ...(full && skipReason !== "repo_capacity" && { gateFailure: skipReason }),
                 activeCount: full ? 1 : 0,
                 requestedCount: 1,
                 limit: 1,
@@ -3149,9 +3153,9 @@ it.effect(
         yield* TestClock.adjust("465 seconds");
         expect(yield* Ref.get(holder)).toBe("Coordinator");
         expect((yield* service.listRuns({ id: recovery.id })).runs).toMatchObject([
-          { skipReason: "repo_capacity" },
-          { skipReason: "repo_capacity" },
-          { skipReason: "repo_capacity" },
+          { skipReason },
+          { skipReason },
+          { skipReason },
         ]);
         return { recoveryId: recovery.id, coordinatorId: coordinator.id };
       }).pipe(Effect.provide(layer));
@@ -3164,7 +3168,7 @@ it.effect(
         expect(yield* Ref.get(launched)).toEqual(["Coordinator", "Independent"]);
         // Only the 12:06 attempt hit the cap. The next two gave way to recovery.
         expect((yield* service.listRuns({ id: coordinatorId })).runs).toMatchObject([
-          { skipReason: "repo_capacity", scheduledFor: "2026-11-10T12:06:00.000Z" },
+          { skipReason, scheduledFor: "2026-11-10T12:06:00.000Z" },
           { outcome: "succeeded" },
         ]);
         expect(
@@ -3216,7 +3220,13 @@ it.effect.each(["sharing change", "project change", "pause", "no work", "success
           undefined,
           Layer.mock(RunConditionCheck.RunConditionCheck)({
             run: () =>
-              Effect.succeed({ outcome: "skip", failure: null, exitCode: 10, detail: null }),
+              Ref.get(full).pipe(
+                Effect.map((blocked) =>
+                  blocked
+                    ? { outcome: "run" as const, failure: null, exitCode: 0, detail: null }
+                    : { outcome: "skip" as const, failure: null, exitCode: 10, detail: null },
+                ),
+              ),
           }),
         ),
         Layer.mock(ThreadManagementService.ThreadManagementService)({}),
@@ -3286,7 +3296,7 @@ it.effect.each(["sharing change", "project change", "pause", "no work", "success
 
 it.effect.each([
   {
-    name: "a drain checking for work on the last shadow seat",
+    name: "a previously blocked drain rechecking work on the last shadow seat",
     mode: "shadow",
     seats: 1,
     shortage: null,
@@ -3300,6 +3310,13 @@ it.effect.each([
     shortage: null,
     reviewOutcome: "succeeded",
     reviewSkip: null,
+  },
+  {
+    name: "no work on a full machine",
+    seats: 0,
+    shortage: null,
+    reviewOutcome: "skipped",
+    reviewSkip: "no_work",
   },
   {
     name: "full machine",
@@ -3395,6 +3412,7 @@ it.effect.each([
           ),
         ),
       );
+      const warnings: unknown[] = [];
       const layer = runHistoryLayer(
         (input) =>
           Effect.succeed({
@@ -3415,8 +3433,8 @@ it.effect.each([
           undefined,
           Layer.mock(RunConditionCheck.RunConditionCheck)({
             run: () =>
-              slowCheck
-                ? Deferred.await(releaseCondition).pipe(
+              reviewSkip === "no_work"
+                ? (slowCheck ? Deferred.await(releaseCondition) : Effect.void).pipe(
                     Effect.as({
                       outcome: "skip" as const,
                       failure: null,
@@ -3453,8 +3471,14 @@ it.effect.each([
                 ScheduledTaskService.CHANGED_IN_APP,
               )).task;
 
-        yield* TestClock.adjust("35 seconds");
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        if (slowCheck) {
+          const busy = yield* admission.withReservation({ projectId }, () =>
+            admission.check({ projectId, scheduledPurpose: "drain", drainTaskId: reviewer.id }),
+          );
+          expect(busy).toMatchObject({ admitted: true, value: { gateFailure: "machine_full" } });
+        }
+        yield* TestClock.adjust("35 seconds");
         if (slowCheck) {
           expect(
             (yield* admission.withReservation({ projectId }, () => Effect.void)).admitted,
@@ -3470,16 +3494,53 @@ it.effect.each([
           expect((yield* admission.check({ projectId })).allowed).toBe(true);
         }
         expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
-          { outcome: reviewOutcome, skipReason: reviewSkip },
+          {
+            outcome: reviewOutcome,
+            skipReason: reviewSkip,
+            ...(reviewSkip === "no_work"
+              ? { check: { outcome: "skip" } }
+              : reviewSkip === "machine_full"
+                ? { check: { outcome: "run" } }
+                : {}),
+          },
         ]);
-        // Changes waiting to land hold back no start; only a full machine does.
+        // Only a drain that already found work protects a seat across a recheck.
         if (implementation !== null)
           expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
             seats === 0 || slowCheck
-              ? { outcome: "skipped", skipReason: "machine_full" }
+              ? { outcome: "skipped", skipReason: slowCheck ? "drain_priority" : "machine_full" }
               : { outcome: "succeeded", skipReason: null },
           ]);
-      }).pipe(Effect.provide(Layer.merge(layer, repoAdmission)));
+        if (reviewSkip === "machine_full") {
+          const drainWarnings = () =>
+            warnings.filter(
+              (message) =>
+                Array.isArray(message) &&
+                message[0] === "Scheduled drain is waiting for a machine seat",
+            );
+          // Each retry is timed from its own admission decision, on a five-second scheduler tick.
+          for (const count of [2, 3, 4]) {
+            yield* TestClock.adjust("130 seconds");
+            const reasons = (yield* service.listRuns({ id: reviewer.id })).runs.map(
+              (run) => run.skipReason,
+            );
+            expect(reasons).toEqual(Array.from({ length: count }, () => "machine_full"));
+            expect(drainWarnings()).toHaveLength(count < 3 ? 0 : 1);
+          }
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.merge(layer, repoAdmission).pipe(
+            Layer.provideMerge(
+              Logger.layer([
+                Logger.make(({ message }) => {
+                  warnings.push(message);
+                }),
+              ]),
+            ),
+          ),
+        ),
+      );
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 

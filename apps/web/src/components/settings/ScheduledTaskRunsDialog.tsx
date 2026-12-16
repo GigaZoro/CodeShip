@@ -2,6 +2,7 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  capacitySkipText,
   failoverText,
   memorySkipText,
   peerNoWorkText,
@@ -131,9 +132,11 @@ function skipReasonText(
             machine: machineLabel(run.ranOn),
           });
     case "repo_capacity":
-      return t(
-        "The repository already reached its limit of concurrent active or landing implementation threads.",
-      );
+    case "machine_full":
+    case "main_red":
+    case "drain_priority":
+    case "older_retry":
+      return capacitySkipText(run.skipReason);
     default:
       return run.skipReason;
   }

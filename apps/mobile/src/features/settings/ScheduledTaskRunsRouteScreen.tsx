@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { formatScheduledTaskRunTime } from "@t3tools/client-runtime/scheduled-task-pins";
 import {
+  capacitySkipText,
   failoverText,
   memorySkipText,
   peerNoWorkText,
@@ -124,9 +125,11 @@ function skipReasonText(
             machine: machineLabel(run.ranOn),
           });
     case "repo_capacity":
-      return t(
-        "The repository already reached its limit of concurrent active or landing implementation threads.",
-      );
+    case "machine_full":
+    case "main_red":
+    case "drain_priority":
+    case "older_retry":
+      return capacitySkipText(run.skipReason);
     default:
       return run.skipReason;
   }

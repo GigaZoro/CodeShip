@@ -158,6 +158,7 @@ export interface RepoConcurrencyDecision {
   readonly repoKey: string | null;
   readonly breakdown: ReadonlyArray<RepoConcurrencyMachineCount>;
   readonly gateFailure?: NonNullable<ReturnType<typeof implementationGateFailure>>;
+  readonly reservedForDrain?: 1;
   readonly memoryShortage?: MemoryShortage;
   readonly diskShortage?: HostResources.DiskShortage;
   readonly observedAtMs?: number;
@@ -315,6 +316,9 @@ function runningOnly(entry: RepoConcurrencyMachineCount): RepoConcurrencyMachine
 
 /** The cap reached, with its counts, as the start of a refusal or of a queued send's reason. */
 function describeRepoConcurrencyFull(decision: RepoConcurrencyDecision): string {
+  if (decision.reservedForDrain) {
+    return `This machine uses ${decision.activeCount} of ${decision.limit} implementation seats. One more is reserved for a scheduled drain.`;
+  }
   if (decision.gateFailure) {
     return {
       machine_full: `This machine holds ${decision.activeCount} of ${decision.limit} implementation seats. The request needs ${decision.requestedCount} more.`,
@@ -452,6 +456,8 @@ const fallbackOnNonInterrupt = <A, E, R>(
 export class RepoConcurrencyAdmission extends Context.Service<
   RepoConcurrencyAdmission,
   {
+    /** Transfer a retry's priority to this occurrence before checking its other gates. */
+    readonly beginDrainRetry?: (taskId: ScheduledTaskId) => Effect.Effect<void>;
     /** Release a precheck that ended without a launch, leaving a capacity retry in place. */
     readonly finishDrainCheck?: (taskId: ScheduledTaskId) => Effect.Effect<void>;
     readonly lastObservedFleetSeats?: Effect.Effect<number | undefined>;
@@ -693,6 +699,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   // A null deadline lasts through a live scheduler check. A timed entry bridges retries.
   // Together they protect just one seat, even if several repositories are waiting.
   const waitingDrains = new Map<ScheduledTaskId | ProjectId, bigint | null>();
+  const beginDrainRetry = (taskId: ScheduledTaskId) =>
+    Effect.sync(() => {
+      if (waitingDrains.has(taskId)) waitingDrains.set(taskId, null);
+    });
   const finishDrainCheck = (taskId: ScheduledTaskId) =>
     Effect.sync(() => {
       if (waitingDrains.get(taskId) === null) waitingDrains.delete(taskId);
@@ -1660,7 +1670,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       scheduledPurpose !== "drain" &&
       scheduledPurpose !== "slot_move" &&
       local.needed.seats > 0 &&
-      local.occupied < budget.limit &&
+      local.occupied + local.needed.seats === budget.limit &&
       waitingDrains.size > 0 &&
       pruneDrains(yield* Clock.monotonicTimeNanos);
     const occupied = local.occupied + Number(reserveForDrain);
@@ -1687,7 +1697,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       return evaluation(
         {
           allowed: machineGate === null,
-          activeCount: occupied,
+          activeCount: local.occupied,
+          ...(reserveForDrain && { reservedForDrain: 1 as const }),
           requestedCount: seatsNeeded,
           limit: budget.limit,
           repoKey: targetKeys[0] ?? null,
@@ -2050,6 +2061,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 
   return RepoConcurrencyAdmission.of({
     check,
+    beginDrainRetry,
     finishDrainCheck,
     seatShares,
     repositoryOf,

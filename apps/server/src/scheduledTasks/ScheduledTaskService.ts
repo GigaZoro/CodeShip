@@ -309,9 +309,12 @@ const QUIET_SKIP_REASONS = [
   "disk_full",
   "repo_capacity",
   "machine_full",
+  "drain_priority",
+  "older_retry",
   "main_red",
 ] as const satisfies ReadonlyArray<ScheduledTaskRunSkipReason>;
 const QUIET_SKIP_RETENTION = 10;
+const DRAIN_WAIT_WARNING = 3;
 // The newest run chats a live-run count reads: room for a full limit plus as many Run now runs.
 // An older chat that works again does not hold runs back.
 const LIVE_RUN_CHECK_LIMIT = 2 * MAX_SCHEDULED_TASK_MAX_LIVE_RUNS;
@@ -4056,7 +4059,7 @@ export const layer = Layer.effect(
       fire: ScheduledFire,
       unmoved: ReturnType<typeof occurrenceUnmoved>,
       skip: {
-        readonly reason: (typeof QUIET_SKIP_REASONS)[number] | "older_retry";
+        readonly reason: (typeof QUIET_SKIP_REASONS)[number];
         readonly repoWaitKey?: string | null;
         readonly usageHold?: string;
         readonly next: string | null;
@@ -4081,6 +4084,9 @@ export const layer = Layer.effect(
         ...details
       } = skip;
       const scheduledFor = fire.scheduledFor ?? task.nextRunAt;
+      // Local yields only move the timer. A shared holder needs durable evidence that it
+      // gave up the occurrence before another machine can safely take over.
+      const silentYield = reason === "older_retry" && fire.oneMachineSlot === undefined;
       const skipped = yield* sql.withTransaction(
         Effect.gen(function* () {
           const moved = yield* sql`
@@ -4096,8 +4102,7 @@ export const layer = Layer.effect(
             RETURNING task_id
           `;
           if (moved.length === 0) return false;
-          // Leaving room for an older retry moves the timer without claiming the cap was hit.
-          if (reason === "older_retry") return true;
+          if (silentYield) return true;
           yield* writeRunRecord({
             id: `${task.id}:${scheduledFor}:${reason}`,
             taskId: task.id,
@@ -4113,7 +4118,7 @@ export const layer = Layer.effect(
           return true;
         }),
       );
-      if (skipped && reason === "older_retry") {
+      if (skipped && silentYield) {
         yield* journal.record({ taskId: task.id, milestone: "deferred", detail: reason });
       } else if (skipped) {
         yield* journal.record({
@@ -4305,17 +4310,45 @@ export const layer = Layer.effect(
           ? "disk_full"
           : decision.allowed
             ? "older_retry"
-            : (decision.gateFailure ?? "repo_capacity");
+            : decision.reservedForDrain
+              ? "drain_priority"
+              : (decision.gateFailure ?? "repo_capacity");
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
           reason,
           ...(disk
             ? { error: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message }
-            : { repoWaitKey: decision.gateFailure ? null : decision.repoKey }),
+            : { repoWaitKey: task.capExemption === "drain" ? null : decision.repoKey }),
           next,
           now,
           ...details,
         });
         if (skipped) {
+          if (reason === "machine_full" && task.capExemption === "drain") {
+            // The fourth row distinguishes crossing the threshold from every later retry.
+            const recent = yield* sql<{ skip_reason: string | null }>`
+              SELECT skip_reason FROM scheduled_task_runs WHERE task_id = ${task.id}
+              ORDER BY started_at DESC, rowid DESC LIMIT ${DRAIN_WAIT_WARNING + 1}
+            `.pipe(NodeSqliteClient.readOnly, Effect.result);
+            if (Result.isFailure(recent)) {
+              yield* Effect.logWarning("Could not read the scheduled drain's recent runs", {
+                taskId: task.id,
+                cause: recent.failure,
+              });
+            } else if (
+              recent.success.length >= DRAIN_WAIT_WARNING &&
+              recent.success
+                .slice(0, DRAIN_WAIT_WARNING)
+                .every((row) => row.skip_reason === "machine_full") &&
+              recent.success[DRAIN_WAIT_WARNING]?.skip_reason !== "machine_full"
+            ) {
+              yield* Effect.logWarning("Scheduled drain is waiting for a machine seat", {
+                taskId: task.id,
+                consecutiveSkips: DRAIN_WAIT_WARNING,
+                activeCount: decision.activeCount,
+                limit: decision.limit,
+              });
+            }
+          }
           yield* Effect.logInfo(
             disk
               ? "Deferring a scheduled task until disk space is available"
@@ -4326,7 +4359,7 @@ export const layer = Layer.effect(
               taskId: task.id,
               projectId: task.projectId,
               scheduledFor: fire.scheduledFor ?? task.nextRunAt,
-              gate: decision.gateFailure ?? reason,
+              gate: reason,
               ...disk,
               activeCount: decision.activeCount,
               limit: decision.limit,
@@ -4341,8 +4374,7 @@ export const layer = Layer.effect(
     );
 
     /**
-     * Check capacity before claiming shared work or starting a background check. A deferral
-     * keeps the previous run columns and retries the occurrence shortly.
+     * Only unconditional launches need a seat before claiming shared work or fetching a prompt.
      */
     const skippedForRepoCapacity = Effect.fn("ScheduledTaskService.skippedForRepoCapacity")(
       function* (task: ScheduledTask, fire: ScheduledFire, checked?: CheckedOccurrence) {
@@ -4934,8 +4966,8 @@ export const layer = Layer.effect(
         );
         if (unchanged.length > 0) {
           const checked = { condition, check, startedAt: checkStartedAt };
-          // A check can take minutes, so memory and repo capacity are judged again right before
-          // the chat starts; usage is judged only now, since the check itself needs no model.
+          // A check can take minutes. Recheck memory, then judge usage and capacity for the
+          // first time. A check that found no work needed neither a model nor a chat seat.
           if (yield* skippedForMemory(task, fire, checked)) return "skipped" as const;
           if (yield* skippedForUsage(task, fire, checked)) return "skipped" as const;
           return yield* runWithRepoCapacitySlot(
@@ -5020,7 +5052,6 @@ export const layer = Layer.effect(
         );
         return;
       }
-      if (!options?.repoCapacityPrechecked && (yield* skippedForRepoCapacity(task, fire))) return;
       const checkStartedAt = yield* localNow;
       const claimed = yield* Ref.modify(runChecks, (checks) =>
         checks.has(task.id)
@@ -5322,7 +5353,8 @@ export const layer = Layer.effect(
                     r.skip_reason IN ('unconfirmed', 'ran_elsewhere', 'other_version')
                     -- A check that found work runs before these gates, so they can skip a held occurrence.
                     OR (
-                      r.skip_reason IN ('memory', 'disk_full', 'usage_limited', 'auto_route_unavailable')
+                      r.skip_reason IN ('memory', 'disk_full', 'usage_limited', 'auto_route_unavailable',
+                                        'repo_capacity', 'machine_full', 'drain_priority', 'older_retry', 'main_red')
                       AND r.started_at >= (
                         SELECT c.claimed_at FROM scheduled_task_occurrence_claims c
                         WHERE c.task_id = r.task_id AND c.occurrence_at = ${occurrence}
@@ -5663,12 +5695,10 @@ export const layer = Layer.effect(
           // The limit counts the task's runs that still work on every machine.
           // With its sharing, so the skip lands on the slot every copy runs.
           if (yield* skippedAtLiveRunLimit(shared, fire, liveRunsElsewhere)) return;
-          // A machine that could not start it claims nothing, so the next machine may run it. A
-          // task's check needs no model, so usage holds back only a task without one here.
+          // Only the holder runs the check. It needs memory but no model or implementation seat.
           if (yield* skippedForMemory(task, fire)) return;
           if (yield* skippedForUsage(task, fire)) return;
-          // With its sharing, so a deferral lands on the aligned slot every copy runs.
-          if (yield* skippedForRepoCapacity(shared, fire)) return;
+          if (shared.runCondition == null && (yield* skippedForRepoCapacity(shared, fire))) return;
           const claim = yield* claimOneMachineOccurrence(task.id, slot, plan, replaces);
           yield* logUnchecked(claim.unchecked);
           if (claim.holder !== null && claim.holder !== hereEnvironmentId) {
@@ -5760,8 +5790,18 @@ export const layer = Layer.effect(
         now: DateTime.DateTime,
         catchUp = false,
       ) {
-        const sharing = task.oneMachine ? (yield* findTask(task.id))?.shared : null;
-        if (sharing != null) return yield* settleOneMachineOccurrence(task, sharing, now, catchUp);
+        if (Option.isSome(repoConcurrencyAdmission)) {
+          yield* repoConcurrencyAdmission.value.beginDrainRetry?.(task.id) ?? Effect.void;
+        }
+        const current = task.oneMachine ? yield* findTask(task.id) : null;
+        if (current?.shared != null) {
+          return yield* settleOneMachineOccurrence(
+            { ...task, runCondition: current.runCondition ?? null },
+            current.shared,
+            now,
+            catchUp,
+          );
+        }
         const fire = {
           scheduledFor: task.nextRunAt,
           catchUp,

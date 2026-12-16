@@ -3297,6 +3297,69 @@ it.effect("a shared task's group and its group pause travel with its copies", ()
   ),
 );
 
+it.effect.each(["no_work", "machine_full", "older_retry"] as const)(
+  "a shared check answers before capacity and hands off only real work (%s)",
+  (reason) =>
+    Effect.gen(function* () {
+      const outcome = reason === "no_work" ? "skip" : "run";
+      const checks = yield* Ref.make(0);
+      const admissions: number[] = [];
+      yield* runScenario(
+        [HERE_ENVIRONMENT_ID, OTHER],
+        NO_RUN_THERE,
+        (scenario) =>
+          Effect.gen(function* () {
+            if (reason === "older_retry") {
+              const { task } = yield* scenario.service.upsert(
+                upsertInput({
+                  id: "scheduled-task:older",
+                  schedule: { type: "interval", everyMs: HOUR_MS },
+                }),
+                ScheduledTaskService.CHANGED_IN_APP,
+              );
+              yield* scenario.sql`UPDATE scheduled_tasks SET repo_wait_key = 'repo',
+                repo_wait_since = ${iso(NOW)} WHERE task_id = ${task.id}`;
+            }
+            yield* scenario.tick(NOW + MINUTE_MS + 15_000);
+            yield* scenario.settled;
+            expect(yield* Ref.get(checks)).toBe(1);
+            expect(admissions).toEqual(outcome === "skip" ? [] : [1]);
+            expect(yield* Queue.size(scenario.launches)).toBe(0);
+            const holder = yield* scenario.service.claimOccurrence({
+              taskId: SHARED_TASK_ID,
+              occurrence: iso(NOW + MINUTE_MS),
+              holder: OTHER as never,
+              replaces: HERE_ENVIRONMENT_ID,
+              by: OTHER as never,
+            });
+            expect(holder).toBe(outcome === "skip" ? HERE_ENVIRONMENT_ID : OTHER);
+            const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+            expect(runs).toMatchObject([{ skipReason: reason, check: { outcome } }]);
+          }),
+        { type: "interval", everyMs: MINUTE_MS },
+        checks,
+        { outcome, failure: null, exitCode: outcome === "skip" ? 10 : 0, detail: null },
+        undefined,
+        RepoConcurrencyAdmission.layerTest(() =>
+          Ref.get(checks).pipe(
+            Effect.map((count) => {
+              admissions.push(count);
+              return {
+                allowed: reason === "older_retry",
+                activeCount: reason === "older_retry" ? 0 : 1,
+                requestedCount: 1,
+                limit: 1,
+                repoKey: "repo",
+                breakdown: [],
+                ...(reason !== "older_retry" && { gateFailure: "machine_full" as const }),
+              };
+            }),
+          ),
+        ),
+      );
+    }),
+);
+
 it.effect(
   "one-machine shared interval task preserves aligned slots on repo_capacity deferral in takeOccurrence and checkThenRun",
   () =>
@@ -3309,13 +3372,6 @@ it.effect(
         repoKey: "github.com/pingdotgg/t3code",
         breakdown: [{ environmentId: "local" as const, label: "local", count: 4 }],
       };
-      const allowedDecision = {
-        ...blockedDecision,
-        allowed: true,
-        activeCount: 3,
-        breakdown: [{ environmentId: "local" as const, label: "local", count: 3 }],
-      };
-
       // 1. Pre-claim deferral in takeOccurrence claims nothing and lands on the next aligned slot.
       yield* runScenario(
         [HERE_ENVIRONMENT_ID, OTHER],
@@ -3346,7 +3402,6 @@ it.effect(
 
       // 2. Post-runCondition deferral in checkThenRun also keeps the aligned slot.
       const checks = yield* Ref.make(0);
-      let calls = 0;
       yield* runScenario(
         [HERE_ENVIRONMENT_ID, OTHER],
         NO_RUN_THERE,
@@ -3372,13 +3427,7 @@ it.effect(
         checks,
         undefined,
         undefined,
-        RepoConcurrencyAdmission.layerTest(() =>
-          Effect.sync(() => {
-            calls += 1;
-            // First check (pre-claim in takeOccurrence) allows; second (in checkThenRun) blocks.
-            return calls === 1 ? allowedDecision : blockedDecision;
-          }),
-        ),
+        RepoConcurrencyAdmission.layerTest(() => Effect.succeed(blockedDecision)),
       );
     }),
 );

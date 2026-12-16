@@ -178,6 +178,25 @@ const GIB = 1024 ** 3;
 const gib = (bytes: number) => t("{size} GiB", { size: String(Number((bytes / GIB).toFixed(1))) });
 const percent = (share: number) => `${Math.round(share * 100)}%`;
 
+export function capacitySkipText(
+  reason: "repo_capacity" | "machine_full" | "main_red" | "drain_priority" | "older_retry",
+): string {
+  switch (reason) {
+    case "repo_capacity":
+      return t(
+        "The repository already reached its limit of concurrent active or landing implementation threads.",
+      );
+    case "machine_full":
+      return t("No implementation slots were available on this machine.");
+    case "main_red":
+      return t("Checks on main failed, so new work is paused.");
+    case "drain_priority":
+      return t("The next slot was reserved for scheduled work to finish an existing change.");
+    case "older_retry":
+      return t("Another task in this repository was waiting longer for a slot.");
+  }
+}
+
 /** Run history's line for a run that did not start because its machine's memory read short. */
 export function memorySkipText(memory: MemoryShortage | null | undefined): string {
   if (memory == null) return t("Memory was short on this machine, so it didn't start.");

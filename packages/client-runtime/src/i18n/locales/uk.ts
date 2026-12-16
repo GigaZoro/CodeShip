@@ -3159,6 +3159,8 @@ const catalog: MessageCatalog = {
     "Інший екземпляр T3.CodeShip захоплює вікно. Спробуйте ще раз.",
   "Another T3.CodeShip server, such as the background service, is using this data directory, or an older background service is set up for it. Stop that server or try `t3 update`. If the older launcher cannot update, run `t3 service uninstall` and optionally reinstall with `t3 service install` from a current CLI. Use `npx t3@latest` if `t3` is missing or outdated, and pass `--base-dir` with the service's T3 home to each command. Then reopen T3.CodeShip. You can also set a separate T3CODE_HOME and pair with the running server.":
     "Інший сервер T3.CodeShip, наприклад фонова служба, використовує цей каталог даних, або для нього налаштовано старішу фонову службу. Зупиніть цей сервер або спробуйте `t3 update`. Якщо старіший запускач не може оновитися, виконайте `t3 service uninstall` і за потреби встановіть службу знову через `t3 service install` зі свіжої версії CLI. Використовуйте `npx t3@latest`, якщо `t3` відсутній або застарів, і передавайте кожній команді `--base-dir` із домашнім каталогом T3 цієї служби. Потім знову відкрийте T3.CodeShip. Також можна задати окремий T3CODE_HOME і сполучитися із запущеним сервером.",
+  "Another task in this repository was waiting longer for a slot.":
+    "Інше завдання в цьому репозиторії довше чекало на вільне місце.",
   "Another viewer has control": "Керує інший глядач",
   "Another voice recording is already active.": "Інший голосовий запис уже активний.",
   "Answer changed while preparing attachments. Review it and send again.":
@@ -4368,6 +4370,8 @@ const catalog: MessageCatalog = {
   "checks failing": "перевірки не пройдено",
   "Checks failing": "Перевірки не пройдено",
   "Checks need attention": "Перевірки потребують уваги",
+  "Checks on main failed, so new work is paused.":
+    "Перевірки гілки main не пройшли, тому нову роботу призупинено.",
   "checks passing": "перевірки пройдено",
   "Checks passing": "Перевірки пройдено",
   "checks pending": "перевірки очікують завершення",
@@ -11087,6 +11091,8 @@ const catalog: MessageCatalog = {
   "No ignored files match.": "Немає відповідних ігнорованих файлів.",
   "No ignored files to copy.": "Немає ігнорованих файлів для копіювання.",
   "No image files found.": "Файлів зображень не знайдено.",
+  "No implementation slots were available on this machine.":
+    "На цьому комп’ютері не було вільних місць для роботи над змінами.",
   "No in-app sign-in advertised. Follow the provider's docs to finish setup.":
     "Вхід у застосунку не заявлено. Дотримуйтесь документації провайдера, щоб завершити налаштування.",
   "No installed editors found": "Встановлених редакторів не знайдено",
@@ -17275,6 +17281,8 @@ const catalog: MessageCatalog = {
   "The next event from the agent clears the Stalled state.":
     "Наступна подія від агента знімає стан «Завис».",
   "The next page failed.": "Не вдалося завантажити наступну сторінку.",
+  "The next slot was reserved for scheduled work to finish an existing change.":
+    "Наступне вільне місце зарезервовано для завдання за розкладом, яке має завершити поточну зміну.",
   "The Office engine sent an unreadable reply": "Рушій Office надіслав нечитабельну відповідь",
   "The Office engine stopped": "Рушій Office зупинився",
   "The Office engine was closed": "Рушій Office закрито",

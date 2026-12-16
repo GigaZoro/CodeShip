@@ -323,6 +323,10 @@ export const ScheduledTaskRunSkipReason = Schema.Literals([
   "repo_capacity",
   /** No local implementation seat was available for this start. */
   "machine_full",
+  /** This start would have taken the last seat from a waiting scheduled drain. */
+  "drain_priority",
+  /** This machine gave up a shared occurrence for an older retry in the repository. */
+  "older_retry",
   /** A failing default branch is holding new work. */
   "main_red",
   /** A machine that would run this one-machine task follows another claim protocol, named in `ranOn`. */
