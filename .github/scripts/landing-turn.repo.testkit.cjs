@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const {
-  testing: { checkoutsFolder },
+  testing: { checkoutsFolder, shellQuote },
 } = require("./landing-turn.cjs");
 const { ACTIVE_TOKEN_ENV } = require("./worktree-lock.cjs");
 const { EMPTY_TREE, QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
@@ -133,6 +133,33 @@ function copyLanderScripts(repo) {
     }
   }
   return [...copied].sort();
+}
+
+/**
+ * A landing host simulated by a shell with its own HOME and TMPDIR. Origin gets the lander's scripts and the host a
+ * clone of origin where a remote landing looks for one; its `vp` is reachable only through ~/.config/vite-plus/env,
+ * which proves the remote run sources that file.
+ */
+function simulatedRemoteHost({ root, origin, git, clone }, extraEnv = {}) {
+  const seed = clone("seed-scripts");
+  copyLanderScripts(seed);
+  git(seed, "add", ".");
+  git(seed, "commit", "-qm", "add landing scripts");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+  const home = path.join(root, "remote-home");
+  const checkout = path.join(home, "CodeShip");
+  const bin = path.join(root, "remote-bin");
+  const tmp = path.join(root, "remote-tmp");
+  for (const dir of [path.join(home, ".config", "vite-plus"), bin, tmp]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  git(root, "clone", "-q", origin, checkout);
+  fs.writeFileSync(path.join(bin, "vp"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(home, ".config", "vite-plus", "env"),
+    `export PATH=${shellQuote(`${bin}:${path.dirname(process.execPath)}`)}:"$PATH"\n`,
+  );
+  return { checkout, tmp, env: { ...process.env, HOME: home, TMPDIR: tmp, ...extraEnv } };
 }
 
 /** Sets up an origin + gated clone fixture with tracked landing scripts, real pre-push hook, and push log. */
@@ -282,6 +309,7 @@ module.exports = {
   foreignGit,
   setup,
   copyLanderScripts,
+  simulatedRemoteHost,
   setupGatedRepo,
   gitReportsSymrefUpdates,
   checkoutFixture,

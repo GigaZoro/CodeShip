@@ -277,6 +277,8 @@ A lander that makes no progress for 30 minutes awake outside its checks loses th
 The lease names the step its lander is in and when that step began.
 Before its push the lander renews the lease once more, and it stops a push that would outlast that lease.
 A push whose answer was lost counts as landed when main is at its commit or descends from it.
+A landing run again after its lander died, or after its answer was lost, reads main before it checks anything, and again whenever it waits or rebases:
+when main holds its change, as this commit or as a rebased copy with the same author, date and message, it pushes nothing, moves the worktree to main's copy and answers `landed` with `alreadyOnMain: true`.
 A waiting lander treats a lease as given up once it has watched it unchanged for ten minutes awake, or, for a holder on another machine, once its clock says the lease was last renewed more than twenty minutes ago,
 so a waiter whose clock runs less than about 15 minutes ahead never takes a lease its holder still renews (10 minutes while the holder pushes).
 A holder on the waiter's own machine slept whenever the waiter did, so a sleep they share hands over no lease.
@@ -360,8 +362,9 @@ The remote landing runs detached under `nohup`, with its output and exit code in
 the lander reconnects with backoff and resumes the output from the bytes it already has, and a stopped lander stops the remote run.
 Later launches on the host sweep run folders older than two days, in case a lander never came back for one.
 Once remote execution has started, a remote check failure, conflict, or lost connection never falls back to local landing so two landers cannot race on the same change.
-When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, it reports `remote-disconnected`: the outcome is unknown.
-The remote run rebases before it pushes, so land again only if `git cherry origin/main HEAD` still lists a commit with `+`.
+The worktree's Git folder remembers the run until the lander knows how it ended, so a landing run again after its lander stopped follows that run again (`reattached: true`) instead of starting another.
+It starts afresh only once the host says the run ended without landing and main lacks the change.
+When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, and main does not hold the change, it reports `remote-disconnected`: land again later to follow the same run.
 
 ## Desktop artifacts
 

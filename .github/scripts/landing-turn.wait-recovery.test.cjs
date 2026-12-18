@@ -130,15 +130,28 @@ test("a landing reports an unconfirmed lease release without throwing from final
     // Clear the lease directly on the bare remote before exercising the CLI land and push paths.
     git(origin, "update-ref", "-d", LEASE_REF);
 
-    // When main already holds the commit while fallback release fails, CLI land prints the landed commit and exits 1.
+    // When main takes the commit while the landing runs, as an earlier lander's late push does, and the fallback
+    // release fails, CLI land prints the landed commit and exits 1.
     const cliLander = clone("cli-lander");
+    commit(cliLander, "cli.txt");
     const head = git(cliLander, "rev-parse", "HEAD");
+    const latePush = clone("late-push");
+    git(latePush, "fetch", "-q", cliLander, head);
     const reports = [];
     t.mock.method(console, "log", (line) => reports.push(line));
-    const landExitCode = await main(["land"], { cwd: cliLander, failingMs: 0, check: () => true });
+    const landExitCode = await main(["land"], {
+      cwd: cliLander,
+      failingMs: 0,
+      check: () => (git(latePush, "push", "-q", "origin", `${head}:main`), true),
+    });
     assert.equal(landExitCode, 1);
     assert.deepEqual(reports, [
-      JSON.stringify({ status: "landed", commit: head, releaseConfirmed: false }),
+      JSON.stringify({
+        status: "landed",
+        commit: head,
+        alreadyOnMain: true,
+        releaseConfirmed: false,
+      }),
     ]);
     assert.ok(git(origin, "rev-parse", LEASE_REF));
 

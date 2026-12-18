@@ -12,7 +12,7 @@ const {
   main,
   testing: { buildRemoteProbeCommand, normalizedLoad, selectRemoteHost, shellQuote },
 } = require("./landing-turn.cjs");
-const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
+const { setup, simulatedRemoteHost } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
@@ -366,11 +366,13 @@ test("AB#7668: remote check-failed, conflict, remote error, and mid-run SSH disc
       runRemote: async () => ({ code: 255, stdout: "Checking packages...\n" }),
     });
     assert.equal(disconnectCode, 1);
-    assert.deepEqual(JSON.parse(logs.at(-1)), {
+    const { run, ...disconnected } = JSON.parse(logs.at(-1));
+    assert.deepEqual(disconnected, {
       status: "remote-disconnected",
       remote: "linux-box",
       exitCode: 255,
     });
+    assert.match(run, /^t3-remote-land-/);
     assert.ok(stderrLines.join("").includes("disconnected after remote landing started"));
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
@@ -445,30 +447,14 @@ test(
   async (t) => {
     const { root, origin, git, clone, commit } = setup();
     try {
-      // Seed origin with the real landing scripts so the remote temp worktree runs them.
-      const seed = clone("seed-scripts");
-      copyLanderScripts(seed);
-      git(seed, "add", ".");
-      git(seed, "commit", "-qm", "add landing scripts");
-      git(seed, "push", "-q", "origin", "HEAD:main");
-
-      // Prepare fake remote host HOME with auto-discovered ~/CodeShip checkout and ~/.config/vite-plus/env.
-      const remoteHome = path.join(root, "remote-home");
-      const remoteCheckout = path.join(remoteHome, "CodeShip");
-      const remoteBin = path.join(root, "remote-bin");
-      const remoteTmp = path.join(root, "remote-tmp");
-      fs.mkdirSync(path.join(remoteHome, ".config", "vite-plus"), { recursive: true });
-      fs.mkdirSync(remoteBin, { recursive: true });
-      fs.mkdirSync(remoteTmp, { recursive: true });
-      git(root, "clone", "-q", origin, remoteCheckout);
-
-      // Stub `vp` ONLY reachable via ~/.config/vite-plus/env to prove the remote script sources it.
-      const vpStub = path.join(remoteBin, "vp");
-      fs.writeFileSync(vpStub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      const nodeDir = path.dirname(process.execPath);
-      fs.writeFileSync(
-        path.join(remoteHome, ".config", "vite-plus", "env"),
-        `export PATH=${shellQuote(`${remoteBin}:${nodeDir}`)}:"$PATH"\n`,
+      const {
+        checkout: remoteCheckout,
+        tmp: remoteTmp,
+        env: remoteEnv,
+      } = simulatedRemoteHost(
+        { root, origin, git, clone },
+        // Set on the host to verify buildRemoteLandCommand unsets them and never recurses.
+        { [REMOTE_HOST_ENV]: "should-never-recurse", [REMOTE_DIR_ENV]: "/should-never-be-used" },
       );
 
       // Dirty the remote host's main checkout to prove remote landing leaves it untouched.
@@ -488,15 +474,6 @@ test(
       const finalizeCommand = `${shellQuote(process.execPath)} -e ${shellQuote(
         `require("node:fs").writeFileSync(${JSON.stringify(finalizeMarker)}, "it's ok:" + process.env.T3_LANDING_FINAL_COMMIT)`,
       )}`;
-
-      const remoteEnv = {
-        ...process.env,
-        HOME: remoteHome,
-        TMPDIR: remoteTmp,
-        // Set on remote to verify buildRemoteLandCommand unsets it and never recurses!
-        [REMOTE_HOST_ENV]: "should-never-recurse",
-        [REMOTE_DIR_ENV]: "/should-never-be-used",
-      };
 
       const logs = [];
       t.mock.method(console, "log", (line) => logs.push(String(line)));

@@ -742,6 +742,14 @@ class WaitAbortedError extends Error {
 /** The turn ended without its landing, which still waits on something that ignored the turn's loss. */
 class TurnAbandonedError extends Error {}
 
+/** Main took this landing's commit during a wait; `result` is the landing's answer. */
+class AlreadyLanded extends Error {
+  constructor(result) {
+    super(`landing turn: ${result.commit} is already on main`);
+    this.result = result;
+  }
+}
+
 /**
  * Shared state machine for `acquire` (sync) and `acquireAsync` (event-loop-friendly). Ages the wait and origin
  * failures on `awakeClock`, and the queue on the monotonic `clock`: other landers' entries go stale while this
@@ -1549,6 +1557,66 @@ async function remoteBranchSha(cwd, remote, branch, call) {
 
 function holds(cwd, base) {
   return git(cwd, ["merge-base", "--is-ancestor", base, "HEAD"], { allowFailure: true }).ok;
+}
+
+/**
+ * The commit of `base` that already carries `tip`, or null while `base` lacks its change. A landing that died after
+ * its push answers what it pushed this way (AB#12200): a local one pushed `tip` itself, a remote one its rebase.
+ * Content decides, as a rebase onto a main that changed nearby lines also changes the patch; author, date and message,
+ * which a rebase keeps, then name the copy, and `base` stands in when no commit has them and the topic changes something.
+ */
+function landedOnMain(cwd, base, tip) {
+  const isAncestor = (older, newer) =>
+    git(cwd, ["merge-base", "--is-ancestor", older, newer], { allowFailure: true }).ok;
+  if (isAncestor(tip, base)) return tip;
+  if (isAncestor(base, tip)) return null;
+  const merged = git(cwd, ["merge-tree", "--write-tree", "--no-messages", base, tip], {
+    allowFailure: true,
+  });
+  if (
+    !merged.ok ||
+    merged.stdout.split("\n")[0] !== git(cwd, ["rev-parse", `${base}^{tree}`]).stdout
+  ) {
+    return null;
+  }
+  const identity = (commit) =>
+    git(cwd, ["show", "-s", "--format=%an%x00%ae%x00%ad%x00%B", commit]).stdout;
+  const wanted = identity(tip);
+  const { stdout: authored } = git(cwd, ["show", "-s", "--format=%at", tip]);
+  const fork = git(cwd, ["merge-base", base, tip]).stdout;
+  const copies = git(cwd, ["log", "--format=%H %at", `${fork}..${base}`])
+    .stdout.split("\n")
+    .filter((line) => line.endsWith(` ${authored}`))
+    .map((line) => line.split(" ")[0]);
+  const copy = copies.find((commit) => identity(commit) === wanted);
+  if (copy) return copy;
+  // A topic that changes nothing fits any tree: only its own copy says it landed.
+  return git(cwd, ["rev-parse", `${fork}^{tree}`]).stdout ===
+    git(cwd, ["rev-parse", `${tip}^{tree}`]).stdout
+    ? null
+    : base;
+}
+
+/** Moves this worktree's branch to `commit`, main's copy of what it holds, as a landing would have. */
+async function moveToLanded(cwd, commit) {
+  const reset = git(cwd, ["reset", "--keep", "--quiet", commit], { allowFailure: true });
+  if (!reset.ok) {
+    warnLanding(`move this worktree to the landed ${commit}`, new Error(reset.stderr));
+    return false;
+  }
+  await dropRebaseRefs(cwd);
+  return true;
+}
+
+/** Main's copy of `tip` as `remote` has it now: null while main lacks it, undefined when main cannot be read. */
+async function mainCopyOf({ cwd, remote, branch, tip, mainCallMs, after }, purpose) {
+  try {
+    const mainCall = { timeoutMs: mainCallMs, awakeClock: awakeNow, after };
+    return landedOnMain(cwd, await fetchMain(cwd, remote, branch, randomUUID(), mainCall), tip);
+  } catch (error) {
+    warnLanding(`read ${remote}/${branch} ${purpose}`, error);
+    return undefined;
+  }
 }
 
 /**
@@ -3877,6 +3945,17 @@ async function runLanding(
   // Always uses real wall-clock Date.now() for `startedAt` so hook processes agree on lock age even when tests
   // inject a simulated `now` clock for lease expiry.
   const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
+  // An earlier landing of this commit can have pushed it and died before it answered: nothing is left to land.
+  const landedAlready = async (base) => {
+    const commit = landedOnMain(cwd, base, tip);
+    if (!commit) return null;
+    record.note({ stage: "already-on-main", base });
+    if (commit !== tip && (await moveToLanded(cwd, commit))) worktreeLock.updateHead(commit);
+    report(
+      `landing: ${branch} already holds ${tip.slice(0, 12)} as ${commit.slice(0, 12)}, so nothing lands again`,
+    );
+    return { status: "landed", commit, alreadyOnMain: true };
+  };
   try {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
@@ -3889,8 +3968,10 @@ async function runLanding(
     }
     // Another process can move the checkout at any moment; each check below covers what it is now.
     if (movedFrom(tip)) return { status: "head-moved" };
+    if (rebased && !holds(cwd, checked)) return { status: "head-moved" };
+    const landedBefore = await landedAlready(checked);
+    if (landedBefore) return landedBefore;
     if (!holds(cwd, checked)) {
-      if (rebased) return { status: "head-moved" };
       await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report }));
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
@@ -3925,6 +4006,8 @@ async function runLanding(
       if (latestBase === checked || movedFrom(tip) || stoppedRebase(cwd)) return;
       if (git(cwd, ["status", "--porcelain"]).stdout) return;
       record.note({ base: latestBase });
+      const landedWhileWaiting = await landedAlready(latestBase);
+      if (landedWhileWaiting) throw new AlreadyLanded(landedWhileWaiting);
       if (!holds(cwd, latestBase)) {
         const previous = checked;
         await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
@@ -3955,6 +4038,7 @@ async function runLanding(
       });
       if (!endSlotWait) record.measure("localSlotWait", 0);
     } catch (error) {
+      if (error instanceof AlreadyLanded) return error.result;
       record.attribute(error, "localSlotWait");
       throw error;
     } finally {
@@ -3995,6 +4079,8 @@ async function runLanding(
         if (movedFrom(tip)) return { status: "head-moved" };
         if (latestBase !== checked) {
           record.note({ base: latestBase });
+          const landedAfterWait = await landedAlready(latestBase);
+          if (landedAfterWait) return landedAfterWait;
           if (!holds(cwd, latestBase)) {
             await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
@@ -4380,6 +4466,9 @@ async function runLanding(
               await stopSpeculative("base does not match speculative candidate");
             }
             if (rebasedUnderTurn) {
+              // A landing of this commit whose push was still on its way when its lander died.
+              const landedUnderTurn = await landedAlready(base);
+              if (landedUnderTurn) return landedUnderTurn;
               progress("prefetch");
               await record.time("rebase", () =>
                 rebaseOnto(cwd, base, { remote, report, progress }),
@@ -5917,8 +6006,9 @@ function pauseTracked(ms, { after, trackChild }) {
 
 /**
  * Starts the remote landing detached on `host` and follows its output until it ends, reattaching after each dropped
- * session. Returns its exit code and JSON result, or `lost: true` when the lander could not reach the run again or
- * the run died without an exit code: its outcome is then unknown.
+ * session; with no `launchCommand` it follows a run started earlier. Returns its exit code and JSON result, or
+ * `lost: true` when the lander could not reach the run again or the run ended without an exit code, `over: true`
+ * then too: its outcome is unknown.
  */
 async function followRemoteLanding({
   host,
@@ -5945,6 +6035,7 @@ async function followRemoteLanding({
   };
 
   for (;;) {
+    if (!launchCommand) break;
     const launched = await execSsh({
       host,
       remoteCommand: launchCommand,
@@ -5979,7 +6070,7 @@ async function followRemoteLanding({
     if (reader.ended()) {
       const result = reader.finish();
       const code = reader.exitCode();
-      if (code === null) return { code, result: null, lost: true };
+      if (code === null) return { code, result: null, lost: true, over: true };
       const cleaned = await execSsh({
         host,
         remoteCommand: buildRemoteCleanupCommand(runName),
@@ -5997,7 +6088,7 @@ async function followRemoteLanding({
     }
     if (session.code === 254) {
       reader.finish();
-      return { code: session.code, result: null, lost: true };
+      return { code: session.code, result: null, lost: true, over: true };
     }
     const now = reader.offsets();
     if (now.out !== before.out || now.err !== before.err) failures = 0;
@@ -6250,19 +6341,146 @@ async function syncLocalAfterRemoteLand({
       );
       return;
     }
-    if (tip !== landedCommit) {
-      const reset = git(cwd, ["reset", "--keep", "--quiet", landedCommit], { allowFailure: true });
-      if (!reset.ok) {
-        warnLanding("sync local branch to remotely landed commit", new Error(reset.stderr));
-      } else {
-        await dropRebaseRefs(cwd);
-      }
-    }
+    if (tip !== landedCommit) await moveToLanded(cwd, landedCommit);
   } catch (error) {
     warnLanding("sync local worktree after remote landing", error);
   } finally {
     await dropTransientRef(cwd, syncRef);
   }
+}
+
+/** What a followed remote run answered: its JSON result only when that is whole and its exit code agrees. */
+function remoteOutcome(remoteExec) {
+  const exitCode = remoteExec?.code ?? null;
+  const lost = remoteExec?.lost ?? (exitCode === 255 || exitCode === null);
+  const rawParsed =
+    remoteExec?.result ??
+    (typeof remoteExec?.stdout === "string" ? parseLastLandingResult(remoteExec.stdout) : null);
+  let parsed = !lost && isValidRemoteLandingResult(rawParsed) ? rawParsed : null;
+  if (parsed?.status === "landed" && parsed.releaseConfirmed !== false && exitCode !== 0) {
+    parsed = null;
+  }
+  return { exitCode, lost, parsed };
+}
+
+const REMOTE_ATTEMPT_FILE = "t3-landing-remote-attempt.json";
+
+/** Where a worktree keeps the remote landing it started until it knows how that ended (AB#12200). */
+function remoteAttemptFile(cwd) {
+  const gitDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir"]).stdout;
+  return path.join(gitDir, REMOTE_ATTEMPT_FILE);
+}
+
+function readRemoteAttempt(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    const { host, runName, stagingRef, head } = JSON.parse(raw);
+    validateRemoteHost(host);
+    validateRemoteRunName(runName);
+    validateStagingRef(stagingRef);
+    if (!OBJECT_ID.test(head ?? "")) throw new Error(`invalid commit ${JSON.stringify(head)}`);
+    return { host, runName, stagingRef, head };
+  } catch (error) {
+    warnLanding(`read the earlier remote landing in ${file}; it is set aside`, error);
+    fs.rmSync(file, { force: true });
+    return null;
+  }
+}
+
+/**
+ * Settles the remote landing this worktree started earlier and never heard the end of, as its lander stopped or lost
+ * the host (AB#12200). That run is never started again: main answers first, then the run, followed again. Returns
+ * the run's answer when it landed this commit, null when this landing goes on afresh, and `remote-disconnected` while
+ * neither can tell and the run may still push.
+ */
+async function settleRemoteAttempt({
+  cwd,
+  remote,
+  branch,
+  tip,
+  topic,
+  attemptFile,
+  mainCallMs,
+  after,
+  execSsh,
+  // Nothing of it is stopped on a stop signal: the run keeps landing, and the next landing settles it.
+  trackChild = () => () => {},
+  follow = followRemoteLanding,
+}) {
+  const earlier = readRemoteAttempt(attemptFile);
+  if (!earlier) return null;
+  const { host, runName, stagingRef, head } = earlier;
+  const landedAs = () =>
+    mainCopyOf(
+      { cwd, remote, branch, tip: head, mainCallMs, after },
+      `for the earlier landing ${runName}`,
+    );
+  const forget = async () => {
+    fs.rmSync(attemptFile, { force: true });
+    await cleanupStagingRef({ cwd, remote, stagingRef, after });
+  };
+  const settled = async (result) => {
+    await forget();
+    if (head !== tip) {
+      process.stderr.write(
+        `landing turn: the earlier landing of ${head.slice(0, 12)} (${runName} on ${host}) ended ${result.status}; this landing of ${tip.slice(0, 12)} goes on.\n`,
+      );
+      return null;
+    }
+    if (result.status === "landed" && result.releaseConfirmed !== false) {
+      await syncLocalAfterRemoteLand({
+        cwd,
+        remote,
+        branch,
+        tip,
+        topic,
+        landedCommit: result.commit,
+        mainCallMs,
+        after,
+        trackChild,
+      });
+    }
+    return { ...result, remote: host, reattached: true };
+  };
+  const onMain = await landedAs();
+  if (onMain) return settled({ status: "landed", commit: onMain, alreadyOnMain: true });
+  process.stderr.write(
+    `landing turn: following ${runName} on ${host} again, the landing of ${head.slice(0, 12)} this worktree started earlier.\n`,
+  );
+  const followed = await follow({
+    host,
+    runName,
+    launchCommand: null,
+    execSsh,
+    after,
+    trackChild,
+    waitIfStopping: () => Promise.resolve(),
+  });
+  const { lost, parsed } = remoteOutcome(followed);
+  if (parsed) return settled(parsed);
+  const landedLater = await landedAs();
+  if (landedLater) return settled({ status: "landed", commit: landedLater, alreadyOnMain: true });
+  if (landedLater === null && (!lost || followed.over)) {
+    await forget();
+    process.stderr.write(
+      `landing turn: the earlier landing ${runName} on ${host} ended without landing ${head.slice(0, 12)}; this one starts afresh.\n`,
+    );
+    return null;
+  }
+  const unknown =
+    landedLater === undefined
+      ? `${remote}/${branch} could not be read`
+      : `${host} could not be reached`;
+  process.stderr.write(
+    `landing turn: the earlier landing ${runName} on ${host} may still push ${head.slice(0, 12)}, and ${unknown}; nothing else lands from this worktree until it settles. Land again once ${host} answers.\n`,
+  );
+  return { status: "remote-disconnected", remote: host, run: runName, head };
 }
 
 /**
@@ -6322,6 +6540,36 @@ async function landRemote({
     }
     const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
     try {
+      const attemptFile = remoteAttemptFile(cwd);
+      const earlier = await settleRemoteAttempt({
+        cwd,
+        remote,
+        branch,
+        tip,
+        topic,
+        attemptFile,
+        mainCallMs,
+        after,
+        execSsh,
+      });
+      if (earlier) {
+        record.note({ remote: true, stage: earlier.alreadyOnMain ? "already-on-main" : "remote" });
+        if (earlier.status === "landed") record.note({ head: earlier.commit });
+        status = earlier.status;
+        return earlier;
+      }
+      // A commit main holds is landed: no host lands it again. When main cannot be read here, the host's own
+      // landing finds it there.
+      const known = await mainCopyOf(
+        { cwd, remote, branch, tip, mainCallMs, after },
+        "before landing remotely",
+      );
+      if (known) {
+        if (known !== tip) await moveToLanded(cwd, known);
+        record.note({ stage: "already-on-main", head: known });
+        status = "landed";
+        return { status, commit: known, alreadyOnMain: true };
+      }
       const rawOriginUrl = git(cwd, ["remote", "get-url", remote], {
         allowFailure: true,
       }).stdout;
@@ -6474,6 +6722,7 @@ async function landRemote({
             after,
           });
           if (stopped.code !== 0) throw new Error(`ssh exit ${stopped.code ?? stopped.signal}`);
+          fs.rmSync(attemptFile, { force: true });
         } catch (error) {
           warnLanding(`stop the remote landing on ${selected.host}`, error);
         }
@@ -6512,6 +6761,14 @@ async function landRemote({
             });
           }
           remoteRunStarted = true;
+          // Before the launch, so a lander that stops after it follows this run again instead of starting another.
+          writeJsonAtomic(attemptFile, {
+            host: selected.host,
+            runName,
+            stagingRef,
+            head: tip,
+            startedAt: new Date(now()).toISOString(),
+          });
           return followRemoteLanding({
             host: selected.host,
             runName,
@@ -6523,25 +6780,17 @@ async function landRemote({
           });
         });
         await waitIfStopping();
-        const exitCode = remoteExec?.code ?? null;
-        const lost = remoteExec?.lost ?? (exitCode === 255 || exitCode === null);
-        const rawParsed =
-          remoteExec?.result ??
-          (typeof remoteExec?.stdout === "string"
-            ? parseLastLandingResult(remoteExec.stdout)
-            : null);
-        let parsed = isValidRemoteLandingResult(rawParsed) ? rawParsed : null;
+        const { exitCode, lost, parsed: answered } = remoteOutcome(remoteExec);
+        let parsed = answered;
         if (lost) {
-          parsed = null;
+          // The run may have pushed before its answer was lost; main says whether it did.
+          const landedCommit = await mainCopyOf(
+            { cwd, remote, branch, tip, mainCallMs, after },
+            "after losing the remote landing",
+          );
+          if (landedCommit) parsed = { status: "landed", commit: landedCommit };
         }
-        if (
-          parsed &&
-          parsed.status === "landed" &&
-          parsed.releaseConfirmed !== false &&
-          exitCode !== 0
-        ) {
-          parsed = null;
-        }
+        if (parsed || !lost) fs.rmSync(attemptFile, { force: true });
         if (parsed) {
           const finalResult = { ...parsed, remote: selected.host };
           status = finalResult.status;
@@ -6581,11 +6830,12 @@ async function landRemote({
         }
         if (lost) {
           process.stderr.write(
-            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, so its outcome is unknown; not falling back to local landing. Inspect ${remote}/${branch} before retrying.\n`,
+            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, and ${remote}/${branch} does not hold ${tip.slice(0, 12)} yet; not falling back to local landing. Land again: it follows ${runName} again rather than starting another.\n`,
           );
           const disconnected = {
             status: "remote-disconnected",
             remote: selected.host,
+            run: runName,
             exitCode,
           };
           status = disconnected.status;
@@ -7054,5 +7304,7 @@ module.exports = {
     cleanupStagingRef,
     syncLocalAfterRemoteLand,
     runSshCommand,
+    landedOnMain,
+    remoteAttemptFile,
   },
 };
