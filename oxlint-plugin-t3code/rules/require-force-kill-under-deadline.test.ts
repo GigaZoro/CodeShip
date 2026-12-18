@@ -137,6 +137,38 @@ describe("t3code/require-force-kill-under-deadline", () => {
     `,
   );
 
+  rule.valid(
+    "ignores a timeout on reading a process's pid",
+    `
+      export const serve = Effect.gen(function* () {
+        const child = yield* spawner.spawn(ChildProcess.make("t3", ["serve"]));
+        yield* Effect.log(String(child.pid)).pipe(Effect.timeout("1 second"));
+      });
+    `,
+  );
+
+  rule.valid(
+    "ignores a timeout on what a nested generator gave back",
+    `
+      export const read = Effect.gen(function* () {
+        const code = yield* Effect.gen(function* () {
+          const child = yield* spawner.spawn(ChildProcess.make("ps", []));
+          return yield* child.exitCode;
+        });
+        yield* Effect.log(code.toString()).pipe(Effect.timeout("1 second"));
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reads conditional options passed directly",
+    `
+      export const read = spawner
+        .string(ChildProcess.make("ps", [], slow ? { cwd: "/" } : { stdin: "ignore" }))
+        .pipe(Effect.timeout("5 seconds"));
+    `,
+  );
+
   rule.invalid(
     "reports a command held in a const and spawned under a deadline",
     `
