@@ -1188,6 +1188,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadGitWrites: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionThreadGitWrites, ProjectionStoreV2Error>;
+  /** The paths the thread's file changes wrote, moved from included; at most {@link EDITED_FILES_LIMIT}. */
+  readonly getThreadEditedFiles: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
   /** The revision the thread's latest worktree run started its worktree from, as the run named it. */
   readonly getThreadWorktreeBaseRef: (
     threadId: ThreadId,
@@ -2347,6 +2351,8 @@ const RESUME_DEPTH_LIMIT = 12;
 
 // Busy chats record a few hundred git commits and pushes; older ones are rarely still unlanded.
 export const GIT_WRITE_COMMANDS_LIMIT = 500;
+// Chats that only write notes edit a few dozen files.
+export const EDITED_FILES_LIMIT = 500;
 const GIT_WRITE_OUTPUT_EDGE_CHARS = 16 * 1024;
 
 // Server-emitted workspace setup uses command_execution without a provider turn; it is not agent work.
@@ -12485,6 +12491,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    // Codex lists every file of a change in `changes`, and `fileName` names only the first.
+    const getThreadEditedFiles: ProjectionStoreV2Shape["getThreadEditedFiles"] = (threadId) =>
+      sql<{ readonly path: string }>`
+        WITH change_items AS (
+          SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId} AND type = 'file_change' AND json_valid(payload_json)
+        ),
+        changes AS (
+          SELECT change.value FROM change_items,
+            json_each(change_items.payload_json, '$.changes') AS change
+        )
+        SELECT path FROM (
+          SELECT json_extract(payload_json, '$.fileName') AS path FROM change_items
+          UNION SELECT json_extract(value, '$.path') FROM changes
+          UNION SELECT json_extract(value, '$.oldPath') FROM changes
+        )
+        WHERE typeof(path) = 'text'
+        LIMIT ${EDITED_FILES_LIMIT}
+      `.pipe(
+        Effect.map((rows) => rows.map((row) => row.path)),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
     const getThreadWorktreeBaseRef: ProjectionStoreV2Shape["getThreadWorktreeBaseRef"] = (
       threadId,
     ) =>
@@ -13800,6 +13829,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTurnCommandCheckouts: (threadId) =>
         getTurnCommandCheckouts(threadId).pipe(NodeSqliteClient.readOnly),
       getThreadGitWrites: readOnReader(getThreadGitWrites),
+      getThreadEditedFiles: readOnReader(getThreadEditedFiles),
       getThreadWorktreeBaseRef: readOnReader(getThreadWorktreeBaseRef),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),

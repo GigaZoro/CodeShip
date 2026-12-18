@@ -69,7 +69,7 @@ export function settleRefusals(input: SettleGateInput): ReadonlyArray<string> {
     const newest = checks[0];
     if (newest === undefined) {
       reasons.push(
-        `The worktree differs from its snapshot when this chat started (or has none), and no check or test ran through t3_command_run, so no receipt shows the work was verified. ${receiptsSeen(input.receipts)} Run the checks with t3_command_run.`,
+        `The worktree differs from its snapshot when this chat started (or has none), or this scratch chat worked in a checkout, and no check or test ran through t3_command_run, so no receipt shows the work was verified. ${receiptsSeen(input.receipts)} Run the checks with t3_command_run.`,
       );
     } else if (newest.status !== "exited" || newest.exitCode !== 0) {
       reasons.push(

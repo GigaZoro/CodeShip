@@ -6526,6 +6526,55 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect(
+    "reads every path a thread's file changes wrote, moves and Codex changes included",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("thread:edited-files");
+        const item = (id: string, thread: string, type: string, payload: string) =>
+          sql`INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          VALUES (${`item:edited-files:${id}`}, ${thread}, 'run:edited-files', 1, ${type},
+            'completed', '2026-12-18T00:00:00.000Z', ${payload})`;
+        yield* item("claude", threadId, "file_change", JSON.stringify({ fileName: "/app/a.ts" }));
+        yield* item(
+          "codex",
+          threadId,
+          "file_change",
+          JSON.stringify({
+            fileName: "/app/b.ts",
+            changes: [
+              { operation: "update", path: "/app/b.ts" },
+              { operation: "update", path: "/repo/moved.ts", oldPath: "/repo/old.ts" },
+            ],
+          }),
+        );
+        yield* item("again", threadId, "file_change", JSON.stringify({ fileName: "/app/a.ts" }));
+        yield* item("broken", threadId, "file_change", "{broken");
+        yield* item("command", threadId, "command_execution", JSON.stringify({ fileName: "/x" }));
+        yield* item("other", "thread:edited-files-other", "file_change", '{"fileName":"/y"}');
+
+        const files = yield* store
+          .getThreadEditedFiles(threadId)
+          .pipe(
+            Effect.ensuring(
+              Effect.orDie(
+                sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id LIKE 'item:edited-files:%'`,
+              ),
+            ),
+          );
+
+        assert.deepStrictEqual(files.toSorted(), [
+          "/app/a.ts",
+          "/app/b.ts",
+          "/repo/moved.ts",
+          "/repo/old.ts",
+        ]);
+      }),
+  );
+
   it.effect("reads the revision a thread's latest worktree run started from", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;

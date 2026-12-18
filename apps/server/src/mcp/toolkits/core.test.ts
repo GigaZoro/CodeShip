@@ -32,6 +32,7 @@ import * as DateTime from "effect/DateTime";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
@@ -1814,8 +1815,15 @@ const workspaceCheckouts = (folder: string, state: SettleFolder) =>
       }),
   });
 
-/** What the projection holds of the thread: no start snapshot, and the git writes its shell ran. */
-const threadHistory = (shellCommands: ReadonlyArray<string>) =>
+interface SettleHistory {
+  /** The commands the thread's own shell ran. */
+  readonly shellCommands?: ReadonlyArray<string>;
+  /** The files its file changes wrote, relative to its folder or absolute. */
+  readonly editedFiles?: ReadonlyArray<string>;
+}
+
+/** What the projection holds of the thread: no start snapshot, its shell's git writes and its edits. */
+const threadHistory = ({ shellCommands = [], editedFiles = [] }: SettleHistory) =>
   Layer.mock(ProjectionStore.ProjectionStoreV2)({
     getCheckpointContext: () => Effect.succeed({ checkpointScopes: [], checkpoints: [] } as never),
     getThreadGitWrites: () =>
@@ -1823,13 +1831,15 @@ const threadHistory = (shellCommands: ReadonlyArray<string>) =>
         commands: shellCommands.map((input) => ({ input, output: "" })),
         commandTaskFolders: [],
       }),
+    getThreadEditedFiles: () => Effect.succeed(editedFiles),
   });
 
-/** Settles the thread with its worktree in a real folder in `state`, after the commands it ran. */
+/** Settles the thread with its worktree in a real folder in `state`, after the work it did. */
 const settleInFolder = (
   state: SettleFolder,
   receipts: SettleReceipts,
-  shellCommands: ReadonlyArray<string> = [],
+  history: SettleHistory = {},
+  workspace?: Layer.Layer<WorkspaceFolders.WorkspaceFolders>,
 ) =>
   Effect.gen(function* () {
     const folder = yield* settleFolder(state);
@@ -1838,8 +1848,8 @@ const settleInFolder = (
       Effect.provide(
         Layer.mergeAll(
           settleFacts({ unmerged: 0, receipts }),
-          workspaceCheckouts(folder, state),
-          threadHistory(shellCommands),
+          workspace ?? workspaceCheckouts(folder, state),
+          threadHistory(history),
           settleThreadLayer(dispatched, folder),
         ),
       ),
@@ -2003,9 +2013,83 @@ it.effect.each([
   "settle gate in a scratch folder with repository work: %s",
   ([, receipts, shellCommands, allowed]) =>
     Effect.gen(function* () {
-      const result = yield* settleInFolder("empty scratch", receipts, shellCommands);
+      const result = yield* settleInFolder("empty scratch", receipts, { shellCommands });
       expect(result.isError === true, JSON.stringify(result.content)).toBe(!allowed);
     }),
+);
+
+/** Files a scratch chat may edit elsewhere: in a clean repository, a plain folder, a removed folder. */
+const editTargets = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const repository = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-settle-edit-repo-" });
+  yield* commitReadme(repository);
+  const plain = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-settle-edit-notes-" });
+  return {
+    inCheckout: path.join(repository, "README.md"),
+    inPlainFolder: path.join(plain, "report.md"),
+    inRemovedFolder: path.join(plain, "removed-worktree", "README.md"),
+  };
+});
+type EditTargets = Effect.Success<typeof editTargets>;
+
+it.effect.each([
+  [
+    "settles a no-work chat that wrote notes in scratch and a report in a plain folder",
+    helperReceipts,
+    (targets: EditTargets) => ["notes.md", targets.inPlainFolder],
+    true,
+  ],
+  [
+    "refuses a chat that edited a file in a checkout elsewhere, with no check",
+    helperReceipts,
+    (targets: EditTargets) => ["notes.md", targets.inCheckout],
+    false,
+  ],
+  [
+    "refuses a chat that edited a file in a folder that is gone, with no check",
+    helperReceipts,
+    (targets: EditTargets) => [targets.inRemovedFolder],
+    false,
+  ],
+  [
+    "refuses a chat that edited more files than the gate reads, with no check",
+    helperReceipts,
+    () => Array.from({ length: ProjectionStore.EDITED_FILES_LIMIT }, (_, index) => `n${index}.md`),
+    false,
+  ],
+  [
+    "settles a chat that edited a checkout elsewhere after a passing check",
+    [{ command: "vp run check:changed", exitCode: 0 }],
+    (targets: EditTargets) => [targets.inCheckout],
+    true,
+  ],
+] as const)(
+  "settle gate in a scratch folder that edited files: %s",
+  ([, receipts, edits, allowed]) =>
+    Effect.gen(function* () {
+      const editedFiles = edits(yield* editTargets);
+      const result = yield* settleInFolder("empty scratch", receipts, { editedFiles });
+      expect(result.isError === true, JSON.stringify(result.content)).toBe(!allowed);
+    }).pipe(Effect.provide(layerRealGit)),
+);
+
+it.effect("settle gate in a real folder: refuses a scratch folder it cannot classify in time", () =>
+  Effect.gen(function* () {
+    const reached = yield* Deferred.make<void>();
+    const settling = yield* settleInFolder(
+      "empty scratch",
+      helperReceipts,
+      {},
+      Layer.mock(WorkspaceFolders.WorkspaceFolders)({
+        forThread: () => Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never)),
+      }),
+    ).pipe(Effect.forkChild);
+    yield* Deferred.await(reached);
+    yield* TestClock.adjust("10 seconds");
+    const result = yield* Fiber.join(settling);
+    expect(result.isError === true, JSON.stringify(result.content)).toBe(true);
+  }),
 );
 
 it.effect(

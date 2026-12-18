@@ -272,11 +272,13 @@ const worktreeUnchangedSinceStart = Effect.fn("mcp.worktreeUnchangedSinceStart")
 
 // The settle gate reads this many of the thread's newest receipts; one with more has unread ones.
 const SETTLE_RECEIPTS_READ = 100;
+// A stuck mount or a huge folder must not hold a settle; past this the folder counts as repository work.
+const SCRATCH_CLASSIFY_TIMEOUT = "10 seconds";
 
 /**
  * Only repository work leaves a check to verify, and a scratch folder never gets the start snapshot
- * `worktreeUnchangedSinceStart` compares with. A chat that lands elsewhere from scratch, in a
- * checkout or with git, keeps its check; whatever the server cannot confirm counts as such work.
+ * `worktreeUnchangedSinceStart` compares with. A chat that edits, commits or pushes in a checkout
+ * from scratch keeps its check; whatever the server cannot confirm counts as such work.
  */
 const isScratchWithoutRepositoryWork = Effect.fn("mcp.isScratchWithoutRepositoryWork")(function* (
   thread: Pick<OrchestrationV2AppThread, "id" | "projectId">,
@@ -319,18 +321,25 @@ const isScratchWithoutRepositoryWork = Effect.fn("mcp.isScratchWithoutRepository
       worktreePath,
     });
     if (folders.some((checkout) => checkout.isGitRepository)) return false;
-    // A clone or worktree an agent made in scratch holds work no receipt shows.
-    const holdsCheckout = yield* WorkspaceFolders.containsCheckout(worktreePath).pipe(
+    const { commands } = yield* projections.getThreadGitWrites(thread.id);
+    if (
+      commands.length >= ProjectionStore.GIT_WRITE_COMMANDS_LIMIT ||
+      commands.some((command) => runsGitWrite(command.input))
+    )
+      return false;
+    const editedFiles = yield* projections.getThreadEditedFiles(thread.id);
+    if (editedFiles.length >= ProjectionStore.EDITED_FILES_LIMIT) return false;
+    // A checkout made in scratch, or one edited from it, holds work no receipt shows.
+    const touchesCheckout = yield* Effect.gen(function* () {
+      if (yield* WorkspaceFolders.containsCheckout(worktreePath)) return true;
+      return yield* WorkspaceFolders.editsCheckoutOutside(worktreePath, editedFiles);
+    }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
-    if (holdsCheckout) return false;
-    const { commands } = yield* projections.getThreadGitWrites(thread.id);
-    return (
-      commands.length < ProjectionStore.GIT_WRITE_COMMANDS_LIMIT &&
-      !commands.some((command) => runsGitWrite(command.input))
-    );
+    return !touchesCheckout;
   }).pipe(
+    Effect.timeout(SCRATCH_CLASSIFY_TIMEOUT),
     Effect.catch((cause) =>
       Effect.logWarning("settle gate could not classify the thread's folder", {
         threadId: thread.id,

@@ -277,28 +277,42 @@ const GIT_VALUE_OPTIONS = new Set([
 ]);
 // Words that start a step and run the rest of it, each with its options that take a value.
 const COMMAND_PREFIXES = new Map<string, ReadonlySet<string>>([
+  ["builtin", new Set()],
   ["command", new Set()],
   ["exec", new Set(["-a"])],
   ["env", new Set(["-u", "-C", "--unset", "--chdir"])],
+  ["ionice", new Set(["-c", "-n", "-p", "-P", "-u"])],
   ["nice", new Set(["-n", "--adjustment"])],
   ["nohup", new Set()],
+  ["stdbuf", new Set(["-i", "-o", "-e"])],
   ["sudo", new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"])],
   ["time", new Set(["-f", "-o", "--format", "--output"])],
   ["timeout", new Set(["-s", "-k", "--signal", "--kill-after"])],
+  ["xargs", new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"])],
 ]);
 const SHELL_KEYWORDS = new Set(["!", "{", "do", "then", "else", "elif", "if", "while", "until"]);
 const POSIX_SHELL = /^(?:ba|z|da|k)?sh$/;
+// A POSIX shell's options that take the next word: `-o name` also inside a cluster such as `-euo`.
+const SHELL_VALUE_OPTION = /^(?:[-+][a-z]*o[a-z]*|--rcfile|--init-file)$/;
 const POWERSHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
+const WINDOWS_CMD = /^cmd(?:\.exe)?$/i;
+const GIT = /^git(?:\.exe)?$/i;
+// `"$GIT" push`: a variable in the command position may hold git.
+const EXPANDED_COMMAND = /^\$(?:\w+|\{\w+\})$/;
+const basename = (word: string) => word.split(/[/\\]/).at(-1) ?? "";
+
 // A script nests in a shell this many times before the check counts it as a write.
 const SHELL_SCRIPT_DEPTH_MAX = 3;
 
 /** The script a step hands a shell or `eval`, or undefined when it hands none. */
 function scriptOf(executable: string, args: ReadonlyArray<string>): string | undefined {
   if (executable === "eval") return args.join(" ");
-  if (POWERSHELL.test(executable)) {
-    const command = args.findIndex((arg) => /^-c(?:ommand)?$/i.test(arg));
-    return command === -1 ? undefined : args.slice(command + 1).join(" ");
-  }
+  const scriptAfter = (flag: RegExp) => {
+    const at = args.findIndex((arg) => flag.test(arg));
+    return at === -1 ? undefined : args.slice(at + 1).join(" ");
+  };
+  if (POWERSHELL.test(executable)) return scriptAfter(/^-c(?:ommand)?$/i);
+  if (WINDOWS_CMD.test(executable)) return scriptAfter(/^\/[ck]$/i);
   if (!POSIX_SHELL.test(executable)) return undefined;
   let index = 0;
   let runsScript = false;
@@ -307,9 +321,10 @@ function scriptOf(executable: string, args: ReadonlyArray<string>): string | und
     option !== undefined && /^[-+]/.test(option);
     option = args[index]
   ) {
-    if (option === "--") return args[index + 1];
+    index += 1;
+    if (option === "--") break;
     runsScript ||= /^-[a-z]*c[a-z]*$/.test(option);
-    index += /^[-+]o$/.test(option) ? 2 : 1;
+    if (SHELL_VALUE_OPTION.test(option)) index += 1;
   }
   return runsScript ? args[index] : undefined;
 }
@@ -321,7 +336,8 @@ function isGitWriteStep(words: ReadonlyArray<string>, depth: number): boolean {
       index += 1;
       continue;
     }
-    const valueOptions = COMMAND_PREFIXES.get(word);
+    const prefix = basename(word);
+    const valueOptions = COMMAND_PREFIXES.get(prefix);
     if (valueOptions === undefined) break;
     index += 1;
     for (let option = words[index]; option?.startsWith("-"); option = words[index]) {
@@ -329,12 +345,12 @@ function isGitWriteStep(words: ReadonlyArray<string>, depth: number): boolean {
       if (option === "--") break;
     }
     // timeout's first operand is how long it waits, not the command it runs.
-    if (word === "timeout") index += 1;
+    if (prefix === "timeout") index += 1;
   }
-  const executable = words[index]?.split(/[/\\]/).at(-1) ?? "";
+  const executable = basename(words[index] ?? "");
   const script = scriptOf(executable, words.slice(index + 1));
   if (script !== undefined) return depth >= SHELL_SCRIPT_DEPTH_MAX || gitWriteIn(script, depth + 1);
-  if (executable !== "git" && executable !== "git.exe") return false;
+  if (!GIT.test(executable) && !EXPANDED_COMMAND.test(executable)) return false;
   index += 1;
   for (let option = words[index]; option?.startsWith("-"); option = words[index])
     index += GIT_VALUE_OPTIONS.has(option) ? 2 : 1;
@@ -342,13 +358,17 @@ function isGitWriteStep(words: ReadonlyArray<string>, depth: number): boolean {
 }
 
 function gitWriteIn(command: string, depth: number): boolean {
-  return someShellStep(command, (tokens) => isGitWriteStep(tokens.map(unquoteWord), depth));
+  // An unquoted backtick starts or ends a command, like `$(`; quoted ones stay in their word.
+  return someShellStep(command.replaceAll("`", ";"), (tokens) =>
+    isGitWriteStep(tokens.map(unquoteWord), depth),
+  );
 }
 
 /**
  * Whether a step of the command runs git commit, cherry-pick, revert or push, also inside a script
  * it hands a shell, as Codex runs every command. Only the word git reads as its subcommand counts:
- * `git rev-parse HEAD > checked-commit.txt` writes nothing.
+ * `git rev-parse HEAD > checked-commit.txt` writes nothing. A heredoc's text reads as commands
+ * too, which errs toward keeping the check.
  */
 export function runsGitWrite(command: string): boolean {
   return gitWriteIn(command, 0);

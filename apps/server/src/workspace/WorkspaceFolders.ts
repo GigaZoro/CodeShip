@@ -362,6 +362,36 @@ export const containsCheckout = Effect.fn("WorkspaceFolders.containsCheckout")(f
 });
 
 /**
+ * Whether a file edited from `folder` sits in a checkout outside it: a folder above the file holds
+ * `.git`. A file whose folder is gone may have been in a removed worktree, so it counts as one;
+ * `containsCheckout` covers the files inside `folder`.
+ */
+export const editsCheckoutOutside = Effect.fn("WorkspaceFolders.editsCheckoutOutside")(function* (
+  folder: string,
+  files: ReadonlyArray<string>,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  // Folders seen to hold no `.git` themselves or above them, so later files stop walking there.
+  const outsideCheckouts = new Set<string>();
+  for (const file of files) {
+    const edited = path.resolve(folder, file);
+    if (isWithinRoot(path, edited, folder)) continue;
+    const walked: Array<string> = [];
+    for (let dir = path.dirname(edited); !outsideCheckouts.has(dir);) {
+      if (!(yield* fileSystem.exists(dir)) || (yield* fileSystem.exists(path.join(dir, ".git"))))
+        return true;
+      walked.push(dir);
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    for (const dir of walked) outsideCheckouts.add(dir);
+  }
+  return false;
+});
+
+/**
  * The found repositories, then the folders someone added. Someone chose the added ones, so the
  * found ones give way when both do not fit.
  */
