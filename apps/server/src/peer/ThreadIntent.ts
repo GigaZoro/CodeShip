@@ -365,16 +365,25 @@ function gitWriteIn(command: string, depth: number): boolean {
     )
   )
     return true;
-  // Double quotes still run `$(` and backticks: the text from the first one on reads as commands.
-  for (const [token] of command.matchAll(SHELL_TOKEN)) {
-    if (token.startsWith("#")) continue;
-    for (const { 3: quoted } of token.matchAll(SHELL_QUOTING)) {
-      const substitution = quoted?.match(/(?:\$\(|`)[\s\S]*/)?.[0];
-      if (substitution === undefined) continue;
-      if (depth >= SHELL_SCRIPT_DEPTH_MAX || gitWriteIn(substitution, depth + 1)) return true;
+  const substitution = substitutionInDoubleQuotes(command);
+  if (substitution === undefined) return false;
+  return depth >= SHELL_SCRIPT_DEPTH_MAX || gitWriteIn(command.slice(substitution), depth + 1);
+}
+
+/**
+ * Where the first `$(` or backtick inside double quotes starts, outside comments. Double quotes still
+ * run it, and a quote inside it ends the quoted part early, so the command from there on is read.
+ */
+function substitutionInDoubleQuotes(command: string): number | undefined {
+  for (const token of command.matchAll(SHELL_TOKEN)) {
+    if (token[0].startsWith("#")) continue;
+    for (const part of token[0].matchAll(SHELL_QUOTING)) {
+      const at = part[3]?.search(/\$\(|`/) ?? -1;
+      // The quoted text starts one character into the part, after its `"`.
+      if (at !== -1) return token.index + part.index + 1 + at;
     }
   }
-  return false;
+  return undefined;
 }
 
 /**

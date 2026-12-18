@@ -27,7 +27,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
-import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as DateTime from "effect/DateTime";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Deferred from "effect/Deferred";
@@ -1747,6 +1748,7 @@ type SettleFolder =
   | "scratch holding a worktree in a dot folder"
   | "scratch with a folder the gate cannot read"
   | "scratch with more entries than the gate reads"
+  | "scratch linking into a checkout"
   | "missing";
 
 const commitReadme = (folder: string) =>
@@ -1795,6 +1797,15 @@ const settleFolder = (state: SettleFolder) =>
         (note) => fileSystem.writeFileString(note, ""),
         { concurrency: 16, discard: true },
       );
+    if (state === "scratch linking into a checkout") {
+      const repository = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-settle-link-repo-",
+      });
+      yield* commitReadme(repository);
+      yield* fileSystem.makeDirectory(path.join(repository, "src"));
+      yield* fileSystem.writeFileString(path.join(repository, "src", "a.ts"), "export {};\n");
+      yield* linkDirectory(path.join(repository, "src"), path.join(root, "src"));
+    }
     if (state === "repo with a changed tracked file")
       yield* fileSystem.writeFileString(path.join(root, "README.md"), "# app, changed\n");
     if (state === "repo Git cannot read")
@@ -1939,7 +1950,7 @@ it.effect.each([
 );
 
 // Mode bits do not keep an administrator or a Windows user out.
-it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+it.effect.skipIf(isWindowsHost || process.getuid?.() === 0)(
   "settle gate in a real folder: refuses a scratch folder holding a folder it cannot read",
   () =>
     Effect.gen(function* () {
@@ -2067,7 +2078,8 @@ it.effect.each([
   [
     "refuses a chat that edited more files than the gate reads, with no check",
     helperReceipts,
-    () => Array.from({ length: ProjectionStore.EDITED_FILES_LIMIT }, (_, index) => `n${index}.md`),
+    (targets: EditTargets) =>
+      Array.from({ length: ProjectionStore.EDITED_FILES_LIMIT }, () => targets.inPlainFolder),
     false,
   ],
   [
@@ -2084,6 +2096,17 @@ it.effect.each([
       const result = yield* settleInFolder("scratch with notes", receipts, { editedFiles });
       expect(result.isError === true, JSON.stringify(result.content)).toBe(!allowed);
     }).pipe(Effect.provide(layerRealGit)),
+);
+
+it.effect(
+  "settle gate in a scratch folder that edited files: refuses an edit through a link into a checkout, with no check",
+  () =>
+    Effect.gen(function* () {
+      const result = yield* settleInFolder("scratch linking into a checkout", helperReceipts, {
+        editedFiles: ["src/a.ts"],
+      });
+      expect(result.isError === true, JSON.stringify(result.content)).toBe(true);
+    }),
 );
 
 it.effect("settle gate in a real folder: refuses a scratch folder it cannot classify in time", () =>

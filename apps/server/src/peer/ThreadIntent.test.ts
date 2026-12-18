@@ -176,6 +176,12 @@ describe("runsGitWrite", () => {
     ['echo "`git push`"', true],
     ['out="$(git commit -qm x)"', true],
     ["bash -O extglob -c 'git push'", true],
+    ['echo "$(git -C "$repo" push)"', true],
+    ['out="$(git -C "$dir" commit -m "msg")"', true],
+    ['echo "`git -C "$r" push`"', true],
+    ['echo "$(foo "$(git push)")"', true],
+    ['echo "$(date)" "it\'s $(git push)"', true],
+    [`bash -lc 'echo "$(git -C "$r" push)"'`, true],
     ['git -C "$HOME/.agents" rev-parse HEAD > checked-commit.txt', false],
     ["git remote get-url --push origin", false],
     ['git rev-parse --verify "HEAD^{commit}"', false],
@@ -197,6 +203,8 @@ describe("runsGitWrite", () => {
     ['grep -n "git push" notes.md', false],
     ['echo "$(date) pushed"', false],
     ["bash -O extglob scripts/push.sh", false],
+    ['echo "$(date "+%F")" "$(hostname)" "$(whoami)" "$(pwd)"', false],
+    ['echo "$(date)"; echo "git push"', false],
   ] as const)("%j writes with git: %s", (command, writes) => {
     expect(ThreadIntent.runsGitWrite(command)).toBe(writes);
   });

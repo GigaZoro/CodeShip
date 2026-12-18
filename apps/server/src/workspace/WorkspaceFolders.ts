@@ -362,9 +362,9 @@ export const containsCheckout = Effect.fn("WorkspaceFolders.containsCheckout")(f
 });
 
 /**
- * Whether a file edited from `folder` may sit in a checkout outside it: a folder above it holds `.git`
- * or is gone, as a removed worktree is. A relative name that is no file in `folder`, such as a
- * provider's label for a patch, counts too; `containsCheckout` covers the files inside `folder`.
+ * Whether a file edited from `folder` may sit in a checkout outside it, where it really is after
+ * links: a folder above it holds `.git` or is gone, as a removed worktree is. A relative name that is
+ * no file in `folder`, such as a provider's label for a patch, counts too.
  */
 export const mayEditCheckout = Effect.fn("WorkspaceFolders.mayEditCheckout")(function* (
   folder: string,
@@ -372,14 +372,18 @@ export const mayEditCheckout = Effect.fn("WorkspaceFolders.mayEditCheckout")(fun
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const realFolder = yield* fileSystem.realPath(folder);
   // Folders seen to hold no `.git` themselves or above them, so later files stop walking there.
   const outsideCheckouts = new Set<string>();
   for (const file of files) {
-    const edited = path.resolve(folder, file);
-    if (isWithinRoot(path, edited, folder)) {
-      if (path.isAbsolute(file) || (yield* fileSystem.exists(edited))) continue;
+    const named = path.resolve(folder, file);
+    const exists = yield* fileSystem.exists(named);
+    if (!exists && isWithinRoot(path, named, folder)) {
+      if (path.isAbsolute(file)) continue;
       return true;
     }
+    const edited = exists ? yield* fileSystem.realPath(named) : named;
+    if (isWithinRoot(path, edited, realFolder)) continue;
     const walked: Array<string> = [];
     for (let dir = path.dirname(edited); !outsideCheckouts.has(dir);) {
       if (!(yield* fileSystem.exists(dir)) || (yield* fileSystem.exists(path.join(dir, ".git"))))
