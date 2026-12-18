@@ -27,6 +27,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerActivation from "../serverActivation.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -941,6 +942,84 @@ describe("ThreadPullRequestServiceV2 reads", () => {
           ["feature/shared", ...older.slice(0, 60).map((thread) => thread.branch)].toSorted(),
         );
         expect(lookups.every((lookup) => lookup.cwd === project.workspaceRoot)).toBe(true);
+      }).pipe(Effect.provide(dependencies));
+    }),
+  );
+
+  it.effect("runs its host lookups as background work, so user actions keep a forge CLI slot", () =>
+    Effect.gen(function* () {
+      const thread = {
+        ...threadShell("background-lookup"),
+        branch: "feature/background",
+        settledAt: NOW,
+      };
+      const activation = yield* Deferred.make<void>();
+      const sweeps = yield* Queue.unbounded<void>();
+      const lookupsInBackground: Array<boolean> = [];
+      const dependencies = Layer.mergeAll(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          streamDomainEvents: Stream.never,
+          getPullRequestSnapshot: () =>
+            Queue.offer(sweeps, undefined).pipe(
+              Effect.as({
+                schemaVersion: 2,
+                snapshotSequence: 1,
+                threads: [thread],
+                archivedThreads: [],
+              }),
+            ),
+        }),
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          listShells: () => Effect.succeed([project]),
+          getShell: () => Effect.succeedSome(project),
+        }),
+        Layer.mock(GitManager.GitManager)({
+          branchPullRequest: () =>
+            VcsProcess.Background.pipe(
+              Effect.map((background) => {
+                lookupsInBackground.push(background);
+                return null;
+              }),
+            ),
+        }),
+        Layer.mock(PullRequestService.PullRequestService)({
+          notifyLinkedThreadsChanged: Effect.void,
+        }),
+        Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
+          resolve: () =>
+            Effect.succeed({
+              canonicalKey: "dev.azure.com/acme/project/project",
+              locator: {
+                source: "git-remote" as const,
+                remoteName: "origin",
+                remoteUrl: "https://dev.azure.com/acme/project/_git/project",
+              },
+              provider: SourceControlProviderKind.make("azure-devops"),
+              owner: "acme",
+              name: "project",
+            }),
+        }),
+        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+          shouldRunScopeWork: () => Effect.succeed(true),
+          shouldRunOpportunisticWork: Effect.succeed(true),
+        }),
+        Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
+        Layer.succeed(
+          SecureRandom.SecureRandom,
+          SecureRandom.make((size) => new Uint8Array(size).fill(1)),
+        ),
+        FileSystem.layerNoop({}),
+        Path.layer,
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadPullRequestService.make;
+        yield* service.start();
+        yield* Deferred.succeed(activation, undefined);
+
+        yield* Queue.take(sweeps);
+        yield* service.drain;
+
+        expect(lookupsInBackground, "each branch lookup ran as background work").toEqual([true]);
       }).pipe(Effect.provide(dependencies));
     }),
   );
