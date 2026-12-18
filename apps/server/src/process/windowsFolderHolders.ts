@@ -263,9 +263,35 @@ const MAX_CAUSE_DEPTH = 8;
 // libuv reports a sharing violation as EBUSY and an access denied as EPERM; a folder whose
 // entries another process still has open for deletion is reported ENOTEMPTY.
 const IN_USE_CODES: ReadonlySet<string> = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
+// A held worktree's release is retried every minute, and each lookup starts PowerShell and
+// compiles the helper, so one folder is looked up at most once in this period.
+const LOOKUP_REUSE_MS = 10 * 60_000;
+const MAX_REUSED_LOOKUPS = 64;
 
 const FolderHolder = Schema.Struct({ pid: Schema.Number, image: Schema.String });
 type FolderHolder = typeof FolderHolder.Type;
+
+const recentLookups = new Map<
+  string,
+  { readonly at: number; readonly holders: ReadonlyArray<FolderHolder> }
+>();
+
+const recentLookup = (key: string) => {
+  const lookup = recentLookups.get(key);
+  return lookup !== undefined && performance.now() - lookup.at < LOOKUP_REUSE_MS
+    ? lookup.holders
+    : undefined;
+};
+
+const rememberLookup = (key: string, holders: ReadonlyArray<FolderHolder>) => {
+  const now = performance.now();
+  for (const [folders, lookup] of recentLookups) {
+    if (now - lookup.at >= LOOKUP_REUSE_MS) recentLookups.delete(folders);
+  }
+  const oldest = recentLookups.keys().next();
+  if (!oldest.done && recentLookups.size >= MAX_REUSED_LOOKUPS) recentLookups.delete(oldest.value);
+  recentLookups.set(key, { at: now, holders });
+};
 
 class WindowsFolderHoldersError extends Schema.TaggedError<WindowsFolderHoldersError>()(
   "WindowsFolderHoldersError",
@@ -393,7 +419,8 @@ const lookUpFolderHolders = Effect.fn("WindowsFolderHolders.lookUp")(function* (
 /**
  * When Windows refused to remove `folders` because something was using them, finds the
  * processes whose working folder or program is inside, or that have an entry open, and logs
- * their pids and program names. Command lines are left out: they can carry secrets.
+ * their pids and program names. Command lines are left out: they can carry secrets. A folder
+ * looked up in the last ten minutes gets that answer again without a new lookup.
  */
 export const folderHoldersOf = Effect.fn("WindowsFolderHolders.of")(function* (
   folders: ReadonlyArray<string>,
@@ -403,6 +430,9 @@ export const folderHoldersOf = Effect.fn("WindowsFolderHolders.of")(function* (
   if (HostProcess.Platform.defaultValue() !== "win32") return [];
   const entries = inUsePaths(error);
   if (entries === undefined) return [];
+  const key = folders.join("\0");
+  const recent = recentLookup(key);
+  if (recent !== undefined) return recent;
   const holders = yield* lookUpFolderHolders(folders, entries).pipe(
     Effect.catch((lookupError) =>
       Effect.logWarning("Could not look up the processes holding a folder", {
@@ -411,6 +441,7 @@ export const folderHoldersOf = Effect.fn("WindowsFolderHolders.of")(function* (
       }).pipe(Effect.as<ReadonlyArray<FolderHolder>>([])),
     ),
   );
+  rememberLookup(key, holders);
   if (holders.length > 0) {
     yield* Effect.logWarning("Windows refused to remove a folder that processes hold", {
       folders,

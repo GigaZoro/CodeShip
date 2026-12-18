@@ -98,14 +98,32 @@ describe("formatFolderHolders", () => {
   });
 });
 
-it.effect.skipIf(isWindowsHost)("looks up nothing outside Windows", () =>
+it.effect.skipIf(isWindowsHost)("keeps a failure as it was outside Windows, without a lookup", () =>
   Effect.gen(function* () {
-    const holders = yield* folderHoldersOf(["/tmp/wt"], removalError("EBUSY", "/tmp/wt")).pipe(
+    const logged: Array<unknown> = [];
+    const logger = Logger.make(({ message }) => {
+      logged.push(message);
+    });
+    const error = removalError("EBUSY", "/tmp/wt");
+
+    const result = yield* Effect.fail(error).pipe(
+      Effect.catch(failNamingFolderHolders("/tmp/wt")),
+      Effect.result,
       Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
     );
-    assert.deepEqual(holders, []);
+
+    assert.strictEqual(Result.isFailure(result) ? result.failure : undefined, error);
+    assert.deepEqual(logged, []);
   }),
 );
+
+const stopHolder = (child: NodeChildProcess.ChildProcess) =>
+  Effect.callback<void>((resume) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resume(Effect.void);
+    child.once("exit", () => resume(Effect.void));
+    child.kill();
+  });
 
 /** Starts `command` in `cwd` and waits until it prints that it holds what it should. */
 const holdWith = (
@@ -128,12 +146,7 @@ const holdWith = (
         if (chunk.toString().includes("ready")) resume(Effect.succeed(child));
       });
     }),
-    (child) =>
-      Effect.callback<void>((resume) => {
-        if (child.exitCode !== null || child.signalCode !== null) return resume(Effect.void);
-        child.once("exit", () => resume(Effect.void));
-        child.kill();
-      }),
+    stopHolder,
   );
 
 const holdAsWorkingFolder = (cwd: string) =>
@@ -185,6 +198,21 @@ describe.runIf(isWindowsHost)("on Windows", () => {
           const logged = JSON.stringify(warnings);
           assert.match(logged, new RegExp(`\\{"pid":${child.pid},"image":"node\\.exe"\\}`, "i"));
           assert.notInclude(logged, "setInterval");
+        }),
+      ),
+    );
+
+    it.effect("answers a folder looked up minutes ago without looking it up again", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { child, result } = yield* removeFolderHeldFromSubfolder;
+          const error = Result.isFailure(result) ? result.failure : undefined;
+          assert.instanceOf(error, FolderInUseError);
+          yield* stopHolder(child);
+
+          const holders = yield* folderHoldersOf([error.path], error.cause);
+
+          assert.deepEqual(holders, error.holders);
         }),
       ),
     );
