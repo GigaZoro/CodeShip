@@ -238,17 +238,6 @@ const BATCH_LABELS: Record<
   }),
 };
 
-/** The list row just above the group, or just below it when nothing is above. */
-function rowBeside(root: HTMLElement): HTMLElement | null {
-  const rows = [
-    ...(root.parentElement?.closest("ul")?.querySelectorAll<HTMLElement>("[data-sidebar-row]") ??
-      []),
-  ];
-  const above = (row: HTMLElement) =>
-    (root.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
-  return rows.findLast(above) ?? rows.find((row) => !above(row)) ?? null;
-}
-
 /**
  * Things that stop agents until the user acts: expired sign-ins, MCP sign-ins, machines whose
  * memory refuses every scheduled run, held accounts and manual steps. It sits under the threads
@@ -286,13 +275,11 @@ export function SidebarNeedsYouSystemGroup(props: {
     if (root === null || index === null || document.activeElement !== document.body) return;
     const rows = root.querySelectorAll<HTMLElement>("[data-system-row]");
     const target = rows[Math.min(index, rows.length - 1)]?.querySelector<HTMLElement>("button, a");
-    // The last blocker took the whole group with it, so the box's own first row is next; a window
-    // too narrow for the box lists the group among the threads, where the row beside it is.
-    const box = root.closest("section");
+    // The last blocker took the whole group with it, so the box's own first row is next.
     const next =
       target ??
       root.querySelector<HTMLElement>("[data-system-toggle]") ??
-      (box === null ? rowBeside(root) : box.querySelector<HTMLElement>("[data-sidebar-row]"));
+      root.closest("section")?.querySelector<HTMLElement>("[data-sidebar-row]");
     // Focusing a row of this group records it again.
     focusedRow.current = null;
     // The rows scroll in a short box, so the next one may sit out of view.
@@ -448,10 +435,8 @@ export function AutomationRepairRows(props: {
     threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "environmentId" | "title">>;
   }>;
   onOpen: (ref: ScopedThreadRef) => void;
-  /** The thread list hosts it above the chats, so there it starts as its heading alone. */
-  defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(props.defaultOpen ?? true);
+  const [open, setOpen] = useState(true);
   const listId = useId();
   if (props.groups.length === 0) return null;
   const label = t("Automation could not fix these problems");

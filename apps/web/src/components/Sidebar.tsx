@@ -90,7 +90,6 @@ import {
   createInboxReturnTracker,
   isThreadWorking,
   nextNeedsYouThread,
-  threadAwaitsUser,
 } from "@t3tools/client-runtime/state/thread-inbox";
 import {
   collectFinishedNotSeen,
@@ -413,8 +412,6 @@ import { Switch } from "./ui/switch";
 import { Toggle, ToggleGroup } from "./ui/toggle-group";
 import {
   SidebarDragBoundary,
-  SidebarNeedsYouHeader,
-  SidebarNeedsYouLaterHeader,
   SidebarSectionHeader,
   SidebarSectionPlaceholder,
 } from "./sidebar/SidebarListMarkers";
@@ -2223,10 +2220,7 @@ export default function Sidebar({
     whileAway !== null;
   const needsYouFocusFallbackRef = useRef<HTMLDivElement>(null);
   const signInWalk = useSignInWalk();
-  const needsYouFocusProps = useNeedsYouFocusFallback(
-    needsYouBoxShown && needsYouPanelTarget !== null,
-    needsYouFocusFallbackRef,
-  );
+  const needsYouFocusProps = useNeedsYouFocusFallback(needsYouBoxShown, needsYouFocusFallbackRef);
 
   // Siblings share a parent: the list's top level, or one machine folder.
   const projectFolderSiblings = (folderKey: string): SidebarProjectFolder[] => {
@@ -2689,7 +2683,7 @@ export default function Sidebar({
   const selectableThreads = resolveSidebarSelectableThreads({
     orderedThreadKeys,
     listedThreadKeys: threadByKey,
-    boxedThreadKeys: needsYouPanelTarget === null ? null : needsYouThreads.map(threadShellKey),
+    boxedThreadKeys: needsYouThreads.map(threadShellKey),
   });
   const orderedThreadKeysRef = useRef(orderedThreadKeys);
   const selectableThreadKeysRef = useRef(selectableThreads.orderedKeys);
@@ -4554,6 +4548,68 @@ export default function Sidebar({
       ? shortcutLabelForCommand(keybindings, "chat.newLocal")
       : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
+  const renderBoxRow = (thread: EnvironmentThreadShell, placement: "box" | "later") => {
+    const threadKey = threadShellKey(thread);
+    const projectKey = `${thread.environmentId}:${thread.projectId}` as const;
+    return (
+      <NeedsYouBoxRow
+        key={threadKey}
+        thread={thread}
+        since={needsYouSinceOf(thread)}
+        placement={placement}
+        isOpen={routeThreadKey === threadKey}
+        project={projectByKey.get(projectKey) ?? null}
+        projectDisplayName={projectDisplayNameByKey.get(projectKey) ?? null}
+        jumpLabel={showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null}
+        settlementSupported={serverConfigs.has(thread.environmentId)}
+        laterSupported={
+          serverConfigs.get(thread.environmentId)?.environment.capabilities.threadLater === true
+        }
+        onOpen={navigateToThread}
+        onDecideLater={decideLater}
+        onPutBack={putBackNeedsYou}
+        onSettle={settleFromBox}
+      />
+    );
+  };
+  const renderFinishedRow = (thread: EnvironmentThreadShell) => {
+    const threadKey = threadShellKey(thread);
+    const projectKey = `${thread.environmentId}:${thread.projectId}` as const;
+    return (
+      <FinishedNotSeenRow
+        key={threadKey}
+        thread={thread}
+        isOpen={routeThreadKey === threadKey}
+        project={projectByKey.get(projectKey) ?? null}
+        projectDisplayName={projectDisplayNameByKey.get(projectKey) ?? null}
+        settlementSupported={serverConfigs.has(thread.environmentId)}
+        onOpen={navigateToThread}
+        onSettle={settleFromBox}
+      />
+    );
+  };
+  // One box, under the chat when its Details column offers a slot, else at the foot of the list.
+  const needsYouPanel =
+    needsYouBoxShown && !isSearchingThreads ? (
+      <SidebarNeedsYouPanel
+        rows={operatorBlockers.entries.flatMap((entry) =>
+          entry.type === "thread" ? [renderBoxRow(entry.thread, "box")] : [],
+        )}
+        laterRows={needsYouLaterThreads.map((thread) => renderBoxRow(thread, "later"))}
+        system={
+          <>
+            <SidebarNeedsYouSystemGroup selection={operatorBlockers} onSignIn={signInWalk.start} />
+            <AutomationRepairRows groups={repairGroups} onOpen={navigateToThread} />
+          </>
+        }
+        systemCount={operatorBlockers.blockers.length}
+        finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
+        onSettleAllFinished={settleAllFinished}
+        whileAway={whileAway}
+        onCaughtUp={markCaughtUp}
+        focusProps={needsYouFocusProps}
+      />
+    ) : null;
   return (
     <SidebarFolderDrop>
       <SidebarContent
@@ -5298,7 +5354,7 @@ export default function Sidebar({
                   {(() => {
                     const renderThreadRow = (
                       thread: EnvironmentThreadShell,
-                      section: SidebarSection | "needs-you",
+                      section: SidebarSection,
                       folder?: SidebarFolder,
                     ) => {
                       // The tree row of the folder this row sits in.
@@ -5314,11 +5370,10 @@ export default function Sidebar({
                         folder === undefined &&
                         section === "working" &&
                         workingCopyKeys.has(threadKey);
-                      const needsYou = section === "needs-you";
                       const onWorkingShelf = folder === undefined && section === "working";
-                      const nested = needsYou
-                        ? undefined
-                        : (onWorkingShelf ? workingNestedRows : nestedRows).get(threadKey);
+                      const nested = (onWorkingShelf ? workingNestedRows : nestedRows).get(
+                        threadKey,
+                      );
                       const unlistedChild = section === "active" && unlistedKeys.has(threadKey);
                       const nestedParentRow =
                         nested?.parentKey == null
@@ -5332,7 +5387,7 @@ export default function Sidebar({
                       const isRenaming =
                         renamingThreadKey === threadKey &&
                         (copy ? renamingCopy : !renamingCopy || !workingCopyKeys.has(threadKey));
-                      const isCard = needsYou || section === "active" || section === "working";
+                      const isCard = section === "active" || section === "working";
                       // Pinned rows list one line each, as pinned tasks do; so does the Working
                       // shelf beside one-line folder rows.
                       const rowVariant = folderRow
@@ -5348,8 +5403,7 @@ export default function Sidebar({
                       return (
                         <SortableThreadRow
                           key={copy ? `copy:${threadKey}` : threadKey}
-                          // Needs you rows sit outside the sortable list, whose sections they would cross.
-                          sortableId={copy || needsYou ? null : threadKey}
+                          sortableId={copy ? null : threadKey}
                           copy={copy}
                           contextDrag={isContextDrag}
                           sortableDisabled={
@@ -5384,11 +5438,7 @@ export default function Sidebar({
                                 ? "unsettle"
                                 : "settle"
                           }
-                          // Settling would not move a thread a request holds; a failure it clears.
-                          settlementSupported={
-                            (!needsYou || !threadAwaitsUser(thread)) &&
-                            serverConfigs.has(thread.environmentId)
-                          }
+                          settlementSupported={serverConfigs.has(thread.environmentId)}
                           snoozeSupported={serverConfigs.has(thread.environmentId)}
                           pinningSupported={serverConfigs.has(thread.environmentId)}
                           isPinned={thread.pinnedAt != null}
@@ -5409,7 +5459,6 @@ export default function Sidebar({
                               : null
                           }
                           wokeAt={threadWokeAt(thread, { now: snoozeNow })}
-                          waitingSince={needsYou ? needsYouSinceOf(thread) : null}
                           isActive={routeRowThreadKey === threadKey}
                           revealRef={
                             routeRowThreadKey === threadKey && !copy ? revealActiveRow : undefined
@@ -5486,137 +5535,6 @@ export default function Sidebar({
                         onNavigateToThread={navigateToThread}
                       />,
                     ];
-                    const systemCount = operatorBlockers.blockers.length;
-                    const needsYouNowCount = needsYouNowThreads.length + systemCount;
-                    if (
-                      needsYouPanelTarget === null &&
-                      (needsYouThreads.length > 0 || repairGroups.length > 0 || systemCount > 0)
-                    ) {
-                      items.push(
-                        ...(needsYouNowCount > 0
-                          ? [
-                              <SidebarNeedsYouHeader
-                                key="needs-you-header"
-                                count={needsYouNowCount}
-                              />,
-                              ...needsYouNowThreads.map((thread) =>
-                                renderThreadRow(thread, "needs-you"),
-                              ),
-                            ]
-                          : []),
-                        <li key="needs-you-system" role="none">
-                          <SidebarNeedsYouSystemGroup
-                            selection={operatorBlockers}
-                            onSignIn={signInWalk.start}
-                          />
-                        </li>,
-                        ...(needsYouLaterThreads.length > 0
-                          ? [
-                              <SidebarNeedsYouLaterHeader
-                                key="needs-you-later-header"
-                                count={needsYouLaterThreads.length}
-                              />,
-                              ...needsYouLaterThreads.map((thread) =>
-                                renderThreadRow(thread, "needs-you"),
-                              ),
-                            ]
-                          : []),
-                        repairGroups.length > 0 && (
-                          <li key="automation-repairs" role="none">
-                            <AutomationRepairRows
-                              groups={repairGroups}
-                              onOpen={navigateToThread}
-                              defaultOpen={false}
-                            />
-                          </li>
-                        ),
-                        <li
-                          key="needs-you-divider"
-                          aria-hidden
-                          className="mx-2.5 my-1.5 h-px list-none bg-sidebar-border/60"
-                        />,
-                      );
-                    }
-                    if (needsYouPanelTarget !== null && needsYouBoxShown) {
-                      const renderBoxRow = (
-                        thread: EnvironmentThreadShell,
-                        placement: "box" | "later",
-                      ) => {
-                        const threadKey = threadShellKey(thread);
-                        const projectKey = `${thread.environmentId}:${thread.projectId}` as const;
-                        return (
-                          <NeedsYouBoxRow
-                            key={threadKey}
-                            thread={thread}
-                            since={needsYouSinceOf(thread)}
-                            placement={placement}
-                            isOpen={routeThreadKey === threadKey}
-                            project={projectByKey.get(projectKey) ?? null}
-                            projectDisplayName={projectDisplayNameByKey.get(projectKey) ?? null}
-                            jumpLabel={
-                              showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null
-                            }
-                            settlementSupported={serverConfigs.has(thread.environmentId)}
-                            laterSupported={
-                              serverConfigs.get(thread.environmentId)?.environment.capabilities
-                                .threadLater === true
-                            }
-                            onOpen={navigateToThread}
-                            onDecideLater={decideLater}
-                            onPutBack={putBackNeedsYou}
-                            onSettle={settleFromBox}
-                          />
-                        );
-                      };
-                      const renderFinishedRow = (thread: EnvironmentThreadShell) => {
-                        const threadKey = threadShellKey(thread);
-                        const projectKey = `${thread.environmentId}:${thread.projectId}` as const;
-                        return (
-                          <FinishedNotSeenRow
-                            key={threadKey}
-                            thread={thread}
-                            isOpen={routeThreadKey === threadKey}
-                            project={projectByKey.get(projectKey) ?? null}
-                            projectDisplayName={projectDisplayNameByKey.get(projectKey) ?? null}
-                            settlementSupported={serverConfigs.has(thread.environmentId)}
-                            onOpen={navigateToThread}
-                            onSettle={settleFromBox}
-                          />
-                        );
-                      };
-                      items.push(
-                        createPortal(
-                          <SidebarNeedsYouPanel
-                            rows={operatorBlockers.entries.flatMap((entry) =>
-                              entry.type === "thread" ? [renderBoxRow(entry.thread, "box")] : [],
-                            )}
-                            laterRows={needsYouLaterThreads.map((thread) =>
-                              renderBoxRow(thread, "later"),
-                            )}
-                            system={
-                              <>
-                                <SidebarNeedsYouSystemGroup
-                                  selection={operatorBlockers}
-                                  onSignIn={signInWalk.start}
-                                />
-                                <AutomationRepairRows
-                                  groups={repairGroups}
-                                  onOpen={navigateToThread}
-                                />
-                              </>
-                            }
-                            systemCount={operatorBlockers.blockers.length}
-                            finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
-                            onSettleAllFinished={settleAllFinished}
-                            whileAway={whileAway}
-                            onCaughtUp={markCaughtUp}
-                            focusProps={needsYouFocusProps}
-                          />,
-                          needsYouPanelTarget,
-                          "details-column-foot",
-                        ),
-                      );
-                    }
                     const pushFolderMoreRow = (folder: SidebarFolder, nested: boolean) => {
                       if (folder.more === null) return;
                       items.push(
@@ -5921,6 +5839,14 @@ export default function Sidebar({
           ) : null}
         </SidebarGroup>
       </SidebarContent>
+      {needsYouPanel === null ? null : needsYouPanelTarget === null ? (
+        // Capped as under the chat, so the threads keep the rest of the sidebar.
+        <div className="flex max-h-[40%] shrink-0 flex-col px-(--sidebar-content-inset) pb-(--sidebar-content-inset)">
+          {needsYouPanel}
+        </div>
+      ) : (
+        createPortal(needsYouPanel, needsYouPanelTarget, "details-column-foot")
+      )}
       <SidebarChromeFooter />
     </SidebarFolderDrop>
   );

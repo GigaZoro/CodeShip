@@ -1265,12 +1265,10 @@ const NO_BOXED_THREAD_KEYS: ReadonlySet<string> = new Set();
 export function resolveSidebarSelectableThreads(input: {
   readonly orderedThreadKeys: readonly string[];
   readonly listedThreadKeys: { readonly has: (key: string) => boolean };
-  readonly boxedThreadKeys: readonly string[] | null;
+  readonly boxedThreadKeys: readonly string[];
 }): { readonly orderedKeys: readonly string[]; readonly has: (key: string) => boolean } {
   const boxed =
-    input.boxedThreadKeys === null || input.boxedThreadKeys.length === 0
-      ? NO_BOXED_THREAD_KEYS
-      : new Set(input.boxedThreadKeys);
+    input.boxedThreadKeys.length === 0 ? NO_BOXED_THREAD_KEYS : new Set(input.boxedThreadKeys);
   return {
     orderedKeys:
       boxed.size === 0

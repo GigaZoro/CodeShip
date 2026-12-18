@@ -136,8 +136,6 @@ function Harness(props: {
   readonly starvations?: ReadonlyArray<MemoryStarvationEntry>;
   /** Shows the group inside a Needs you box as short as a small window makes it. */
   readonly box?: { readonly waiting: readonly string[]; readonly finished?: readonly string[] };
-  /** Shows the group among the thread list's rows, as a window too narrow for the box lays it out. */
-  readonly list?: { readonly above: readonly string[]; readonly below: readonly string[] };
 }) {
   const [holds, setHolds] = useState(props.holds ?? []);
   const [signIns, setSignIns] = useState(props.detected ?? []);
@@ -177,12 +175,6 @@ function Harness(props: {
             onCaughtUp={() => {}}
           />
         </div>
-      ) : props.list ? (
-        <ul role="presentation" style={{ width: 280 }}>
-          {props.list.above.map(threadRow)}
-          <li role="none">{group}</li>
-          {props.list.below.map(threadRow)}
-        </ul>
       ) : (
         group
       )}
@@ -410,21 +402,6 @@ it("resolving blockers by keyboard keeps focus in the group, then on a thread in
   const first = screen.getByRole("treeitem", { name: "Approval 1", exact: true });
   await expect.element(first).toHaveFocus();
   await expect.element(first).toBeInViewport({ ratio: 1 });
-});
-
-it("resolving the last blocker in a window too narrow for the box keeps focus on the row above", async () => {
-  await using screen = await render(
-    <Harness
-      list={{ above: ["Approval 1", "Approval 2"], below: ["Later 1"] }}
-      holds={[hold("codex")]}
-    />,
-    { router: "/" },
-  );
-  (screen.getByRole("button", { name: "Try again: codex (Mac)" }).element() as HTMLElement).focus();
-  await userEvent.keyboard("{Enter}");
-  await expect
-    .element(screen.getByRole("treeitem", { name: "Approval 2", exact: true }))
-    .toHaveFocus();
 });
 
 it("a blocker that arrives after the user left the group does not take focus", async () => {
@@ -706,18 +683,20 @@ it("keeps many repair causes to a scrolling list under their heading", async () 
   expect(list.element().getBoundingClientRect().height).toBeLessThanOrEqual(288);
 });
 
-it("starts collapsed to its heading when the thread list hosts it", async () => {
+it("collapses its causes to the heading and shows them again", async () => {
   const threads = [{ id: "first" as ThreadId, title: "first", environmentId }];
   await using screen = await render(
     <AutomationRepairRows
       groups={[{ key: "failure", reason: "failed", detail: "Timed out", threads }]}
       onOpen={() => {}}
-      defaultOpen={false}
     />,
   );
   const toggle = screen.getByRole("button", { name: /^Automation could not fix these problems/ });
-  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-  await expect.element(screen.getByText("Timed out · 1 chat")).not.toBeVisible();
+  const cause = screen.getByText("Timed out · 1 chat");
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect.element(cause).toBeVisible();
   await toggle.click();
-  await expect.element(screen.getByText("Timed out · 1 chat")).toBeVisible();
+  await expect.element(cause).not.toBeVisible();
+  await toggle.click();
+  await expect.element(cause).toBeVisible();
 });

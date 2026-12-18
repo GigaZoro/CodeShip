@@ -667,12 +667,65 @@ it("keeps persistent automation failures reachable without a details column", as
     { router: "/" },
   );
   const repairs = screen.getByRole("region", { name: "Automation could not fix these problems" });
-  // The chats come first in the list, so the causes wait behind their heading.
-  const toggle = repairs.getByRole("button", { name: /^Automation could not fix these problems/ });
-  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-  await userEvent.click(toggle);
   await userEvent.click(repairs.getByText(/Background upload failed/));
   await expect.element(repairs.getByRole("button", { name: "Thread 0" })).toBeVisible();
+});
+
+// regression: AB#13518 Needs you rows and automation failures filled the sidebar above the chats
+it("keeps the chat list in view under many automation failures without a details column", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const activeProject = project("active");
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  const updatedAt = "2024-01-01T04:05:00.000Z";
+  const failed = Array.from({ length: 12 }, (_, index) => ({
+    ...threadShell(activeProject.id, index),
+    createdBy: "agent" as const,
+    updatedAt,
+    runtime: {
+      status: "failed" as const,
+      activeRunId: null,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerName: "Codex",
+      lastError: `Background upload ${index} failed: ${"the remote closed the stream. ".repeat(8)}`,
+      updatedAt,
+    },
+  }));
+  const waiting = Array.from({ length: 12 }, (_, index) => ({
+    ...threadShell(activeProject.id, 20 + index),
+    hasPendingApprovals: true,
+  }));
+  // The newest chat leads the list, so it is the row the user expects to see first.
+  const newest = {
+    ...threadShell(activeProject.id, 99),
+    title: "Regular chat",
+    createdAt: "2026-02-01T00:00:00.000Z",
+  };
+  vi.mocked(useQuietThreadShells).mockReturnValue([...failed, ...waiting, newest]);
+  await using screen = await render(
+    <SidebarProvider style={{ height: 600, minHeight: 600 }}>
+      <Sidebar
+        routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+        needsYouPanelTarget={null}
+      />
+    </SidebarProvider>,
+    { router: "/" },
+  );
+  const chat = screen.getByRole("button", { name: /^Regular chat/ });
+  await expect.element(chat).toBeVisible();
+  const row = chat.element().getBoundingClientRect();
+  const list = chat
+    .element()
+    .closest('[data-slot="scroll-area-viewport"]')!
+    .getBoundingClientRect();
+  expect(row.top).toBeGreaterThanOrEqual(list.top);
+  expect(row.bottom).toBeLessThanOrEqual(list.bottom);
+  // The box under the list keeps the share it has under the chat.
+  const box = screen.getByRole("region", { name: "Needs you" }).element();
+  expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(600 * 0.4);
 });
 
 it("keeps system items reachable without a details column", async () => {

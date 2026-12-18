@@ -870,7 +870,7 @@ type ListThreadRowProps = Omit<SidebarThreadRowProps, "sortable" | "copy">;
 // Takes the row's props rather than a render function: a closure from the
 // sidebar body is new on every sidebar render, which rebuilt the bag and
 // re-rendered every memoized row with it.
-/** A null `sortableId` makes a row that does not drag: a copy, or a Needs you row. */
+/** A null `sortableId` makes a row that does not drag: a Working shelf copy. */
 export function SortableThreadRow(
   props: ListThreadRowProps & {
     sortableId: string | null;
@@ -1026,8 +1026,6 @@ type SidebarThreadRowProps = {
   sweepAction: SidebarSweepAction | null;
   snoozeWakeLabelText: string | null;
   wokeAt: string | null;
-  /** Set on Needs you rows: when the thread started waiting on the user, in epoch ms. */
-  waitingSince?: number | null | undefined;
   currentEnvironmentId?: EnvironmentId | null | undefined;
   scratchMachineLabel?: string | null | undefined;
   isActive: boolean;
@@ -2471,10 +2469,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                         {!statusIsLive ? null : stall !== null ? (
                           <span className="font-normal">
                             <QuietSinceLabel since={stall.lastEventAt} />
-                          </span>
-                        ) : props.waitingSince != null ? (
-                          <span className="font-normal">
-                            <WaitingSinceLabel since={props.waitingSince} />
                           </span>
                         ) : status === "working" ? (
                           <span aria-hidden>

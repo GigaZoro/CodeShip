@@ -115,10 +115,10 @@ they started, including scheduled runs. Persistent problems appear under
 
 The longest wait comes first, and each row shows how long it has waited and what the thread asks. Approve or decline an
 approval, pick an answer to a question that offers choices, or settle a failed run, right in the
-box; select a row to open its thread. When the chat is too narrow for the Details column, on pages
-other than a thread, and on mobile, they appear at the top of the thread list, below scheduled
-task rows. On mobile, an approval's row offers allow and decline, and a question's row its
-choices, right in the list.
+box; select a row to open its thread. When the chat is too narrow for the Details column, and on
+pages other than a thread, the same box sits at the bottom of the thread list, so your chats stay
+in view above it. On mobile they appear at the top of the thread list, below scheduled task rows;
+an approval's row offers allow and decline, and a question's row its choices, right in the list.
 
 Agents ask you only about money: spending it, such as a paid plan, real funds, or money being
 lost now. They decide everything else themselves and say what they chose. Such a question stays
@@ -172,7 +172,7 @@ On web and desktop the rail's **Threads** count also includes money decisions wa
 
 Things that stop agents until you act appear in a **System items** group in **Needs you**,
 below the approvals and above **Finished, not seen**: an expired provider sign-in, an MCP server that needs sign-in, a machine whose memory has refused
-every scheduled run for an hour, an account on a usage hold, and Manual steps. When the chat is too narrow for the Details column, and on pages other than a thread, the group sits at the top of the thread list with the threads that wait on you. It shows three rows; **and N more** lists the rest in place.
+every scheduled run for an hour, an account on a usage hold, and Manual steps. It shows three rows; **and N more** lists the rest in place.
 Each row resolves in place with **Sign in** or **Try again**, and two or more of one kind offer a
 single action for all of them, except API-credit accounts, whose **Check** can bill: those always
 need their own click, and say so beside the button. A machine short of memory clears once a
@@ -181,8 +181,8 @@ scheduled run starts there; its **Open** shows the scheduled tasks.
 ### Automation repairs
 
 On web and desktop, **Automation could not fix these problems** groups failed agent runs,
-stalled runs and unmerged work by cause. Look in **Needs you** or at the top of the thread
-list when the Details column is closed. Expand a group to open its chats.
+stalled runs and unmerged work by cause, in **Needs you**. Expand a group to open its chats, or
+choose the heading to fold the groups away.
 
 A group appears after two Chat Doctor checks or six hours. A retry or settlement clears the
 old run. Chat Doctor checks the checkout again to clear merged changes. These reports leave
