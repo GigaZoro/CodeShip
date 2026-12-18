@@ -1621,7 +1621,7 @@ export default function Sidebar({
   needsYouPanelTarget,
 }: {
   routeReveal: SidebarRouteReveal;
-  /** The box under the chat that lists what needs the user; null keeps it all in the thread list. */
+  /** The chat's Details-column slot for the Needs you box; null draws it at the sidebar foot. */
   needsYouPanelTarget: HTMLElement | null;
 }) {
   const {
@@ -2220,7 +2220,10 @@ export default function Sidebar({
     whileAway !== null;
   const needsYouFocusFallbackRef = useRef<HTMLDivElement>(null);
   const signInWalk = useSignInWalk();
-  const needsYouFocusProps = useNeedsYouFocusFallback(needsYouBoxShown, needsYouFocusFallbackRef);
+  const needsYouFocusProps = useNeedsYouFocusFallback(
+    needsYouBoxShown ? (needsYouPanelTarget ?? "sidebar") : null,
+    needsYouFocusFallbackRef,
+  );
 
   // Siblings share a parent: the list's top level, or one machine folder.
   const projectFolderSiblings = (folderKey: string): SidebarProjectFolder[] => {

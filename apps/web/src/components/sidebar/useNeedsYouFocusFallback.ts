@@ -3,30 +3,26 @@ import { useEffect, useRef, type FocusEvent, type RefObject } from "react";
 import { t } from "~/i18n";
 
 /**
- * Keeps the keyboard in the sidebar when the Needs you box empties under it. The box unmounts
- * with its last row, so nothing inside it can own the fallback: this lives with the sidebar,
- * which stays. Spread the returned props on the box and give `fallbackRef` to a stable sidebar
- * element built from `needsYouFocusTargetProps()`.
+ * Keeps the keyboard in the sidebar when the Needs you box empties or moves to its other host:
+ * either unmounts the focused control, so this lives with the sidebar. `boxHost` is where the box
+ * is drawn, null while hidden. Spread the returned props on the box and give `fallbackRef` to a
+ * stable sidebar element built from `needsYouFocusTargetProps()`.
  */
 export function useNeedsYouFocusFallback(
-  boxShown: boolean,
+  boxHost: HTMLElement | "sidebar" | null,
   fallbackRef: RefObject<HTMLElement | null>,
 ) {
   const focusInside = useRef(false);
-  const wasShown = useRef(boxShown);
+  const drawnIn = useRef(boxHost);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores DOM focus after the box unmounts
   useEffect(() => {
-    if (
-      wasShown.current &&
-      !boxShown &&
-      focusInside.current &&
-      document.activeElement === document.body
-    ) {
+    if (drawnIn.current === boxHost) return;
+    if (focusInside.current && document.activeElement === document.body) {
       fallbackRef.current?.focus({ preventScroll: true });
     }
-    if (!boxShown) focusInside.current = false;
-    wasShown.current = boxShown;
-  }, [boxShown, fallbackRef]);
+    focusInside.current = false;
+    drawnIn.current = boxHost;
+  }, [boxHost, fallbackRef]);
   return {
     onFocus: () => {
       focusInside.current = true;

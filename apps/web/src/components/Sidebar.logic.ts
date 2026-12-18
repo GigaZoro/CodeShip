@@ -1259,8 +1259,8 @@ export function capSidebarFolderThreads<T>(
 const NO_BOXED_THREAD_KEYS: ReadonlySet<string> = new Set();
 
 /**
- * The rows a thread selection may hold, in list order. Needs you rows drawn in the box under the
- * chat show no selection, Later ones may be folded away, so no range or bulk action reaches them.
+ * The rows a thread selection may hold, in list order. Needs you rows drawn in the Needs you box
+ * show no selection, Later ones may be folded away, so no range or bulk action reaches them.
  */
 export function resolveSidebarSelectableThreads(input: {
   readonly orderedThreadKeys: readonly string[];

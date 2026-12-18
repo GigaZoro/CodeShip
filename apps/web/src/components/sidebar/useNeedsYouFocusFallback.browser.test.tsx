@@ -1,6 +1,7 @@
 import { selectOperatorBlockers } from "@t3tools/client-runtime/state/operator-blockers";
 import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -60,7 +61,7 @@ function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
   });
   const shown = selection.blockers.length > 0;
   const fallbackRef = useRef<HTMLDivElement>(null);
-  const focusProps = useNeedsYouFocusFallback(shown, fallbackRef);
+  const focusProps = useNeedsYouFocusFallback(shown ? "sidebar" : null, fallbackRef);
   return (
     <div>
       <div ref={fallbackRef} {...needsYouFocusTargetProps()} />
@@ -80,6 +81,46 @@ function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
     </div>
   );
 }
+
+/** The box under the chat while the Details column offers a slot, at the sidebar foot after. */
+function SidebarWithMovingBox() {
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const [slotOffered, setSlotOffered] = useState(true);
+  const fallbackRef = useRef<HTMLDivElement>(null);
+  const focusProps = useNeedsYouFocusFallback(slot ?? "sidebar", fallbackRef);
+  const box = (
+    <SidebarNeedsYouPanel
+      rows={[]}
+      laterRows={[]}
+      system={
+        <button type="button" onClick={() => setSlotOffered(false)}>
+          Hide details
+        </button>
+      }
+      systemCount={1}
+      finishedRows={[]}
+      onSettleAllFinished={() => {}}
+      whileAway={null}
+      onCaughtUp={() => {}}
+      focusProps={focusProps}
+    />
+  );
+  return (
+    <div>
+      <div ref={fallbackRef} {...needsYouFocusTargetProps()} />
+      {slot === null ? box : createPortal(box, slot)}
+      {slotOffered ? <div ref={setSlot} /> : null}
+    </div>
+  );
+}
+
+it("the box moving from under the chat to the sidebar foot hands focus to the sidebar", async () => {
+  await using screen = await render(<SidebarWithMovingBox />, { router: "/" });
+  const hide = screen.getByRole("button", { name: "Hide details" });
+  (hide.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByRole("group", { name: "Threads" })).toHaveFocus();
+});
 
 it("resolving the only Needs you item hands focus to the sidebar, not the page body", async () => {
   await using screen = await render(<SidebarWithBox />, { router: "/" });

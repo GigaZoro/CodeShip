@@ -22,8 +22,9 @@ import {
 import { SidebarNeedsYouHeader } from "./SidebarListMarkers";
 
 /**
- * The box under the chat: what changed while the user was away, what needs them, what they put
- * off, and what finished that they have not seen. Only the Needs you rows count for the badge.
+ * The Needs you box, under the chat or at the sidebar foot: what changed while the user was away,
+ * what needs them, what they put off, and what finished that they have not seen. Only the Needs
+ * you rows count for the badge.
  */
 export function SidebarNeedsYouPanel(props: {
   rows: readonly ReactNode[];
