@@ -19359,9 +19359,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             modelSelection,
           }) {
             const live = yield* Ref.get(queryContext);
+            // A restricted review's turn check vets its selection, so the next turn applies it.
             if (
               live === null ||
               live.stopping ||
+              live.restrictedReview !== undefined ||
               live.nativeThreadId !== providerThread.nativeThreadRef?.nativeId
             ) {
               return;

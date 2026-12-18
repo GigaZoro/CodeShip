@@ -5783,6 +5783,43 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect(
+    "leaves a selection for a restricted review's next turn to check instead of switching its process live",
+    () =>
+      Effect.gen(function* () {
+        const review = yield* makeReviewHarness(Effect.succeed(reviewInspection));
+        const selection = (options: NonNullable<ModelSelection["options"]>): ModelSelection => ({
+          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          model: "claude-opus-5-5",
+          options,
+        });
+        yield* review.harness.runtime.startTurn({
+          ...review.turnInput,
+          modelSelection: selection([{ id: "effort", value: "high" }]),
+        });
+        assert.lengthOf(review.harness.offeredMessages, 1);
+
+        yield* review.harness.runtime.applyModelSelection!({
+          providerThread: review.harness.providerThread,
+          modelSelection: selection([
+            { id: "effort", value: "high" },
+            { id: "ultracode", value: true },
+          ]),
+        });
+
+        assert.deepEqual(review.harness.liveSelectionChanges, []);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   // A continuation this session never asked for arrives as a fresh prompt, so only a requested one
   // could reach the process; a review requests none, and the check refuses one anyway.
   it.effect("refuses to continue a restricted review's interrupted turn", () =>
