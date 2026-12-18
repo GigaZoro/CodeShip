@@ -846,8 +846,8 @@ const WAIT_FOR_GO = 'until [ -e go ]; do [ -d "$PWD" ] || exit 0; sleep 0.05; do
 /** Once `go` exists it kills its wrapper, leaving no exit status, then writes `orphaned`. */
 const ORPHANING_COMMAND = `echo orphaning; ${STOP_NOTING_CHILD} ${WAIT_FOR_GO}; kill -9 $PPID; echo > orphaned; wait`;
 
-// Tests of sh, kill and process groups skip on Windows, which lacks them. Its wrapper's stop and lost paths are
-// tested in "a Windows command whose wrapper ended".
+// Tests of sh, kill and process groups skip on Windows, which lacks them. Its job host's stop and lost paths
+// are tested in "a Windows command whose job host ended".
 
 // Real processes and the real clock: the runner watches commands on a wall-clock interval.
 it.layer(layerTest, { excludeTestServices: true })("a command run apart from its agent", (it) => {
@@ -1912,7 +1912,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     ["Write-Output started", false],
     ["node .github/scripts/landing-turn.cjs land", true],
   ] as const)(
-    "starts a Windows command from a hidden wrapper with each environment name once and only a landing reference for the lander (%s)",
+    "starts a Windows command from a consoleless job host with each environment name once and only a landing reference for the lander (%s)",
     ([command, landing]) =>
       Effect.gen(function* () {
         const chat = yield* liveChat(
@@ -1974,9 +1974,8 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           ],
         );
         const launcherScript = launch.args.join(" ");
-        assert.include(launcherScript, "CreateFlags = [uint32]1024");
-        // SW_HIDE: otherwise every command opens a console window on the user's desktop.
-        assert.include(launcherScript, "ShowWindow = [uint16]0");
+        // Detached_Process: a host with a console would open a window on the user's desktop.
+        assert.include(launcherScript, "CreateFlags = [uint32]1032");
         assert.include(
           launcherScript,
           "HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)",
@@ -1985,19 +1984,22 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           launcherScript,
           "Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'",
         );
-        const runPath = /-File "(.+run\.ps1)"/.exec(launcherScript)?.[1] ?? "";
-        // The wrapper reads no variable, so no setting can move the cmd or PowerShell it starts.
-        assert.notMatch(NodeFS.readFileSync(runPath, "utf8"), /\$env:/i);
-        // It works in its own folder and gives the command its cwd ("a Windows command's folder").
-        assert.include(launcherScript, `CurrentDirectory = '${NodePath.dirname(runPath)}'`);
+        const scriptPath = /-File "(.+command\.ps1)"/.exec(launcherScript)?.[1] ?? "";
+        const folder = NodePath.dirname(scriptPath);
+        // The host starts in the command's own folder and gives the command its cwd as an argument
+        // ("a Windows command's folder"); its command line names no variable a setting could move.
+        assert.include(launcherScript, `CurrentDirectory = '${folder}'`);
         assert.include(
-          NodeFS.readFileSync(runPath, "utf8"),
-          `$start.WorkingDirectory = '${chat.workspace}'`,
+          launcherScript,
+          `'"job-host.exe" "command" "${windowsJobName(NodePath.basename(folder))}" "${folder}" "${chat.workspace}" "' + $powershell`,
         );
-        const scriptPath = NodePath.join(NodePath.dirname(runPath), "command.ps1");
-        for (const file of [runPath, scriptPath]) {
-          assert.notInclude(NodeFS.readFileSync(file, "utf8"), "from settings");
-        }
+        // No wrapper script: the host starts command.ps1 itself, and the refused launch closed the gate.
+        assert.deepEqual(NodeFS.readdirSync(folder).toSorted(), [
+          "command.ps1",
+          "launch-cancelled",
+          "output.log",
+        ]);
+        assert.notInclude(NodeFS.readFileSync(scriptPath, "utf8"), "from settings");
       }),
   );
 
@@ -2023,7 +2025,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         );
         const launch = yield* Deferred.await(launcher);
         const folder = NodePath.dirname(
-          /-File "(.+run\.ps1)"/.exec(launch.args.join(" "))?.[1] ?? "",
+          /-File "(.+command\.ps1)"/.exec(launch.args.join(" "))?.[1] ?? "",
         );
         const bashScript = NodePath.join(folder, "command.sh");
         assert.equal(NodeFS.readFileSync(bashScript, "utf8"), command);
@@ -3979,8 +3981,8 @@ const windowsFixture = Effect.gen(function* () {
     treeStop: (_roots: ReadonlyArray<string>): Effect.Effect<string> => Effect.succeed(""),
     unavailable: false,
     failGate: false,
-    /** Its launches leave a wrapper whose startup stalls before it reaches its gate. */
-    stalledWrapper: false,
+    /** Its launches leave a job host whose startup stalls before it reaches its gate. */
+    stalledHost: false,
     failRead: "",
     launches: 0,
     kills: 0,
@@ -4003,7 +4005,7 @@ const windowsFixture = Effect.gen(function* () {
           NodePath.join(directory, "pid"),
           `${pid} ft:${windowsTicks(identity)}`,
         );
-        if (!fixture.stalledWrapper)
+        if (!fixture.stalledHost)
           NodeFS.renameSync(
             NodePath.join(directory, "launch-pending"),
             NodePath.join(directory, "launch-started"),
@@ -4101,9 +4103,9 @@ const windowsFixture = Effect.gen(function* () {
           }
           if (script.includes("Win32_Process -MethodName Create")) {
             fixture.launches++;
-            const wrapper = /-File "(.+run\.ps1)"/.exec(script)?.[1];
-            assert.isDefined(wrapper);
-            return yield* fixture.launch(input, NodePath.dirname(wrapper!));
+            const scriptPath = /-File "(.+command\.ps1)"/.exec(script)?.[1];
+            assert.isDefined(scriptPath);
+            return yield* fixture.launch(input, NodePath.dirname(scriptPath!));
           }
           if (input.command === "job-host.exe" && input.args[0] === "stop-tree") {
             const roots = input.args.slice(1);
@@ -4221,7 +4223,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
             if (state === "cancelled") assert.isTrue(yield* Deferred.await(adoptedGate));
             yield* Deferred.await(delivered);
             assert.isTrue(NodeFS.existsSync(NodePath.join(directory, "launch-cancelled")));
-            // The delayed host publishes identity before its wrapper competes for the gate.
+            // The delayed host publishes its identity before it competes for the gate.
             NodeFS.writeFileSync(
               NodePath.join(directory, "pid"),
               `2147483000 ft:${windowsTicks(fixture.now)}`,
@@ -4417,8 +4419,8 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
       const release = yield* Deferred.make<void>();
       const delivered = yield* Deferred.make<void>();
       const create = fixture.state.launch;
-      // The launcher is held, as a slow host would be; its wrapper then stalls before the gate.
-      fixture.state.stalledWrapper = true;
+      // The launcher is held, as a slow host would be; the host then stalls before the gate.
+      fixture.state.stalledHost = true;
       fixture.state.launch = (input, directory) =>
         Deferred.succeed(entered, undefined).pipe(
           Effect.andThen(Deferred.await(release)),
@@ -4464,11 +4466,11 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
     }),
   );
 
-  it.effect("stops the job of a command cancelled before its stalled wrapper took the gate", () =>
+  it.effect("stops the job of a command cancelled before its stalled host took the gate", () =>
     Effect.gen(function* () {
       const chat = yield* liveChat("mcp-cancel-stalled-wrapper");
       const fixture = yield* windowsFixture;
-      fixture.state.stalledWrapper = true;
+      fixture.state.stalledHost = true;
       const delivered = yield* Deferred.make<void>();
       let taskId: string | undefined;
       yield* withServer((runner) =>
@@ -4501,7 +4503,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
     Effect.gen(function* () {
       const chat = yield* liveChat("restart-published-cancelled");
       const fixture = yield* windowsFixture;
-      fixture.state.stalledWrapper = true;
+      fixture.state.stalledHost = true;
       const first = yield* withServer((runner) =>
         runner.run(callerOf(chat.threadId), keyed({ command: "echo published" })),
       ).pipe(Effect.provide(fixture.layer));
@@ -4530,7 +4532,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
       Effect.gen(function* () {
         const chat = yield* liveChat("restart-pid-unreadable-cancelled");
         const fixture = yield* windowsFixture;
-        fixture.state.stalledWrapper = true;
+        fixture.state.stalledHost = true;
         const first = yield* withServer((runner) =>
           runner.run(callerOf(chat.threadId), keyed({ command: "echo published" })),
         ).pipe(Effect.provide(fixture.layer));
@@ -6798,9 +6800,9 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
                   input.args.some((arg) => arg.includes("Win32_Process -MethodName Create")),
                 );
                 launches++;
-                const wrapper = /-File "(.+run\.ps1)"/.exec(input.args.join(" "))?.[1];
-                assert.isDefined(wrapper);
-                const directory = NodePath.dirname(wrapper!);
+                const scriptPath = /-File "(.+command\.ps1)"/.exec(input.args.join(" "))?.[1];
+                assert.isDefined(scriptPath);
+                const directory = NodePath.dirname(scriptPath!);
                 NodeFS.writeFileSync(
                   NodePath.join(directory, "pid"),
                   `2147483000 ft:${windowsTicks(DateTime.toEpochMillis(yield* DateTime.now))}`,
@@ -6821,7 +6823,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
   );
 });
 
-// A Windows wrapper that ended leaves what it started running under a dead parent pid.
+// A Windows process that ended leaves what it started running under a dead parent pid.
 describe.runIf(isWindowsHost)("Windows only", () => {
   it("a survivor check takes a later process with the recorded PID for another process", () => {
     const folder = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-survivor-"));
@@ -6877,8 +6879,8 @@ describe.runIf(isWindowsHost)("Windows only", () => {
               run: (input) =>
                 Effect.gen(function* () {
                   if (input.args.some((arg) => arg.includes("Win32_Process -MethodName Create"))) {
-                    const wrapper = /-File "(.+run\.ps1)"/.exec(input.args.join(" "))![1]!;
-                    const directory = NodePath.dirname(wrapper);
+                    const scriptPath = /-File "(.+command\.ps1)"/.exec(input.args.join(" "))![1]!;
+                    const directory = NodePath.dirname(scriptPath);
                     if (reason === "cancelled")
                       NodeFS.renameSync(
                         NodePath.join(directory, "launch-pending"),
@@ -7067,22 +7069,22 @@ describe.runIf(isWindowsHost)("Windows only", () => {
             /^Could not start the command: .*timed out/,
           );
           const launch = yield* Deferred.await(launcher);
-          const runPath = /-File "(.+run\.ps1)"/.exec(launch.args.join(" "))?.[1];
-          assert.isDefined(runPath);
+          const scriptPath = /-File "(.+command\.ps1)"/.exec(launch.args.join(" "))?.[1];
+          assert.isDefined(scriptPath);
           // WMI can finish Create after its caller has been killed.
           const late = yield* processRunner.run(launch);
           assert.equal(late.code, 0);
           const pid = Number.parseInt(late.stdout.trim(), 10);
           assert.isAbove(pid, 0);
-          yield* awaitFile(NodePath.join(NodePath.dirname(runPath!), "exit-status"));
-          // cmd publishes its status before exiting; Windows keeps its working directory open until then.
+          yield* awaitFile(NodePath.join(NodePath.dirname(scriptPath!), "exit-status"));
+          // The host publishes its status before it ends its job and itself.
           const exited = yield* processRunner.run({
             command: "powershell.exe",
             args: [
               "-NoProfile",
               "-NonInteractive",
               "-Command",
-              `$ErrorActionPreference = 'Stop'; $wrapper = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($wrapper) { $wrapper.WaitForExit() }; exit 0`,
+              `$ErrorActionPreference = 'Stop'; $jobHost = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($jobHost) { $jobHost.WaitForExit() }; exit 0`,
             ],
             timeout: Duration.minutes(2),
           });
@@ -7097,7 +7099,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
     );
   });
 
-  // cmd would read %USERNAME% in its command text as the user's name.
+  // A shell between the host and the command would read %USERNAME% in a path as the user's name.
   it.layer(layerTestIn("t3-command-runner-%USERNAME%-"), { excludeTestServices: true })(
     "a Windows command whose folder's name names a cmd variable",
     (it) => {
@@ -7106,18 +7108,13 @@ describe.runIf(isWindowsHost)("Windows only", () => {
           const chat = yield* liveChat("command-win-percent");
           const result = yield* withServer((runner) =>
             runner
-              .run(
-                callerOf(chat.threadId),
-                keyed({
-                  command: 'Write-Output "ran [$env:T3CODE_COMMAND_SCRIPT]"',
-                }),
-              )
+              .run(callerOf(chat.threadId), keyed({ command: "Write-Output ran" }))
               .pipe(Effect.tap(() => nextWake(chat.threadId))),
           );
           assert.include(result.logPath, "%USERNAME%");
           const task = yield* taskOf(chat.threadId, result.taskId);
           assert.equal(task?.status, "completed", task?.result ?? undefined);
-          assert.include(NodeFS.readFileSync(result.logPath, "utf8"), "ran []");
+          assert.include(NodeFS.readFileSync(result.logPath, "utf8"), "ran");
         }),
       );
     },
@@ -7126,7 +7123,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
   it.layer(layerTest, { excludeTestServices: true })("a Windows command's console", (it) => {
     // Send returns once the command's own handler has the event, and takes it so the command goes on.
     // No API sends a close event, which ends every process in its console with STATUS_CONTROL_C_EXIT;
-    // Close ends the others the same way. Windows PowerShell compiles this as C# 5.
+    // Close ends them, itself last, the same way. Windows PowerShell compiles this as C# 5.
     const consoleApi = [
       "Add-Type -Namespace T3Test -Name Console -MemberDefinition '",
       '[DllImport("kernel32.dll")] private static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint group);',
@@ -7139,7 +7136,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
       '[DllImport("kernel32.dll")] private static extern uint GetConsoleProcessList(uint[] processes, uint count);',
       '[DllImport("kernel32.dll")] private static extern System.IntPtr OpenProcess(uint access, bool inherit, uint id);',
       '[DllImport("kernel32.dll")] private static extern bool TerminateProcess(System.IntPtr process, uint code);',
-      "public static uint Close() { var processes = new uint[64]; var count = GetConsoleProcessList(processes, 64); if (count > 64) return 0; var self = (uint)System.Diagnostics.Process.GetCurrentProcess().Id; for (uint i = 0; i < count; i++) { if (processes[i] != self && !TerminateProcess(OpenProcess(1, false, processes[i]), 0xC000013A)) return 0; } return count; }",
+      "public static bool Close() { var processes = new uint[64]; var count = GetConsoleProcessList(processes, 64); if (count == 0 || count > 64) return false; var self = (uint)System.Diagnostics.Process.GetCurrentProcess().Id; for (uint i = 0; i < count; i++) { if (processes[i] != self && !TerminateProcess(OpenProcess(1, false, processes[i]), 0xC000013A)) return false; } return TerminateProcess(OpenProcess(1, false, self), 0xC000013A); }",
       "'",
     ].join("\n");
     it.effect.each([
@@ -7177,10 +7174,9 @@ describe.runIf(isWindowsHost)("Windows only", () => {
             const started = yield* runner.run(
               callerOf(chat.threadId),
               keyed({
-                // Its console holds cmd and this PowerShell, so a count below 2 means Close ended nothing.
                 command: [
                   consoleApi,
-                  "if ([T3Test.Console]::Close() -lt 2) { exit 93 }",
+                  "if (-not [T3Test.Console]::Close()) { exit 93 }",
                   "exit 94",
                 ].join("\n"),
               }),
@@ -7188,7 +7184,8 @@ describe.runIf(isWindowsHost)("Windows only", () => {
             yield* nextWake(chat.threadId);
             const row = yield* commandRow(started.taskId);
             assert.equal(row?.status, "exited");
-            // cmd's own STATUS_CONTROL_C_EXIT, as 0xC000013A reads in an Int32.
+            // The command's STATUS_CONTROL_C_EXIT, as 0xC000013A reads in an Int32: the host, which
+            // has no console, outlived it to record it.
             assert.equal(row?.exit_code, -1073741510);
           }),
         );
@@ -7196,13 +7193,109 @@ describe.runIf(isWindowsHost)("Windows only", () => {
     );
   });
 
+  it.layer(layerTest, { excludeTestServices: true })("a Windows command's process tree", (it) => {
+    // A command waits for each PowerShell start before it runs: a wrapper's was one more.
+    it.effect("holds one PowerShell, the command's, started by the job host", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-win-one-powershell");
+        const result = yield* withServer((runner) =>
+          runner
+            .run(
+              callerOf(chat.threadId),
+              keyed({
+                // Each process the host started, and what they started, by creation after its parent.
+                command: [
+                  "$all = @(Get-CimInstance -ClassName Win32_Process)",
+                  "$jobHostId = ($all | Where-Object ProcessId -eq $PID).ParentProcessId",
+                  "$jobHost = $all | Where-Object ProcessId -eq $jobHostId",
+                  'Write-Output "host=$([IO.Path]::GetFileName($jobHost.ExecutablePath) -eq [IO.Path]::GetFileName($t3JobHost))"',
+                  "$found = @{ $jobHostId = $jobHost.CreationDate }",
+                  "$names = @()",
+                  "do {",
+                  "  $grew = $false",
+                  "  foreach ($process in $all) {",
+                  "    if (-not $found.ContainsKey($process.ProcessId) -and $found.ContainsKey($process.ParentProcessId) -and $process.CreationDate -ge $found[$process.ParentProcessId]) {",
+                  "      $found[$process.ProcessId] = $process.CreationDate",
+                  "      $names += $process.Name",
+                  "      $grew = $true",
+                  "    }",
+                  "  }",
+                  "} while ($grew)",
+                  "Write-Output \"tree=$(($names | Sort-Object) -join ',')\"",
+                ].join("\n"),
+              }),
+            )
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        );
+        const task = yield* taskOf(chat.threadId, result.taskId);
+        assert.equal(task?.status, "completed", task?.result ?? undefined);
+        const log = NodeFS.readFileSync(result.logPath, "utf8");
+        assert.include(log, "host=True");
+        const tree = (/^tree=(.*)$/m.exec(log)?.[1] ?? "").trim().toLowerCase().split(",");
+        // A console's own conhost.exe is started for the process that opened it.
+        assert.deepEqual(
+          tree.filter((name) => name !== "conhost.exe"),
+          ["powershell.exe"],
+          log,
+        );
+      }),
+    );
+  });
+
+  // Windows PowerShell 5.1 reads a program's output in the console's code page and pipes text to
+  // one as ASCII, so text outside them reached a variable, a program or the log changed.
+  it.layer(layerTest, { excludeTestServices: true })("a Windows command's text", (it) => {
+    it.effect("keeps captured and piped non-ASCII text exact", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-win-utf8");
+        const text = "a\u2192b\u00b7c\u0416d";
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "emit.cjs"),
+          `process.stdout.write(${JSON.stringify(text)});`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "sink.cjs"),
+          'process.stdin.pipe(require("node:fs").createWriteStream("piped.bin"));',
+        );
+        const result = yield* withServer((runner) =>
+          runner
+            .run(
+              callerOf(chat.threadId),
+              keyed({
+                command: [
+                  `$text = & '${process.execPath}' emit.cjs`,
+                  "[IO.File]::WriteAllText((Join-Path (Get-Location) 'captured.txt'), $text, (New-Object System.Text.UTF8Encoding $false))",
+                  `$text | & '${process.execPath}' sink.cjs`,
+                  "Write-Output $text",
+                ].join("\n"),
+              }),
+            )
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        );
+        const task = yield* taskOf(chat.threadId, result.taskId);
+        assert.equal(task?.status, "completed", task?.result ?? undefined);
+        const bytes = "61e2869262c2b763d09664";
+        assert.equal(
+          NodeFS.readFileSync(NodePath.join(chat.workspace, "captured.txt")).toString("hex"),
+          bytes,
+        );
+        // PowerShell ends each line it pipes to a program with a newline.
+        assert.match(
+          NodeFS.readFileSync(NodePath.join(chat.workspace, "piped.bin")).toString("hex"),
+          new RegExp(`^${bytes}(0d0a)?$`),
+        );
+        assert.include(NodeFS.readFileSync(result.logPath, "utf8"), text);
+      }),
+    );
+  });
+
   it.layer(layerTest, { excludeTestServices: true })("a Windows command's folder", (it) => {
     // An agent may remove a worktree as soon as its command ends, and Windows refuses to remove a
-    // folder some process works in, as the wrapper did while it outlived the command.
+    // folder some process works in, as the host would if it kept working there.
     it.effect("can be removed as soon as the command's end is delivered", () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-win-folder-freed");
-        // The wrapper names the folder, which Windows PowerShell must not read in the ANSI code page.
+        // The host's command line names the folder, which must reach the command as written.
         const name = "sub-café-日本";
         const folder = NodePath.join(chat.workspace, name);
         NodeFS.mkdirSync(folder);
@@ -7453,11 +7546,11 @@ describe.runIf(isWindowsHost)("Windows only", () => {
   });
 
   it.layer(layerTest, { excludeTestServices: true })(
-    "a Windows command whose wrapper ended",
+    "a Windows command whose job host ended",
     (it) => {
       it.effect.each([
         ["its task is cancelled", "command-win-cancelled", true],
-        ["it is found without its wrapper", "command-win-lost", false],
+        ["it is found without its host", "command-win-lost", false],
       ] as const)("leaves nothing running when %s", ([, name, cancelled]) =>
         Effect.gen(function* () {
           // The commands are PowerShell: other platforms have their own wrapper, tested above.
@@ -7481,9 +7574,9 @@ describe.runIf(isWindowsHost)("Windows only", () => {
             }),
           );
           assert.isTrue(isProcessAlive(child.pid));
-          // Only the wrapper, as a stop cut by a restart leaves it.
+          // Only the host, as a crash ends it.
           NodeChildProcess.execFileSync(
-            // oxlint-disable-next-line t3code/no-raw-taskkill -- this stops the wrapper alone on purpose
+            // oxlint-disable-next-line t3code/no-raw-taskkill -- this stops the host alone on purpose
             "taskkill",
             ["/PID", String((yield* commandRow(started.taskId))!.pid), "/F"],
             { timeout: PROBE_TIMEOUT_MS },

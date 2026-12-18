@@ -134,7 +134,8 @@ export const ShortageRecheck = Context.Reference<Duration.Duration>(
 const LOG_FILE = "output.log";
 const STATUS_FILE = "exit-status";
 const PID_FILE = "pid";
-const WRAPPER_FILE = "run.ps1";
+// The wrapper older servers started on Windows, which a row without a job names.
+const LEGACY_WRAPPER_FILE = "run.ps1";
 const LAUNCH_PENDING = "launch-pending";
 const LAUNCH_STARTED = "launch-started";
 const LAUNCH_CANCELLED = "launch-cancelled";
@@ -173,57 +174,19 @@ const GIT_OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const sha256Hex = (text: string) =>
   NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
 const COMMAND_DRIVER = ProviderDriverKind.make("command");
-// Win32_ProcessStartup's Create_Unicode_Environment (without it the block is ANSI).
-const CREATE_UNICODE_ENVIRONMENT = 0x400;
-// Win32_ProcessStartup's ShowWindow as SW_HIDE: the wrapper's console, which only it uses, opens
-// no window. Windows PowerShell started with no console at all (Detached_Process) exits at once.
-const SW_HIDE = 0;
+// Win32_ProcessStartup's Create_Unicode_Environment (without it the block is ANSI) and
+// Detached_Process: the job host has no console, so no window opens on the user's desktop and no
+// console event of the command's reaches it. The host gives the command a console of its own.
+const WINDOWS_HOST_CREATE_FLAGS = 0x400 | 0x8;
 // Without it, Windows PowerShell reads a script in the ANSI code page, which changes what the script
 // holds outside that page, such as a command's text or folder.
 const UTF8_BOM = "﻿";
+// Windows PowerShell 5.1 reads a program's output and writes its own in the console's code page, and
+// pipes text to a program as ASCII, so text outside them reached a variable, a program or the log changed.
+const UTF8_OUTPUT = `try { [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { [Console]::Error.WriteLine("CodeShip could not set UTF-8 for the command's output: $_") }`;
 
-// Runs command.ps1 in a new console with no window, shared by the command and what it starts, so no
-// console event they get (Ctrl+C, Ctrl+Break, its closing) reaches the wrapper, which outlives them to
-// write the exit status; each rename makes its file appear whole. The wrapper works in its own folder,
-// since Windows will not remove a folder a process works in: the command's is free once it ends.
-const windowsWrapper = (cwd: string) =>
-  [
-    `${UTF8_BOM}$ErrorActionPreference = 'Stop'`,
-    "$code = 1",
-    "function Write-T3File($name, $value) {",
-    "  $file = Join-Path $PSScriptRoot $name",
-    `  Set-Content -LiteralPath "$file.tmp" -Value $value`,
-    `  Move-Item -Force -LiteralPath "$file.tmp" -Destination $file`,
-    "}",
-    "try {",
-    `  try { [IO.Directory]::Move((Join-Path $PSScriptRoot '${LAUNCH_PENDING}'), (Join-Path $PSScriptRoot '${LAUNCH_STARTED}')) } catch {`,
-    `    $why = if ([IO.Directory]::Exists((Join-Path $PSScriptRoot '${LAUNCH_CANCELLED}'))) { 'Command launch was cancelled before it started.' } else { "Could not take the command start gate: $_" }`,
-    `    Add-Content -LiteralPath (Join-Path $PSScriptRoot '${LOG_FILE}') -Value $why`,
-    "    exit 1",
-    "  }",
-    "  $system = [Environment]::SystemDirectory",
-    "  $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $system 'cmd.exe'))",
-    // cmd only appends the output of PowerShell and everything it starts to the log. Input is NUL,
-    // as /dev/null elsewhere: a command that reads it ends instead of waiting on the hidden console.
-    // The paths reach cmd as variables, which it expands once, so a % or ! in them stays as written;
-    // cmd clears them before it starts PowerShell, so the command never sees them.
-    "  $start.EnvironmentVariables['T3CODE_COMMAND_POWERSHELL'] = Join-Path $system 'WindowsPowerShell\\v1.0\\powershell.exe'",
-    "  $start.EnvironmentVariables['T3CODE_COMMAND_SCRIPT'] = Join-Path $PSScriptRoot 'command.ps1'",
-    `  $start.EnvironmentVariables['T3CODE_COMMAND_LOG'] = Join-Path $PSScriptRoot '${LOG_FILE}'`,
-    `  $start.Arguments = '/d /v:off /s /c "set "T3CODE_COMMAND_POWERSHELL=" & set "T3CODE_COMMAND_SCRIPT=" & set "T3CODE_COMMAND_LOG=" & "%T3CODE_COMMAND_POWERSHELL%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%T3CODE_COMMAND_SCRIPT%" < NUL >> "%T3CODE_COMMAND_LOG%" 2>&1"'`,
-    `  $start.WorkingDirectory = ${escapePowerShellStringLiteral(cwd)}`,
-    "  $start.UseShellExecute = $false",
-    "  $start.CreateNoWindow = $true",
-    "  $command = [Diagnostics.Process]::Start($start)",
-    "  $command.WaitForExit()",
-    "  $code = $command.ExitCode",
-    "} catch {",
-    `  Add-Content -LiteralPath (Join-Path $PSScriptRoot '${LOG_FILE}') -Value "CodeShip could not run the command: $_"`,
-    "} finally {",
-    `  Write-T3File '${STATUS_FILE}' $code`,
-    "}",
-    "",
-  ].join("\r\n");
+/** One argument of a Windows command line; a path holds no `"`, only trailing backslashes to double. */
+const windowsPathArgument = (value: string) => `"${value.replace(/(\\+)$/, "$1$1")}"`;
 
 // The wrapper outlives the command to write its status; the command appends to the log itself,
 // so no reader outlives what it starts. On Linux `>/dev/stderr` reopens and truncates that log.
@@ -921,7 +884,7 @@ const make = Effect.gen(function* () {
   const holderPathOf = (row: Pick<CommandRunRow, "directory">) =>
     path.join(row.directory, HOLDER_FILE);
 
-  /** A file the wrapper wrote, with when it wrote it. */
+  /** A file the wrapper, or on Windows the job host, wrote, with when it wrote it. */
   const readWrapperFile = (file: string) =>
     Effect.all([fs.readFileString(file), fs.stat(file)]).pipe(
       Effect.map(([text, info]) => {
@@ -1110,7 +1073,10 @@ const make = Effect.gen(function* () {
         // passed on by then. A job stop checks membership; otherwise only a process whose command
         // line runs this command's wrapper is it.
         if (!row.unit?.startsWith(jobUnitPrefix)) {
-          const wrapper = yield* windowsNamingOf(row.pid, path.join(row.directory, WRAPPER_FILE));
+          const wrapper = yield* windowsNamingOf(
+            row.pid,
+            path.join(row.directory, LEGACY_WRAPPER_FILE),
+          );
           if (wrapper?.createdAt !== observed) return "unknown";
           if (!wrapper.named) return { lost_reason: "unproven", probe_error };
         }
@@ -1915,7 +1881,7 @@ const make = Effect.gen(function* () {
   /**
    * Whether a launch may have left a process: one still launching, or one its record or pid file
    * names. A closed gate keeps that process from running the command, not from running: a wrapper
-   * whose startup stalls stays alive with its job host until cleanup stops them.
+   * or Windows job host whose startup stalls stays alive until cleanup stops it.
    */
   const launcherMayRun = Effect.fn("CommandRunner.launcherMayRun")(function* (row: CommandRunRow) {
     // A Windows record names its job before it launches; a POSIX one names its scope as it starts.
@@ -2577,19 +2543,19 @@ const make = Effect.gen(function* () {
         unit: scoped.unit ?? null,
       };
     }
-    // Win32_Process.Create parents the wrapper under WMI, outside this server's job and tree; its
-    // environment comes from stdin so no value reaches disk. Create returns only the host's PID,
-    // which an ended host can pass on before the launcher opens it, so the launcher waits on that
-    // process only while it holds it and its command line is the host's, naming this job.
+    // Win32_Process.Create parents the job host under WMI, outside this server's job and tree, with
+    // the environment from stdin so no value reaches disk; the host runs command.ps1 as the one
+    // PowerShell. An ended host's PID can pass on before the launcher opens it, so the launcher
+    // trusts it only while it holds the process and its command line names this job.
     const host = yield* windowsJobHost;
     const scriptPath = path.join(directory, "command.ps1");
-    const wrapperPath = path.join(directory, WRAPPER_FILE);
     const bashScriptPath = path.join(directory, "command.sh");
     if (shell === "bash") yield* fs.writeFileString(bashScriptPath, command);
     yield* fs.writeFileString(
       scriptPath,
       [
         `${UTF8_BOM}$ErrorActionPreference = 'Continue'`,
+        UTF8_OUTPUT,
         `$t3JobHost = ${escapePowerShellStringLiteral(host)}`,
         ...(shell === "bash"
           ? runInGitBash(bashScriptPath)
@@ -2605,8 +2571,10 @@ const make = Effect.gen(function* () {
         "",
       ].join("\r\n"),
     );
-    yield* fs.writeFileString(wrapperPath, windowsWrapper(cwd));
     yield* fs.writeFileString(logPath, "");
+    const hostCommand = [host, "command", jobFor(directory), directory, cwd]
+      .map(windowsPathArgument)
+      .join(" ");
     const created = yield* processRunner.run({
       command: "powershell.exe",
       args: [
@@ -2616,7 +2584,7 @@ const make = Effect.gen(function* () {
         // Windows folds names by a case table only it has, so the launcher keeps the last of the
         // spellings Windows reads as one name. It keeps them in a list: a dictionary key named
         // like a member (Values) hides that member in PowerShell.
-        `$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())).Split([char]0); $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $environment = [Collections.Generic.List[string]]::new(); for ($i = $entries.Length - 1; $i -ge 0; $i--) { if ($names.Add($entries[$i].Substring(0, [Math]::Max(0, $entries[$i].IndexOf('=', 1))))) { $environment.Insert(0, $entries[$i]) } }; $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'; $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $environment.ToArray(); CreateFlags = [uint32]${CREATE_UNICODE_ENVIRONMENT}; ShowWindow = [uint16]${SW_HIDE} }; $commandLine = ${escapePowerShellStringLiteral(`"${host}" run "${jobFor(directory)}" "${path.join(directory, PID_FILE)}" "`)} + $powershell + ${escapePowerShellStringLiteral(`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${wrapperPath}"`)}; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = ${escapePowerShellStringLiteral(directory)}; ProcessStartupInformation = $startup }; if ($r.ReturnValue -ne 0) { [Console]::Error.WriteLine("Win32_Process.Create returned $($r.ReturnValue)"); exit 1 }; $pidFile = ${escapePowerShellStringLiteral(path.join(directory, PID_FILE))}; $hostProcess = $null; try { $hostProcess = [Diagnostics.Process]::GetProcessById([int]$r.ProcessId) } catch [ArgumentException] {}; if ($null -ne $hostProcess) { try { $null = $hostProcess.Handle; if ((Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($hostProcess.Id)").CommandLine -cne $commandLine) { $hostProcess = $null } } catch { [Console]::Error.WriteLine("Could not watch the command host: $($_.Exception.Message)"); exit 1 } }; while (-not [IO.File]::Exists($pidFile)) { if (($null -eq $hostProcess -or $hostProcess.WaitForExit(50) -or [IO.File]::Exists(${escapePowerShellStringLiteral(statusPath)})) -and -not [IO.File]::Exists($pidFile)) { [Console]::Error.WriteLine('The command host ended before publishing its pid.'); exit 1 } }; Get-Content -LiteralPath $pidFile`,
+        `$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())).Split([char]0); $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $environment = [Collections.Generic.List[string]]::new(); for ($i = $entries.Length - 1; $i -ge 0; $i--) { if ($names.Add($entries[$i].Substring(0, [Math]::Max(0, $entries[$i].IndexOf('=', 1))))) { $environment.Insert(0, $entries[$i]) } }; $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'; $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $environment.ToArray(); CreateFlags = [uint32]${WINDOWS_HOST_CREATE_FLAGS} }; $commandLine = ${escapePowerShellStringLiteral(`${hostCommand} "`)} + $powershell + ${escapePowerShellStringLiteral(`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${windowsPathArgument(scriptPath)}`)}; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = ${escapePowerShellStringLiteral(directory)}; ProcessStartupInformation = $startup }; if ($r.ReturnValue -ne 0) { [Console]::Error.WriteLine("Win32_Process.Create returned $($r.ReturnValue)"); exit 1 }; $pidFile = ${escapePowerShellStringLiteral(path.join(directory, PID_FILE))}; $hostProcess = $null; try { $hostProcess = [Diagnostics.Process]::GetProcessById([int]$r.ProcessId) } catch [ArgumentException] {}; if ($null -ne $hostProcess) { try { $null = $hostProcess.Handle; if ((Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($hostProcess.Id)").CommandLine -cne $commandLine) { $hostProcess = $null } } catch { [Console]::Error.WriteLine("Could not watch the command host: $($_.Exception.Message)"); exit 1 } }; while (-not [IO.File]::Exists($pidFile)) { if (($null -eq $hostProcess -or $hostProcess.WaitForExit(50) -or [IO.File]::Exists(${escapePowerShellStringLiteral(statusPath)})) -and -not [IO.File]::Exists($pidFile)) { [Console]::Error.WriteLine('The command host ended before publishing its pid.'); exit 1 } }; Get-Content -LiteralPath $pidFile`,
       ],
       // Base64, since PowerShell decodes stdin with the console code page.
       stdin: Buffer.from(
@@ -2647,7 +2615,7 @@ const make = Effect.gen(function* () {
       windowsIdentity === undefined
     ) {
       return yield* new CommandLaunchError({
-        detail: "The wrapper did not record its process creation time.",
+        detail: "The command host did not record its process creation time.",
       });
     }
     return {
