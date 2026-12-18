@@ -19,6 +19,7 @@ import { Button } from "../../components/ui/Button";
 import { IconButton } from "../../components/ui/IconButton";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
+import { MOBILE_MIN_TOUCH_TARGET } from "../../lib/designTokens";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
 import { environmentPresentations } from "../../state/presentation";
@@ -192,8 +193,8 @@ export function ConnectionEnvironmentRow(props: {
           importantForAccessibility="no-hide-descendants"
           onPress={props.onToggle}
           style={{
-            minWidth: 44,
-            minHeight: 44,
+            minWidth: MOBILE_MIN_TOUCH_TARGET,
+            minHeight: MOBILE_MIN_TOUCH_TARGET,
             alignItems: "center",
             justifyContent: "center",
           }}

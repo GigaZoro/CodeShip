@@ -7,6 +7,7 @@ import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
 import { cn } from "../../../lib/cn";
+import { MOBILE_MIN_TOUCH_TARGET } from "../../../lib/designTokens";
 import { ConnectionStatusDot } from "../../connection/ConnectionStatusDot";
 
 /**
@@ -93,7 +94,12 @@ export function SettingsProviderRow(props: {
           accessibilityElementsHidden
           importantForAccessibility="no-hide-descendants"
           onPress={props.onPress}
-          style={{ minWidth: 24, minHeight: 44, alignItems: "center", justifyContent: "center" }}
+          style={{
+            minWidth: 24,
+            minHeight: MOBILE_MIN_TOUCH_TARGET,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
         >
           <SymbolView
             name="chevron.right"

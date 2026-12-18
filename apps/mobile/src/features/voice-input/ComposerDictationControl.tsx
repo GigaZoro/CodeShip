@@ -283,7 +283,7 @@ function VoiceActionButton(props: {
       style={{
         opacity: props.disabled && !props.loading ? 0.4 : 1,
         // Matches ComposerActionButton so the circle stays concentric with the large composer corner.
-        // An undefined width would still override the class's 44px width.
+        // An undefined width would still override the class's touch-size width.
         ...(variant === "primary" && large ? { width: 62 } : null),
       }}
     >
@@ -364,12 +364,12 @@ export function ComposerDictationStatus(props: {
 
   if (!props.presentation.statusLabel || props.presentation.statusKind === "error") return null;
   return (
-    <View className="relative h-11 min-w-0 flex-1 justify-center">
+    <View className="relative h-touch min-w-0 flex-1 justify-center">
       <View
         accessible
         accessibilityLabel={props.presentation.statusLabel}
         accessibilityLiveRegion={props.phase === "recording" ? "none" : "polite"}
-        className="h-11"
+        className="h-touch"
       >
         <Animated.View
           className="absolute inset-0 min-w-0 flex-row items-center gap-2 px-1"

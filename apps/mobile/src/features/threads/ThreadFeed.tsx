@@ -1973,7 +1973,7 @@ function RunFoldWorking(props: {
   const seconds = Math.floor((nowMs - Date.parse(props.startedAt)) / 1_000);
   return (
     <View
-      className="min-h-11 min-w-0 flex-1 flex-row items-center"
+      className="min-w-0 flex-1 flex-row items-center"
       style={{ minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, props.rowSizing.estimatedRowHeight) }}
     >
       <Text
@@ -2027,6 +2027,7 @@ function RunFoldButton({
   }, [entry.expanded, anchorsKey, environmentId, threadId]);
   const error = anchorsKey && failed ? t("Couldn't load work. Tap to retry.") : null;
   const loading = entry.expanded && anchorsKey !== "" && !failed;
+  const foldMinHeight = Math.max(TURN_FOLD_HEIGHT - 3.5, rowSizing.estimatedRowHeight);
   const toggle = () => {
     setFailed(false);
     if (error && entry.expanded) load();
@@ -2039,9 +2040,9 @@ function RunFoldButton({
         accessibilityRole="button"
         accessibilityState={{ expanded: entry.expanded, busy: loading }}
         onPress={toggle}
-        hitSlop={4}
-        className="min-h-touch min-w-0 flex-1 flex-row items-center gap-2"
-        style={{ minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, rowSizing.estimatedRowHeight) }}
+        hitSlop={Math.max(4, minimumTouchSlop(foldMinHeight))}
+        className="min-w-0 flex-1 flex-row items-center gap-2"
+        style={{ minHeight: foldMinHeight }}
       >
         <Text
           key={rowSizing.textSizeKey}
@@ -2168,7 +2169,7 @@ function renderFeedEntry(
     return (
       <View className="mb-1 flex-row items-center border-b border-border-subtle px-2">
         <View
-          className="min-h-11 min-w-0 flex-1 flex-row items-center"
+          className="min-w-0 flex-1 flex-row items-center"
           style={{
             minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, props.workRowSizing.estimatedRowHeight),
           }}

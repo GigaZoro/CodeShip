@@ -26,6 +26,7 @@ import { pullRequestDescriptionContent } from "./pullRequestDescriptionContent";
 import { discussionCommentCountLabel } from "./pullRequestDiffComments";
 import { normalizedReviewState } from "./pullRequestStatus";
 import type { PullRequestParams } from "./usePullRequestDiff";
+import { MOBILE_MIN_TOUCH_TARGET } from "../../lib/designTokens";
 import { t } from "../../lib/i18n";
 
 function TimelineEvent(props: {
@@ -190,7 +191,14 @@ function TimelineComment({
               hitSlop={8}
               style={
                 !expanded
-                  ? { position: "absolute", bottom: 2, left: 12, right: 12, height: 44, zIndex: 2 }
+                  ? {
+                      position: "absolute",
+                      bottom: 2,
+                      left: 12,
+                      right: 12,
+                      height: MOBILE_MIN_TOUCH_TARGET,
+                      zIndex: 2,
+                    }
                   : undefined
               }
               className="flex-row items-center justify-center gap-1 py-2 active:opacity-70"

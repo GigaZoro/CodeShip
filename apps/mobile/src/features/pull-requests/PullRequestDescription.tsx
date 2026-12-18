@@ -17,6 +17,7 @@ import type { FilePreviewItem } from "../../components/ui/FilePreviewModal";
 import { isBotBadgeImage } from "./botBadgeImages";
 import { PullRequestMarkdown } from "./PullRequestMarkdown";
 import { pullRequestDescriptionContent } from "./pullRequestDescriptionContent";
+import { MOBILE_MIN_TOUCH_TARGET } from "../../lib/designTokens";
 import { t } from "../../lib/i18n";
 
 const COLLAPSED_HEIGHT = 240;
@@ -127,7 +128,14 @@ export function PullRequestDescription(props: {
                 }}
                 style={
                   collapsed
-                    ? { position: "absolute", bottom: 2, left: 0, right: 0, height: 44, zIndex: 2 }
+                    ? {
+                        position: "absolute",
+                        bottom: 2,
+                        left: 0,
+                        right: 0,
+                        height: MOBILE_MIN_TOUCH_TARGET,
+                        zIndex: 2,
+                      }
                     : undefined
                 }
                 className="min-h-touch flex-row items-center justify-center gap-1 py-2 active:opacity-70"

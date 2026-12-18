@@ -23,6 +23,7 @@ import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSym
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { MOBILE_MIN_TOUCH_TARGET } from "../../lib/designTokens";
 import type { MarkedText } from "@t3tools/client-runtime/errors";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
@@ -422,8 +423,8 @@ function CloudEnvironmentRowShell(props: {
           onLongPress={props.onRemove}
           style={{
             opacity: props.opensDetails ? 1 : 0.4,
-            minWidth: 44,
-            minHeight: 44,
+            minWidth: MOBILE_MIN_TOUCH_TARGET,
+            minHeight: MOBILE_MIN_TOUCH_TARGET,
             alignItems: "center",
             justifyContent: "center",
           }}
