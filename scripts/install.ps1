@@ -20,7 +20,10 @@ $repo = "pingdotgg/t3code"
 $baseUrl = if ($env:T3CODE_RELEASE_BASE_URL) { $env:T3CODE_RELEASE_BASE_URL.TrimEnd("/") } else { "https://github.com/$repo/releases/download" }
 $t3Home = if ($env:T3CODE_HOME) { $env:T3CODE_HOME } else { Join-Path $HOME ".t3" }
 $binDir = if ($env:T3CODE_INSTALL_BIN_DIR) { $env:T3CODE_INSTALL_BIN_DIR } else { Join-Path $HOME ".local\bin" }
-# Absolute, so PATH never gets a folder that changes with the working directory.
+# Absolute, so PATH never gets a folder that changes with the working directory, and
+# [System.IO.File] calls, which resolve against the process's folder rather than the
+# PowerShell location `irm | iex` runs at, reach the same files as the cmdlets.
+$t3Home = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($t3Home)
 $binDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($binDir)
 
 function Fail([string] $message) {
@@ -182,7 +185,15 @@ $versionsDir = Join-Path $t3Home "runtime\versions"
 $targetDir = Join-Path $versionsDir $version
 $marker = Join-Path $targetDir ".install-complete"
 
-if ((Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq $version)) {
+# As in install.sh, anything but a readable file naming this version is an unfinished
+# install that the download below replaces; a directory or an empty file must not stop it.
+function Test-InstallComplete {
+  if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return $false }
+  try { return [System.IO.File]::ReadAllText($marker).Trim() -eq $version }
+  catch [System.IO.IOException], [System.UnauthorizedAccessException] { return $false }
+}
+
+if (Test-InstallComplete) {
   Step "Version $version is already downloaded."
 } else {
   New-Item -ItemType Directory -Force -Path $versionsDir | Out-Null

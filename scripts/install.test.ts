@@ -1,14 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off - Drives the real shell installer against a local GitHub fixture.
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isDarwinHost, isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
+import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { describe, expect, it } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { runtimePromotion } from "@t3tools/shared/runtimePromotion";
+import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { verifyBundledRuntimeRepair } from "./install.testkit.ts";
 
 it("ships the same promotion protocol as SSH and service installation", async () => {
@@ -642,6 +643,138 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "win32")("install.ps1 t3
       await NodeFSP.rm(root, { recursive: true, force: true });
     }
   });
+});
+
+describe.runIf(isWindowsHost)("install.ps1 completion marker", () => {
+  const version = "1.2.3";
+  const stem = `t3-${version}-win32-x64`;
+  let root = "";
+  let server: NodeHttp.Server | undefined;
+  let baseUrl = "";
+  let downloads = 0;
+  let t3Bytes = 0;
+  const modulePathKey =
+    Object.keys(process.env).find((key) => key.toUpperCase() === "PSMODULEPATH") ?? "PSModulePath";
+
+  beforeAll(async () => {
+    root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-ps1-marker-"));
+    const source = NodePath.join(root, "release", stem);
+    await NodeFSP.mkdir(source, { recursive: true });
+    // A real executable, since the installer runs `t3.exe --version` before it publishes.
+    await NodeFSP.copyFile(process.execPath, NodePath.join(source, "t3.exe"));
+    t3Bytes = (await NodeFSP.stat(process.execPath)).size;
+    const archivePath = NodePath.join(root, "release", `${stem}.zip`);
+    const zipped = NodeChildProcess.spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-Command",
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory($env:T3_TEST_SOURCE, $env:T3_TEST_ARCHIVE, 'NoCompression', $true)",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, T3_TEST_SOURCE: source, T3_TEST_ARCHIVE: archivePath },
+      },
+    );
+    expect(zipped.status, zipped.stderr).toBe(0);
+    const archive = await NodeFSP.readFile(archivePath);
+    const digest = NodeCrypto.createHash("sha256").update(archive).digest("hex");
+    const listener = NodeHttp.createServer((request, response) => {
+      if (request.url === `/v${version}/SHA256SUMS`) {
+        return response.end(`${digest} *${stem}.zip\n`);
+      }
+      if (request.url === `/v${version}/${stem}.zip`) {
+        downloads++;
+        return response.end(archive);
+      }
+      response.writeHead(404).end();
+    });
+    server = listener;
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    const address = listener.address();
+    if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+    baseUrl = `http://127.0.0.1:${address.port}`;
+  });
+
+  afterAll(async () => {
+    const listener = server;
+    if (listener?.listening) {
+      listener.closeAllConnections();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+    if (root) await NodeFSP.rm(root, { recursive: true, force: true });
+  });
+
+  /**
+   * Runs install.ps1 as `irm | iex` does: at a PowerShell location that is not the process's
+   * folder, here with a home relative to that location.
+   */
+  const install = (name: string) =>
+    new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = NodeChildProcess.spawn(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          "Set-Location -LiteralPath $env:T3_TEST_LOCATION; & $env:T3_TEST_INSTALLER; exit $LASTEXITCODE",
+        ],
+        {
+          cwd: NodeOS.tmpdir(),
+          env: {
+            ...process.env,
+            PROCESSOR_ARCHITECTURE: "AMD64",
+            PROCESSOR_ARCHITEW6432: undefined,
+            // PowerShell 7's module folders hide Windows PowerShell's Get-FileHash. Test groups
+            // spell the name PSMODULEPATH, and a second spelling would not replace it.
+            [modulePathKey]: windowsSystem32Path(
+              process.env,
+              String.raw`WindowsPowerShell\v1.0\Modules`,
+            ),
+            T3_TEST_LOCATION: root,
+            T3_TEST_INSTALLER: NodePath.resolve(import.meta.dirname, "install.ps1"),
+            T3CODE_CHANNEL: "",
+            T3CODE_VERSION: version,
+            T3CODE_HOME: NodePath.join(name, ".t3"),
+            T3CODE_INSTALL_BIN_DIR: NodePath.join(root, name, "bin"),
+            T3CODE_RELEASE_BASE_URL: baseUrl,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let output = "";
+      child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+      child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, output }));
+    });
+
+  it.each([
+    { name: "directory", marker: "a directory" },
+    { name: "empty", marker: "an empty file" },
+  ] as const)(
+    "repairs a version whose marker is $marker, then reuses the repaired version",
+    async ({ name }) => {
+      const target = NodePath.join(root, name, ".t3", "runtime", "versions", version);
+      const marker = NodePath.join(target, ".install-complete");
+      await NodeFSP.mkdir(target, { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(target, "t3.exe"), "partial");
+      if (name === "directory") await NodeFSP.mkdir(marker);
+      else await NodeFSP.writeFile(marker, "");
+      const before = downloads;
+
+      const repaired = await install(name);
+      const reused = await install(name);
+
+      expect(repaired.code, repaired.output).toBe(0);
+      expect(await NodeFSP.readFile(marker, "utf8")).toBe(version);
+      expect((await NodeFSP.stat(NodePath.join(target, "t3.exe"))).size).toBe(t3Bytes);
+      expect(reused.code, reused.output).toBe(0);
+      expect(reused.output).toContain(`Version ${version} is already downloaded.`);
+      expect(downloads - before).toBe(1);
+    },
+  );
 });
 
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer checksum", () => {
