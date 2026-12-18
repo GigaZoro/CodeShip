@@ -36,6 +36,7 @@ import {
   adjacentTests,
   changedPaths,
   changedWhileCheckingMessage,
+  changesLintRules,
   checkoutState,
   comparisonBase,
   defaultConcurrency,
@@ -160,6 +161,18 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     ["apps/server/src/ws.ts", false],
   ])("runs the render budget when %s changes: %s", (file, runs) => {
     expect(movesRenderBudget(file)).toBe(runs);
+  });
+
+  it.each([
+    ["vite.config.ts", true],
+    ["pnpm-lock.yaml", true],
+    ["oxlint-plugin-t3code/utils.ts", true],
+    ["oxlint-plugin-t3code/rules/require-force-kill-under-deadline.ts", true],
+    ["oxlint-plugin-t3code/rules/require-force-kill-under-deadline.test.ts", false],
+    ["apps/web/vite.config.ts", false],
+    ["evals/shared/codexSubscription.ts", false],
+  ])("lints the whole repository when %s changes: %s", (file, whole) => {
+    expect(changesLintRules(file)).toBe(whole);
   });
 
   it("bounds the default concurrency by the scarcer of cores and available memory", () => {

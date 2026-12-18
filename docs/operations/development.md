@@ -39,7 +39,7 @@ Keep every line of this page within 240 characters, a new sentence on a new line
 A commit that stages this page and `check:changed` both fail a longer line ([doc-lines.cjs](../../.github/scripts/doc-lines.cjs)).
 
 `vp run check:changed` runs CI's fast checks for your branch's changes: format and lint of the
-changed files, `knip:check` when code or a manifest changes, the third-party license notices, the generated GraphQL checks, typecheck
+changed files (lint of every file when the lint config, `oxlint-plugin-t3code` or `pnpm-lock.yaml` changes), `knip:check` when code or a manifest changes, the third-party license notices, the generated GraphQL checks, typecheck
 of the affected packages and their dependents, the test files beside the changed files, and the
 test files that import a changed file directly or through test-support code (a `*.testkit.ts`, a
 `testkit/`, `testing/`, `test/` or `fixtures/` folder), and the test files beside each production

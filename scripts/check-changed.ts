@@ -1247,6 +1247,10 @@ const TEST = /\.test(?:-d)?\.[cm]?[jt]sx?$/;
 const TYPE_TEST = /\.test-d\.[cm]?tsx?$/;
 export const movesRenderBudget = (file: string) =>
   RENDER_BUDGET_INPUT.test(file) && !TEST.test(file);
+// The lint config, the repo's own rules and the linter's version decide what every file reports, so a
+// change to one of them lints the whole repository: a new rule can flag a file this branch never touched.
+const LINT_RULES_INPUT = /^(vite\.config\.ts$|pnpm-lock\.yaml$|oxlint-plugin-t3code\/)/;
+export const changesLintRules = (file: string) => LINT_RULES_INPUT.test(file) && !TEST.test(file);
 const TYPE_ASSERTION = /\b(?:expectTypeOf|assertType)\b/;
 
 // Git can spell a file, its directory and the tests beside it in different cases or Unicode forms.
@@ -3088,9 +3092,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...batched(present, (batch, part) =>
       command(`format${part}`, ["fmt", "--check", "--no-error-on-unmatched-pattern", ...batch]),
     ),
-    ...batched(code, (batch, part) =>
-      command(`lint${part}`, ["lint", "--no-error-on-unmatched-pattern", ...batch]),
-    ),
+    ...(files.some(changesLintRules)
+      ? [command("lint", ["lint"])]
+      : batched(code, (batch, part) =>
+          command(`lint${part}`, ["lint", "--no-error-on-unmatched-pattern", ...batch]),
+        )),
     ...(present.includes("docs/operations/development.md")
       ? [command("doc lines", ["exec", "node", ".github/scripts/doc-lines.cjs"])]
       : []),
