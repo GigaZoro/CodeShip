@@ -4052,6 +4052,130 @@ it.effect("follows an open task again after the laptop restarts", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+/** The box gets the first launch, and the laptop is gone before its answer comes back. */
+const launchCutOffByRestart = Effect.gen(function* () {
+  const nativeFetch = yield* FetchHttpClient.Fetch;
+  const launchedAgain = yield* Deferred.make<void>();
+  let restarted = false;
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+    const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
+    if (rpc.params?.name !== "t3_thread_launch") return nativeFetch(input, init);
+    if (restarted) {
+      Deferred.doneUnsafe(launchedAgain, Effect.void);
+      return nativeFetch(input, init);
+    }
+    void nativeFetch(input, init).catch(() => undefined);
+    return new Promise<Response>(() => {});
+  };
+  return {
+    fetch,
+    launchedAgain,
+    restart: () => {
+      restarted = true;
+    },
+  };
+});
+
+it.effect("a launch the box still holds when the laptop restarts is followed to its result", () =>
+  Effect.gen(function* () {
+    const cut = yield* launchCutOffByRestart;
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const held = yield* Deferred.make<void>();
+        const letGo = yield* Deferred.make<void>();
+        // The box takes the launch and is still preparing its thread when the laptop goes away.
+        const b = yield* serveBox(thread, boxProjects, {
+          beforeLaunch: () =>
+            Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(letGo))),
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        // Its links outlive the restart, so the box knows it as the same link session.
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const before = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(before.links, b, "full-access");
+        yield* seedParent(before);
+        // A dead process never runs again, and its delegate cannot be interrupted mid-launch.
+        yield* delegateToBox(before).pipe(Effect.forkDetach);
+        yield* Deferred.await(held);
+        cut.restart();
+        const after = yield* makeLaptop(database, offers, linking);
+        const [open] = yield* after.projections.getOpenRemoteDelegatedTasks;
+        yield* after.remote.start();
+        // The box finishes the launch once this side has either asked for it again or given up.
+        const ended = yield* taskResult(after, open!.taskId).pipe(Effect.forkScoped);
+        yield* Deferred.await(cut.launchedAgain).pipe(Effect.raceFirst(Fiber.join(ended)));
+        yield* Deferred.succeed(letGo, undefined);
+        yield* Ref.set(thread.reply, "Finished after the restart.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        expect(yield* Fiber.join(ended)).toMatchObject({
+          status: "completed",
+          result: "Finished after the restart.",
+          remoteChild: { runId: boxRunId },
+        });
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+      }),
+    ).pipe(
+      Effect.provide(NodeHttpServer.layerTest),
+      Effect.provideService(FetchHttpClient.Fetch, cut.fetch),
+    );
+  }),
+);
+
+it.live(
+  "a task cancelled while the box still holds its launch has that thread stopped after the laptop restarts",
+  () =>
+    Effect.gen(function* () {
+      const cut = yield* launchCutOffByRestart;
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const held = yield* Deferred.make<void>();
+          const letGo = yield* Deferred.make<void>();
+          const b = yield* serveBox(thread, boxProjects, {
+            beforeLaunch: () =>
+              Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(letGo))),
+          });
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+          const before = yield* makeLaptop(database, offers, linking);
+          yield* linkTo(before.links, b, "full-access");
+          yield* seedParent(before);
+          yield* delegateToBox(before).pipe(Effect.forkDetach);
+          yield* Deferred.await(held);
+          const [open] = yield* before.projections.getOpenRemoteDelegatedTasks;
+          // Its stop finds no thread there yet.
+          const cancel = yield* before.call("task_cancel", { taskId: open!.taskId });
+          expect(cancel.isError, JSON.stringify(cancel.content)).toBe(false);
+          cut.restart();
+          const after = yield* makeLaptop(database, offers, linking);
+          yield* after.remote.start();
+          // Unbounded waits would hang the test where nothing is sent again.
+          yield* Deferred.await(cut.launchedAgain).pipe(Effect.timeoutOption(Duration.seconds(15)));
+          yield* Deferred.succeed(letGo, undefined);
+          const stopped = yield* Deferred.await(thread.interruptedOnce).pipe(
+            Effect.timeoutOption(Duration.seconds(15)),
+          );
+          const stops = yield* Ref.get(thread.stops);
+          expect(Option.isSome(stopped), `stops: ${JSON.stringify(stops)}`).toBe(true);
+          expect(stops).toContain("thread.stop");
+          expect(yield* taskResult(after, open!.taskId)).toMatchObject({ status: "cancelled" });
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, cut.fetch),
+      );
+    }),
+);
+
 it.effect("fails the task when the box revokes the link, and cancel interrupts it there", () =>
   Effect.scoped(
     Effect.gen(function* () {
