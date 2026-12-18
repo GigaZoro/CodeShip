@@ -362,9 +362,9 @@ export const containsCheckout = Effect.fn("WorkspaceFolders.containsCheckout")(f
 });
 
 /**
- * Whether a file edited from `folder` may sit in a checkout outside it, where it really is after
- * links: a folder above it holds `.git` or is gone, as a removed worktree is. A relative name that is
- * no file in `folder`, such as a provider's label for a patch, counts too.
+ * Whether a file edited from `folder` may sit in a checkout outside it, after links (a deleted file
+ * by its nearest folder): a folder above it holds `.git` or is gone, as a removed worktree is. A
+ * relative name that is no file in `folder`, such as a provider's label for a patch, counts too.
  */
 export const mayEditCheckout = Effect.fn("WorkspaceFolders.mayEditCheckout")(function* (
   folder: string,
@@ -377,13 +377,18 @@ export const mayEditCheckout = Effect.fn("WorkspaceFolders.mayEditCheckout")(fun
   const outsideCheckouts = new Set<string>();
   for (const file of files) {
     const named = path.resolve(folder, file);
-    const exists = yield* fileSystem.exists(named);
-    if (!exists && isWithinRoot(path, named, folder)) {
-      if (path.isAbsolute(file)) continue;
+    let existing = named;
+    while (!(yield* fileSystem.exists(existing))) {
+      const parent = path.dirname(existing);
+      if (parent === existing) return true;
+      existing = parent;
+    }
+    const edited = path.join(yield* fileSystem.realPath(existing), path.relative(existing, named));
+    if (isWithinRoot(path, edited, realFolder)) {
+      // A deleted note keeps its absolute path; a relative name that is no file is a label.
+      if (existing === named || path.isAbsolute(file)) continue;
       return true;
     }
-    const edited = exists ? yield* fileSystem.realPath(named) : named;
-    if (isWithinRoot(path, edited, realFolder)) continue;
     const walked: Array<string> = [];
     for (let dir = path.dirname(edited); !outsideCheckouts.has(dir);) {
       if (!(yield* fileSystem.exists(dir)) || (yield* fileSystem.exists(path.join(dir, ".git"))))

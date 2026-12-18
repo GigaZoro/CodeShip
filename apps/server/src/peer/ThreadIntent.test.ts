@@ -182,6 +182,16 @@ describe("runsGitWrite", () => {
     ['echo "$(foo "$(git push)")"', true],
     ['echo "$(date)" "it\'s $(git push)"', true],
     [`bash -lc 'echo "$(git -C "$r" push)"'`, true],
+    ['echo "== $(date) step #1 =="; out="$(git push origin HEAD 2>&1)"; echo "$out"', true],
+    ['echo "$(date): can\'t wait"; out="$(git push 2>&1)"; echo "didn\'t fail"', true],
+    ['echo "$(date) PR #12"; echo "$(git commit -qm x)"', true],
+    ['echo "$(date)" "a\'b" "$(git push)" "c\'d"', true],
+    ['echo "\\$(date) #"; r="$(git push)"', true],
+    ['echo "$(date) #1"; out="$(git -C "$r" push)"', true],
+    ['out="$(case "$mode" in push) git push;; esac)"', true],
+    ['echo "$(case $x in (a) true;; *) git push;; esac)"', true],
+    ['echo "$(if true; then case $x in a) git push;; esac; fi)"', true],
+    ['echo "$(echo case)" "$(git push)"', true],
     ['git -C "$HOME/.agents" rev-parse HEAD > checked-commit.txt', false],
     ["git remote get-url --push origin", false],
     ['git rev-parse --verify "HEAD^{commit}"', false],
@@ -205,6 +215,9 @@ describe("runsGitWrite", () => {
     ["bash -O extglob scripts/push.sh", false],
     ['echo "$(date "+%F")" "$(hostname)" "$(whoami)" "$(pwd)"', false],
     ['echo "$(date)"; echo "git push"', false],
+    ['echo "$((1 + 2))" "\\$(git push)"', false],
+    ['echo "# $(date)" # "$(git push)"', false],
+    ['echo "$(case $x in a) echo push;; esac)"; echo "git push"', false],
   ] as const)("%j writes with git: %s", (command, writes) => {
     expect(ThreadIntent.runsGitWrite(command)).toBe(writes);
   });

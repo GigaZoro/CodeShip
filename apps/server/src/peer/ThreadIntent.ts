@@ -365,25 +365,85 @@ function gitWriteIn(command: string, depth: number): boolean {
     )
   )
     return true;
-  const substitution = substitutionInDoubleQuotes(command);
-  if (substitution === undefined) return false;
-  return depth >= SHELL_SCRIPT_DEPTH_MAX || gitWriteIn(command.slice(substitution), depth + 1);
+  return doubleQuotedSubstitutions(command).some(
+    (body) => depth >= SHELL_SCRIPT_DEPTH_MAX || gitWriteIn(body, depth + 1),
+  );
+}
+
+// `case` and `esac` as words: a pattern's `)` in a `case` that a later `esac` closes does not
+// close its `$(`.
+const CASE_WORD = /(?<![^\s;&|()])(?:case|esac)(?![^\s;&|()])/y;
+const ESAC_WORD = /(?<![^\s;&|()])esac(?![^\s;&|()])/g;
+
+/** The bodies of the `$(…)` and backtick substitutions that double quotes still run. */
+function doubleQuotedSubstitutions(command: string): Array<string> {
+  const bodies: Array<string> = [];
+  shellTextEnd(command, 0, false, bodies);
+  return bodies;
 }
 
 /**
- * Where the first `$(` or backtick inside double quotes starts, outside comments. Double quotes still
- * run it, and a quote inside it ends the quoted part early, so the command from there on is read.
+ * Where shell text from `start` ends: at the `)` that closes its `$(` when `inSubstitution`, which
+ * starts quoting afresh, else at the end. Comments and single quotes run nothing; an unclosed `'`
+ * is one character, as `SHELL_TOKEN` reads it. Records the substitutions in its double quotes.
  */
-function substitutionInDoubleQuotes(command: string): number | undefined {
-  for (const token of command.matchAll(SHELL_TOKEN)) {
-    if (token[0].startsWith("#")) continue;
-    for (const part of token[0].matchAll(SHELL_QUOTING)) {
-      const at = part[3]?.search(/\$\(|`/) ?? -1;
-      // The quoted text starts one character into the part, after its `"`.
-      if (at !== -1) return token.index + part.index + 1 + at;
+function shellTextEnd(
+  command: string,
+  start: number,
+  inSubstitution: boolean,
+  bodies?: Array<string>,
+): number {
+  let open = 0;
+  let cases = 0;
+  let lastEsac: number | undefined;
+  for (let index = start; index < command.length; index += 1) {
+    const char = command[index];
+    if (char === "\\") index += 1;
+    else if (char === "'") index = Math.max(index, command.indexOf("'", index + 1));
+    else if (char === '"') index = doubleQuotedEnd(command, index + 1, bodies);
+    else if (char === "#" && /^$|[\s;&|()<>]/.test(command[index - 1] ?? "")) {
+      const lineEnd = command.indexOf("\n", index);
+      if (lineEnd === -1) break;
+      index = lineEnd;
+    } else if (inSubstitution && char === "(") open += 1;
+    else if (inSubstitution && char === ")") {
+      if (open > 0) open -= 1;
+      else if (cases === 0 || index > (lastEsac ??= lastEsacIn(command))) return index;
+    } else if (inSubstitution && (char === "c" || char === "e")) {
+      CASE_WORD.lastIndex = index;
+      const word = CASE_WORD.exec(command)?.[0];
+      if (word === undefined) continue;
+      cases = word === "case" ? cases + 1 : Math.max(0, cases - 1);
+      index += word.length - 1;
     }
   }
-  return undefined;
+  return command.length;
+}
+
+function lastEsacIn(command: string): number {
+  let last = -1;
+  for (const match of command.matchAll(ESAC_WORD)) last = match.index;
+  return last;
+}
+
+/** Where double-quoted text from `start` ends, at its closing `"`, recording its substitutions. */
+function doubleQuotedEnd(command: string, start: number, bodies?: Array<string>): number {
+  for (let index = start; index < command.length; index += 1) {
+    const char = command[index];
+    if (char === "\\") index += 1;
+    else if (char === '"') return index;
+    else if (char === "`") {
+      let end = index + 1;
+      while (end < command.length && command[end] !== "`") end += command[end] === "\\" ? 2 : 1;
+      bodies?.push(command.slice(index + 1, end));
+      index = end;
+    } else if (char === "$" && command[index + 1] === "(") {
+      const end = shellTextEnd(command, index + 2, true);
+      bodies?.push(command.slice(index + 2, end));
+      index = end;
+    }
+  }
+  return command.length;
 }
 
 /**

@@ -1829,12 +1829,12 @@ const workspaceCheckouts = (folder: string, state: SettleFolder) =>
 interface SettleHistory {
   /** The commands the thread's own shell ran. */
   readonly shellCommands?: ReadonlyArray<string>;
-  /** The files its file changes wrote, relative to its folder or absolute. */
-  readonly editedFiles?: ReadonlyArray<string>;
+  /** The files its file changes wrote, relative to its folder or absolute, or named from its folder. */
+  readonly editedFiles?: ReadonlyArray<string> | ((folder: string) => ReadonlyArray<string>);
 }
 
 /** What the projection holds of the thread: no start snapshot, its shell's git writes and its edits. */
-const threadHistory = ({ shellCommands = [], editedFiles = [] }: SettleHistory) =>
+const threadHistory = (folder: string, { shellCommands = [], editedFiles = [] }: SettleHistory) =>
   Layer.mock(ProjectionStore.ProjectionStoreV2)({
     getCheckpointContext: () => Effect.succeed({ checkpointScopes: [], checkpoints: [] } as never),
     getThreadGitWrites: () =>
@@ -1842,7 +1842,8 @@ const threadHistory = ({ shellCommands = [], editedFiles = [] }: SettleHistory) 
         commands: shellCommands.map((input) => ({ input, output: "" })),
         commandTaskFolders: [],
       }),
-    getThreadEditedFiles: () => Effect.succeed(editedFiles),
+    getThreadEditedFiles: () =>
+      Effect.succeed(typeof editedFiles === "function" ? editedFiles(folder) : editedFiles),
   });
 
 /** Settles the thread with its worktree in a real folder in `state`, after the work it did. */
@@ -1860,7 +1861,7 @@ const settleInFolder = (
         Layer.mergeAll(
           settleFacts({ unmerged: 0, receipts }),
           workspace ?? workspaceCheckouts(folder, state),
-          threadHistory(history),
+          threadHistory(folder, history),
           settleThreadLayer(dispatched, folder),
         ),
       ),
@@ -2098,12 +2099,15 @@ it.effect.each([
     }).pipe(Effect.provide(layerRealGit)),
 );
 
-it.effect(
-  "settle gate in a scratch folder that edited files: refuses an edit through a link into a checkout, with no check",
-  () =>
+it.effect.each([
+  ["an edit", () => ["src/a.ts"]],
+  ["a deletion", (folder: string) => [`${folder}/src/deleted.ts`]],
+] as const)(
+  "settle gate in a scratch folder that edited files: refuses %s through a link into a checkout, with no check",
+  ([, editedFiles]) =>
     Effect.gen(function* () {
       const result = yield* settleInFolder("scratch linking into a checkout", helperReceipts, {
-        editedFiles: ["src/a.ts"],
+        editedFiles,
       });
       expect(result.isError === true, JSON.stringify(result.content)).toBe(true);
     }),
