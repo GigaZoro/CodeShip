@@ -345,9 +345,26 @@ describe("runsGitWrite", () => {
     ["tee run.sh > /dev/null <<'EOF'\ngit push\nEOF", true],
     ["env SHELL=/bin/sh git push", true],
     ["CONFIG_SHELL=/bin/bash git commit -m x", true],
-    ["sh -c 'echo hi' git push", false],
+    // git is the script's `$0` here, but the words after a script may be another command's.
+    ["sh -c 'echo hi' git push", true],
+    ["find . -maxdepth 0 -exec sh -c 'echo hi' \\; -exec git push \\;", true],
+    ["find . -exec bash -c 'true' _ {} \\; -exec git commit -m x \\;", true],
     ["cat > n.md <<'EOF'\r\nx\r\nEOF\r\ngit push;\r\n", true],
+    ["git push\r", true],
+    ["echo a\r# ; git push", true],
     ["printf 'git commit -m x\\n' | sh", true],
+    ["printf 'git push\\n' | bash", true],
+    ["printf 'git add -A\\ngit commit -m x\\n' | sh", true],
+    ["echo -e 'git add .\\ngit push' | sh", true],
+    ["printf '%s\\n' 'git push' | sh", true],
+    ["printf 'git status\\ngit log\\n' | sh", false],
+    ["env -S 'git push'", true],
+    ["env --split-string='git commit -m x'", true],
+    ["env -S 'echo hi'", false],
+    ["su --command='git push' bob", true],
+    ["flock f --command='git push'", true],
+    ["flock f --command='echo hi'", false],
+    ["echo 'git push' | su bob", true],
     ["echo 'git push' |\n  bash -s", true],
     ["echo 'git push' | grep git", false],
     ["echo 'git push' | bash -c 'cat'", false],
@@ -370,7 +387,12 @@ describe("runsGitWrite", () => {
       `${command}${output} <<'EOF'\ngit push\nEOF`,
       `${command} <<EOF${output}\ngit push\nEOF`,
       `${command} <<< 'git push'${output}`,
-      ...(pipe ? [`echo 'git push' | ${command}${output}`] : []),
+      ...(pipe
+        ? [
+            `echo 'git push' | ${command}${output}`,
+            `printf 'git add .\\ngit push\\n' | ${command}${output}`,
+          ]
+        : []),
     ];
     const cases = outputs.flatMap(([output, runnable]) => [
       // A shell runs its input wherever its output goes.

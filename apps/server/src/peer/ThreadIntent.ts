@@ -317,6 +317,13 @@ const OTHER_LANGUAGE = /^(?:node|deno|bun|python[\d.]*|ruby|perl|php)(?:\.exe)?$
 const FILE_EXTENSION = /[^/\\.]\.\w+$/;
 const SHELL_SCRIPT_FILE = /\.(?:sh|bash|zsh|ksh|ps1|cmd|bat)$/i;
 const PRINTS_OPERANDS = new Set(["echo", "printf"]);
+// The escapes printf, `echo -e` and zsh's echo print as the characters they name.
+const PRINTED_ESCAPE = /\\([nrt\\])/g;
+const PRINTED_CHARACTER = new Map([
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+]);
 const COPIES_INPUT = new Set(["cat", "tee"]);
 // Commands that run the command string given after `-c` or `--command`.
 const RUNS_COMMAND_STRING = /^(?:flock|su|runuser|script)$/;
@@ -340,8 +347,17 @@ function scriptOf(executable: string, args: ReadonlyArray<string>): string | und
   if (POWERSHELL.test(executable)) return scriptAfter(/^-c(?:ommand)?$/i);
   if (WINDOWS_CMD.test(executable)) return scriptAfter(/^\/[ck]$/i);
   if (RUNS_COMMAND_STRING.test(executable)) {
-    const at = args.findIndex((arg) => /^(?:-[a-z]*c|--command)$/.test(arg));
-    return at === -1 ? undefined : args[at + 1];
+    const at = args.findIndex((arg) => /^(?:-[a-z]*c|--command(?:=[\s\S]*)?)$/.test(arg));
+    const flag = args[at];
+    if (flag === undefined) return undefined;
+    return flag.startsWith("--command=") ? flag.slice("--command=".length) : args[at + 1];
+  }
+  // `env -S` splits its string into the command it runs, before the words after it.
+  if (executable === "env") {
+    const at = args.findIndex((arg) => /^(?:-S|--split-string(?:=|$))/.test(arg));
+    const split = args[at]?.replace(/^(?:-S|--split-string=?)/, "");
+    if (split === undefined) return undefined;
+    return [...(split === "" ? [] : [split]), ...args.slice(at + 1)].join(" ");
   }
   if (!POSIX_SHELL.test(executable)) return undefined;
   let index = 0;
@@ -361,6 +377,7 @@ function scriptOf(executable: string, args: ReadonlyArray<string>): string | und
 
 const handsScript = (name: string) =>
   name === "eval" ||
+  name === "env" ||
   POSIX_SHELL.test(name) ||
   POWERSHELL.test(name) ||
   WINDOWS_CMD.test(name) ||
@@ -438,9 +455,9 @@ function isGitWriteStep(words: ReadonlyArray<string>, depth: number, clues: GitC
       if (GIT_HISTORY_WRITE.has(subcommand)) return true;
       clues.expandedSubcommand ||= subcommand.includes(EXPANSION);
     } else if (handsScript(name)) {
-      // The words after a shell's script are that script's arguments.
+      // The words after a script are its arguments or another command's (`find -exec … \;`).
       const script = scriptOf(name, words.slice(at + 1));
-      if (script !== undefined) return readsGitWrite(script, depth + 1, "script", clues);
+      if (script !== undefined && readsGitWrite(script, depth + 1, "script", clues)) return true;
     }
   }
   return false;
@@ -624,7 +641,8 @@ function readsGitWrite(text: string, depth: number, reading: Reading, clues: Git
           (handsScript(name) && scriptOf(name, words.slice(index + 1)) === undefined) ||
           name.includes(EXPANSION);
         if (printed !== undefined && readsStdin) readNested(printed, scriptDepth + 1, "script");
-        printed = piped && PRINTS_OPERANDS.has(name) ? words.slice(index + 1).join(" ") : undefined;
+        printed =
+          piped && PRINTS_OPERANDS.has(name) ? printedText(words.slice(index + 1)) : undefined;
         if (isGitWriteStep(words, scriptDepth, clues)) found = true;
       }
       words = [];
@@ -647,7 +665,8 @@ function readsGitWrite(text: string, depth: number, reading: Reading, clues: Git
           append(next || char);
           index += 1;
         }
-      } else if (char === " " || char === "\t" || char === "\r") {
+      } else if (char === " " || char === "\t" || (char === "\r" && (next === "\n" || !next))) {
+        // A `\r` elsewhere is part of the word, as bash reads it.
         endWord();
       } else if (char === "\n") {
         endStep();
@@ -729,6 +748,13 @@ function readsGitWrite(text: string, depth: number, reading: Reading, clues: Git
   if (reading === "script") commands(0, depth, false);
   else quotedText(0, depth, false);
   return found;
+}
+
+/** What echo or printf prints given these words, read with the escapes printf turns. */
+function printedText(words: ReadonlyArray<string>): string {
+  return words
+    .join(" ")
+    .replace(PRINTED_ESCAPE, (_, char: string) => PRINTED_CHARACTER.get(char) ?? char);
 }
 
 /**
