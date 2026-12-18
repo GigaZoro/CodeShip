@@ -69,7 +69,9 @@ const readKeychainItem = Effect.fn("claudeLoginExpiry.readKeychainItem")(functio
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // `-w` prints the secret; it is parsed in memory and never logged, returned or stored.
-  const command = ChildProcess.make("security", ["find-generic-password", "-s", service, "-w"]);
+  const command = ChildProcess.make("security", ["find-generic-password", "-s", service, "-w"], {
+    forceKillAfter: "1 second",
+  });
   return yield* Effect.gen(function* () {
     const child = yield* spawner.spawn(command);
     const [stdout, exitCode] = yield* Effect.all(

@@ -42,6 +42,106 @@ describe("t3code/require-force-kill-under-deadline", () => {
     `,
   );
 
+  rule.valid(
+    "reads the options of the template form",
+    `
+      export const read = spawner
+        .string(ChildProcess.make({ forceKillAfter: "1 second" })\`ps -ax\`)
+        .pipe(Effect.timeout("5 seconds"));
+    `,
+  );
+
+  rule.valid(
+    "ignores a timeout inside another step's callback",
+    `
+      export const read = spawner
+        .string(ChildProcess.make("ps", []))
+        .pipe(Effect.orElse(() => fallback.pipe(Effect.timeout("5 seconds"))));
+    `,
+  );
+
+  rule.valid(
+    "ignores a helper defined under a deadline that runs later",
+    `
+      export const make = Effect.gen(function* () {
+        const login = Effect.fn("login")(function* () {
+          return yield* spawner.spawn(ChildProcess.make("agy", ["--login"]));
+        });
+        return { login };
+      }).pipe(Effect.timeout("5 seconds"));
+    `,
+  );
+
+  rule.valid(
+    "allows a command held in a variable that spawnAndCollect runs",
+    `
+      export const read = Effect.gen(function* () {
+        const store = ChildProcess.make("security", ["find-generic-password"], { stdin: "ignore" });
+        return yield* spawnAndCollect(store.command, store);
+      }).pipe(Effect.timeoutOption("4 seconds"));
+    `,
+  );
+
+  rule.valid(
+    "ignores a timeout on what a spawned process gives back",
+    `
+      export const serve = Effect.gen(function* () {
+        const server = yield* spawner.spawn(ChildProcess.make("t3", ["serve"]));
+        yield* server.exitCode.pipe(Effect.timeout("10 seconds"), Effect.ignore);
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports a command held in a const and spawned under a deadline",
+    `
+      const query = ChildProcess.make("gsettings", ["get", "a", "b"], { stdin: "ignore" });
+      export const read = Effect.gen(function* () {
+        return yield* spawner.string(query);
+      }).pipe(Effect.timeout("2 seconds"));
+    `,
+  );
+
+  rule.invalid(
+    "reports a generator held in a const that a later step times out",
+    `
+      const list = Effect.gen(function* () {
+        return yield* spawner.string(ChildProcess.make("ps", ["-ax"]));
+      });
+      export const read = list.pipe(Effect.timeout("5 seconds"));
+    `,
+  );
+
+  rule.invalid(
+    "reports a command assigned to a let and spawned under a deadline",
+    `
+      export const read = (useGh: boolean) => {
+        let command;
+        if (useGh) command = ChildProcess.make("gh", ["api"], { stdin: "ignore" });
+        else command = ChildProcess.make("az", ["devops"], { stdin: "ignore", forceKillAfter: "1 second" });
+        return spawner.string(command).pipe(Effect.timeout("2 seconds"));
+      };
+    `,
+  );
+
+  rule.invalid(
+    "reports a helper whose caller sets the deadline",
+    `
+      const runCommand = Effect.fn("runCommand")(function* (command: string) {
+        const child = yield* spawner.spawn(ChildProcess.make(command, [], { stdout: "ignore" }));
+        return yield* child.exitCode;
+      }, Effect.scoped);
+      export const extract = runCommand("tar").pipe(Effect.timeout("2 minutes"));
+    `,
+  );
+
+  rule.invalid(
+    "reports the template form with no options",
+    `
+      export const read = Effect.timeout(spawner.string(ChildProcess.make\`ps -ax\`), "5 seconds");
+    `,
+  );
+
   rule.invalid(
     "reports a command whose later pipe step is a timeout",
     `
