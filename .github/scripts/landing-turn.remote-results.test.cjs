@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const {
   STAGING_REF_PREFIX,
@@ -499,6 +500,45 @@ test(
       assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");
       assert.deepEqual(fs.readdirSync(remoteTmp), []);
     } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "AB#12200: a remote stop that its run outlives fails and keeps the run's folder, so the lander keeps its record",
+  POSIX_ONLY,
+  async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "landing-stop-outlived-"));
+    const runName = "t3-remote-land-outlived";
+    const runDir = path.join(root, "tmp", runName);
+    fs.mkdirSync(runDir, { recursive: true });
+    const run = spawn(
+      process.execPath,
+      ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000); console.log("ready")'],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    try {
+      await new Promise((resolve, reject) => {
+        run.on("error", reject);
+        run.stdout.once("data", resolve);
+      });
+      fs.writeFileSync(path.join(runDir, "pid"), String(run.pid));
+      // The stop gives the run 30 seconds to end.
+      const stopped = await runShell(buildRemoteStopCommand(runName), {
+        ...process.env,
+        HOME: root,
+        TMPDIR: path.join(root, "tmp"),
+      });
+      assert.equal(stopped.code, 1, stopped.stderr);
+      assert.match(
+        stopped.stderr,
+        /remote landing t3-remote-land-outlived still runs after its stop/,
+      );
+      assert.equal(running(run.pid), true);
+      assert.deepEqual(fs.readdirSync(runDir), ["pid"]);
+    } finally {
+      run.kill("SIGKILL");
       fs.rmSync(root, { recursive: true, force: true });
     }
   },

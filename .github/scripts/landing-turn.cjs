@@ -79,9 +79,10 @@ const STAGING_REF_PREFIX = "refs/heads/landing-staging/";
 // Temporary branch pushed for pre-push Windows check:changed runs; deleted as soon as the check settles.
 const WIN_CHECK_REF_PREFIX = "refs/heads/landing-win-check/";
 // .gitattributes names this driver. Only a landing's own rebase configures it; a manual one merges the file as text.
+const BUDGET_MERGE_DRIVER = "agent-context-budget";
 const BUDGET_MERGE_CONFIG = [
   [
-    "merge.agent-context-budget.driver",
+    `merge.${BUDGET_MERGE_DRIVER}.driver`,
     "node .github/scripts/landing-turn.cjs merge-budget %O %A %B",
   ],
 ];
@@ -1576,7 +1577,9 @@ function landedOnMain(cwd, base, tip) {
   });
   const tree = merged.stdout.split("\n")[0];
   if (!(merged.ok || merged.status === 1) || !OBJECT_ID.test(tree)) return null;
-  const differing = git(cwd, ["diff", "--name-only", "-z", base, tree], { trimOutput: false })
+  const differing = git(cwd, ["diff", "--name-only", "-z", "--no-renames", base, tree], {
+    trimOutput: false,
+  })
     .stdout.split("\0")
     .filter(Boolean);
   if (differing.length > 0) {
@@ -1585,7 +1588,7 @@ function landedOnMain(cwd, base, tip) {
       trimOutput: false,
     }).stdout.split("\0");
     const byDriver = differing.every(
-      (_, index) => !["unspecified", "set", "unset"].includes(attributes[index * 3 + 2]),
+      (_, index) => attributes[index * 3 + 2] === BUDGET_MERGE_DRIVER,
     );
     if (!byDriver) return null;
   }
@@ -3969,12 +3972,14 @@ async function runLanding(
     const commit = landedOnMain(cwd, base, tip);
     if (!commit) return null;
     record.note({ stage: "already-on-main", base });
-    if (commit !== tip && (await moveToLanded(cwd, commit))) worktreeLock.updateHead(commit);
     report(
       `landing: ${branch} already holds ${tip.slice(0, 12)} as ${commit.slice(0, 12)}, so nothing lands again`,
     );
-    tip = commit;
-    noteHead();
+    if (commit !== tip && (await moveToLanded(cwd, commit))) {
+      worktreeLock.updateHead(commit);
+      tip = commit;
+      noteHead();
+    }
     return { status: "landed", commit, alreadyOnMain: true };
   };
   try {
@@ -6485,6 +6490,7 @@ async function settleRemoteAttempt({
   const { lost, parsed } = remoteOutcome(followed);
   if (parsed) return settled(parsed);
   let over = !lost || followed.over;
+  let outlivedStop = false;
   if (followed.code === 254) {
     // No run folder yet: the stop claims it, so a launch still on its way starts nothing.
     const claimed = await execSsh({
@@ -6494,6 +6500,7 @@ async function settleRemoteAttempt({
       after,
     }).catch((error) => ({ code: null, error }));
     over = claimed.code === 0;
+    outlivedStop = claimed.code === 1;
   }
   const landedLater = await landedAs();
   if (landedLater) return settled({ status: "landed", commit: landedLater, alreadyOnMain: true });
@@ -6507,9 +6514,11 @@ async function settleRemoteAttempt({
   const unknown =
     landedLater === undefined
       ? `${remote}/${branch} could not be read`
-      : `${host} could not be reached`;
+      : outlivedStop
+        ? "it still runs after a stop"
+        : `${host} could not be reached`;
   process.stderr.write(
-    `landing turn: the earlier landing ${runName} on ${host} may still push ${head.slice(0, 12)}, and ${unknown}. Land again once ${host} answers: land --remote follows that run before it starts another.\n`,
+    `landing turn: the earlier landing ${runName} on ${host} may still push ${head.slice(0, 12)}, and ${unknown}. Land again later: land --remote follows that run before it starts another.\n`,
   );
   return { status: "remote-disconnected", remote: host, run: runName, head };
 }
