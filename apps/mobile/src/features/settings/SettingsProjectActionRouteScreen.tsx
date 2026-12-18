@@ -171,7 +171,7 @@ function ProjectActionForm(props: {
             editable={editable}
             autoFocus={props.scriptId === null && props.initial.name === ""}
             returnKeyType="next"
-            className="min-h-11 rounded-xl px-3 py-2 text-base text-foreground"
+            className="min-h-touch rounded-xl px-3 py-2 text-base text-foreground"
           />
         </View>
         <View className="gap-2 border-t border-border-subtle px-4 py-3">
@@ -205,7 +205,7 @@ function ProjectActionForm(props: {
                 disabled={!editable}
                 onPress={() => setIcon(entry.id)}
                 className={cn(
-                  "size-11 items-center justify-center rounded-xl border-continuous active:opacity-70",
+                  "size-touch items-center justify-center rounded-xl border-continuous active:opacity-70",
                   selected ? "bg-subtle-strong" : "bg-transparent",
                   !editable && "opacity-45",
                 )}
@@ -241,7 +241,7 @@ function ProjectActionForm(props: {
             keyboardType="url"
             autoCapitalize="none"
             autoCorrect={false}
-            className="min-h-11 rounded-xl px-3 py-2 text-base text-foreground"
+            className="min-h-touch rounded-xl px-3 py-2 text-base text-foreground"
           />
         </View>
         <View className="border-t border-border-subtle">

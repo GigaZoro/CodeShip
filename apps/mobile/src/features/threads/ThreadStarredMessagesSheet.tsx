@@ -56,7 +56,7 @@ function StarredMessageRow(props: {
     <View className="flex-row items-center">
       <Pressable
         accessibilityRole="button"
-        className="min-h-11 flex-1 flex-row items-center gap-3 py-2"
+        className="min-h-touch flex-1 flex-row items-center gap-3 py-2"
         onPress={() => props.onSelect(props.messageId)}
       >
         <SymbolView name="star.fill" size={14} tintColorClassName="accent-warning-foreground" />
@@ -70,7 +70,7 @@ function StarredMessageRow(props: {
           accessibilityLabel={t("Unstar {label}", { label: props.label })}
           accessibilityState={{ disabled: star.pending }}
           disabled={star.pending}
-          className="size-11 items-center justify-center"
+          className="size-touch items-center justify-center"
           onPress={() => star.setStarred(false)}
         >
           <SymbolView name="xmark" size={14} tintColorClassName="accent-foreground-secondary" />

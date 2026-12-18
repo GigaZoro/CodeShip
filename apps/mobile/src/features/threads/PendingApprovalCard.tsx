@@ -134,7 +134,7 @@ export function PendingApprovalCard(props: PendingApprovalCardProps) {
             <Pressable
               accessibilityRole="button"
               accessibilityState={{ expanded: detailExpanded }}
-              className="min-h-11 justify-center self-start"
+              className="min-h-touch justify-center self-start"
               hitSlop={4}
               onPress={() => setDetailExpanded((expanded) => !expanded)}
             >
@@ -154,7 +154,7 @@ export function PendingApprovalCard(props: PendingApprovalCardProps) {
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded: explanationOpen }}
-          className="min-h-11 justify-center"
+          className="min-h-touch justify-center"
           onPress={() => setExplanationOpen((open) => !open)}
         >
           <Text className="font-t3-bold text-xs text-foreground-secondary underline">

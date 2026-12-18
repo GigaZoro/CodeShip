@@ -80,7 +80,7 @@ function ThreadFolderNameSheet(props: { readonly request: PresentedPrompt }) {
             <TextInput
               accessibilityLabel={t("Folder name")}
               autoFocus
-              className="min-h-12 rounded-xl bg-subtle px-3 text-base text-foreground"
+              className="min-h-touch rounded-xl bg-subtle px-3 text-base text-foreground"
               maxLength={MAX_THREAD_FOLDER_LENGTH}
               onChangeText={setValue}
               onSubmitEditing={submit}

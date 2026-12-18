@@ -299,7 +299,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
                         accessibilityState={{ checked: selected, disabled: responseDisabled }}
                         disabled={responseDisabled}
                         className={cn(
-                          "min-h-12 w-full rounded-2xl border px-3.5 py-3",
+                          "min-h-touch w-full rounded-2xl border px-3.5 py-3",
                           selected ? "border-primary bg-primary/10" : "border-border bg-input",
                         )}
                         onPress={() =>

@@ -1015,7 +1015,7 @@ function MessageAttachmentFile(props: {
             accessibilityLabel={t("Download {name}", { name: attachment.name })}
             accessibilityState={{ disabled, busy: opening }}
             disabled={disabled}
-            className="mr-1 min-h-11 w-11 items-center justify-center rounded-lg active:bg-subtle disabled:opacity-40"
+            className="mr-1 min-h-touch w-touch items-center justify-center rounded-lg active:bg-subtle disabled:opacity-40"
             onPress={() => shareFile(sourceIdentifier)}
           >
             <SymbolView name="arrow.down" size={16} tintColorClassName="accent-foreground-muted" />
@@ -2040,7 +2040,7 @@ function RunFoldButton({
         accessibilityState={{ expanded: entry.expanded, busy: loading }}
         onPress={toggle}
         hitSlop={4}
-        className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2"
+        className="min-h-touch min-w-0 flex-1 flex-row items-center gap-2"
         style={{ minHeight: Math.max(TURN_FOLD_HEIGHT - 3.5, rowSizing.estimatedRowHeight) }}
       >
         <Text
@@ -2981,7 +2981,7 @@ function TurnDiffStat(props: {
         deletions,
       })}
       onPress={() => props.onOpenTurnDiff(props.checkpoint)}
-      className="min-h-11 shrink-0 flex-row items-center gap-2 px-2 active:bg-subtle"
+      className="min-h-touch shrink-0 flex-row items-center gap-2 px-2 active:bg-subtle"
     >
       <Text className="font-t3-medium text-xs tabular-nums text-adaptive-emerald-700-300">
         +{formatDiffCount(additions)}

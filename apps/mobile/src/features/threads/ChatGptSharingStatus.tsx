@@ -14,7 +14,7 @@ export function ChatGptSharingStatus({ provider }: { provider: ServerProvider | 
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={t("ChatGPT token sharing is active")}
-        className="min-h-11 flex-row items-center gap-2"
+        className="min-h-touch flex-row items-center gap-2"
         onPress={() => {
           Dialog.alert(
             t("ChatGPT sharing is on"),
@@ -37,7 +37,7 @@ export function ChatGptSharingStatus({ provider }: { provider: ServerProvider | 
       </Pressable>
       <Pressable
         accessibilityRole="link"
-        className="min-h-11 justify-center"
+        className="min-h-touch justify-center"
         onPress={() => void tryOpenExternalUrl(CHATGPT_USAGE_URL)}
       >
         <Text className="text-xs font-t3-medium text-primary">{t("Manage usage")}</Text>

@@ -591,7 +591,7 @@ function MobileWeakPointsList(props: {
                 accessibilityState={{ selected: active }}
                 accessibilityLabel={`${t(text.title)}, ${t(SEVERITY_LABEL[rank.severity])}, ${stats}`}
                 accessibilityHint={t("Choose one to list only the chats it hit.")}
-                className="min-h-11 gap-1 active:opacity-70"
+                className="min-h-touch gap-1 active:opacity-70"
                 onPress={() => props.onSelectFinding(active ? null : rank.code)}
               >
                 <Text className="font-t3-medium text-foreground">
@@ -694,7 +694,7 @@ function FilterMenu<Value extends string>(props: {
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={t("{label}, {value}", { label: props.label, value: shown })}
-        className="min-h-11 flex-row items-center gap-1.5 rounded-full bg-secondary px-3.5 py-2 active:opacity-70"
+        className="min-h-touch flex-row items-center gap-1.5 rounded-full bg-secondary px-3.5 py-2 active:opacity-70"
       >
         <Text textRole="footnote" className="max-w-[200px] text-foreground" numberOfLines={1}>
           {shown}
@@ -731,7 +731,7 @@ function ChatRow(props: {
       accessibilityRole="button"
       accessibilityLabel={`${title}, ${props.projectTitle}, ${metrics}`}
       accessibilityHint={t("Opens this chat's analysis.")}
-      className={`min-h-11 flex-row items-center gap-3 border-continuous bg-grouped-card px-4 py-3 active:opacity-70 ${props.first ? "rounded-t-2xl" : "border-t border-border-subtle"} ${props.last ? "rounded-b-2xl" : ""}`}
+      className={`min-h-touch flex-row items-center gap-3 border-continuous bg-grouped-card px-4 py-3 active:opacity-70 ${props.first ? "rounded-t-2xl" : "border-t border-border-subtle"} ${props.last ? "rounded-b-2xl" : ""}`}
       onPress={props.onPress}
     >
       <View className="min-w-0 flex-1 gap-0.5">

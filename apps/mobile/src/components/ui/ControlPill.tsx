@@ -52,10 +52,10 @@ export function ControlPill(props: {
     variant === "circle" || variant === "danger" || (variant === "primary" && !props.label);
   const containerClassName = cn(
     isCircle
-      ? "h-[44px] w-[44px] items-center justify-center rounded-full android:h-[48px] android:w-[48px]"
+      ? "size-touch items-center justify-center rounded-full"
       : variant === "primary"
-        ? "h-[44px] flex-row items-center justify-center gap-2 rounded-full px-5 android:h-[48px]"
-        : "h-[44px] flex-row items-center justify-center gap-2 rounded-full px-3.5 android:h-[48px]",
+        ? "h-touch flex-row items-center justify-center gap-2 rounded-full px-5"
+        : "h-touch flex-row items-center justify-center gap-2 rounded-full px-3.5",
     variant === "primary"
       ? props.disabled
         ? "bg-subtle-strong"

@@ -119,7 +119,7 @@ function FixChatsSectionShell({
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
-        className="min-h-11 flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-70"
+        className="min-h-touch flex-row items-center justify-between gap-3 px-4 py-3 active:opacity-70"
         onPress={onToggle}
       >
         <Text className="font-t3-medium text-foreground">{heading}</Text>

@@ -157,7 +157,7 @@ function OpenVideoPreviewModal(props: {
           accessibilityLabel={t("Save or share video")}
           disabled={playback.uri === null || mediaActions.sharing}
           onPress={mediaActions.share}
-          className="mx-4 my-3 min-h-12 items-center justify-center rounded-xl bg-white/15 px-4"
+          className="mx-4 my-3 min-h-touch items-center justify-center rounded-xl bg-white/15 px-4"
         >
           <AppText className="font-t3-medium text-base text-white">
             {mediaActions.sharing ? t("Opening share sheet...") : t("Save or share video")}

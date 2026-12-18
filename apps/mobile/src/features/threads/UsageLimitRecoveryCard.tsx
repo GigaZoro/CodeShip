@@ -289,7 +289,7 @@ function RecoveryAction(props: {
       disabled={props.disabled}
       hitSlop={{ left: 8, right: 8 }}
       onPress={props.onPress}
-      className="min-h-11 justify-center active:opacity-70"
+      className="min-h-touch justify-center active:opacity-70"
     >
       <Text
         className={

@@ -491,7 +491,7 @@ export function ProviderAccount({
       : []),
   ];
   const trailing = pending ? (
-    <View className="h-11 w-11 items-center justify-center">
+    <View className="size-touch items-center justify-center">
       <AppActivityIndicator colorClassName="accent-icon" />
     </View>
   ) : needsExternalSetup && provider.setup?.documentationUrl ? (

@@ -154,7 +154,7 @@ export function McpSignInBody(props: McpSignInBodyProps) {
             spellCheck={false}
             keyboardType="url"
             returnKeyType="done"
-            className="min-h-11 rounded-xl px-3 py-2 font-mono text-sm text-foreground"
+            className="min-h-touch rounded-xl px-3 py-2 font-mono text-sm text-foreground"
           />
           <Text className="text-xs text-foreground-muted">
             {t(

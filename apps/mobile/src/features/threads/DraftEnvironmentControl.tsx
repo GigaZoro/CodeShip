@@ -26,7 +26,7 @@ export function DraftEnvironmentControl(props: {
       accessibilityState={{ disabled: props.disabled }}
       disabled={props.disabled}
       onPress={props.onChooseEnvironment}
-      className="h-[44px] flex-row items-center gap-1.5 rounded-xl px-3 active:opacity-65"
+      className="h-touch flex-row items-center gap-1.5 rounded-xl px-3 active:opacity-65"
       style={props.disabled ? { opacity: 0.45 } : undefined}
     >
       <EnvironmentMachineSymbol

@@ -33,7 +33,7 @@ export function ChatGptUsageSummary({
           accessibilityRole="link"
           accessibilityState={{ disabled }}
           disabled={disabled}
-          className="min-h-11 justify-center"
+          className="min-h-touch justify-center"
           onPress={() => void tryOpenExternalUrl(usage.url)}
         >
           <Text className="text-sm font-t3-medium text-primary">{t("Manage usage")}</Text>

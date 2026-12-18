@@ -24,7 +24,7 @@ export function MediaPreviewHeader(props: {
           accessibilityRole="button"
           accessibilityLabel={props.closeAccessibilityLabel}
           onPress={props.onClose}
-          className="size-12 items-center justify-center"
+          className="size-touch items-center justify-center"
         >
           <SymbolView name="xmark" size={20} tintColor="#ffffff" type="monochrome" />
         </Pressable>

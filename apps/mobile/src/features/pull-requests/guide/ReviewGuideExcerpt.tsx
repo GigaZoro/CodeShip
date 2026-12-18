@@ -67,7 +67,7 @@ export function ReviewGuideExcerpt({
             line: excerpt.start,
           })}
           onPress={onOpen}
-          className="min-h-11 flex-row items-center gap-3 border-b border-border-subtle px-3 py-2 active:opacity-60"
+          className="min-h-touch flex-row items-center gap-3 border-b border-border-subtle px-3 py-2 active:opacity-60"
         >
           <Text
             className="min-w-0 flex-1 text-xs text-foreground-muted"

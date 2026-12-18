@@ -56,7 +56,7 @@ export function GuideOutline({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("Guide options")}
-            className="h-11 w-11 items-center justify-center rounded-full active:bg-grouped-card"
+            className="h-touch w-touch items-center justify-center rounded-full active:bg-grouped-card"
           >
             <SymbolView name="ellipsis" size={20} tintColorClassName="accent-icon-muted" />
           </Pressable>

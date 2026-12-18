@@ -138,7 +138,7 @@ export function AndroidScreenHeader(props: {
                   <View
                     key={action.accessibilityLabel}
                     accessibilityLabel={action.accessibilityLabel}
-                    className="size-12 items-center justify-center"
+                    className="size-touch items-center justify-center"
                   >
                     <AppActivityIndicator colorClassName="accent-header-foreground" />
                   </View>

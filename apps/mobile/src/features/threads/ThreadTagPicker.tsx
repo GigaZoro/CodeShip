@@ -161,7 +161,7 @@ function ThreadTagPicker(props: {
           <RowPressable
             accessibilityRole="checkbox"
             accessibilityState={{ checked, disabled }}
-            className="min-h-12 flex-row items-center justify-between gap-2 rounded-xl px-4"
+            className="min-h-touch flex-row items-center justify-between gap-2 rounded-xl px-4"
             disabled={disabled}
             onPress={() => void changeTag(tag, false)}
           >

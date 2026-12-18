@@ -90,7 +90,7 @@ export function PullRequestOverviewLoading({
           }
         />
         <View className="border-t border-border-subtle p-3">
-          <View className="h-11 rounded-xl bg-subtle-strong" />
+          <View className="h-touch rounded-xl bg-subtle-strong" />
         </View>
       </PullRequestCardGroup>
       {"labels" in summary && summary.labels.length ? (

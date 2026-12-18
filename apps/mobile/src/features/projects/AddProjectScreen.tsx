@@ -321,7 +321,7 @@ function ProjectPathInput(props: {
 }) {
   return (
     <TextInput
-      className="h-12 min-h-12 rounded-[24px] px-4 py-0 text-base leading-snug"
+      className="h-touch min-h-touch rounded-[24px] px-4 py-0 text-base leading-snug"
       value={props.value}
       onChangeText={(text) => props.onChangeText(resolvePastedPath(props.value, text))}
       autoCapitalize="none"
@@ -1035,7 +1035,7 @@ export function AddProjectRepositoryScreen(props: {
       {environment ? (
         <>
           <TextInput
-            className="h-12 min-h-12 rounded-[24px] px-4 py-0 text-base leading-snug"
+            className="h-touch min-h-touch rounded-[24px] px-4 py-0 text-base leading-snug"
             value={repositoryInput}
             onChangeText={setRepositoryInput}
             autoCapitalize="none"
@@ -1338,7 +1338,7 @@ export function AddProjectNewScreen(props: { readonly environmentId?: string | s
       {environment ? (
         <>
           <TextInput
-            className="h-12 min-h-12 rounded-[24px] px-4 py-0 text-base leading-snug"
+            className="h-touch min-h-touch rounded-[24px] px-4 py-0 text-base leading-snug"
             value={name}
             onChangeText={setName}
             autoCorrect={false}
@@ -1667,7 +1667,7 @@ export function AddProjectDestinationScreen(props: {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("Change repository")}
-              className="mt-1 min-h-11 justify-center self-start"
+              className="mt-1 min-h-touch justify-center self-start"
               onPress={props.onChangeRepository}
             >
               <Text className="text-sm font-t3-medium text-foreground-secondary">

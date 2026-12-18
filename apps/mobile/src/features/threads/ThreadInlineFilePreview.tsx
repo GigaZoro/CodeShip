@@ -211,7 +211,7 @@ function InlineAudio(
           }
           accessibilityState={{ busy }}
           onPress={toggle}
-          className="h-11 w-11 items-center justify-center rounded-lg bg-subtle"
+          className="h-touch w-touch items-center justify-center rounded-lg bg-subtle"
         >
           <SymbolView
             name={playing ? "pause" : "play"}

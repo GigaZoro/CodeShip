@@ -20,8 +20,8 @@ export function DevicePreviewButton(props: {
       onPress={props.onPress}
       className={
         compact
-          ? "size-11 shrink-0 items-center justify-center rounded-full active:bg-subtle"
-          : "h-11 shrink-0 flex-row items-center justify-center gap-2 rounded-full px-4 active:bg-subtle"
+          ? "size-touch shrink-0 items-center justify-center rounded-full active:bg-subtle"
+          : "h-touch shrink-0 flex-row items-center justify-center gap-2 rounded-full px-4 active:bg-subtle"
       }
     >
       <SymbolView

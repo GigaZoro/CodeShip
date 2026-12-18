@@ -34,7 +34,7 @@ export function PullRequestActivityFilters({
           accessibilityLabel={t("Activity type, {type}", {
             type: kinds.find((kind) => kind.id === value.kind)?.title ?? "",
           })}
-          className="min-h-11 flex-row items-center gap-2 active:opacity-60"
+          className="min-h-touch flex-row items-center gap-2 active:opacity-60"
         >
           <Text className="text-sm font-t3-semibold">
             {kinds.find((kind) => kind.id === value.kind)?.title}
@@ -61,7 +61,7 @@ export function PullRequestActivityFilters({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("Filter activity, {count} hidden", { count: hiddenCount })}
-            className="min-h-11 flex-row items-center gap-1.5 active:opacity-60"
+            className="min-h-touch flex-row items-center gap-1.5 active:opacity-60"
           >
             {hiddenCount > 0 ? (
               <Text className="text-xs text-foreground-muted">
@@ -79,7 +79,7 @@ export function PullRequestActivityFilters({
           accessibilityRole="button"
           accessibilityLabel={value.newestFirst ? t("Newest first") : t("Oldest first")}
           onPress={() => onChange({ ...value, newestFirst: !value.newestFirst })}
-          className="h-11 flex-row items-center gap-1 active:opacity-60"
+          className="h-touch flex-row items-center gap-1 active:opacity-60"
         >
           <SymbolView
             name={value.newestFirst ? "arrow.down" : "arrow.up"}

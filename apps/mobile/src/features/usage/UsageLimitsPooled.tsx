@@ -217,7 +217,7 @@ function ExternalUsageAccounts({
       ))}
       <Pressable
         accessibilityRole="link"
-        className="min-h-11 justify-center"
+        className="min-h-touch justify-center"
         onPress={() => void tryOpenExternalUrl(link.url)}
       >
         <Text className="text-sm font-t3-medium text-primary">
@@ -560,7 +560,7 @@ function PoolWindowCard({
             ])}
             accessibilityHint={t("Show account details")}
             onPress={() => openAccount(account)}
-            className="min-h-[44px] flex-row items-center gap-2 active:opacity-60"
+            className="min-h-touch flex-row items-center gap-2 active:opacity-60"
           >
             <View className="relative size-5 items-center justify-center overflow-hidden rounded-md bg-subtle-strong">
               <View
@@ -735,7 +735,7 @@ export function UsageLimitsSection({
           </Text>
           <Pressable
             accessibilityRole="button"
-            className="min-h-[44px] justify-center"
+            className="min-h-touch justify-center"
             onPress={() => setShowSeparate(!showSeparate)}
           >
             <Text className="text-sm font-t3-medium text-foreground">
@@ -915,7 +915,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
                     revealed ? t("Hide account email") : t("Reveal account email")
                   }
                   onPress={() => setRevealed((value) => !value)}
-                  className="min-h-[44px] justify-center"
+                  className="min-h-touch justify-center"
                 >
                   <Text className="text-sm text-foreground-muted">
                     {revealed ? account.email : "••••••@••••••"}

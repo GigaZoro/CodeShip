@@ -196,7 +196,7 @@ function WorkflowMemberRow(props: {
       }
       disabled={!canOpen}
       onPress={() => threadId !== null && props.onOpen(threadId)}
-      className="min-h-11 flex-row gap-3 border-t border-border-subtle px-4 py-3 active:opacity-70"
+      className="min-h-touch flex-row gap-3 border-t border-border-subtle px-4 py-3 active:opacity-70"
     >
       <View className="h-5 justify-center">
         <SubagentStatusDot tone={presentation.tone} placement="sheet" />

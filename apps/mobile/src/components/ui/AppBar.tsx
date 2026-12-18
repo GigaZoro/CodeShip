@@ -281,7 +281,7 @@ export function AppBar(props: AppBarProps) {
           {props.confirm?.loading ? (
             <Toolbar.Custom>
               <View
-                className="size-11 items-center justify-center"
+                className="size-touch items-center justify-center"
                 accessible
                 accessibilityLabel={props.confirm.label}
                 accessibilityState={{ busy: true }}

@@ -219,7 +219,7 @@ export function AccountLimits(props: {
       {externalUsage ? (
         <Pressable
           accessibilityRole="link"
-          className="min-h-11 justify-center"
+          className="min-h-touch justify-center"
           onPress={() => void Linking.openURL(externalUsage.url).catch(() => undefined)}
         >
           <Text className="text-sm font-t3-medium text-primary">{t("Manage usage")}</Text>
@@ -294,7 +294,7 @@ export function ResetCredits(props: {
               className={
                 dense
                   ? "rounded-full bg-subtle-strong px-2.5 py-1 disabled:opacity-[0.45]"
-                  : "min-h-[44px] justify-center rounded-full bg-subtle-strong px-3 py-1.5 disabled:opacity-[0.45]"
+                  : "min-h-touch justify-center rounded-full bg-subtle-strong px-3 py-1.5 disabled:opacity-[0.45]"
               }
             >
               <Text

@@ -5,7 +5,7 @@ import {
   type StatusColors,
 } from "@t3tools/contracts/settings";
 import { ACCENT_PALETTE } from "@t3tools/shared/accentPalette";
-import { Platform, Pressable, View, useColorScheme } from "react-native";
+import { Pressable, View, useColorScheme } from "react-native";
 
 import { SymbolView } from "../../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../../components/ui/AppText";
@@ -77,10 +77,7 @@ function AccentSwatch(props: {
       accessibilityState={{ checked: props.selected, disabled: props.disabled }}
       disabled={props.disabled}
       onPress={props.onPress}
-      className={cn(
-        Platform.OS === "android" ? "size-[48px]" : "size-[44px]",
-        "items-center justify-center",
-      )}
+      className="size-touch items-center justify-center"
     >
       <View
         className={cn(

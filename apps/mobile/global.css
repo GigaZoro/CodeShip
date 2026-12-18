@@ -11,6 +11,7 @@
     }
     @variant android {
       --font-mono: "monospace";
+      --spacing-touch: 48px;
     }
   }
 }
@@ -21,6 +22,12 @@
   --font-sans: "DMSans-Regular";
   --font-medium: "DMSans-Medium";
   --font-bold: "DMSans-Bold";
+
+  /* Minimum touch target: 44pt on iOS, 48dp on Android (the android variant above).
+     Use size-touch, h-touch, min-h-touch... for it: metro.config.js sets rem to 14,
+     so the rem steps 11 and 12 are 38.5 and 42, not 44 and 48.
+     Keep in step with MOBILE_MIN_TOUCH_TARGET in src/lib/designTokens.ts. */
+  --spacing-touch: 44px;
 
   /* Keep this scale aligned with src/lib/typography.ts for native style props. */
   --text-3xs: 11px;

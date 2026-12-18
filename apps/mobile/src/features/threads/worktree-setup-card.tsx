@@ -87,7 +87,7 @@ function WorktreeSetupHeaderCard(props: WorktreeSetupCardProps & SetupDetailsCon
 
   return (
     <View accessibilityLabel={t("Worktree setup")} className="py-1">
-      <View className="min-h-11 flex-row items-center gap-2 border-b border-border px-1">
+      <View className="min-h-touch flex-row items-center gap-2 border-b border-border px-1">
         <HeaderLabel label={label} active={running && !detailsOpen} failed={failed} />
         <Text
           className="text-2xs text-foreground-secondary"
@@ -100,7 +100,7 @@ function WorktreeSetupHeaderCard(props: WorktreeSetupCardProps & SetupDetailsCon
           accessibilityLabel={t("Worktree setup details")}
           accessibilityState={{ expanded: detailsOpen }}
           onPress={props.onOpenDetails}
-          className="min-h-11 max-w-[55%] justify-center px-2"
+          className="min-h-touch max-w-[55%] justify-center px-2"
         >
           <View className="flex-row items-center gap-1">
             {failed ? (
@@ -242,7 +242,7 @@ const PREPARING_STAGES: ReadonlyArray<WorktreeSetupStage> = WORKTREE_SETUP_STAGE
 export function WorktreePreparingHeader() {
   return (
     <View className="py-1">
-      <View className="min-h-11 flex-row items-center border-b border-border px-1">
+      <View className="min-h-touch flex-row items-center border-b border-border px-1">
         <HeaderLabel label={t("Setting up worktree…")} active />
       </View>
       <View className="pt-1 pb-2">

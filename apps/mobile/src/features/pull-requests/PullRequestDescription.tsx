@@ -130,7 +130,7 @@ export function PullRequestDescription(props: {
                     ? { position: "absolute", bottom: 2, left: 0, right: 0, height: 44, zIndex: 2 }
                     : undefined
                 }
-                className="min-h-11 flex-row items-center justify-center gap-1 py-2 active:opacity-70"
+                className="min-h-touch flex-row items-center justify-center gap-1 py-2 active:opacity-70"
               >
                 <Text className="text-xs font-t3-medium text-foreground">
                   {expanded ? t("Show less") : t("Show more")}

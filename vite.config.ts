@@ -615,6 +615,7 @@ export default defineConfig({
         files: ["apps/mobile/src/**"],
         rules: {
           "t3code/no-mobile-uniwind-theme-escape-hatches": "error",
+          "t3code/mobile-touch-target-size": "error",
           "t3code/require-registered-list-scroll": "error",
         },
       },

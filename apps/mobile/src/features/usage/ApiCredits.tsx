@@ -97,7 +97,7 @@ export function ApiCredits({
             <Pressable
               accessibilityRole="button"
               accessibilityState={{ expanded: showSteps }}
-              className="min-h-11 flex-row items-center gap-3"
+              className="min-h-touch flex-row items-center gap-3"
               onPress={() => setShowSteps(!showSteps)}
             >
               <Text className="min-w-0 flex-1">{formatUnlinkedApiCreditPlans(summary)}</Text>

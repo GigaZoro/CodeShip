@@ -129,7 +129,7 @@ export function ComposerDictationToolbar(props: {
   const exiting = props.showsDictation ? DICTATION_TOOLBAR_EXITING : DRAFT_TOOLBAR_EXITING;
 
   return (
-    <View className="relative h-[44px] overflow-hidden">
+    <View className="relative h-touch overflow-hidden">
       {props.visible !== false ? (
         <Animated.View
           key={props.showsDictation ? "dictation" : "draft"}
@@ -277,7 +277,7 @@ function VoiceActionButton(props: {
       accessibilityLabel={props.accessibilityLabel}
       accessibilityRole="button"
       accessibilityState={{ busy: props.loading, disabled: props.disabled }}
-      className="size-[44px] shrink-0 items-center justify-center active:opacity-70"
+      className="size-touch shrink-0 items-center justify-center active:opacity-70"
       disabled={props.disabled}
       onPress={props.onPress}
       style={{
@@ -290,7 +290,7 @@ function VoiceActionButton(props: {
       <View
         className={cn(
           "items-center justify-center",
-          variant === "primary" ? "rounded-full bg-subtle" : "size-[44px]",
+          variant === "primary" ? "rounded-full bg-subtle" : "size-touch",
         )}
         style={variant === "primary" ? { width: circleSize, height: circleSize } : undefined}
       >

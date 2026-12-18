@@ -186,7 +186,10 @@ function BrowserBar(
           ) : null}
           {/* On a tablet the address stays a readable width, centered between the buttons. */}
           <View className="min-w-0 flex-1 items-center">
-            <Glass ink={ink} className="h-11 w-full max-w-2xl flex-row items-center rounded-full">
+            <Glass
+              ink={ink}
+              className="h-touch w-full max-w-2xl flex-row items-center rounded-full"
+            >
               <TextInput
                 accessibilityLabel={t("Address")}
                 editable={props.editable}
@@ -211,7 +214,7 @@ function BrowserBar(
                 lineBreakModeIOS="middle"
                 numberOfLines={1}
                 textAlign={draft === null ? "center" : "left"}
-                className="h-11 min-w-0 flex-1 pl-3 font-sans text-[15px]"
+                className="h-touch min-w-0 flex-1 pl-3 font-sans text-[15px]"
                 style={{ color: inkColor }}
               />
               <Pressable
@@ -219,7 +222,7 @@ function BrowserBar(
                 accessibilityLabel={t("Reload page")}
                 disabled={!props.editable}
                 onPress={props.onReload}
-                className="h-11 w-9 items-center justify-center"
+                className="h-touch w-9 items-center justify-center"
               >
                 <SymbolView
                   name="arrow.clockwise"

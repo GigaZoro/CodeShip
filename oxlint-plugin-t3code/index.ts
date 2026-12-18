@@ -1,6 +1,7 @@
 import { definePlugin } from "@oxlint/plugins";
 
 import maxSettingsDescriptionLength from "./rules/max-settings-description-length.ts";
+import mobileTouchTargetSize from "./rules/mobile-touch-target-size.ts";
 import namespaceNodeImports from "./rules/namespace-node-imports.ts";
 import noDomTestEnvironment from "./rules/no-dom-test-environment.ts";
 import noEmDashCopy from "./rules/no-em-dash-copy.ts";
@@ -59,6 +60,7 @@ export default definePlugin({
   },
   rules: {
     "max-settings-description-length": maxSettingsDescriptionLength,
+    "mobile-touch-target-size": mobileTouchTargetSize,
     "namespace-node-imports": namespaceNodeImports,
     "no-dom-test-environment": noDomTestEnvironment,
     "no-em-dash-copy": noEmDashCopy,

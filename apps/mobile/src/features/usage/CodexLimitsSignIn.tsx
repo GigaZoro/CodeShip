@@ -30,7 +30,7 @@ function ActionButton({
       accessibilityRole="button"
       disabled={disabled}
       onPress={onPress}
-      className="min-h-11 justify-center active:opacity-60 disabled:opacity-50"
+      className="min-h-touch justify-center active:opacity-60 disabled:opacity-50"
     >
       <Text className="text-sm font-t3-medium text-primary">{label}</Text>
     </Pressable>

@@ -61,7 +61,7 @@ export function ScheduledTaskPromptField(props: {
       />
       {showsDictation ? (
         <ComposerDictationToolbar showsDictation>
-          <View className="h-11 flex-row items-center">
+          <View className="h-touch flex-row items-center">
             <ComposerDictationCancelAction presentation={presentation} onCancel={voice.cancel} />
             <ComposerDictationStatus
               audioLevels={voice.audioLevels}

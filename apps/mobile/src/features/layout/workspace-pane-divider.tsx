@@ -3,6 +3,7 @@ import { Platform, Pressable, StyleSheet, View, type AccessibilityActionEvent } 
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { runOnJS } from "react-native-reanimated";
 import { cn } from "../../lib/cn";
+import { MOBILE_MIN_TOUCH_TARGET } from "../../lib/designTokens";
 import { t, tn } from "../../lib/i18n";
 
 const ACCESSIBILITY_RESIZE_STEP = 24;
@@ -57,7 +58,8 @@ export function WorkspacePaneDivider(props: WorkspacePaneDividerProps) {
   return (
     <GestureDetector gesture={resizeGesture}>
       <Pressable
-        className="relative z-[100] -mx-[22px] w-[44px] self-stretch justify-center"
+        className="relative z-[100] w-touch self-stretch justify-center"
+        style={styles.handle}
         accessibilityActions={[
           { name: "increment", label: t("Make pane wider") },
           { name: "decrement", label: t("Make pane narrower") },
@@ -84,6 +86,10 @@ export function WorkspacePaneDivider(props: WorkspacePaneDividerProps) {
 }
 
 const styles = StyleSheet.create({
+  // A full touch target centred on the pane edge without taking layout width.
+  handle: {
+    marginHorizontal: -MOBILE_MIN_TOUCH_TARGET / 2,
+  },
   line: {
     alignSelf: "center",
     height: "100%",

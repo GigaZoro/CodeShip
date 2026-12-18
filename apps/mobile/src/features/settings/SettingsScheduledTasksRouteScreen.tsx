@@ -416,7 +416,7 @@ function GroupField(props: {
               accessibilityLabel={t("Use group {group}", { group: label })}
               disabled={props.disabled}
               onPress={() => props.onChange(label)}
-              className="min-h-11 justify-center rounded-full bg-subtle px-4 active:opacity-70 disabled:opacity-50"
+              className="min-h-touch justify-center rounded-full bg-subtle px-4 active:opacity-70 disabled:opacity-50"
             >
               <Text className="text-sm text-foreground" numberOfLines={1}>
                 {label}
@@ -2707,7 +2707,7 @@ function ScheduledTaskGroupSection({
             accessibilityState={{ disabled: running || !canOperate || plan.length === 0 }}
             disabled={running || !canOperate || plan.length === 0}
             onPress={confirmAndRun}
-            className="min-h-11 justify-center rounded-full px-3 active:opacity-70 disabled:opacity-50"
+            className="min-h-touch justify-center rounded-full px-3 active:opacity-70 disabled:opacity-50"
           >
             <Text className="text-sm text-primary">
               {paused ? t("Pause group") : t("Resume group")}
@@ -3027,7 +3027,7 @@ function SharedTaskRow({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("Actions for {title}", { title: task.title })}
-          className="h-11 w-11 items-center justify-center"
+          className="h-touch w-touch items-center justify-center"
         >
           <SymbolView
             name="ellipsis"
@@ -3445,7 +3445,7 @@ function EnvironmentTasks({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("Actions for {title}", { title: task.title })}
-            className="h-11 w-11 items-center justify-center"
+            className="h-touch w-touch items-center justify-center"
           >
             <SymbolView
               name="ellipsis"
@@ -3510,7 +3510,7 @@ function EnvironmentTasks({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("Show all in")}
-              className="min-h-11 justify-center border-t border-border-subtle px-4 active:opacity-70"
+              className="min-h-touch justify-center border-t border-border-subtle px-4 active:opacity-70"
             >
               <Text className="text-sm text-foreground-muted">{t("Show all in…")}</Text>
             </Pressable>

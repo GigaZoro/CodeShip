@@ -331,7 +331,7 @@ export function ThreadListV2Section(props: {
   const className = cn(
     "flex-row items-center gap-2.5",
     // A toggle keeps the spacing inside itself so all of it can be tapped.
-    props.disclosure ? "min-h-11 pb-1.5 pt-4" : "mb-1.5 mt-4",
+    props.disclosure ? "min-h-touch pb-1.5 pt-4" : "mb-1.5 mt-4",
     props.pane === "sidebar" ? "px-3" : "px-5",
   );
   const content = (
@@ -385,7 +385,7 @@ export function ThreadListV2Section(props: {
         <Pressable
           accessibilityLabel={props.action.accessibilityLabel}
           accessibilityRole="button"
-          className="-my-2 min-h-11 min-w-11 items-center justify-center"
+          className="-my-2 min-h-touch min-w-touch items-center justify-center"
           hitSlop={4}
           onPress={props.action.onPress}
           style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
@@ -614,7 +614,7 @@ export const ThreadListV2FolderHeader = memo(function ThreadListV2FolderHeader(p
         accessibilityHint={folder.expanded ? t("Collapses the folder.") : t("Expands the folder.")}
         accessibilityState={{ expanded: folder.expanded }}
         className={cn(
-          "min-h-11 min-w-0 flex-1 flex-row items-center gap-2.5",
+          "min-h-touch min-w-0 flex-1 flex-row items-center gap-2.5",
           // Lines the icon up with the machine folder's name.
           nested ? (sidebarPane ? "pl-9" : "pl-11") : sidebarPane ? "pl-3" : "pl-5",
         )}
@@ -673,7 +673,7 @@ export const ThreadListV2FolderHeader = memo(function ThreadListV2FolderHeader(p
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("Folder actions for {name}", { name: folder.label })}
-            className="size-11 items-center justify-center"
+            className="size-touch items-center justify-center"
             style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
           >
             <SymbolView name="ellipsis" size={14} tintColorClassName={mutedTint} />

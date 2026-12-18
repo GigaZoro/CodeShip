@@ -300,7 +300,7 @@ export function usePullRequestFilesSection(params: PullRequestParams) {
                 compact
               />
             ) : null}
-            <View className="size-11 items-center justify-center opacity-40">
+            <View className="size-touch items-center justify-center opacity-40">
               <SymbolView
                 name="line.3.horizontal.decrease"
                 size={20}
@@ -360,7 +360,7 @@ function DirectoryRow(props: {
       accessibilityLabel={label}
       accessibilityState={{ expanded: !props.collapsed }}
       onPress={props.onPress}
-      className="min-h-11 flex-row items-center gap-2 pt-4 pb-2 active:opacity-70"
+      className="min-h-touch flex-row items-center gap-2 pt-4 pb-2 active:opacity-70"
     >
       <SymbolView
         name={props.collapsed ? "chevron.right" : "chevron.down"}
