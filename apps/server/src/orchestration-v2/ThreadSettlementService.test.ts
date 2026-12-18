@@ -74,6 +74,7 @@ import * as ServerActivation from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -3633,7 +3634,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
       yield* sweepOnce(idleThread("park-background"), {
         park: () =>
           Effect.gen(function* () {
-            background.push(yield* GitVcsDriver.BackgroundGitWork);
+            background.push(yield* VcsProcess.Background);
             return parkedResult;
           }),
       });
