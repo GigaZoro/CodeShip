@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import { GitCommandError } from "@t3tools/contracts/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
@@ -157,7 +157,8 @@ const expectNamed = (message: string, child: NodeChildProcess.ChildProcess, imag
   assert.match(message, named);
 };
 
-const removeFolderHeldFromSubfolder = Effect.gen(function* () {
+/** Removes a folder that a process works in a subfolder of, and gives the error naming it. */
+const heldFolderError = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-holders-" });
   const nested = NodePath.join(root, "a", "b");
@@ -166,56 +167,93 @@ const removeFolderHeldFromSubfolder = Effect.gen(function* () {
   const result = yield* fs
     .remove(root, { recursive: true })
     .pipe(Effect.catch(failNamingFolderHolders(root)), Effect.result);
-  return { child, result };
+  const error = Result.isFailure(result) ? result.failure : undefined;
+  assert.instanceOf(error, FolderInUseError);
+  return { child, error };
 });
+
+/** Collects the warnings that name a folder's holders: one per lookup that found any. */
+const holderWarnings = () => {
+  const warnings: Array<unknown> = [];
+  const logger = Logger.make(({ message }) => {
+    if (JSON.stringify(message).includes("processes hold")) warnings.push(message);
+  });
+  return { warnings, layer: Logger.layer([logger], { mergeWithExisting: false }) };
+};
 
 describe.runIf(isWindowsHost)("on Windows", () => {
   it.layer(NodeServices.layer)("a folder removal that fails", (it) => {
     it.effect("names a process working in a subfolder", () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { child, result } = yield* removeFolderHeldFromSubfolder;
+          const { child, error } = yield* heldFolderError;
 
-          const error = Result.isFailure(result) ? result.failure : undefined;
-          assert.instanceOf(error, FolderInUseError);
           expectNamed(error.message, child, "node.exe");
         }),
       ),
     );
 
-    it.effect("logs the pid and program of the holder without its command line", () =>
-      Effect.scoped(
+    it.effect("logs the pid and program of the holder without its command line", () => {
+      const { warnings, layer } = holderWarnings();
+      return Effect.scoped(
         Effect.gen(function* () {
-          const warnings: Array<unknown> = [];
-          const logger = Logger.make(({ message }) => {
-            if (JSON.stringify(message).includes("processes hold")) warnings.push(message);
-          });
-
-          const { child } = yield* removeFolderHeldFromSubfolder.pipe(
-            Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
-          );
+          const { child } = yield* heldFolderError;
 
           const logged = JSON.stringify(warnings);
           assert.match(logged, new RegExp(`\\{"pid":${child.pid},"image":"node\\.exe"\\}`, "i"));
           assert.notInclude(logged, "setInterval");
         }),
-      ),
+      ).pipe(Effect.provide(layer));
+    });
+
+    it.effect(
+      "answers a folder still held from its recent lookup without looking it up again",
+      () => {
+        const { warnings, layer } = holderWarnings();
+        return Effect.scoped(
+          Effect.gen(function* () {
+            const { error } = yield* heldFolderError;
+
+            const holders = yield* folderHoldersOf([error.path], error.cause);
+
+            assert.deepEqual(holders, error.holders);
+            assert.lengthOf(warnings, 1);
+          }),
+        ).pipe(Effect.provide(layer));
+      },
     );
 
-    it.effect("answers a folder looked up minutes ago without looking it up again", () =>
+    it.effect("does not name a holder that has exited since the folder was looked up", () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { child, result } = yield* removeFolderHeldFromSubfolder;
-          const error = Result.isFailure(result) ? result.failure : undefined;
-          assert.instanceOf(error, FolderInUseError);
+          const { child, error } = yield* heldFolderError;
           yield* stopHolder(child);
 
           const holders = yield* folderHoldersOf([error.path], error.cause);
 
-          assert.deepEqual(holders, error.holders);
+          assert.isFalse(holders.some(({ pid }) => pid === child.pid));
         }),
       ),
     );
+
+    it.effect("looks a folder up again once its answer is ten minutes old", () => {
+      const { warnings, layer } = holderWarnings();
+      return Effect.scoped(
+        Effect.gen(function* () {
+          let now = 0;
+          yield* Effect.acquireRelease(
+            Effect.sync(() => vi.spyOn(performance, "now").mockImplementation(() => now)),
+            (clock) => Effect.sync(() => clock.mockRestore()),
+          );
+          const { error } = yield* heldFolderError;
+          now = 10 * 60_000;
+
+          yield* folderHoldersOf([error.path], error.cause);
+
+          assert.lengthOf(warnings, 2);
+        }),
+      ).pipe(Effect.provide(layer));
+    });
 
     it.effect("names a process with a file open inside when the folder cannot be renamed", () =>
       Effect.scoped(

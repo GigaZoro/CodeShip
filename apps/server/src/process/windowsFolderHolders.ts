@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isProcessAlive } from "@t3tools/shared/processProbe";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -417,10 +418,10 @@ const lookUpFolderHolders = Effect.fn("WindowsFolderHolders.lookUp")(function* (
 });
 
 /**
- * When Windows refused to remove `folders` because something was using them, finds the
- * processes whose working folder or program is inside, or that have an entry open, and logs
- * their pids and program names. Command lines are left out: they can carry secrets. A folder
- * looked up in the last ten minutes gets that answer again without a new lookup.
+ * When Windows refused to remove `folders` because something was using them, finds and logs
+ * the pids and programs of the processes working in them, run from them or with entries open
+ * there; command lines are left out, as they can carry secrets. A recent answer is reused, less
+ * the holders that have exited, until it is ten minutes old or all of them have.
  */
 export const folderHoldersOf = Effect.fn("WindowsFolderHolders.of")(function* (
   folders: ReadonlyArray<string>,
@@ -432,7 +433,11 @@ export const folderHoldersOf = Effect.fn("WindowsFolderHolders.of")(function* (
   if (entries === undefined) return [];
   const key = folders.join("\0");
   const recent = recentLookup(key);
-  if (recent !== undefined) return recent;
+  if (recent !== undefined) {
+    const running = recent.filter(({ pid }) => isProcessAlive(pid));
+    // An answer whose holders have all exited no longer says what holds the folder now.
+    if (running.length > 0 || recent.length === 0) return running;
+  }
   const holders = yield* lookUpFolderHolders(folders, entries).pipe(
     Effect.catch((lookupError) =>
       Effect.logWarning("Could not look up the processes holding a folder", {
