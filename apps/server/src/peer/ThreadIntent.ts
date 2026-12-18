@@ -16,8 +16,11 @@ export function isCheckOrTestCommand(command: string): boolean {
 
 // Keep quoted and escaped separators inside their word. A command in a printf argument or a
 // comment does not open a new command position.
-const SHELL_TOKEN =
-  /#[^\r\n]*|(?:[<>]&?|&[<>])|[;&|()\r\n]|(?:\\(?:\r?\n|[\s\S])|\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"'\\;&|()<>])+/g;
+const SHELL_WORD = String.raw`(?:\\(?:\r?\n|[\s\S])|\$\$|\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^\s"'\\;&|()<>])+`;
+const SHELL_TOKEN = new RegExp(
+  String.raw`#[^\r\n]*|(?:[<>]&?|&[<>])|[;&|()\r\n]|${SHELL_WORD}`,
+  "g",
+);
 const SHELL_QUOTING = /\\(\r?\n|[\s\S])|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"/g;
 const SHELL_SEPARATOR = /^[;&|()\r\n]$/;
 
@@ -369,14 +372,26 @@ function gitWriteIn(command: string, depth: number): boolean {
 
 const CASE_KEYWORD = /(?:case|esac)(?![^\s;&|()])/y;
 const ESAC_WORD = /(?<![^\s;&|()])esac(?![^\s;&|()])/g;
+// A word after these still starts a command; `time` times the pipeline after it.
+const COMMAND_KEYWORDS = new Set([...SHELL_KEYWORDS, "time"]);
 // In a backtick a `\` quotes `$`, a backtick or `\`, and `"` too inside double quotes.
 const BACKTICK_ESCAPE = /\\([$`\\])/g;
 const QUOTED_BACKTICK_ESCAPE = /\\([$`\\"])/g;
+// What follows a heredoc's `<<`: a `-` that strips leading tabs, then its delimiter word.
+const HEREDOC_WORD = new RegExp(String.raw`(-?)[ \t]*(${SHELL_WORD})`, "y");
+
+interface Heredoc {
+  readonly delimiter: string;
+  readonly stripTabs: boolean;
+  // An unquoted delimiter leaves the text's substitutions to run, as in double quotes.
+  readonly expands: boolean;
+}
 
 /**
- * The command with each unquoted backtick substitution cut to a `;`, and the bodies of those and
- * of the `$(…)` and backtick substitutions in its double quotes, which still run; undefined when
- * they nest deeper than the check reads. Comments and single quotes run nothing.
+ * The command with each substitution cut to `$_` and each heredoc's text cut out, so their quotes
+ * cannot pair with quotes around them, and the bodies of those, which run or may feed a shell;
+ * undefined when substitutions nest deeper than the check reads. Comments and single quotes run
+ * nothing.
  */
 function nestedScripts(command: string): { outer: string; bodies: Array<string> } | undefined {
   const bodies: Array<string> = [];
@@ -385,12 +400,56 @@ function nestedScripts(command: string): { outer: string; bodies: Array<string> 
   let lastEsac: number | undefined;
   let tooDeep = false;
 
-  // Where a backtick substitution from `start` ends, at its closing backtick.
-  const backtickEnd = (start: number, nesting: number, escape: RegExp): number => {
-    let end = start;
+  // Heredoc text leaves the outer command before its substitutions are read, so they cut nothing.
+  const cut = (from: number, to: number, into: string) => {
+    if (from < outerFrom) return;
+    outer += command.slice(outerFrom, from) + into;
+    outerFrom = to;
+  };
+
+  // A backtick substitution from its backtick at `open`; returns its closing backtick.
+  const backtick = (open: number, nesting: number, escape: RegExp): number => {
+    let end = open + 1;
     while (end < command.length && command[end] !== "`") end += command[end] === "\\" ? 2 : 1;
     end = Math.min(end, command.length);
-    if (nesting === 0) bodies.push(command.slice(start, end).replace(escape, "$1"));
+    if (nesting === 0) {
+      bodies.push(command.slice(open + 1, end).replace(escape, "$1"));
+      cut(open, end + 1, "$_");
+    }
+    return end;
+  };
+
+  // A `$(…)` substitution from its `$` at `open`; returns its closing `)`.
+  const substitution = (open: number, nesting: number): number => {
+    if (nesting >= SHELL_SCRIPT_DEPTH_MAX) {
+      tooDeep = true;
+      return command.length;
+    }
+    const end = textEnd(open + 2, nesting + 1);
+    if (nesting === 0) {
+      bodies.push(command.slice(open + 2, end));
+      cut(open, end + 1, "$_");
+    }
+    return end;
+  };
+
+  // The text of the heredocs a line opened, after its newline at `newline`; returns the newline
+  // after their last delimiter line, or the end.
+  const heredocText = (newline: number, nesting: number, heredocs: ReadonlyArray<Heredoc>) => {
+    const texts: Array<{ start: number; end: number; expands: boolean }> = [];
+    let next = newline + 1;
+    for (const heredoc of heredocs) {
+      const body = heredocBody(command, next, heredoc);
+      texts.push({ start: next, end: body.end, expands: heredoc.expands });
+      next = body.next;
+    }
+    const end = Math.min(next - 1, command.length);
+    if (nesting > 0) return end;
+    cut(newline + 1, end, "");
+    for (const text of texts) {
+      bodies.push(command.slice(text.start, text.end));
+      if (text.expands) expansionsEnd(text.start, text.end, 0);
+    }
     return end;
   };
 
@@ -401,24 +460,32 @@ function nestedScripts(command: string): { outer: string; bodies: Array<string> 
     let open = 0;
     const caseOpens: Array<number> = [];
     let patternEnd = -1;
+    let afterSubstitution = -1;
+    const heredocs: Array<Heredoc> = [];
     for (let index = start; index < command.length; index += 1) {
       const char = command[index];
+      const next = command[index + 1];
       if (char === "\\") index += 1;
       else if (char === "'") index = Math.max(index, command.indexOf("'", index + 1));
-      else if (char === "$" && command[index + 1] === "'")
-        index = ansiQuotedEnd(command, index + 2);
-      else if (char === '"') index = quotedEnd(index + 1, nesting);
-      else if (char === "#" && /^$|[\s;&|()<>]/.test(command[index - 1] ?? "")) {
+      else if (char === '"') index = expansionsEnd(index + 1, command.length, nesting, '"');
+      else if (char === "`") index = backtick(index, nesting, BACKTICK_ESCAPE);
+      else if (char === "$" && next === "$") index += 1;
+      else if (char === "$" && next === "'") index = ansiQuotedEnd(command, index + 2);
+      else if (char === "$" && next === "(") {
+        index = substitution(index, nesting);
+        afterSubstitution = index + 1;
+      } else if (
+        char === "#" &&
+        index !== afterSubstitution &&
+        /^$|[\s;&|()<>]/.test(command[index - 1] ?? "")
+      ) {
         const lineEnd = command.indexOf("\n", index);
         if (lineEnd === -1) break;
-        index = lineEnd;
-      } else if (char === "`") {
-        const end = backtickEnd(index + 1, nesting, BACKTICK_ESCAPE);
-        if (nesting === 0) {
-          outer += `${command.slice(outerFrom, index)};`;
-          outerFrom = end + 1;
-        }
-        index = end;
+        index = lineEnd - 1;
+      } else if (char === "<" && next === "<") {
+        index = heredocAt(command, index + 2, heredocs) - 1;
+      } else if (char === "\n" && heredocs.length > 0) {
+        index = heredocText(index, nesting, heredocs.splice(0)) - 1;
       } else if (nesting === 0) continue;
       else if (char === "(") open += 1;
       else if (char === ")") {
@@ -438,24 +505,17 @@ function nestedScripts(command: string): { outer: string; bodies: Array<string> 
     return command.length;
   };
 
-  // Where double-quoted text from `start` ends, at its closing `"`.
-  const quotedEnd = (start: number, nesting: number): number => {
-    for (let index = start; index < command.length; index += 1) {
+  // Where text from `start` that runs only its substitutions ends: at `closer`, as a `"` closes
+  // double-quoted text, or at `end`, as heredoc text ends.
+  const expansionsEnd = (start: number, end: number, nesting: number, closer?: string): number => {
+    for (let index = start; index < end; index += 1) {
       const char = command[index];
       if (char === "\\") index += 1;
-      else if (char === '"') return index;
-      else if (char === "`") index = backtickEnd(index + 1, nesting, QUOTED_BACKTICK_ESCAPE);
-      else if (char === "$" && command[index + 1] === "(") {
-        if (nesting >= SHELL_SCRIPT_DEPTH_MAX) {
-          tooDeep = true;
-          return command.length;
-        }
-        const end = textEnd(index + 2, nesting + 1);
-        if (nesting === 0) bodies.push(command.slice(index + 2, end));
-        index = end;
-      }
+      else if (char === closer) return index;
+      else if (char === "`") index = backtick(index, nesting, QUOTED_BACKTICK_ESCAPE);
+      else if (char === "$" && command[index + 1] === "(") index = substitution(index, nesting);
     }
-    return command.length;
+    return end;
   };
 
   textEnd(0, 0);
@@ -472,8 +532,39 @@ function startsCommand(command: string, start: number, index: number, patternEnd
     if (/[;&|(\n]/.test(command[at] ?? "")) return true;
     wordStart = at;
     while (wordStart > start && !/[\s;&|()]/.test(command[wordStart - 1] ?? "")) wordStart -= 1;
-    if (!SHELL_KEYWORDS.has(command.slice(wordStart, at + 1))) return false;
+    if (!COMMAND_KEYWORDS.has(command.slice(wordStart, at + 1))) return false;
   }
+}
+
+/**
+ * Notes the heredoc whose `<<` ends before `start`; returns where its delimiter word ends. A word
+ * cannot start with `<`, so a here-string's `<<<` notes none.
+ */
+function heredocAt(command: string, start: number, heredocs: Array<Heredoc>): number {
+  HEREDOC_WORD.lastIndex = start;
+  const match = HEREDOC_WORD.exec(command);
+  if (match === null) return start;
+  const word = match[2] ?? "";
+  heredocs.push({
+    delimiter: unquoteWord(word),
+    stripTabs: match[1] === "-",
+    expands: !/['"\\]/.test(word),
+  });
+  return start + match[0].length;
+}
+
+/** A heredoc's body from `start`: where it ends, and where the line after its delimiter starts. */
+function heredocBody(command: string, start: number, { delimiter, stripTabs }: Heredoc) {
+  for (let lineStart = start; lineStart < command.length;) {
+    const newline = command.indexOf("\n", lineStart);
+    const lineEnd = newline === -1 ? command.length : newline;
+    const line = command.slice(lineStart, lineEnd);
+    if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) {
+      return { end: lineStart, next: lineEnd + 1 };
+    }
+    lineStart = lineEnd + 1;
+  }
+  return { end: command.length, next: command.length + 1 };
 }
 
 function lastEsacIn(command: string): number {
@@ -494,8 +585,8 @@ function ansiQuotedEnd(command: string, start: number): number {
 /**
  * Whether a step of the command runs git commit, cherry-pick, revert or push, also inside a script
  * it hands a shell, as Codex runs every command. Only the word git reads as its subcommand counts:
- * `git rev-parse HEAD > checked-commit.txt` writes nothing. A heredoc's text reads as commands
- * too, which errs toward keeping the check.
+ * `git rev-parse HEAD > checked-commit.txt` writes nothing. A heredoc's text reads as a script of
+ * its own, since a shell may run it.
  */
 export function runsGitWrite(command: string): boolean {
   return gitWriteIn(command, 0);
