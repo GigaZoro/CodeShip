@@ -886,6 +886,8 @@ interface FakeRepository {
   readonly unmergedByFolder?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** The project folder has no .git of its own, so git there would answer for a parent. */
   readonly notARepository?: boolean;
+  /** By folder, the commit its checkout is at. */
+  readonly headByFolder?: Readonly<Record<string, string>>;
 }
 
 interface HarnessOptions {
@@ -912,6 +914,8 @@ interface HarnessOptions {
   }) => Effect.Effect<boolean>;
   readonly currentThreads?: ReadonlyArray<OrchestrationV2AppThread>;
   readonly projections?: ProjectionStore.ProjectionStoreV2Shape;
+  /** By thread, the commit its worktree was created pinned to. */
+  readonly pinnedWorktreeCommits?: Readonly<Record<string, string>>;
   readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
   readonly park?: ParkedWork.ParkedWork["Service"]["park"];
   /** The git commits and pushes the threads' commands recorded. */
@@ -1119,6 +1123,8 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
         ),
       getThreadGitWrites: () =>
         Effect.succeed({ commands: options.gitWrites ?? [], commandTaskFolders: [] }),
+      getThreadPinnedWorktreeCommit: (threadId) =>
+        Effect.succeed(options.pinnedWorktreeCommits?.[threadId] ?? null),
       ...options.projections,
       getSettlementCandidates: (threadId) =>
         Effect.gen(function* () {
@@ -1223,6 +1229,21 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       resolvePrimaryRemoteName: () => gitCall("remote").pipe(Effect.as("origin")),
       resolveDefaultBranchName: () => gitCall("default-branch").pipe(Effect.as("main")),
       fetchRemoteTrackingBranch: ({ remoteBranch }) => gitCall(`fetch ${remoteBranch}`),
+      resolveCommit: ({ cwd, revision }) =>
+        Effect.gen(function* () {
+          yield* gitCall(`resolve ${revision}`);
+          const commitSha =
+            revision === "HEAD" ? (yield* Ref.get(repository)).headByFolder?.[cwd] : undefined;
+          if (commitSha === undefined) {
+            return yield* new GitCommandError({
+              operation: "test.resolveCommit",
+              command: "git",
+              cwd,
+              detail: "unknown revision",
+            });
+          }
+          return { commitSha };
+        }),
     }),
     Layer.mock(GitWorkflowService.GitWorkflowService)({
       unmergedWork: () =>
@@ -4708,6 +4729,56 @@ describe("ThreadSettlementServiceV2 worker", () => {
           }).pipe(Effect.provide(fixture.layer));
         }),
       ),
+    );
+
+    // A review delegate's worktree starts at its delegator's unpushed commit, which the delegator
+    // may amend before landing, so that commit can stay off the default branch for good.
+    const pinnedCommit = "a".repeat(40);
+    const pinnedCheckouts: ReadonlyArray<{
+      readonly checkout: string;
+      readonly parentDone: boolean;
+      readonly settles: boolean;
+      readonly head?: string;
+      readonly changedFileCount?: number;
+      readonly pinned?: string | null;
+    }> = [
+      { checkout: "untouched, parent done", parentDone: true, settles: true },
+      { checkout: "untouched, result delivered", parentDone: false, settles: true },
+      {
+        checkout: "committed past the pin",
+        parentDone: true,
+        settles: false,
+        head: "b".repeat(40),
+      },
+      { checkout: "changed files", parentDone: true, settles: false, changedFileCount: 1 },
+      { checkout: "no pin", parentDone: true, settles: false, pinned: null },
+    ];
+    it.effect.each(pinnedCheckouts)(
+      "settles a handed-back own-worktree child only while it is at its pinned commit ($checkout)",
+      ({ parentDone, settles, head = pinnedCommit, changedFileCount = 0, pinned = pinnedCommit }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(nowMs);
+            const reviewer = child("reviewer", { worktreePath: "/worktrees/own", parentDone });
+            const fixture = yield* makeHarness({
+              snapshot: makeSnapshot([reviewer]),
+              settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+              existingWorktreePaths: ["/worktrees/own"],
+              repository: { headByFolder: { "/worktrees/own": head } },
+              ...(pinned === null ? {} : { pinnedWorktreeCommits: { [reviewer.id]: pinned } }),
+              unmergedWork: { refName: "feature", changedFileCount, unmergedCommitCount: 1 },
+            });
+            yield* Effect.gen(function* () {
+              const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+              yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+
+              const settled = (yield* Ref.get(fixture.commands)).map((command) => command.threadId);
+
+              assert.deepStrictEqual(settled, settles ? [reviewer.id] : []);
+              assert.deepStrictEqual(yield* Ref.get(fixture.branchCalls), []);
+            }).pipe(Effect.provide(fixture.layer));
+          }),
+        ),
     );
 
     it.effect("settles a child on its result while automatic settlement is off", () =>

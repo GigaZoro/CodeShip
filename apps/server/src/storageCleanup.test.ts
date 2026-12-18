@@ -519,6 +519,7 @@ const cleanupFixture = (
     const sqlReads: Array<{ readonly query: string; readonly background: boolean }> = [];
     let scheduledThreadIds: string[] = [];
     let branchPullRequests: Record<string, GitManager.GitBranchPullRequest> = {};
+    let pinnedCommits: Record<string, string> = {};
     let fullStatusCalls = 0;
     let statusCommands = 0;
     let gitInspections = 0;
@@ -627,6 +628,8 @@ const cleanupFixture = (
           ),
         getThreadShell: (threadId: ThreadId) =>
           Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
+        getThreadPinnedWorktreeCommit: (threadId: ThreadId) =>
+          Effect.sync(() => pinnedCommits[threadId] ?? null),
       } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         getShellSnapshot: (input?: { threadIds?: ReadonlyArray<ThreadId> }) =>
@@ -798,6 +801,9 @@ const cleanupFixture = (
       },
       setBranchPullRequests: (next: typeof branchPullRequests) => {
         branchPullRequests = next;
+      },
+      setPinnedCommits: (next: typeof pinnedCommits) => {
+        pinnedCommits = next;
       },
       threadBranches: () => threads.map((thread) => thread.branch),
       setOnLiveCheck: (hook: Effect.Effect<void>) => {
@@ -6563,6 +6569,74 @@ describe("subagent worktree ownership", () => {
           outcome: "removed",
         });
         expect(yield* fs.exists(worktree)).toBe(false);
+      }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  // A review subagent starts pinned to its parent's unpushed commit; a parent that amends it lands
+  // it on the default branch under another hash, so only the pin shows the subagent added nothing.
+  it.effect.each([
+    { checkout: "untouched", outcome: "removed", reason: "It is still at the commit it was given" },
+    { checkout: "committed", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+    { checkout: "dirty", outcome: "kept", reason: "Has uncommitted changes (1 file)" },
+    { checkout: "unpinned", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+    { checkout: "parent-active", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+  ] as const)(
+    "a finished subagent's worktree at the commit it was pinned to is removed only while untouched ($checkout)",
+    ({ checkout, outcome, reason }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnMerge: true,
+          worktreeOnDelete: true,
+          worktreeAfterDays: 30,
+        });
+        const { repo, worktree, command, fs } = fixture;
+        const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+        yield* command(remote, ["init", "--bare", "-b", "main"]);
+        yield* command(repo, ["remote", "add", "origin", remote]);
+        yield* command(repo, ["push", "origin", "main"]);
+        yield* fs.writeFileString(`${worktree}/tracked.txt`, "parent work before amend\n");
+        yield* command(worktree, ["commit", "-am", "parent work before amend"]);
+        const pinned = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+        if (checkout !== "unpinned") fixture.setPinnedCommits({ child: pinned });
+        if (checkout === "committed") {
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "subagent fix\n");
+          yield* command(worktree, ["commit", "-am", "subagent fix"]);
+        }
+        if (checkout === "dirty") {
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "uncommitted subagent fix\n");
+        }
+        const parent = shell({
+          branch: "parent-branch",
+          status: "completed",
+          ...(checkout === "parent-active" ? {} : { settledAt: at(-DAY_MS) }),
+          createdAt: at(-3 * DAY_MS),
+          updatedAt: at(-DAY_MS),
+        });
+        const child = shell({
+          id: ThreadId.make("child"),
+          branch: "feature",
+          worktreePath: worktree,
+          status: "completed",
+          createdAt: at(-3 * DAY_MS),
+          latestRunCompletedAt: at(-2 * DAY_MS),
+          updatedAt: at(-2 * DAY_MS),
+          lineage: {
+            parentThreadId: parent.id,
+            rootThreadId: parent.id,
+            relationshipToParent: "subagent",
+          },
+        });
+        fixture.setThreads([child, parent]);
+
+        const report = yield* fixture.service.runNow;
+
+        expect(report.entries.find((entry) => entry.threadId === child.id)).toMatchObject({
+          outcome,
+          reason,
+        });
+        expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
       }).pipe(Effect.provide(cleanupTestLayer)),
   );
 

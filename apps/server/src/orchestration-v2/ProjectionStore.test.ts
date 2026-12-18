@@ -6519,6 +6519,57 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("reads the commit a thread's latest worktree run pinned", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const pinned = "a".repeat(40);
+      const run = (thread: string, ordinal: number, payload: string) =>
+        sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`run:pinned-worktree:${thread}:${ordinal}`}, ${`thread:pinned-worktree:${thread}`},
+            ${ordinal}, 'codex', 'completed', '2026-12-18T00:00:00.000Z', ${payload})`;
+      const worktree = (baseRef: string, exactCommit?: boolean) =>
+        JSON.stringify({
+          workspacePreparation: {
+            type: "worktree",
+            baseRef,
+            ...(exactCommit === undefined ? {} : { exactCommit }),
+          },
+        });
+      yield* run("pinned", 1, worktree(pinned, true));
+      yield* run("pinned", 2, JSON.stringify({}));
+      yield* run("repinned-on-branch", 1, worktree(pinned, true));
+      yield* run("repinned-on-branch", 2, worktree("main"));
+      yield* run("branch", 1, worktree("main", false));
+      yield* run("malformed", 1, "{broken");
+      const read = (thread: string) =>
+        store.getThreadPinnedWorktreeCommit(ThreadId.make(`thread:pinned-worktree:${thread}`));
+
+      const commits = yield* Effect.all({
+        pinned: read("pinned"),
+        repinnedOnBranch: read("repinned-on-branch"),
+        branch: read("branch"),
+        malformed: read("malformed"),
+        noRuns: read("no-runs"),
+      }).pipe(
+        Effect.ensuring(
+          Effect.orDie(
+            sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id LIKE 'run:pinned-worktree:%'`,
+          ),
+        ),
+      );
+
+      assert.deepStrictEqual(commits, {
+        pinned,
+        repinnedOnBranch: null,
+        branch: null,
+        malformed: null,
+        noRuns: null,
+      });
+    }),
+  );
+
   it.effect("skips a malformed thread payload when resuming organize-after-run requests", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;

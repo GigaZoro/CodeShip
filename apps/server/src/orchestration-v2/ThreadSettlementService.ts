@@ -674,6 +674,13 @@ export const make = Effect.gen(function* () {
     else unmergedWorkHeldUntilMs.set(cwd, untilMs);
   };
 
+  const checkoutAtPinnedCommit = Effect.fnUntraced(function* (threadId: ThreadId, cwd: string) {
+    const pinned = yield* projections.getThreadPinnedWorktreeCommit(threadId);
+    if (pinned === null) return false;
+    const head = yield* gitDriver.resolveCommit({ cwd, revision: "HEAD" });
+    return head.commitSha === pinned;
+  });
+
   const checkUnmergedWork = Effect.fnUntraced(function* (
     thread: ProjectionStore.ProjectionSettlementCandidate,
     cwd: string,
@@ -691,6 +698,15 @@ export const make = Effect.gen(function* () {
     };
     const work = yield* gitWorkflow.unmergedWork({ cwd });
     if (work.changedFileCount === 0 && work.unmergedCommitCount === 0) {
+      return release();
+    }
+    // A delegate still at the commit it was handed holds its delegator's work, not its own, and
+    // that commit may never land as itself once the delegator amends it.
+    if (
+      action === "keep-for-delegator" &&
+      work.changedFileCount === 0 &&
+      (yield* checkoutAtPinnedCommit(thread.id, cwd))
+    ) {
       return release();
     }
     const pullRequest =

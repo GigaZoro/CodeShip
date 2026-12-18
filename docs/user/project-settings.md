@@ -748,7 +748,9 @@ that Git cannot restore, such as a resource fork, a custom extended attribute or
 control list. This also applies to tracked files inside populated submodules.
 Merge cleanup requires a merged pull request whose commits are included in the remote default
 branch. A squash or rebase merge on GitHub also counts when the pull request targeted the default
-branch and the worktree is still at the pull request's last commit.
+branch and the worktree is still at the pull request's last commit. A subagent's worktree is
+removed once its parent is settled and its work reached the default branch, directly or through the
+parent's merged pull request, or when it is still at the commit it was started on, as a review's is.
 
 Enable **Delete worktrees with deleted threads** to remove safe worktrees after their last
 thread is deleted, including archived threads and worktrees left by earlier deletions. The

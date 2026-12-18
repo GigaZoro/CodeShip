@@ -670,7 +670,9 @@ automatic "continue" after a network or usage-limit stop, do not count. A
 subagent or side chat working in its parent's worktree leaves that work to the
 parent and settles without this check. A delegated task with its own worktree stays
 active while that work is unmerged, also after its parent is settled, archived or
-deleted, or when the parent is on another machine. A thread whose message is waiting
+deleted, or when the parent is on another machine. One started on a given commit, as a
+review is, settles once it hands its result back while it is still at that commit with no
+changed files, since that commit is its parent's work. A thread whose message is waiting
 for a repository slot or for an update to finish does not settle by itself.
 When two of your threads share a worktree, such as a thread and one it launched,
 the first to settle leaves the check to the one still active, which keeps the work

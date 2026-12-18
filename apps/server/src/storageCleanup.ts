@@ -3163,6 +3163,16 @@ const make = Effect.gen(function* () {
             settings.worktreeOnMerge &&
             thread.lineage.relationshipToParent === "subagent" &&
             settledThread !== undefined;
+          // Its pinned commit is the parent's work, which a parent that amended it lands under
+          // another hash, so a subagent still at that commit made no commit of its own.
+          if (
+            !eligible &&
+            subagentFinished &&
+            head.commitSha === (yield* projections.getThreadPinnedWorktreeCommit(thread.id))
+          ) {
+            eligible = true;
+            removalReason = "it is still at the commit it was given";
+          }
           if (!eligible && integrated && remote !== null && subagentFinished) {
             eligible = true;
             removalReason = "work is on the default branch";

@@ -1186,6 +1186,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadGitWrites: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionThreadGitWrites, ProjectionStoreV2Error>;
+  /** The commit the thread's worktree was created pinned to, when its latest worktree run pinned one. */
+  readonly getThreadPinnedWorktreeCommit: (
+    threadId: ThreadId,
+  ) => Effect.Effect<string | null, ProjectionStoreV2Error>;
   readonly getTurnStartContext: (
     threadId: ThreadId,
     runId: RunId,
@@ -12476,6 +12480,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    const getThreadPinnedWorktreeCommit: ProjectionStoreV2Shape["getThreadPinnedWorktreeCommit"] = (
+      threadId,
+    ) =>
+      sql<{ readonly pinned: string | null }>`
+        SELECT CASE
+          WHEN json_extract(payload_json, '$.workspacePreparation.exactCommit') IS 1
+          THEN json_extract(payload_json, '$.workspacePreparation.baseRef')
+        END AS pinned
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId}
+          AND json_valid(payload_json)
+          AND json_extract(payload_json, '$.workspacePreparation.type') = 'worktree'
+        ORDER BY ordinal DESC
+        LIMIT 1
+      `.pipe(
+        Effect.map(([row]) => row?.pinned ?? null),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
     const getThreadsWithPullRequests: ProjectionStoreV2Shape["getThreadsWithPullRequests"] =
       Effect.fn("ProjectionStore.getThreadsWithPullRequests")(
         function* (threadId, options) {
@@ -13775,6 +13798,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTurnCommandCheckouts: (threadId) =>
         getTurnCommandCheckouts(threadId).pipe(NodeSqliteClient.readOnly),
       getThreadGitWrites: readOnReader(getThreadGitWrites),
+      getThreadPinnedWorktreeCommit: readOnReader(getThreadPinnedWorktreeCommit),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
       getTurnStartHistory: readOnReader(getTurnStartHistory),
