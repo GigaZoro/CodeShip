@@ -224,7 +224,8 @@ public static class CodeShipJobHost {
    }
    input=Inheritable("NUL",0x80000000,3);
    output=Inheritable(log,0x40000000,4);
-   // As cmd's >> does: the command's output follows what the log holds.
+   // As cmd's >> does: write access, from the log's end. Not append access alone, which Cygwin and
+   // MSYS programs (Git Bash's) take for a read-only handle and write nothing to.
    Check(SetFilePointerEx(output,0,IntPtr.Zero,2));
    IntPtr size=IntPtr.Zero;
    InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size);
