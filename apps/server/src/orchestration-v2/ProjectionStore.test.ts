@@ -6519,17 +6519,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
-  it.effect("reads the commit a thread's latest worktree run pinned", () =>
+  it.effect("reads the revision a thread's latest worktree run started from", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
       const sql = yield* SqlClient.SqlClient;
       const pinned = "a".repeat(40);
+      const reviewed = "b".repeat(40);
       const run = (thread: string, ordinal: number, payload: string) =>
         sql`INSERT INTO orchestration_v2_projection_runs
           (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-          VALUES (${`run:pinned-worktree:${thread}:${ordinal}`}, ${`thread:pinned-worktree:${thread}`},
+          VALUES (${`run:worktree-base:${thread}:${ordinal}`}, ${`thread:worktree-base:${thread}`},
             ${ordinal}, 'codex', 'completed', '2026-12-18T00:00:00.000Z', ${payload})`;
-      const worktree = (baseRef: string, exactCommit?: boolean) =>
+      const worktree = (baseRef: unknown, exactCommit?: boolean) =>
         JSON.stringify({
           workspacePreparation: {
             type: "worktree",
@@ -6539,31 +6540,34 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         });
       yield* run("pinned", 1, worktree(pinned, true));
       yield* run("pinned", 2, JSON.stringify({}));
-      yield* run("repinned-on-branch", 1, worktree(pinned, true));
-      yield* run("repinned-on-branch", 2, worktree("main"));
-      yield* run("branch", 1, worktree("main", false));
+      yield* run("review-head", 1, worktree(reviewed));
+      yield* run("restarted-on-branch", 1, worktree(pinned, true));
+      yield* run("restarted-on-branch", 2, worktree("main"));
+      yield* run("not-text", 1, worktree(40));
       yield* run("malformed", 1, "{broken");
       const read = (thread: string) =>
-        store.getThreadPinnedWorktreeCommit(ThreadId.make(`thread:pinned-worktree:${thread}`));
+        store.getThreadWorktreeBaseRef(ThreadId.make(`thread:worktree-base:${thread}`));
 
-      const commits = yield* Effect.all({
+      const baseRefs = yield* Effect.all({
         pinned: read("pinned"),
-        repinnedOnBranch: read("repinned-on-branch"),
-        branch: read("branch"),
+        reviewHead: read("review-head"),
+        restartedOnBranch: read("restarted-on-branch"),
+        notText: read("not-text"),
         malformed: read("malformed"),
         noRuns: read("no-runs"),
       }).pipe(
         Effect.ensuring(
           Effect.orDie(
-            sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id LIKE 'run:pinned-worktree:%'`,
+            sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id LIKE 'run:worktree-base:%'`,
           ),
         ),
       );
 
-      assert.deepStrictEqual(commits, {
+      assert.deepStrictEqual(baseRefs, {
         pinned,
-        repinnedOnBranch: null,
-        branch: null,
+        reviewHead: reviewed,
+        restartedOnBranch: "main",
+        notText: null,
         malformed: null,
         noRuns: null,
       });

@@ -519,7 +519,7 @@ const cleanupFixture = (
     const sqlReads: Array<{ readonly query: string; readonly background: boolean }> = [];
     let scheduledThreadIds: string[] = [];
     let branchPullRequests: Record<string, GitManager.GitBranchPullRequest> = {};
-    let pinnedCommits: Record<string, string> = {};
+    let worktreeBaseRefs: Record<string, string> = {};
     let fullStatusCalls = 0;
     let statusCommands = 0;
     let gitInspections = 0;
@@ -628,8 +628,8 @@ const cleanupFixture = (
           ),
         getThreadShell: (threadId: ThreadId) =>
           Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
-        getThreadPinnedWorktreeCommit: (threadId: ThreadId) =>
-          Effect.sync(() => pinnedCommits[threadId] ?? null),
+        getThreadWorktreeBaseRef: (threadId: ThreadId) =>
+          Effect.sync(() => worktreeBaseRefs[threadId] ?? null),
       } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         getShellSnapshot: (input?: { threadIds?: ReadonlyArray<ThreadId> }) =>
@@ -802,8 +802,8 @@ const cleanupFixture = (
       setBranchPullRequests: (next: typeof branchPullRequests) => {
         branchPullRequests = next;
       },
-      setPinnedCommits: (next: typeof pinnedCommits) => {
-        pinnedCommits = next;
+      setWorktreeBaseRefs: (next: typeof worktreeBaseRefs) => {
+        worktreeBaseRefs = next;
       },
       threadBranches: () => threads.map((thread) => thread.branch),
       setOnLiveCheck: (hook: Effect.Effect<void>) => {
@@ -6572,16 +6572,17 @@ describe("subagent worktree ownership", () => {
       }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
-  // A review subagent starts pinned to its parent's unpushed commit; a parent that amends it lands
-  // it on the default branch under another hash, so only the pin shows the subagent added nothing.
+  // A review subagent starts at its parent's unpushed commit; a parent that amends it lands it on
+  // the default branch under another hash, so only that start commit shows the subagent added nothing.
   it.effect.each([
     { checkout: "untouched", outcome: "removed", reason: "It is still at the commit it was given" },
     { checkout: "committed", outcome: "kept", reason: "Inactive for 2 of 30 days" },
     { checkout: "dirty", outcome: "kept", reason: "Has uncommitted changes (1 file)" },
-    { checkout: "unpinned", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+    { checkout: "started-from-branch", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+    { checkout: "unrecorded-start", outcome: "kept", reason: "Inactive for 2 of 30 days" },
     { checkout: "parent-active", outcome: "kept", reason: "Inactive for 2 of 30 days" },
   ] as const)(
-    "a finished subagent's worktree at the commit it was pinned to is removed only while untouched ($checkout)",
+    "a finished subagent's worktree at the commit it was started from is removed only while untouched ($checkout)",
     ({ checkout, outcome, reason }) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
@@ -6598,8 +6599,9 @@ describe("subagent worktree ownership", () => {
         yield* command(repo, ["push", "origin", "main"]);
         yield* fs.writeFileString(`${worktree}/tracked.txt`, "parent work before amend\n");
         yield* command(worktree, ["commit", "-am", "parent work before amend"]);
-        const pinned = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
-        if (checkout !== "unpinned") fixture.setPinnedCommits({ child: pinned });
+        const started = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+        if (checkout === "started-from-branch") fixture.setWorktreeBaseRefs({ child: "feature" });
+        else if (checkout !== "unrecorded-start") fixture.setWorktreeBaseRefs({ child: started });
         if (checkout === "committed") {
           yield* fs.writeFileString(`${worktree}/tracked.txt`, "subagent fix\n");
           yield* command(worktree, ["commit", "-am", "subagent fix"]);

@@ -674,11 +674,12 @@ export const make = Effect.gen(function* () {
     else unmergedWorkHeldUntilMs.set(cwd, untilMs);
   };
 
-  const checkoutAtPinnedCommit = Effect.fnUntraced(function* (threadId: ThreadId, cwd: string) {
-    const pinned = yield* projections.getThreadPinnedWorktreeCommit(threadId);
-    if (pinned === null) return false;
+  // Only a worktree started from a commit's full hash can match: a branch name never equals one.
+  const checkoutAtStartCommit = Effect.fnUntraced(function* (threadId: ThreadId, cwd: string) {
+    const baseRef = yield* projections.getThreadWorktreeBaseRef(threadId);
+    if (baseRef === null) return false;
     const head = yield* gitDriver.resolveCommit({ cwd, revision: "HEAD" });
-    return head.commitSha === pinned;
+    return head.commitSha === baseRef;
   });
 
   const checkUnmergedWork = Effect.fnUntraced(function* (
@@ -700,12 +701,14 @@ export const make = Effect.gen(function* () {
     if (work.changedFileCount === 0 && work.unmergedCommitCount === 0) {
       return release();
     }
-    // A delegate still at the commit it was handed holds its delegator's work, not its own, and
-    // that commit may never land as itself once the delegator amends it.
+    // A delegate whose branch is still at the commit it was handed holds its delegator's work, not
+    // its own, and that commit may never land as itself once the delegator amends it.
     if (
       action === "keep-for-delegator" &&
       work.changedFileCount === 0 &&
-      (yield* checkoutAtPinnedCommit(thread.id, cwd))
+      work.refName !== null &&
+      work.refName === thread.branch &&
+      (yield* checkoutAtStartCommit(thread.id, cwd))
     ) {
       return release();
     }

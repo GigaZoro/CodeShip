@@ -914,8 +914,8 @@ interface HarnessOptions {
   }) => Effect.Effect<boolean>;
   readonly currentThreads?: ReadonlyArray<OrchestrationV2AppThread>;
   readonly projections?: ProjectionStore.ProjectionStoreV2Shape;
-  /** By thread, the commit its worktree was created pinned to. */
-  readonly pinnedWorktreeCommits?: Readonly<Record<string, string>>;
+  /** By thread, the revision its latest worktree run started from. */
+  readonly worktreeBaseRefs?: Readonly<Record<string, string>>;
   readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
   readonly park?: ParkedWork.ParkedWork["Service"]["park"];
   /** The git commits and pushes the threads' commands recorded. */
@@ -1123,8 +1123,8 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
         ),
       getThreadGitWrites: () =>
         Effect.succeed({ commands: options.gitWrites ?? [], commandTaskFolders: [] }),
-      getThreadPinnedWorktreeCommit: (threadId) =>
-        Effect.succeed(options.pinnedWorktreeCommits?.[threadId] ?? null),
+      getThreadWorktreeBaseRef: (threadId) =>
+        Effect.succeed(options.worktreeBaseRefs?.[threadId] ?? null),
       ...options.projections,
       getSettlementCandidates: (threadId) =>
         Effect.gen(function* () {
@@ -4733,40 +4733,56 @@ describe("ThreadSettlementServiceV2 worker", () => {
 
     // A review delegate's worktree starts at its delegator's unpushed commit, which the delegator
     // may amend before landing, so that commit can stay off the default branch for good.
-    const pinnedCommit = "a".repeat(40);
-    const pinnedCheckouts: ReadonlyArray<{
+    const startCommit = "a".repeat(40);
+    const startedCheckouts: ReadonlyArray<{
       readonly checkout: string;
       readonly parentDone: boolean;
       readonly settles: boolean;
       readonly head?: string;
+      readonly refName?: string | null;
       readonly changedFileCount?: number;
-      readonly pinned?: string | null;
+      readonly baseRef?: string | null;
     }> = [
       { checkout: "untouched, parent done", parentDone: true, settles: true },
       { checkout: "untouched, result delivered", parentDone: false, settles: true },
       {
-        checkout: "committed past the pin",
+        checkout: "committed past the start",
         parentDone: true,
         settles: false,
         head: "b".repeat(40),
       },
       { checkout: "changed files", parentDone: true, settles: false, changedFileCount: 1 },
-      { checkout: "no pin", parentDone: true, settles: false, pinned: null },
+      // Commits on its branch stay out of sight while HEAD is elsewhere.
+      { checkout: "detached at the start", parentDone: true, settles: false, refName: null },
+      { checkout: "another branch at the start", parentDone: true, settles: false, refName: "x" },
+      { checkout: "started from a branch", parentDone: true, settles: false, baseRef: "feature" },
+      { checkout: "no recorded start", parentDone: true, settles: false, baseRef: null },
     ];
-    it.effect.each(pinnedCheckouts)(
-      "settles a handed-back own-worktree child only while it is at its pinned commit ($checkout)",
-      ({ parentDone, settles, head = pinnedCommit, changedFileCount = 0, pinned = pinnedCommit }) =>
+    it.effect.each(startedCheckouts)(
+      "settles a handed-back own-worktree child only while it is at the commit it started from ($checkout)",
+      ({
+        parentDone,
+        settles,
+        head = startCommit,
+        refName = "feature",
+        changedFileCount = 0,
+        baseRef = startCommit,
+      }) =>
         Effect.scoped(
           Effect.gen(function* () {
             yield* TestClock.setTime(nowMs);
-            const reviewer = child("reviewer", { worktreePath: "/worktrees/own", parentDone });
+            const reviewer = child("reviewer", {
+              branch: "feature",
+              worktreePath: "/worktrees/own",
+              parentDone,
+            });
             const fixture = yield* makeHarness({
               snapshot: makeSnapshot([reviewer]),
               settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
               existingWorktreePaths: ["/worktrees/own"],
               repository: { headByFolder: { "/worktrees/own": head } },
-              ...(pinned === null ? {} : { pinnedWorktreeCommits: { [reviewer.id]: pinned } }),
-              unmergedWork: { refName: "feature", changedFileCount, unmergedCommitCount: 1 },
+              ...(baseRef === null ? {} : { worktreeBaseRefs: { [reviewer.id]: baseRef } }),
+              unmergedWork: { refName, changedFileCount, unmergedCommitCount: 1 },
             });
             yield* Effect.gen(function* () {
               const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
