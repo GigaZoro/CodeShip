@@ -279,9 +279,10 @@ interface CommandRunRow {
   readonly cpu_seconds: number | null;
 }
 
-/** Why a queued command could not start, for its task. */
+/** Why a command could not start, for its task. */
 interface UnstartedEnd {
-  readonly row: CommandRunRow;
+  /** Only names the task: one whose command was never recorded has no other part of a row. */
+  readonly row: Pick<CommandRunRow, "task_id" | "thread_id">;
   readonly status: "failed" | "interrupted";
   readonly result: string;
 }
@@ -1571,7 +1572,7 @@ const make = Effect.gen(function* () {
    * task has this result, or one that landed first (a cancel or Stop), or its chat or it is gone.
    */
   const completeTask = Effect.fn("CommandRunner.completeTask")(function* (
-    row: CommandRunRow,
+    row: Pick<CommandRunRow, "task_id" | "thread_id">,
     status: "completed" | "failed" | "interrupted" | "cancelled",
     result: string,
   ) {
@@ -2747,12 +2748,12 @@ const make = Effect.gen(function* () {
     );
   });
 
-  /** Queued commands that could not start, until their task records why. */
+  /** Commands that could not start, queued or never recorded, until their task records why. */
   const unstartedEnds = new Map<string, UnstartedEnd>();
 
   /**
-   * Hands why a queued command could not start to its task, which wakes its agent, and forgets the
-   * command once nothing waits on it. Until then each pass tries again.
+   * Hands why a command could not start to its task, which wakes its agent, and forgets the command
+   * once nothing waits on it. Until then each pass tries again.
    */
   const endUnstarted = Effect.fn("CommandRunner.endUnstarted")(function* (end: UnstartedEnd) {
     unstartedEnds.set(end.row.task_id, end);
@@ -3696,16 +3697,11 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(
       (yield* projections.getOpenCommandTasks).filter((task) => !known.has(task.taskId)),
       ({ parentThreadId, taskId }) =>
-        threads
-          .dispatch({
-            type: "delegated_task.command.complete",
-            commandId: CommandId.make(`command:command-task-unrecorded:${taskId}`),
-            parentThreadId,
-            taskId,
-            status: "failed",
-            result: "CodeShip stopped before this command started. Run it again.",
-          })
-          .pipe(Effect.ignore({ log: true })),
+        endUnstarted({
+          row: { task_id: taskId, thread_id: parentThreadId },
+          status: "failed",
+          result: "CodeShip stopped before this command started. Run it again.",
+        }).pipe(Effect.ignore({ log: true })),
     );
   });
 
