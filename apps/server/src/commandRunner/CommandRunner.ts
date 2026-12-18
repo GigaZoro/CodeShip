@@ -247,6 +247,8 @@ interface CommandRunRow {
   readonly exit_code: number | null;
   /** When it started, so its time limit counts from there; while queued, when it was queued. */
   readonly started_at: string;
+  /** When a command that waited for memory or CPU was queued; null for one that started at once. */
+  readonly queued_at: string | null;
   readonly deadline_at: string;
   readonly ended_at: string | null;
   readonly delivered_at: string | null;
@@ -1529,6 +1531,11 @@ const make = Effect.gen(function* () {
     const memoryFailure = memoryKill ? memoryKillFailure(memoryKill) : undefined;
     const text = [
       ending,
+      ...(row.queued_at === null
+        ? []
+        : [
+            `Waited ${formatDuration(Date.parse(row.started_at) - Date.parse(row.queued_at))} in the queue for memory or CPU.`,
+          ]),
       ...(memoryFailure === undefined ? [] : [`[${memoryFailure.code}] ${memoryFailure.message}`]),
       ...(row.exit_status_error === null
         ? []
@@ -3116,6 +3123,7 @@ const make = Effect.gen(function* () {
             status: "running",
             unit: windows ? `${jobUnitPrefix}${jobFor(next.directory)}` : null,
             started_at: DateTime.formatIso(now),
+            queued_at: next.started_at,
             deadline_at: DateTime.formatIso(DateTime.add(now, { milliseconds: limitMs })),
           };
           // Before its task runs: a server that stops between the two leaves the next one a
@@ -3123,7 +3131,7 @@ const make = Effect.gen(function* () {
           yield* sql`
               UPDATE command_runs
               SET status = ${row.status}, unit = ${row.unit}, started_at = ${row.started_at},
-                deadline_at = ${row.deadline_at}
+                queued_at = ${row.queued_at}, deadline_at = ${row.deadline_at}
               WHERE task_id = ${row.task_id}
             `;
           // Its task runs before its command does. The start is refused once its task has a
@@ -3394,6 +3402,7 @@ const make = Effect.gen(function* () {
                       exit_code: null,
                       // While queued, when it was queued: its time limit is counted from its start.
                       started_at: DateTime.formatIso(now),
+                      queued_at: null,
                       deadline_at: DateTime.formatIso(
                         DateTime.add(now, { minutes: timeoutMinutes }),
                       ),
@@ -3895,13 +3904,14 @@ const make = Effect.gen(function* () {
           | "status"
           | "exit_code"
           | "started_at"
+          | "queued_at"
           | "ended_at"
           | "output_tail_sha256"
           | "cpu_seconds"
         >
       >`
         SELECT task_id, label, command, cwd, directory, worktree, head_commit, status, exit_code,
-          started_at, ended_at, output_tail_sha256, cpu_seconds
+          started_at, queued_at, ended_at, output_tail_sha256, cpu_seconds
         FROM command_runs WHERE thread_id = ${threadId} ORDER BY rowid DESC LIMIT ${limit}
       `.pipe(
         Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
@@ -3916,6 +3926,7 @@ const make = Effect.gen(function* () {
         head: row.head_commit,
         status: row.status,
         exitCode: row.exit_code,
+        ...(row.queued_at === null ? {} : { queuedAt: row.queued_at }),
         startedAt: row.started_at,
         endedAt: row.ended_at,
         outputTailSha256: row.output_tail_sha256,

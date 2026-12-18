@@ -8476,14 +8476,14 @@ const release = (chat: { readonly workspace: string }) =>
 
 it.layer(layerTest, { excludeTestServices: true })("a command waiting for CPU", (it) => {
   it.effect.skipIf(isWindowsHost)(
-    "starts nothing while the CPUs are saturated and a command runs, says so in its task, then starts once they clear, its time limit counted from its start",
+    "starts nothing while the CPUs are saturated and a command runs, says so in its task, then starts once they clear, its time limit counted from its start and its wait reported apart",
     () =>
       Effect.gen(function* () {
         const holder = yield* liveChat("command-cpu-holder");
         const chat = yield* liveChat("command-cpu-waiting");
         const cpu = yield* busyCpu;
         const clock = yield* clockBehind;
-        const [waiting, queued] = yield* withServer((runner) =>
+        const [waiting, queued, receipt] = yield* withServer((runner) =>
           Effect.gen(function* () {
             // Nothing runs yet, so the saturated CPUs hold nothing back.
             // The clock catches up an hour, which the default time limit would not outlast.
@@ -8519,16 +8519,23 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for CPU", 
             assert.equal((yield* commandRow(held.taskId))?.status, "running");
             yield* release(holder);
             yield* nextWake(holder.threadId);
-            return [waiting, queued] as const;
+            const [receipt] = yield* runner.receipts(chat.threadId, 1);
+            return [waiting, queued, receipt] as const;
           }),
         ).pipe(cpu.on, clock.on);
         const ran = (yield* commandRow(waiting.taskId))!;
         assert.isAtLeast(Date.parse(ran.started_at) - Date.parse(queued.started_at), HOUR_MS);
         assert.equal(Date.parse(ran.deadline_at) - Date.parse(ran.started_at), 5 * 60_000);
+        assert.equal(receipt?.queuedAt, queued.started_at);
+        assert.equal(receipt?.startedAt, ran.started_at);
         const task = yield* taskOf(chat.threadId, waiting.taskId);
         assert.equal(task?.status, "completed");
         assert.notProperty(task, "progress");
-        assert.match(task?.result ?? "", /Last output:\nwaited\n/);
+        // Its run time counts from its start; the hour it waited is reported on its own.
+        assert.match(
+          task?.result ?? "",
+          /^Exited with code 0 after \d+(?:\.\d)?m?s\.\nWaited 1h(?: \d+m)?(?: \d+s)? in the queue for memory or CPU\.\nLast output:\nwaited\n/,
+        );
       }),
   );
 
