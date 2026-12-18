@@ -77,6 +77,7 @@ export const stopWindowsProcessTree = Effect.fn("WindowsProcessTree.stop")(
         {
           stdin: "ignore",
           stdout: "ignore",
+          forceKillAfter: "1 second",
         },
       ),
     );

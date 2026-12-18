@@ -147,6 +147,8 @@ const EXTRACT_TIMEOUT = "2 minutes";
 const VERSION_PROBE_TIMEOUT = "10 seconds";
 // Antivirus scans can hold the first launch of a freshly downloaded binary for 20-30 s.
 const INSTALL_VALIDATION_TIMEOUT = "2 minutes";
+// A timeout stops a command with SIGTERM, then waits for it to exit with no limit unless this is set.
+const COMMAND_FORCE_KILL_AFTER = "1 second";
 
 const ACTIVATE_RETRY_COUNT = 40;
 const ACTIVATE_RETRY_DELAY = "250 millis";
@@ -300,7 +302,11 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
   const readVersion = Effect.fn("cloudflared.readVersion")(
     function* (executable: string, _timeout: Duration.Input) {
       const child = yield* spawner.spawn(
-        ChildProcess.make(executable, ["version"], { stdin: "ignore", stderr: "ignore" }),
+        ChildProcess.make(executable, ["version"], {
+          stdin: "ignore",
+          stderr: "ignore",
+          forceKillAfter: COMMAND_FORCE_KILL_AFTER,
+        }),
       );
       const [output, exitCode] = yield* Effect.all(
         [child.stdout.pipe(Stream.decodeText(), Stream.mkString), child.exitCode],
@@ -461,13 +467,14 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
         shell: false,
         stdout: "ignore",
         stderr: "ignore",
+        forceKillAfter: COMMAND_FORCE_KILL_AFTER,
       }),
     );
     const exitCode = Number(yield* child.exitCode);
     if (exitCode !== 0) {
       return yield* new CloudflaredCommandError({ command, exitCode });
     }
-  });
+  }, Effect.scoped);
 
   const downloadAsset = Effect.fn("cloudflared.downloadAsset")(function* (
     asset: CloudflaredReleaseAsset,

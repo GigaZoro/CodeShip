@@ -234,11 +234,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           : Effect.scoped(
               spawner
                 .exitCode(
-                  ChildProcess.make("security", [
-                    "delete-generic-password",
-                    "-s",
-                    claudeKeychainService(home),
-                  ]),
+                  ChildProcess.make(
+                    "security",
+                    ["delete-generic-password", "-s", claudeKeychainService(home)],
+                    { forceKillAfter: "1 second" },
+                  ),
                 )
                 .pipe(
                   Effect.flatMap((code) =>

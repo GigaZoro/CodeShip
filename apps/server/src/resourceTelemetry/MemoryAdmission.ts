@@ -259,6 +259,7 @@ const probeThisMachine = Effect.fn("MemoryAdmission.probeThisMachine")(function*
           stderr: "ignore",
           env: { LC_ALL: "C" },
           extendEnv: true,
+          forceKillAfter: "1 second",
         }),
       )
       .pipe(

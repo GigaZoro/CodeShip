@@ -2770,6 +2770,7 @@ export const verifyPackagedBundleIsSelfContained = Effect.fn("verifyPackagedBund
           stderr: "pipe",
           env: packagedProbeEnv(process.env),
           extendEnv: false,
+          forceKillAfter: "1 second",
         },
       ),
       {
@@ -3918,6 +3919,7 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
         stderr: "pipe",
         env: packagedProbeEnv(process.env, { ELECTRON_RUN_AS_NODE: "1" }),
         extendEnv: false,
+        forceKillAfter: "1 second",
       },
     ),
     {

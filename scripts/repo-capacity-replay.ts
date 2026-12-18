@@ -307,11 +307,17 @@ const command = Command.make(
       for (const { project_id, workspace_root } of data.projects) {
         if (typeof workspace_root !== "string" || typeof project_id !== "string") continue;
         const git = (...args: readonly string[]) =>
-          spawner.string(ChildProcess.make("git", ["-C", workspace_root, ...args])).pipe(
-            Effect.map((value) => value.trim()),
-            Effect.timeout("3 seconds"),
-            Effect.option,
-          );
+          spawner
+            .string(
+              ChildProcess.make("git", ["-C", workspace_root, ...args], {
+                forceKillAfter: "1 second",
+              }),
+            )
+            .pipe(
+              Effect.map((value) => value.trim()),
+              Effect.timeout("3 seconds"),
+              Effect.option,
+            );
         const origin = yield* git("config", "--get", "remote.origin.url");
         if (Option.isNone(origin) || origin.value === "") continue;
         const repo = normalizeGitRemoteUrl(origin.value);

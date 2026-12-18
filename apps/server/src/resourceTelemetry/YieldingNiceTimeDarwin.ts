@@ -100,6 +100,7 @@ export const readDarwinProcesses = Effect.gen(function* () {
         stderr: "ignore",
         env: { LC_ALL: "C" },
         extendEnv: true,
+        forceKillAfter: "1 second",
       }),
     )
     .pipe(

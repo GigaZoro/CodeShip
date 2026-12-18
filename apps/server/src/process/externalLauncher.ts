@@ -301,6 +301,7 @@ const hasUsableLinuxDirectoryHandler = Effect.fn("externalLauncher.hasUsableLinu
         ChildProcess.make("xdg-mime", ["query", "default", "inode/directory"], {
           stdin: "ignore",
           stderr: "ignore",
+          forceKillAfter: "1 second",
         }),
       )
       .pipe(
@@ -406,7 +407,13 @@ export const resolveWslFileManagerPath = Effect.fn("externalLauncher.resolveWslF
   ): Effect.fn.Return<string, never, ChildProcessSpawner.ChildProcessSpawner> {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     return yield* spawner
-      .spawn(ChildProcess.make("wslpath", ["-w", target], { stdin: "ignore", stderr: "ignore" }))
+      .spawn(
+        ChildProcess.make("wslpath", ["-w", target], {
+          stdin: "ignore",
+          stderr: "ignore",
+          forceKillAfter: "1 second",
+        }),
+      )
       .pipe(
         Effect.flatMap((handle) =>
           Effect.all([handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode], {
@@ -780,7 +787,7 @@ const hasStockWindowsFolderVerb = Effect.fn("externalLauncher.hasStockWindowsFol
       ChildProcess.make(
         `${resolveWindowsRoot(env)}\\System32\\reg.exe`,
         ["query", "HKCR\\Directory\\shell", "/ve"],
-        { stdin: "ignore", stderr: "ignore" },
+        { stdin: "ignore", stderr: "ignore", forceKillAfter: "1 second" },
       ),
     );
     const [stdout, exitCode] = yield* Effect.all(
@@ -872,7 +879,7 @@ const readGraphicalSessionEnv = Effect.fn("externalLauncher.readGraphicalSession
           "org.freedesktop.systemd1.Manager",
           "Environment",
         ],
-        { stdin: "ignore", stderr: "ignore" },
+        { stdin: "ignore", stderr: "ignore", forceKillAfter: "1 second" },
       ),
     );
     const { data } = yield* decodeManagerEnvironment(output);

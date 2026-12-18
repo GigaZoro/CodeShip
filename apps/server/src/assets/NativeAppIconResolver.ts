@@ -59,7 +59,13 @@ const commandOutput = Effect.fn("NativeAppIconResolver.commandOutput")(function*
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   return yield* spawner
-    .string(ChildProcess.make(command, args, { stdin: "ignore", stderr: "ignore" }))
+    .string(
+      ChildProcess.make(command, args, {
+        stdin: "ignore",
+        stderr: "ignore",
+        forceKillAfter: "1 second",
+      }),
+    )
     .pipe(Effect.timeout(COMMAND_TIMEOUT));
 });
 
