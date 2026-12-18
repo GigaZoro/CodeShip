@@ -125,7 +125,7 @@ export const turnCaptureTriggers = ["INSERT", "UPDATE OF status,payload_json"].m
 // A delegate with a turn item keeps the turn's receipt, which carries the failure's class and code.
 // Its row usually fails before the item does, so the item stands for the failure until it ends
 // without failing, unless it already recorded a receipt.
-const settledItem = "i.status IN ('completed','cancelled','interrupted')";
+const settledStatuses = "('completed','cancelled','interrupted')";
 export function captureSubagents(source: string, row: string, range: string, live: boolean) {
   return `INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence,facets,environment)
     SELECT ${subagentAttemptSql(row)},'codeship','subagent','turn_failed','subagent_failed',
@@ -135,7 +135,7 @@ export function captureSubagents(source: string, row: string, range: string, liv
         'machineAlias',${live ? "ctx.machine_alias" : "NULL"}),${live ? liveEnvironment : "'{}'"}
     FROM ${source}
     WHERE (${range}) AND ${row}.status='failed' AND ${delegateSubagentSql(row)}
-      AND NOT EXISTS(SELECT 1 FROM ${turnTable} i WHERE ${delegateTurnSql(row)} AND (NOT ${settledItem}
+      AND NOT EXISTS(SELECT 1 FROM ${turnTable} i WHERE ${delegateTurnSql(row)} AND (i.status NOT IN ${settledStatuses}
         OR EXISTS(SELECT 1 FROM failure_events e WHERE e.attempt_id=${turnAttemptSql})))
     ${live ? "" : `ORDER BY ${row}.completed_at,${row}.subagent_id`}
     ON CONFLICT(attempt_id) DO NOTHING`;
@@ -151,7 +151,7 @@ export const subagentCaptureTriggers = [
   ...["INSERT", "UPDATE OF status"].map(
     (operation, index) =>
       `CREATE TRIGGER failure_subagent_item_${index} AFTER ${operation} ON ${turnTable}
-      WHEN NEW.type='subagent' AND NEW.status IN ('completed','cancelled','interrupted')
+      WHEN NEW.type='subagent' AND NEW.status IN ${settledStatuses}
       BEGIN ${captureSubagents(
         `failure_runtime ctx JOIN ${subagentTable} s ON s.subagent_id=CASE WHEN json_valid(NEW.payload_json)
           THEN json_extract(NEW.payload_json,'$.subagentId') END AND s.thread_id=NEW.thread_id`,

@@ -188,12 +188,13 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
   for (const attempt of commands) attempts.add(attempt);
 
   // A delegate's node id lives in the payload. Its turn item has a separate id and may already be in the sample.
-  // A delegate without a failed turn item still owes its own receipt, so it stays in the denominator,
+  // A delegate without a turn item still owes its own receipt, so it stays in the denominator,
   // and unresolved delegates take the sample first so newer recorded ones cannot push them out.
+  // A failed item that later ended otherwise keeps standing for the failure it recorded.
   for (const child of db
     .prepare(`SELECT own,attempt FROM (SELECT ${subagentAttemptSql("a")} AS own,(
       SELECT ${turnAttemptSql} FROM orchestration_v2_projection_turn_items i
-      WHERE i.status='failed' AND ${delegateTurnSql("a")} ORDER BY i.rowid DESC LIMIT 1
+      WHERE ${delegateTurnSql("a")} ORDER BY i.status='failed' DESC,i.rowid DESC LIMIT 1
     ) AS attempt,completed_at FROM orchestration_v2_projection_subagents a
     WHERE status='failed' AND completed_at BETWEEN ? AND ?
       AND CASE WHEN origin='app_owned' AND child_thread_id IS NULL AND json_valid(payload_json)

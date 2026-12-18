@@ -424,7 +424,8 @@ function nativeSubagent(db: NodeSqlite.DatabaseSync) {
       (subagent_id,thread_id,run_id,origin,child_thread_id,status,provider,provider_instance_id,started_at,completed_at,updated_at)
     VALUES(?,?,NULL,'provider_native',?,?,'claudeAgent','claudeAgent',?,?,?)
     ON CONFLICT(subagent_id) DO UPDATE SET status=excluded.status,started_at=excluded.started_at,
-      completed_at=excluded.completed_at,updated_at=excluded.updated_at`);
+      completed_at=CASE WHEN status='failed' AND excluded.status='failed' AND completed_at IS NOT NULL
+        THEN completed_at ELSE excluded.completed_at END,updated_at=excluded.updated_at`);
   return (
     id: string,
     thread: string,
@@ -583,12 +584,51 @@ it("records the subagent's receipt when its turn item ends without failing", asy
   expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
 });
 
-it("adds no subagent receipt when a turn item that recorded the failure later ends without failing", () => {
-  using db = openLedger();
+it("adds no subagent receipt when a turn item that recorded the failure later ends without failing", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
   failedTurn(db, "turn-item:first", "thread:parent", member);
   nativeSubagent(db)(member, "thread:parent", "failed");
   db.exec("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
   expect(delegateReceipts(db)).toEqual([{ attempt_id: "turn:turn-item:first", subagent: null }]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("keeps one receipt when a member without a turn item re-sends its failure with a later time", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const write = nativeSubagent(db);
+  write(member, "thread:subagent:workflow", "running");
+  write(member, "thread:subagent:workflow", "failed");
+  write(member, "thread:subagent:workflow", "failed", "2026-12-02T10:04:00.000Z");
+  expect(delegateReceipts(db)).toEqual([{ attempt_id: memberAttempt, subagent: member }]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("keeps one receipt when the failure is re-sent with a later time before its turn item arrives failed", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const write = nativeSubagent(db);
+  write(member, "thread:parent", "failed");
+  write(member, "thread:parent", "failed", "2026-12-02T10:04:00.000Z");
+  failedTurn(db, "turn-item:late", "thread:parent", member);
+  expect(delegateReceipts(db)).toEqual([{ attempt_id: memberAttempt, subagent: member }]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("keeps one receipt when the failure is re-sent with a later time after its turn item ended", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  db.prepare(
+    "INSERT INTO orchestration_v2_projection_turn_items VALUES('turn-item:open','thread:parent','run',?,'running','subagent',?)",
+  ).run(at, JSON.stringify({ subagentId: member }));
+  const write = nativeSubagent(db);
+  write(member, "thread:parent", "failed");
+  db.exec("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
+  write(member, "thread:parent", "failed", "2026-12-02T10:04:00.000Z");
+  db.exec("UPDATE orchestration_v2_projection_turn_items SET status='interrupted'");
+  expect(delegateReceipts(db)).toEqual([{ attempt_id: memberAttempt, subagent: member }]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
 });
 
 it("records every workflow member when a usage limit aborts the coordinator's turn", async () => {

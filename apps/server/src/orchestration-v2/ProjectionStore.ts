@@ -3853,7 +3853,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 origin = excluded.origin,
                 status = excluded.status,
                 started_at = excluded.started_at,
-                completed_at = excluded.completed_at,
+                -- The failure ledger keys a subagent's receipt on the failure time, so a re-emit of the same failure keeps it.
+                completed_at = CASE
+                  WHEN orchestration_v2_projection_subagents.status = 'failed'
+                    AND excluded.status = 'failed'
+                    AND orchestration_v2_projection_subagents.completed_at IS NOT NULL
+                  THEN orchestration_v2_projection_subagents.completed_at
+                  ELSE excluded.completed_at
+                END,
                 updated_at = excluded.updated_at,
                 completion_delivery_state = COALESCE(
                   excluded.completion_delivery_state,
