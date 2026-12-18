@@ -12,8 +12,8 @@ type SettleGateReceipt = Pick<OrchestratorMcpCommandReceipt, "command" | "status
 export interface SettleGateInput {
   /**
    * A plan, review or other passive thread has no code outcome, so it needs no receipts; nor does
-   * a chat in a scratch folder outside any repository whose commands neither ran in a checkout nor
-   * wrote with git, or one whose worktree still holds exactly the files it started with.
+   * a chat in a scratch folder that is no repository and holds no checkout, whose commands neither
+   * ran in a checkout nor wrote with git, or one whose worktree still holds the files it started with.
    */
   readonly codeOutcome: boolean;
   readonly unmergedWork: SettleGateUnmergedWork;

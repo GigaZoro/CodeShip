@@ -1740,7 +1740,20 @@ type SettleFolder =
   | "repo with a changed tracked file"
   | "repo Git cannot read"
   | "task folder"
+  | "scratch holding a clone"
+  | "scratch holding a worktree three levels down"
+  | "scratch with more entries than the gate reads"
   | "missing";
+
+const commitReadme = (folder: string) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* git(folder, ["init"]);
+    yield* fileSystem.writeFileString(path.join(folder, "README.md"), "# app\n");
+    yield* git(folder, ["add", "README.md"]);
+    yield* git(folder, ["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-m", "readme"]);
+  });
 
 /** A real folder in `state`, as the thread's worktree; no start snapshot exists for any of them. */
 const settleFolder = (state: SettleFolder) =>
@@ -1751,12 +1764,22 @@ const settleFolder = (state: SettleFolder) =>
     if (state === "missing") return path.join(root, "removed");
     if (state === "scratch with notes")
       yield* fileSystem.writeFileString(path.join(root, "notes.md"), "Nothing to do.\n");
-    if (state.includes("repo")) {
-      yield* git(root, ["init"]);
-      yield* fileSystem.writeFileString(path.join(root, "README.md"), "# app\n");
-      yield* git(root, ["add", "README.md"]);
-      yield* git(root, ["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-m", "readme"]);
+    if (state.includes("repo")) yield* commitReadme(root);
+    if (state === "scratch holding a clone") {
+      yield* fileSystem.makeDirectory(path.join(root, "app"));
+      yield* commitReadme(path.join(root, "app"));
     }
+    if (state === "scratch holding a worktree three levels down") {
+      const worktree = path.join(root, "review", "pr", "app");
+      yield* fileSystem.makeDirectory(worktree, { recursive: true });
+      yield* fileSystem.writeFileString(path.join(worktree, ".git"), "gitdir: /src/app/.git\n");
+    }
+    if (state === "scratch with more entries than the gate reads")
+      yield* Effect.forEach(
+        Array.from({ length: 600 }, (_, index) => path.join(root, `note-${index}.md`)),
+        (note) => fileSystem.writeFileString(note, ""),
+        { concurrency: 16, discard: true },
+      );
     if (state === "repo with a changed tracked file")
       yield* fileSystem.writeFileString(path.join(root, "README.md"), "# app, changed\n");
     if (state === "repo Git cannot read")
@@ -1852,6 +1875,30 @@ it.effect.each([
     "task folder",
     helperReceipts,
     false,
+  ],
+  [
+    "refuses a scratch folder holding a clone, with no check",
+    "scratch holding a clone",
+    helperReceipts,
+    false,
+  ],
+  [
+    "refuses a scratch folder holding a worktree three levels down, with no check",
+    "scratch holding a worktree three levels down",
+    helperReceipts,
+    false,
+  ],
+  [
+    "refuses a scratch folder with more entries than the gate reads, with no check",
+    "scratch with more entries than the gate reads",
+    helperReceipts,
+    false,
+  ],
+  [
+    "settles a scratch folder holding a clone after a passing check",
+    "scratch holding a clone",
+    [{ command: "vp run check:changed", exitCode: 0 }],
+    true,
   ],
   ["refuses a folder that is gone, with no check", "missing", helperReceipts, false],
 ] as const)("settle gate in a real folder: %s", ([, state, receipts, allowed]) =>

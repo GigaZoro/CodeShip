@@ -23,6 +23,7 @@ import {
 } from "@t3tools/contracts/repoCap";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
@@ -297,11 +298,13 @@ const isScratchWithoutRepositoryWork = Effect.fn("mcp.isScratchWithoutRepository
   const projections = Option.getOrUndefined(
     yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
   );
+  const path = Option.getOrUndefined(yield* Effect.serviceOption(Path.Path));
   if (
     fileSystem === undefined ||
     checkpointStore === undefined ||
     workspaceFolders === undefined ||
-    projections === undefined
+    projections === undefined ||
+    path === undefined
   )
     return false;
   return yield* Effect.gen(function* () {
@@ -316,6 +319,12 @@ const isScratchWithoutRepositoryWork = Effect.fn("mcp.isScratchWithoutRepository
       worktreePath,
     });
     if (folders.some((checkout) => checkout.isGitRepository)) return false;
+    // A clone or worktree an agent made in scratch holds work no receipt shows.
+    const holdsCheckout = yield* WorkspaceFolders.containsCheckout(worktreePath).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (holdsCheckout) return false;
     const { commands } = yield* projections.getThreadGitWrites(thread.id);
     return !commands.some((command) => runsGitWrite(command.input));
   }).pipe(

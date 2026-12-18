@@ -315,6 +315,39 @@ export const discoverFolders = Effect.fn("WorkspaceFolders.discover")(function* 
   return inside.map((folder) => ({ path: folder.path, name: folder.name, discovered: true }));
 });
 
+// A clone sits a level or two below the folder that made it, and the walk must end: past this
+// many entries the folder counts as holding a checkout.
+const CONTAINED_CHECKOUT_DEPTH = 3;
+const CONTAINED_CHECKOUT_ENTRIES_MAX = 500;
+
+/**
+ * Whether a checkout, a folder with a `.git` folder or file, sits in the folder's first levels,
+ * or the folder holds more than the walk reads. One the walk cannot read fails.
+ */
+export const containsCheckout = Effect.fn("WorkspaceFolders.containsCheckout")(function* (
+  folder: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const { exists, childFolders } = yield* folderProbes;
+  yield* fileSystem.readDirectory(folder);
+  let level: ReadonlyArray<string> = [folder];
+  let read = 0;
+  for (let depth = 0; depth < CONTAINED_CHECKOUT_DEPTH && level.length > 0; depth += 1) {
+    // A file among them reads as an empty folder that holds no `.git`.
+    level = (yield* Effect.forEach(level, childFolders, {
+      concurrency: DETECTION_CONCURRENCY,
+    })).flat();
+    read += level.length;
+    if (read > CONTAINED_CHECKOUT_ENTRIES_MAX) return true;
+    const checkouts = yield* Effect.filter(level, (child) => exists(path.join(child, ".git")), {
+      concurrency: DETECTION_CONCURRENCY,
+    });
+    if (checkouts.length > 0) return true;
+  }
+  return false;
+});
+
 /**
  * The found repositories, then the folders someone added. Someone chose the added ones, so the
  * found ones give way when both do not fit.
