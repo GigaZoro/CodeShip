@@ -433,6 +433,7 @@ const runProbe = Effect.fn("runProbe")(function* (
         env,
         extendEnv: true,
         shell: resolved.shell,
+        forceKillAfter: "1 second",
       }),
     );
     // stderr is drained so a chatty tool cannot block on a full pipe.

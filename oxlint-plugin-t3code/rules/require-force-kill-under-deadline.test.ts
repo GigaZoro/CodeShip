@@ -83,12 +83,57 @@ describe("t3code/require-force-kill-under-deadline", () => {
   );
 
   rule.valid(
-    "ignores a timeout on what a spawned process gives back",
+    "ignores a timeout on the output a command gave back",
+    `
+      export const read = Effect.gen(function* () {
+        const output = yield* spawner.string(ChildProcess.make("ps", ["-ax"]));
+        return yield* parse(output).pipe(Effect.timeout("5 seconds"));
+      });
+    `,
+  );
+
+  rule.valid(
+    "allows options whose conditional spread sets forceKillAfter either way",
+    `
+      export const read = spawner
+        .string(
+          ChildProcess.make("ps", [], {
+            ...(slow ? { forceKillAfter: "5 seconds" } : { forceKillAfter: "1 second" }),
+          }),
+        )
+        .pipe(Effect.timeout("5 seconds"));
+    `,
+  );
+
+  rule.invalid(
+    "reports a process whose exit a timeout waits for",
     `
       export const serve = Effect.gen(function* () {
         const server = yield* spawner.spawn(ChildProcess.make("t3", ["serve"]));
         yield* server.exitCode.pipe(Effect.timeout("10 seconds"), Effect.ignore);
       });
+    `,
+  );
+
+  rule.invalid(
+    "reports a timeout in one branch of a pipe step",
+    `
+      export const probe = (timeoutMs: number | null) =>
+        spawner
+          .string(ChildProcess.make("npm", ["outdated"], { shell: true }))
+          .pipe(Effect.scoped, (scoped) =>
+            timeoutMs === null ? scoped : scoped.pipe(Effect.timeoutOption(timeoutMs)),
+          );
+    `,
+  );
+
+  rule.invalid(
+    "reads options spread from conditional object literals",
+    `
+      export const run = (cwd?: string) =>
+        spawner
+          .string(ChildProcess.make("npm", ["view"], { ...(cwd ? { cwd } : {}), shell: true }))
+          .pipe(Effect.timeout("30 seconds"));
     `,
   );
 
