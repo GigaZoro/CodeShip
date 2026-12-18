@@ -301,12 +301,31 @@ const SHELL_VALUE_OPTION = /^(?:[-+][a-z]*o[a-z]*|--rcfile|--init-file)$/i;
 const POWERSHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
 const WINDOWS_CMD = /^cmd(?:\.exe)?$/i;
 const GIT = /^git(?:\.exe)?$/i;
-// `"$GIT" push`: a variable in the command position may hold git.
-const EXPANDED_COMMAND = /^\$(?:\w+|\{\w+\})$/;
 const basename = (word: string) => word.split(/[/\\]/).at(-1) ?? "";
 
 // A script nests in a shell this many times before the check counts it as a write.
 const SHELL_SCRIPT_DEPTH_MAX = 3;
+// Quotes and `${…}` nest in each other this many times before the check counts it as a write.
+const QUOTE_NESTING_MAX = 32;
+// What a word holds in place of an expansion, whose value the check cannot know.
+const EXPANSION = "\0";
+const REDIRECTION_OPERATOR = /&>>?|>>|>&|>\||<&|<>|<<<|[<>]/y;
+// The operators whose target is a file the step writes.
+const OUTPUT_REDIRECTION = new Set([">", ">>", ">|", "&>", "&>>"]);
+// Interpreters of another language, which read heredoc text as their own code.
+const OTHER_LANGUAGE = /^(?:node|deno|bun|python[\d.]*|ruby|perl|php)(?:\.exe)?$/i;
+const FILE_EXTENSION = /[^/\\.]\.\w+$/;
+const SHELL_SCRIPT_FILE = /\.(?:sh|bash|zsh|ksh|ps1|cmd|bat)$/i;
+const PRINTS_OPERANDS = new Set(["echo", "printf"]);
+// What a `$` expands without braces: a digit, a name or a special parameter.
+const PARAMETER = /\d|\w+|[@*#?$!-]/y;
+// A word after these still starts a command; `time` times the pipeline after it.
+const COMMAND_KEYWORDS = new Set([...SHELL_KEYWORDS, "time", "function"]);
+// In a backtick a `\` quotes `$`, a backtick or `\`, and `"` too inside double quotes.
+const BACKTICK_ESCAPE = /\\([$`\\])/g;
+const QUOTED_BACKTICK_ESCAPE = /\\([$`\\"])/g;
+// What follows a heredoc's `<<`: a `-` that strips leading tabs, then its delimiter word.
+const HEREDOC_WORD = new RegExp(String.raw`(-?)[ \t]*(${SHELL_WORD})`, "y");
 
 /** The script a step hands a shell or `eval`, or undefined when it hands none. */
 function scriptOf(executable: string, args: ReadonlyArray<string>): string | undefined {
@@ -333,7 +352,27 @@ function scriptOf(executable: string, args: ReadonlyArray<string>): string | und
   return runsScript ? args[index] : undefined;
 }
 
-function isGitWriteStep(words: ReadonlyArray<string>, depth: number): boolean {
+const handsScript = (name: string) =>
+  name === "eval" || POSIX_SHELL.test(name) || POWERSHELL.test(name) || WINDOWS_CMD.test(name);
+
+/** The word git reads as its subcommand when its own options start at `index`. */
+function gitSubcommand(words: ReadonlyArray<string>, index: number): string {
+  let at = index;
+  for (let word = words[at]; word?.startsWith("-"); word = words[at]) {
+    at += GIT_VALUE_OPTIONS.has(word) ? 2 : 1;
+  }
+  return words[at] ?? "";
+}
+
+// What a command's steps showed: git given an expansion for its subcommand, and a history-write
+// word, which together may make a write (`g() { git "$@"; }; g push`).
+interface GitClues {
+  expandedSubcommand: boolean;
+  writeWord: boolean;
+}
+
+/** Where the command a step runs starts, after keywords, assignments and command prefixes. */
+function commandIndex(words: ReadonlyArray<string>): number {
   let index = 0;
   for (let word = words[index]; word !== undefined; word = words[index]) {
     if (SHELL_KEYWORDS.has(word) || /^\w+=/.test(word)) {
@@ -351,189 +390,318 @@ function isGitWriteStep(words: ReadonlyArray<string>, depth: number): boolean {
     // timeout's first operand is how long it waits, not the command it runs.
     if (prefix === "timeout") index += 1;
   }
-  const executable = basename(words[index] ?? "");
-  const script = scriptOf(executable, words.slice(index + 1));
-  if (script !== undefined) return depth >= SHELL_SCRIPT_DEPTH_MAX || gitWriteIn(script, depth + 1);
-  if (!GIT.test(executable) && !EXPANDED_COMMAND.test(executable)) return false;
-  index += 1;
-  for (let option = words[index]; option?.startsWith("-"); option = words[index])
-    index += GIT_VALUE_OPTIONS.has(option) ? 2 : 1;
-  return GIT_HISTORY_WRITE.has(words[index] ?? "");
+  return index;
 }
 
-function gitWriteIn(command: string, depth: number): boolean {
-  const scripts = nestedScripts(command);
+/**
+ * Whether text a step reads on stdin may run as a shell script: not when another language's
+ * interpreter reads it, nor when the step writes it only to files that are not shell scripts.
+ */
+function mayRunAsScript(words: ReadonlyArray<string>, outputs: ReadonlyArray<string>): boolean {
+  if (OTHER_LANGUAGE.test(basename(words[commandIndex(words)] ?? ""))) return false;
   return (
-    scripts === undefined ||
-    someShellStep(scripts.outer, (tokens) => isGitWriteStep(tokens.map(unquoteWord), depth)) ||
-    scripts.bodies.some((body) => depth >= SHELL_SCRIPT_DEPTH_MAX || gitWriteIn(body, depth + 1))
+    outputs.length === 0 ||
+    outputs.some((file) => !FILE_EXTENSION.test(file) || SHELL_SCRIPT_FILE.test(file))
   );
 }
 
-const CASE_KEYWORD = /(?:case|esac)(?![^\s;&|()])/y;
-const ESAC_WORD = /(?<![^\s;&|()])esac(?![^\s;&|()])/g;
-// A word after these still starts a command; `time` times the pipeline after it.
-const COMMAND_KEYWORDS = new Set([...SHELL_KEYWORDS, "time"]);
-// In a backtick a `\` quotes `$`, a backtick or `\`, and `"` too inside double quotes.
-const BACKTICK_ESCAPE = /\\([$`\\])/g;
-const QUOTED_BACKTICK_ESCAPE = /\\([$`\\"])/g;
-// What follows a heredoc's `<<`: a `-` that strips leading tabs, then its delimiter word.
-const HEREDOC_WORD = new RegExp(String.raw`(-?)[ \t]*(${SHELL_WORD})`, "y");
+function isGitWriteStep(words: ReadonlyArray<string>, depth: number, clues: GitClues): boolean {
+  clues.writeWord ||= words.some((word) => GIT_HISTORY_WRITE.has(word.replace(/^\w+=/, "")));
+  const index = commandIndex(words);
+  // `"$GIT" push`, `$SHELL -c '…'`: an expansion that names the command may name either.
+  if (basename(words[index] ?? "").includes(EXPANSION)) {
+    if (GIT_HISTORY_WRITE.has(gitSubcommand(words, index + 1))) return true;
+    const script = scriptOf("sh", words.slice(index + 1));
+    if (script !== undefined && readsGitWrite(script, depth + 1, "script", clues)) return true;
+  }
+  if (PRINTS_OPERANDS.has(basename(words[index] ?? ""))) return false;
+  // Another command may run git after its own options and operands (`setsid`, `flock f`, `-exec`).
+  for (const [at, word] of words.entries()) {
+    const name = basename(word);
+    if (GIT.test(name)) {
+      const subcommand = gitSubcommand(words, at + 1);
+      if (GIT_HISTORY_WRITE.has(subcommand)) return true;
+      clues.expandedSubcommand ||= subcommand.includes(EXPANSION);
+    } else if (handsScript(name)) {
+      // The words after a shell are its script and that script's arguments.
+      const script = scriptOf(name, words.slice(at + 1));
+      return script !== undefined && readsGitWrite(script, depth + 1, "script", clues);
+    }
+  }
+  return false;
+}
 
 interface Heredoc {
   readonly delimiter: string;
   readonly stripTabs: boolean;
   // An unquoted delimiter leaves the text's substitutions to run, as in double quotes.
   readonly expands: boolean;
+  // Whether its text may run as a shell script, known once its step ends.
+  script: boolean;
 }
 
-/**
- * The command with each substitution cut to `$_` and each heredoc's text cut out, so their quotes
- * cannot pair with quotes around them, and the bodies of those, which run or may feed a shell;
- * undefined when substitutions nest deeper than the check reads. Comments and single quotes run
- * nothing.
- */
-function nestedScripts(command: string): { outer: string; bodies: Array<string> } | undefined {
-  const bodies: Array<string> = [];
-  let outer = "";
-  let outerFrom = 0;
-  let lastEsac: number | undefined;
-  let tooDeep = false;
+type Reading = "script" | "expansions";
 
-  // Heredoc text leaves the outer command before its substitutions are read, so they cut nothing.
-  const cut = (from: number, to: number, into: string) => {
-    if (from < outerFrom) return;
-    outer += command.slice(outerFrom, from) + into;
-    outerFrom = to;
+/**
+ * Whether a shell reading `text` `depth` scripts deep runs a git write, reading it as a script or,
+ * as heredoc text with an unquoted delimiter, for its substitutions only. One forward pass reads
+ * quotes, expansions, comments, `case` and heredocs as bash does, so no two readings disagree.
+ */
+function readsGitWrite(text: string, depth: number, reading: Reading, clues: GitClues): boolean {
+  if (depth > SHELL_SCRIPT_DEPTH_MAX) return true;
+  let found = false;
+  let quoteNesting = 0;
+  // Heredocs a line opened; their text starts after its newline, even inside a substitution.
+  const heredocs: Array<Heredoc> = [];
+
+  const readNested = (body: string, bodyDepth: number, bodyReading: Reading) => {
+    found ||= readsGitWrite(body, bodyDepth, bodyReading, clues);
   };
 
   // A backtick substitution from its backtick at `open`; returns its closing backtick.
-  const backtick = (open: number, nesting: number, escape: RegExp): number => {
+  const backtick = (open: number, scriptDepth: number, escape: RegExp): number => {
     let end = open + 1;
-    while (end < command.length && command[end] !== "`") end += command[end] === "\\" ? 2 : 1;
-    end = Math.min(end, command.length);
-    if (nesting === 0) {
-      bodies.push(command.slice(open + 1, end).replace(escape, "$1"));
-      cut(open, end + 1, "$_");
-    }
+    while (end < text.length && text[end] !== "`") end += text[end] === "\\" ? 2 : 1;
+    end = Math.min(end, text.length);
+    readNested(text.slice(open + 1, end).replace(escape, "$1"), scriptDepth + 1, "script");
     return end;
   };
 
-  // A `$(…)` substitution from its `$` at `open`; returns its closing `)`.
-  const substitution = (open: number, nesting: number): number => {
-    if (nesting >= SHELL_SCRIPT_DEPTH_MAX) {
-      tooDeep = true;
-      return command.length;
-    }
-    const end = textEnd(open + 2, nesting + 1);
-    if (nesting === 0) {
-      bodies.push(command.slice(open + 2, end));
-      cut(open, end + 1, "$_");
-    }
-    return end;
+  // Where the expansion whose `$` is at `dollar` ends, or undefined when that `$` is a character.
+  const expansionEnd = (dollar: number, scriptDepth: number, quoted: boolean) => {
+    const next = text[dollar + 1];
+    if (next === "(") return commands(dollar + 2, scriptDepth + 1, true);
+    if (next === "{") return braced(dollar + 2, scriptDepth, quoted);
+    PARAMETER.lastIndex = dollar + 1;
+    const name = PARAMETER.exec(text)?.[0];
+    return name === undefined ? undefined : dollar + name.length;
   };
 
-  // The text of the heredocs a line opened, after its newline at `newline`; returns the newline
-  // after their last delimiter line, or the end.
-  const heredocText = (newline: number, nesting: number, heredocs: ReadonlyArray<Heredoc>) => {
-    const texts: Array<{ start: number; end: number; expands: boolean }> = [];
-    let next = newline + 1;
-    for (const heredoc of heredocs) {
-      const body = heredocBody(command, next, heredoc);
-      texts.push({ start: next, end: body.end, expands: heredoc.expands });
-      next = body.next;
-    }
-    const end = Math.min(next - 1, command.length);
-    if (nesting > 0) return end;
-    cut(newline + 1, end, "");
-    for (const text of texts) {
-      bodies.push(command.slice(text.start, text.end));
-      if (text.expands) expansionsEnd(text.start, text.end, 0);
-    }
-    return end;
-  };
-
-  // Where text from `start` ends: at the `)` that closes its `$(` when `nesting` > 0, else at the
-  // end. A `)` at the depth where a `case` opened ends a pattern while an `esac` may follow. An
-  // unclosed `'` is one character, as `SHELL_TOKEN` reads it.
-  const textEnd = (start: number, nesting: number): number => {
-    let open = 0;
-    const caseOpens: Array<number> = [];
-    let patternEnd = -1;
-    let afterSubstitution = -1;
-    const heredocs: Array<Heredoc> = [];
-    for (let index = start; index < command.length; index += 1) {
-      const char = command[index];
-      const next = command[index + 1];
-      if (char === "\\") index += 1;
-      else if (char === "'") index = Math.max(index, command.indexOf("'", index + 1));
-      else if (char === '"') index = expansionsEnd(index + 1, command.length, nesting, '"');
-      else if (char === "`") index = backtick(index, nesting, BACKTICK_ESCAPE);
-      else if (char === "$" && next === "$") index += 1;
-      else if (char === "$" && next === "'") index = ansiQuotedEnd(command, index + 2);
-      else if (char === "$" && next === "(") {
-        index = substitution(index, nesting);
-        afterSubstitution = index + 1;
-      } else if (
-        char === "#" &&
-        index !== afterSubstitution &&
-        /^$|[\s;&|()<>]/.test(command[index - 1] ?? "")
-      ) {
-        const lineEnd = command.indexOf("\n", index);
-        if (lineEnd === -1) break;
-        index = lineEnd - 1;
-      } else if (char === "<" && next === "<") {
-        index = heredocAt(command, index + 2, heredocs) - 1;
-      } else if (char === "\n" && heredocs.length > 0) {
-        index = heredocText(index, nesting, heredocs.splice(0)) - 1;
-      } else if (nesting === 0) continue;
-      else if (char === "(") open += 1;
-      else if (char === ")") {
-        if (caseOpens.at(-1) === open && index < (lastEsac ??= lastEsacIn(command)))
-          patternEnd = index;
-        else if (open === 0) return index;
-        else open -= 1;
-      } else if ((char === "c" || char === "e") && /^$|[\s;&|()]/.test(command[index - 1] ?? "")) {
-        CASE_KEYWORD.lastIndex = index;
-        const word = CASE_KEYWORD.exec(command)?.[0];
-        if (word === undefined || !startsCommand(command, start, index, patternEnd)) continue;
-        if (word === "case") caseOpens.push(open);
-        else caseOpens.pop();
-        index += word.length - 1;
+  // Double-quoted text from `start` to its closing `"`, or heredoc text to the end when `closes`
+  // is false; returns where it ends and its value.
+  const quotedText = (start: number, scriptDepth: number, closes: boolean): [number, string] => {
+    let value = "";
+    let index = start;
+    quoteNesting += 1;
+    if (quoteNesting > QUOTE_NESTING_MAX) found = true;
+    for (; index < text.length && !found; index += 1) {
+      const char = text.charAt(index);
+      if (char === "\\") {
+        const escaped = text.charAt(index + 1);
+        index += 1;
+        if (escaped !== "\n") value += /[$`"\\]/.test(escaped) ? escaped : char + escaped;
+      } else if (char === '"' && closes) {
+        break;
+      } else if (char === "`") {
+        index = backtick(index, scriptDepth, QUOTED_BACKTICK_ESCAPE);
+        value += EXPANSION;
+      } else {
+        const end = char === "$" ? expansionEnd(index, scriptDepth, true) : undefined;
+        value += end === undefined ? char : EXPANSION;
+        index = end ?? index;
       }
     }
-    return command.length;
+    quoteNesting -= 1;
+    return [index, value];
   };
 
-  // Where text from `start` that runs only its substitutions ends: at `closer`, as a `"` closes
-  // double-quoted text, or at `end`, as heredoc text ends.
-  const expansionsEnd = (start: number, end: number, nesting: number, closer?: string): number => {
-    for (let index = start; index < end; index += 1) {
-      const char = command[index];
+  // A `${…}` expansion from after its `{`; returns its closing `}`. Quotes, `$'…'` included, group
+  // inside it even within double quotes (bash's default `extquote`).
+  const braced = (start: number, scriptDepth: number, quoted: boolean): number => {
+    let index = start;
+    quoteNesting += 1;
+    if (quoteNesting > QUOTE_NESTING_MAX) found = true;
+    for (; index < text.length && !found; index += 1) {
+      const char = text[index];
       if (char === "\\") index += 1;
-      else if (char === closer) return index;
-      else if (char === "`") index = backtick(index, nesting, QUOTED_BACKTICK_ESCAPE);
-      else if (char === "$" && command[index + 1] === "(") index = substitution(index, nesting);
+      else if (char === "}") break;
+      else if (char === "'") index = Math.max(index, text.indexOf("'", index + 1));
+      else if (char === '"') [index] = quotedText(index + 1, scriptDepth, true);
+      else if (char === "`") {
+        index = backtick(index, scriptDepth, quoted ? QUOTED_BACKTICK_ESCAPE : BACKTICK_ESCAPE);
+      } else if (char === "$" && text[index + 1] === "'") {
+        index = Math.max(index + 1, ansiQuotedEnd(text, index + 2));
+      } else if (char === "$") index = expansionEnd(index, scriptDepth, quoted) ?? index;
     }
-    return end;
+    quoteNesting -= 1;
+    return index;
   };
 
-  textEnd(0, 0);
-  return tooDeep ? undefined : { outer: outer + command.slice(outerFrom), bodies };
-}
+  // Reads the text of the heredocs a line opened, after its newline at `newline`; returns the
+  // newline that ends their last delimiter line, or the end.
+  const heredocTexts = (newline: number, scriptDepth: number): number => {
+    let next = newline + 1;
+    for (const heredoc of heredocs.splice(0)) {
+      const body = heredocBody(text, next, heredoc);
+      const content = text.slice(next, body.end);
+      // A shell may be fed the text and run it.
+      if (heredoc.script) readNested(content, scriptDepth + 1, "script");
+      if (heredoc.expands) readNested(content, scriptDepth, "expansions");
+      next = body.next;
+    }
+    return Math.min(next - 1, text.length);
+  };
 
-/** Whether the word at `index` starts a command, after a separator, a pattern or a keyword. */
-function startsCommand(command: string, start: number, index: number, patternEnd: number) {
-  for (let wordStart = index; ;) {
-    let at = wordStart - 1;
-    while (at >= start && (command[at] === " " || command[at] === "\t")) at -= 1;
-    if (at < start) return true;
-    if (command[at] === ")") return at === patternEnd;
-    if (/[;&|(\n]/.test(command[at] ?? "")) return true;
-    wordStart = at;
-    while (wordStart > start && !/[\s;&|()]/.test(command[wordStart - 1] ?? "")) wordStart -= 1;
-    if (!COMMAND_KEYWORDS.has(command.slice(wordStart, at + 1))) return false;
-  }
+  // Commands from `start`, to the end or, with `closer`, to the `)` that closes them, returned.
+  const commands = (start: number, scriptDepth: number, closer: boolean): number => {
+    if (scriptDepth > SHELL_SCRIPT_DEPTH_MAX) {
+      found = true;
+      return text.length;
+    }
+    let words: Array<string> = [];
+    let word: string | undefined;
+    let plain = true;
+    let commandPosition = true;
+    let previous: string | undefined;
+    // What the word after a redirection operator is: a file it writes, another target, or a
+    // here-string's text.
+    let redirected: "output" | "target" | "text" | undefined;
+    let outputs: Array<string> = [];
+    let stepHeredocs: Array<Heredoc> = [];
+    let hereStrings: Array<string> = [];
+    let parens = 0;
+    const cases: Array<"subject" | "in" | "pattern" | "body"> = [];
+
+    const append = (part: string, literal = false) => {
+      word = (word ?? "") + part;
+      plain &&= literal;
+    };
+    const endWord = () => {
+      if (word === undefined) return;
+      const value = word;
+      const keyword = plain ? value : "";
+      const operand = redirected;
+      word = undefined;
+      plain = true;
+      redirected = undefined;
+      if (operand === "output") outputs.push(value);
+      else if (operand === "text") hereStrings.push(value);
+      if (operand !== undefined) return;
+      const state = cases.at(-1);
+      if (state === "subject") cases[cases.length - 1] = "in";
+      else if (state === "in") cases[cases.length - 1] = "pattern";
+      else if (state === "pattern" || (state === "body" && commandPosition && keyword === "esac")) {
+        if (keyword !== "esac") return;
+        cases.pop();
+        commandPosition = false;
+      } else if (commandPosition && keyword === "case") cases.push("subject");
+      else {
+        words.push(value);
+        const keepsPosition =
+          COMMAND_KEYWORDS.has(keyword) ||
+          previous === "function" ||
+          (previous === "time" && keyword === "-p");
+        previous = commandPosition ? keyword : undefined;
+        commandPosition &&= keepsPosition;
+      }
+    };
+    const endStep = () => {
+      endWord();
+      const script = mayRunAsScript(words, outputs);
+      for (const heredoc of stepHeredocs) heredoc.script = script;
+      if (script) for (const text of hereStrings) readNested(text, scriptDepth + 1, "script");
+      if (words.length > 0 && isGitWriteStep(words, scriptDepth, clues)) found = true;
+      words = [];
+      outputs = [];
+      stepHeredocs = [];
+      hereStrings = [];
+      commandPosition = true;
+      previous = undefined;
+      redirected = undefined;
+    };
+
+    for (let index = start; index < text.length && !found; index += 1) {
+      const char = text.charAt(index);
+      const next = text.charAt(index + 1);
+      if (char === "\\") {
+        // A `\` before a line break joins the lines.
+        if (next === "\n") index += 1;
+        else if (next === "\r" && text[index + 2] === "\n") index += 2;
+        else {
+          append(next || char);
+          index += 1;
+        }
+      } else if (char === " " || char === "\t" || char === "\r") {
+        endWord();
+      } else if (char === "\n") {
+        endStep();
+        if (heredocs.length > 0) index = heredocTexts(index, scriptDepth);
+      } else if (char === "#" && word === undefined) {
+        const lineEnd = text.indexOf("\n", index);
+        index = (lineEnd === -1 ? text.length : lineEnd) - 1;
+      } else if (char === "'") {
+        // An unclosed quote reads as a character, so the text after it is still read.
+        const close = text.indexOf("'", index + 1);
+        append(close === -1 ? char : text.slice(index + 1, close));
+        index = Math.max(index, close);
+      } else if (char === '"' || (char === "$" && next === '"')) {
+        const [end, value] = quotedText(index + (char === "$" ? 2 : 1), scriptDepth, true);
+        append(value);
+        index = end;
+      } else if (char === "$" && next === "'" && ansiQuotedEnd(text, index + 2) > index + 1) {
+        const end = ansiQuotedEnd(text, index + 2);
+        const content = text.slice(index + 2, end);
+        // An escape other than a quote's may spell any character.
+        append(/\\[^'"\\]/.test(content) ? EXPANSION : content.replace(/\\([\s\S])/g, "$1"));
+        index = end;
+      } else if (char === "$") {
+        const end = expansionEnd(index, scriptDepth, false);
+        append(end === undefined ? char : EXPANSION, end === undefined);
+        index = end ?? index;
+      } else if (char === "`") {
+        index = backtick(index, scriptDepth, BACKTICK_ESCAPE);
+        append(EXPANSION);
+      } else if ((char === "<" || char === ">") && next === "(") {
+        index = commands(index + 2, scriptDepth + 1, true);
+        append(EXPANSION);
+      } else if (char === "<" || char === ">" || (char === "&" && next === ">")) {
+        // A number or `{name}` right before the operator names the file descriptor it redirects.
+        if (plain && /^(?:\d+|\{\w+\})$/.test(word ?? "")) word = undefined;
+        endWord();
+        commandPosition = false;
+        if (char === "<" && next === "<" && text[index + 2] !== "<") {
+          const opened = heredocs.length;
+          index = heredocAt(text, index + 2, heredocs) - 1;
+          stepHeredocs.push(...heredocs.slice(opened));
+        } else {
+          REDIRECTION_OPERATOR.lastIndex = index;
+          const operator = REDIRECTION_OPERATOR.exec(text)?.[0] ?? char;
+          redirected =
+            operator === "<<<" ? "text" : OUTPUT_REDIRECTION.has(operator) ? "output" : "target";
+          index += operator.length - 1;
+        }
+      } else if (char === ";") {
+        endStep();
+        // `;;`, `;&` and `;;&` end a `case` branch.
+        if (next === ";" || next === "&") {
+          if (cases.at(-1) === "body") cases[cases.length - 1] = "pattern";
+          index += next === ";" && text[index + 2] === "&" ? 2 : 1;
+        }
+      } else if ((char === "|" || char === "(") && cases.at(-1) === "pattern") {
+        // A `|` joins patterns, and a `(` may open them.
+        endWord();
+      } else if (char === "&" || char === "|") {
+        endStep();
+        if (next === char || (char === "|" && next === "&")) index += 1;
+      } else if (char === "(") {
+        endStep();
+        parens += 1;
+      } else if (char === ")") {
+        endStep();
+        if (cases.at(-1) === "pattern") cases[cases.length - 1] = "body";
+        else if (parens > 0) parens -= 1;
+        else if (closer) return index;
+      } else {
+        append(char, true);
+      }
+    }
+    endStep();
+    return text.length;
+  };
+
+  if (reading === "script") commands(0, depth, false);
+  else quotedText(0, depth, false);
+  return found;
 }
 
 /**
@@ -549,6 +717,7 @@ function heredocAt(command: string, start: number, heredocs: Array<Heredoc>): nu
     delimiter: unquoteWord(word),
     stripTabs: match[1] === "-",
     expands: !/['"\\]/.test(word),
+    script: true,
   });
   return start + match[0].length;
 }
@@ -567,12 +736,6 @@ function heredocBody(command: string, start: number, { delimiter, stripTabs }: H
   return { end: command.length, next: command.length + 1 };
 }
 
-function lastEsacIn(command: string): number {
-  let last = -1;
-  for (const match of command.matchAll(ESAC_WORD)) last = match.index;
-  return last;
-}
-
 /** Where `$'…'` text from `start` ends, at its closing `'`, or at its `'` when it is unclosed. */
 function ansiQuotedEnd(command: string, start: number): number {
   for (let index = start; index < command.length; index += 1) {
@@ -584,12 +747,15 @@ function ansiQuotedEnd(command: string, start: number): number {
 
 /**
  * Whether a step of the command runs git commit, cherry-pick, revert or push, also inside a script
- * it hands a shell, as Codex runs every command. Only the word git reads as its subcommand counts:
- * `git rev-parse HEAD > checked-commit.txt` writes nothing. A heredoc's text reads as a script of
- * its own, since a shell may run it.
+ * it hands a shell, as Codex runs every command. A git word counts anywhere in a step that echo or
+ * printf does not just print, and `git "$@"` when the command holds a write word. A heredoc's text
+ * reads as a script unless it feeds another language or only files that are not scripts.
  */
 export function runsGitWrite(command: string): boolean {
-  return gitWriteIn(command, 0);
+  const clues = { expandedSubcommand: false, writeWord: false };
+  return (
+    readsGitWrite(command, 0, "script", clues) || (clues.expandedSubcommand && clues.writeWord)
+  );
 }
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */
