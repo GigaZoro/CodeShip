@@ -1051,6 +1051,214 @@ it.live("releases a delivered commit made after setup when idle dependencies exp
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+const author = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"];
+
+// An origin with more branches than one task touches, as a shared repository has.
+const landingOrigin = (fixture: Effect.Success<ReturnType<typeof sealedCheckout>>) =>
+  Effect.gen(function* () {
+    const { path, root, project, git } = fixture;
+    const origin = path.join(root, "origin.git");
+    yield* git(root, "init", "--bare", "-b", "main", origin);
+    yield* git(project, "remote", "add", "origin", origin);
+    yield* git(project, "push", "origin", "main");
+    const base = yield* git(project, "rev-parse", "main");
+    const branches = Array.from(
+      { length: 300 },
+      (_, index) =>
+        `commit refs/heads/task-${index}\ncommitter Test <test@example.invalid> 1700000000 +0000\n` +
+        `data ${`task ${index}`.length}\ntask ${index}\nfrom ${base}\n\n`,
+    ).join("");
+    yield* (yield* GitVcsDriver.GitVcsDriver).execute({
+      operation: "test.worktreeRelease",
+      cwd: root,
+      args: ["--git-dir", origin, "fast-import", "--quiet"],
+      stdin: branches,
+    });
+    return origin;
+  });
+
+const commitFile = (
+  fixture: Effect.Success<ReturnType<typeof sealedCheckout>>,
+  cwd: string,
+  name: string,
+  subject: string,
+  ...options: string[]
+) =>
+  Effect.gen(function* () {
+    yield* fixture.fs.writeFileString(fixture.path.join(cwd, name), subject);
+    yield* fixture.git(cwd, "add", name);
+    yield* fixture.git(cwd, ...author, "commit", ...options, "-m", subject);
+  });
+
+const queuedIdleRelease = (fixture: Effect.Success<ReturnType<typeof sealedCheckout>>) =>
+  Effect.gen(function* () {
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(fixture.checkout);
+    yield* fixture.fs.remove(fixture.modules, { recursive: true });
+    return request;
+  });
+
+it.live("releases a checkout a landing amended, fetched and rebased onto a moved main", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { project, checkout, git } = fixture;
+    yield* landingOrigin(fixture);
+    yield* commitFile(fixture, checkout, "work.txt", "draft subject");
+    yield* git(checkout, ...author, "commit", "--amend", "-m", "landed subject");
+    yield* commitFile(fixture, project, "main.txt", "main moves");
+    yield* git(project, "push", "origin", "main");
+    yield* git(checkout, "fetch", "origin");
+    yield* git(checkout, ...author, "rebase", "origin/main");
+    yield* git(project, "merge", "--ff-only", "feature");
+    const request = yield* queuedIdleRelease(fixture);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("releases a checkout reset to the copy a remote landing put on main", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { project, checkout, git } = fixture;
+    yield* commitFile(fixture, checkout, "work.txt", "landed remotely");
+    yield* commitFile(fixture, project, "main.txt", "main moves");
+    yield* git(project, ...author, "cherry-pick", "feature");
+    yield* git(checkout, "reset", "--keep", "main");
+    const request = yield* queuedIdleRelease(fixture);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("releases a checkout that rebased onto its own landed commit and amended the next", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { project, checkout, git } = fixture;
+    yield* commitFile(fixture, checkout, "first.txt", "first change");
+    yield* commitFile(fixture, project, "main.txt", "main moves");
+    yield* git(project, ...author, "cherry-pick", "feature");
+    yield* commitFile(fixture, checkout, "second.txt", "second change");
+    yield* git(checkout, ...author, "rebase", "main");
+    yield* git(checkout, ...author, "commit", "--amend", "-m", "second change, reworded");
+    yield* git(project, "merge", "--ff-only", "feature");
+    const request = yield* queuedIdleRelease(fixture);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("releases a checkout that recommitted its work with a new message", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { project, checkout, git } = fixture;
+    yield* commitFile(fixture, checkout, "work.txt", "draft subject");
+    yield* git(checkout, "reset", "--soft", "HEAD~1");
+    yield* git(checkout, ...author, "commit", "-m", "landed subject");
+    yield* git(project, "merge", "--ff-only", "feature");
+    const request = yield* queuedIdleRelease(fixture);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("releases a checkout whose fetched branch landed as a copy and left the remote", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { project, checkout, git } = fixture;
+    yield* landingOrigin(fixture);
+    yield* commitFile(fixture, project, "other.txt", "other task");
+    yield* git(project, "push", "origin", "HEAD:refs/heads/other");
+    yield* git(project, "reset", "--hard", "HEAD~1");
+    yield* git(checkout, "fetch", "origin");
+    yield* commitFile(fixture, project, "main.txt", "main moves");
+    yield* git(project, ...author, "cherry-pick", "origin/other");
+    yield* git(project, "push", "origin", "--delete", "other");
+    const request = yield* queuedIdleRelease(fixture);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each([
+  "a reset dropped",
+  "a reset dropped after an amend",
+  "a reset dropped after a whitespace amend",
+  "a rebase dropped",
+  "amended after it landed",
+  "repeating its parent",
+] as const)("keeps a commit %s", (kind) =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { project, checkout, git } = fixture;
+    if (kind === "a reset dropped") {
+      yield* commitFile(fixture, checkout, "work.txt", "delivered work");
+      yield* commitFile(fixture, checkout, "draft.txt", "draft");
+      yield* git(checkout, "reset", "--hard", "HEAD~1");
+      yield* fixture.fs.remove(fixture.path.join(fixture.admin, "COMMIT_EDITMSG"));
+      yield* git(project, "merge", "--ff-only", "feature");
+    } else if (kind.startsWith("a reset dropped after")) {
+      yield* commitFile(fixture, checkout, "work.txt", "landed work");
+      const [name, text] = kind.endsWith("whitespace amend")
+        ? ["work.txt", "landed  work"]
+        : ["fix.txt", "fix"];
+      yield* fixture.fs.writeFileString(fixture.path.join(checkout, name), text);
+      yield* git(checkout, "add", name);
+      yield* git(checkout, ...author, "commit", "--amend", "--no-edit");
+      yield* git(checkout, "reset", "--hard", "HEAD@{1}");
+      yield* commitFile(fixture, project, "main.txt", "main moves");
+      yield* git(checkout, ...author, "rebase", "main");
+      yield* git(project, "merge", "--ff-only", "feature");
+    } else if (kind === "a rebase dropped") {
+      yield* commitFile(fixture, checkout, "draft.txt", "draft");
+      yield* commitFile(fixture, checkout, "work.txt", "delivered work");
+      yield* git(checkout, ...author, "rebase", "--onto", "main", "HEAD~1");
+      yield* git(project, "merge", "--ff-only", "feature");
+    } else if (kind === "amended after it landed") {
+      yield* commitFile(fixture, checkout, "work.txt", "landed work");
+      yield* git(project, "merge", "--ff-only", "feature");
+      yield* fixture.fs.writeFileString(fixture.path.join(checkout, "fix.txt"), "fix");
+      yield* git(checkout, "add", "fix.txt");
+      yield* git(checkout, ...author, "commit", "--amend", "--no-edit");
+      yield* git(checkout, "reset", "--keep", "main");
+    } else {
+      // Scripted commits made within one second share the author date.
+      yield* commitFile(fixture, checkout, "first.txt", "wip", "--date=1700000000 +0000");
+      yield* commitFile(fixture, checkout, "second.txt", "wip", "--date=1700000000 +0000");
+      yield* git(checkout, "reset", "--keep", "HEAD~1");
+      yield* git(project, "merge", "--ff-only", "feature");
+    }
+    const request = yield* queuedIdleRelease(fixture);
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree has commits outside the durable ref",
+    );
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("keeps fetched commits until a remote-tracking ref keeps them", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { project, checkout, git } = fixture;
+    const origin = yield* landingOrigin(fixture);
+    yield* git(checkout, "fetch", origin, "task-7");
+    const request = yield* queuedIdleRelease(fixture);
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree has fetched commits that no ref keeps",
+    );
+    yield* git(project, "fetch", "origin");
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("keeps a checkout whose fetch names a commit Git no longer has", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, admin } = fixture;
+    yield* fs.writeFileString(
+      path.join(admin, "FETCH_HEAD"),
+      `${"1".repeat(40)}\t\tbranch 'gone' of ../origin\n`,
+    );
+    const request = yield* queuedIdleRelease(fixture);
+    expect(yield* Effect.flip(releaseHold(request, project))).toMatchObject({
+      _tag: "GitCommandError",
+    });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
 it.live.each(["cache", "cache and dist", "copied cache and dist", "dist"] as const)(
   "verifies saved %s on release and recovery after idle packages disappear",
   (kind) =>

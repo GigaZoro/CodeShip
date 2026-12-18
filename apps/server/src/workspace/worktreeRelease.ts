@@ -2169,6 +2169,107 @@ const releaseRepositoryHold = Effect.fnUntraced(function* (
   return null;
 });
 
+// A rebase or cherry-pick without conflicts keeps a commit's author, author date, subject and patch.
+const historyLog = [
+  "log",
+  "--no-show-signature",
+  "--date=raw",
+  "--format=%H %ct %T %P%x00%an%x00%ae%x00%ad%x00%s",
+];
+const OUTSIDE_COMMIT_LIMIT = 4096;
+const DELIVERED_COMMIT_LIMIT = 32_768;
+// Git stops a --since walk at the first older commit; a day lets it pass clocks that disagreed.
+const CLOCK_SKEW_SECONDS = 86_400;
+
+interface HistoryCommit {
+  readonly authored: string;
+  readonly committed: number;
+  readonly snapshot: string;
+}
+
+const parseHistory = (output: string) => {
+  const commits = new Map<string, HistoryCommit>();
+  for (const row of output.split("\n").filter(Boolean)) {
+    const end = row.indexOf("\0");
+    const [commit = "", time = "", ...snapshot] = row
+      .slice(0, Math.max(end, 0))
+      .trimEnd()
+      .split(" ");
+    if (
+      end < 0 ||
+      !oid.test(commit) ||
+      !/^\d+$/.test(time) ||
+      !snapshot.length ||
+      !snapshot.every((id) => oid.test(id))
+    )
+      return null;
+    commits.set(commit, {
+      authored: row.slice(end + 1),
+      committed: Number(time),
+      snapshot: snapshot.join(" "),
+    });
+  }
+  return commits;
+};
+
+const groupBy = (entries: Iterable<readonly [string, string]>) => {
+  const groups = new Map<string, string[]>();
+  for (const [key, commit] of entries) {
+    const group = groups.get(key);
+    if (group) group.push(commit);
+    else groups.set(key, [commit]);
+  }
+  return groups;
+};
+
+// The commits whose patch decides whether a commit with the same authorship is a copy of another.
+const authorshipTwins = (
+  outside: ReadonlyMap<string, HistoryCommit>,
+  commits: ReadonlyMap<string, HistoryCommit>,
+) => {
+  const byAuthorship = groupBy([...commits].map(([commit, { authored }]) => [authored, commit]));
+  return new Set(
+    [...outside.values()].flatMap(({ authored }) => {
+      const twins = byAuthorship.get(authored)!;
+      return twins.length > 1 ? twins : [];
+    }),
+  );
+};
+
+// An outside commit is covered by a delivered or covered commit with the same tree and parents, or
+// with its authorship and patch, or by the commit an amend turned it into: an amend replaces it.
+const uncoveredCommits = (
+  outside: ReadonlyMap<string, HistoryCommit>,
+  commits: ReadonlyMap<string, HistoryCommit>,
+  amends: ReadonlyArray<readonly [string, string]>,
+  patches: ReadonlyMap<string, string>,
+) => {
+  const keys = (commit: string) => {
+    const { authored, snapshot } = commits.get(commit)!;
+    const patch = patches.get(commit);
+    return patch ? ["tree " + snapshot, `patch ${patch} ${authored}`] : ["tree " + snapshot];
+  };
+  const copies = groupBy(
+    [...commits.keys()].flatMap((commit) => keys(commit).map((key) => [key, commit] as const)),
+  );
+  const amendedInto = groupBy(amends);
+  const covered = new Set<string>();
+  const kept = (commit: string) => !outside.has(commit) || covered.has(commit);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const commit of outside.keys())
+      if (
+        !covered.has(commit) &&
+        ((amendedInto.get(commit) ?? []).some(kept) ||
+          keys(commit).some((key) => copies.get(key)!.some(kept)))
+      ) {
+        covered.add(commit);
+        grew = true;
+      }
+  }
+  return [...outside.keys()].filter((commit) => !covered.has(commit));
+};
+
 // An interrupted removal lasts longer than the approval that first checked these refs.
 const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (input: {
   request: ReleaseRequest;
@@ -2181,8 +2282,8 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   const { request, projectRoot, cwd, admin, common, staged } = input;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const readHistoryGit = (args: string[]) =>
-    readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args);
+  const readHistoryGit = (args: string[], options?: Parameters<typeof readGit>[2]) =>
+    readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args, options);
   const repositoryHold = yield* releaseRepositoryHold(request, staged ? projectRoot : cwd, common);
   if (repositoryHold) return repositoryHold;
   const anchors = yield* releaseAnchors(request, readHistoryGit);
@@ -2206,6 +2307,8 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     if (hold) return hold;
   }
   const tips = new Set([request.head, currentHead]);
+  const fetched = new Set<string>();
+  const amends: Array<readonly [string, string]> = [];
   let setupProof: Awaited<ReturnType<typeof readSetupProof>> = null;
   for (const name of yield* fs.readDirectory(admin)) {
     if (
@@ -2276,13 +2379,72 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       if (name === "logs" && hashes.length !== 2) return "worktree history could not be inspected";
       for (const hash of hashes) {
         if (!oid.test(hash)) return "worktree history could not be inspected";
-        if (!/^0+$/.test(hash)) tips.add(hash);
+        if (/^0+$/.test(hash)) continue;
+        (name === "FETCH_HEAD" ? fetched : tips).add(hash);
       }
-      if (tips.size > 256) return "worktree history exceeds inspection limit";
+      if (name === "logs" && line.slice(line.indexOf("\t") + 1).startsWith("commit (amend): "))
+        amends.push([hashes[0]!, hashes[1]!]);
     }
   }
-  if ((yield* readHistoryGit(["rev-list", "--max-count=1", ...tips, "--not", ...anchors])).trim())
+  const outsideOf = (starts: ReadonlyArray<string>, kept: ReadonlyArray<string>) =>
+    readHistoryGit(
+      [...historyLog, `--max-count=${OUTSIDE_COMMIT_LIMIT + 1}`, "--stdin", "--not", ...kept],
+      { stdin: starts.join("\n") + "\n" },
+    ).pipe(Effect.map(parseHistory));
+  const local = yield* outsideOf([...tips], anchors);
+  // A fetch records every remote branch; what the remote still has is kept by its tracking refs.
+  const fetchedOnly = fetched.size
+    ? yield* outsideOf(
+        [...fetched, ...[...tips].map((tip) => "^" + tip)],
+        [...anchors, "--remotes"],
+      )
+    : new Map<string, HistoryCommit>();
+  if (local === null || fetchedOnly === null) return "worktree history could not be inspected";
+  const outside = new Map([...local, ...fetchedOnly]);
+  if (outside.size > OUTSIDE_COMMIT_LIMIT) return "worktree history exceeds inspection limit";
+  if (local.has(currentHead) || local.has(request.head))
     return "worktree has commits outside the durable ref";
+  if (!outside.size) return { setupProof };
+  const since =
+    Math.min(...[...outside.values()].map(({ committed }) => committed)) - CLOCK_SKEW_SECONDS;
+  const delivered = parseHistory(
+    yield* readHistoryGit(
+      [...historyLog, `--max-count=${DELIVERED_COMMIT_LIMIT}`, `--since=@${since}`, ...anchors],
+      { maxOutputBytes: 16 * 1024 * 1024 },
+    ),
+  );
+  if (delivered === null) return "worktree history could not be inspected";
+  const commits = new Map([...delivered, ...outside]);
+  const twins = authorshipTwins(outside, commits);
+  const patches = new Map<string, string>();
+  if (twins.size) {
+    const diff = yield* readHistoryGit(
+      [
+        "diff-tree",
+        "-p",
+        "--root",
+        "--full-index",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--stdin",
+      ],
+      { stdin: [...twins].join("\n") + "\n", maxOutputBytes: 64 * 1024 * 1024 },
+    );
+    // Plain patch-id ignores whitespace, which would match a copy that lost a whitespace edit.
+    // Git before 2.39 lacks --verbatim; its error keeps the checkout.
+    const ids = yield* readHistoryGit(["patch-id", "--verbatim"], { stdin: diff });
+    for (const row of ids.split("\n").filter(Boolean)) {
+      const [patch = "", commit = ""] = row.split(" ");
+      if (!oid.test(patch) || !twins.has(commit)) return "worktree history could not be inspected";
+      patches.set(commit, patch);
+    }
+  }
+  const uncovered = uncoveredCommits(outside, commits, amends, patches);
+  if (uncovered.some((commit) => local.has(commit)))
+    return "worktree has commits outside the durable ref";
+  if (uncovered.length) return "worktree has fetched commits that no ref keeps";
   return { setupProof };
 });
 

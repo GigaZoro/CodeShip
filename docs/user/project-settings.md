@@ -798,6 +798,11 @@ or a new fork or side chat that inherits its checkout, can start the first follo
 For a local no-change handoff, use the primary checkout's branch, such as `refs/heads/main`.
 If earlier commits are preserved elsewhere, repeat `--also-durable-ref <full-ref>` for each
 additional local branch, remote-tracking branch or archive ref that covers them.
+The checkout's current commit must be on a durable ref. An earlier commit it rebased or
+cherry-picked counts as delivered once a durable ref holds a copy with the same author, author
+date, subject and changes (with Git 2.39 or later); one it amended or recommitted counts once
+the new commit does. Fetched commits stay covered while a durable or remote-tracking ref holds
+them or such a copy.
 
 On Linux and macOS, the release command checks tracked file permissions against the
 running server's umask before queueing. With the server offline, the command records the
