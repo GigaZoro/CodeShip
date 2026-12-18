@@ -399,6 +399,14 @@ function parseReviewNumstat(stdout: string): ReviewDiffFileStat[] {
   return files;
 }
 
+// Pathspecs for these root-relative paths, or none (every path) when there are too many: bounds
+// pathspec matching work and stays below Windows' command-line limit.
+function boundedLiteralPathspecs(paths: ReadonlyArray<string>): string[] {
+  return paths.length <= 128 && paths.reduce((length, file) => length + file.length + 16, 0) < 8_000
+    ? paths.map((file) => `:(top,literal)${file}`)
+    : [];
+}
+
 // Space-separated fields precede the path in each porcelain v2 record type. The path itself
 // may contain spaces, so it is everything after them.
 const PORCELAIN_V2_FIELDS_BEFORE_PATH: Record<string, number> = {
@@ -4158,39 +4166,38 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           isMissingGitCwdError(error) ? Effect.succeed(null) : Effect.fail(error),
       }),
     );
-    // Porcelain diff rewrites indexes despite GIT_OPTIONAL_LOCKS=0; plumbing with -M preserves rename detection.
-    const readNumstat = (ref: string) =>
-      executeGitWithStableDiagnostics(
+    // Line counts for the tracked files status listed, against the commit status read. Porcelain
+    // diff rewrites indexes despite GIT_OPTIONAL_LOCKS=0; plumbing with -M keeps rename detection.
+    // diff-index never refreshes stat data, so it also prints files whose content is unchanged.
+    const readNumstat = Effect.fn("GitVcsDriver.statusDetails.numstat")(function* (
+      commit: string | null,
+      paths: ReadonlyArray<string>,
+    ) {
+      const args = [
+        "diff-index",
+        "-M",
+        "--numstat",
+        "-z",
+        commit ?? (yield* readEmptyTreeHash(cwd)),
+        "--",
+        ...boundedLiteralPathspecs(paths),
+      ];
+      const result = yield* executeGitWithStableDiagnostics(
         "GitVcsDriver.statusDetails.numstat",
         cwd,
-        ["diff-index", "-M", "--numstat", "-z", ref, "--"],
+        args,
         { allowNonZeroExit: true, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
       );
-    // diff-index does not read status output, so both spawn together; a non-repository discards it.
-    const [statusResult, numstatResult, [hasPrimaryRemote, defaultBranch]] = yield* Effect.all(
+      if (result.exitCode === 0) return parseReviewNumstat(result.stdout);
+      return yield* new GitCommandError({
+        ...gitCommandContext({ operation: "GitVcsDriver.statusDetails.numstat", cwd, args }),
+        ...gitFailureFacts(result, { quoteGitLines: true }),
+        detail: "git diff-index --numstat failed.",
+      });
+    });
+    const [statusResult, [hasPrimaryRemote, defaultBranch]] = yield* Effect.all(
       [
         readStatus,
-        readNumstat("HEAD").pipe(
-          Effect.filterOrElse(
-            (result) => result.exitCode === 0 || !isUnbornHeadStderr(result.stderr),
-            () => Effect.flatMap(readEmptyTreeHash(cwd), readNumstat),
-          ),
-          Effect.flatMap((result) => {
-            if (result.exitCode === 0) return Effect.succeed(parseReviewNumstat(result.stdout));
-            return Effect.fail(
-              new GitCommandError({
-                ...gitCommandContext({
-                  operation: "GitVcsDriver.statusDetails.numstat",
-                  cwd,
-                  args: ["diff-index", "-M", "--numstat", "-z", "HEAD", "--"],
-                }),
-                ...gitFailureFacts(result, { quoteGitLines: true }),
-                detail: "git diff-index HEAD --numstat failed.",
-              }),
-            );
-          }),
-          Effect.result,
-        ),
         (statusCacheKey
           ? Cache.get(primaryRemoteExistsCache, statusCacheKey)
           : listRemoteNames(cwd).pipe(Effect.map((remoteNames) => remoteNames.length > 0))
@@ -4230,7 +4237,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     }
 
-    const numstatEntries = yield* Effect.fromResult(numstatResult);
     const statusStdout = statusResult.stdout;
 
     let refName: string | null = null;
@@ -4244,7 +4250,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     let behindCount = 0;
     let aheadOfDefaultCount = 0;
     let hasWorkingTreeChanges = false;
-    const changedFilesWithoutNumstat = new Set<string>();
+    // Only status decides which files changed: it compares the content of stat-dirty files.
+    const changedPaths = new Set<string>();
+    const trackedPaths: string[] = [];
     const untrackedRoots: string[] = [];
 
     let ambiguousHeadValue = false;
@@ -4288,14 +4296,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         hasWorkingTreeChanges = true;
         const pathValue = parsePorcelainPath(line);
         if (pathValue) {
-          changedFilesWithoutNumstat.add(pathValue);
+          changedPaths.add(pathValue);
           if (line.startsWith("? ")) untrackedRoots.push(pathValue);
+          else trackedPaths.push(pathValue);
         }
         // A rename record is followed by its original path as a separate record. Listing it
         // keeps the deletion selectable when committing only some files.
         if (line.startsWith("2 ")) {
           const originalPath = statusRecords[++index];
-          if (originalPath) changedFilesWithoutNumstat.add(originalPath);
+          if (originalPath) {
+            changedPaths.add(originalPath);
+            trackedPaths.push(originalPath);
+          }
         }
       }
     }
@@ -4343,8 +4355,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         (defaultBranch === null && (refName === "main" || refName === "master")));
     const needsFallbackAhead = includeDivergence && !upstreamRef && refName !== null;
     const needsAheadOfDefault = includeDivergence && refName !== null && !isDefaultBranch;
-    const [baseAheadCount, branchChanges] = yield* Effect.all(
+    const [numstatEntries, baseAheadCount, branchChanges] = yield* Effect.all(
       [
+        trackedPaths.length === 0
+          ? Effect.succeed([])
+          : readNumstat(isUnbornHead ? null : (headOid ?? "HEAD"), trackedPaths),
         refName !== null && (needsFallbackAhead || needsAheadOfDefault)
           ? computeAheadCountAgainstBase(cwd, refName, {
               knownDefaultBranch: defaultBranch,
@@ -4370,26 +4385,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       aheadOfDefaultCount = baseAheadCount;
     }
 
-    const fileStatMap = new Map<string, { insertions: number; deletions: number }>();
+    const fileStats = new Map<string, { insertions: number; deletions: number }>();
     for (const entry of numstatEntries) {
-      const stat = fileStatMap.get(entry.path) ?? { insertions: 0, deletions: 0 };
+      const stat = fileStats.get(entry.path) ?? { insertions: 0, deletions: 0 };
       stat.insertions += entry.additions;
       stat.deletions += entry.deletions;
-      fileStatMap.set(entry.path, stat);
+      fileStats.set(entry.path, stat);
     }
 
     let insertions = 0;
     let deletions = 0;
-    const files = Array.from(fileStatMap.entries()).map(([filePath, stat]) => {
+    const files = Array.from(changedPaths, (filePath) => {
+      const stat = fileStats.get(filePath) ?? { insertions: 0, deletions: 0 };
       insertions += stat.insertions;
       deletions += stat.deletions;
       return { path: filePath, insertions: stat.insertions, deletions: stat.deletions };
     });
-
-    for (const filePath of changedFilesWithoutNumstat) {
-      if (fileStatMap.has(filePath)) continue;
-      files.push({ path: filePath, insertions: 0, deletions: 0 });
-    }
     files.sort((a, b) => a.path.localeCompare(b.path));
 
     return {
@@ -5807,11 +5818,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     }
     const roots = options?.untrackedRoots ?? [];
-    // Bound pathspec matching work and stay below Windows' command-line limit.
-    const pathspecs =
-      roots.length <= 128 && roots.reduce((length, root) => length + root.length + 16, 0) < 8_000
-        ? roots.map((root) => `:(top,literal)${root}`)
-        : [];
+    const pathspecs = boundedLiteralPathspecs(roots);
     // Changed untracked roots skip the backoff and scan again.
     const rootsKey = roots.join("\0");
     const remembered = untrackedTotalsFailures.get(cwd);

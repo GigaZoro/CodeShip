@@ -373,6 +373,98 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
+  // `diff-index --numstat` prints `-  -  path` for a binary file whose stat data changed, though
+  // its content did not; pnpm adding or removing a hard link to a tracked file does this.
+  it.effect("lists no file for stat-dirty binary and -diff files whose content is unchanged", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* writeTextFile(cwd, ".gitattributes", "*.lock -diff\n");
+      yield* writeTextFile(cwd, "image.bin", "\0\u0001binary");
+      yield* writeTextFile(cwd, "data.lock", "pinned\n");
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, ["commit", "-m", "add binary files"]);
+      yield* git(cwd, ["checkout", "-b", "feature/stat-dirty"]);
+      yield* writeTextFile(cwd, "feature.ts", "export const one = 1;\nexport const two = 2;\n");
+      yield* git(cwd, ["add", "feature.ts"]);
+      yield* git(cwd, ["commit", "-m", "feature work"]);
+      // A fixed old time differs from the one the index recorded, whatever the clock reads.
+      for (const name of ["image.bin", "data.lock"]) {
+        yield* fileSystem.utimes(path.join(cwd, name), 1_000_000_000, 1_000_000_000);
+      }
+      const indexPath = path.join(cwd, ".git", "index");
+      const originalIndex = yield* fileSystem.readFile(indexPath);
+
+      const status = yield* driver.statusDetailsLocal(cwd, {
+        listAllChanges: true,
+        includeBranchChanges: true,
+      });
+
+      assert.deepStrictEqual(status.workingTree.files, []);
+      assert.isFalse(status.hasWorkingTreeChanges);
+      assert.deepInclude(status.branchChanges, {
+        baseRef: initialBranch,
+        insertions: 2,
+        deletions: 0,
+      });
+      assert.deepStrictEqual(yield* fileSystem.readFile(indexPath), originalIndex);
+    }),
+  );
+
+  it.effect("lists a changed binary file and not the stat-dirty one beside it", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* writeTextFile(cwd, "image.bin", "\0\u0001binary");
+      yield* writeTextFile(cwd, "untouched.bin", "\0\u0002binary");
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, ["commit", "-m", "add binary files"]);
+      yield* writeTextFile(cwd, "image.bin", "\0\u0001changed");
+      yield* fileSystem.utimes(path.join(cwd, "untouched.bin"), 1_000_000_000, 1_000_000_000);
+
+      const status = yield* driver.statusDetailsLocal(cwd, { listAllChanges: true });
+
+      assert.deepStrictEqual(status.workingTree.files, [
+        { path: "image.bin", insertions: 0, deletions: 0 },
+      ]);
+      assert.isTrue(status.hasWorkingTreeChanges);
+    }),
+  );
+
+  // Past the pathspec bound diff-index reads every path, so only status's list keeps stat-dirty
+  // files out.
+  it.effect("lists no stat-dirty file when more files changed than pathspecs carry", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const names = Array.from({ length: 129 }, (_, index) => `file-${index}.txt`);
+      for (const name of names) yield* writeTextFile(cwd, name, "before\n");
+      yield* writeTextFile(cwd, "image.bin", "\0\u0001binary");
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, ["commit", "-m", "add files"]);
+      for (const name of names) yield* writeTextFile(cwd, name, "after\n");
+      yield* fileSystem.utimes(path.join(cwd, "image.bin"), 1_000_000_000, 1_000_000_000);
+
+      const status = yield* driver.statusDetailsLocal(cwd, { listAllChanges: true });
+
+      assert.deepStrictEqual(
+        status.workingTree.files,
+        names
+          .map((name) => ({ path: name, insertions: 1, deletions: 1 }))
+          .sort((a, b) => a.path.localeCompare(b.path)),
+      );
+    }),
+  );
+
   it.effect("Changes compares the default branch with its tracking upstream, not origin", () =>
     Effect.gen(function* () {
       // `origin` is a fork whose main is behind; the checkout tracks the

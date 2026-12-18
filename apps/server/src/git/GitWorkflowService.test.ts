@@ -528,6 +528,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
     }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
+  it.effect("reads a checkout with changed files for a slot check without a remote", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { cwd, git, change, workflow } = yield* unmergedWorkRepo;
+      yield* git(cwd, ["switch", "-c", "t3/feature"]);
+      yield* change("one");
+      yield* fileSystem.writeFileString(`${cwd}/notes.txt`, "draft");
+
+      const work = yield* workflow.unmergedWork({ cwd, remoteDefault: {} });
+
+      assert.deepInclude(work, { refName: "t3/feature", changedFileCount: 1 });
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
+  );
+
   it.effect("counts a commit the remote default branch no longer holds after it was rewound", () =>
     Effect.gen(function* () {
       const { root, cwd, git, change, workflow } = yield* unmergedWorkRepo;

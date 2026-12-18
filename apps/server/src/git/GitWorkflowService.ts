@@ -608,6 +608,8 @@ export const make = Effect.gen(function* () {
       const changedFileCount = details.workingTree.files.length;
       const refName = details.branch;
       const remoteDefault = input.remoteDefault;
+      // A worktree with changed files holds its repository slot whatever its commits, so slot
+      // checks skip counting them, also where no remote default exists to count against.
       if (remoteDefault !== undefined && changedFileCount > 0) {
         return { refName, changedFileCount, unmergedCommitCount: 0 };
       }
