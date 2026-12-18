@@ -20,6 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "./HostProcess.ts";
+import { processPipe } from "./testing/leftoverChild.ts";
 
 import * as RelayClient from "./relayClient.ts";
 
@@ -1629,6 +1630,66 @@ describe("RelayClient", () => {
           expect(yield* manager.resolve).toEqual(expected);
         }),
       ),
+    );
+  });
+
+  // The shebang makes the fixture the executable itself, so the probe runs with its own spawn options.
+  describe.skipIf(windowsHost)("a version probe that ignores SIGTERM", () => {
+    it.effect.each(["deadline", "cancellation"] as const)(
+      "is reaped after its %s, and a healthy binary at the same path still resolves",
+      (ending) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const paths = yield* Path.Path;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-cloudflared-test-",
+          });
+          const executable = managedPathFor(
+            paths,
+            baseDir,
+            RelayClient.CLOUDFLARED_VERSION,
+            hostPlatform,
+          );
+          const probe = yield* processPipe;
+          yield* writeExecutable(
+            executable,
+            `#!${process.execPath}\nprocess.on("SIGTERM", () => {});` +
+              ` const s = require("node:net").connect(${JSON.stringify(probe.path)}, () => s.write(String(process.pid)));` +
+              ` s.on("error", () => {}); s.on("close", () => process.exit()); setInterval(() => {}, 300_000);\n`,
+          );
+          const manager = yield* RelayClient.makeCloudflaredRelayClient({ baseDir });
+
+          const probing = yield* manager.resolve.pipe(Effect.forkChild);
+          yield* probe.started;
+          if (ending === "deadline") {
+            yield* TestClock.adjust("10 seconds");
+            expect((yield* Fiber.join(probing)).status).toBe("missing");
+          } else {
+            yield* Fiber.interrupt(probing);
+          }
+          yield* probe.ended;
+
+          yield* writeExecutable(
+            executable,
+            `#!${process.execPath}\nprocess.stdout.write("cloudflared version ${RelayClient.CLOUDFLARED_VERSION} (built 2026-01-01-00:00 UTC)\\n");\n`,
+          );
+          expect(yield* manager.resolve).toEqual({
+            status: "available",
+            executablePath: executable,
+            source: "managed",
+            version: RelayClient.CLOUDFLARED_VERSION,
+          });
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              layerHttpClient(new Uint8Array()),
+              layerHostRuntime({ PATH: "" }, hostPlatform),
+            ),
+          ),
+        ),
     );
   });
 

@@ -258,10 +258,18 @@ const make = Effect.fn("makeHostResources")(function* () {
   const { baseDir } = yield* ServerConfig.ServerConfig;
 
   const readCommand = (command: string, args: ReadonlyArray<string>) =>
-    spawner.string(ChildProcess.make(command, args, { stdin: "ignore", stderr: "ignore" })).pipe(
-      Effect.timeout("1 second"),
-      Effect.orElseSucceed(() => ""),
-    );
+    spawner
+      .string(
+        ChildProcess.make(command, args, {
+          stdin: "ignore",
+          stderr: "ignore",
+          forceKillAfter: "1 second",
+        }),
+      )
+      .pipe(
+        Effect.timeout("1 second"),
+        Effect.orElseSucceed(() => ""),
+      );
 
   const readDisk = makeDiskSpaceReader()(baseDir);
 

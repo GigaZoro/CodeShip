@@ -29,6 +29,7 @@ export const toHostDrivePath = Effect.fnUntraced(function* (requestedPath: strin
         env: yield* HostProcess.Environment,
         stdin: "ignore",
         stderr: "ignore",
+        forceKillAfter: "1 second",
       }),
     )
     .pipe(

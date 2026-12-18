@@ -810,6 +810,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         env: environment,
         extendEnv: false,
         shell: false,
+        forceKillAfter: "1 second",
       }),
     );
     const [stdout, stderr, exitCode] = yield* Effect.all(

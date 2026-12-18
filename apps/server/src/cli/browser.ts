@@ -93,6 +93,7 @@ const fontAvailable = Effect.gen(function* () {
       ChildProcess.make("fc-match", ["--format=%{file}", "sans-serif"], {
         stdin: "ignore",
         stderr: "ignore",
+        forceKillAfter: "1 second",
       }),
     )
     .pipe(

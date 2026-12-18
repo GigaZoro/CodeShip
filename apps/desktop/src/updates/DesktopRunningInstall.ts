@@ -57,7 +57,11 @@ const installerRunning = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const squirrel = `${environment.path.join(environment.resourcesPath, "..", "Frameworks", "Squirrel.framework")}/`;
   const processes = yield* spawner.string(
-    ChildProcess.make("/bin/ps", ["-axwwo", "command="], { stdin: "ignore", stderr: "ignore" }),
+    ChildProcess.make("/bin/ps", ["-axwwo", "command="], {
+      stdin: "ignore",
+      stderr: "ignore",
+      forceKillAfter: "1 second",
+    }),
   );
   return processes
     .split("\n")

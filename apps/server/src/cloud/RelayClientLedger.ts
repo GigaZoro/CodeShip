@@ -93,6 +93,7 @@ export const make = Effect.fn("RelayClientLedger.make")(function* (input: {
           extendEnv: true,
           stdin: "ignore",
           stderr: "ignore",
+          forceKillAfter: "1 second",
         }),
       )
       .pipe(
