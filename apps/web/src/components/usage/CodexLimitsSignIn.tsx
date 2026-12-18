@@ -12,6 +12,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { keepFocusOnRemoval } from "./keepFocusOnRemoval";
 import { t } from "~/i18n";
 
 const LIMITS_METHOD_ID = "codex-limits";
@@ -129,59 +130,66 @@ export function CodexLimitsSignIn({
     : t("Read limits");
 
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
+    <div
+      ref={keepFocusOnRemoval}
+      data-removal-focus-scope
+      className="flex min-w-0 flex-col gap-1.5"
+    >
       <div className="flex flex-wrap items-center gap-2">
         {active ? (
-          <>
-            <span role="status" className="text-xs text-muted-foreground">
-              {auth?.phase === "verifying"
-                ? t("Checking your account…")
-                : auth?.phase === "waiting"
-                  ? t("Finish signing in in your browser.")
-                  : t("Starting sign-in…")}
-            </span>
-            {url ? (
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => void openSignInPage(url, null).then(openFailed)}
-              >
-                {t("Open browser")}
-              </Button>
-            ) : null}
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={pending || !auth?.flowId}
-              onClick={() =>
-                void run(() =>
+          <span role="status" className="text-xs text-muted-foreground">
+            {auth?.phase === "verifying"
+              ? t("Checking your account…")
+              : auth?.phase === "waiting"
+                ? t("Finish signing in in your browser.")
+                : t("Starting sign-in…")}
+          </span>
+        ) : null}
+        {active && url ? (
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => void openSignInPage(url, null).then(openFailed)}
+          >
+            {t("Open browser")}
+          </Button>
+        ) : null}
+        {/* One element for Read limits and Cancel, so focus stays when sign-in turns one into the other. */}
+        <Button
+          size="xs"
+          variant={active ? "ghost" : "outline"}
+          pending={pending || (active && !auth?.flowId)}
+          onClick={() =>
+            active
+              ? void run(() =>
                   cancel({
                     environmentId: target.environmentId,
                     input: { ...input, flowId: auth!.flowId! },
                   }),
                 )
-              }
-            >
-              {t("Cancel")}
-            </Button>
-          </>
-        ) : (
-          <Button size="xs" variant="outline" disabled={pending} onClick={() => void begin()}>
-            {label}
-          </Button>
-        )}
+              : void begin()
+          }
+        >
+          {active ? t("Cancel") : label}
+        </Button>
         {auth?.phase === "succeeded" ? (
-          <span role="status" className="text-xs text-muted-foreground">
+          <span
+            role="status"
+            data-removal-focus
+            tabIndex={-1}
+            className="text-xs text-muted-foreground"
+          >
             {t("Signed in. Reading this account's limits…")}
           </span>
         ) : null}
       </div>
       {active && url && interaction?.type === "browser" && interaction.acceptsCallback ? (
         <form
+          ref={keepFocusOnRemoval}
           className="grid gap-1.5 text-xs"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!auth?.flowId || !callback.trim()) return;
+            if (pending || !auth?.flowId || !callback.trim()) return;
             void run(() =>
               complete({
                 environmentId: target.environmentId,
@@ -199,7 +207,7 @@ export function CodexLimitsSignIn({
               type="url"
               autoComplete="off"
               value={callback}
-              disabled={pending}
+              readOnly={pending}
               maxLength={16_384}
               onChange={(event) => setCallback(event.target.value)}
             />
@@ -209,14 +217,21 @@ export function CodexLimitsSignIn({
             size="xs"
             variant="outline"
             className="w-fit"
-            disabled={pending || !callback.trim()}
+            pending={pending}
+            // Accepting a URL clears it while Continue has focus, which native disabled would drop.
+            aria-disabled={!callback.trim() || undefined}
           >
             {t("Continue")}
           </Button>
         </form>
       ) : null}
       {((auth?.phase === "failed" ? auth.message : null) ?? error ?? query.error) ? (
-        <p role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">
+        <p
+          role="alert"
+          data-removal-focus
+          tabIndex={-1}
+          className="text-xs text-destructive-foreground [overflow-wrap:anywhere]"
+        >
           {(auth?.phase === "failed" ? auth.message : null) ?? error ?? query.error}
         </p>
       ) : null}

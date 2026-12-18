@@ -4,6 +4,7 @@
 // the rule each file still has. Run it after fixing findings, or after an upstream sync brings new ones:
 //   node scripts/lint-baseline.ts require-toast-source
 //   node scripts/lint-baseline.ts no-provider-driver-branching
+//   node scripts/lint-baseline.ts no-disabled-busy-button
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -20,6 +21,10 @@ const RATCHETS: Record<string, { paths: string[]; ignorePatterns: string[] }> = 
     // The rule itself skips provider code and tests (PROVIDER_CODE_PATH).
     paths: ["apps", "packages"],
     ignorePatterns: ["**/node_modules/**", "**/dist/**", "apps/marketing/**"],
+  },
+  "no-disabled-busy-button": {
+    paths: ["apps/web/src"],
+    ignorePatterns: [],
   },
 };
 

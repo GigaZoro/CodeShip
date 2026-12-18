@@ -8,7 +8,7 @@ import {
 import { Atom } from "effect/reactivity";
 import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import { CHATGPT_USAGE_URL, limitAccountWorkspaces } from "@t3tools/shared/usageLimits";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
@@ -403,6 +403,39 @@ function expectEachCreditStatedOnce() {
 }
 
 /** The seeded view on the page's own canvas colour, which contrast is judged against. */
+/** The readings after Alpha codex's last Weekly reset was spent. */
+function weeklyResetSpent(presentations: ReturnType<typeof matrixReadings>) {
+  return new Map(
+    [...presentations].map(
+      ([id, reading]) =>
+        [
+          id,
+          {
+            ...reading,
+            serverConfig: {
+              providers: reading.serverConfig.providers.map((provider) => {
+                const credits = provider.usageLimits?.resetCredits;
+                if (provider.instanceId !== "codex_Alpha" || !credits?.options) return provider;
+                return {
+                  ...provider,
+                  usageLimits: {
+                    ...provider.usageLimits!,
+                    resetCredits: {
+                      ...credits,
+                      options: credits.options.map((option) =>
+                        option.label === "Weekly reset" ? { ...option, availableCount: 0 } : option,
+                      ),
+                    },
+                  },
+                };
+              }),
+            },
+          },
+        ] as const,
+    ),
+  );
+}
+
 function MatrixLimits({ presentations = matrixReadings() } = {}) {
   return (
     <div className="bg-background text-foreground">
@@ -884,14 +917,125 @@ describe("UsageLimitsPooled layout", () => {
     await screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" }).click();
     await page.getByRole("alertdialog").getByRole("button", { name: "Use credit" }).click();
 
-    await vi.waitFor(() =>
-      expect(composerActions.every((button) => (button as HTMLButtonElement).disabled)).toBe(true),
-    );
+    const busy = (button: Element) => button.getAttribute("aria-disabled") === "true";
+    await vi.waitFor(() => expect(composerActions.every(busy)).toBe(true));
     await act(() => pending.resolve({ _tag: "Success", value: { outcome: "reset" } }));
-    await vi.waitFor(() =>
-      expect(composerActions.some((button) => !(button as HTMLButtonElement).disabled)).toBe(true),
-    );
+    await vi.waitFor(() => expect(composerActions.some((button) => !busy(button))).toBe(true));
     expect(consumeResetCredit).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps keyboard focus on a redeem action while its credit is spent", async () => {
+    await page.viewport(1280, 800);
+    const outcome = { _tag: "Success", value: { outcome: "reset" } } as const;
+    const pending = Promise.withResolvers<typeof outcome>();
+    onTestFinished(() => pending.resolve(outcome));
+    consumeResetCredit.mockReset().mockImplementation(() => pending.promise);
+    await using screen = await render(<MatrixLimits />);
+    const action = screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" });
+    (action.element() as HTMLButtonElement).focus();
+
+    await userEvent.keyboard("{Enter}");
+    const useCredit = page.getByRole("alertdialog").getByRole("button", { name: "Use credit" });
+    await expect.element(useCredit).toBeVisible();
+    (useCredit.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(action).toHaveTextContent("Using…");
+
+    await expect.element(action).toHaveFocus();
+    await expect.element(action).toHaveAttribute("aria-busy", "true");
+    await act(() => pending.resolve(outcome));
+    await expect.element(screen.getByText(/Reset applied\./)).toBeVisible();
+  });
+
+  it("keeps keyboard focus on a composer reset while its credit is spent", async () => {
+    const outcome = { _tag: "Success", value: { outcome: "reset" } } as const;
+    const pending = Promise.withResolvers<typeof outcome>();
+    onTestFinished(() => pending.resolve(outcome));
+    consumeResetCredit.mockReset().mockImplementation(() => pending.promise);
+    const desk = EnvironmentId.make("desk");
+    const provider = matrixReadings().get(desk)!.serverConfig.providers[0]!;
+    await using screen = await render(
+      <ResetCredits
+        environmentId={desk}
+        input={{ instanceId: provider.instanceId }}
+        credits={provider.usageLimits!.resetCredits!}
+        now={Date.parse(checkedAt)}
+      />,
+    );
+    const reset = screen.getByRole("button").first();
+    (reset.element() as HTMLButtonElement).focus();
+
+    await userEvent.keyboard("{Enter}");
+    const useCredit = page.getByRole("alertdialog").getByRole("button", { name: "Use credit" });
+    await expect.element(useCredit).toBeVisible();
+    (useCredit.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+
+    await expect.element(reset).toHaveTextContent("Using…");
+
+    await expect.element(reset).toHaveFocus();
+    await expect.element(reset).toHaveAttribute("aria-busy", "true");
+    await act(() => pending.resolve(outcome));
+    expect(consumeResetCredit).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves keyboard focus to the outcome when spending removes the focused redeem action", async () => {
+    await page.viewport(1280, 800);
+    consumeResetCredit
+      .mockReset()
+      .mockResolvedValue({ _tag: "Success", value: { outcome: "reset" } });
+    const presentations = matrixReadings();
+    await using screen = await render(<MatrixLimits presentations={presentations} />);
+    const action = screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" });
+    (action.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    const useCredit = page.getByRole("alertdialog").getByRole("button", { name: "Use credit" });
+    await expect.element(useCredit).toBeVisible();
+    (useCredit.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    const outcome = screen.getByRole("status").filter({ hasText: "Reset applied." });
+    await expect.element(outcome).toBeVisible();
+    await expect.element(action).toHaveFocus();
+
+    await screen.rerender(<MatrixLimits presentations={weeklyResetSpent(presentations)} />);
+
+    await expect.element(action).not.toBeInTheDocument();
+    await expect.element(outcome).toHaveFocus();
+  });
+
+  it("moves keyboard focus to the outcome when spending removes the focused composer reset", async () => {
+    consumeResetCredit
+      .mockReset()
+      .mockResolvedValue({ _tag: "Success", value: { outcome: "reset" } });
+    const desk = EnvironmentId.make("desk");
+    const presentations = matrixReadings();
+    const composer = (readings: typeof presentations) => {
+      const provider = readings.get(desk)!.serverConfig.providers[0]!;
+      return (
+        <ResetCredits
+          environmentId={desk}
+          input={{ instanceId: provider.instanceId }}
+          credits={provider.usageLimits!.resetCredits!}
+          now={Date.parse(checkedAt)}
+        />
+      );
+    };
+    await using screen = await render(composer(presentations));
+    const reset = screen.getByRole("button").first().element() as HTMLButtonElement;
+    reset.focus();
+    await userEvent.keyboard("{Enter}");
+    const useCredit = page.getByRole("alertdialog").getByRole("button", { name: "Use credit" });
+    await expect.element(useCredit).toBeVisible();
+    (useCredit.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    const outcome = screen.getByText(/Reset applied\./);
+    await expect.element(outcome).toBeVisible();
+    await vi.waitFor(() => expect(document.activeElement).toBe(reset));
+
+    await screen.rerender(composer(weeklyResetSpent(presentations)));
+
+    expect(reset.isConnected).toBe(false);
+    await expect.element(outcome).toHaveFocus();
   });
 
   it("spends a credit once when two views redeem it in the same event", async () => {
@@ -962,14 +1106,14 @@ describe("UsageLimitsPooled layout", () => {
     await vi.waitFor(() => expect(container.querySelector("table")).not.toBeNull());
     await dialog.getByRole("button", { name: "Use credit" }).click();
     await started.promise;
-    await expect.element(action).toBeDisabled();
+    await expect.element(action).toHaveAttribute("aria-disabled", "true");
 
     container.style.width = "360px";
     const account = screen.getByRole("article", { name: "Alpha codex" });
     await expect.element(account).toBeVisible();
     const credits = account.getByText("Reset credits", { exact: true });
     expect(credits.element().closest("details")?.open).toBe(true);
-    await expect.element(action).toBeDisabled();
+    await expect.element(action).toHaveAttribute("aria-disabled", "true");
     await act(() => pending.resolve(outcome));
 
     const status = screen.getByRole("status").filter({ hasText: "Reset applied." });

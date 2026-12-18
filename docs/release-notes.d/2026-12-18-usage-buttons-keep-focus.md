@@ -1,0 +1,5 @@
+## 2026-12-18 — Usage buttons keep keyboard focus while their action runs
+
+- On the Usage page, a button you press from the keyboard now keeps focus while its action runs: Refresh, Retry, Read limits and the rest of the Codex limits sign-in, a reset credit's Use button, and Save in Custom model prices. Before, the button turned off as soon as you pressed it and focus jumped to the top of the page. While the action runs, the button reads as busy to screen readers and ignores further presses.
+- When spending your last reset credit of a kind removes its Use button, on the Usage page or in the chat's usage limits, focus moves to the outcome message instead of the top of the page. When a Codex account's limits replace its Read limits row, focus moves to the Codex heading.
+- Maintainers: `Button` has a `pending` prop for that busy state, and the `t3code/no-disabled-busy-button` lint rule reports a `disabled` that reads a pending or busy flag. Files that already did so are counted in its baseline, which may only shrink.

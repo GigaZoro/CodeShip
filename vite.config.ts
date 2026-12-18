@@ -400,6 +400,10 @@ export default defineConfig({
         rules: { "t3code/require-toast-source": "error" },
       },
       {
+        files: ["apps/web/src/**"],
+        rules: { "t3code/no-disabled-busy-button": "error" },
+      },
+      {
         files: ["apps/web/src/**/*.{test,spec}.{ts,tsx}", "apps/web/src/**/test/**"],
         rules: { "t3code/require-toast-source": "off" },
       },

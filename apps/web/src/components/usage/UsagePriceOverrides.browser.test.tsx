@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 
 const ENVIRONMENT_ID = vi.hoisted(() => "workstation");
+const { updateSettings } = vi.hoisted(() => ({ updateSettings: vi.fn() }));
 
 vi.mock(import("~/state/presentation"), async (original) => {
   const { Atom } = await import("effect/reactivity");
@@ -52,11 +53,12 @@ vi.mock(import("~/state/session"), async (original) => {
       ...actual.environmentSession,
       sessionStateAtom: (() => session) as never,
     },
+    readEnvironmentScope: () => true,
   };
 });
 vi.mock(import("~/state/use-atom-command"), async (original) => ({
   ...(await original()),
-  useAtomCommand: (() => vi.fn()) as never,
+  useAtomCommand: (() => updateSettings) as never,
 }));
 
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
@@ -130,5 +132,44 @@ describe("UsagePriceOverrides", () => {
 
     await expect.element(input).toHaveValue("2");
     await expect.element(page.getByRole("button", { name: "Save changes" })).toBeEnabled();
+  });
+
+  it("moves keyboard focus to the dialog when Discard clears the changes", async () => {
+    await using _screen = await renderPrices();
+    const input = page.getByLabelText("Input price for priced-model");
+    await userEvent.clear(input);
+    await userEvent.type(input, "2");
+    const discard = page.getByRole("button", { name: "Discard changes" });
+    (discard.element() as HTMLButtonElement).focus();
+
+    await userEvent.keyboard("{Enter}");
+
+    await expect.element(discard).not.toBeInTheDocument();
+    await expect.element(page.getByRole("dialog")).toHaveFocus();
+  });
+
+  it("keeps keyboard focus on Save while the prices save", async () => {
+    const saved = Promise.withResolvers<{ _tag: "Success" }>();
+    onTestFinished(() => saved.resolve({ _tag: "Success" }));
+    updateSettings.mockReset().mockImplementation(() => saved.promise);
+    await using _screen = await renderPrices();
+    const input = page.getByLabelText("Input price for priced-model");
+    await userEvent.clear(input);
+    await userEvent.type(input, "2");
+    const save = page.getByRole("button", { name: "Save changes" });
+    await expect.element(save).toBeEnabled();
+    (save.element() as HTMLButtonElement).focus();
+
+    await userEvent.keyboard("{Enter}");
+    const saving = page.getByRole("button", { name: "Saving…" });
+    await expect.element(saving).toBeInTheDocument();
+
+    await expect.element(saving).toHaveFocus();
+    await expect.element(saving).toHaveAttribute("aria-busy", "true");
+    await userEvent.keyboard("{Enter}");
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    await act(() => saved.resolve({ _tag: "Success" }));
+    await expect.element(page.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    await expect.element(page.getByRole("dialog")).toHaveFocus();
   });
 });

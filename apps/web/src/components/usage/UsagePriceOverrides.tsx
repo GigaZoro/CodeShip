@@ -120,6 +120,7 @@ export function UsagePriceOverrides({
   const [attempt, setAttempt] = useState<SaveAttempt | null>(null);
   const focusRowRef = useRef<string | null>(null);
   const nextRowId = useRef(0);
+  const saveButton = useRef<HTMLButtonElement>(null);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
   const customModels = [
     ...new Set(
@@ -282,7 +283,12 @@ export function UsagePriceOverrides({
       },
     });
     setPending(false);
-    if (!failed) setDrafts([]);
+    if (failed) return;
+    // With nothing left to save, Save turns disabled and would drop keyboard focus to the page.
+    const button = saveButton.current;
+    if (button && button.ownerDocument.activeElement === button)
+      button.closest<HTMLElement>('[role="dialog"]')?.focus();
+    setDrafts([]);
   };
 
   return (
@@ -626,15 +632,16 @@ export function UsagePriceOverrides({
           </span>
           <div className="flex w-full flex-wrap justify-end gap-2 sm:w-auto">
             {hasChanges ? (
-              <Button variant="ghost" disabled={pending} onClick={discard}>
+              <Button variant="ghost" pending={pending} onClick={discard}>
                 {failedDestinations.length > 0
                   ? t("Discard pending changes")
                   : t("Discard changes")}
               </Button>
             ) : null}
             <Button
+              ref={saveButton}
+              pending={pending}
               disabled={
-                pending ||
                 (!hasChanges && failedDestinations.length === 0) ||
                 (failedDestinations.length === 0 && (errors.size > 0 || selected.length === 0))
               }

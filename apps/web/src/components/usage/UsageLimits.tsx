@@ -46,6 +46,7 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { keepFocusOnRemoval } from "./keepFocusOnRemoval";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import { formatResetsIn, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
@@ -473,15 +474,17 @@ export function ResetCredits({
 
   if (credits.availableCount === 0 && status === null) return null;
   return (
-    <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+    <div data-removal-focus-scope className="flex flex-col gap-1 text-xs text-muted-foreground">
       {resetCreditChoices(credits, input, now, false, t).map((choice) => (
         <div key={choice.key} className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="tabular-nums">{choice.summary}</span>
           {choice.availableCount > 0 ? (
             <Button
+              ref={keepFocusOnRemoval}
               size="xs"
               variant="outline"
-              disabled={busy || !canManageProviders}
+              pending={busy}
+              disabled={!canManageProviders}
               onClick={() => confirm(choice)}
             >
               {busy ? t("Using…") : choice.actionLabel}
@@ -489,7 +492,11 @@ export function ResetCredits({
           ) : null}
         </div>
       ))}
-      {status ? <span className="text-foreground">{status}</span> : null}
+      {status ? (
+        <span data-removal-focus tabIndex={-1} className="text-foreground">
+          {status}
+        </span>
+      ) : null}
       <ResetCreditDialog
         open={confirming}
         onOpenChange={setConfirming}

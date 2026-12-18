@@ -428,7 +428,7 @@ export function UsagePage() {
   }, []);
 
   const refreshWindow = () => {
-    // The Refresh buttons stay focusable while a refresh runs, so a press then ends here.
+    // Retry buttons whose own flag is not set yet can still call this while a refresh runs.
     if (refreshingRef.current) return;
 
     if (showingLimits) {
@@ -453,8 +453,7 @@ export function UsagePage() {
     <Button
       onClick={refreshWindow}
       aria-label={showingLimits ? t("Refresh limits") : t("Refresh usage")}
-      aria-busy={isRefreshing}
-      aria-disabled={isRefreshing}
+      pending={isRefreshing}
       disabled={!showingLimits && !canRefreshUsage}
       size="icon-sm"
       variant="ghost"

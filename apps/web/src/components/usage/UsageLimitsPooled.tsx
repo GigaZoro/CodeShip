@@ -73,6 +73,7 @@ import {
 } from "./UsageLimits";
 import { AccountFailoverNotice, LimitsFreshness, formatCheckedAgo } from "./UsageLimitsStatus";
 import { CodexLimitsSignIn } from "./CodexLimitsSignIn";
+import { keepFocusOnRemoval } from "./keepFocusOnRemoval";
 import { ProviderHolds } from "./UsageHolds";
 
 type ReadingCell = Extract<LimitMatrixCell, { readonly kind: "reading" }>;
@@ -521,6 +522,7 @@ function LimitCreditsCell({
     : null;
   const redeemButton = (choice: ResetCreditChoice) => (
     <Button
+      ref={keepFocusOnRemoval}
       size="xs"
       variant="outline"
       aria-label={t("{action}: {name}", {
@@ -528,7 +530,8 @@ function LimitCreditsCell({
         name: [accountLabel(account), choice.label].filter(Boolean).join(", "),
       })}
       data-credit-choice={choice.key}
-      disabled={redeem.busy || !redeem.canManageProviders || account.offline}
+      pending={redeem.busy}
+      disabled={!redeem.canManageProviders || account.offline}
       onClick={() => redeem.confirm(choice)}
     >
       {redeem.busy ? t("Using…") : choice.actionLabel}
@@ -536,6 +539,7 @@ function LimitCreditsCell({
   );
   const controls = (
     <div
+      data-removal-focus-scope
       data-credit-focus-owner={focusOwnerId}
       className="flex flex-col items-start gap-1 tabular-nums"
     >
@@ -574,7 +578,12 @@ function LimitCreditsCell({
         </span>
       ) : null}
       {redeem.busy || redeem.status ? (
-        <span role="status" className="max-w-64 whitespace-normal text-foreground">
+        <span
+          role="status"
+          data-removal-focus
+          tabIndex={-1}
+          className="max-w-64 whitespace-normal text-foreground"
+        >
           {redeem.busy ? t("Using reset credit…") : redeem.status}
         </span>
       ) : null}
