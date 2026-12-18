@@ -2850,6 +2850,39 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  describe.skipIf(isWindowsHost)("a running command whose chat is archived", () => {
+    it.effect.each([
+      ["while a server watches it", "command-running-archived", false],
+      ["while no server runs", "command-running-archived-restart", true],
+    ] as const)("tells its task so %s, though the first telling is lost", ([, name, restart]) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(name);
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const ends = yield* losingEnds(1, chat.threadId);
+        const archive = endTurn(chat.threadId).pipe(
+          Effect.andThen(threads.dispatch(archiveOf(chat.threadId))),
+        );
+        const start = (runner: CommandRunner.CommandRunner["Service"]) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: WAIT_FOR_GO }));
+        const running = restart
+          ? yield* withServer(start).pipe(
+              Effect.tap(() => archive),
+              Effect.tap(() => withServer(() => Deferred.await(ends.told)).pipe(ends.on)),
+            )
+          : yield* withServer((runner) =>
+              start(runner).pipe(
+                Effect.tap(() => archive),
+                Effect.tap(() => Deferred.await(ends.told)),
+              ),
+            ).pipe(ends.on);
+        assert.equal(ends.attempts(), 2);
+        const task = yield* taskOf(chat.threadId, running.taskId);
+        assert.equal(task?.status, "interrupted");
+        assert.match(task?.result ?? "", /^Stopped: the chat was archived\./);
+      }),
+    );
+  });
+
   it.effect("returns the same task when concurrent retries share a clientRequestId", () =>
     Effect.gen(function* () {
       const chat = yield* liveChat("concurrent-retry");

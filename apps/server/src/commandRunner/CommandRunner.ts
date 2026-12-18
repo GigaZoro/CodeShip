@@ -762,6 +762,14 @@ const make = Effect.gen(function* () {
   >();
   /** Why a cancelled command was cancelled, for its report; a restart before it loses only this. */
   const cancelReasons = new Map<string, string>();
+  /** Running commands stopped because their chat closed, for their end; adoption reads it again. */
+  const closedChats = new Map<string, "archived" | "deleted">();
+  const chatClosed = (why: "archived" | "deleted") => ({
+    status: "interrupted" as const,
+    result: `Stopped: the chat was ${why}.`,
+  });
+  const closedChatOf = (row: CommandRunRow) =>
+    row.status === "stopped" ? closedChats.get(row.task_id) : undefined;
   /**
    * Read once a failed exit is settled, before its report, while the holder still keeps the
    * command's scope and its counters; null when the exit was not a memory kill.
@@ -1389,6 +1397,7 @@ const make = Effect.gen(function* () {
       identityDue.delete(row.task_id);
       checkFailures.delete(row.task_id);
       cancelReasons.delete(row.task_id);
+      closedChats.delete(row.task_id);
       memoryKills.delete(row.task_id);
     }
   };
@@ -1469,6 +1478,7 @@ const make = Effect.gen(function* () {
     );
     const unproven = `CodeShip could not prove that process ${row.pid} was this command's, so it did not stop it; the command may still be running.`;
     const reason = row.status === "stopped" ? cancelReasons.get(row.task_id) : undefined;
+    const closed = closedChatOf(row);
     const ending =
       row.status === "unstarted"
         ? `Could not start the command: ${row.launch_error ?? "the server stopped before launch completed."}`
@@ -1480,21 +1490,30 @@ const make = Effect.gen(function* () {
               : cleanup === "pending"
                 ? `Timed out after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
                 : `Timed out and was stopped after ${elapsed}.`
-          : row.status === "stopped"
-            ? isUnproven(row)
-              ? `Cancelled after ${elapsed}. ${unproven}`
-              : cleanup === "never-started"
-                ? "Cancelled before the command started."
-                : cleanup === "pending"
-                  ? `Cancelled after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
-                  : `Cancelled and stopped after ${elapsed}.`
-            : row.status === "lost"
-              ? row.lost_reason === "no-pid"
-                ? "The command's deadline passed, but its ownership could not be established. Monitoring ended without stopping any process; the command may still be running."
-                : `Ended after at most ${elapsed} without an exit status: it was killed, or this machine restarted.`
-              : row.exit_code === null
-                ? `Ended after ${elapsed} with an unreadable exit status.`
-                : `Exited with code ${row.exit_code} after ${elapsed}.`;
+          : closed !== undefined
+            ? [
+                chatClosed(closed).result,
+                ...(isUnproven(row)
+                  ? [unproven]
+                  : cleanup === "pending"
+                    ? ["Cleanup is still pending; CodeShip keeps trying to stop the command."]
+                    : []),
+              ].join(" ")
+            : row.status === "stopped"
+              ? isUnproven(row)
+                ? `Cancelled after ${elapsed}. ${unproven}`
+                : cleanup === "never-started"
+                  ? "Cancelled before the command started."
+                  : cleanup === "pending"
+                    ? `Cancelled after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
+                    : `Cancelled and stopped after ${elapsed}.`
+              : row.status === "lost"
+                ? row.lost_reason === "no-pid"
+                  ? "The command's deadline passed, but its ownership could not be established. Monitoring ended without stopping any process; the command may still be running."
+                  : `Ended after at most ${elapsed} without an exit status: it was killed, or this machine restarted.`
+                : row.exit_code === null
+                  ? `Ended after ${elapsed} with an unreadable exit status.`
+                  : `Exited with code ${row.exit_code} after ${elapsed}.`;
     const logPath = logPathOf(row);
     const maxChars = isCleanExit(row) ? RESULT_SUCCESS_TAIL_CHARS : RESULT_FAILURE_TAIL_CHARS;
     const output = yield* readTail(row, maxChars);
@@ -1602,11 +1621,15 @@ const make = Effect.gen(function* () {
       if (!cleanupPending) yield* settle({ ...row, delivered_at: yield* nowIso });
       return;
     }
-    const status = isCleanExit(row)
-      ? "completed"
-      : row.status === "stopped"
-        ? "cancelled"
-        : "failed";
+    const closed = closedChatOf(row);
+    const status =
+      closed !== undefined
+        ? chatClosed(closed).status
+        : isCleanExit(row)
+          ? "completed"
+          : row.status === "stopped"
+            ? "cancelled"
+            : "failed";
     const report = yield* resultText(row, cleanup);
     // Recorded before the task wakes its agent, so a receipt read on that wake carries the hash.
     const hashed = { ...row, output_tail_sha256: report.outputTailSha256 };
@@ -2304,8 +2327,8 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * The task got its result elsewhere: a cancel, Stop, or the thread archived. A queued command has
-   * nothing to stop, so its record goes.
+   * The task got its result elsewhere: a cancel or Stop. A queued command has nothing to stop, so
+   * its record goes.
    */
   const stopForTask = (taskId: string) =>
     lock.withPermits(1)(
@@ -2318,38 +2341,32 @@ const make = Effect.gen(function* () {
   /**
    * A thread that is archived or deleted keeps nothing running. It looks under the lock, so a
    * command still starting is watched by then, and run() starts none for a closed thread after.
-   * A queued command has nothing to stop: its task is told, again each pass until it records it.
+   * Each task is told why as every end is, again each pass until it records it.
    */
   const stopForThread = Effect.fn("CommandRunner.stopForThread")(function* (
     threadId: ThreadId,
     why: "archived" | "deleted",
   ) {
-    const running = yield* lock.withPermits(1)(
+    yield* lock.withPermits(1)(
       Effect.gen(function* () {
         const waiting = queue.filter((row) => row.thread_id === threadId);
         for (const row of waiting) queue.splice(queue.indexOf(row), 1);
         yield* Effect.forEach(waiting, (row) =>
           endUnstarted({ row, ...chatClosed(why) }).pipe(Effect.ignore({ log: true })),
         );
-        return [...watched.values()].filter(
+        const running = [...watched.values()].filter(
           (row) => row.thread_id === threadId && row.status === "running",
         );
+        // A stop that fails here stays pending, and the watch tries it again.
+        yield* Effect.forEach(running, (row) => {
+          closedChats.set(row.task_id, why);
+          return requestStopLocked(row.task_id, "stopped").pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("command-runner.stop-failed", { taskId: row.task_id, cause }),
+            ),
+          );
+        });
       }),
-    );
-    yield* Effect.forEach(running, (row) =>
-      threads
-        .dispatch({
-          type: "delegated_task.command.complete",
-          commandId: CommandId.make(`command:command-task-${why}:${row.task_id}`),
-          parentThreadId: threadId,
-          taskId: NodeId.make(row.task_id),
-          ...chatClosed(why),
-        })
-        .pipe(
-          Effect.ignore,
-          // A deleted thread records nothing, so its command is stopped here.
-          Effect.andThen(stopForTask(row.task_id)),
-        ),
     );
   });
 
@@ -2757,11 +2774,6 @@ const make = Effect.gen(function* () {
   const couldNotStart = (message: string) => ({
     status: "failed" as const,
     result: `Could not start the command: ${message}`,
-  });
-
-  const chatClosed = (why: "archived" | "deleted") => ({
-    status: "interrupted" as const,
-    result: `Stopped: the chat was ${why}.`,
   });
 
   /**
@@ -3647,18 +3659,11 @@ const make = Effect.gen(function* () {
       return yield* endUnstarted({ row, ...chatClosed(task.threadClosed) });
     }
     watched.set(row.task_id, row);
-    if (row.status !== "running" || (task !== undefined && task.threadClosed === null)) return;
-    if (task?.threadClosed != null) {
-      yield* threads
-        .dispatch({
-          type: "delegated_task.command.complete",
-          commandId: CommandId.make(`command:command-task-${task.threadClosed}:${row.task_id}`),
-          parentThreadId: task.parentThreadId,
-          taskId: task.taskId,
-          ...chatClosed(task.threadClosed),
-        })
-        .pipe(Effect.ignore({ log: true }));
-    }
+    const closed = task?.threadClosed ?? null;
+    // Also one stopped before its end reached its task: the server stopped between the two.
+    if (closed !== null && (row.status === "running" || row.status === "stopped"))
+      closedChats.set(row.task_id, closed);
+    if (row.status !== "running" || (task !== undefined && closed === null)) return;
     yield* requestStopLocked(row.task_id, "stopped");
   });
 
