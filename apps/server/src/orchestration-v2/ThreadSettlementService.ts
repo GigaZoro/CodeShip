@@ -81,6 +81,7 @@ import {
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import { withGitSpawnBudget } from "../vcs/GitSpawnBudget.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 
 export interface SettlementPullRequest {
   readonly state: "open" | "closed" | "merged";
@@ -1298,7 +1299,7 @@ export const make = Effect.gen(function* () {
   // Its own queue: a handoff must not delay the other settle rules.
   const parkWorker = yield* makeDrainableWorker((threadId: ThreadId) =>
     (parkedWork === undefined ? Effect.void : parkThread(parkedWork, threadId)).pipe(
-      Effect.provideService(GitVcsDriver.BackgroundGitWork, true),
+      Effect.provideService(VcsProcess.Background, true),
       withGitSpawnBudget("thread-parking", SETTLEMENT_SWEEP_SPAWN_BUDGET),
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
@@ -1969,7 +1970,7 @@ export const make = Effect.gen(function* () {
     threadId?: ThreadId,
   ) =>
     sweep(mergedPullRequest, threadId).pipe(
-      Effect.provideService(GitVcsDriver.BackgroundGitWork, true),
+      Effect.provideService(VcsProcess.Background, true),
       withGitSpawnBudget("thread-settlement-sweep", SETTLEMENT_SWEEP_SPAWN_BUDGET),
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),

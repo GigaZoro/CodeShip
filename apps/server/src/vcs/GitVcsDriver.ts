@@ -459,11 +459,6 @@ export const DefaultCommandTimeout = Context.Reference<Duration.Duration>(
   { defaultValue: () => Duration.millis(DEFAULT_COMMAND_TIMEOUT_MS) },
 );
 
-/** Set by background discovery so its Git commands run in their own small lane, not the user's. */
-export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGitWork", {
-  defaultValue: () => false,
-});
-
 /**
  * Optional hook run before a Git command starts, outside spawn error conversion so test guards can
  * fail with a defect instead of turning into a typed GitCommandError.
