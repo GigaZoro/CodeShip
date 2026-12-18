@@ -8286,6 +8286,28 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for memory
         );
       }),
   );
+
+  it.effect(
+    "tells a task whose command was never recorded that it did not start, until it takes it",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-unrecorded");
+        const memory = yield* shortMemory;
+        const waiting = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: "echo started" })),
+        ).pipe(memory.on);
+        // What a server leaves that stopped between recording the task and its command.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM command_runs WHERE task_id = ${waiting.taskId}`;
+        // The next server's adoption tells it first, and that telling is lost.
+        const ends = yield* losingEnds(1, chat.threadId);
+        yield* withServer(() => Deferred.await(ends.told)).pipe(ends.on);
+        assert.equal(ends.attempts(), 2);
+        const task = yield* taskOf(chat.threadId, waiting.taskId);
+        assert.equal(task?.status, "failed");
+        assert.equal(task?.result, "CodeShip stopped before this command started. Run it again.");
+      }),
+  );
 });
 
 const SATURATION: CpuAdmission.CpuSaturation = {
