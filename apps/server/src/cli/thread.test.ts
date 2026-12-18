@@ -7,6 +7,7 @@ import { assert, it } from "@effect/vitest";
 import { AuthSessionId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
@@ -439,6 +440,55 @@ it.live("release-worktree binds every owner across aliased checkout parents", ()
     yield* issue("root", ownerCheckout);
     assert.isUndefined((yield* request).family);
   }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "release-worktree prints a metadata refusal that names its fix without the umask hint",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { temp, checkout, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      yield* fs.link(path.join(checkout, "README.md"), path.join(temp, "other name"));
+
+      const refusal = yield* Effect.flip(release("owner", checkout));
+
+      assert.deepStrictEqual(
+        { tag: refusal._tag, message: refusal.message },
+        {
+          tag: "ThreadUsageError",
+          message:
+            'Cannot preserve tracked POSIX metadata. unverified hard links at "README.md". Another name links to the same data: replace it with its own copy (cp -p it to a new name, then move the copy over it). If find -samefile shows that name is an ignored file in the checkout, release with --save-ignored.',
+        },
+      );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "release-worktree adds the umask and an inspection hint to a refusal without a named fix",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { checkout, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      const readme = path.join(checkout, "README.md");
+      yield* fs.writeFileString(readme, "# staged\n");
+      yield* git(checkout, ["add", "README.md"]);
+      yield* fs.chmod(readme, 0o600);
+      const umask = process.umask().toString(8).padStart(4, "0");
+
+      const refusal = yield* Effect.flip(release("owner", checkout));
+
+      assert.deepStrictEqual(
+        { tag: refusal._tag, message: refusal.message },
+        {
+          tag: "ThreadUsageError",
+          message: `Cannot preserve tracked POSIX metadata. Cannot verify the index against HEAD. Check for staged changes. (umask ${umask}). Inspect the checkout and retry release-worktree.`,
+        },
+      );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
 /** Answers each tool call with the next scripted response for that tool. */

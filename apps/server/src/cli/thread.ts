@@ -31,6 +31,11 @@ import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 
+import {
+  octalMode,
+  TrackedMetadataRefusal,
+} from "../../../../scripts/lib/posix-worktree-metadata.ts";
+
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
@@ -1189,11 +1194,14 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
         Effect.catchTags({
           GitCommandError: (error) =>
             Effect.fail(
-              error.operation === "WorktreeRelease.trackedModes"
-                ? new ThreadUsageError({
-                    detail: `${error.detail} (umask ${serverUmask?.toString(8).padStart(4, "0")}). Inspect the checkout and retry release-worktree.`,
-                  })
-                : error,
+              error.operation !== "WorktreeRelease.trackedModes"
+                ? error
+                : new ThreadUsageError({
+                    detail:
+                      error.cause instanceof TrackedMetadataRefusal
+                        ? error.detail
+                        : `${error.detail} (umask ${octalMode(serverUmask ?? process.umask())}). Inspect the checkout and retry release-worktree.`,
+                  }),
             ),
           WorktreeBackupError: (error) =>
             Effect.fail(new ThreadUsageError({ detail: error.message })),

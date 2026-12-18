@@ -805,7 +805,11 @@ shell's umask. If the server's umask changes, CodeShip pauses removal and recove
 If a regular file has stricter permissions than Git would create, CodeShip saves its mode
 in the release receipt and tests a fresh copy. The server checks again before removal.
 On a follow-up, CodeShip restores those permissions only for the same path and Git blob.
-If a check fails, inspect the reported path and preserve any local changes before retrying.
+If a check fails, the command refuses before it saves anything. For a file's owner,
+permissions, hard links or provenance, the refusal names the path and the step that clears it.
+For example, when pnpm hard-links a tracked package folder into
+`node_modules` through a `file:` dependency, replace each tracked file in that folder with its
+own copy, then release with `--save-ignored`.
 You do not need to grant group write access to release the checkout.
 
 For a checkout with verified CodeShip setup, the release command can recreate the verified
@@ -844,7 +848,8 @@ or replaced files without a matching saved file keep the checkout. Tracked chang
 ordinary untracked files also keep it.
 
 The server checks the request at startup and every minute and waits for delivery and
-process teardown. To withdraw a pending request, remove the printed request file.
+process teardown. Queuing the release again replaces a pending request. A run that finishes
+in the owning thread after the request withdraws it.
 Once it has moved to `.releasing`, wait for the result before reusing the checkout.
 **Storage & cleanup** shows the reason a checkout was kept. After an interrupted family
 removal, a follow-up can resume the original checkout once CodeShip verifies its identity,

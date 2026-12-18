@@ -15,11 +15,23 @@ spec = json.loads(sys.argv[1])
 digest = hashlib.sha256()
 count = 0
 current_path = b"."
+tracked_mask = tracked_owner = None
 class MetadataHold(Exception):
-    pass
+    def __init__(self, reason, link=None):
+        super().__init__(reason)
+        self.link = link
 def require(ok, reason="metadata could not be verified"):
     if not ok:
         raise MetadataHold(reason)
+def exact(path):
+    # A remedy names a path only in full.
+    display = json.dumps(os.fsdecode(path), ensure_ascii=True)
+    return display if len(display) <= 360 else None
+def shown(path):
+    # Paths may have newlines, undecodable bytes, or many components.
+    raw = path if len(path) <= 720 else path[:360] + b"..." + path[-360:]
+    display = json.dumps(os.fsdecode(raw), ensure_ascii=True)
+    return display if len(display) <= 360 else display[:140] + "..." + display[-217:]
 def report_hold(kind, error, trace):
     if isinstance(error, MetadataHold):
         reason = str(error)
@@ -27,13 +39,18 @@ def report_hold(kind, error, trace):
         reason = errno.errorcode.get(error.errno, "OS error") + ": " + os.strerror(error.errno)
     else:
         reason = "inspector could not read the Git index or filesystem metadata"
-    # Paths may have newlines, undecodable bytes, or many components. Never print native
-    # command arguments, attribute values, or a traceback into the user's cleanup report.
-    raw = current_path if len(current_path) <= 720 else current_path[:360] + b"..." + current_path[-360:]
-    display = json.dumps(os.fsdecode(raw), ensure_ascii=True)
-    if len(display) > 360:
-        display = display[:140] + "..." + display[-217:]
-    print(json.dumps({"path": display, "reason": reason}), file=sys.stderr)
+    # Never print native command arguments, attribute values, or a traceback into the
+    # user's cleanup report.
+    report = {"path": shown(current_path), "reason": reason}
+    if isinstance(error, MetadataHold) and error.link:
+        other, folder = (exact(name) for name in error.link)
+        if other and folder:
+            report.update(other=other, folder=folder)
+    if reason == "nonstandard permissions" and tracked_mask is not None:
+        report["umask"] = tracked_mask
+    if reason == "unexpected owner or group" and tracked_owner is not None:
+        report["owner"] = tracked_owner
+    print(json.dumps(report), file=sys.stderr)
 if spec.get("tracked") or spec.get("modeFiles"):
     sys.excepthook = report_hold
     def timed_out(signum, frame):
@@ -152,12 +169,45 @@ def verify_blob(fd, st, oid):
     require(st.st_ctime_ns == os.fstat(fd).st_ctime_ns, "tracked file changed")
     os.lseek(fd, 0, os.SEEK_SET)
 
+def pnpm_alias(st):
+    # A pnpm file: dependency hard-links a tracked package folder into its virtual store. Only
+    # those aliases are searched, so a hold the release worker repeats every minute stays cheap.
+    parts = current_path.split(b"/")
+    store = b"node_modules/.pnpm/"
+    try:
+        with os.scandir(store) as entries:
+            linked = [entry.name for entry in entries if b"@file+" in entry.name]
+        for name in linked:
+            modules = store + name + b"/node_modules/"
+            packages = []
+            with os.scandir(modules) as entries:
+                for entry in entries:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if not entry.name.startswith(b"@"):
+                        packages.append(entry.name)
+                        continue
+                    with os.scandir(entry.path) as scoped:
+                        packages += [entry.name + b"/" + package.name for package in scoped
+                                     if package.is_dir(follow_symlinks=False)]
+            for package in packages:
+                for depth in range(1, len(parts)):
+                    alias = modules + package + b"/" + b"/".join(parts[depth:])
+                    try:
+                        if os.path.samestat(os.stat(alias, follow_symlinks=False), st):
+                            return alias, b"/".join(parts[:depth])
+                    except (FileNotFoundError, NotADirectoryError):
+                        pass
+    except (MetadataHold, OSError):
+        pass
+    return None
+
 saved_modes = []
 def inspect_tracked(root, root_st):
-    global current_path
+    global current_path, tracked_mask, tracked_owner
     mask = os.umask(0)
     os.umask(mask)
-    mask = spec.get("serverUmask", mask)
+    mask = tracked_mask = spec.get("serverUmask", mask)
     current_path = b".git"
     git_st = os.stat(".git", dir_fd=root, follow_symlinks=False)
     if stat.S_ISLNK(git_st.st_mode):
@@ -178,10 +228,12 @@ def inspect_tracked(root, root_st):
             provenance = stable_metadata(marker, st)
     current_path = b"."
     group = os.stat("..", dir_fd=root).st_gid if sys.platform == "darwin" else os.getegid()
+    tracked_owner = "%d:%d" % (os.geteuid(), group)
     def plain(st, mode, value):
         require(st.st_uid == os.geteuid() and st.st_gid == group, "unexpected owner or group")
         require(stat.S_IMODE(st.st_mode) == mode, "nonstandard permissions")
-        require(stat.S_ISDIR(st.st_mode) or st.st_nlink == 1, "unverified hard links")
+        if not stat.S_ISDIR(st.st_mode) and st.st_nlink != 1:
+            raise MetadataHold("unverified hard links", pnpm_alias(st))
         require(not value or value == provenance, "foreign provenance")
     def walk(parent, entries, depth):
         global current_path
@@ -436,19 +488,75 @@ print(json.dumps(saved_modes) if spec.get("captureModes") else digest.hexdigest(
 
 const inspectorPath = "/usr/bin/python3";
 
+interface TrackedMetadataIssue {
+  readonly reason: string;
+  readonly path: string;
+  readonly other?: string;
+  readonly folder?: string;
+  readonly umask?: number;
+  readonly owner?: string;
+}
+
+const ownCopy = "with its own copy (cp -p it to a new name, then move the copy over it)";
+
+export const octalMode = (mode: number) => mode.toString(8).padStart(4, "0");
+
+// The release refusal and every report of it (CLI, cleanup report, doctor) print this text,
+// so each reason names the step that removes it.
+const trackedMetadataRemedy: Record<string, (issue: TrackedMetadataIssue) => string | undefined> = {
+  "unexpected owner or group": (issue) =>
+    issue.owner && `Change its owner and group to ${issue.owner} with chown -h.`,
+  "nonstandard permissions": ({ umask }) =>
+    umask === undefined
+      ? undefined
+      : `Under umask ${octalMode(umask)}, Git creates tracked files as ${octalMode(0o666 & ~umask)} (${octalMode(0o777 & ~umask)} when executable) and folders as ${octalMode(0o777 & ~umask)}: set those permissions with chmod.`,
+  // Breaking a link changes the other name's metadata, which a setup proof records.
+  "unverified hard links": ({ other, folder }) =>
+    other && folder
+      ? `Its other name is ${other}: pnpm linked the package folder ${folder} into node_modules. Replace each tracked file in that folder ${ownCopy}. That changes the setup output, so release with --save-ignored.`
+      : `Another name links to the same data: replace it ${ownCopy}. If find -samefile shows that name is an ignored file in the checkout, release with --save-ignored.`,
+  "foreign provenance": () =>
+    "If it holds no change you need, delete it and restore it with git checkout run from a CodeShip chat, so it carries the checkout's provenance.",
+};
+
+/** A tracked-metadata refusal whose message names the step that removes it. */
+// @effect-diagnostics-next-line extendsNativeError:off - runs before workspace dependencies are installed without an Effect runtime.
+export class TrackedMetadataRefusal extends Error {}
+
+function trackedMetadataError(issue: TrackedMetadataIssue): Error {
+  const refusal = `${issue.reason} at ${issue.path}`;
+  const remedy = trackedMetadataRemedy[issue.reason]?.(issue);
+  return remedy ? new TrackedMetadataRefusal(`${refusal}. ${remedy}`) : new Error(refusal);
+}
+
+const displayedPath = (value: unknown) =>
+  typeof value === "string" && /^"[\x20-\x7e]{0,360}"$/.test(value);
+const optional = (valid: (value: unknown) => boolean) => (value: unknown) =>
+  value === undefined || valid(value);
+const issueFields: Record<keyof TrackedMetadataIssue, (value: unknown) => boolean> = {
+  reason: (value) => typeof value === "string" && /^[\x20-\x7e]{1,160}$/.test(value),
+  path: displayedPath,
+  other: optional(displayedPath),
+  folder: optional(displayedPath),
+  umask: optional(
+    (value) => Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 0o777,
+  ),
+  owner: optional((value) => typeof value === "string" && /^\d{1,10}:\d{1,10}$/.test(value)),
+};
+
+function parseTrackedMetadataIssue(stderr: string): TrackedMetadataIssue | undefined {
+  const issue = JSON.parse(stderr) as Record<string, unknown> | null;
+  return issue && Object.entries(issueFields).every(([key, valid]) => valid(issue[key]))
+    ? (issue as unknown as TrackedMetadataIssue)
+    : undefined;
+}
+
 async function trackedInspectionError(cause: unknown): Promise<Error> {
   if (cause instanceof Error) {
     if ("stderr" in cause && typeof cause.stderr === "string") {
       try {
-        const issue = JSON.parse(cause.stderr) as { path?: unknown; reason?: unknown } | null;
-        if (
-          typeof issue?.path === "string" &&
-          typeof issue.reason === "string" &&
-          /^"[\x20-\x7e]{0,360}"$/.test(issue.path) &&
-          /^[\x20-\x7e]{1,160}$/.test(issue.reason)
-        ) {
-          return new Error(`${issue.reason} at ${issue.path}`);
-        }
+        const issue = parseTrackedMetadataIssue(cause.stderr);
+        if (issue) return trackedMetadataError(issue);
       } catch {
         // Startup failures have no structured report. Only expose the process status below.
       }
@@ -533,7 +641,8 @@ export async function inspectPosixMetadata(
         cwd,
         signal,
         timeout: inspectorTimeoutMs,
-        maxBuffer: "tracked" in selection && selection.captureModes ? 4 * 1024 * 1024 : 1024,
+        // A hold report carries up to three escaped 360-character paths.
+        maxBuffer: "tracked" in selection && selection.captureModes ? 4 * 1024 * 1024 : 4096,
         encoding: "utf8",
       },
     );

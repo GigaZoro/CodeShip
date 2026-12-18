@@ -76,7 +76,10 @@ import {
 } from "./worktreeBackup.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
-import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
+import {
+  inspectPosixMetadata,
+  octalMode,
+} from "../../../../scripts/lib/posix-worktree-metadata.ts";
 import {
   hasSetupOnlyStatus,
   inspectSetupProof,
@@ -308,7 +311,7 @@ type RestoreThread = Pick<
 const umaskHold = ({ posixUmask }: ReleaseRequest) => {
   if (posixUmask === undefined || (!windowsSetupHost && posixUmask === process.umask()))
     return null;
-  return `Server umask changed. This release requires umask ${posixUmask.toString(8).padStart(4, "0")}. Check the server's permissions before retrying.`;
+  return `Server umask changed. This release requires umask ${octalMode(posixUmask)}. Check the server's permissions before retrying.`;
 };
 
 export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(function* <E, E2>(
@@ -507,12 +510,13 @@ const reproduceModes = (
     serverUmask,
   );
 
-const captureModes = Effect.fn("WorktreeRelease.captureModes")(function* (request: ReleaseRequest) {
-  if (windowsSetupHost) return request;
+// Runs before the backup, so a checkout that cannot be released leaves none behind.
+const checkModes = Effect.fn("WorktreeRelease.checkModes")(function* (request: ReleaseRequest) {
+  if (windowsSetupHost) return undefined;
   const cwd = request.worktreePath;
   const index = yield* trackedIndex(cwd);
   const files = yield* inspectTrackedModes(cwd, index, true, request.posixUmask);
-  if (!files.length) return request;
+  if (!files.length) return undefined;
   if (!(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args))))
     return yield* modeError(cwd, familyHookUnavailable);
   const registration = yield* registeredReleaseCheckout(request, cwd);
@@ -528,9 +532,19 @@ const captureModes = Effect.fn("WorktreeRelease.captureModes")(function* (reques
       return yield* modeError(cwd, "Sparse checkout cannot guarantee the saved permissions.");
   }
   yield* reproduceModes(cwd, files, index, true, request.posixUmask);
+  return { registration, files };
+});
+
+// The binding covers the backup, so it is computed after it. The server inspects again at removal.
+const bindModes = Effect.fn("WorktreeRelease.bindModes")(function* (
+  request: ReleaseRequest,
+  checked: Effect.Success<ReturnType<typeof checkModes>>,
+) {
+  if (!checked) return request;
+  const { registration, files } = checked;
   const captured = {
     ...request,
-    directoryIdentity: yield* checkoutDirectoryIdentity(cwd),
+    directoryIdentity: yield* checkoutDirectoryIdentity(request.worktreePath),
     trackedModesV1: {
       ...registration,
       registration: yield* gitFileIdentity(NodePath.join(registration.admin, "gitdir")),
@@ -541,6 +555,12 @@ const captureModes = Effect.fn("WorktreeRelease.captureModes")(function* (reques
   captured.trackedModesV1.binding = modeBinding(captured);
   return captured;
 });
+
+const isGitCommandError = Schema.is(GitCommandError);
+const modeFailure = (cwd: string) => (error: unknown) =>
+  isGitCommandError(error) && error.operation === "WorktreeRelease.trackedModes"
+    ? error
+    : modeError(cwd, "Cannot verify the checkout or restore a trial copy.", error);
 
 const sameTrackedFiles = Schema.toEquivalence(trackedFiles);
 const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
@@ -1665,6 +1685,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       ? { directoryIdentity: yield* checkoutDirectoryIdentity(cwd) }
       : {}),
   });
+  const modes = yield* checkModes(request).pipe(Effect.mapError(modeFailure(cwd)));
   const extras = input.saveIgnored
     ? null
     : yield* captureSetupExtras(cwd).pipe(
@@ -1703,9 +1724,11 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
                       catch: releaseIoError("discard the unpublished backup", saved),
                     }),
                   ),
-                  Effect.catch(() =>
+                  Effect.catch((cause) =>
                     Effect.logWarning("Retained unpublished worktree backup", {
                       threadId: input.threadId,
+                      savedFiles: saved,
+                      cause,
                     }),
                   ),
                 )
@@ -1737,13 +1760,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     ...(savedSetupCaches ? { savedSetupCaches } : {}),
     ...(extras?.records === "" ? { requiresSetupProof: true as const } : {}),
   };
-  const approved = yield* captureModes(savedRequest).pipe(
-    Effect.mapError((error) =>
-      error._tag === "GitCommandError" && error.operation === "WorktreeRelease.trackedModes"
-        ? error
-        : modeError(cwd, "Cannot verify the checkout or restore a trial copy.", error),
-    ),
-  );
+  const approved = yield* bindModes(savedRequest, modes).pipe(Effect.mapError(modeFailure(cwd)));
   const body = yield* encodeRequest(approved);
   const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
   const dbPath = input.dbPath ?? path.join(input.stateDir, STATE_DB_FILENAME);

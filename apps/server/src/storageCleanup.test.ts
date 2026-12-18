@@ -1303,6 +1303,71 @@ const packageRelease = Effect.fn("test.packageRelease")(function* () {
 const withLinkLimit = (limit: bigint, link = NodeFSP.link) =>
   Effect.provideService(BackupLinks, { limit: async () => limit, link });
 
+it.live.skipIf(isWindowsHost)(
+  "refuses a pnpm-linked package folder before any backup and names the fix that releases it",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, worktree, command, input, config } = yield* packageRelease();
+        const tracked = NodePath.join(worktree, "modules/pkg/src/index.ts");
+        yield* fs.makeDirectory(NodePath.dirname(tracked), { recursive: true });
+        yield* fs.writeFileString(tracked, "export {};\n");
+        yield* command(worktree, ["add", "modules/pkg"]);
+        yield* command(worktree, ["commit", "-m", "local package"]);
+        const alias = NodePath.join(
+          worktree,
+          "node_modules/.pnpm/pkg@file+modules+pkg/node_modules/pkg/src/index.ts",
+        );
+        yield* fs.makeDirectory(NodePath.dirname(alias), { recursive: true });
+        yield* fs.link(tracked, alias);
+        const releases = NodePath.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+        const before = yield* fs.readDirectory(releases);
+        let links = 0;
+        const counted = withLinkLimit(10n, async (from, to) => {
+          links++;
+          await NodeFSP.link(from, to);
+        });
+
+        const refusal = yield* Effect.flip(queueWorktreeRelease(input).pipe(counted));
+
+        expect(refusal.message).toContain(
+          'unverified hard links at "modules/pkg/src/index.ts". Its other name is "node_modules/.pnpm/pkg@file+modules+pkg/node_modules/pkg/src/index.ts": pnpm linked the package folder "modules/pkg" into node_modules. Replace each tracked file in that folder with its own copy (cp -p it to a new name, then move the copy over it). That changes the setup output, so release with --save-ignored.',
+        );
+        expect(links).toBe(0);
+        expect(yield* fs.readDirectory(releases)).toEqual(before);
+
+        yield* fs.copyFile(tracked, `${tracked}.copy`);
+        yield* fs.rename(`${tracked}.copy`, tracked);
+        const { savedFiles } = yield* queueWorktreeRelease(input).pipe(counted);
+        expect(savedFiles).toBeDefined();
+      }),
+    ),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "refuses staged changes beside stricter tracked modes before any backup",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, worktree, command, input } = yield* packageRelease();
+        const regular = NodePath.join(worktree, "tracked.txt");
+        yield* fs.writeFileString(regular, "staged\n");
+        yield* command(worktree, ["add", "tracked.txt"]);
+        yield* fs.chmod(regular, 0o600);
+        let links = 0;
+        const counted = withLinkLimit(10n, async (from, to) => {
+          links++;
+          await NodeFSP.link(from, to);
+        });
+
+        const refusal = yield* Effect.flip(queueWorktreeRelease(input).pipe(counted));
+
+        expect(refusal.message).toContain("Check for staged changes.");
+        expect(links).toBe(0);
+      }),
+    ),
+);
+
 it.live.skipIf(isWindowsHost)("releases stricter tracked modes only as queued", () =>
   runCleanupTest(
     Effect.gen(function* () {
