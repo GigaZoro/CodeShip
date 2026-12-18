@@ -310,13 +310,16 @@ const QUOTE_NESTING_MAX = 32;
 // What a word holds in place of an expansion, whose value the check cannot know.
 const EXPANSION = "\0";
 const REDIRECTION_OPERATOR = /&>>?|>>|>&|>\||<&|<>|<<<|[<>]/y;
-// The operators whose target is a file the step writes.
+// The operators that send a step's output to a file, unless they name another descriptor.
 const OUTPUT_REDIRECTION = new Set([">", ">>", ">|", "&>", "&>>"]);
 // Interpreters of another language, which read heredoc text as their own code.
 const OTHER_LANGUAGE = /^(?:node|deno|bun|python[\d.]*|ruby|perl|php)(?:\.exe)?$/i;
 const FILE_EXTENSION = /[^/\\.]\.\w+$/;
 const SHELL_SCRIPT_FILE = /\.(?:sh|bash|zsh|ksh|ps1|cmd|bat)$/i;
 const PRINTS_OPERANDS = new Set(["echo", "printf"]);
+const COPIES_INPUT = new Set(["cat", "tee"]);
+// Commands that run the command string given after `-c` or `--command`.
+const RUNS_COMMAND_STRING = /^(?:flock|su|runuser|script)$/;
 // What a `$` expands without braces: a digit, a name or a special parameter.
 const PARAMETER = /\d|\w+|[@*#?$!-]/y;
 // A word after these still starts a command; `time` times the pipeline after it.
@@ -336,6 +339,10 @@ function scriptOf(executable: string, args: ReadonlyArray<string>): string | und
   };
   if (POWERSHELL.test(executable)) return scriptAfter(/^-c(?:ommand)?$/i);
   if (WINDOWS_CMD.test(executable)) return scriptAfter(/^\/[ck]$/i);
+  if (RUNS_COMMAND_STRING.test(executable)) {
+    const at = args.findIndex((arg) => /^(?:-[a-z]*c|--command)$/.test(arg));
+    return at === -1 ? undefined : args[at + 1];
+  }
   if (!POSIX_SHELL.test(executable)) return undefined;
   let index = 0;
   let runsScript = false;
@@ -353,7 +360,11 @@ function scriptOf(executable: string, args: ReadonlyArray<string>): string | und
 }
 
 const handsScript = (name: string) =>
-  name === "eval" || POSIX_SHELL.test(name) || POWERSHELL.test(name) || WINDOWS_CMD.test(name);
+  name === "eval" ||
+  POSIX_SHELL.test(name) ||
+  POWERSHELL.test(name) ||
+  WINDOWS_CMD.test(name) ||
+  RUNS_COMMAND_STRING.test(name);
 
 /** The word git reads as its subcommand when its own options start at `index`. */
 function gitSubcommand(words: ReadonlyArray<string>, index: number): string {
@@ -395,13 +406,17 @@ function commandIndex(words: ReadonlyArray<string>): number {
 
 /**
  * Whether text a step reads on stdin may run as a shell script: not when another language's
- * interpreter reads it, nor when the step writes it only to files that are not shell scripts.
+ * interpreter reads it, nor when cat or tee copies it only to files that are not shell scripts.
  */
 function mayRunAsScript(words: ReadonlyArray<string>, outputs: ReadonlyArray<string>): boolean {
-  if (OTHER_LANGUAGE.test(basename(words[commandIndex(words)] ?? ""))) return false;
-  return (
-    outputs.length === 0 ||
-    outputs.some((file) => !FILE_EXTENSION.test(file) || SHELL_SCRIPT_FILE.test(file))
+  const index = commandIndex(words);
+  const name = basename(words[index] ?? "");
+  if (OTHER_LANGUAGE.test(name)) return false;
+  if (!COPIES_INPUT.has(name) || outputs.length === 0) return true;
+  const operands =
+    name === "tee" ? words.slice(index + 1).filter((word) => !word.startsWith("-")) : [];
+  return [...outputs, ...operands].some(
+    (file) => file !== "/dev/null" && (!FILE_EXTENSION.test(file) || SHELL_SCRIPT_FILE.test(file)),
   );
 }
 
@@ -423,9 +438,9 @@ function isGitWriteStep(words: ReadonlyArray<string>, depth: number, clues: GitC
       if (GIT_HISTORY_WRITE.has(subcommand)) return true;
       clues.expandedSubcommand ||= subcommand.includes(EXPANSION);
     } else if (handsScript(name)) {
-      // The words after a shell are its script and that script's arguments.
+      // The words after a shell's script are that script's arguments.
       const script = scriptOf(name, words.slice(at + 1));
-      return script !== undefined && readsGitWrite(script, depth + 1, "script", clues);
+      if (script !== undefined) return readsGitWrite(script, depth + 1, "script", clues);
     }
   }
   return false;
@@ -559,6 +574,8 @@ function readsGitWrite(text: string, depth: number, reading: Reading, clues: Git
     let outputs: Array<string> = [];
     let stepHeredocs: Array<Heredoc> = [];
     let hereStrings: Array<string> = [];
+    // What echo or printf printed into a pipe, which a shell after it runs.
+    let printed: string | undefined;
     let parens = 0;
     const cases: Array<"subject" | "in" | "pattern" | "body"> = [];
 
@@ -595,12 +612,21 @@ function readsGitWrite(text: string, depth: number, reading: Reading, clues: Git
         commandPosition &&= keepsPosition;
       }
     };
-    const endStep = () => {
+    const endStep = (piped = false) => {
       endWord();
       const script = mayRunAsScript(words, outputs);
       for (const heredoc of stepHeredocs) heredoc.script = script;
       if (script) for (const text of hereStrings) readNested(text, scriptDepth + 1, "script");
-      if (words.length > 0 && isGitWriteStep(words, scriptDepth, clues)) found = true;
+      if (words.length > 0) {
+        const index = commandIndex(words);
+        const name = basename(words[index] ?? "");
+        const readsStdin =
+          (handsScript(name) && scriptOf(name, words.slice(index + 1)) === undefined) ||
+          name.includes(EXPANSION);
+        if (printed !== undefined && readsStdin) readNested(printed, scriptDepth + 1, "script");
+        printed = piped && PRINTS_OPERANDS.has(name) ? words.slice(index + 1).join(" ") : undefined;
+        if (isGitWriteStep(words, scriptDepth, clues)) found = true;
+      }
       words = [];
       outputs = [];
       stepHeredocs = [];
@@ -656,7 +682,8 @@ function readsGitWrite(text: string, depth: number, reading: Reading, clues: Git
         append(EXPANSION);
       } else if (char === "<" || char === ">" || (char === "&" && next === ">")) {
         // A number or `{name}` right before the operator names the file descriptor it redirects.
-        if (plain && /^(?:\d+|\{\w+\})$/.test(word ?? "")) word = undefined;
+        const descriptor = plain && /^(?:\d+|\{\w+\})$/.test(word ?? "") ? word : undefined;
+        if (descriptor !== undefined) word = undefined;
         endWord();
         commandPosition = false;
         if (char === "<" && next === "<" && text[index + 2] !== "<") {
@@ -666,8 +693,8 @@ function readsGitWrite(text: string, depth: number, reading: Reading, clues: Git
         } else {
           REDIRECTION_OPERATOR.lastIndex = index;
           const operator = REDIRECTION_OPERATOR.exec(text)?.[0] ?? char;
-          redirected =
-            operator === "<<<" ? "text" : OUTPUT_REDIRECTION.has(operator) ? "output" : "target";
+          const output = OUTPUT_REDIRECTION.has(operator) && (descriptor ?? "1") === "1";
+          redirected = operator === "<<<" ? "text" : output ? "output" : "target";
           index += operator.length - 1;
         }
       } else if (char === ";") {
@@ -681,7 +708,7 @@ function readsGitWrite(text: string, depth: number, reading: Reading, clues: Git
         // A `|` joins patterns, and a `(` may open them.
         endWord();
       } else if (char === "&" || char === "|") {
-        endStep();
+        endStep(char === "|" && next !== "|");
         if (next === char || (char === "|" && next === "&")) index += 1;
       } else if (char === "(") {
         endStep();
@@ -727,7 +754,8 @@ function heredocBody(command: string, start: number, { delimiter, stripTabs }: H
   for (let lineStart = start; lineStart < command.length;) {
     const newline = command.indexOf("\n", lineStart);
     const lineEnd = newline === -1 ? command.length : newline;
-    const line = command.slice(lineStart, lineEnd);
+    // The reader takes a `\r` for a blank, so the delimiter word stops before one.
+    const line = command.slice(lineStart, lineEnd).replace(/\r$/, "");
     if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) {
       return { end: lineStart, next: lineEnd + 1 };
     }
@@ -749,7 +777,7 @@ function ansiQuotedEnd(command: string, start: number): number {
  * Whether a step of the command runs git commit, cherry-pick, revert or push, also inside a script
  * it hands a shell, as Codex runs every command. A git word counts anywhere in a step that echo or
  * printf does not just print, and `git "$@"` when the command holds a write word. A heredoc's text
- * reads as a script unless it feeds another language or only files that are not scripts.
+ * reads as a script unless it feeds another language or cat or tee copy it only to non-scripts.
  */
 export function runsGitWrite(command: string): boolean {
   const clues = { expandedSubcommand: false, writeWord: false };

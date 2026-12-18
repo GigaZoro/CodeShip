@@ -341,8 +341,53 @@ describe("runsGitWrite", () => {
     ["echo it's; git push", true],
     ['$"git" push', true],
     ["git </dev/null push origin HEAD", true],
+    ["bash -s <<'EOF' > /tmp/x.txt 2>&1\ngit commit -m x\nEOF", true],
+    ["tee run.sh > /dev/null <<'EOF'\ngit push\nEOF", true],
+    ["env SHELL=/bin/sh git push", true],
+    ["CONFIG_SHELL=/bin/bash git commit -m x", true],
+    ["sh -c 'echo hi' git push", false],
+    ["cat > n.md <<'EOF'\r\nx\r\nEOF\r\ngit push;\r\n", true],
+    ["printf 'git commit -m x\\n' | sh", true],
+    ["echo 'git push' |\n  bash -s", true],
+    ["echo 'git push' | grep git", false],
+    ["echo 'git push' | bash -c 'cat'", false],
+    ["flock f -c 'git push'", true],
+    ["su -c 'git push' bob", true],
+    ["script -qc 'git push' /dev/null", true],
+    ["flock f -c 'echo hi'", false],
   ] as const)("%j writes with git: %s", (command, writes) => {
     expect(ThreadIntent.runsGitWrite(command)).toBe(writes);
+  });
+
+  it("reads text fed to a command as a script whenever it may run, wherever output goes", () => {
+    const outputs = [
+      ...["", " 2>&1", " 2> err.md", " > run.sh", ' > "$f"'].map((o) => [o, true] as const),
+      ...[" > run.log", " > notes.md", " >> out.txt", " > /dev/null"].map(
+        (o) => [o, false] as const,
+      ),
+    ];
+    const fed = (command: string, output: string, pipe: boolean) => [
+      `${command}${output} <<'EOF'\ngit push\nEOF`,
+      `${command} <<EOF${output}\ngit push\nEOF`,
+      `${command} <<< 'git push'${output}`,
+      ...(pipe ? [`echo 'git push' | ${command}${output}`] : []),
+    ];
+    const cases = outputs.flatMap(([output, runnable]) => [
+      // A shell runs its input wherever its output goes.
+      ...["bash", "sh", "bash -s", '"$SHELL"', "sudo bash", "env A=1 sh"].flatMap((shell) =>
+        fed(shell, output, true).map((command) => [command, true] as const),
+      ),
+      // cat and tee copy it, so it may run later only from a script file or from stdout.
+      ...["cat", "tee notes.md", "tee -a log.txt"].flatMap((copier) =>
+        fed(copier, output, false).map((command) => [command, runnable] as const),
+      ),
+      ...["python3", "node"].flatMap((language) =>
+        fed(language, output, true).map((command) => [command, false] as const),
+      ),
+    ]);
+    expect(cases.filter(([command, runs]) => ThreadIntent.runsGitWrite(command) !== runs)).toEqual(
+      [],
+    );
   });
 
   it("counts quoted substitutions nested deeper than it reads as a write", () => {
