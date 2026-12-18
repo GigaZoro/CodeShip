@@ -567,6 +567,23 @@ describe(RULE, () => {
       (index) => `const set${index} = () => { options.concurrent = true; };`,
     ));
 
+  // A change in each test's own callback gives every test a list no other test shares. Each test still folds every
+  // change, so the count grows with tests times changes; the ceiling catches a second pass over the list per test.
+  it("visits each change in a test's own callback at most a fixed number of times per test", () => {
+    const count = 200;
+    const visits = writeVisitsLinting(
+      [
+        'import { it } from "vitest";',
+        "const options = { concurrent: true };",
+        ...Array.from(
+          { length: count },
+          (_, index) => `it("case ${index}", options, () => { options.concurrent = true; });`,
+        ),
+      ].join("\n"),
+    );
+    assert.isAtMost(visits, 6.5 * count * count, `${visits} visits for ${count} tests`);
+  });
+
   rule.valid(
     "ignores a change inside a call or a called function in a branch its test never takes",
     `

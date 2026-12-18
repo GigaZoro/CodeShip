@@ -702,7 +702,8 @@ function anytimeChanges(
       parts.flatMap(({ placed, from, to }) => [...placed.slice(0, from), ...placed.slice(to)]),
     );
   if (own.length > 0) {
-    // Changes in the use's own statement fall among the others in source order, so no other use shares its list.
+    // A change in the use's own statement carries `within` for this use, and the gap it leaves out is this use's own, so
+    // no other use shares the list and keeping it would only hold memory.
     const found = [...gather(), ...own].sort(bySourceOrder);
     writeVisits += found.length;
     return [...found.map(({ write }) => write), ...index.unread];
