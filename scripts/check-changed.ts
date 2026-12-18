@@ -1249,7 +1249,7 @@ export const movesRenderBudget = (file: string) =>
   RENDER_BUDGET_INPUT.test(file) && !TEST.test(file);
 // The lint config, the repo's own rules and the linter's version decide what every file reports, so a
 // change to one of them lints the whole repository: a new rule can flag a file this branch never touched.
-const LINT_RULES_INPUT = /^(vite\.config\.ts$|pnpm-lock\.yaml$|oxlint-plugin-t3code\/)/;
+const LINT_RULES_INPUT = /^(vite\.config\.ts$|pnpm-lock\.yaml$|oxlint-plugin-t3code\/(?!test\/))/;
 export const changesLintRules = (file: string) => LINT_RULES_INPUT.test(file) && !TEST.test(file);
 const TYPE_ASSERTION = /\b(?:expectTypeOf|assertType)\b/;
 

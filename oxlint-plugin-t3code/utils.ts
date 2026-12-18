@@ -490,10 +490,7 @@ type ListChanges = {
 type ChangeIndex = {
   readonly lists: Map<AstNode, ListChanges>;
   readonly unread: ReadonlyArray<ConstWrite>;
-  readonly shown: Map<
-    string,
-    { readonly placed: ReadonlyArray<Placed>; readonly writes: ReadonlyArray<ConstWrite> }
-  >;
+  readonly shown: Map<string, ReadonlyArray<ConstWrite>>;
   readonly memos: WeakMap<object, unknown>;
   readonly uses: WeakMap<AstNode, NamedUse>;
 };
@@ -677,7 +674,7 @@ const bySourceOrder = (first: Placed, second: Placed) => first.order - second.or
  * The changes that may be made before `use` at no time the source shows, in source order: all but those that run in
  * turn before it and those that run after it. One in the use's own statement that no list below holds with it is in
  * a node the use is in too, which it is `within` from there. The changes in other statements depend only on what each
- * list leaves out, so uses that leave out the same share one list of them, gathered once.
+ * list leaves out, so uses with none in their own statement that leave out the same share one list, gathered once.
  */
 function anytimeChanges(
   index: ChangeIndex,
@@ -700,26 +697,29 @@ function anytimeChanges(
     }
     seen.push({ id: changes.id, parts: leftOut(changes, level) });
   }
+  const gather = () =>
+    seen.flatMap(({ parts }) =>
+      parts.flatMap(({ placed, from, to }) => [...placed.slice(0, from), ...placed.slice(to)]),
+    );
+  if (own.length > 0) {
+    // Changes in the use's own statement fall among the others in source order, so no other use shares its list.
+    const found = [...gather(), ...own].sort(bySourceOrder);
+    writeVisits += found.length;
+    return [...found.map(({ write }) => write), ...index.unread];
+  }
   const key = seen
     .map(({ id, parts }) => {
       const gaps = parts.map(({ from, to }) => (from === to ? "" : `${from}-${to}`));
       return `${id}:${gaps.join(",")}`;
     })
     .join(";");
-  let others = index.shown.get(key);
-  if (others === undefined) {
-    const gathered = seen.flatMap(({ parts }) =>
-      parts.flatMap(({ placed, from, to }) => [...placed.slice(0, from), ...placed.slice(to)]),
-    );
-    writeVisits += gathered.length;
-    gathered.sort(bySourceOrder);
-    others = { placed: gathered, writes: [...gathered.map(({ write }) => write), ...index.unread] };
-    index.shown.set(key, others);
-  }
-  if (own.length === 0) return others.writes;
-  const found = [...others.placed, ...own].sort(bySourceOrder);
-  writeVisits += found.length;
-  return [...found.map(({ write }) => write), ...index.unread];
+  const known = index.shown.get(key);
+  if (known !== undefined) return known;
+  const gathered = gather().sort(bySourceOrder);
+  writeVisits += gathered.length;
+  const writes = [...gathered.map(({ write }) => write), ...index.unread];
+  index.shown.set(key, writes);
+  return writes;
 }
 
 /** The kinds of value a run may give an expression, one bit each: falsy, `FALSY`, is the falsy value that is not nullish. */

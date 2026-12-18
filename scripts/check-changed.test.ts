@@ -169,6 +169,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     ["oxlint-plugin-t3code/utils.ts", true],
     ["oxlint-plugin-t3code/rules/require-force-kill-under-deadline.ts", true],
     ["oxlint-plugin-t3code/rules/require-force-kill-under-deadline.test.ts", false],
+    ["oxlint-plugin-t3code/test/utils.ts", false],
     ["apps/web/vite.config.ts", false],
     ["evals/shared/codexSubscription.ts", false],
   ])("lints the whole repository when %s changes: %s", (file, whole) => {
