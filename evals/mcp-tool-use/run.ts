@@ -107,6 +107,7 @@ import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.t
 import { WorktreeToolkit } from "../../apps/server/src/mcp/toolkits/worktree/tools.ts";
 import { peerResultHold } from "../../apps/server/src/peer/DelegateResultReceipt.ts";
 import * as ClaudeAdapter from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../../apps/server/src/provider/ClaudeModelCatalog.ts";
 import { publicResponsesRequest, readCodexConnection, selectEvalProvider } from "./providers.ts";
 import { openAiConnection, type OpenAiConnection } from "../shared/openAiConnection.ts";
 import { proxyConfig } from "../shared/proxy.ts";
@@ -690,6 +691,7 @@ const claudeQueryOptions = (
     readonly browserToolsAvailable?: boolean;
   } = {
     modelSelection: { instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER), model },
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     nativeThreadId: "mcp-tool-use-eval",
     resume: false,
     cwd: null,

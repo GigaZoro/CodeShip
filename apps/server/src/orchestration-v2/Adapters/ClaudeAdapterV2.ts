@@ -16854,7 +16854,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const livePolicy = yield* policyFor(
             reusable === null ? yield* readLaunchArgSettings : reusable.launchArgSettings,
           );
-          let { catalog, compiledSelection } = livePolicy;
+          let { compiledSelection } = livePolicy;
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           // The live process can end while its settings are read.
           let existing = yield* Ref.get(queryContext);
@@ -16985,9 +16985,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // Read before closing the live process so a bad path leaves it running.
           const launchPolicy =
             reusable === null ? livePolicy : yield* policyFor(yield* readLaunchArgSettings);
-          const { launchArgSettings, turnCascade, queryPolicy, mcpOverrides, queryPolicyKey } =
-            launchPolicy;
-          ({ catalog, compiledSelection } = launchPolicy);
+          const {
+            launchArgSettings,
+            catalog,
+            turnCascade,
+            queryPolicy,
+            mcpOverrides,
+            queryPolicyKey,
+          } = launchPolicy;
+          compiledSelection = launchPolicy.compiledSelection;
           const onStop: HookCallback = () =>
             runPromise(
               Effect.gen(function* () {
