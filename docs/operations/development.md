@@ -309,6 +309,7 @@ On macOS and Linux a lander also gives up within seconds, as `orphaned`, once th
 It does so whether it waits for a check slot, runs its checks before the wait or waits in the queue; a lander that holds the turn goes on to its push.
 When a landing that rebased loses its starter, its first process ends, and the relaunched landing, an orphan in turn, gives up the same way.
 Windows does not show that a parent ended, so a lander there keeps its place.
+A remote landing keeps its place too: its run on the landing host outlives its lander by design, and landing again follows that run.
 Origin is public, so a lease and a queue entry name their machine by the first 12 hex digits of the SHA-256 of its host name;
 `node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:os").hostname()).digest("hex").slice(0,12))'` prints this machine's.
 `.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, or one for a tree no pass covers (the hook cannot tell whether a push is atomic,

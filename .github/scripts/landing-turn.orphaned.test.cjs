@@ -144,6 +144,50 @@ test("a lander stops its check before the wait once the process that started it 
   }
 });
 
+test("a lander stops its Windows check before the wait once the process that started it ended", async () => {
+  const { root, origin, lander, entries } = queuedBehindHolder();
+  try {
+    let starterEnded = false;
+    let stopped = false;
+    const localPassed = Promise.withResolvers();
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      starterPollMs: 10,
+      orphaned: () => starterEnded,
+      check: () => {
+        localPassed.resolve();
+        return true;
+      },
+      // The starter ends once only the Windows check is left to wait for.
+      windowsCheck: async ({ signal }) => {
+        await localPassed.promise;
+        starterEnded = true;
+        return new Promise((resolve) => {
+          const stop = () => {
+            clearTimeout(passed);
+            stopped = true;
+            resolve({ status: "aborted", url: null, reason: "Windows check aborted." });
+          };
+          // Past it, a stop is the landing's cleanup, not the lander giving up.
+          // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a watchdog for a check nobody stops, not a wait for a milestone; it must never fire.
+          const passed = setTimeout(() => {
+            signal.removeEventListener("abort", stop);
+            resolve({ status: "passed", url: null });
+          }, LEAVE_BOUND_MS);
+          signal.addEventListener("abort", stop, { once: true });
+        });
+      },
+      sleep: () => assert.fail("queued after its starter ended"),
+    });
+    assert.deepEqual(result, ORPHANED);
+    assert.equal(stopped, true);
+    assert.deepEqual(entries(), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // A lander in a process whose shell the test kills. It writes its pid on fd 3 at each pause of its wait.
 const ORPHAN_SCRIPT = `
 const fs = require("node:fs");
@@ -216,37 +260,58 @@ test(
   },
 );
 
-test("a landing whose starter ended stops following its relaunch, which goes on alone", async () => {
-  const { root, git, clone, commit } = setup();
-  let relaunchedPid = null;
-  try {
-    const seed = path.join(root, "seed");
-    copyLanderScripts(seed);
-    git(seed, "add", ".");
-    git(seed, "commit", "-qm", "scripts");
-    git(seed, "push", "-q", "origin", "HEAD:main");
-    const lander = clone("lander");
-    commit(lander, "change.txt");
-    // Main's copy of the script, which the relaunch after the rebase runs: it names itself and then waits.
-    const pidFile = path.join(root, "relaunched.pid");
-    fs.writeFileSync(
-      path.join(seed, ".github/scripts/landing-turn.cjs"),
-      `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\n` +
-        `setTimeout(() => {}, ${LEAVE_BOUND_MS});\n`,
-    );
-    git(seed, "commit", "-qam", "main's script");
-    git(seed, "push", "-q", "origin", "HEAD:main");
+/**
+ * A lander whose landing rebases onto a main whose copy of the script, the one the relaunch runs, starts with what
+ * `relaunched` gives for the fixture's root and then waits.
+ */
+function rebasingLander(relaunched) {
+  const fixture = setup();
+  const { root, git, clone, commit } = fixture;
+  const seed = path.join(root, "seed");
+  copyLanderScripts(seed);
+  git(seed, "add", ".");
+  git(seed, "commit", "-qm", "scripts");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+  const lander = clone("lander");
+  commit(lander, "change.txt");
+  fs.writeFileSync(
+    path.join(seed, ".github/scripts/landing-turn.cjs"),
+    `${relaunched(root)}\nsetTimeout(() => {}, ${2 * LEAVE_BOUND_MS});\n`,
+  );
+  git(seed, "commit", "-qam", "main's script");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+  return { ...fixture, lander };
+}
 
+test("a landing whose starter ended stops following its relaunch, which goes on alone", async () => {
+  let relaunchedPid = null;
+  const pidFileIn = (root) => path.join(root, "relaunched.pid");
+  // Renamed into place, so the file holds the whole pid once it exists.
+  const { root, lander } = rebasingLander(
+    (fixtureRoot) =>
+      `const fs = require("node:fs");\n` +
+      `fs.writeFileSync(${JSON.stringify(`${pidFileIn(fixtureRoot)}.tmp`)}, String(process.pid));\n` +
+      `fs.renameSync(${JSON.stringify(`${pidFileIn(fixtureRoot)}.tmp`)}, ${JSON.stringify(pidFileIn(fixtureRoot))});`,
+  );
+  const pidFile = pidFileIn(root);
+  try {
     const outcomes = [];
+    let refreshed = false;
     const script = bindLanding(require(path.join(lander, ".github/scripts/landing-turn.cjs")));
     const code = await script.main(["land", "--local"], {
       cwd: lander,
       terminalOutcome: (status) => outcomes.push(status),
       starterPollMs: 10,
       orphaned: () => fs.existsSync(pidFile),
+      refreshDependencies: async () => {
+        refreshed = true;
+        return { refreshed: false };
+      },
     });
     assert.equal(code, 1);
     assert.deepEqual(outcomes, ["orphaned"]);
+    // The relaunched landing still runs in this worktree, so an install here would change it under that landing.
+    assert.equal(refreshed, false);
     // Left running: it gives up before its turn on its own, and a stop could reach it mid-push.
     const pid = Number(fs.readFileSync(pidFile, "utf8"));
     assert.equal(probeProcess(pid).state, "alive");
@@ -256,3 +321,77 @@ test("a landing whose starter ended stops following its relaunch, which goes on 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// A first landing process whose shell the test kills. It writes its pid on fd 3 before it lands.
+const FIRST_PROCESS_SCRIPT = `
+const fs = require("node:fs");
+const path = require("node:path");
+const { bindLanding } = require(process.env.LANDING_API);
+fs.writeSync(3, process.pid + "\\n");
+bindLanding(require(path.join(process.env.LANDER, ".github/scripts/landing-turn.cjs")))
+  .main(["land", "--local"], { cwd: process.env.LANDER, starterPollMs: 10 })
+  .then((code) => {
+    process.exitCode = code;
+  });
+`;
+
+test(
+  "a first landing process whose shell is killed ends while its relaunched landing goes on",
+  POSIX_ONLY,
+  async () => {
+    // It lets go of the pipe it inherited, so the pipe closes once the first process ends.
+    const { root, lander } = rebasingLander(
+      () =>
+        `try { require("node:fs").closeSync(3); } catch {}\n` +
+        `process.stdout.write("relaunched " + process.pid + "\\n");`,
+    );
+    let firstPid = null;
+    let relaunchedPid = null;
+    let firstEnded = false;
+    try {
+      const script = path.join(root, "first.cjs");
+      fs.writeFileSync(script, FIRST_PROCESS_SCRIPT);
+      // The `:` keeps the shell from replacing itself with node, so node's parent is the shell.
+      const shell = spawn("sh", ["-c", 'node "$1"; :', "sh", script], {
+        env: {
+          ...process.env,
+          LANDING_API: require.resolve("./landing-turn.api.testkit.cjs"),
+          LANDER: lander,
+        },
+        stdio: ["ignore", "pipe", "pipe", "pipe"],
+      });
+      let stderr = "";
+      shell.stderr.on("data", (chunk) => (stderr += chunk));
+      const firstClosed = new Promise((resolve) => shell.stdio[3].on("close", resolve)).then(() => {
+        firstEnded = true;
+      });
+      shell.stdio[3].once("data", (chunk) => (firstPid = Number.parseInt(String(chunk), 10)));
+      let stdout = "";
+      relaunchedPid = await new Promise((resolve) => {
+        shell.stdout.on("data", (chunk) => {
+          stdout += chunk;
+          const match = /relaunched (\d+)/.exec(stdout);
+          if (match) resolve(Number(match[1]));
+        });
+        shell.stdout.on("close", () => resolve(null));
+      });
+      assert.ok(relaunchedPid, `the landing never relaunched: ${stderr}`);
+
+      shell.kill("SIGKILL");
+      let timer;
+      // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a watchdog for a first process that never ends, not a wait for a milestone; it must never fire.
+      const bound = new Promise((resolve) => (timer = setTimeout(resolve, LEAVE_BOUND_MS)));
+      await Promise.race([firstClosed, bound]);
+      clearTimeout(timer);
+      assert.ok(firstEnded, `the first process went on following its relaunch: ${stderr}`);
+      assert.match(stderr, /stops following the relaunched landing/);
+      assert.equal(probeProcess(relaunchedPid).state, "alive");
+    } finally {
+      if (firstPid && !firstEnded) process.kill(firstPid, "SIGKILL");
+      if (relaunchedPid && probeProcess(relaunchedPid).state === "alive") {
+        process.kill(relaunchedPid, "SIGKILL");
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
