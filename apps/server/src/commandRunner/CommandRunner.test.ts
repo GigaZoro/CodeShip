@@ -765,7 +765,8 @@ const endTurn = (threadId: ThreadId) =>
 
 /**
  * The chat service with its first `lost` hand-overs of a command's end lost, as a dispatch that
- * fails is. `told` resolves once one is taken; each hand-over is offered to `tries`.
+ * fails is, or each one until `release`. `told` resolves once one is taken; each hand-over is
+ * offered to `tries`.
  */
 const losingEnds = (lost: number, parentThreadId?: ThreadId) =>
   Effect.gen(function* () {
@@ -773,10 +774,15 @@ const losingEnds = (lost: number, parentThreadId?: ThreadId) =>
     const told = yield* Deferred.make<void>();
     const tries = yield* Queue.unbounded<void>();
     let attempts = 0;
+    let losing = lost;
     return {
       told,
       tries,
       attempts: () => attempts,
+      /** Lets every later telling through. */
+      release: () => {
+        losing = attempts;
+      },
       on: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(
           Effect.provideService(ThreadManagement.ThreadManagementService, {
@@ -791,7 +797,7 @@ const losingEnds = (lost: number, parentThreadId?: ThreadId) =>
               attempts += 1;
               return Queue.offer(tries, undefined).pipe(
                 Effect.andThen(
-                  attempts <= lost
+                  attempts <= losing
                     ? Effect.fail(
                         new Orchestrator.OrchestratorDispatchError({
                           commandId: command.commandId,
@@ -2793,6 +2799,61 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       }),
   );
 
+  it.effect(
+    "tells a task its request could not start the command until it takes it, and starts none for a retry meanwhile",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-unstarted-end-lost");
+        const ends = yield* losingEnds(Number.POSITIVE_INFINITY, chat.threadId);
+        const threads = yield* ThreadManagement.ThreadManagementService.pipe(ends.on);
+        const disposed = yield* Deferred.make<void>();
+        const request = { command: "echo started", clientRequestId: "command-unstarted-end-lost" };
+        // The request's last read of its task, under the lock, is the first that names it.
+        let failRead = true;
+        const [first, retried] = yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const first = yield* runner.run(callerOf(chat.threadId), request).pipe(Effect.flip);
+            const retried = yield* runner.run(callerOf(chat.threadId), request).pipe(Effect.flip);
+            ends.release();
+            yield* Deferred.await(disposed);
+            return [first, retried] as const;
+          }),
+        ).pipe(
+          Effect.provideService(ThreadManagement.ThreadManagementService, {
+            ...threads,
+            dispatch: (command) =>
+              command.type === "delegated_task.completion-delivery.dispose" &&
+              command.parentThreadId === chat.threadId
+                ? threads
+                    .dispatch(command)
+                    .pipe(Effect.ensuring(Deferred.succeed(disposed, undefined)))
+                : threads.dispatch(command),
+            getThreadRecords: (threadId, fields, filter) => {
+              if (!failRead || threadId !== chat.threadId || filter?.subagentIds === undefined)
+                return threads.getThreadRecords(threadId, fields, filter);
+              failRead = false;
+              return Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId }));
+            },
+          }),
+        );
+        assert.match(first.message, /^Could not start the command: /);
+        assert.equal(retried.message, first.message);
+        const sql = yield* SqlClient.SqlClient;
+        assert.lengthOf(
+          yield* sql`SELECT task_id FROM command_runs WHERE thread_id = ${chat.threadId}`,
+          0,
+        );
+        const projection = yield* Orchestrator.OrchestratorV2.pipe(
+          Effect.flatMap((orchestrator) => orchestrator.getThreadProjection(chat.threadId)),
+        );
+        const [task] = projection.subagents.filter((each) => each.command !== undefined);
+        assert.deepEqual(
+          [task?.status, task?.result, task?.completionDelivery?.state],
+          ["failed", first.message, "disposed"],
+        );
+      }),
+  );
+
   it.effect.skipIf(isWindowsHost)("stops a command whose chat was deleted while it started", () =>
     Effect.gen(function* () {
       const chat = yield* liveChat("command-chat-deleted-late");
@@ -2879,6 +2940,72 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         const task = yield* taskOf(chat.threadId, running.taskId);
         assert.equal(task?.status, "interrupted");
         assert.match(task?.result ?? "", /^Stopped: the chat was archived\./);
+      }),
+    );
+
+    it.effect("tells its task so when its server stopped it for the archive but not told it", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-stopped-archived-restart");
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const ends = yield* losingEnds(Number.POSITIVE_INFINITY, chat.threadId);
+        const stopped = yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const running = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: WAIT_FOR_GO }),
+            );
+            yield* endTurn(chat.threadId);
+            yield* threads.dispatch(archiveOf(chat.threadId));
+            yield* Queue.take(ends.tries);
+            return running;
+          }),
+        ).pipe(ends.on);
+        ends.release();
+        yield* withServer(() => Deferred.await(ends.told)).pipe(ends.on);
+        const task = yield* taskOf(chat.threadId, stopped.taskId);
+        assert.equal(task?.status, "interrupted");
+        assert.match(task?.result ?? "", /^Stopped: the chat was archived\./);
+      }),
+    );
+
+    it.effect("tells its task it was cancelled when the chat was archived after the cancel", () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-cancelled-then-archived");
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const ends = yield* losingEnds(Number.POSITIVE_INFINITY, chat.threadId);
+        const cancelled = yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const running = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: WAIT_FOR_GO }),
+            );
+            // The cancel waits for a report that is lost; the server stops before it gives up.
+            yield* Effect.forkChild(
+              runner.cancel({
+                parentThreadId: chat.threadId,
+                taskId: running.taskId,
+                reason: undefined,
+              }),
+            );
+            yield* Queue.take(ends.tries);
+            return running;
+          }),
+        ).pipe(ends.on);
+        // A cancel and the archive can share a millisecond: this command ran a minute earlier.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          UPDATE command_runs
+          SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ', started_at, '-1 minute'),
+            ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', ended_at, '-1 minute')
+          WHERE task_id = ${cancelled.taskId}
+        `;
+        yield* endTurn(chat.threadId);
+        yield* threads.dispatch(archiveOf(chat.threadId));
+        ends.release();
+        yield* withServer(() => Deferred.await(ends.told)).pipe(ends.on);
+        const task = yield* taskOf(chat.threadId, cancelled.taskId);
+        assert.equal(task?.status, "cancelled");
+        assert.match(task?.result ?? "", /^Cancelled/);
       }),
     );
   });

@@ -285,6 +285,8 @@ interface UnstartedEnd {
   readonly row: Pick<CommandRunRow, "task_id" | "thread_id">;
   readonly status: "failed" | "interrupted";
   readonly result: string;
+  /** Its request already failed with this result, so the task's end has no thread to wake. */
+  readonly quiet?: true;
 }
 
 /** A process a stop without a job could not end, and why. */
@@ -2759,6 +2761,16 @@ const make = Effect.gen(function* () {
     unstartedEnds.set(end.row.task_id, end);
     if (!(yield* completeTask(end.row, end.status, end.result))) return;
     unstartedEnds.delete(end.row.task_id);
+    if (end.quiet === true) {
+      yield* threads
+        .dispatch({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make(`command:command-task-unstarted-dispose:${end.row.task_id}`),
+          parentThreadId: ThreadId.make(end.row.thread_id),
+          taskId: NodeId.make(end.row.task_id),
+        })
+        .pipe(Effect.ignore({ log: true }));
+    }
     yield* sql`DELETE FROM command_runs WHERE task_id = ${end.row.task_id}`;
   });
 
@@ -3324,30 +3336,16 @@ const make = Effect.gen(function* () {
                 return yield* failure("orchestration_error", "The command was not recorded.");
               }
               /** Ends a task whose command never started, with nothing left to wake its thread for. */
-              const unstarted = ({ status, result: message }: Omit<UnstartedEnd, "row">) =>
-                threads
-                  .dispatch({
-                    type: "delegated_task.command.complete",
-                    commandId: CommandId.make(`command:command-task-unstarted:${taskId}`),
-                    parentThreadId: scope.thread.threadId,
-                    taskId,
-                    status,
-                    result: message,
-                  })
-                  .pipe(
-                    Effect.andThen(
-                      threads.dispatch({
-                        type: "delegated_task.completion-delivery.dispose",
-                        commandId: CommandId.make(
-                          `command:command-task-unstarted-dispose:${taskId}`,
-                        ),
-                        parentThreadId: scope.thread.threadId,
-                        taskId,
-                      }),
-                    ),
-                    Effect.ignore({ log: true }),
-                    Effect.andThen(Effect.fail(failure("orchestration_error", message))),
-                  );
+              const unstarted = ({ status, result }: Pick<UnstartedEnd, "status" | "result">) =>
+                endUnstarted({
+                  row: { task_id: taskId, thread_id: scope.thread.threadId },
+                  status,
+                  result,
+                  quiet: true,
+                }).pipe(
+                  Effect.ignore({ log: true }),
+                  Effect.andThen(Effect.fail(failure("orchestration_error", result))),
+                );
               const prepared = yield* lock
                 .withPermits(1)(
                   Effect.gen(function* () {
@@ -3355,6 +3353,9 @@ const make = Effect.gen(function* () {
                     SELECT task_id FROM command_runs WHERE task_id = ${taskId}
                   `;
                     if (existing.length > 0) return undefined;
+                    // Its first request could not start it, and its task has yet to record why.
+                    const ending = unstartedEnds.get(taskId);
+                    if (ending !== undefined) return yield* unstarted(ending);
                     // Read again here: stopForTask or stopForThread may already have looked for a
                     // task cancelled, or a thread closed, since the request began.
                     const records = yield* threads
@@ -3661,8 +3662,14 @@ const make = Effect.gen(function* () {
     }
     watched.set(row.task_id, row);
     const closed = task?.threadClosed ?? null;
-    // Also one stopped before its end reached its task: the server stopped between the two.
-    if (closed !== null && (row.status === "running" || row.status === "stopped"))
+    // One stopped once its chat closed stopped for it, and the server stopped before its end
+    // reached its task. One stopped earlier was cancelled.
+    const stoppedForClose =
+      row.status === "stopped" &&
+      (task?.threadClosedAt === undefined ||
+        row.ended_at === null ||
+        Date.parse(row.ended_at) >= Date.parse(task.threadClosedAt));
+    if (closed !== null && (row.status === "running" || stoppedForClose))
       closedChats.set(row.task_id, closed);
     if (row.status !== "running" || (task !== undefined && closed === null)) return;
     yield* requestStopLocked(row.task_id, "stopped");
