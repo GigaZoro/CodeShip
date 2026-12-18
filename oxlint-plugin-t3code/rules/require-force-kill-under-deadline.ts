@@ -8,6 +8,7 @@ const message =
 
 const TIMEOUTS = new Set(["timeout", "timeoutOption", "timeoutOrElse"]);
 const FUNCTION_BUILDERS = new Set(["fn", "fnUntraced"]);
+const MAKE = new Set(["make"]);
 
 type AstNode = ESTree.Node;
 
@@ -33,8 +34,7 @@ const memberNamed = (node: unknown, name: string): boolean => {
 /** The members of a spawned process that wait for it to end. */
 const HANDLE_WAITS = new Set(["exitCode", "stdout", "stderr", "all", "kill"]);
 
-const isChildProcessMake = (callee: unknown): boolean =>
-  memberOf(callee, "ChildProcess", new Set(["make"]));
+const isChildProcessMake = (callee: unknown): boolean => memberOf(callee, "ChildProcess", MAKE);
 
 /** `Effect.fn("name")` or `Effect.fnUntraced`: whatever is called with the body and its pipeables. */
 const isFunctionBuilder = (callee: unknown): boolean => {
