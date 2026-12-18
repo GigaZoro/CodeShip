@@ -70,7 +70,10 @@ const VCS_PROCESS_CONCURRENCY = 8;
 // Forge CLIs can take seconds per call; cap them together so git, checkpoints included, keeps slots.
 const NON_GIT_PROCESS_CONCURRENCY = VCS_PROCESS_CONCURRENCY / 2;
 
-/** Background non-git calls, such as the pull request sync sweep's, leave one slot for the rest. */
+/**
+ * Set by work nobody waits on, such as the pull request and settlement sweeps. Its Git commands
+ * run in their own small lane, and its other calls leave one slot of each shared bound for the rest.
+ */
 export const Background = Context.Reference<boolean>("t3/vcs/VcsProcess/Background", {
   defaultValue: () => false,
 });
@@ -256,14 +259,20 @@ export const make = Effect.gen(function* () {
   const vcsProcesses = yield* Semaphore.make(VCS_PROCESS_CONCURRENCY);
   const nonGitProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY);
   const backgroundProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY - 1);
-  const keyedProcesses = new Map<string, Semaphore.Semaphore>();
-  const keyedPermit = (concurrency: NonNullable<VcsProcessInput["concurrency"]>) => {
-    let semaphore = keyedProcesses.get(concurrency.key);
-    if (semaphore === undefined) {
-      semaphore = Semaphore.makeUnsafe(concurrency.limit);
-      keyedProcesses.set(concurrency.key, semaphore);
+  const keyedProcesses = new Map<
+    string,
+    { readonly all: Semaphore.Semaphore; readonly background: Semaphore.Semaphore }
+  >();
+  const keyedPermits = (concurrency: NonNullable<VcsProcessInput["concurrency"]>) => {
+    let permits = keyedProcesses.get(concurrency.key);
+    if (permits === undefined) {
+      permits = {
+        all: Semaphore.makeUnsafe(concurrency.limit),
+        background: Semaphore.makeUnsafe(Math.max(1, concurrency.limit - 1)),
+      };
+      keyedProcesses.set(concurrency.key, permits);
     }
-    return semaphore.withPermits(1);
+    return permits;
   };
 
   const spawn = Effect.fn("VcsProcess.spawn")(function* (
@@ -447,11 +456,14 @@ export const make = Effect.gen(function* () {
       );
     }
     const shared = input.command === "git" ? bounded : nonGitProcesses.withPermits(1)(bounded);
-    const keyed = input.concurrency === undefined ? shared : keyedPermit(input.concurrency)(shared);
+    const permits = input.concurrency === undefined ? undefined : keyedPermits(input.concurrency);
+    const keyed = permits === undefined ? shared : permits.all.withPermits(1)(shared);
+    if (input.command === "git" || !(yield* Background)) return yield* keyed;
     // Taken first, so a background call still waiting holds no permit another call needs.
-    return yield* input.command !== "git" && (yield* Background)
-      ? backgroundProcesses.withPermits(1)(keyed)
-      : keyed;
+    const background = backgroundProcesses.withPermits(1)(keyed);
+    return yield* permits === undefined
+      ? background
+      : permits.background.withPermits(1)(background);
   });
 
   return VcsProcess.of({ run });

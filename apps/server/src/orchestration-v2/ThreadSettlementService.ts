@@ -73,6 +73,7 @@ import {
 } from "./agentStartedSettlement.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { withGitSpawnBudget } from "../vcs/GitSpawnBudget.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 
 export interface SettlementPullRequest {
   readonly state: "open" | "closed" | "merged";
@@ -1785,7 +1786,7 @@ export const make = Effect.gen(function* () {
     threadId?: ThreadId,
   ) =>
     sweep(mergedPullRequest, threadId).pipe(
-      Effect.provideService(GitVcsDriver.BackgroundGitWork, true),
+      Effect.provideService(VcsProcess.Background, true),
       withGitSpawnBudget("thread-settlement-sweep", SETTLEMENT_SWEEP_SPAWN_BUDGET),
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),

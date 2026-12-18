@@ -42,7 +42,7 @@ import {
 } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
-import { gitConfigEnv } from "./VcsProcess.ts";
+import { Background, gitConfigEnv } from "./VcsProcess.ts";
 import {
   layerServerConfig,
   layerTest,
@@ -1067,7 +1067,7 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       {
         concurrency: "unbounded",
       },
-    ).pipe(Effect.provideService(GitVcsDriver.BackgroundGitWork, true), Effect.forkChild);
+    ).pipe(Effect.provideService(Background, true), Effect.forkChild);
     const foreground = yield* Effect.forEach(Array.from({ length: 4 }), () => run(["foreground"]), {
       concurrency: "unbounded",
     }).pipe(Effect.forkChild);

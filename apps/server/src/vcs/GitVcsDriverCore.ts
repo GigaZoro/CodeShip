@@ -72,6 +72,7 @@ import { countGitSpawn } from "./GitSpawnBudget.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import {
+  Background,
   DEFAULT_MAX_OUTPUT_BYTES,
   gitConfigEnv,
   isNonRepositoryGitStderr,
@@ -2080,9 +2081,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           GitVcsDriver.DEFAULT_COMMAND_TIMEOUT_MS
           ? execution
           : Effect.gen(function* () {
-              const lane = (yield* GitVcsDriver.BackgroundGitWork)
-                ? backgroundGitProcesses
-                : gitProcesses;
+              const lane = (yield* Background) ? backgroundGitProcesses : gitProcesses;
               return yield* lane.withPermits(1)(execution);
             }),
       Effect.withSpan(input.operation, {

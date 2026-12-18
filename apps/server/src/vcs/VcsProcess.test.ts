@@ -436,6 +436,84 @@ describe("VcsProcess.run", () => {
     }).pipe(Effect.provide(FeatureFlags.layerTest())),
   );
 
+  it.effect("starts an az run outside background work while background lookups wait", () =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>();
+      const started = yield* Queue.unbounded<string>();
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: (input) =>
+              Queue.offer(started, input.args.join(" ")).pipe(
+                Effect.andThen(Deferred.await(gate)),
+                Effect.as({
+                  stdout: "",
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+              ),
+          }),
+        ),
+      );
+      const process = { run: service.run };
+      const azure = yield* AzureDevOpsDriver.driver.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            TestSourceControlHost.layer({ process }),
+            SourceControlRateLimit.layer,
+            FetchHttpClient.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      const lookup = (branch: string) =>
+        azure.sourceControl.listChangeRequests({
+          cwd: "/workspace",
+          context: {
+            provider: {
+              kind: SourceControlProviderKind.make("azure-devops"),
+              name: "Azure DevOps",
+              baseUrl: "https://dev.azure.com",
+            },
+            remoteName: "origin",
+            remoteUrl: "https://dev.azure.com/org/proj/_git/repo",
+          },
+          headSelector: branch,
+          state: "all",
+          limit: 20,
+        });
+      const background = yield* Effect.all(
+        Array.from({ length: 12 }, (_, index) => lookup(`background-${index}`)),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.provideService(VcsProcess.Background, true), Effect.forkChild);
+      yield* Queue.take(started);
+      yield* Effect.yieldNow;
+      yield* Queue.clear(started);
+
+      const opened = yield* lookup("opened").pipe(Effect.forkChild({ startImmediately: true }));
+      const next = yield* Queue.take(started).pipe(
+        Effect.timeoutOption("1 second"),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("1 second");
+
+      expect(
+        Option.map(yield* Fiber.join(next), (args) => args.includes("--source-branch opened ")),
+        "the az run waited for background pull request lookups to free an az slot",
+      ).toEqual(Option.some(true));
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(opened);
+      expect(yield* Fiber.join(background)).toHaveLength(12);
+    }).pipe(Effect.provide(FeatureFlags.layerTest())),
+  );
+
   it.effect("leaves git a slot while slow forge CLI processes are running", () =>
     Effect.gen(function* () {
       const gate = yield* Deferred.make<void>();
