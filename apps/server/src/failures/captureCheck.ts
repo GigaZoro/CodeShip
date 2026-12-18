@@ -4,7 +4,6 @@ import * as DateTime from "effect/DateTime";
 import {
   commandAttemptSql,
   commandFailureSql,
-  delegateSubagentSql,
   delegateTurnSql,
   failedTurnSql,
   failureSchema,
@@ -96,8 +95,12 @@ function exercise(source: NodeSqlite.DatabaseSync, stamp: string) {
     session:
       !missing.has("failure_turn_0") &&
       !missing.has("failure_turn_1") &&
-      !missing.has("failure_subagent_0") &&
-      !missing.has("failure_subagent_1") &&
+      [
+        "failure_subagent_0",
+        "failure_subagent_1",
+        "failure_subagent_item_0",
+        "failure_subagent_item_1",
+      ].every((name) => !missing.has(name)) &&
       detected("codeship", "error", "drill_session", "runtime") &&
       detected("codeship", "subagent", "subagent_failed", "runtime"),
     required:
@@ -185,16 +188,19 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
   for (const attempt of commands) attempts.add(attempt);
 
   // A delegate's node id lives in the payload. Its turn item has a separate id and may already be in the sample.
-  // A delegate without a failed turn item still owes its own receipt, so it stays in the denominator.
+  // A delegate without a failed turn item still owes its own receipt, so it stays in the denominator,
+  // and unresolved delegates take the sample first so newer recorded ones cannot push them out.
   for (const child of db
-    .prepare(`SELECT ${subagentAttemptSql("a")} AS own,(
-    SELECT ${turnAttemptSql} FROM orchestration_v2_projection_turn_items i
-    WHERE i.status='failed' AND ${delegateTurnSql("a")} ORDER BY i.rowid DESC LIMIT 1
-  ) AS attempt FROM (
-    SELECT subagent_id,thread_id,started_at FROM orchestration_v2_projection_subagents a
-    WHERE status='failed' AND completed_at BETWEEN ? AND ? AND ${delegateSubagentSql("a")}
-    ORDER BY completed_at DESC LIMIT 100
-  ) a`)
+    .prepare(`SELECT own,attempt FROM (SELECT ${subagentAttemptSql("a")} AS own,(
+      SELECT ${turnAttemptSql} FROM orchestration_v2_projection_turn_items i
+      WHERE i.status='failed' AND ${delegateTurnSql("a")} ORDER BY i.rowid DESC LIMIT 1
+    ) AS attempt,completed_at FROM orchestration_v2_projection_subagents a
+    WHERE status='failed' AND completed_at BETWEEN ? AND ?
+      AND CASE WHEN origin='app_owned' AND child_thread_id IS NULL AND json_valid(payload_json)
+        THEN json_type(payload_json,'$.command')='object' AND json_extract(payload_json,'$.remoteChild') IS NULL
+      END IS NOT TRUE)
+    ORDER BY EXISTS(SELECT 1 FROM failure_events WHERE attempt_id IN (own,attempt) AND class<>'pipeline'),
+      completed_at DESC LIMIT 100`)
     .all(from, until)) {
     const own = String(child.own);
     attempts.add(typeof child.attempt === "string" && !seen(own) ? child.attempt : own);

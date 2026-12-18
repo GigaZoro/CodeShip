@@ -15,9 +15,10 @@ export default Effect.gen(function* () {
   // Matches the turn backfill window, so the capture audit's week has no pre-install gap.
   yield* sql.unsafe(
     captureSubagents(
+      "orchestration_v2_projection_subagents s",
       "s",
       "s.completed_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
-      "backfill",
+      false,
     ),
   );
 });
