@@ -3,13 +3,8 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const {
-  LEASE_REF,
-  LEASE_TTL_MS,
-  land,
-  main,
-  testing: { acquire, release, tryAcquire },
-} = require("./landing-turn.cjs");
+const { FAILING_MS, LEASE_REF, LEASE_TTL_MS } = require("./landing-turn.cjs");
+const { acquire, land, main, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { QUEUE_STALE_MS } = require("./lease-queue.cjs");
 const { QUEUE_PREFIX, ZERO } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -107,7 +102,6 @@ test("a landing reports an unconfirmed lease release without throwing from final
     const failedCheck = await land({
       cwd: lander,
       remote: origin,
-      failingMs: 0,
       every: () => () => {},
       check: () => {
         checks += 1;
@@ -141,7 +135,6 @@ test("a landing reports an unconfirmed lease release without throwing from final
     t.mock.method(console, "log", (line) => reports.push(line));
     const landExitCode = await main(["land"], {
       cwd: cliLander,
-      failingMs: 0,
       check: () => (git(latePush, "push", "-q", "origin", `${head}:main`), true),
     });
     assert.equal(landExitCode, 1);
@@ -161,7 +154,7 @@ test("a landing reports an unconfirmed lease release without throwing from final
 
     // When main already holds the commit while fallback release fails, CLI push prints the landed commit and exits 1.
     const pusher = clone("pusher");
-    const pushExitCode = await main(["push", head], { cwd: pusher, failingMs: 0 });
+    const pushExitCode = await main(["push", head], { cwd: pusher });
     assert.equal(pushExitCode, 1);
     assert.deepEqual(reports, [
       JSON.stringify({ status: "landed", commit: head, releaseConfirmed: false }),
@@ -205,6 +198,7 @@ test("a take whose push fails or times out is the lander's when origin took it, 
           cwd: lander,
           remote: "origin",
           awakeClock: () => 0,
+          failingMs: FAILING_MS,
           sleep: () => {
             assert.ok(++retries <= 2, "continued retrying after the push URL was restored");
             if (retries === 2) git(lander, "config", "--unset", "remote.origin.pushurl");
@@ -280,6 +274,7 @@ test("a take that reached origin but lost its answer is the lander's although an
       awakeClock: () => time,
       now: () => epoch,
       maxWaitMs: 2,
+      failingMs: FAILING_MS,
       sleep: () => {
         time += 1;
         const pause = pauses.shift();
@@ -331,6 +326,7 @@ test("a take whose answer was lost goes back through the queue when its lease ex
       clock: () => time,
       awakeClock: () => time,
       now: () => wall,
+      failingMs: FAILING_MS,
       sleep: () => {
         const pause = pauses.shift();
         assert.ok(pause, "waited after the older entry went stale");

@@ -6,7 +6,6 @@ const os = require("node:os");
 const path = require("node:path");
 const {
   STAGING_REF_PREFIX,
-  main,
   testing: {
     buildRemoteAttachCommand,
     buildRemoteLandCommand,
@@ -14,6 +13,7 @@ const {
     syncLocalAfterRemoteLand,
   },
 } = require("./landing-turn.cjs");
+const { main } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { runShell, running } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");

@@ -10,11 +10,17 @@ const {
   TURN_MAX_MS,
   checkBudgetSeconds,
   keepAwake,
+  verifyPush,
+  testing: { acquireCheckoutSlot, refreshRebasedDependencies },
+} = require("./landing-turn.cjs");
+const {
+  acquire,
+  bindLanding,
   land,
   pushChecked,
-  testing: { acquire, acquireCheckoutSlot, refreshRebasedDependencies, release, tryAcquire },
-  verifyPush,
-} = require("./landing-turn.cjs");
+  release,
+  tryAcquire,
+} = require("./landing-turn.api.testkit.cjs");
 const { ELSEWHERE, POSIX_ONLY, ZERO } = require("./landing-turn.env.testkit.cjs");
 const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
 const {
@@ -403,7 +409,7 @@ test("the CLI continues with main's copy of the script after it rebases before t
     git(parent, "reset", "-q", "--hard", git(seed, "rev-parse", "HEAD~1"));
     commit(parent, "parent.txt");
     const outcomes = [];
-    const script = require(path.join(parent, ".github/scripts/landing-turn.cjs"));
+    const script = bindLanding(require(path.join(parent, ".github/scripts/landing-turn.cjs")));
     assert.equal(
       await script.main(["land", "--local"], {
         cwd: parent,

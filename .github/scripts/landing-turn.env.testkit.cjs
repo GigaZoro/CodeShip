@@ -1,5 +1,5 @@
 // The environment and constants the landing-turn.*.test.cjs files share. Requiring it clears git's environment,
-// so every other testkit module requires it first.
+// so every testkit module that makes git fixtures requires it first.
 
 const fs = require("node:fs");
 const os = require("node:os");

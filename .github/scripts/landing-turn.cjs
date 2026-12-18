@@ -1757,10 +1757,10 @@ async function missingObjects(cwd, wanted, bounded) {
  * tips differ in, both sides of every replayed change and of each main change whose paths match one (read to drop
  * changes main has) fetched first, every fetch git makes mid-rebase finds all it names locally and skips origin.
  */
-async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
+async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild, mainCallMs }) {
   const promisor = promisorRemote(cwd, remote);
   if (!promisor) return;
-  const bounded = { signal, trackChild, timeoutMs: MAIN_CALL_MS };
+  const bounded = { signal, trackChild, timeoutMs: mainCallMs };
   const raw = ["--raw", "--no-abbrev", "--no-renames", "--no-relative", "-z"];
   try {
     const [tips, commits] = await Promise.all([
@@ -2210,11 +2210,18 @@ function conflictsWith(cwd, base) {
 async function rebaseOnto(
   cwd,
   base,
-  { remote = "origin", signal, trackChild, report = () => {}, progress = () => {} } = {},
+  {
+    remote = "origin",
+    signal,
+    trackChild,
+    report = () => {},
+    progress = () => {},
+    mainCallMs = MAIN_CALL_MS,
+  } = {},
 ) {
   throwIfAborted(signal);
   if (holds(cwd, base)) return;
-  await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild });
+  await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild, mainCallMs });
   progress("rebase");
   const tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
   const state = new Map(
@@ -3998,7 +4005,7 @@ async function runLanding(
     const landedBefore = await landedAlready(checked);
     if (landedBefore) return landedBefore;
     if (!holds(cwd, checked)) {
-      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report }));
+      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report, mainCallMs }));
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
       return { status: "rebased", base: checked, head: rebasedHead };
@@ -4036,7 +4043,9 @@ async function runLanding(
       if (landedWhileWaiting) throw new AlreadyLanded(landedWhileWaiting);
       if (!holds(cwd, latestBase)) {
         const previous = checked;
-        await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
+        await record.time("rebase", () =>
+          rebaseOnto(cwd, latestBase, { remote, report, mainCallMs }),
+        );
         tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
         worktreeLock.updateHead(tip);
         noteHead();
@@ -4108,7 +4117,9 @@ async function runLanding(
           const landedAfterWait = await landedAlready(latestBase);
           if (landedAfterWait) return landedAfterWait;
           if (!holds(cwd, latestBase)) {
-            await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
+            await record.time("rebase", () =>
+              rebaseOnto(cwd, latestBase, { remote, report, mainCallMs }),
+            );
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
             noteHead();
@@ -4331,6 +4342,7 @@ async function runLanding(
                     remote,
                     signal: specSignal,
                     trackChild: checkoutContext.trackChild,
+                    mainCallMs,
                   });
                   if (specSignal.aborted || checkHeadDrift()) return false;
                   const specTip = git(directory, ["rev-parse", "HEAD"]).stdout;
@@ -4497,7 +4509,7 @@ async function runLanding(
               if (landedUnderTurn) return landedUnderTurn;
               progress("prefetch");
               await record.time("rebase", () =>
-                rebaseOnto(cwd, base, { remote, report, progress }),
+                rebaseOnto(cwd, base, { remote, report, progress, mainCallMs }),
               );
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
@@ -7021,6 +7033,8 @@ async function main(
     env = process.env,
     localHostname,
     failingMs,
+    callMs,
+    mainCallMs,
     check,
     finalize,
     execSsh,
@@ -7033,6 +7047,8 @@ async function main(
   } = {},
 ) {
   const [command, ...rest] = argv;
+  // Left out, each takes its production default where the landing reads it.
+  const limits = { failingMs, callMs, mainCallMs };
   if (command === "land" || command === "land-rebased") {
     const parsed = parseLandArgs(command, rest);
     if (!parsed) {
@@ -7060,6 +7076,7 @@ async function main(
         hosts: remoteConfig.hosts,
         remoteDir: remoteConfig.remoteDir,
         finalizeCommand,
+        mainCallMs,
         ...(localHostname === undefined ? {} : { localHostname }),
         ...(probeTimeoutMs === undefined ? {} : { probeTimeoutMs }),
         ...(probeRetryMs === undefined ? {} : { probeRetryMs }),
@@ -7103,7 +7120,7 @@ async function main(
       const result = await land({
         cwd,
         remote: "origin",
-        ...(failingMs === undefined ? {} : { failingMs }),
+        ...limits,
         rebased,
         carried,
         onRebased: (state) => (carry = state),
@@ -7205,7 +7222,7 @@ async function main(
       cwd,
       remote: "origin",
       head,
-      ...(failingMs === undefined ? {} : { failingMs }),
+      ...limits,
     });
     const result = { status: "landed", commit: head };
     console.log(JSON.stringify(releaseConfirmed ? result : { ...result, releaseConfirmed }));
@@ -7275,6 +7292,7 @@ module.exports = {
   FINAL_REBASED_ENV,
   TURN_MAX_MS,
   TURN_STEP_MAX_MS,
+  FAILING_MS,
   LEASE_TTL_MS,
   LEASE_RENEW_MS,
   LEASE_RESERVE_MS,

@@ -6,7 +6,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const {
-  land,
   testing: {
     acquireCheckoutSlot,
     isSqliteBusy,
@@ -17,6 +16,7 @@ const {
     withPrivateCheckout,
   },
 } = require("./landing-turn.cjs");
+const { land } = require("./landing-turn.api.testkit.cjs");
 const { dirtyMarkerHost, readProcessStarted } = require("./worktree-lock.cjs");
 const {
   checkNicePrefix,

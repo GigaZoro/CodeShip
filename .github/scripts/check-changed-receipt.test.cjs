@@ -12,11 +12,8 @@ const {
   sweepStaleTempDirs,
   workingTree,
 } = require("./check-changed-receipt.cjs");
-const {
-  LEASE_REF,
-  TURN_ENV,
-  testing: { tryAcquire },
-} = require("./landing-turn.cjs");
+const { LEASE_REF, TURN_ENV } = require("./landing-turn.cjs");
+const { tryAcquire } = require("./landing-turn.api.testkit.cjs");
 
 const repoRoot = path.resolve(__dirname, "../..");
 const FIRST_NOTE = "## 2026-11-14 — First\n\n- First.\n";

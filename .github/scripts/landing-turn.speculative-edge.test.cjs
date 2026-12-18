@@ -7,10 +7,9 @@ const {
   CANDIDATE_REF,
   LEASE_REF,
   LEASE_TTL_MS,
-  land,
-  withTurn,
-  testing: { acquireCheckoutSlot, checkoutsFolder, deleteLease, tryAcquire },
+  testing: { acquireCheckoutSlot, checkoutsFolder, deleteLease },
 } = require("./landing-turn.cjs");
+const { land, tryAcquire, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { ELSEWHERE, QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { loseNextAnswer, readLandings } = require("./landing-turn.records.testkit.cjs");

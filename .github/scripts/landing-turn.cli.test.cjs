@@ -5,12 +5,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const {
-  land,
   overlappingWorktrees,
-  main,
-  pushChecked,
   testing: { rebaseOnto, withPrivateCheckout },
 } = require("./landing-turn.cjs");
+const { land, main, pushChecked } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { watchPushRecord } = require("./landing-turn.records.testkit.cjs");
 

@@ -4,10 +4,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const {
-  land,
-  withTurn,
   testing: { acquireCheckoutSlot, checkoutsFolder },
 } = require("./landing-turn.cjs");
+const { land, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 const NO_RENEWAL = () => () => {};

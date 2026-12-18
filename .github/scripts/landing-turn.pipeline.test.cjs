@@ -8,10 +8,9 @@ const {
   CHECK_METRICS_FILE_ENV,
   LEASE_REF,
   LEASE_TTL_MS,
-  land,
-  withTurn,
-  testing: { release, runCheck, tryAcquire },
+  testing: { runCheck },
 } = require("./landing-turn.cjs");
+const { land, release, tryAcquire, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { recordPass, requirePass } = require("./check-changed-receipt.cjs");
 const { ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");

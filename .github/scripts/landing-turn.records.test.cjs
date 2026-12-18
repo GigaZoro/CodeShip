@@ -7,10 +7,9 @@ const path = require("node:path");
 const {
   CHECK_METRICS_FILE_ENV,
   RECORD_ENV,
-  land,
-  main,
-  testing: { acquireCheckoutSlot, release, runCheck, tryAcquire },
+  testing: { acquireCheckoutSlot, runCheck },
 } = require("./landing-turn.cjs");
+const { land, main, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { startLandingRecord } = require("./landing-record.cjs");
 const { parseTestFailures } = require("./check-test-failures.cjs");
 const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");

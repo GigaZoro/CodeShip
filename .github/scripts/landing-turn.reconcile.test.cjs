@@ -8,9 +8,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const {
   STAGING_REF_PREFIX,
-  land,
-  landRemote,
-  main,
   testing: {
     buildRemoteAttachCommand,
     buildRemoteLandCommand,
@@ -19,6 +16,7 @@ const {
     shellQuote,
   },
 } = require("./landing-turn.cjs");
+const { land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const {
   copyLanderScripts,
@@ -30,7 +28,7 @@ const { runShell } = require("./landing-turn.signals.testkit.cjs");
 
 const LANDER = `
 const fs = require("node:fs");
-const { land } = require(process.env.LANDING_TURN);
+const { land } = require(process.env.LANDING_API);
 fs.writeFileSync(process.env.LANDER_PID, String(process.pid));
 land({
   cwd: process.env.LANDER_CWD,
@@ -47,7 +45,7 @@ function crashedLanding(root, cwd, die) {
     encoding: "utf8",
     env: {
       ...process.env,
-      LANDING_TURN: require.resolve("./landing-turn.cjs"),
+      LANDING_API: require.resolve("./landing-turn.api.testkit.cjs"),
       LANDER_PID: pidFile,
       LANDER_CWD: cwd,
       ...(die === "before-push" ? { DIE_BEFORE_PUSH: "1" } : {}),
@@ -343,7 +341,7 @@ function remoteFixture() {
 
 const REMOTE_LANDER = `
 const fs = require("node:fs");
-const { main } = require(process.env.LANDING_TURN);
+const { main } = require(process.env.LANDING_API);
 const { runShell } = require(process.env.SIGNALS_TESTKIT);
 fs.writeFileSync(process.env.LANDER_PID, String(process.pid));
 const env = { ...process.env, HOME: process.env.REMOTE_HOME, TMPDIR: process.env.REMOTE_TMP };
@@ -384,7 +382,7 @@ function remoteLander(fixture, { termOnAttach, finalizeCommand } = {}) {
     killSignal: "SIGKILL",
     env: {
       ...process.env,
-      LANDING_TURN: require.resolve("./landing-turn.cjs"),
+      LANDING_API: require.resolve("./landing-turn.api.testkit.cjs"),
       SIGNALS_TESTKIT: require.resolve("./landing-turn.signals.testkit.cjs"),
       LANDER_PID: path.join(fixture.root, "lander.pid"),
       LANDER_CWD: fixture.local,

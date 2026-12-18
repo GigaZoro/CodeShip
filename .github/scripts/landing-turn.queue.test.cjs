@@ -4,13 +4,8 @@ const { execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const {
-  LEASE_REF,
-  LEASE_TTL_MS,
-  MAX_WAIT_MS,
-  TURN_MAX_MS,
-  testing: { acquire, release, tryAcquire },
-} = require("./landing-turn.cjs");
+const { LEASE_REF, LEASE_TTL_MS, MAX_WAIT_MS, TURN_MAX_MS } = require("./landing-turn.cjs");
+const { acquire, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { QUEUE_STALE_MS } = require("./lease-queue.cjs");
 const { QUEUE_PREFIX, ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -23,7 +18,7 @@ const LEASE_CALL_MS = 60_000;
 // With GO, its first pause lasts until that file exists.
 const LANDER_SCRIPT = `
 const fs = require("node:fs");
-const { acquire } = require(process.env.LANDING_TURN).testing;
+const { acquire } = require(process.env.LANDING_API);
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const released = () => process.env.RELEASED && fs.existsSync(process.env.RELEASED);
 process.stdout.write(
@@ -45,7 +40,7 @@ function startLander({ name, cwd, origin, go = "", released = "" }) {
   const child = spawn(process.execPath, ["-e", LANDER_SCRIPT], {
     env: {
       ...process.env,
-      LANDING_TURN: require.resolve("./landing-turn.cjs"),
+      LANDING_API: require.resolve("./landing-turn.api.testkit.cjs"),
       LANDER: cwd,
       ORIGIN: origin,
       GO: go,

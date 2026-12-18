@@ -11,10 +11,9 @@ const {
   TURN_ENV,
   TURN_MAX_MS,
   TURN_STEP_MAX_MS,
-  testing: { acquire, tryAcquire },
   verifyPush,
-  withTurn,
 } = require("./landing-turn.cjs");
+const { acquire, tryAcquire, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { LANDING_UPDATES, loseNextAnswer } = require("./landing-turn.records.testkit.cjs");
 const { stderrOf } = require("./landing-turn.signals.testkit.cjs");

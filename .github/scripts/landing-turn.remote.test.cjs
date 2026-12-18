@@ -7,11 +7,9 @@ const {
   REMOTE_DIR_ENV,
   REMOTE_HOST_ENV,
   STAGING_REF_PREFIX,
-  land,
-  landRemote,
-  main,
   testing: { buildRemoteProbeCommand, normalizedLoad, selectRemoteHost, shellQuote },
 } = require("./landing-turn.cjs");
+const { land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const { setup, simulatedRemoteHost } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");

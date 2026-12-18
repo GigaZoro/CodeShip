@@ -14,11 +14,10 @@ const {
   TURN_ENV,
   TURN_MAX_MS,
   TURN_STEP_MAX_MS,
-  land,
-  testing: { runCheck },
   verifyPush,
-  withTurn,
+  testing: { runCheck },
 } = require("./landing-turn.cjs");
+const { land, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { probeProcess } = require("../../packages/shared/src/processProbe.ts");
 const { isWindowsHost } = require("../../packages/shared/src/testing/hostPlatform.ts");
 const { setup, copyLanderScripts } = require("./landing-turn.repo.testkit.cjs");

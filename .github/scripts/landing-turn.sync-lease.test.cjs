@@ -9,12 +9,10 @@ const {
   SYNC_LEASE_TTL_MS,
   TURN_ENV,
   claimSyncLease,
-  land,
-  pushChecked,
   releaseSyncLease,
   verifyPush,
-  withTurn,
 } = require("./landing-turn.cjs");
+const { land, pushChecked, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { ZERO } = require("./landing-turn.env.testkit.cjs");
 const { setup, setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");

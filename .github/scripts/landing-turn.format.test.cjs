@@ -3,7 +3,7 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const { land, landRemote } = require("./landing-turn.cjs");
+const { land, landRemote } = require("./landing-turn.api.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { readLandings } = require("./landing-turn.records.testkit.cjs");

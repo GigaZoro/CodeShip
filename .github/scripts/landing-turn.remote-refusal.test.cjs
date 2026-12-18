@@ -6,10 +6,9 @@ const path = require("node:path");
 const {
   REMOTE_HOST_ENV,
   STAGING_REF_PREFIX,
-  landRemote,
-  main,
   testing: { probeRemoteHost, selectRemoteHost },
 } = require("./landing-turn.cjs");
+const { landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const { REMOTE_FALLBACKS } = require("./landing-record.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");

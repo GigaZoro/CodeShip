@@ -5,12 +5,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const {
-  LEASE_REF,
-  LEASE_TTL_MS,
-  MAX_WAIT_MS,
-  testing: { acquire, release, tryAcquire },
-} = require("./landing-turn.cjs");
+const { FAILING_MS, LEASE_REF, LEASE_TTL_MS, MAX_WAIT_MS } = require("./landing-turn.cjs");
+const { acquire, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { BOOT_ID, processHost } = require("./worktree-lock.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { stderrOf } = require("./landing-turn.signals.testkit.cjs");
@@ -24,13 +20,15 @@ function takeAndExit(cwd, remote) {
     process.execPath,
     [
       "-e",
-      "const [script, cwd, remote] = process.argv.slice(1);" +
-        'process.stdout.write(require(script).testing.tryAcquire({ cwd, remote, runId: "gone" }) ?? "");',
-      path.join(__dirname, "landing-turn.cjs"),
+      "const [cwd, remote] = process.argv.slice(1);" +
+        'process.stdout.write(require(process.env.LANDING_API).tryAcquire({ cwd, remote, runId: "gone" }) ?? "");',
       cwd,
       remote,
     ],
-    { encoding: "utf8" },
+    {
+      encoding: "utf8",
+      env: { ...process.env, LANDING_API: require.resolve("./landing-turn.api.testkit.cjs") },
+    },
   );
   assert.equal(taken.status, 0, taken.stderr);
   return taken.stdout;
@@ -282,6 +280,7 @@ test("a waiting lander waits through failed reads of origin, and only failures t
       remote: origin,
       clock: () => asleepMs + awakeMs,
       awakeClock: () => awakeMs,
+      failingMs: FAILING_MS,
       sleep: darkWake(dark),
     });
     assert.deepEqual(
@@ -297,6 +296,7 @@ test("a waiting lander waits through failed reads of origin, and only failures t
         remote: origin,
         clock: () => asleepMs + awakeMs,
         awakeClock: () => awakeMs,
+        failingMs: FAILING_MS,
         sleep: darkWake(darkRelease),
       },
       afterSleep,
@@ -316,6 +316,7 @@ test("a waiting lander waits through failed reads of origin, and only failures t
             remote: origin,
             clock: () => 0,
             awakeClock: () => awakeMinutes * 60_000,
+            failingMs: FAILING_MS,
             sleep: () => {
               awakeMinutes += 6;
               if (awakeMinutes > 12) assert.fail("waited on after 10 minutes of failures awake");
@@ -333,10 +334,7 @@ test("a waiting lander waits through failed reads of origin, and only failures t
     release({ cwd: holder, remote: origin }, stillHeld);
 
     fs.renameSync(origin, away);
-    assert.throws(
-      () => acquire({ cwd: holder, remote: origin, failingMs: 0 }),
-      /git ls-remote failed/,
-    );
+    assert.throws(() => acquire({ cwd: holder, remote: origin }), /git ls-remote failed/);
     fs.renameSync(away, origin);
 
     // Origin answers, but this checkout cannot write the lease commit: waiting does not change that.
@@ -348,6 +346,8 @@ test("a waiting lander waits through failed reads of origin, and only failures t
         acquire({
           cwd: broken,
           remote: origin,
+          // With origin's failures retried, a local failure taken for one would pause.
+          failingMs: FAILING_MS,
           sleep: () => assert.fail("retried a local failure"),
         }),
       // git translates its own message, but not the extension's name.

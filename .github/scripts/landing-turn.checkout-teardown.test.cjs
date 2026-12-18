@@ -10,14 +10,13 @@ const {
   testing: {
     KEPT_CHECKOUTS,
     acquireCheckoutSlot,
-    release,
     removeCheckout,
     runInCheckoutSlot,
     stopDirtyGroup,
-    tryAcquire,
     withPrivateCheckout,
   },
 } = require("./landing-turn.cjs");
+const { release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { dirtyMarkerHost, readProcessStarted } = require("./worktree-lock.cjs");
 const { endGroup } = require("./process-tree.cjs");
 const { checkoutFixture, EXTRA_BASENAME } = require("./landing-turn.repo.testkit.cjs");
@@ -59,7 +58,8 @@ async function withKeptHeld(cwd, commit, run, count = KEPT_CHECKOUTS) {
 // Runs land() in a child process where origin advances before the turn so underTurnCheck uses an extra slot,
 // then waits inside a tracked child until SIGTERM arrives.
 const LAND_EXTRA_SIGTERM = `
-const { land, testing: { runCheck } } = require(process.env.LANDING_TURN);
+const { land } = require(process.env.LANDING_API);
+const { runCheck } = require(process.env.LANDING_TURN).testing;
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -373,6 +373,7 @@ test(
         env: {
           ...process.env,
           LANDING_TURN: require.resolve("./landing-turn.cjs"),
+          LANDING_API: require.resolve("./landing-turn.api.testkit.cjs"),
           LANDER: dir,
           ORIGIN: origin,
           MOVER: mover,

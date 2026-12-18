@@ -3,11 +3,8 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const {
-  LEASE_REF,
-  LEASE_TTL_MS,
-  testing: { acquire, release, tryAcquire },
-} = require("./landing-turn.cjs");
+const { FAILING_MS, LEASE_REF, LEASE_TTL_MS } = require("./landing-turn.cjs");
+const { acquire, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter } = require("./lease-queue.cjs");
 const { QUEUE_PREFIX, ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -326,6 +323,7 @@ test("a waiter whose first entry origin refused joins again after the entries th
         clock: () => time,
         awakeClock: () => time,
         now: () => epoch + time,
+        failingMs: FAILING_MS,
         sleep: () => {
           const pause = pauses.shift();
           assert.ok(pause, "waited after the lease was free");
@@ -362,7 +360,6 @@ test("a lander removes its queue entry whether it takes the turn or ends its wai
           clock: () => time,
           awakeClock: () => time,
           maxWaitMs: outcome === "timeout" ? 1 : undefined,
-          failingMs: 0,
           sleep: () => {
             queued = refs();
             time += 1;

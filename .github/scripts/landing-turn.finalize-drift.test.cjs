@@ -3,10 +3,7 @@ const { test } = require("node:test");
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 
-const {
-  land,
-  testing: { release, tryAcquire },
-} = require("./landing-turn.cjs");
+const { land, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { recordPass, requirePass } = require("./check-changed-receipt.cjs");
 const { QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
 const { setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
