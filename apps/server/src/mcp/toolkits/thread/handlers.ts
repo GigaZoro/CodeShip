@@ -11,7 +11,10 @@ import type {
   OrchestrationV2Command,
   OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
-import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
+  type OrchestratorMcpCommandReceipt,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts/orchestratorMcp";
 import {
   type ThreadIntent,
   isNonImplementationTag,
@@ -43,7 +46,7 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
-import { isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
+import { isNonImplementationThread, runsGitWrite } from "../../../peer/ThreadIntent.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { repoCapQueueHeldMessage } from "../../../orchestration-v2/Orchestrator.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
@@ -266,16 +269,24 @@ const worktreeUnchangedSinceStart = Effect.fn("mcp.worktreeUnchangedSinceStart")
   );
 });
 
+// The settle gate reads this many of the thread's newest receipts; one with more has unread ones.
+const SETTLE_RECEIPTS_READ = 100;
+
 /**
- * Whether the thread's folder is scratch: it exists, Git says it is no repository, and it holds none
- * of the project's checkouts, as a task folder does. Only repository work leaves a check to verify,
- * and such a folder never gets the start snapshot `worktreeUnchangedSinceStart` compares with.
- * Anything the server cannot confirm counts as a repository.
+ * Only repository work leaves a check to verify, and a scratch folder never gets the start snapshot
+ * `worktreeUnchangedSinceStart` compares with. A chat that lands elsewhere from scratch, in a
+ * checkout or with git, keeps its check; whatever the server cannot confirm counts as such work.
  */
-const isScratchFolder = Effect.fn("mcp.isScratchFolder")(function* (
+const isScratchWithoutRepositoryWork = Effect.fn("mcp.isScratchWithoutRepositoryWork")(function* (
   thread: Pick<OrchestrationV2AppThread, "id" | "projectId">,
   worktreePath: string,
+  receipts: ReadonlyArray<OrchestratorMcpCommandReceipt>,
 ) {
+  if (
+    receipts.length >= SETTLE_RECEIPTS_READ ||
+    receipts.some((receipt) => receipt.worktree !== null || runsGitWrite(receipt.command))
+  )
+    return false;
   const fileSystem = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
   const checkpointStore = Option.getOrUndefined(
     yield* Effect.serviceOption(CheckpointStore.CheckpointStore),
@@ -283,7 +294,15 @@ const isScratchFolder = Effect.fn("mcp.isScratchFolder")(function* (
   const workspaceFolders = Option.getOrUndefined(
     yield* Effect.serviceOption(WorkspaceFolders.WorkspaceFolders),
   );
-  if (fileSystem === undefined || checkpointStore === undefined || workspaceFolders === undefined)
+  const projections = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+  );
+  if (
+    fileSystem === undefined ||
+    checkpointStore === undefined ||
+    workspaceFolders === undefined ||
+    projections === undefined
+  )
     return false;
   return yield* Effect.gen(function* () {
     // Git also finds no repository in a folder that is gone, such as a removed worktree.
@@ -296,7 +315,9 @@ const isScratchFolder = Effect.fn("mcp.isScratchFolder")(function* (
       projectId: thread.projectId,
       worktreePath,
     });
-    return !folders.some((checkout) => checkout.isGitRepository);
+    if (folders.some((checkout) => checkout.isGitRepository)) return false;
+    const { commands } = yield* projections.getThreadGitWrites(thread.id);
+    return !commands.some((command) => runsGitWrite(command.input));
   }).pipe(
     Effect.catch((cause) =>
       Effect.logWarning("settle gate could not classify the thread's folder", {
@@ -333,11 +354,11 @@ const refuseUnverifiedSettle = Effect.fn("mcp.refuseUnverifiedSettle")(function*
             Effect.succeed({ checkFailed: error instanceof Error ? error.message : String(error) }),
           ),
         );
-  const receipts = yield* runner.receipts(thread.id, 100);
+  const receipts = yield* runner.receipts(thread.id, SETTLE_RECEIPTS_READ);
   const codeOutcome =
     thread.worktreePath !== null &&
     !isNonImplementationThread(thread) &&
-    !(yield* isScratchFolder(thread, thread.worktreePath)) &&
+    !(yield* isScratchWithoutRepositoryWork(thread, thread.worktreePath, receipts)) &&
     !(yield* worktreeUnchangedSinceStart(thread.id, thread.worktreePath));
   const reasons = settleRefusals({ codeOutcome, unmergedWork, receipts });
   if (reasons.length > 0)

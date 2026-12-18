@@ -263,6 +263,42 @@ export function isLandingRun(command: string): boolean {
   return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord), true));
 }
 
+const GIT_HISTORY_WRITES = new Set(["commit", "cherry-pick", "revert", "push"]);
+// Git's global options that take the next word as their value.
+const GIT_VALUE_OPTIONS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config-env",
+]);
+
+function isGitWriteStep(words: ReadonlyArray<string>): boolean {
+  let index = 0;
+  for (let word = words[index]; ; word = words[index]) {
+    if (/^\w+=/.test(word ?? "") || word === "env" || word === "command" || word === "exec")
+      index += 1;
+    else if (word === "timeout" && /^\d+[smh]?$/.test(words[index + 1] ?? "")) index += 2;
+    else if (word === "nice") index += words[index + 1] === "-n" ? 3 : 1;
+    else break;
+  }
+  const executable = words[index]?.split(/[/\\]/).at(-1);
+  if (executable !== "git" && executable !== "git.exe") return false;
+  index += 1;
+  for (let option = words[index]; option?.startsWith("-"); option = words[index])
+    index += GIT_VALUE_OPTIONS.has(option) ? 2 : 1;
+  return GIT_HISTORY_WRITES.has(words[index] ?? "");
+}
+
+/**
+ * Whether a step of the command runs git commit, cherry-pick, revert or push. Only the word git
+ * reads as its subcommand counts: `git rev-parse HEAD > checked-commit.txt` writes nothing.
+ */
+export function runsGitWrite(command: string): boolean {
+  return someShellStep(command, (tokens) => isGitWriteStep(tokens.map(unquoteWord)));
+}
+
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */
 export function isNonImplementationThread(
   thread: Pick<OrchestrationV2AppThread, "interactionMode" | "reviewAssignment" | "tags">,

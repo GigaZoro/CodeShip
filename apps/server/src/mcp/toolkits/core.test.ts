@@ -1585,10 +1585,10 @@ const settleThreadLayer = (dispatched: Array<unknown>, worktreePath = "/work/tre
     ),
   );
 
-const settleFacts = (facts: {
-  readonly unmerged: number;
-  readonly receipts: ReadonlyArray<{ command: string; exitCode: number }>;
-}) =>
+/** A receipt names the checkout its command started in; most of these ran outside git. */
+type SettleReceipts = ReadonlyArray<{ command: string; exitCode: number; worktree?: string }>;
+
+const settleFacts = (facts: { readonly unmerged: number; readonly receipts: SettleReceipts }) =>
   Layer.mergeAll(
     Layer.mock(GitWorkflowService.GitWorkflowService)({
       unmergedWork: () =>
@@ -1601,7 +1601,12 @@ const settleFacts = (facts: {
     Layer.mock(CommandRunner.CommandRunner)({
       receipts: () =>
         Effect.succeed(
-          facts.receipts.map((receipt) => ({ ...receipt, status: "exited" as const })) as never,
+          facts.receipts.map(({ worktree = null, ...receipt }) => ({
+            ...receipt,
+            worktree,
+            head: worktree === null ? null : "0".repeat(40),
+            status: "exited" as const,
+          })) as never,
         ),
     }),
   );
@@ -1772,6 +1777,38 @@ const workspaceCheckouts = (folder: string, state: SettleFolder) =>
       }),
   });
 
+/** What the projection holds of the thread: no start snapshot, and the git writes its shell ran. */
+const threadHistory = (shellCommands: ReadonlyArray<string>) =>
+  Layer.mock(ProjectionStore.ProjectionStoreV2)({
+    getCheckpointContext: () => Effect.succeed({ checkpointScopes: [], checkpoints: [] } as never),
+    getThreadGitWrites: () =>
+      Effect.succeed({
+        commands: shellCommands.map((input) => ({ input, output: "" })),
+        commandTaskFolders: [],
+      }),
+  });
+
+/** Settles the thread with its worktree in a real folder in `state`, after the commands it ran. */
+const settleInFolder = (
+  state: SettleFolder,
+  receipts: SettleReceipts,
+  shellCommands: ReadonlyArray<string> = [],
+) =>
+  Effect.gen(function* () {
+    const folder = yield* settleFolder(state);
+    const dispatched: Array<unknown> = [];
+    return yield* settleCall().pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          settleFacts({ unmerged: 0, receipts }),
+          workspaceCheckouts(folder, state),
+          threadHistory(shellCommands),
+          settleThreadLayer(dispatched, folder),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(layerRealGit));
+
 const helperReceipts = [
   { command: "node tools/machine-config.mjs check", exitCode: 1 },
   { command: "node tools/delivery-dispatch.mjs plan", exitCode: 0 },
@@ -1819,19 +1856,64 @@ it.effect.each([
   ["refuses a folder that is gone, with no check", "missing", helperReceipts, false],
 ] as const)("settle gate in a real folder: %s", ([, state, receipts, allowed]) =>
   Effect.gen(function* () {
-    const folder = yield* settleFolder(state);
-    const dispatched: Array<unknown> = [];
-    const result = yield* settleCall().pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          settleFacts({ unmerged: 0, receipts }),
-          workspaceCheckouts(folder, state),
-          settleThreadLayer(dispatched, folder),
-        ),
-      ),
-    );
+    const result = yield* settleInFolder(state, receipts);
     expect(result.isError === true, JSON.stringify(result.content)).toBe(!allowed);
-  }).pipe(Effect.provide(layerRealGit)),
+  }),
+);
+
+it.effect.each([
+  [
+    "refuses a chat whose command ran in a repository checkout, with no check",
+    [{ command: "node scripts/publish.mjs", exitCode: 0, worktree: "/home/u/app" }],
+    [],
+    false,
+  ],
+  [
+    "refuses a chat whose command pushed a repository from there, with no check",
+    [{ command: "cd ~/app && git push origin HEAD:main", exitCode: 0 }],
+    [],
+    false,
+  ],
+  [
+    "refuses a chat whose own shell committed in a repository, with no check",
+    helperReceipts,
+    ["git -C ~/app commit -am fix"],
+    false,
+  ],
+  [
+    "refuses a chat with more receipts than the gate reads, with no check",
+    Array.from({ length: 100 }, () => helperReceipts[1]),
+    [],
+    false,
+  ],
+  [
+    "settles a no-work chat whose helper only names a commit in a file it writes",
+    [
+      {
+        command:
+          'git -C "$HOME/.agents" rev-parse HEAD > checked-commit.txt && node tools/machine-config.mjs check',
+        exitCode: 1,
+      },
+    ],
+    ["git log -1 --format=%H"],
+    true,
+  ],
+  [
+    "settles a chat that pushed a repository after a passing check",
+    [
+      { command: "cd ~/app && git push origin HEAD:main", exitCode: 0 },
+      { command: "vp run check:changed", exitCode: 0 },
+    ],
+    [],
+    true,
+  ],
+] as const)(
+  "settle gate in a scratch folder with repository work: %s",
+  ([, receipts, shellCommands, allowed]) =>
+    Effect.gen(function* () {
+      const result = yield* settleInFolder("empty scratch", receipts, shellCommands);
+      expect(result.isError === true, JSON.stringify(result.content)).toBe(!allowed);
+    }),
 );
 
 it.effect(

@@ -130,6 +130,33 @@ describe("isLandingOrCheckCommand", () => {
   });
 });
 
+describe("runsGitWrite", () => {
+  it.each([
+    ["git commit -m fix", true],
+    ['git -C "$W" commit -am fix', true],
+    ["git -c user.name=T -c 'user.email=t@t' commit -m readme", true],
+    ["cd ~/app && git push origin HEAD:main", true],
+    ["(cd app; /usr/bin/git --no-pager push)", true],
+    ["sha=$(git commit -q -m x && git rev-parse HEAD)", true],
+    ["GIT_TRACE=1 timeout 60 git push", true],
+    ["nice -n 15 git push", true],
+    ["git \\\n  push origin", true],
+    ["git cherry-pick abc", true],
+    ["git revert HEAD", true],
+    ['git -C "$HOME/.agents" rev-parse HEAD > checked-commit.txt', false],
+    ["git remote get-url --push origin", false],
+    ['git rev-parse --verify "HEAD^{commit}"', false],
+    ["git status; receipts.push(entry)", false],
+    ["git log --grep commit", false],
+    ["git commit-tree HEAD^{tree}", false],
+    ["echo git push", false],
+    ["bash .githooks/pre-push origin --quick-precheck", false],
+    ["node tools/git-history.cjs push", false],
+  ] as const)("%j writes with git: %s", (command, writes) => {
+    expect(ThreadIntent.runsGitWrite(command)).toBe(writes);
+  });
+});
+
 describe("isLandingOrCheckRun", () => {
   it.each([
     "npm run check:changed",
