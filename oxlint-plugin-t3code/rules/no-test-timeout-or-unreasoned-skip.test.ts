@@ -8,12 +8,12 @@ import timeoutRule from "./no-test-timeout-or-unreasoned-skip.ts";
 const RULE = "t3code/no-test-timeout-or-unreasoned-skip";
 const rule = createOxlintRuleHarness(RULE, { filename: "fixture.test.ts" });
 
-/** One options object changed `count` times, then passed to `count` tests. */
-const largeFile = (count: number) =>
+/** One options object changed `count` times by `change`, then passed to `count` tests. */
+const largeFile = (count: number, change: (index: number) => string) =>
   [
     'import { it } from "vitest";',
     "const options = { concurrent: true };",
-    ...Array.from({ length: count }, () => "options.concurrent = true;"),
+    ...Array.from({ length: count }, (_, index) => change(index)),
     ...Array.from({ length: count }, (_, index) => `it("case ${index}", options, () => {});`),
   ].join("\n");
 
@@ -550,13 +550,22 @@ describe(RULE, () => {
 
   // Each test reads the options object's changes again: replayed in full for every use, twice the lines cost four
   // times the visits, so the count must grow with the lines alone.
-  it("visits each change of one options object a bounded number of times across all its tests", () => {
-    const half = writeVisitsLinting(largeFile(100));
-    const visits = writeVisitsLinting(largeFile(200));
+  const assertVisitsGrowWithLines = (change: (index: number) => string) => {
+    const half = writeVisitsLinting(largeFile(100, change));
+    const visits = writeVisitsLinting(largeFile(200, change));
     const counted = `${half} visits for 100 changes and 100 tests, ${visits} for 200 and 200`;
     assert.isAtMost(visits, 10 * 400, counted);
     assert.isAtMost(visits, 2.5 * half, counted);
-  });
+  };
+
+  it("visits each change of one options object a bounded number of times across all its tests", () =>
+    assertVisitsGrowWithLines(() => "options.concurrent = true;"));
+
+  // A change inside a function may be made at any time before each test, so every test sees all of them.
+  it("visits each change made inside a function a bounded number of times across all the tests", () =>
+    assertVisitsGrowWithLines(
+      (index) => `const set${index} = () => { options.concurrent = true; };`,
+    ));
 
   rule.valid(
     "ignores a change inside a call or a called function in a branch its test never takes",
