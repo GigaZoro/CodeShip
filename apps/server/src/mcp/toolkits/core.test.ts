@@ -34,6 +34,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { McpAttachmentInput } from "./attachment/input.ts";
@@ -70,6 +71,9 @@ import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import * as CommandRunner from "../../commandRunner/CommandRunner.ts";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
+import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import * as WorkspaceFolders from "../../workspace/WorkspaceFolders.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
@@ -1556,7 +1560,7 @@ it.effect("rejects an unknown organize target instead of archiving the calling t
   );
 });
 
-const settleThreadLayer = (dispatched: Array<unknown>) =>
+const settleThreadLayer = (dispatched: Array<unknown>, worktreePath = "/work/tree") =>
   layerThreadToolkit.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provide(NodeCrypto.layer),
@@ -1567,7 +1571,7 @@ const settleThreadLayer = (dispatched: Array<unknown>) =>
           Effect.succeed(
             McpToolAccessTestkit.idleThreadProjection({
               ...McpToolAccessTestkit.liveThreadShell(id),
-              worktreePath: "/work/tree",
+              worktreePath,
             }),
           ),
         listActiveShellIndex: () => Effect.succeed([]),
@@ -1709,6 +1713,125 @@ it.effect.each([
       ),
     }).toEqual({ refused, namesReceipt: refused });
   }),
+);
+
+const layerRealGit = CheckpointStore.layer.pipe(
+  Layer.provide(VcsDriverRegistry.layer),
+  Layer.provideMerge(VcsProcess.layer),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+const git = (cwd: string, args: ReadonlyArray<string>) =>
+  VcsProcess.VcsProcess.pipe(
+    Effect.flatMap((vcs) =>
+      vcs.run({ operation: "core.test.git", command: "git", cwd, args, timeoutMs: 10_000 }),
+    ),
+  );
+
+type SettleFolder =
+  | "empty scratch"
+  | "scratch with notes"
+  | "clean repo"
+  | "repo with a changed tracked file"
+  | "repo Git cannot read"
+  | "task folder"
+  | "missing";
+
+/** A real folder in `state`, as the thread's worktree; no start snapshot exists for any of them. */
+const settleFolder = (state: SettleFolder) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-settle-gate-" });
+    if (state === "missing") return path.join(root, "removed");
+    if (state === "scratch with notes")
+      yield* fileSystem.writeFileString(path.join(root, "notes.md"), "Nothing to do.\n");
+    if (state.includes("repo")) {
+      yield* git(root, ["init"]);
+      yield* fileSystem.writeFileString(path.join(root, "README.md"), "# app\n");
+      yield* git(root, ["add", "README.md"]);
+      yield* git(root, ["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-m", "readme"]);
+    }
+    if (state === "repo with a changed tracked file")
+      yield* fileSystem.writeFileString(path.join(root, "README.md"), "# app, changed\n");
+    if (state === "repo Git cannot read")
+      yield* fileSystem.writeFileString(path.join(root, ".git", "config"), "invalid config\n");
+    return root;
+  });
+
+/** The project checkouts the thread's workspace holds: a task folder holds its repositories'. */
+const workspaceCheckouts = (folder: string, state: SettleFolder) =>
+  Layer.mock(WorkspaceFolders.WorkspaceFolders)({
+    forThread: () =>
+      Effect.succeed({
+        folders:
+          state === "task folder"
+            ? [{ name: "app", path: `${folder}/app`, isGitRepository: true }]
+            : [],
+        extraRoots: [],
+      }),
+  });
+
+const helperReceipts = [
+  { command: "node tools/machine-config.mjs check", exitCode: 1 },
+  { command: "node tools/delivery-dispatch.mjs plan", exitCode: 0 },
+] as const;
+
+it.effect.each([
+  [
+    "settles a no-work chat in an empty scratch folder on helper receipts",
+    "empty scratch",
+    helperReceipts,
+    true,
+  ],
+  ["settles a chat in an empty scratch folder with no receipts", "empty scratch", [], true],
+  ["settles a scratch chat that wrote files there", "scratch with notes", helperReceipts, true],
+  [
+    "refuses a clean repository with no start snapshot and no check",
+    "clean repo",
+    helperReceipts,
+    false,
+  ],
+  [
+    "settles a clean repository with no start snapshot after a passing check",
+    "clean repo",
+    [{ command: "vp run check:changed", exitCode: 0 }],
+    true,
+  ],
+  [
+    "refuses a repository whose tracked file changed, with no check",
+    "repo with a changed tracked file",
+    helperReceipts,
+    false,
+  ],
+  [
+    "refuses a repository Git cannot read, with no check",
+    "repo Git cannot read",
+    helperReceipts,
+    false,
+  ],
+  [
+    "refuses a task folder that holds a repository checkout, with no check",
+    "task folder",
+    helperReceipts,
+    false,
+  ],
+  ["refuses a folder that is gone, with no check", "missing", helperReceipts, false],
+] as const)("settle gate in a real folder: %s", ([, state, receipts, allowed]) =>
+  Effect.gen(function* () {
+    const folder = yield* settleFolder(state);
+    const dispatched: Array<unknown> = [];
+    const result = yield* settleCall().pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          settleFacts({ unmerged: 0, receipts }),
+          workspaceCheckouts(folder, state),
+          settleThreadLayer(dispatched, folder),
+        ),
+      ),
+    );
+    expect(result.isError === true, JSON.stringify(result.content)).toBe(!allowed);
+  }).pipe(Effect.provide(layerRealGit)),
 );
 
 it.effect(

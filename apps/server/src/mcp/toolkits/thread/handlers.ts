@@ -19,6 +19,7 @@ import {
   passiveIntentOfTag,
 } from "@t3tools/contracts/repoCap";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
@@ -52,6 +53,7 @@ import { SettlementRequests } from "../../../peer/SettlementRequests.ts";
 import * as CommandRunner from "../../../commandRunner/CommandRunner.ts";
 import * as GitWorkflowService from "../../../git/GitWorkflowService.ts";
 import * as CheckpointStore from "../../../checkpointing/CheckpointStore.ts";
+import * as WorkspaceFolders from "../../../workspace/WorkspaceFolders.ts";
 import { settleRefusals, type SettleGateUnmergedWork } from "../../settleGate.ts";
 
 function queueEntry(
@@ -264,6 +266,47 @@ const worktreeUnchangedSinceStart = Effect.fn("mcp.worktreeUnchangedSinceStart")
   );
 });
 
+/**
+ * Whether the thread's folder is scratch: it exists, Git says it is no repository, and it holds none
+ * of the project's checkouts, as a task folder does. Only repository work leaves a check to verify,
+ * and such a folder never gets the start snapshot `worktreeUnchangedSinceStart` compares with.
+ * Anything the server cannot confirm counts as a repository.
+ */
+const isScratchFolder = Effect.fn("mcp.isScratchFolder")(function* (
+  thread: Pick<OrchestrationV2AppThread, "id" | "projectId">,
+  worktreePath: string,
+) {
+  const fileSystem = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
+  const checkpointStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(CheckpointStore.CheckpointStore),
+  );
+  const workspaceFolders = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceFolders.WorkspaceFolders),
+  );
+  if (fileSystem === undefined || checkpointStore === undefined || workspaceFolders === undefined)
+    return false;
+  return yield* Effect.gen(function* () {
+    // Git also finds no repository in a folder that is gone, such as a removed worktree.
+    const folder = yield* fileSystem
+      .stat(worktreePath)
+      .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
+    if (folder?.type !== "Directory") return false;
+    if (yield* checkpointStore.isGitRepository(worktreePath)) return false;
+    const { folders } = yield* workspaceFolders.forThread({
+      projectId: thread.projectId,
+      worktreePath,
+    });
+    return !folders.some((checkout) => checkout.isGitRepository);
+  }).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("settle gate could not classify the thread's folder", {
+        threadId: thread.id,
+        cause,
+      }).pipe(Effect.as(false)),
+    ),
+  );
+});
+
 /** What the server holds about the thread's outcome, read where the agent's own report cannot change it. */
 const refuseUnverifiedSettle = Effect.fn("mcp.refuseUnverifiedSettle")(function* (
   thread: OrchestrationV2AppThread,
@@ -294,6 +337,7 @@ const refuseUnverifiedSettle = Effect.fn("mcp.refuseUnverifiedSettle")(function*
   const codeOutcome =
     thread.worktreePath !== null &&
     !isNonImplementationThread(thread) &&
+    !(yield* isScratchFolder(thread, thread.worktreePath)) &&
     !(yield* worktreeUnchangedSinceStart(thread.id, thread.worktreePath));
   const reasons = settleRefusals({ codeOutcome, unmergedWork, receipts });
   if (reasons.length > 0)
