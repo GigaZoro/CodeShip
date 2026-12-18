@@ -192,6 +192,19 @@ describe("runsGitWrite", () => {
     ['echo "$(case $x in (a) true;; *) git push;; esac)"', true],
     ['echo "$(if true; then case $x in a) git push;; esac; fi)"', true],
     ['echo "$(echo case)" "$(git push)"', true],
+    ['r="$( (case $m in a) echo;; esac); git push)"', true],
+    ['r="$(x=$(case $m in push) echo y;; esac); git -C "$d" push 2>&1)"', true],
+    ['echo "$(echo $(case $x in a) echo;; esac); git push)"', true],
+    ['echo "$(case $x in (a) (true);; *) git push;; esac)"', true],
+    ['echo "$(echo case)" "it\'s" "$(git push)" "don\'t"; echo esac', true],
+    ["echo $'it\\'s'; git push; echo 'x'", true],
+    ["echo $'it\\'s'; out=\"$(git push)\"; echo 'x'", true],
+    ['echo "`echo \\`git push\\``"', true],
+    ["echo `echo \\`git push\\``", true],
+    ['echo "$(echo "$(echo "$(echo "$(true)")")")"', true],
+    ['echo "`echo \\"it\'s\\"; git push; echo \\"don\'t\\"`"', true],
+    ['r="$(x=`case $m in a) echo "it\'s";; esac`; :)"; o="$(git push)"; echo "don\'t"', true],
+    ["x=`echo #`; git push", true],
     ['git -C "$HOME/.agents" rev-parse HEAD > checked-commit.txt', false],
     ["git remote get-url --push origin", false],
     ['git rev-parse --verify "HEAD^{commit}"', false],
@@ -209,6 +222,7 @@ describe("runsGitWrite", () => {
     ["bash -euo pipefail scripts/push.sh", false],
     ['cmd /c "node tools/push.mjs"', false],
     ["echo '`git push`'", false],
+    ["echo \\`git push\\`", false],
     ['"$EDITOR" notes.md', false],
     ['grep -n "git push" notes.md', false],
     ['echo "$(date) pushed"', false],
@@ -220,6 +234,14 @@ describe("runsGitWrite", () => {
     ['echo "$(case $x in a) echo push;; esac)"; echo "git push"', false],
   ] as const)("%j writes with git: %s", (command, writes) => {
     expect(ThreadIntent.runsGitWrite(command)).toBe(writes);
+  });
+
+  it("counts quoted substitutions nested deeper than it reads as a write", () => {
+    expect(ThreadIntent.runsGitWrite('echo "$('.repeat(20_000))).toBe(true);
+  });
+
+  it("reads a long command of quoted case substitutions without a write", () => {
+    expect(ThreadIntent.runsGitWrite('x="$(case $m in a) b;; esac)"; '.repeat(6_500))).toBe(false);
   });
 });
 

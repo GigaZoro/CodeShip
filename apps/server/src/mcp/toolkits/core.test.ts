@@ -2053,6 +2053,12 @@ it.effect.each([
     true,
   ],
   [
+    "settles a no-work chat that deleted a note it wrote in scratch",
+    helperReceipts,
+    (_targets: EditTargets, folder: string) => [`${folder}/gone.md`],
+    true,
+  ],
+  [
     "refuses a chat that edited a file in a checkout elsewhere, with no check",
     helperReceipts,
     (targets: EditTargets) => ["notes.md", targets.inCheckout],
@@ -2093,8 +2099,10 @@ it.effect.each([
   "settle gate in a scratch folder that edited files: %s",
   ([, receipts, edits, allowed]) =>
     Effect.gen(function* () {
-      const editedFiles = edits(yield* editTargets);
-      const result = yield* settleInFolder("scratch with notes", receipts, { editedFiles });
+      const targets = yield* editTargets;
+      const result = yield* settleInFolder("scratch with notes", receipts, {
+        editedFiles: (folder) => edits(targets, folder),
+      });
       expect(result.isError === true, JSON.stringify(result.content)).toBe(!allowed);
     }).pipe(Effect.provide(layerRealGit)),
 );
