@@ -30,6 +30,9 @@ const memberNamed = (node: unknown, name: string): boolean => {
   return Option.getOrUndefined(getPropertyName(expression.value.property)) === name;
 };
 
+/** The members of a spawned process that wait for it to end. */
+const HANDLE_WAITS = new Set(["exitCode", "stdout", "stderr", "all", "kill"]);
+
 const isChildProcessMake = (callee: unknown): boolean =>
   memberOf(callee, "ChildProcess", new Set(["make"]));
 
@@ -103,6 +106,7 @@ const readUnderDeadline = (
       return (
         member?.type === "MemberExpression" &&
         member.object === reference.identifier &&
+        HANDLE_WAITS.has(Option.getOrElse(getPropertyName(member.property), () => "")) &&
         runsUnderDeadline(sourceCode, member, seen)
       );
     }),
@@ -151,6 +155,7 @@ const runsUnderDeadline = (sourceCode: SourceCode, node: AstNode, seen: Set<AstN
         return false;
       }
       yielded = false;
+      spawned = false;
     }
     if (current.type === "FunctionDeclaration")
       return calledUnderDeadline(sourceCode, current, seen);
@@ -223,13 +228,12 @@ const lacksForceKill = (call: ESTree.CallExpression): boolean => {
   const isTemplateTag =
     call.parent?.type === "TaggedTemplateExpression" && call.parent.tag === call;
   const candidates = isTemplateTag ? call.arguments : call.arguments.slice(1);
-  const options = candidates.find(
-    (argument): argument is ESTree.ObjectExpression => argument.type === "ObjectExpression",
-  );
-  if (options === undefined) {
-    return candidates.every((argument) => argument.type === "ArrayExpression");
-  }
-  return forceKillIn(options) === "unset";
+  // make(command, args, options) or make(command, options); a lone variable may be either.
+  const options =
+    candidates.length > 1
+      ? candidates.at(-1)
+      : candidates.find((argument) => argument.type !== "ArrayExpression");
+  return options === undefined || forceKillIn(options) === "unset";
 };
 
 export default defineRule({
