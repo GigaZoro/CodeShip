@@ -20,7 +20,11 @@ const {
   },
 } = require("./landing-turn.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
-const { setup, simulatedRemoteHost } = require("./landing-turn.repo.testkit.cjs");
+const {
+  copyLanderScripts,
+  setup,
+  simulatedRemoteHost,
+} = require("./landing-turn.repo.testkit.cjs");
 const { logTransactions } = require("./landing-turn.records.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 
@@ -112,6 +116,62 @@ test("AB#12200: a commit main already holds is named as main's own copy, and not
     git(dir, "switch", "-q", "-c", "empty", fork);
     git(dir, "commit", "-q", "--allow-empty", "-m", "nothing");
     assert.equal(landedOnMain(dir, later, git(dir, "rev-parse", "HEAD")), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#12200: a copy whose budget file the landing's merge driver added up is named only when replaying the topic gives it", () => {
+  const { root, git, clone } = setup();
+  try {
+    const dir = clone("budget");
+    copyLanderScripts(dir);
+    // The driver writes the file in this form.
+    const budget = (total) => `${JSON.stringify({ total }, null, 2)}\n`;
+    const write = (files, message, date) => {
+      for (const [name, text] of Object.entries(files))
+        fs.writeFileSync(path.join(dir, name), text);
+      git(dir, "add", ".");
+      git(dir, "commit", "-qm", message, `--date=${date}`);
+      return git(dir, "rev-parse", "HEAD");
+    };
+    const fork = write(
+      { ".gitattributes": "budget.json merge=agent-context-budget\n", "budget.json": budget(10) },
+      "budget",
+      "1000000000 +0000",
+    );
+    git(dir, "switch", "-q", "-c", "topic");
+    const tip = write(
+      { "budget.json": budget(13), "feature.txt": "feature\n" },
+      "topic",
+      "1000000100 +0000",
+    );
+    git(dir, "switch", "-q", "main");
+    write({ "budget.json": budget(15) }, "main grew", "1000000200 +0000");
+    // What a landing's rebase leaves on main: its driver added both sides' growth up.
+    const copy = write(
+      { "budget.json": budget(18), "feature.txt": "feature\n" },
+      "topic",
+      "1000000100 +0000",
+    );
+    assert.equal(landedOnMain(dir, copy, tip), copy);
+    // The same content under another name: main lacks this commit's budget, so it has not landed.
+    git(dir, "switch", "-q", "-c", "other", `${copy}~1`);
+    const other = write(
+      { "budget.json": budget(18), "feature.txt": "feature\n" },
+      "someone else's",
+      "1000000300 +0000",
+    );
+    assert.equal(landedOnMain(dir, other, tip), null);
+    // A mover that committed under the topic's name in the same second, changing only the budget: main lacks the topic.
+    git(dir, "switch", "-q", "-c", "raced", fork);
+    const raced = write({ "budget.json": budget(15) }, "topic", "1000000100 +0000");
+    assert.equal(landedOnMain(dir, raced, tip), null);
+    // The same name over a file no driver merges: main lacks that change.
+    git(dir, "switch", "-q", "topic");
+    fs.writeFileSync(path.join(dir, "feature.txt"), "changed\n");
+    git(dir, "commit", "-q", "-a", "--amend", "--no-edit");
+    assert.equal(landedOnMain(dir, copy, git(dir, "rev-parse", "HEAD")), null);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -268,20 +328,75 @@ function remoteFixture() {
       remoteAttemptFile(local),
       JSON.stringify({ host: "sim-linux", runName, stagingRef, head }),
     );
-    if (launch) {
-      const command = buildRemoteLandCommand({
-        remoteDir: checkout,
-        stagingRef,
-        tip: head,
-        runId,
-        finalizeCommand,
-      });
-      assert.equal((await runShell(command, env)).code, 0);
-    }
-    return { runName, stagingRef, head };
+    const launchCommand = buildRemoteLandCommand({
+      remoteDir: checkout,
+      stagingRef,
+      tip: head,
+      runId,
+      finalizeCommand,
+    });
+    if (launch) assert.equal((await runShell(launchCommand, env)).code, 0);
+    return { runName, stagingRef, head, launchCommand };
   };
   return { ...fixture, local, tmp, env, calls, execSsh, startedAndDied };
 }
+
+const REMOTE_LANDER = `
+const fs = require("node:fs");
+const { main } = require(process.env.LANDING_TURN);
+const { runShell } = require(process.env.SIGNALS_TESTKIT);
+fs.writeFileSync(process.env.LANDER_PID, String(process.pid));
+const env = { ...process.env, HOME: process.env.REMOTE_HOME, TMPDIR: process.env.REMOTE_TMP };
+const execSsh = ({ remoteCommand, onStdout }) => {
+  if (process.env.TERM_ON_ATTACH && remoteCommand.includes("t3-remote-land-attach")) {
+    // A session that never ends, whose timer holds the event loop open as a live ssh child would: a stop signal is
+    // delivered on a later turn of the loop. It stops the lander once the run holds its commit, as the stop removes
+    // the staging ref the run fetches.
+    let stopped = false;
+    setInterval(() => {
+      if (!stopped && fs.existsSync(process.env.TERM_ON_ATTACH)) {
+        stopped = true;
+        process.kill(process.pid, "SIGTERM");
+      }
+    }, 20);
+    return new Promise(() => {});
+  }
+  if (process.env.TERM_ON_ATTACH && remoteCommand.includes("t3-remote-land-stop")) {
+    return Promise.resolve({ code: 1, signal: null, stdout: "", stderr: "the run still runs" });
+  }
+  return runShell(remoteCommand, env).then((result) => {
+    if (onStdout && result.stdoutBytes.length > 0) onStdout(result.stdoutBytes);
+    return { ...result, stdout: onStdout ? "" : result.stdout };
+  });
+};
+const finalize = process.env.FINALIZE ? ["--finalize", process.env.FINALIZE] : [];
+main(["land", "--remote", "sim-linux", ...finalize], { cwd: process.env.LANDER_CWD, execSsh });
+`;
+
+/**
+ * Lands the fixture's branch remotely from a process of its own. `termOnAttach`, a file, stops it once that file
+ * exists, with a stop the run outlives; otherwise it lands until something kills it. Returns how that process ended.
+ */
+function remoteLander(fixture, { termOnAttach, finalizeCommand } = {}) {
+  return spawnSync(process.execPath, ["-e", REMOTE_LANDER], {
+    encoding: "utf8",
+    timeout: 120_000,
+    killSignal: "SIGKILL",
+    env: {
+      ...process.env,
+      LANDING_TURN: require.resolve("./landing-turn.cjs"),
+      SIGNALS_TESTKIT: require.resolve("./landing-turn.signals.testkit.cjs"),
+      LANDER_PID: path.join(fixture.root, "lander.pid"),
+      LANDER_CWD: fixture.local,
+      REMOTE_HOME: fixture.env.HOME,
+      REMOTE_TMP: fixture.tmp,
+      ...(termOnAttach ? { TERM_ON_ATTACH: termOnAttach } : {}),
+      ...(finalizeCommand ? { FINALIZE: finalizeCommand } : {}),
+    },
+  });
+}
+
+const recordedRun = (local) => JSON.parse(fs.readFileSync(remoteAttemptFile(local), "utf8"));
 
 const landAgain = async (t, fixture) => {
   const logs = [];
@@ -295,7 +410,7 @@ const landAgain = async (t, fixture) => {
 };
 
 test(
-  "AB#12200: a restart follows the remote run its dead lander started instead of starting another, and a second restart asks no host",
+  "AB#12200: a restart follows the remote run its stopped lander could not end instead of starting another, and a second restart asks no host",
   POSIX_ONLY,
   async (t) => {
     const fixture = remoteFixture();
@@ -303,11 +418,15 @@ test(
     try {
       const transactions = logTransactions(origin);
       // The run waits under the turn for the restart to follow it, so it cannot land before.
+      const ready = path.join(root, "ready");
       const gate = path.join(root, "gate");
       const finalizeCommand = `${shellQuote(process.execPath)} -e ${shellQuote(
-        `const t = setInterval(() => require("node:fs").existsSync(${JSON.stringify(gate)}) && clearInterval(t), 20)`,
+        `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(ready)}, ""); const t = setInterval(() => fs.existsSync(${JSON.stringify(gate)}) && clearInterval(t), 20)`,
       )}`;
-      const { stagingRef } = await fixture.startedAndDied({ finalizeCommand });
+      const stopped = remoteLander(fixture, { termOnAttach: ready, finalizeCommand });
+      assert.equal(stopped.signal, "SIGTERM", JSON.stringify(stopped));
+      assert.match(stopped.stderr, /the run still runs/);
+      const { stagingRef } = recordedRun(local);
       const execSsh = fixture.execSsh;
       fixture.execSsh = (options) => {
         if (options.remoteCommand.includes("t3-remote-land-attach")) fs.writeFileSync(gate, "");
@@ -333,6 +452,83 @@ test(
       assert.equal(second.exitCode, 0);
       assert.deepEqual(second.result, { status: "landed", commit: landed, alreadyOnMain: true });
       assert.deepEqual(calls, []);
+      assert.deepEqual(
+        mainUpdates(transactions).map(({ newSha }) => newSha),
+        [landed],
+      );
+    } finally {
+      fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "AB#12200: a lander killed after its remote run's push answers on two restarts from main, asking no host",
+  POSIX_ONLY,
+  async (t) => {
+    const fixture = remoteFixture();
+    const { origin, git, local, env, calls } = fixture;
+    try {
+      const transactions = logTransactions(origin);
+      const stopKilling = killOnMainUpdate(fixture.root, origin);
+      const killed = remoteLander(fixture);
+      stopKilling();
+      assert.equal(killed.signal, "SIGKILL", JSON.stringify(killed));
+      assert.equal(killed.stdout, "");
+      const { runName, head } = recordedRun(local);
+      const landed = git(origin, "rev-parse", "main");
+      assert.notEqual(landed, head);
+
+      const first = await landAgain(t, fixture);
+      assert.equal(first.exitCode, 0);
+      assert.deepEqual(first.result, {
+        status: "landed",
+        commit: landed,
+        alreadyOnMain: true,
+        remote: "sim-linux",
+        reattached: true,
+      });
+      assert.equal(git(local, "rev-parse", "HEAD"), landed);
+      assert.equal(fs.existsSync(remoteAttemptFile(local)), false);
+      const second = await landAgain(t, fixture);
+      assert.deepEqual(second.result, { status: "landed", commit: landed, alreadyOnMain: true });
+      assert.deepEqual(calls, []);
+      assert.deepEqual(
+        mainUpdates(transactions).map(({ newSha }) => newSha),
+        [landed],
+      );
+      // The run still cleans up after its lander died.
+      await runShell(buildRemoteAttachCommand(runName, { out: 0, err: 0 }), env);
+    } finally {
+      fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "AB#12200: a lander that loses its remote run after the push answers from main with the rebased commit",
+  POSIX_ONLY,
+  async (t) => {
+    const fixture = remoteFixture();
+    const { origin, git, local, tmp, env } = fixture;
+    try {
+      const transactions = logTransactions(origin);
+      const execSsh = fixture.execSsh;
+      fixture.execSsh = async (options) => {
+        const runName = options.remoteCommand.match(/t3-remote-land-attach '([^']+)'/)?.[1];
+        if (!runName) return execSsh(options);
+        // The run ends, then its folder goes, as a host reboot that empties TMPDIR does.
+        await runShell(buildRemoteAttachCommand(runName, { out: 0, err: 0 }), env);
+        fs.rmSync(path.join(tmp, runName), { recursive: true, force: true });
+        return execSsh(options);
+      };
+      const { exitCode, result } = await landAgain(t, fixture);
+      const landed = git(origin, "rev-parse", "main");
+      assert.equal(exitCode, 0);
+      assert.deepEqual(result, { status: "landed", commit: landed, remote: "sim-linux" });
+      assert.deepEqual(fixture.calls, ["probe", "launch", "attach"]);
+      assert.equal(git(local, "rev-parse", "HEAD"), landed);
+      assert.equal(fs.existsSync(remoteAttemptFile(local)), false);
       assert.deepEqual(
         mainUpdates(transactions).map(({ newSha }) => newSha),
         [landed],
@@ -385,10 +581,12 @@ test(
   POSIX_ONLY,
   async (t) => {
     const fixture = remoteFixture();
-    const { origin, git, local, calls } = fixture;
+    const { origin, git, local, tmp, env, calls } = fixture;
     try {
       const transactions = logTransactions(origin);
-      const { runName, stagingRef, head } = await fixture.startedAndDied({ launch: false });
+      const { runName, stagingRef, head, launchCommand } = await fixture.startedAndDied({
+        launch: false,
+      });
 
       // While the host cannot be reached, the run may still push: nothing starts another landing.
       const unreachable = await landRemote({
@@ -409,7 +607,7 @@ test(
       assert.equal(fs.existsSync(remoteAttemptFile(local)), true);
       assert.notEqual(git(origin, "for-each-ref", stagingRef), "");
 
-      // The host answers that the run is gone, and main lacks the commit: this landing starts afresh.
+      // The host has no such run, and main lacks the commit: the restart claims the run's folder, then starts afresh.
       const first = await landAgain(t, fixture);
       assert.equal(first.exitCode, 0, JSON.stringify(first.result));
       const landed = git(origin, "rev-parse", "main");
@@ -417,8 +615,11 @@ test(
         { status: first.result.status, commit: first.result.commit },
         { status: "landed", commit: landed },
       );
-      assert.deepEqual(calls.slice(0, 2), ["attach", "probe"]);
+      assert.deepEqual(calls.slice(0, 3), ["attach", "stop", "probe"]);
       assert.equal(calls.filter((call) => call === "launch").length, 1);
+      // The dead lander's launch, still on its way, starts nothing.
+      assert.equal((await runShell(launchCommand, env)).code, 0);
+      assert.deepEqual(fs.readdirSync(path.join(tmp, runName)), ["exit"]);
       assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
       assert.equal(fs.existsSync(remoteAttemptFile(local)), false);
       const second = await landAgain(t, fixture);

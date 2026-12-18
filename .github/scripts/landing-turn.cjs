@@ -1560,24 +1560,34 @@ function holds(cwd, base) {
 }
 
 /**
- * The commit of `base` that already carries `tip`, or null while `base` lacks its change. A landing that died after
- * its push answers what it pushed this way (AB#12200): a local one pushed `tip` itself, a remote one its rebase.
- * Content decides, as a rebase onto a main that changed nearby lines also changes the patch; author, date and message,
- * which a rebase keeps, then name the copy, and `base` stands in when no commit has them and the topic changes something.
+ * The commit of `base` that already carries `tip`, or null while `base` lacks its change (AB#12200). Content decides, as
+ * a rebase onto a main that changed nearby lines changes the patch; author, date and message, kept by a rebase, name the
+ * copy, which replaying `tip` onto its parent must make where a merge driver added a file up. `base` stands in when no
+ * commit has them, the content matches and the topic changes something.
  */
 function landedOnMain(cwd, base, tip) {
   const isAncestor = (older, newer) =>
     git(cwd, ["merge-base", "--is-ancestor", older, newer], { allowFailure: true }).ok;
   if (isAncestor(tip, base)) return tip;
   if (isAncestor(base, tip)) return null;
+  // Exit 1 is a conflict, which still writes the merged tree.
   const merged = git(cwd, ["merge-tree", "--write-tree", "--no-messages", base, tip], {
     allowFailure: true,
   });
-  if (
-    !merged.ok ||
-    merged.stdout.split("\n")[0] !== git(cwd, ["rev-parse", `${base}^{tree}`]).stdout
-  ) {
-    return null;
+  const tree = merged.stdout.split("\n")[0];
+  if (!(merged.ok || merged.status === 1) || !OBJECT_ID.test(tree)) return null;
+  const differing = git(cwd, ["diff", "--name-only", "-z", base, tree], { trimOutput: false })
+    .stdout.split("\0")
+    .filter(Boolean);
+  if (differing.length > 0) {
+    const attributes = git(cwd, ["check-attr", "-z", "--stdin", "merge"], {
+      input: differing.join("\0"),
+      trimOutput: false,
+    }).stdout.split("\0");
+    const byDriver = differing.every(
+      (_, index) => !["unspecified", "set", "unset"].includes(attributes[index * 3 + 2]),
+    );
+    if (!byDriver) return null;
   }
   const identity = (commit) =>
     git(cwd, ["show", "-s", "--format=%an%x00%ae%x00%ad%x00%B", commit]).stdout;
@@ -1587,14 +1597,23 @@ function landedOnMain(cwd, base, tip) {
   const copies = git(cwd, ["log", "--format=%H %at", `${fork}..${base}`])
     .stdout.split("\n")
     .filter((line) => line.endsWith(` ${authored}`))
-    .map((line) => line.split(" ")[0]);
-  const copy = copies.find((commit) => identity(commit) === wanted);
-  if (copy) return copy;
-  // A topic that changes nothing fits any tree: only its own copy says it landed.
-  return git(cwd, ["rev-parse", `${fork}^{tree}`]).stdout ===
-    git(cwd, ["rev-parse", `${tip}^{tree}`]).stdout
-    ? null
-    : base;
+    .map((line) => line.split(" ")[0])
+    .filter((commit) => identity(commit) === wanted);
+  const treeOf = (commit) => git(cwd, ["rev-parse", `${commit}^{tree}`]).stdout;
+  if (differing.length === 0) {
+    // A topic that changes nothing fits any tree: only its own copy says it landed.
+    return copies[0] ?? (treeOf(fork) === treeOf(tip) ? null : base);
+  }
+  // A lander and the mover it raced can commit under one name in the same second.
+  const replays = (copy) => {
+    const replayed = git(
+      cwd,
+      ["merge-tree", "--write-tree", "--no-messages", `--merge-base=${tip}^`, `${copy}^`, tip],
+      { allowFailure: true, config: BUDGET_MERGE_CONFIG },
+    );
+    return replayed.ok && replayed.stdout.split("\n")[0] === treeOf(copy);
+  };
+  return copies.find(replays) ?? null;
 }
 
 /** Moves this worktree's branch to `commit`, main's copy of what it holds, as a landing would have. */
@@ -3954,6 +3973,8 @@ async function runLanding(
     report(
       `landing: ${branch} already holds ${tip.slice(0, 12)} as ${commit.slice(0, 12)}, so nothing lands again`,
     );
+    tip = commit;
+    noteHead();
     return { status: "landed", commit, alreadyOnMain: true };
   };
   try {
@@ -5697,8 +5718,8 @@ const REMOTE_ATTACH_SHELL = [
   'exec node -e "$2" -- "$RUN_DIR" "$3" "$4"',
 ].join("; ");
 
-// Stops a run whose lander was stopped, waits for it to clean up, and prints its exit code. When the run folder does
-// not exist yet, it creates one that says the run ended, so a launch still on its way starts nothing.
+// Stops a run whose lander was stopped, waits for it to clean up, and prints its exit code; exits 1 while it still runs.
+// When the run folder does not exist yet, it creates one that says the run ended, so a launch on its way starts nothing.
 const REMOTE_STOP_SHELL = [
   ...REMOTE_ENV_SETUP,
   'RUN_DIR="$TMP_BASE/$1"',
@@ -5707,7 +5728,7 @@ const REMOTE_STOP_SHELL = [
   "N=0",
   'PID=""',
   'while [ ! -f "$RUN_DIR/exit" ] && [ "$N" -lt 30 ]; do PID=$(cat "$RUN_DIR/pid" 2>/dev/null); if [ -n "$PID" ]; then if [ "$SENT" -eq 0 ]; then kill -TERM "$PID" >/dev/null 2>&1 || true; SENT=1; elif ! kill -0 "$PID" >/dev/null 2>&1; then break; fi; fi; sleep 1; N=$((N + 1)); done',
-  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; rm -rf "$RUN_DIR"; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then rm -rf "$RUN_DIR"; fi',
+  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; rm -rf "$RUN_DIR"; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then rm -rf "$RUN_DIR"; else printf "%s\\n" "landing turn: remote landing $1 still runs after its stop" >&2; exit 1; fi',
 ].join("; ");
 
 const REMOTE_CLEANUP_SHELL = [...REMOTE_ENV_SETUP, 'rm -rf "$TMP_BASE/$1"'].join("; ");
@@ -6411,7 +6432,6 @@ async function settleRemoteAttempt({
   execSsh,
   // Nothing of it is stopped on a stop signal: the run keeps landing, and the next landing settles it.
   trackChild = () => () => {},
-  follow = followRemoteLanding,
 }) {
   const earlier = readRemoteAttempt(attemptFile);
   if (!earlier) return null;
@@ -6453,7 +6473,7 @@ async function settleRemoteAttempt({
   process.stderr.write(
     `landing turn: following ${runName} on ${host} again, the landing of ${head.slice(0, 12)} this worktree started earlier.\n`,
   );
-  const followed = await follow({
+  const followed = await followRemoteLanding({
     host,
     runName,
     launchCommand: null,
@@ -6464,9 +6484,20 @@ async function settleRemoteAttempt({
   });
   const { lost, parsed } = remoteOutcome(followed);
   if (parsed) return settled(parsed);
+  let over = !lost || followed.over;
+  if (followed.code === 254) {
+    // No run folder yet: the stop claims it, so a launch still on its way starts nothing.
+    const claimed = await execSsh({
+      host,
+      remoteCommand: buildRemoteStopCommand(runName),
+      timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
+      after,
+    }).catch((error) => ({ code: null, error }));
+    over = claimed.code === 0;
+  }
   const landedLater = await landedAs();
   if (landedLater) return settled({ status: "landed", commit: landedLater, alreadyOnMain: true });
-  if (landedLater === null && (!lost || followed.over)) {
+  if (landedLater === null && over) {
     await forget();
     process.stderr.write(
       `landing turn: the earlier landing ${runName} on ${host} ended without landing ${head.slice(0, 12)}; this one starts afresh.\n`,
@@ -6478,7 +6509,7 @@ async function settleRemoteAttempt({
       ? `${remote}/${branch} could not be read`
       : `${host} could not be reached`;
   process.stderr.write(
-    `landing turn: the earlier landing ${runName} on ${host} may still push ${head.slice(0, 12)}, and ${unknown}; nothing else lands from this worktree until it settles. Land again once ${host} answers.\n`,
+    `landing turn: the earlier landing ${runName} on ${host} may still push ${head.slice(0, 12)}, and ${unknown}. Land again once ${host} answers: land --remote follows that run before it starts another.\n`,
   );
   return { status: "remote-disconnected", remote: host, run: runName, head };
 }
@@ -6721,7 +6752,9 @@ async function landRemote({
             timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
             after,
           });
-          if (stopped.code !== 0) throw new Error(`ssh exit ${stopped.code ?? stopped.signal}`);
+          if (stopped.code !== 0) {
+            throw new Error(stopped.stderr?.trim() || `ssh exit ${stopped.code ?? stopped.signal}`);
+          }
           fs.rmSync(attemptFile, { force: true });
         } catch (error) {
           warnLanding(`stop the remote landing on ${selected.host}`, error);
@@ -6782,13 +6815,14 @@ async function landRemote({
         await waitIfStopping();
         const { exitCode, lost, parsed: answered } = remoteOutcome(remoteExec);
         let parsed = answered;
+        let onMain = null;
         if (lost) {
           // The run may have pushed before its answer was lost; main says whether it did.
-          const landedCommit = await mainCopyOf(
+          onMain = await mainCopyOf(
             { cwd, remote, branch, tip, mainCallMs, after },
             "after losing the remote landing",
           );
-          if (landedCommit) parsed = { status: "landed", commit: landedCommit };
+          if (onMain) parsed = { status: "landed", commit: onMain };
         }
         if (parsed || !lost) fs.rmSync(attemptFile, { force: true });
         if (parsed) {
@@ -6830,7 +6864,7 @@ async function landRemote({
         }
         if (lost) {
           process.stderr.write(
-            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, and ${remote}/${branch} does not hold ${tip.slice(0, 12)} yet; not falling back to local landing. Land again: it follows ${runName} again rather than starting another.\n`,
+            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, and ${remote}/${branch} ${onMain === undefined ? "could not be read" : `does not hold ${tip.slice(0, 12)} yet`}; not falling back to local landing. Land again: it follows ${runName} again rather than starting another.\n`,
           );
           const disconnected = {
             status: "remote-disconnected",
