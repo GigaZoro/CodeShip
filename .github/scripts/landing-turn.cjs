@@ -7090,6 +7090,7 @@ async function main(
     terminalOutcome,
     orphaned = watchStarter(),
     starterPollMs = STARTER_POLL_MS,
+    refreshDependencies = refreshRebasedDependencies,
   } = {},
 ) {
   const [command, ...rest] = argv;
@@ -7216,6 +7217,9 @@ async function main(
           { orphaned, starterPollMs },
         );
         if (relaunch.orphaned) {
+          console.error(
+            "landing: the process that started this landing ended, so this one stops following the relaunched landing, which gives up before its turn or goes on to its push",
+          );
           terminalOutcome?.("orphaned");
           staysForWork = false;
           return 1;
@@ -7233,7 +7237,7 @@ async function main(
     } finally {
       if (firstProcess && staysForWork) {
         try {
-          await refreshRebasedDependencies(cwd, lockBefore, {
+          await refreshDependencies(cwd, lockBefore, {
             report: (line) => console.error(line),
           });
         } catch (error) {
