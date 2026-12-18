@@ -621,7 +621,7 @@ export const OrchestratorMcpCommandReceipt = Schema.Struct({
   exitCode: Schema.NullOr(Schema.Int),
   queuedAt: Schema.optional(IsoDateTime).annotate({
     description:
-      "When it was queued to wait for memory or CPU; absent when it started at once. startedAt is when it ran.",
+      "When it was queued, set only when it waited in the queue for memory or CPU and then started. startedAt is when it ran.",
   }),
   startedAt: IsoDateTime,
   endedAt: Schema.NullOr(IsoDateTime),

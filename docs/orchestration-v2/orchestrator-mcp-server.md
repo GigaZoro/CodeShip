@@ -232,9 +232,10 @@ Lists a thread's `t3_command_run` commands, newest first (`limit` 1 to 100, defa
 defaults to the caller's). Each receipt is what the server recorded, never what the agent said: the
 command, its folder, the git checkout and commit that folder had when the command started (read
 before the command runs, so a command that commits or lands still names the commit it ran at; null
-outside git), its status and exit code, and the SHA-256 of the UTF-8 "Last output" its end
-reported. A report that quotes that tail can be checked against the hash. The settle gate reads the
-same receipts through `CommandRunner.receipts`.
+outside git), its status and exit code, when it was queued if it waited for memory or CPU before it
+started, and the SHA-256 of the UTF-8 "Last output" its end reported. A report that quotes that tail
+can be checked against the hash. The settle gate reads the same receipts through
+`CommandRunner.receipts`.
 
 ## `t3_thread_launch`
 
