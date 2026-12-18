@@ -127,6 +127,7 @@ const STATUS_STEPS = Object.freeze({
   "rebase-in-progress": "guard",
   "check-backoff": "guard",
   "low-disk": "guard",
+  orphaned: "guard",
   "remote-refused": "remote",
   "remote-failed": "remote",
   "remote-disconnected": "remote",

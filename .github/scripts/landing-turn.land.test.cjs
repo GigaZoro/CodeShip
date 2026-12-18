@@ -976,6 +976,7 @@ test("temporary landing gates cannot report to the installed failure ledger", ()
   };
   reportRequiredOutcome("landing", 1, send, { outcome: "conflict" });
   reportRequiredOutcome("landing", 1, send, { outcome: "rebased" });
+  reportRequiredOutcome("landing", 1, send, { outcome: "orphaned" });
   reportRequiredOutcome("pre_push", 1, send, { insideLanding: true });
   reportRequiredOutcome("landing", 1, send, { outcome: "check-failed" });
   reportRequiredOutcome("pre_push", 1, send);

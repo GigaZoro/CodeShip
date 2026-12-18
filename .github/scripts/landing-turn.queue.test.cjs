@@ -237,6 +237,44 @@ test("waiting landers take the turn in arrival order while both stay in the queu
   }
 });
 
+test("five queued landers take the turn in the order they joined the queue", async () => {
+  const { root, origin, git, clone } = setup();
+  const landers = [];
+  try {
+    const holder = clone("holder");
+    let held = tryAcquire({ cwd: holder, remote: origin, runId: "holder" });
+    for (let index = 0; index < 5; index += 1) {
+      const lander = startLander({
+        name: `lander-${index}`,
+        cwd: clone(`lander-${index}`),
+        origin,
+      });
+      landers.push(lander);
+      // Each lander joins the queue in the poll before its first pause.
+      await reach(lander.paused(1), `${lander.name} never waited`, landers);
+    }
+    const turns = [];
+    while (turns.length < landers.length) {
+      release({ cwd: holder, remote: origin }, held);
+      const waiting = landers.filter((lander) => !turns.includes(lander));
+      const next = await Promise.race(waiting.map((lander) => lander.closed.then(() => lander)));
+      assert.equal(next.result.code, 0, next.result.stderr);
+      held = next.result.stdout;
+      assert.equal(git(origin, "rev-parse", LEASE_REF), held);
+      turns.push(next);
+    }
+    assert.deepEqual(
+      turns.map(({ name }) => name),
+      landers.map(({ name }) => name),
+    );
+    release({ cwd: holder, remote: origin }, held);
+    assert.equal(git(origin, "for-each-ref", QUEUE_PREFIX), "");
+  } finally {
+    for (const lander of landers) if (lander.result === null) lander.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a waiter that joins after another comes after it, however far ahead the other's clock runs", () => {
   const { root, origin, git, clone, entryCommit } = setup();
   try {
