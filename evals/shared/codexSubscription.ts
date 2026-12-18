@@ -37,6 +37,7 @@ function withCodex<A, E>(
         env: { ...env, CODEX_HOME: home },
         extendEnv: false,
         shell: false,
+        forceKillAfter: "1 second",
       }),
     );
     return yield* Effect.gen(function* () {

@@ -66,7 +66,7 @@ export const readCodexConnection = Effect.fn("evals.readCodexConnection")(
       ChildProcess.make(
         yield* Config.String("CODEX_BIN").pipe(Config.withDefault("codex")),
         ["app-server"],
-        { shell: false },
+        { shell: false, forceKillAfter: "1 second" },
       ),
     );
     return yield* Effect.gen(function* () {
