@@ -210,6 +210,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
           T3CODE_TELEMETRY_ENABLED: "false",
         },
         extendEnv: false,
+        forceKillAfter: "1 second",
       },
     ),
   );

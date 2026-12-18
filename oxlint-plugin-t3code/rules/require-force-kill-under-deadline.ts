@@ -24,6 +24,12 @@ const memberOf = (node: unknown, objectName: string, names: ReadonlySet<string>)
 
 const isTimeout = (node: unknown): boolean => memberOf(node, "Effect", TIMEOUTS);
 
+const memberNamed = (node: unknown, name: string): boolean => {
+  const expression = unwrapExpression(node);
+  if (Option.isNone(expression) || expression.value.type !== "MemberExpression") return false;
+  return Option.getOrUndefined(getPropertyName(expression.value.property)) === name;
+};
+
 const isChildProcessMake = (callee: unknown): boolean =>
   memberOf(callee, "ChildProcess", new Set(["make"]));
 
@@ -39,13 +45,8 @@ const isFunctionBuilder = (callee: unknown): boolean => {
 };
 
 /** `effect.pipe(...)` or `pipe(effect, ...)`. */
-const isPipe = (callee: unknown): boolean => {
-  const expression = unwrapExpression(callee);
-  if (isIdentifier(expression, "pipe")) return true;
-  if (Option.isNone(expression) || expression.value.type !== "MemberExpression") return false;
-  const property = getPropertyName(expression.value.property);
-  return Option.isSome(property) && property.value === "pipe";
-};
+const isPipe = (callee: unknown): boolean =>
+  isIdentifier(unwrapExpression(callee), "pipe") || memberNamed(callee, "pipe");
 
 /** A step that times out the effect it is given; a timeout inside a callback of another step times out something else. */
 const isTimeoutStep = (node: unknown): boolean => {
@@ -55,6 +56,11 @@ const isTimeoutStep = (node: unknown): boolean => {
   if (step.type === "ArrowFunctionExpression") {
     return step.body.type !== "BlockStatement" && isTimeoutStep(step.body);
   }
+  if (step.type === "ConditionalExpression") {
+    return isTimeoutStep(step.consequent) || isTimeoutStep(step.alternate);
+  }
+  if (step.type === "LogicalExpression")
+    return isTimeoutStep(step.left) || isTimeoutStep(step.right);
   if (step.type !== "CallExpression") return false;
   return isTimeout(step.callee) || (isPipe(step.callee) && step.arguments.some(isTimeoutStep));
 };
@@ -73,23 +79,33 @@ const heldIn = (
   value: AstNode,
 ): ReadonlyArray<Variable> => {
   if (node.type === "VariableDeclarator") {
-    return node.init === value ? sourceCode.getDeclaredVariables(node) : [];
+    return node.init === value && node.id.type === "Identifier"
+      ? sourceCode.getDeclaredVariables(node)
+      : [];
   }
   if (node.right !== value || node.left.type !== "Identifier") return [];
   const variable = findVariable(sourceCode.getScope(node), node.left.name);
   return variable === undefined ? [] : [variable];
 };
 
+/** With `handle`, the variable holds a spawned process, which a timeout reaches through its members such as exitCode. */
 const readUnderDeadline = (
   sourceCode: SourceCode,
   variables: ReadonlyArray<Variable>,
   seen: Set<AstNode>,
+  handle: boolean,
 ): boolean =>
   variables.some((variable) =>
-    variable.references.some(
-      (reference) =>
-        reference.isRead() && runsUnderDeadline(sourceCode, reference.identifier, seen),
-    ),
+    variable.references.some((reference) => {
+      if (!reference.isRead()) return false;
+      if (!handle) return runsUnderDeadline(sourceCode, reference.identifier, seen);
+      const member = reference.identifier.parent;
+      return (
+        member?.type === "MemberExpression" &&
+        member.object === reference.identifier &&
+        runsUnderDeadline(sourceCode, member, seen)
+      );
+    }),
   );
 
 const calledUnderDeadline = (
@@ -112,22 +128,19 @@ const calledUnderDeadline = (
 };
 
 /** provider-core's spawnAndCollect gives a command without forceKillAfter its own. */
-const isSpawnAndCollect = (callee: unknown): boolean => {
-  const expression = unwrapExpression(callee);
-  if (isIdentifier(expression, "spawnAndCollect")) return true;
-  if (Option.isNone(expression) || expression.value.type !== "MemberExpression") return false;
-  return Option.getOrUndefined(getPropertyName(expression.value.property)) === "spawnAndCollect";
-};
+const isSpawnAndCollect = (callee: unknown): boolean =>
+  isIdentifier(unwrapExpression(callee), "spawnAndCollect") ||
+  memberNamed(callee, "spawnAndCollect");
 
 /**
- * Whether a timeout encloses `node`: the data-first call, a later pipe step, or an `Effect.fn` pipeable. A function
- * runs where it is called, so the walk leaves one only as a callback or through the calls of the name that holds it.
- * A variable that holds the command, or an effect that runs it, is followed to every read of it in this file; one that
- * holds what a `yield*` gave back holds a result, whose deadline does not reach the process.
+ * Whether a timeout encloses `node`: data-first, a later pipe step, or an `Effect.fn` pipeable. A function runs where
+ * it is called; a variable holding the command or an effect that runs it is followed to its reads. A `yield*` result
+ * is followed only if it is a spawned process, to its members: a timed wait on one ends the scope that stops it.
  */
 const runsUnderDeadline = (sourceCode: SourceCode, node: AstNode, seen: Set<AstNode>): boolean => {
   let child: AstNode = node;
   let yielded = false;
+  let spawned = false;
   for (let current = node.parent; current; child = current, current = current.parent) {
     if (isFunction(child) || isBuiltFunction(child)) {
       if (current.type === "VariableDeclarator" && current.init === child) {
@@ -144,19 +157,22 @@ const runsUnderDeadline = (sourceCode: SourceCode, node: AstNode, seen: Set<AstN
     if (current.type === "YieldExpression" || current.type === "AwaitExpression") yielded = true;
     if (current.type === "MemberExpression" && current.object === child) {
       // Reading a property such as `command.args` does not run the command.
-      if (Option.getOrUndefined(getPropertyName(current.property)) !== "pipe") return false;
+      if (!memberNamed(current, "pipe")) return false;
       continue;
     }
-    if (
-      !yielded &&
-      (current.type === "VariableDeclarator" || current.type === "AssignmentExpression")
-    ) {
+    if (current.type === "VariableDeclarator" || current.type === "AssignmentExpression") {
       const variables = heldIn(sourceCode, current, child);
-      if (variables.length === 0) continue;
-      // Stored, the command or effect runs only where the variable is read.
-      if (seen.has(current)) return false;
+      if (variables.length === 0 || (yielded && !spawned)) continue;
+      if (seen.has(current)) {
+        if (yielded) continue;
+        return false;
+      }
       seen.add(current);
-      return readUnderDeadline(sourceCode, variables, seen);
+      // Stored, the command or effect runs only where the variable is read.
+      if (!yielded) return readUnderDeadline(sourceCode, variables, seen, false);
+      // The process runs here, and a timeout on waiting for it leaves its scope to stop it.
+      if (readUnderDeadline(sourceCode, variables, seen, true)) return true;
+      continue;
     }
     if (current.type !== "CallExpression") continue;
     if (current.callee === child) {
@@ -166,6 +182,7 @@ const runsUnderDeadline = (sourceCode: SourceCode, node: AstNode, seen: Set<AstN
     const index = current.arguments.indexOf(child as ESTree.Argument);
     if (index < 0) continue;
     if (isSpawnAndCollect(current.callee)) return false;
+    if (memberNamed(current.callee, "spawn")) spawned = true;
     if (isTimeout(current.callee)) return true;
     if (!isPipe(current.callee) && !isFunctionBuilder(current.callee)) continue;
     if (current.arguments.slice(index + 1).some(isTimeoutStep)) return true;
@@ -173,7 +190,34 @@ const runsUnderDeadline = (sourceCode: SourceCode, node: AstNode, seen: Set<AstN
   return false;
 };
 
-/** False when the options cannot be read here: a variable, or an object with a spread. */
+type Presence = "set" | "unset" | "unknown";
+
+/** Whether options set forceKillAfter; a spread of anything but object literals cannot be read here. */
+const forceKillIn = (node: unknown): Presence => {
+  const expression = unwrapExpression(node);
+  if (Option.isNone(expression)) return "unknown";
+  const value = expression.value;
+  if (value.type === "ConditionalExpression") {
+    const branches = [forceKillIn(value.consequent), forceKillIn(value.alternate)];
+    if (branches.includes("unknown")) return "unknown";
+    return branches.every((branch) => branch === "set") ? "set" : "unset";
+  }
+  // `condition && { ... }` spreads nothing when the condition is false.
+  if (value.type === "LogicalExpression" && value.operator === "&&") {
+    return forceKillIn(value.right) === "unknown" ? "unknown" : "unset";
+  }
+  if (value.type !== "ObjectExpression") return "unknown";
+  const found = value.properties.map((property): Presence => {
+    if (property.type === "SpreadElement") return forceKillIn(property.argument);
+    return Option.getOrUndefined(getPropertyName(property.key)) === "forceKillAfter"
+      ? "set"
+      : "unset";
+  });
+  if (found.includes("set")) return "set";
+  return found.includes("unknown") ? "unknown" : "unset";
+};
+
+/** False when the options cannot be read here, such as a variable. */
 const lacksForceKill = (call: ESTree.CallExpression): boolean => {
   // The template form takes only its options: ChildProcess.make({ ... })`command`.
   const isTemplateTag =
@@ -185,12 +229,7 @@ const lacksForceKill = (call: ESTree.CallExpression): boolean => {
   if (options === undefined) {
     return candidates.every((argument) => argument.type === "ArrayExpression");
   }
-  if (options.properties.some((property) => property.type === "SpreadElement")) return false;
-  return !options.properties.some(
-    (property) =>
-      property.type === "Property" &&
-      Option.getOrUndefined(getPropertyName(property.key)) === "forceKillAfter",
-  );
+  return forceKillIn(options) === "unset";
 };
 
 export default defineRule({

@@ -1221,6 +1221,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           ...(options.cwd ? { cwd: options.cwd } : {}),
           ...(options.env === undefined ? {} : { env: options.env }),
           shell: resolved.shell,
+          forceKillAfter: "1 second",
         }),
       );
       const [stdout, stderr, exitCode] = yield* Effect.all(
