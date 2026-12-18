@@ -112,7 +112,7 @@ import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
 import { LANDING_UNIT_MAX_DEPTH, landsInPlace } from "../peer/LandCommand.ts";
-import { isNonImplementationThread } from "../peer/ThreadIntent.ts";
+import { GIT_HISTORY_WRITES, isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
   isProviderOverloadFailure,
@@ -2346,7 +2346,7 @@ const RUNS_UNDERWAY_LIMIT = 200;
 const RESUME_DEPTH_LIMIT = 12;
 
 // Busy chats record a few hundred git commits and pushes; older ones are rarely still unlanded.
-const GIT_WRITE_COMMANDS_LIMIT = 500;
+export const GIT_WRITE_COMMANDS_LIMIT = 500;
 const GIT_WRITE_OUTPUT_EDGE_CHARS = 16 * 1024;
 
 // Server-emitted workspace setup uses command_execution without a provider turn; it is not agent work.
@@ -12460,12 +12460,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND type = 'command_execution'
               AND json_valid(payload_json)
               AND json_extract(payload_json, '$.input') LIKE '%git%'
-              AND (
-                json_extract(payload_json, '$.input') LIKE '%commit%'
-                OR json_extract(payload_json, '$.input') LIKE '%push%'
-                OR json_extract(payload_json, '$.input') LIKE '%cherry-pick%'
-                OR json_extract(payload_json, '$.input') LIKE '%revert%'
-              )
+              AND ${sql.or(
+                GIT_HISTORY_WRITES.map(
+                  (write) => sql`json_extract(payload_json, '$.input') LIKE ${`%${write}%`}`,
+                ),
+              )}
             ORDER BY ordinal DESC, turn_item_id DESC
             LIMIT ${GIT_WRITE_COMMANDS_LIMIT}
           )

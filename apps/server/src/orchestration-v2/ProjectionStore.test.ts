@@ -6480,6 +6480,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         JSON.stringify({ input: "git push -u origin fix/x", output: longOutput }),
       );
       yield* command(
+        "item:git-writes:cherry-pick",
+        threadId,
+        6,
+        JSON.stringify({ input: "git cherry-pick abc1234" }),
+      );
+      yield* command(
         "item:git-writes:other-thread",
         otherThreadId,
         5,
@@ -6508,6 +6514,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       assert.deepStrictEqual(writes, {
         commands: [
+          { input: "git cherry-pick abc1234", output: "" },
           {
             input: "git push -u origin fix/x",
             output: `${"a".repeat(16 * 1024)}\n${"b".repeat(16 * 1024)}`,

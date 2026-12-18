@@ -326,7 +326,10 @@ const isScratchWithoutRepositoryWork = Effect.fn("mcp.isScratchWithoutRepository
     );
     if (holdsCheckout) return false;
     const { commands } = yield* projections.getThreadGitWrites(thread.id);
-    return !commands.some((command) => runsGitWrite(command.input));
+    return (
+      commands.length < ProjectionStore.GIT_WRITE_COMMANDS_LIMIT &&
+      !commands.some((command) => runsGitWrite(command.input))
+    );
   }).pipe(
     Effect.catch((cause) =>
       Effect.logWarning("settle gate could not classify the thread's folder", {

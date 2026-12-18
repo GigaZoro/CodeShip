@@ -27,6 +27,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Deferred from "effect/Deferred";
@@ -1742,6 +1743,8 @@ type SettleFolder =
   | "task folder"
   | "scratch holding a clone"
   | "scratch holding a worktree three levels down"
+  | "scratch holding a worktree in a dot folder"
+  | "scratch with a folder the gate cannot read"
   | "scratch with more entries than the gate reads"
   | "missing";
 
@@ -1773,6 +1776,17 @@ const settleFolder = (state: SettleFolder) =>
       const worktree = path.join(root, "review", "pr", "app");
       yield* fileSystem.makeDirectory(worktree, { recursive: true });
       yield* fileSystem.writeFileString(path.join(worktree, ".git"), "gitdir: /src/app/.git\n");
+    }
+    if (state === "scratch holding a worktree in a dot folder") {
+      const worktree = path.join(root, ".worktrees", "feat");
+      yield* fileSystem.makeDirectory(worktree, { recursive: true });
+      yield* fileSystem.writeFileString(path.join(worktree, ".git"), "gitdir: /src/app/.git\n");
+    }
+    if (state === "scratch with a folder the gate cannot read") {
+      const locked = path.join(root, "locked");
+      yield* fileSystem.makeDirectory(locked);
+      yield* fileSystem.chmod(locked, 0);
+      yield* Effect.addFinalizer(() => fileSystem.chmod(locked, 0o700).pipe(Effect.orDie));
     }
     if (state === "scratch with more entries than the gate reads")
       yield* Effect.forEach(
@@ -1889,6 +1903,12 @@ it.effect.each([
     false,
   ],
   [
+    "refuses a scratch folder holding a worktree in a dot folder, with no check",
+    "scratch holding a worktree in a dot folder",
+    helperReceipts,
+    false,
+  ],
+  [
     "refuses a scratch folder with more entries than the gate reads, with no check",
     "scratch with more entries than the gate reads",
     helperReceipts,
@@ -1908,6 +1928,19 @@ it.effect.each([
   }),
 );
 
+// Mode bits do not keep an administrator or a Windows user out.
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+  "settle gate in a real folder: refuses a scratch folder holding a folder it cannot read",
+  () =>
+    Effect.gen(function* () {
+      const result = yield* settleInFolder(
+        "scratch with a folder the gate cannot read",
+        helperReceipts,
+      );
+      expect(result.isError === true, JSON.stringify(result.content)).toBe(true);
+    }),
+);
+
 it.effect.each([
   [
     "refuses a chat whose command ran in a repository checkout, with no check",
@@ -1925,6 +1958,18 @@ it.effect.each([
     "refuses a chat whose own shell committed in a repository, with no check",
     helperReceipts,
     ["git -C ~/app commit -am fix"],
+    false,
+  ],
+  [
+    "refuses a Codex chat whose shell pushed from the script it hands zsh, with no check",
+    helperReceipts,
+    ['/bin/zsh -lc "cd ~/app && git commit -am fix && git push"'],
+    false,
+  ],
+  [
+    "refuses a chat whose shell ran more git commands than the gate reads, with no check",
+    helperReceipts,
+    Array.from({ length: ProjectionStore.GIT_WRITE_COMMANDS_LIMIT }, () => "git log --grep commit"),
     false,
   ],
   [

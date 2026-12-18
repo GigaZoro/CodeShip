@@ -321,29 +321,42 @@ const CONTAINED_CHECKOUT_DEPTH = 3;
 const CONTAINED_CHECKOUT_ENTRIES_MAX = 500;
 
 /**
- * Whether a checkout, a folder with a `.git` folder or file, sits in the folder's first levels,
- * or the folder holds more than the walk reads. One the walk cannot read fails.
+ * Whether a checkout, a folder with a `.git` folder or file, sits in the folder or its first
+ * levels below, or the folder holds more than the walk reads. A folder the walk cannot read fails.
  */
 export const containsCheckout = Effect.fn("WorkspaceFolders.containsCheckout")(function* (
   folder: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const { exists, childFolders } = yield* folderProbes;
-  yield* fileSystem.readDirectory(folder);
+  // A link to nothing is no folder; any other entry the walk cannot read fails it.
+  const isFolder = (entry: string) =>
+    fileSystem.stat(entry).pipe(
+      Effect.map((info) => info.type === "Directory"),
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
+    );
   let level: ReadonlyArray<string> = [folder];
   let read = 0;
-  for (let depth = 0; depth < CONTAINED_CHECKOUT_DEPTH && level.length > 0; depth += 1) {
-    // A file among them reads as an empty folder that holds no `.git`.
-    level = (yield* Effect.forEach(level, childFolders, {
-      concurrency: DETECTION_CONCURRENCY,
-    })).flat();
-    read += level.length;
+  for (let depth = 0; level.length > 0; depth += 1) {
+    const entries = (yield* Effect.forEach(
+      level,
+      (parent) =>
+        fileSystem
+          .readDirectory(parent)
+          .pipe(Effect.map((names) => names.map((name) => ({ parent, name })))),
+      { concurrency: DETECTION_CONCURRENCY },
+    )).flat();
+    if (entries.some(({ name }) => name === ".git")) return true;
+    read += entries.length;
     if (read > CONTAINED_CHECKOUT_ENTRIES_MAX) return true;
-    const checkouts = yield* Effect.filter(level, (child) => exists(path.join(child, ".git")), {
-      concurrency: DETECTION_CONCURRENCY,
-    });
-    if (checkouts.length > 0) return true;
+    if (depth === CONTAINED_CHECKOUT_DEPTH) return false;
+    level = yield* Effect.filter(
+      entries.flatMap(({ parent, name }) =>
+        name === "node_modules" ? [] : [path.join(parent, name)],
+      ),
+      isFolder,
+      { concurrency: DETECTION_CONCURRENCY },
+    );
   }
   return false;
 });

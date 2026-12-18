@@ -6,6 +6,7 @@ import {
   isMissingGitCwdError,
   parseDefaultBranchFromRemoteHeadRef,
 } from "../vcs/GitVcsDriverCore.ts";
+import { GIT_HISTORY_WRITES } from "../peer/ThreadIntent.ts";
 import { isBranchName } from "./missingWorktreeBranch.ts";
 
 /** A shell command a chat ran and what it printed. */
@@ -33,7 +34,7 @@ export interface UnlandedBranch {
   readonly tip: string;
 }
 
-const WRITES_WITH_GIT = /\bgit\b[\s\S]*\b(?:commit|cherry-pick|revert|push)\b/;
+const WRITES_WITH_GIT = new RegExp(`\\bgit\\b[\\s\\S]*\\b(?:${GIT_HISTORY_WRITES.join("|")})\\b`);
 // commit, cherry-pick and revert print `[<branch> <sha>] <subject>`; a detached HEAD prints
 // `[detached HEAD <sha>]`, which names no branch and does not match.
 const COMMIT_SUMMARY = /^\[([^\s\]]+)(?: \(root-commit\))? [0-9a-f]{7,64}\] /gm;
