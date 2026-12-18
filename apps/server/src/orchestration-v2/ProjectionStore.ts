@@ -12491,7 +12491,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
-    // Codex lists every file of a change in `changes`, and `fileName` names only the first.
+    // Codex lists every file of a change in `changes`, and `fileName` names only the first. An element
+    // that is no object reads as a name for the gate to weigh, instead of failing the whole read.
     const getThreadEditedFiles: ProjectionStoreV2Shape["getThreadEditedFiles"] = (threadId) =>
       sql<{ readonly path: string }>`
         WITH change_items AS (
@@ -12499,13 +12500,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE thread_id = ${threadId} AND type = 'file_change' AND json_valid(payload_json)
         ),
         changes AS (
-          SELECT change.value FROM change_items,
+          SELECT change.value, change.type FROM change_items,
             json_each(change_items.payload_json, '$.changes') AS change
         )
         SELECT path FROM (
           SELECT json_extract(payload_json, '$.fileName') AS path FROM change_items
-          UNION SELECT json_extract(value, '$.path') FROM changes
-          UNION SELECT json_extract(value, '$.oldPath') FROM changes
+          UNION
+          SELECT CASE WHEN type = 'object' THEN json_extract(value, '$.path') ELSE value END
+          FROM changes
+          UNION
+          SELECT CASE WHEN type = 'object' THEN json_extract(value, '$.oldPath') END FROM changes
         )
         WHERE typeof(path) = 'text'
         LIMIT ${EDITED_FILES_LIMIT}

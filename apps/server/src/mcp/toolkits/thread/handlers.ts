@@ -332,7 +332,7 @@ const isScratchWithoutRepositoryWork = Effect.fn("mcp.isScratchWithoutRepository
     // A checkout made in scratch, or one edited from it, holds work no receipt shows.
     const touchesCheckout = yield* Effect.gen(function* () {
       if (yield* WorkspaceFolders.containsCheckout(worktreePath)) return true;
-      return yield* WorkspaceFolders.editsCheckoutOutside(worktreePath, editedFiles);
+      return yield* WorkspaceFolders.mayEditCheckout(worktreePath, editedFiles);
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),

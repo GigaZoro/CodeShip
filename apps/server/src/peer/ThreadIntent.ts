@@ -292,8 +292,8 @@ const COMMAND_PREFIXES = new Map<string, ReadonlySet<string>>([
 ]);
 const SHELL_KEYWORDS = new Set(["!", "{", "do", "then", "else", "elif", "if", "while", "until"]);
 const POSIX_SHELL = /^(?:ba|z|da|k)?sh$/;
-// A POSIX shell's options that take the next word: `-o name` also inside a cluster such as `-euo`.
-const SHELL_VALUE_OPTION = /^(?:[-+][a-z]*o[a-z]*|--rcfile|--init-file)$/;
+// A POSIX shell's options that take the next word: `-o name` and `-O shopt`, also in a cluster (`-euo`).
+const SHELL_VALUE_OPTION = /^(?:[-+][a-z]*o[a-z]*|--rcfile|--init-file)$/i;
 const POWERSHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
 const WINDOWS_CMD = /^cmd(?:\.exe)?$/i;
 const GIT = /^git(?:\.exe)?$/i;
@@ -359,9 +359,22 @@ function isGitWriteStep(words: ReadonlyArray<string>, depth: number): boolean {
 
 function gitWriteIn(command: string, depth: number): boolean {
   // An unquoted backtick starts or ends a command, like `$(`; quoted ones stay in their word.
-  return someShellStep(command.replaceAll("`", ";"), (tokens) =>
-    isGitWriteStep(tokens.map(unquoteWord), depth),
-  );
+  if (
+    someShellStep(command.replaceAll("`", ";"), (tokens) =>
+      isGitWriteStep(tokens.map(unquoteWord), depth),
+    )
+  )
+    return true;
+  // Double quotes still run `$(` and backticks: the text from the first one on reads as commands.
+  for (const [token] of command.matchAll(SHELL_TOKEN)) {
+    if (token.startsWith("#")) continue;
+    for (const { 3: quoted } of token.matchAll(SHELL_QUOTING)) {
+      const substitution = quoted?.match(/(?:\$\(|`)[\s\S]*/)?.[0];
+      if (substitution === undefined) continue;
+      if (depth >= SHELL_SCRIPT_DEPTH_MAX || gitWriteIn(substitution, depth + 1)) return true;
+    }
+  }
+  return false;
 }
 
 /**

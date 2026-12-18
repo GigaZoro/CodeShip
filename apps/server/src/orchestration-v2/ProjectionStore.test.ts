@@ -6552,6 +6552,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           }),
         );
         yield* item("again", threadId, "file_change", JSON.stringify({ fileName: "/app/a.ts" }));
+        yield* item(
+          "loose",
+          threadId,
+          "file_change",
+          JSON.stringify({ fileName: "/app/a.ts", changes: ["/app/loose.ts", 7, { path: 9 }] }),
+        );
         yield* item("broken", threadId, "file_change", "{broken");
         yield* item("command", threadId, "command_execution", JSON.stringify({ fileName: "/x" }));
         yield* item("other", "thread:edited-files-other", "file_change", '{"fileName":"/y"}');
@@ -6569,6 +6575,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.deepStrictEqual(files.toSorted(), [
           "/app/a.ts",
           "/app/b.ts",
+          "/app/loose.ts",
           "/repo/moved.ts",
           "/repo/old.ts",
         ]);

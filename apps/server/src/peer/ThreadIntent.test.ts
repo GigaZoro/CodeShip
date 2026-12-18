@@ -172,6 +172,10 @@ describe("runsGitWrite", () => {
     ['G=git; "$G" commit -am fix', true],
     ["${GIT} -C app push", true],
     ['"C:\\Program Files\\Git\\cmd\\GIT.EXE" push', true],
+    ['echo "$(git push)"', true],
+    ['echo "`git push`"', true],
+    ['out="$(git commit -qm x)"', true],
+    ["bash -O extglob -c 'git push'", true],
     ['git -C "$HOME/.agents" rev-parse HEAD > checked-commit.txt', false],
     ["git remote get-url --push origin", false],
     ['git rev-parse --verify "HEAD^{commit}"', false],
@@ -190,6 +194,9 @@ describe("runsGitWrite", () => {
     ['cmd /c "node tools/push.mjs"', false],
     ["echo '`git push`'", false],
     ['"$EDITOR" notes.md', false],
+    ['grep -n "git push" notes.md', false],
+    ['echo "$(date) pushed"', false],
+    ["bash -O extglob scripts/push.sh", false],
   ] as const)("%j writes with git: %s", (command, writes) => {
     expect(ThreadIntent.runsGitWrite(command)).toBe(writes);
   });

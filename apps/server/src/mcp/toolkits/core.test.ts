@@ -2053,6 +2053,18 @@ it.effect.each([
     false,
   ],
   [
+    "refuses a chat whose provider named an edit with a label, not a path, with no check",
+    helperReceipts,
+    () => ["apply_patch"],
+    false,
+  ],
+  [
+    "refuses a chat that edited a file under a home-relative name, with no check",
+    helperReceipts,
+    () => ["~/app/src/x.ts"],
+    false,
+  ],
+  [
     "refuses a chat that edited more files than the gate reads, with no check",
     helperReceipts,
     () => Array.from({ length: ProjectionStore.EDITED_FILES_LIMIT }, (_, index) => `n${index}.md`),
@@ -2069,7 +2081,7 @@ it.effect.each([
   ([, receipts, edits, allowed]) =>
     Effect.gen(function* () {
       const editedFiles = edits(yield* editTargets);
-      const result = yield* settleInFolder("empty scratch", receipts, { editedFiles });
+      const result = yield* settleInFolder("scratch with notes", receipts, { editedFiles });
       expect(result.isError === true, JSON.stringify(result.content)).toBe(!allowed);
     }).pipe(Effect.provide(layerRealGit)),
 );
