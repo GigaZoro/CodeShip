@@ -339,6 +339,8 @@ export interface ProjectionOpenCommandTask {
   readonly threadTitle: string;
   /** Set when its thread is archived or deleted, which keeps nothing running. */
   readonly threadClosed: "archived" | "deleted" | null;
+  /** When that happened, if its thread row says. */
+  readonly threadClosedAt?: string;
   readonly label: string | null;
   readonly command: string;
   /** The folder it runs in, which names the repository a chat at its project's root works on. */
@@ -12395,22 +12397,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       ORDER BY task.thread_id, task.subagent_id
     `.pipe(
         Effect.map((rows) =>
-          rows.map((row): ProjectionOpenCommandTask => ({
-            parentThreadId: ThreadId.make(row.thread_id),
-            taskId: NodeId.make(row.subagent_id),
-            threadTitle: row.thread_title ?? "",
-            // Without a thread row there is no title, and nothing to keep running for.
-            threadClosed:
-              row.thread_title === null || row.deleted_at !== null
-                ? "deleted"
-                : row.archived_at !== null
-                  ? "archived"
-                  : null,
-            label: row.label,
-            command: row.command,
-            cwd: row.cwd,
-            processFinished: row.process_finished === 1,
-          })),
+          rows.map((row): ProjectionOpenCommandTask => {
+            const closedAt = row.deleted_at ?? row.archived_at;
+            return {
+              parentThreadId: ThreadId.make(row.thread_id),
+              taskId: NodeId.make(row.subagent_id),
+              threadTitle: row.thread_title ?? "",
+              // Without a thread row there is no title, and nothing to keep running for.
+              threadClosed:
+                row.thread_title === null || row.deleted_at !== null
+                  ? "deleted"
+                  : row.archived_at !== null
+                    ? "archived"
+                    : null,
+              ...(closedAt === null ? {} : { threadClosedAt: closedAt }),
+              label: row.label,
+              command: row.command,
+              cwd: row.cwd,
+              processFinished: row.process_finished === 1,
+            };
+          }),
         ),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
