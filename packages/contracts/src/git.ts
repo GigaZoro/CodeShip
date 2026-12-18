@@ -386,7 +386,7 @@ export const VcsPullResult = Schema.Struct({
 export type VcsPullResult = typeof VcsPullResult.Type;
 
 // Git stderr can echo credentials from argv and remote URLs, so the reason is a
-// fixed value and Git lines in `diagnostics` have URL credentials stripped.
+// fixed value and `diagnostics` carries only the shapes of Git's lines, their values removed.
 // Newer, unknown reasons decode as absent through GitCommandError.
 export const GitCommandFailureReason = Schema.Literals([
   "authentication_failed",

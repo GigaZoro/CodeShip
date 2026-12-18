@@ -42,10 +42,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { ChildProcessSpawner } from "effect/process";
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { gitStderr, type GitStderr } from "@t3tools/shared/git";
 import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import {
   gitErrorLines,
@@ -92,7 +94,7 @@ export interface ExecuteRemoteGitInput {
 export interface ExecuteGitResult {
   readonly exitCode: ChildProcessSpawner.ExitCode;
   readonly stdout: string;
-  readonly stderr: string;
+  readonly stderr: GitStderr;
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
 }
@@ -158,7 +160,7 @@ export interface ExecuteGitProgress {
   /** Runs once Git is spawned, after any wait for a free Git process slot. */
   readonly onProcessStarted?: () => Effect.Effect<void, never>;
   readonly onStdoutLine?: (line: string) => Effect.Effect<void, never>;
-  readonly onStderrLine?: (line: string) => Effect.Effect<void, never>;
+  readonly onStderrLine?: (line: GitStderr) => Effect.Effect<void, never>;
   readonly onHookStarted?: (hookName: string) => Effect.Effect<void, never>;
   readonly onHookFinished?: (input: {
     hookName: string;
@@ -775,8 +777,10 @@ function parseGitRemoteVerboseOutput(
 }
 
 // Trace output and deprecation warnings can precede Git's own message, so check every line.
-const hasStderrLine = (stderr: string, prefixes: ReadonlyArray<string>) =>
-  stderr.split("\n").some((line) => prefixes.some((prefix) => line.startsWith(prefix)));
+const hasStderrLine = (stderr: GitStderr, prefixes: ReadonlyArray<string>) =>
+  Redacted.value(stderr)
+    .split("\n")
+    .some((line) => prefixes.some((prefix) => line.startsWith(prefix)));
 
 /** Operation of the error raised when Git cannot say whether a cwd is a work tree. */
 export const WORK_TREE_PROBE_OPERATION = "GitVcsDriver.probeWorkTree";
@@ -798,25 +802,34 @@ const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
       readonly appendTruncationMarker?: boolean;
     },
   ) =>
-    process.run({
-      operation,
-      command: "git",
-      args: ["-C", cwd, ...args],
-      cwd,
-      spawnCwd: globalThis.process.cwd(),
-      ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
-      ...(options?.onSpawn !== undefined ? { onSpawn: options.onSpawn } : {}),
-      ...(options?.env !== undefined ? { env: options.env } : {}),
-      ...(options?.allowNonZeroExit !== undefined
-        ? { allowNonZeroExit: options.allowNonZeroExit }
-        : {}),
-      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
-      ...(options?.outputMode !== undefined ? { outputMode: options.outputMode } : {}),
-      ...(options?.appendTruncationMarker !== undefined
-        ? { appendTruncationMarker: options.appendTruncationMarker }
-        : {}),
-    }),
+    process
+      .run({
+        operation,
+        command: "git",
+        args: ["-C", cwd, ...args],
+        cwd,
+        spawnCwd: globalThis.process.cwd(),
+        ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}),
+        ...(options?.onSpawn !== undefined ? { onSpawn: options.onSpawn } : {}),
+        ...(options?.env !== undefined ? { env: options.env } : {}),
+        ...(options?.allowNonZeroExit !== undefined
+          ? { allowNonZeroExit: options.allowNonZeroExit }
+          : {}),
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options?.maxOutputBytes !== undefined
+          ? { maxOutputBytes: options.maxOutputBytes }
+          : {}),
+        ...(options?.outputMode !== undefined ? { outputMode: options.outputMode } : {}),
+        ...(options?.appendTruncationMarker !== undefined
+          ? { appendTruncationMarker: options.appendTruncationMarker }
+          : {}),
+      })
+      .pipe(
+        Effect.map((output): VcsDriver.GitProcessOutput => ({
+          ...output,
+          stderr: gitStderr(output.stderr),
+        })),
+      ),
 );
 
 const HEAD_MOVES_SCAN_LIMIT = 512;
@@ -1142,7 +1155,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               command: "git rev-parse",
               cwd,
               exitCode: result.exitCode,
-              detail: result.stderr.trim() || "git rev-parse failed",
+              detail: gitErrorLines(result.stderr) || "git rev-parse failed",
             }),
           );
         }
@@ -1177,7 +1190,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       command: "git sparse-checkout check-rules",
       cwd,
       exitCode: rules.exitCode,
-      detail: rules.stderr,
+      detail: gitErrorLines(rules.stderr) || "git sparse-checkout check-rules failed",
     });
     if (rules.exitCode !== 129) return yield* failed;
     const config = yield* execute({
@@ -1628,7 +1641,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             args: ["add", "-h"],
             allowNonZeroExit: true,
           });
-          sparseCheckout = /--(?:\[no-\])?sparse\b/.test(`${help.stdout}${help.stderr}`);
+          sparseCheckout = /--(?:\[no-\])?sparse\b/.test(
+            `${help.stdout}${Redacted.value(help.stderr)}`,
+          );
         }
         // The working-tree root is never ignored. Probe a subdirectory without the trailing slash
         // Git adds to ".", which a blank or whitespace-only ignore line matches as an empty pattern.
@@ -2612,7 +2627,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         // Git can remove every child, then fail trying to remove './' itself.
         const emptiedWorkspace =
           cleaned.exitCode === 1 &&
-          /^warning: failed to remove \.\/: [^\n]+$/.test(cleaned.stderr.trim()) &&
+          /^warning: failed to remove \.\/: [^\n]+$/.test(Redacted.value(cleaned.stderr).trim()) &&
           (yield* fileSystem.readDirectory(input.cwd).pipe(
             Effect.map((entries) => entries.length === 0),
             Effect.orElseSucceed(() => false),

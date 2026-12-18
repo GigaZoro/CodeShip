@@ -1,4 +1,5 @@
 import { SecretProviderId } from "@t3tools/contracts/secretReference";
+import { gitStderr } from "@t3tools/shared/git";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -69,7 +70,7 @@ const repositoryJson = {
 const gitOutput = (stdout: string) => ({
   exitCode: ChildProcessSpawner.ExitCode(0),
   stdout,
-  stderr: "",
+  stderr: gitStderr(""),
   stdoutTruncated: false,
   stderrTruncated: false,
 });

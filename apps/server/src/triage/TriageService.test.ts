@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { GitCommandError } from "@t3tools/contracts/git";
+import { gitStderr } from "@t3tools/shared/git";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -66,7 +67,7 @@ const makeTriage = (
         Effect.map((stdout) => ({
           exitCode: ChildProcessSpawner.ExitCode(0),
           stdout,
-          stderr: "",
+          stderr: gitStderr(""),
           stdoutTruncated: false,
           stderrTruncated: false,
         })),

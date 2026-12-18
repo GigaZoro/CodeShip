@@ -7,11 +7,26 @@ import type {
 } from "@t3tools/contracts/git";
 import type { BranchNamingOptions } from "@t3tools/contracts/settings";
 import * as Arr from "effect/Array";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 
 import { foldLatinDiacritics } from "./path.ts";
 
 export const WORKTREE_BRANCH_PREFIX = "t3";
+/**
+ * Git's stderr can hold credentials and e-mail addresses, so it is not a string: errors and logs
+ * show it only through gitErrorLines or gitDiagnosticLine, and parsers read it with Redacted.value.
+ */
+export type GitStderr = Redacted.Redacted<string>;
+
+export const gitStderr = (text: string): GitStderr => Redacted.make(text, { label: "git stderr" });
+
+export const isGitStderrBlank = (stderr: GitStderr): boolean =>
+  Redacted.value(stderr).trim() === "";
+
+/** A size a log may carry; the text itself it may not. */
+export const gitStderrLength = (stderr: GitStderr): number => Redacted.value(stderr).length;
+
 /** Remove the line ending Git emits without changing whitespace in a ref or path. */
 export const gitOutputLine = (stdout: string): string => stdout.replace(/\r?\n$/, "");
 

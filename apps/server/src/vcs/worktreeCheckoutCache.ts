@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 
 import { GitCommandError } from "@t3tools/contracts/git";
+import { gitStderrLength } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -681,7 +682,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
         cwd: input.cwd,
         detail: "git worktree add failed: the post-checkout hook failed",
         exitCode: hook.exitCode,
-        stderrLength: hook.stderr.length,
+        stderrLength: gitStderrLength(hook.stderr),
       });
     }
     return true;

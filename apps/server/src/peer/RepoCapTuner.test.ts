@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { GitCommandError } from "@t3tools/contracts/git";
+import { gitStderr } from "@t3tools/shared/git";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -67,7 +68,7 @@ const makeFixture = Effect.fn("RepoCapTunerTest.makeFixture")(function* (
                 return {
                   exitCode: ChildProcessSpawner.ExitCode(0),
                   stdout: `${commonDir}\n`,
-                  stderr: "",
+                  stderr: gitStderr(""),
                   stdoutTruncated: false,
                   stderrTruncated: false,
                 };

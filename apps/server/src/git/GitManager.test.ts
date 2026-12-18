@@ -6,6 +6,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import type { GitStderr } from "@t3tools/shared/git";
 import {
   type GitActionProgressEvent,
   GitCommandError,
@@ -218,7 +219,7 @@ function runGit(
   {
     readonly exitCode: GitVcsDriver.ExecuteGitResult["exitCode"];
     readonly stdout: string;
-    readonly stderr: string;
+    readonly stderr: GitStderr;
   },
   GitCommandError,
   GitVcsDriver.GitVcsDriver

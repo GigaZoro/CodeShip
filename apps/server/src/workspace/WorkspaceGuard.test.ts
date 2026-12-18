@@ -7,6 +7,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { gitStderr } from "@t3tools/shared/git";
 import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
@@ -281,11 +282,13 @@ it.effect.each([
               return Effect.succeed({
                 exitCode: ChildProcessSpawner.ExitCode(unborn || dubious ? 128 : 0),
                 stdout: common ? commonDir : `${worktreePath}\n${commonDir}\n`,
-                stderr: unborn
-                  ? "fatal: ambiguous argument 'HEAD'"
-                  : dubious
-                    ? "fatal: detected dubious ownership in repository"
-                    : "",
+                stderr: gitStderr(
+                  unborn
+                    ? "fatal: ambiguous argument 'HEAD'"
+                    : dubious
+                      ? "fatal: detected dubious ownership in repository"
+                      : "",
+                ),
                 stdoutTruncated: false,
                 stderrTruncated: false,
               });
@@ -376,7 +379,7 @@ it.effect.each(["HEAD", "lock", "unlock"] as const)(
                       command === "list"
                         ? `worktree ${worktreePath}\nlocked ${MANAGED_WORKTREE_LOCK_REASON}\n`
                         : "",
-                    stderr: "",
+                    stderr: gitStderr(""),
                     stdoutTruncated: false,
                     stderrTruncated: false,
                   });

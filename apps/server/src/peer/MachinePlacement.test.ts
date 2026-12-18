@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
+import { gitStderr } from "@t3tools/shared/git";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
@@ -310,7 +311,7 @@ function makeGit(
     Effect.succeed({
       exitCode: 0 as never,
       stdout: "  origin/main\n",
-      stderr: "",
+      stderr: gitStderr(""),
       stdoutTruncated: false,
       stderrTruncated: false,
     }),
@@ -1756,7 +1757,7 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
           return Effect.succeed({
             exitCode: 0 as never,
             stdout: "  origin/main\n",
-            stderr: "",
+            stderr: gitStderr(""),
             stdoutTruncated: false,
             stderrTruncated: false,
           });
@@ -1796,7 +1797,7 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
             Effect.succeed({
               exitCode: 0 as never,
               stdout: "   \n",
-              stderr: "",
+              stderr: gitStderr(""),
               stdoutTruncated: false,
               stderrTruncated: false,
             }),
@@ -2614,7 +2615,7 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     Effect.succeed({
       exitCode: 0 as never,
       stdout,
-      stderr: "",
+      stderr: gitStderr(""),
       stdoutTruncated: false,
       stderrTruncated: false,
     });

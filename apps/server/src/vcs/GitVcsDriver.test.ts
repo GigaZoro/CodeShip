@@ -2673,6 +2673,29 @@ it.effect("checkpoint capture outside a repository fails with the common dir loo
   }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
+it.effect("a checkpoint lookup Git refuses reports the shape of Git's error, not its values", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-checkpoint-lookup-" });
+    // Git names the missing repository in its error, as it names a path holding a user's name.
+    yield* fileSystem.writeFileString(
+      path.join(cwd, ".git"),
+      `gitdir: ${path.join(cwd, "private-name")}\n`,
+    );
+
+    const error = yield* driver.checkpoints
+      .hasCheckpointRef({ cwd, checkpointRef: CheckpointRef.make("refs/t3/checkpoints/test") })
+      .pipe(Effect.flip);
+
+    assert.instanceOf(error, VcsProcessExitError);
+    assert.strictEqual(error.operation, "GitVcsDriver.checkpoints.resolveCheckpointCommit");
+    assert.notInclude(error.detail, "private-name");
+    assert.match(error.detail, /^fatal: /);
+  }).pipe(Effect.provide(layerGitContract), Effect.scoped),
+);
+
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   "checkpoint capture handles a repository path containing a newline",
   () =>

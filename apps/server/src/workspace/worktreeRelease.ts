@@ -5,7 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { gitOutputLine } from "@t3tools/shared/git";
+import { gitOutputLine, gitStderrLength, isGitStderrBlank } from "@t3tools/shared/git";
 import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
@@ -476,15 +476,14 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
     maxOutputBytes: options.maxOutputBytes ?? 4 * 1024 * 1024,
     ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
   });
-  const stderr = result.stderr.trim();
-  if (result.stdoutTruncated || result.stderrTruncated || stderr !== "") {
-    const gitLines = gitErrorLines(stderr);
+  if (result.stdoutTruncated || result.stderrTruncated || !isGitStderrBlank(result.stderr)) {
+    const gitLines = gitErrorLines(result.stderr);
     return yield* new GitCommandError({
       operation: "WorktreeRelease.inspect",
       command: args[0]!,
       cwd,
       detail: "Incomplete Git inspection",
-      stderrLength: result.stderr.length,
+      stderrLength: gitStderrLength(result.stderr),
       ...(gitLines === "" ? {} : { diagnostics: `Git said: ${gitLines}` }),
     });
   }
@@ -680,7 +679,7 @@ export const readReleasedBranchBase = Effect.fn("WorktreeRelease.readBranchBase"
     if (
       result.stdoutTruncated ||
       result.stderrTruncated ||
-      result.stderr.trim() ||
+      !isGitStderrBlank(result.stderr) ||
       (result.exitCode !== 0 && result.exitCode !== 1)
     )
       return yield* new GitCommandError({

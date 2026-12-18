@@ -10,6 +10,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { gitStderr } from "@t3tools/shared/git";
 import {
   GitCommandError,
   GitManagerError,
@@ -964,7 +965,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
   const gitResult = (exitCode: number, stdout = "") => ({
     exitCode: ChildProcessSpawner.ExitCode(exitCode),
     stdout,
-    stderr: "",
+    stderr: gitStderr(""),
     stdoutTruncated: false,
     stderrTruncated: false,
   });

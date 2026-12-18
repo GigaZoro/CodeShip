@@ -9,6 +9,7 @@ import type {
   VcsListWorkspaceFilesResult,
   VcsRepositoryIdentity,
 } from "@t3tools/contracts/vcs";
+import type { GitStderr } from "@t3tools/shared/git";
 import * as VcsProcess from "./VcsProcess.ts";
 
 export interface VcsCaptureCheckpointInput {
@@ -123,12 +124,17 @@ export interface VcsCheckpointOps {
   ) => Effect.Effect<void, VcsError>;
 }
 
+/** A Git process's output through the generic process runner, its stderr redacted. */
+export type GitProcessOutput = Omit<VcsProcess.VcsProcessOutput, "stderr"> & {
+  readonly stderr: GitStderr;
+};
+
 export class VcsDriver extends Context.Service<
   VcsDriver,
   {
     readonly execute: (
       input: Omit<VcsProcess.VcsProcessInput, "command">,
-    ) => Effect.Effect<VcsProcess.VcsProcessOutput, VcsError>;
+    ) => Effect.Effect<GitProcessOutput, VcsError>;
     readonly checkpoints: VcsCheckpointOps;
     readonly detectRepository: (
       cwd: string,

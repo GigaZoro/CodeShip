@@ -13,6 +13,7 @@ import type {
   VcsListRemotesResult,
   VcsProcessExitFailureKind,
 } from "@t3tools/contracts/vcs";
+import type { GitStderr } from "@t3tools/shared/git";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -57,8 +58,8 @@ export interface SourceControlProcessOutput {
 
 export type SourceControlGitOutput = Omit<
   SourceControlProcessOutput,
-  "stdoutInvalidUtf8" | "stderrInvalidUtf8"
->;
+  "stderr" | "stdoutInvalidUtf8" | "stderrInvalidUtf8"
+> & { readonly stderr: GitStderr };
 
 export interface SourceControlGitRemoteBranch {
   readonly cwd: string;

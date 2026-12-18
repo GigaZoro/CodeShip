@@ -15,8 +15,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type { GitStderr } from "@t3tools/shared/git";
 
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
@@ -204,9 +206,11 @@ function namedProjectReadme(name: string): string {
   ].join("\n");
 }
 
-function describeCommitFailure(stderr: string): string {
+function describeCommitFailure(stderr: GitStderr): string {
   if (
-    /identity unknown|tell me who you are|no (name|email) was given|empty ident name/i.test(stderr)
+    /identity unknown|tell me who you are|no (name|email) was given|empty ident name/i.test(
+      Redacted.value(stderr),
+    )
   ) {
     return "Git has no name or email on this machine. Set user.name and user.email, then commit.";
   }

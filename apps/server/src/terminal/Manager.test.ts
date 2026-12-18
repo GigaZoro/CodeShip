@@ -1,4 +1,5 @@
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { gitStderr } from "@t3tools/shared/git";
 import { GitCommandError } from "@t3tools/contracts/git";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -682,7 +683,7 @@ it.layer(
                   return Effect.succeed({
                     exitCode: ChildProcessSpawner.ExitCode(0),
                     stdout: args[0] === "worktree" ? "" : "a".repeat(40),
-                    stderr: "",
+                    stderr: gitStderr(""),
                     stdoutTruncated: false,
                     stderrTruncated: false,
                   });

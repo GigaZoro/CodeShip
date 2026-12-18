@@ -6,6 +6,8 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { gitStderr } from "@t3tools/shared/git";
+import * as Redacted from "effect/Redacted";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -642,9 +644,12 @@ const withGitStderr = (stderr: string) =>
   Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
     ...driver,
     execute: (input) =>
-      driver
-        .execute(input)
-        .pipe(Effect.map((result) => ({ ...result, stderr: result.stderr + stderr }))),
+      driver.execute(input).pipe(
+        Effect.map((result) => ({
+          ...result,
+          stderr: gitStderr(Redacted.value(result.stderr) + stderr),
+        })),
+      ),
   }));
 
 it.live("refuses a checkout whose Git inspection printed stderr, without quoting its values", () =>

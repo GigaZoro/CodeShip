@@ -1,4 +1,5 @@
 import { GitCommandError } from "@t3tools/contracts/git";
+import { gitStderr } from "@t3tools/shared/git";
 import {
   SourceControlProviderKind,
   SourceControlProviderError,
@@ -58,7 +59,7 @@ function processOutput(): GitVcsDriver.ExecuteGitResult {
   return {
     exitCode: ChildProcessSpawner.ExitCode(0),
     stdout: "",
-    stderr: "",
+    stderr: gitStderr(""),
     stdoutTruncated: false,
     stderrTruncated: false,
   };
@@ -338,7 +339,7 @@ it.effect(
               execute: (input) =>
                 Effect.gen(function* () {
                   for (const line of stderrLines) {
-                    yield* input.progress?.onStderrLine?.(line) ?? Effect.void;
+                    yield* input.progress?.onStderrLine?.(gitStderr(line)) ?? Effect.void;
                   }
                   return yield* new GitCommandError({
                     operation: input.operation,
@@ -392,7 +393,8 @@ it.effect("reports a Git LFS download as progress only while its partial files c
             execute: (input) =>
               Effect.gen(function* () {
                 yield* (
-                  input.progress?.onStderrLine?.("Updating files: 100% (3/3), done.") ?? Effect.void
+                  input.progress?.onStderrLine?.(gitStderr("Updating files: 100% (3/3), done.")) ??
+                  Effect.void
                 );
                 yield* fs.makeDirectory(incomplete, { recursive: true });
                 yield* fs.writeFile(path.join(incomplete, "a.part"), new Uint8Array(1536 * 1024));
@@ -400,7 +402,7 @@ it.effect("reports a Git LFS download as progress only while its partial files c
                 yield* Deferred.await(firstLanded);
                 yield* fs.remove(path.join(incomplete, "a.part"));
                 yield* fs.writeFile(path.join(incomplete, "b.part"), new Uint8Array(512 * 1024));
-                yield* input.progress?.onStderrLine?.(filtering) ?? Effect.void;
+                yield* input.progress?.onStderrLine?.(gitStderr(filtering)) ?? Effect.void;
                 yield* Deferred.succeed(secondDownloading, undefined);
                 yield* Deferred.await(secondLanded);
                 yield* fs.remove(path.join(incomplete, "b.part"));
@@ -469,7 +471,7 @@ it.effect("says a clone that ran out of time timed out, not git's last remote li
               Effect.gen(function* () {
                 yield* (
                   input.progress?.onStderrLine?.(
-                    "remote: Total 4 (delta 0), reused 0 (delta 0), pack-reused 0",
+                    gitStderr("remote: Total 4 (delta 0), reused 0 (delta 0), pack-reused 0"),
                   ) ?? Effect.void
                 );
                 yield* Deferred.succeed(started, undefined);
@@ -516,9 +518,11 @@ function rejectingSsh(
         if (url.startsWith("https://") && !httpsFails) return processOutput();
         yield* (
           input.progress?.onStderrLine?.(
-            url.startsWith("https://")
-              ? "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
-              : "git@github.com: Permission denied (publickey).",
+            gitStderr(
+              url.startsWith("https://")
+                ? "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+                : "git@github.com: Permission denied (publickey).",
+            ),
           ) ?? Effect.void
         );
         return yield* new GitCommandError({
@@ -643,9 +647,11 @@ it.effect.each([
                   : cloneUrl;
               yield* (
                 input.progress?.onStderrLine?.(
-                  unquoted
-                    ? `fatal: ${diagnosticUrl}/info/refs not valid: is this a git repository?`
-                    : `fatal: unable to access '${diagnosticUrl}/': Could not resolve host: github.com`,
+                  gitStderr(
+                    unquoted
+                      ? `fatal: ${diagnosticUrl}/info/refs not valid: is this a git repository?`
+                      : `fatal: unable to access '${diagnosticUrl}/': Could not resolve host: github.com`,
+                  ),
                 ) ?? Effect.void
               );
               return yield* new GitCommandError({

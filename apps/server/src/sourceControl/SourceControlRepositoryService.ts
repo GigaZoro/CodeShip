@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
@@ -37,6 +38,7 @@ import * as SourceControlProvider from "@t3tools/source-control-core/server/Sour
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
+import type { GitStderr } from "@t3tools/shared/git";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
@@ -359,15 +361,17 @@ export const make = Effect.gen(function* () {
     // Git mixes progress and diagnostics on stderr; retain non-progress tail lines for failure details.
     const stderrTail: Array<string> = [];
     let filterPercent: number | null = null;
-    const onStderrLine = (line: string) => {
-      const parsed = parseGitCloneProgressLine(line);
-      if (parsed && isGitFilterProgressLine(line)) filterPercent = parsed.percent;
+    const onStderrLine = (line: GitStderr) => {
+      // Read only to pick out progress counts; the line itself reaches the user as its shape.
+      const text = Redacted.value(line);
+      const parsed = parseGitCloneProgressLine(text);
+      if (parsed && isGitFilterProgressLine(text)) filterPercent = parsed.percent;
       if (parsed) return onProgress ? onProgress(parsed) : Effect.void;
       return Effect.sync(() => {
-        const trimmed = line.trim();
+        const trimmed = text.trim();
         if (trimmed.length === 0 || trimmed.startsWith("Cloning into")) return;
         // The tail becomes user-facing text, and Git echoes the remote with its credentials.
-        stderrTail.push(gitDiagnosticLine(trimmed));
+        stderrTail.push(gitDiagnosticLine(line));
         if (stderrTail.length > 4) stderrTail.shift();
       });
     };

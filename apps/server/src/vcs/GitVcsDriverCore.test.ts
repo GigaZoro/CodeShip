@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - real Git and child process integration fixtures exercise the native spawn boundary.
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import {
   type ReviewDiffFileContentsInput,
   ReviewDiffPreviewInput,
@@ -25,6 +26,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -36,6 +38,7 @@ import * as WorkerProcessSpawner from "../process/WorkerProcessSpawner.ts";
 import { makeStartedProcessSpawner } from "../testUtils/startedProcess.ts";
 import {
   GIT_REMOTE_TIMED_OUT_DETAIL,
+  gitErrorLines,
   isNonRepositoryGitStderr,
   makeGitVcsDriverCore,
   windowsLongPathConfigEnv,
@@ -130,7 +133,12 @@ describe("Git output collection", () => {
         stderrTruncated: false,
       };
 
-      assert.deepEqual(yield* driver.execute(input), expected);
+      // Redacted values compare equal whatever they hold, so the text is compared on its own.
+      const readable = (result: GitVcsDriver.ExecuteGitResult) => ({
+        ...result,
+        stderr: Redacted.value(result.stderr),
+      });
+      assert.deepEqual(readable(yield* driver.execute(input)), expected);
 
       const stdoutLines: string[] = [];
       const stderrLines: string[] = [];
@@ -138,10 +146,10 @@ describe("Git output collection", () => {
         ...input,
         progress: {
           onStdoutLine: (line) => Effect.sync(() => void stdoutLines.push(line)),
-          onStderrLine: (line) => Effect.sync(() => void stderrLines.push(line)),
+          onStderrLine: (line) => Effect.sync(() => void stderrLines.push(Redacted.value(line))),
         },
       });
-      assert.deepEqual(withCallbacks, expected);
+      assert.deepEqual(readable(withCallbacks), expected);
       assert.deepEqual(stdoutLines, ["a\\b\0雪", "last "]);
       assert.deepEqual(stderrLines, ["Receiving é", "Updating 雪", "done"]);
     }).pipe(
@@ -166,7 +174,7 @@ describe("Git output collection", () => {
         cwd: "/repo",
         args: ["status"],
       });
-      assert.equal(result.stderr, "warning: kept\n");
+      assert.equal(Redacted.value(result.stderr), "warning: kept\n");
     }).pipe(
       Effect.provide(
         layerServerConfig.pipe(
@@ -187,7 +195,7 @@ describe("Git output collection", () => {
       };
 
       const truncated = yield* driver.execute({ ...input, appendTruncationMarker: true });
-      assert.equal(truncated.stderr, "é\uFFFD");
+      assert.equal(Redacted.value(truncated.stderr), "é\uFFFD");
       assert.isTrue(truncated.stderrTruncated);
 
       const error = yield* driver.execute(input).pipe(Effect.flip);
@@ -201,7 +209,72 @@ describe("Git output collection", () => {
       ),
     ),
   );
+
+  it.effect("prints no stderr value in text or logs built from the result by mistake", () =>
+    Effect.gen(function* () {
+      const printed =
+        "fatal: unable to access 'https://user:token@example.com/repo.git/': Could not resolve host: example.com";
+      const driver = yield* makeDriver({ stderr: printed });
+      const result = yield* driver.execute({
+        operation: "test.redactedStderr",
+        cwd: "/repo",
+        args: ["fetch"],
+      });
+      const logged: Array<unknown> = [];
+      const capture = (format: Logger.Logger<unknown, unknown>) =>
+        Logger.map(format, (line) => void logged.push(line));
+
+      yield* Effect.logWarning("Git said", result.stderr, { result }).pipe(
+        Effect.provide(Logger.layer([capture(Logger.formatSimple), capture(Logger.formatJson)])),
+      );
+
+      const texts = [
+        `${result.stderr}`,
+        String(result.stderr),
+        JSON.stringify(result),
+        ...logged.map(String),
+      ];
+      for (const text of texts) {
+        for (const value of ["token", "example.com", "unable to access"]) {
+          assert.notInclude(text, value);
+        }
+      }
+      assert.equal(
+        gitErrorLines(result.stderr),
+        "fatal: unable to access '…': Could not resolve host: …",
+      );
+    }).pipe(
+      Effect.provide(
+        layerServerConfig.pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+  );
 });
+
+// `@ts-expect-error` fails the build if one ever compiles. Never called.
+export const rawGitStderrIsRefusedAtCompileTime = (result: GitVcsDriver.ExecuteGitResult) => {
+  const context = { operation: "test", command: "git", cwd: "/repo" };
+  // @ts-expect-error raw stderr is not text
+  const shown: string = result.stderr;
+  // @ts-expect-error nor has the string methods that would copy it out
+  const trimmed = result.stderr.trim();
+  return [
+    shown,
+    trimmed,
+    // @ts-expect-error a Git error's detail takes only text CodeShip may show
+    new GitCommandError({ ...context, detail: result.stderr }),
+    new GitCommandError({
+      ...context,
+      detail: "Git failed.",
+      // @ts-expect-error and so do its diagnostics
+      diagnostics: result.stderr,
+    }),
+    // @ts-expect-error and a Git process error's detail
+    new VcsProcessExitError({ ...context, exitCode: 1, detail: result.stderr }),
+  ];
+};
 
 it.effect("retries a fetch that lost a ref update to another Git process", () =>
   Effect.gen(function* () {
@@ -2204,7 +2277,9 @@ it.layer(layerTest)("Git command errors", (it) => {
           cwd,
           args: ["fetch", "git@example.invalid:owner/repo.git"],
           env: { LC_ALL: "C", GIT_SSH_COMMAND: "sh ./fake-ssh", GIT_SSH_VARIANT: "simple" },
-          progress: { onStderrLine: (line) => Effect.sync(() => void stderrLines.push(line)) },
+          progress: {
+            onStderrLine: (line) => Effect.sync(() => void stderrLines.push(Redacted.value(line))),
+          },
         })
         .pipe(Effect.flip);
 
@@ -2285,11 +2360,13 @@ it.layer(layerTest)("Git command errors", (it) => {
         maxOutputBytes: 512,
         appendTruncationMarker: true,
         keepLineCallbacksAfterTruncation: true,
-        progress: { onStderrLine: (line) => Effect.sync(() => void lines.push(line)) },
+        progress: {
+          onStderrLine: (line) => Effect.sync(() => void lines.push(Redacted.value(line))),
+        },
       });
 
       assert.isTrue(result.stderrTruncated);
-      assert.isAtMost(result.stderr.length, 600);
+      assert.isAtMost(Redacted.value(result.stderr).length, 600);
       assert.equal(lines.length, 129);
       assert.equal(lines[0], "é001");
       assert.equal(lines[127], "é128");
@@ -3727,7 +3804,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               GIT_SSH_COMMAND: "sh ../fake-ssh",
               GIT_SSH_VARIANT: "simple",
             },
-            progress: { onStderrLine: (line) => Effect.sync(() => void stderrLines.push(line)) },
+            progress: {
+              onStderrLine: (line) =>
+                Effect.sync(() => void stderrLines.push(Redacted.value(line))),
+            },
           })
           .pipe(Effect.flip);
 

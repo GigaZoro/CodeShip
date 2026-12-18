@@ -34,6 +34,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -44,7 +45,14 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
-import { dedupeRemoteBranchesWithLocalMatches, gitOutputLine } from "@t3tools/shared/git";
+import {
+  dedupeRemoteBranchesWithLocalMatches,
+  gitOutputLine,
+  gitStderr,
+  gitStderrLength,
+  type GitStderr,
+  isGitStderrBlank,
+} from "@t3tools/shared/git";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
@@ -189,9 +197,11 @@ const DEFAULT_BASE_BRANCH_CANDIDATES = ["main", "master"] as const;
  * What `git fetch <remote> <sha>` prints when the remote does not have that object: GitHub's
  * reply, then Azure DevOps's, whose other TF401035 replies name some other object.
  */
-const remoteLacksObject = (stderr: string, sha: string) =>
-  /upload-pack: not our ref [0-9a-f]+/.test(stderr) ||
-  stderr.toLowerCase().includes(`tf401035: the object '${sha.toLowerCase()}' does not exist`);
+const remoteLacksObject = (stderr: GitStderr, sha: string) =>
+  /upload-pack: not our ref [0-9a-f]+/.test(Redacted.value(stderr)) ||
+  Redacted.value(stderr)
+    .toLowerCase()
+    .includes(`tf401035: the object '${sha.toLowerCase()}' does not exist`);
 /**
  * What a protocol v0 server without uploadpack.allow*SHA1InWant prints for every SHA it does not
  * advertise, whether it has the object or not.
@@ -709,8 +719,8 @@ const GIT_DIAGNOSTIC_LINE_PATTERN = /^(?:fatal|error):|^!\s|^\s+!\s/;
 const SSH_TRANSPORT_REFUSAL_PATTERN =
   /Permission denied \((?:publickey|password|keyboard-interactive)|Permission denied, please try again|Host key verification failed/i;
 
-function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
-  const diagnostics = stderr
+function classifyGitFailure(stderr: GitStderr): GitCommandFailureReason | null {
+  const diagnostics = Redacted.value(stderr)
     .split(/\r?\n/)
     .filter(
       (line) =>
@@ -776,8 +786,8 @@ const UNTRACKED_FILES_SHOWN_CONFIG_VALUES = new Set(["normal", "all", "true", "y
 function untrackedFilesHiddenByConfig(value: string | null): boolean {
   return value !== null && !UNTRACKED_FILES_SHOWN_CONFIG_VALUES.has(value.toLowerCase());
 }
-function isUnbornHeadStderr(stderr: string): boolean {
-  const normalized = stderr.toLowerCase();
+function isUnbornHeadStderr(stderr: GitStderr): boolean {
+  const normalized = Redacted.value(stderr).toLowerCase();
   return (
     normalized.includes("bad revision 'head'") ||
     (normalized.includes("unknown revision") && normalized.includes("path not in the working tree"))
@@ -785,8 +795,8 @@ function isUnbornHeadStderr(stderr: string): boolean {
 }
 
 // Git reports missing worktree registrations and registered-but-deleted paths differently.
-function isMissingWorktreeStderr(stderr: string): boolean {
-  const normalized = stderr.toLowerCase();
+function isMissingWorktreeStderr(stderr: GitStderr): boolean {
+  const normalized = Redacted.value(stderr).toLowerCase();
   return (
     normalized.includes("is not a working tree") ||
     normalized.includes("cannot remove working tree")
@@ -798,8 +808,8 @@ function isMissingWorktreeStderr(stderr: string): boolean {
 const CHECKOUT_LOCAL_CHANGES_PATTERN =
   /^error: Your local changes to the following files would be overwritten by checkout:/m;
 
-function checkoutFailureDetail(stderr: string): string {
-  return CHECKOUT_LOCAL_CHANGES_PATTERN.test(stderr)
+function checkoutFailureDetail(stderr: GitStderr): string {
+  return CHECKOUT_LOCAL_CHANGES_PATTERN.test(Redacted.value(stderr))
     ? "Your local changes would be overwritten by switching branches. Commit, stash, or discard them, then switch again."
     : "git checkout failed";
 }
@@ -939,7 +949,11 @@ const APPLE_GIT_SETPGID_NOTICE =
  * severity when it fits no shape, since Git, a hook, a credential helper or the remote can print
  * anything there.
  */
-export function gitDiagnosticLine(line: string): string {
+export function gitDiagnosticLine(line: GitStderr): string {
+  return diagnosticLine(Redacted.value(line));
+}
+
+function diagnosticLine(line: string): string {
   const trimmed = line.trim();
   const severity = GIT_OWN_DIAGNOSTIC_LINE.exec(trimmed)?.[0] ?? "";
   const message = trimmed.slice(severity.length);
@@ -949,12 +963,12 @@ export function gitDiagnosticLine(line: string): string {
 }
 
 /** The last lines Git itself printed, each as gitDiagnosticLine gives it, for a failure message. */
-export function gitErrorLines(stderr: string): string {
-  return stderr
+export function gitErrorLines(stderr: GitStderr): string {
+  return Redacted.value(stderr)
     .split(/\r?\n/)
     .filter((line) => GIT_OWN_DIAGNOSTIC_LINE.test(line))
     .slice(-MAX_FETCH_DIAGNOSTIC_LINES)
-    .map(gitDiagnosticLine)
+    .map(diagnosticLine)
     .join(" | ");
 }
 
@@ -967,7 +981,7 @@ export function gitFailureFacts(
   result: {
     readonly exitCode: number | null;
     readonly stdout: string;
-    readonly stderr: string;
+    readonly stderr: GitStderr;
   },
   options: { readonly quoteGitLines?: boolean | undefined; readonly diskFull?: boolean } = {},
 ) {
@@ -983,7 +997,7 @@ export function gitFailureFacts(
     ...(reason === null ? {} : { reason }),
     ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
     stdoutLength: result.stdout.length,
-    stderrLength: result.stderr.length,
+    stderrLength: gitStderrLength(result.stderr),
     ...(diagnostics === "" ? {} : { diagnostics }),
   } as const;
 }
@@ -1004,8 +1018,9 @@ function makeRemoteTimeline() {
       ),
     onStderrLine: (line) =>
       Effect.sync(() => {
-        if (!GIT_OWN_DIAGNOSTIC_LINE.test(line)) return;
-        gitLines.push(gitDiagnosticLine(line));
+        const shown = gitErrorLines(line);
+        if (shown === "") return;
+        gitLines.push(shown);
         if (gitLines.length > MAX_FETCH_DIAGNOSTIC_LINES) gitLines.shift();
       }),
     onCredentialHelperStarted: (helper) =>
@@ -1043,9 +1058,11 @@ function makeRemoteTimeline() {
 }
 
 // Remote stderr can carry credentials; the detail is a fixed diagnosis, and
-// makeRemoteTimeline keeps only Git's own lines with URL credentials removed.
-function remoteFailureDetail(stderr: string): string | undefined {
-  const lines = stderr.split(/\r?\n/).map((line) => line.trim());
+// makeRemoteTimeline keeps only the shapes of Git's own lines.
+function remoteFailureDetail(stderr: GitStderr): string | undefined {
+  const lines = Redacted.value(stderr)
+    .split(/\r?\n/)
+    .map((line) => line.trim());
   if (
     lines.some((line) =>
       /^(?:fatal: (?:Authentication failed|could not read (?:Username|Password))\b|\S+: Permission denied \(publickey)/i.test(
@@ -1083,8 +1100,8 @@ function remoteFailureDetail(stderr: string): string | undefined {
 }
 
 // Git 2.53+ reports ref races as fetching-ref failures; older versions say cannot lock ref.
-function isRefLockFailure(stderr: string): boolean {
-  return stderr
+function isRefLockFailure(stderr: GitStderr): boolean {
+  return Redacted.value(stderr)
     .split(/\r?\n/)
     .some((line) =>
       /^(?:(?:error|fatal): cannot lock ref\b|fatal: Unable to create ['"].+\.lock['"]:|error: fetching ref \S+ failed: (?:incorrect old value provided|reference already exists)$)/i.test(
@@ -1953,6 +1970,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
       const runGitCommand = Effect.fn("runGitCommand")(function* () {
         const { trace2Monitor, child } = yield* withDeadline(startGitProcess());
+        const onStderrLine = input.progress?.onStderrLine;
         const waitForExit = Effect.fnUntraced(function* () {
           if (input.progress?.onProcessStarted) yield* input.progress.onProcessStarted();
           return yield* Effect.all(
@@ -1970,7 +1988,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 child.stderr,
                 maxOutputBytes,
                 appendTruncationMarker,
-                input.progress?.onStderrLine,
+                onStderrLine === undefined
+                  ? undefined
+                  : (line: string) => onStderrLine(gitStderr(line)),
                 input.keepLineCallbacksAfterTruncation,
               ),
               child.exitCode.pipe(
@@ -2002,9 +2022,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const [stdout, stderr, exitCode] = yield* withDeadline(waitForExit());
         yield* trace2Monitor.flush;
 
-        const stderrText = stderr.text.replace(APPLE_GIT_SETPGID_NOTICE, "");
+        const redactedStderr = gitStderr(stderr.text.replace(APPLE_GIT_SETPGID_NOTICE, ""));
         if (!input.allowNonZeroExit && exitCode !== 0) {
-          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: stderrText });
+          const facts = gitFailureFacts({ exitCode, stdout: stdout.text, stderr: redactedStderr });
           return yield* new GitCommandError({
             ...gitCommandContext(commandInput),
             ...facts,
@@ -2015,7 +2035,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return {
           exitCode,
           stdout: stdout.text,
-          stderr: stderrText,
+          stderr: redactedStderr,
           stdoutTruncated: stdout.truncated,
           stderrTruncated: stderr.truncated,
         } satisfies GitVcsDriver.ExecuteGitResult;
@@ -2114,10 +2134,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const progress = options.keepLineCallbacksAfterTruncation
       ? {
           ...options.progress,
-          onStderrLine: (line: string) => {
-            if (GIT_OWN_DIAGNOSTIC_LINE.test(line) && GIT_DISK_FULL.test(line)) {
+          onStderrLine: (line: GitStderr) => {
+            const text = Redacted.value(line);
+            if (GIT_OWN_DIAGNOSTIC_LINE.test(text) && GIT_DISK_FULL.test(text)) {
               const volume = gitWriteVolume(
-                line,
+                text,
                 options.checkoutVolumes,
                 hostPlatform === "win32",
               );
@@ -2244,7 +2265,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       diagnostics: result.diagnostics,
       ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
       stdoutLength: result.stdout.length,
-      stderrLength: result.stderr.length,
+      stderrLength: gitStderrLength(result.stderr),
     });
 
   const executeRemote: GitVcsDriver.GitVcsDriver["Service"]["executeRemote"] = (input) =>
@@ -2539,7 +2560,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         );
         yield* adoptPrivateObjects(privateObjects, objectsPath);
         // A dry run names each ref it would move on stderr and is silent when none would.
-        if (stderr.trim() === "") return;
+        if (isGitStderrBlank(stderr)) return;
         // This fetch may only move refs to objects the repository now holds. If the remote moved
         // on since the dry run it would download, so it gets an object directory where `pack` is
         // a file and every transfer is a pack: it then fails, moves nothing, and the next poll
@@ -2674,8 +2695,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       },
     );
     if (commonDirResult.exitCode !== 0) {
-      const stderr = commonDirResult.stderr.trim();
-      if (isNonRepositoryGitStderr(stderr)) {
+      if (isNonRepositoryGitStderr(commonDirResult.stderr)) {
         return null;
       }
       return yield* new GitCommandError({
@@ -3857,7 +3877,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ],
         { concurrency: "unbounded" },
       );
-      if (refs.stdoutTruncated || refs.stderr.length > 0 || refs.stdout.includes("\ufffd"))
+      if (
+        refs.stdoutTruncated ||
+        gitStderrLength(refs.stderr) > 0 ||
+        refs.stdout.includes("\ufffd")
+      )
         return null;
       const byName = new Map(
         refs.stdout.split("\n").flatMap((row) => {
@@ -4931,8 +4955,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ...options.progress,
             onStdoutLine: (line: string) =>
               options.progress?.onOutputLine?.({ stream: "stdout", text: line }) ?? Effect.void,
-            onStderrLine: (line: string) =>
-              options.progress?.onOutputLine?.({ stream: "stderr", text: line }) ?? Effect.void,
+            // The commit's own hooks print here, and the user sees their output as they wrote it.
+            onStderrLine: (line: GitStderr) =>
+              options.progress?.onOutputLine?.({ stream: "stderr", text: Redacted.value(line) }) ??
+              Effect.void,
           };
     yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
       maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
@@ -6005,7 +6031,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { allowNonZeroExit: true },
     );
     if (head.exitCode !== 0) {
-      if (head.exitCode === 1 && head.stderr.trim() === "") {
+      if (head.exitCode === 1 && isGitStderrBlank(head.stderr)) {
         return { commits: [], truncated: false };
       }
       return yield* reviewCommitError(cwd, "Could not resolve the current branch commit.");
@@ -6761,7 +6787,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       remoteNamesResult.exitCode === 0 ? parseRemoteNamesInGitOrder(remoteNamesResult.stdout) : [];
     const remoteNames =
       remoteNamesResult.exitCode === 0 ? parseRemoteNames(remoteNamesResult.stdout) : [];
-    if (remoteNamesResult.exitCode !== 0 && remoteNamesResult.stderr.trim().length > 0) {
+    if (remoteNamesResult.exitCode !== 0 && !isGitStderrBlank(remoteNamesResult.stderr)) {
       yield* Effect.logWarning(
         `GitVcsDriver.listRefs: remote name lookup returned code ${remoteNamesResult.exitCode} for ${gitCommonDir}: ${gitErrorLines(remoteNamesResult.stderr) || "Git printed no error line"}. Falling back to an empty remote name list.`,
       );
@@ -7347,7 +7373,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           )
         : null;
     const lockReason =
-      addHelp && `${addHelp.stdout}\n${addHelp.stderr}`.includes("--reason")
+      addHelp && `${addHelp.stdout}\n${Redacted.value(addHelp.stderr)}`.includes("--reason")
         ? `t3-create-${yield* random.uuidV4()}`
         : undefined;
 
@@ -7374,7 +7400,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           env: { GIT_PROGRESS_DELAY: "0" },
           progress: {
             onStderrLine: (line) => {
-              const parsed = parseGitCheckoutProgressLine(line);
+              const parsed = parseGitCheckoutProgressLine(Redacted.value(line));
               return parsed ? onCheckoutProgress(parsed) : Effect.void;
             },
           },
@@ -7676,7 +7702,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ...(onSubmoduleLine
               ? {
                   env: { LANGUAGE: "C" },
-                  progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine },
+                  progress: {
+                    onStdoutLine: onSubmoduleLine,
+                    // The caller shows only the submodule paths and transfer counts it parses here.
+                    onStderrLine: (line) => onSubmoduleLine(Redacted.value(line)),
+                  },
                   // Progress for many submodules can pass the output cap; truncate instead of failing.
                   appendTruncationMarker: true,
                   keepLineCallbacksAfterTruncation: true,
@@ -8234,7 +8264,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const result = yield* runRemote(fetchInput);
       if (result.exitCode === 0) return { fetchedFrom: remoteName, remoteNames: ordered };
       if (remoteLacksObject(result.stderr, input.commitSha)) continue;
-      const fetched = REMOTE_REFUSES_UNADVERTISED_OBJECT.test(result.stderr)
+      const fetched = REMOTE_REFUSES_UNADVERTISED_OBJECT.test(Redacted.value(result.stderr))
         ? yield* Effect.result(
             fetchObjectThroughAdvertisedRefs(input.cwd, remoteName, input.commitSha),
           )
@@ -8345,7 +8375,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const result = yield* runFetch(scopedArgs);
     if (result.exitCode === 0) return true;
     if (
-      result.stderr.split(/\r?\n/).includes(`fatal: couldn't find remote ref refs/heads/${branch}`)
+      Redacted.value(result.stderr)
+        .split(/\r?\n/)
+        .includes(`fatal: couldn't find remote ref refs/heads/${branch}`)
     ) {
       return false;
     }
@@ -8590,7 +8622,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         detail: remoteFailureDetail(result.stderr) ?? gitFailureDetail(reason),
         ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
         stdoutLength: result.stdout.length,
-        stderrLength: result.stderr.length,
+        stderrLength: gitStderrLength(result.stderr),
       });
     });
 
@@ -8616,7 +8648,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // mapping is a glob because an exact source fails every later fetch once the branch is deleted.
       if (
         /^fatal: cannot set up tracking information; starting point '.+' is not a branch$/m.test(
-          result.stderr,
+          Redacted.value(result.stderr),
         )
       ) {
         yield* executeGitWithStableDiagnostics(
@@ -8715,7 +8747,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return;
     }
     yield* Effect.logWarning(
-      `GitVcsDriver.removeWorktree: git worktree remove exited with code ${result.exitCode} for ${input.path} (stderr length ${result.stderr.length}).`,
+      `GitVcsDriver.removeWorktree: git worktree remove exited with code ${result.exitCode} for ${input.path} (stderr length ${gitStderrLength(result.stderr)}).`,
     );
     return yield* new GitCommandError({
       ...gitCommandContext({
@@ -9048,7 +9080,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           detail: checkoutFailureDetail(checkoutResult.stderr),
           ...(checkoutResult.exitCode === null ? {} : { exitCode: checkoutResult.exitCode }),
           stdoutLength: checkoutResult.stdout.length,
-          stderrLength: checkoutResult.stderr.length,
+          stderrLength: gitStderrLength(checkoutResult.stderr),
         });
       }
 

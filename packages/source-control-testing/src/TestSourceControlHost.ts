@@ -6,6 +6,7 @@ import {
   type ServerSettingsPatch,
 } from "@t3tools/contracts/settings";
 import { VcsProcessExitError, VcsProcessSpawnError } from "@t3tools/contracts/vcs";
+import { gitStderr } from "@t3tools/shared/git";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as Context from "effect/Context";
@@ -187,6 +188,7 @@ export const layerWithRealGit = (
         git: {
           execute: (input) =>
             run({ ...input, command: "git" }).pipe(
+              Effect.map((output) => ({ ...output, stderr: gitStderr(output.stderr) })),
               Effect.mapError(
                 (cause) =>
                   new GitCommandError({

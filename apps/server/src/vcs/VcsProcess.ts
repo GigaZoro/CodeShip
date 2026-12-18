@@ -3,6 +3,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
+import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcessSpawner } from "effect/process";
@@ -19,6 +20,7 @@ import {
   VcsProcessStdinWriteError,
   VcsProcessTimeoutError,
 } from "@t3tools/contracts/vcs";
+import type { GitStderr } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 
@@ -225,8 +227,8 @@ const NON_REPOSITORY_STDERR_PHRASES = [
   "does not point to a valid repository",
 ] as const;
 
-export function isNonRepositoryGitStderr(stderr: string): boolean {
-  const normalized = stderr.toLowerCase();
+export function isNonRepositoryGitStderr(stderr: string | GitStderr): boolean {
+  const normalized = (Redacted.isRedacted(stderr) ? Redacted.value(stderr) : stderr).toLowerCase();
   return (
     NON_REPOSITORY_STDERR_PHRASES.some((phrase) => normalized.includes(phrase)) ||
     // `git -C <dir>` on a folder that is gone, such as a removed worktree a turn still names.

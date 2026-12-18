@@ -1,4 +1,5 @@
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import { gitStderr } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -180,9 +181,12 @@ function harness(input: {
     execute: (args) =>
       Effect.sync(() => {
         git.push(["execute", args.args]);
-        return processOutput(
-          args.args[0] === "config" ? (input.originUrls ?? "git@github.com:acme/web.git\n") : "",
-        );
+        return {
+          ...processOutput(
+            args.args[0] === "config" ? (input.originUrls ?? "git@github.com:acme/web.git\n") : "",
+          ),
+          stderr: gitStderr(""),
+        };
       }),
     resolvePrimaryRemoteName: () => Effect.succeed("origin"),
     readConfigValue: () => Effect.succeed("git@github.com:acme/web.git"),

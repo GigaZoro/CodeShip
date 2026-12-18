@@ -1,4 +1,5 @@
 import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { gitStderr } from "@t3tools/shared/git";
 import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import { GitCommandError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -2627,7 +2628,7 @@ it.effect("an agent's clone is not cut off while git is still transferring", () 
               Effect.as({
                 exitCode: ChildProcessSpawner.ExitCode(0),
                 stdout: "",
-                stderr: "",
+                stderr: gitStderr(""),
                 stdoutTruncated: false,
                 stderrTruncated: false,
               }),

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - these fixtures observe native filesystem paths or Node child process behavior directly.
 import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
+import { gitStderr } from "@t3tools/shared/git";
 import { GitCommandError } from "@t3tools/contracts/git";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
@@ -949,7 +950,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         assert.deepInclude(error, { reason: "disk_full", exitCode: 128 });
         assert.match(error.message, /the worktree volume.*out of space/i);
         assert.equal(
-          gitErrorLines(`error: unable to write file private-name: ${reason}`),
+          gitErrorLines(gitStderr(`error: unable to write file private-name: ${reason}`)),
           "error: No space left on device",
         );
         assert.notInclude(error.message, "message withheld");
@@ -1284,15 +1285,18 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         gitFailureFacts({
           exitCode: 1,
           stdout: "",
-          stderr: "remote: error: No space left on device\nfatal: invalid reference: 'ENOSPC'",
+          stderr: gitStderr(
+            "remote: error: No space left on device\nfatal: invalid reference: 'ENOSPC'",
+          ),
         }).reason,
         "ref_not_found",
       );
-      const stderr = [
+      const stderrText = [
         `fatal: empty ident name (for <${email}>) not allowed`,
         "fatal: unable to access 'https://user:token@example.com/repo.git?key=secret': Could not resolve host: example.com",
         `fatal: odd failure for ${email}`,
       ].join("\n");
+      const stderr = gitStderr(stderrText);
       const facts = gitFailureFacts({ exitCode: 2, stdout: "", stderr }, { quoteGitLines: true });
 
       assert.equal(
@@ -1312,13 +1316,13 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           assert.notInclude(text, value);
         }
       }
-      assert.equal(facts.stderrLength, stderr.length);
+      assert.equal(facts.stderrLength, stderrText.length);
       // Arguments can carry a secret that Git echoes, so the default keeps the exit code only.
       assert.equal(
         gitFailureFacts({ exitCode: 2, stdout: "", stderr }).diagnostics,
         "Exit code 2.",
       );
-      assert.deepEqual(gitFailureFacts({ exitCode: null, stdout: "", stderr: "" }), {
+      assert.deepEqual(gitFailureFacts({ exitCode: null, stdout: "", stderr: gitStderr("") }), {
         stdoutLength: 0,
         stderrLength: 0,
       });
@@ -1359,7 +1363,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     ["error: failed to delete '/w/secret': Permission denied", "error: failed to delete '…': …"],
   ] as const)("keeps why Git refused to remove a worktree: %s", ([stderr, shape]) =>
     Effect.sync(() => {
-      assert.equal(gitErrorLines(stderr), shape);
+      assert.equal(gitErrorLines(gitStderr(stderr)), shape);
     }),
   );
 
