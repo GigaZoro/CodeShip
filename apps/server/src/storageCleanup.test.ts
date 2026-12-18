@@ -42,6 +42,7 @@ import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -61,9 +62,11 @@ import { compactLegacyIdsInJson } from "@t3tools/provider-core/server/compactId"
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ownProcessGroup } from "@t3tools/shared/processGroup";
 import { processPipe } from "@t3tools/shared/testing/leftoverChild";
+import { WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
 import { countSpans } from "./observability/spanCounts.testkit.ts";
+import { layerLiftedProcessDeadlines } from "./testUtils/liftedProcessDeadlines.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
 import { BackupLinks, verifyCopies } from "./workspace/worktreeBackup.ts";
@@ -903,7 +906,9 @@ const sqliteWithOwnershipLayer = worktreeOwnershipStoreLayer.pipe(
 );
 const cleanupTestLayer = Layer.mergeAll(GitVcsDriver.layer, sqliteWithOwnershipLayer).pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "storage-cleanup-" })),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(
+    Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerLiftedProcessDeadlines),
+  ),
 );
 const annexWorktree = Effect.fnUntraced(function* (
   fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
@@ -2543,6 +2548,13 @@ it.live("preserves a Windows checkout switched during the final removal status",
       });
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   ),
+);
+
+it.effect("the cleanup test layer lifts Git's default deadline and the job host start limit", () =>
+  Effect.gen(function* () {
+    expect(Duration.isFinite(yield* GitVcsDriver.DefaultCommandTimeout)).toBe(false);
+    expect(Duration.isFinite(yield* WindowsJobStartTimeout)).toBe(false);
+  }).pipe(Effect.provide(cleanupTestLayer)),
 );
 
 it.live("gives the worktree admin dir lookup the same bound as the other cleanup git calls", () =>

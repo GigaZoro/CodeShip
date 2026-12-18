@@ -3,6 +3,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import type * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
@@ -26,8 +28,18 @@ const owned = new WeakSet<Spawner>();
 /** Awake time a job host has to create its job and report the suspended child. */
 export const WINDOWS_JOB_START_TIMEOUT_SECONDS = 30;
 
-/** Why a launch failed whose job host did not report its child within that time. */
-export const WINDOWS_JOB_START_TIMEOUT_MESSAGE = `The Windows job host did not start the command within ${WINDOWS_JOB_START_TIMEOUT_SECONDS} s of awake time and was stopped.`;
+/**
+ * The job host start limit, read at each launch. Live tests lift it to `Duration.infinity`: Windows
+ * servicing can hold every process start for more than 30 s, and that must not change their answer.
+ */
+export const WindowsJobStartTimeout = Context.Reference<Duration.Duration>(
+  "@t3tools/shared/WindowsJobStartTimeout",
+  { defaultValue: () => Duration.seconds(WINDOWS_JOB_START_TIMEOUT_SECONDS) },
+);
+
+/** Why a launch failed whose job host did not report its child within `limit`. */
+export const windowsJobStartTimeoutMessage = (limit: Duration.Duration) =>
+  `The Windows job host did not start the command within ${Duration.toSeconds(limit)} s of awake time and was stopped.`;
 
 /** Native spawners retain the same ownership protocol without another enclosing job. */
 export const markWindowsJobSpawner = (spawner: Spawner): Spawner => {
@@ -173,17 +185,18 @@ export const owningWindowsJobs = (spawner: Spawner, platform: NodeJS.Platform): 
           Effect.ensuring(failPending(failed("The Windows ownership channel closed."))),
           Effect.forkScoped,
         );
+        const startLimit = yield* WindowsJobStartTimeout;
         // Ending the host closes its job, whose kill-on-close limit ends a child it already made.
         const identity = yield* Deferred.await(started).pipe(
           timeoutAwakeOrElse({
-            duration: `${WINDOWS_JOB_START_TIMEOUT_SECONDS} seconds`,
+            duration: startLimit,
             orElse: () =>
               child
                 .kill()
                 .pipe(
                   Effect.ignore({ log: "Error" }),
                   Effect.andThen(
-                    Effect.fail(failed(WINDOWS_JOB_START_TIMEOUT_MESSAGE, "TimedOut")),
+                    Effect.fail(failed(windowsJobStartTimeoutMessage(startLimit), "TimedOut")),
                   ),
                 ),
           }),

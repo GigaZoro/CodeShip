@@ -13,10 +13,14 @@ import {
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { leaderLeavingChild, processPipe } from "@t3tools/shared/testing/leftoverChild";
 import { windowsFrameworkCompiler, WindowsJobHost } from "@t3tools/shared/windowsJob";
-import { WINDOWS_JOB_START_TIMEOUT_SECONDS } from "@t3tools/shared/windowsJobSpawner";
+import {
+  WINDOWS_JOB_START_TIMEOUT_SECONDS,
+  WindowsJobStartTimeout,
+} from "@t3tools/shared/windowsJobSpawner";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -139,32 +143,53 @@ describe("WorkerProcessSpawner", () => {
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, layer))),
   );
 
+  const stalledHostLaunch = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stalled-host-" });
+    const host = yield* processPipe;
+    // Node runs this for the host's "owned" mode: it keeps its ownership channel open and never
+    // reports the suspended child, as a host stalled before its start reply would.
+    yield* fs.writeFileString(
+      path.join(directory, "owned.js"),
+      `const s=require('node:net').connect(${JSON.stringify(host.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit()); setInterval(()=>{},1e9);`,
+    );
+    const launch = yield* ChildProcess.make("provider.exe", [], {
+      ...quiet,
+      cwd: directory,
+    }).pipe(
+      Effect.provideService(WindowsJobHost, Effect.succeed(process.execPath)),
+      Effect.scoped,
+      Effect.flip,
+      Effect.forkChild,
+    );
+    yield* host.started;
+    // The worker reported the host's start before this sync's reply, so its deadline runs.
+    yield* WorkerProcessSpawner.__testing.settle;
+    return { launch, host };
+  });
+
+  it.effect.runIf(isWindowsHost)(
+    "keeps waiting for a job host past its start limit once a live test lifts it",
+    () =>
+      Effect.gen(function* () {
+        const { launch, host } = yield* stalledHostLaunch;
+        yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS * 4} seconds`);
+        assert.isUndefined(launch.pollUnsafe());
+        yield* Fiber.interrupt(launch);
+        yield* host.ended;
+      }).pipe(
+        Effect.provideService(WindowsJobStartTimeout, Duration.infinity),
+        Effect.scoped,
+        Effect.provide(Layer.merge(NodeServices.layer, layer)),
+      ),
+  );
+
   it.effect.runIf(isWindowsHost)(
     "stops a job host that never reports its child and fails the launch",
     () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stalled-host-" });
-        const host = yield* processPipe;
-        // Node runs this for the host's "owned" mode: it keeps its ownership channel open and never
-        // reports the suspended child, as a host stalled before its start reply would.
-        yield* fs.writeFileString(
-          path.join(directory, "owned.js"),
-          `const s=require('node:net').connect(${JSON.stringify(host.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit()); setInterval(()=>{},1e9);`,
-        );
-        const launch = yield* ChildProcess.make("provider.exe", [], {
-          ...quiet,
-          cwd: directory,
-        }).pipe(
-          Effect.provideService(WindowsJobHost, Effect.succeed(process.execPath)),
-          Effect.scoped,
-          Effect.flip,
-          Effect.forkChild,
-        );
-        yield* host.started;
-        // The worker reported the host's start before this sync's reply, so its deadline runs.
-        yield* WorkerProcessSpawner.__testing.settle;
+        const { launch, host } = yield* stalledHostLaunch;
         yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS - 1} seconds`);
         assert.isUndefined(launch.pollUnsafe());
         yield* TestClock.adjust("1 second");
