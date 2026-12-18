@@ -20,6 +20,7 @@ import {
   initialUsageViewState,
   retainedUsageLabel,
   settleUsageView,
+  usageFiguresProgress,
   usageNotices,
   type UsageFigures,
   type UsageViewState,
@@ -1080,6 +1081,59 @@ describe("usageNotices", () => {
       ["Desk", "cursor"],
       ["Laptop", "cursor"],
     ]);
+  });
+});
+
+describe("usageFiguresProgress", () => {
+  const week = daily(7, "2026-09-05");
+  const atTick: Step = { window: tick, environments: [answered("Desk", 100)] };
+  const progressOver = (state: UsageViewState, step: Step, refreshing = false) =>
+    usageFiguresProgress(figures(state), {
+      requestedWindow: step.window,
+      progressLabel: usageProgress(step.environments, { providerLabel: (provider) => provider })
+        .label,
+      refreshing,
+    });
+
+  it("says Updating over previous usage while the new period still loads", () => {
+    const loading: Step = { window: week, environments: [pending("Desk")] };
+    const state = run([atTick, loading]);
+    expect(figures(state).kept).toBe(true);
+    expect(progressOver(state, loading)).toEqual({ updating: true, label: "Updating…" });
+  });
+
+  it("says Updating over previous usage when no environment names its own progress", () => {
+    expect(
+      usageFiguresProgress(
+        { kept: true, settled: false, window: tick },
+        { requestedWindow: week, progressLabel: null, refreshing: false },
+      ),
+    ).toEqual({ updating: true, label: "Updating…" });
+  });
+
+  it.each([
+    ["failed", failed("Desk")],
+    ["is disconnected", status("Desk", { isConnected: false, summary: null })],
+  ])(
+    "leaves previous usage unlabelled and not busy once the new period %s everywhere",
+    (_case, desk) => {
+      const answeredStep: Step = { window: week, environments: [desk] };
+      const state = run([atTick, answeredStep]);
+      expect({ kept: figures(state).kept, settled: figures(state).settled }).toEqual({
+        kept: true,
+        settled: true,
+      });
+      expect(progressOver(state, answeredStep)).toEqual({ updating: false, label: null });
+    },
+  );
+
+  it("labels a rolling refresh only when the person asked for it", () => {
+    const behind = { kept: false, settled: true, window: tick };
+    const rolling = { requestedWindow: next, progressLabel: "Updating…" };
+    expect([
+      usageFiguresProgress(behind, { ...rolling, refreshing: false }).label,
+      usageFiguresProgress(behind, { ...rolling, refreshing: true }).label,
+    ]).toEqual([null, "Updating…"]);
   });
 });
 

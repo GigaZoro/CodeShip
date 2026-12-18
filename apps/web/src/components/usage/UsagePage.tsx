@@ -25,13 +25,13 @@ import {
   usageEnvironmentProgress,
   mergeAnsweredUsage,
   refreshingUsageProviders,
-  usageWindowKey,
   usageSelectionKey,
   usageProgress,
 } from "@t3tools/client-runtime/state/usage-progress";
 import {
   formatUsageSourceNotices,
   retainedUsageLabel,
+  usageFiguresProgress,
   usageNotices,
   type UsageFigures,
   type UsageProviderRow,
@@ -261,18 +261,12 @@ export function UsagePage() {
   });
   const shown = usage.view.kind === "figures" ? usage.view : null;
   const showingKept = shown?.kept === true;
-  // A kept view also stays after every environment has answered, when the new period failed.
-  const updatingKept = showingKept && shown?.settled !== true;
   const merged = shown?.merged ?? EMPTY_USAGE;
   const shownEnvironments: readonly Pick<UsageViewEnvironment, "environmentId" | "label">[] =
     shown?.environments ?? selectedEnvironments;
   const shownWindow = shown?.window ?? window;
   const shownHourly = shownWindow.resolution === "hour";
   const refreshingUsage = isRefreshing && !showingLimits;
-  const rollingRefresh =
-    shown?.settled === true &&
-    !showingKept &&
-    usageWindowKey(shownWindow) !== usageWindowKey(requestedWindow);
   const progress = usageProgress(selectedEnvironments, {
     refreshingEnvironmentIds,
     providerLabel,
@@ -732,12 +726,11 @@ export function UsagePage() {
                   days={days}
                   hours={hours}
                   showingKept={showingKept}
-                  updating={updatingKept}
-                  progressLabel={
-                    rollingRefresh && !refreshingUsage
-                      ? null
-                      : (progress.label ?? (updatingKept ? t("Updating…") : null))
-                  }
+                  progress={usageFiguresProgress(shown, {
+                    requestedWindow,
+                    progressLabel: progress.label,
+                    refreshing: refreshingUsage,
+                  })}
                   metric={metric === "tokens" ? "tokens" : "cost"}
                   sourceMessages={formatUsageSourceNotices(sourceMessages, providerLabel)}
                   activeProviders={activeProviders}
@@ -805,8 +798,7 @@ function UsageOverview({
   days,
   hours,
   showingKept,
-  updating,
-  progressLabel,
+  progress,
   chartType,
   chartControls,
   metric,
@@ -827,8 +819,7 @@ function UsageOverview({
   readonly days: readonly string[];
   readonly hours: readonly string[];
   readonly showingKept: boolean;
-  readonly updating: boolean;
-  readonly progressLabel: string | null;
+  readonly progress: ReturnType<typeof usageFiguresProgress>;
   readonly metric: "tokens" | "cost";
   readonly sourceMessages: ReturnType<typeof formatUsageSourceNotices>;
   readonly activeProviders: readonly UsageProviderKind[];
@@ -856,7 +847,7 @@ function UsageOverview({
   const rankedProviders = rankProvidersByMetric(activeProviders, merged.providers, metric);
 
   return (
-    <div aria-busy={updating} className="flex flex-col gap-6">
+    <div aria-busy={progress.updating} className="flex flex-col gap-6">
       {sourceMessages.map(({ key, text }) => (
         <p key={key} role="status" className="mb-4 text-sm text-muted-foreground">
           {text}
@@ -898,7 +889,7 @@ function UsageOverview({
                   </PopoverPopup>
                 </Popover>
               )}
-              <span className="min-w-0 truncate">{progressLabel}</span>
+              <span className="min-w-0 truncate">{progress.label}</span>
             </p>
           </div>
 

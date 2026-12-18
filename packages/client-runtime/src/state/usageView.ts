@@ -550,6 +550,34 @@ export function retainedUsageLabel(view: UsageFigures, hour12?: boolean): string
   });
 }
 
+/**
+ * What the figures on screen say about work still running. Previous usage that stays after every
+ * selected environment answered is final, so it is neither busy nor "Updating…".
+ */
+export function usageFiguresProgress(
+  view: Pick<UsageFigures, "kept" | "settled" | "window">,
+  {
+    requestedWindow,
+    progressLabel,
+    refreshing,
+  }: {
+    readonly requestedWindow: UsageSummaryInput;
+    /** `usageProgress(...).label` for the selected environments. */
+    readonly progressLabel: string | null;
+    /** The person asked for this refresh, so even a rolling one shows its label. */
+    readonly refreshing: boolean;
+  },
+) {
+  const updating = view.kept && !view.settled;
+  const rollingRefresh =
+    view.settled && !view.kept && usageWindowKey(view.window) !== usageWindowKey(requestedWindow);
+  return {
+    updating,
+    label:
+      rollingRefresh && !refreshing ? null : (progressLabel ?? (updating ? t("Updating…") : null)),
+  };
+}
+
 export function usageEnvironmentError(environment: EnvironmentUsageStatus): string | null {
   return (
     environment.error ?? (environment.isConnected ? null : t("This environment is not connected."))

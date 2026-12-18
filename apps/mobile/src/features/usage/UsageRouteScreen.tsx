@@ -4,11 +4,11 @@ import { useAppForeground } from "../../lib/appState";
 import {
   mergeAnsweredUsage,
   refreshingUsageProviders,
-  usageWindowKey,
 } from "@t3tools/client-runtime/state/usage-progress";
 import {
   formatUsageSourceNotices,
   retainedUsageLabel,
+  usageFiguresProgress,
   usageNotices,
   type UsageProviderRow,
   type UsageViewEnvironment,
@@ -185,10 +185,6 @@ function UsageScreen(props: {
     refreshingEnvironmentIds,
     providerLabel,
   });
-  const rollingRefresh =
-    shown?.settled === true &&
-    !showingKept &&
-    usageWindowKey(shownWindow) !== usageWindowKey(requestedWindow);
   const refreshWindow = () => {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
@@ -415,11 +411,11 @@ function UsageScreen(props: {
                       <UsageUpdating
                         dimmed={showingKept}
                         announce={progress.announcement !== null}
-                        label={
-                          rollingRefresh && !refreshingUsage
-                            ? null
-                            : (progress.label ?? (showingKept ? t("Updating…") : null))
-                        }
+                        progress={usageFiguresProgress(shown, {
+                          requestedWindow,
+                          progressLabel: progress.label,
+                          refreshing: refreshingUsage,
+                        })}
                       >
                         {wide ? (
                           <View className="flex-row gap-6">
@@ -482,20 +478,20 @@ function UsageFigure({ className, ...props }: ComponentProps<typeof Text>) {
 function UsageUpdating({
   dimmed,
   announce,
-  label,
+  progress,
   children,
 }: {
   readonly dimmed: boolean;
   readonly announce: boolean;
-  readonly label: string | null;
+  readonly progress: ReturnType<typeof usageFiguresProgress>;
   readonly children: ReactNode;
 }) {
   return (
     <View>
-      <View className="gap-6" accessibilityState={{ busy: dimmed }}>
+      <View className="gap-6" accessibilityState={{ busy: progress.updating }}>
         <RetainedFigures.Provider value={dimmed}>{children}</RetainedFigures.Provider>
       </View>
-      {label !== null ? (
+      {progress.label !== null ? (
         <Animated.View
           entering={FadeIn.delay(150).duration(150).reduceMotion(ReduceMotion.System)}
           accessibilityLiveRegion={announce ? "polite" : "none"}
@@ -504,7 +500,7 @@ function UsageUpdating({
         >
           <AppActivityIndicator size="small" colorClassName="accent-adaptive-sky-600-400" />
           <Text className="shrink text-sm text-adaptive-sky-600-400" numberOfLines={1}>
-            {label}
+            {progress.label}
           </Text>
         </Animated.View>
       ) : null}

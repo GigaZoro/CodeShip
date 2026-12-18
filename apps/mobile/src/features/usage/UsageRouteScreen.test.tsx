@@ -55,7 +55,13 @@ vi.mock("react-native", () => ({
       Pull to refresh
     </button>
   ),
-  View: Contents,
+  View: ({
+    accessibilityState,
+    children,
+  }: {
+    accessibilityState?: { busy?: boolean };
+    children?: ReactNode;
+  }) => <div aria-busy={accessibilityState?.busy}>{children}</div>,
 }));
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
 vi.mock("react-native-reanimated", () => {
@@ -484,6 +490,29 @@ it("labels kept mobile figures with their exact window after the next scan fails
   await screen.render();
   expect(screen.container.textContent).toContain(label);
   expect(screen.container.textContent).toContain("Read failed");
+});
+
+it("stops saying Updating on mobile once previous usage stays after every environment answered", async () => {
+  await using screen = setup();
+  const month = makeWindow(30, new Date("2026-11-21T18:56:00Z"));
+  const week = makeWindow(7, new Date("2026-11-21T18:56:00Z"));
+  const desk = { ...liveEnvironment("desk", "Desk"), summary: { ...observedSummary(), ...month } };
+  state.requestedWindow = month;
+  state.live = [desk];
+  await screen.render();
+
+  state.requestedWindow = week;
+  state.live = [{ ...desk, summary: null, isPending: true }];
+  await screen.render();
+  expect(screen.container.textContent).toContain("Showing previous usage for Desk");
+  expect(screen.container.textContent).toContain("Updating…");
+  expect(screen.container.querySelector('[aria-busy="true"]')).not.toBeNull();
+
+  state.live = [{ ...desk, summary: null, error: "Read failed" }];
+  await screen.render();
+  expect(screen.container.textContent).toContain("Showing previous usage for Desk");
+  expect(screen.container.textContent).not.toContain("Updating…");
+  expect(screen.container.querySelector('[aria-busy="true"]')).toBeNull();
 });
 
 function observedSummary(contractVersion: number = USAGE_CONTRACT_VERSION) {
