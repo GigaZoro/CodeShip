@@ -305,6 +305,10 @@ The sync releases the lease when it lands or holds, and one it stops renewing bl
 A call to origin that runs past its limit, and the checks of a lost turn, end with every process they started:
 on macOS and Linux each runs in a process group of its own, which also ends when the lander dies, and on Windows the shared tree walk ends it.
 The queue drops entries that stop refreshing, and a waiting lander gives up only once neither the queue nor the lease has moved for longer than a whole turn awake, so a night asleep does not end its wait.
+On macOS and Linux a lander also gives up within seconds, as `orphaned`, once the process that started it has ended, since nobody reads its result and the landers behind it wait for it.
+It does so whether it waits for a check slot, runs its checks before the wait or waits in the queue; a lander that holds the turn goes on to its push.
+When a landing that rebased loses its starter, its first process ends, and the relaunched landing, an orphan in turn, gives up the same way.
+Windows does not show that a parent ended, so a lander there keeps its place.
 Origin is public, so a lease and a queue entry name their machine by the first 12 hex digits of the SHA-256 of its host name;
 `node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:os").hostname()).digest("hex").slice(0,12))'` prints this machine's.
 `.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, or one for a tree no pass covers (the hook cannot tell whether a push is atomic,

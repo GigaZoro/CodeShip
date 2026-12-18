@@ -8,7 +8,8 @@ function reportRequiredOutcome(
   send = spawnSync,
   { outcome, insideLanding = false } = {},
 ) {
-  if (exitCode === 0 || outcome === "rebased" || insideLanding) return;
+  // A rebased landing reports from its relaunch; an orphaned one was given up by a starter that no longer reads it.
+  if (exitCode === 0 || outcome === "rebased" || outcome === "orphaned" || insideLanding) return;
   const command = stage === "landing" && process.env.T3CODE_COMMAND_ATTEMPT;
   const tracked = command && /^[0-9a-f]{64}$/.test(command);
   if (outcome === "conflict" && !tracked) return;

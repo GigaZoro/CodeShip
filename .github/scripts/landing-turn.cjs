@@ -115,6 +115,9 @@ const LEASE_RENEW_MS = LEASE_TTL_MS / 3;
 // What a landing keeps back from its turn for the checks that are not the test step, and for the push.
 const LEASE_RESERVE_MS = 20 * 60 * 1000;
 const POLL_MS = 5000;
+// How often a landing that runs its checks, or follows its relaunch, asks whether the process that started it ended: a
+// landing nobody waits for still holds a check slot and keeps the landers queued behind it waiting.
+const STARTER_POLL_MS = 5000;
 // A wait polls origin thousands of times, and one poll can meet a passing DNS or credential failure. Failures that go
 // on this long while the machine is awake end the wait, so a remote that cannot be reached is not tried for hours.
 const FAILING_MS = 10 * 60 * 1000;
@@ -962,6 +965,15 @@ async function acquireAsync({ sleep = defaultWaitSlot, ...options }) {
 function repeatEvery(ms, tick) {
   const timer = setInterval(tick, ms);
   return () => clearInterval(timer);
+}
+
+/**
+ * Returns whether the process that started this one has ended since. macOS and Linux give an orphan another parent;
+ * Windows keeps the parent id it started with, so there it never reports an end.
+ */
+function watchStarter(parentPid = () => process.ppid) {
+  const starter = parentPid();
+  return () => parentPid() !== starter;
 }
 
 /** When the turn whose lease data is `data` ends; a take recovered after its answer was lost started before its turn. */
@@ -3911,11 +3923,21 @@ async function runLanding(
     onSpeculativeSettled = () => {},
     conflictWatchMs = SLOT_WAIT_REBASE_MS,
     onConflictLook = () => {},
+    orphaned = () => false,
+    starterPollMs = STARTER_POLL_MS,
     ...rest
   },
   record,
 ) {
   const mainCall = { timeoutMs: mainCallMs, awakeClock, after };
+  // Asked only before the turn: a landing that holds it goes on to its push, which its lease keeps safe.
+  const endedStarter = () => {
+    if (!orphaned()) return null;
+    report(
+      "landing: the process that started this landing ended, so it gives up before main's turn and lands nothing",
+    );
+    return { status: "orphaned" };
+  };
   // Read first, so the checks below, these on the working tree included, are for this commit.
   let tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
   const { stdout: topic } = git(cwd, ["branch", "--show-current"], { allowFailure: true });
@@ -4069,11 +4091,15 @@ async function runLanding(
         onWaitStart: () => {
           endSlotWait = record.begin("localSlotWait");
         },
-        onWaitPoll: rebaseWhileWaiting,
+        onWaitPoll: async () => {
+          const ended = endedStarter();
+          if (ended) throw new WaitAbortedError(ended);
+          await rebaseWhileWaiting();
+        },
       });
       if (!endSlotWait) record.measure("localSlotWait", 0);
     } catch (error) {
-      if (error instanceof AlreadyLanded) return error.result;
+      if (error instanceof AlreadyLanded || error instanceof WaitAbortedError) return error.result;
       record.attribute(error, "localSlotWait");
       throw error;
     } finally {
@@ -4147,6 +4173,11 @@ async function runLanding(
       });
       const preWinController = preWinPlan.run ? new AbortController() : null;
       const localController = new AbortController();
+      const stopWatchingStarter = repeatEvery(starterPollMs, () => {
+        if (!orphaned()) return;
+        localController.abort();
+        preWinController?.abort();
+      });
       let preWinPromise = null;
       let preWinResult = preWinPlan.run ? null : preWinPlan.result;
       try {
@@ -4200,9 +4231,12 @@ async function runLanding(
           preWinPromise = null;
         }
       } finally {
+        stopWatchingStarter();
         if (preWinController) preWinController.abort();
         if (preWinPromise) await preWinPromise.catch(() => {});
       }
+      const endedDuringChecks = endedStarter();
+      if (endedDuringChecks) return endedDuringChecks;
       if (preWinResult?.observations) record.note({ windowsResults: preWinResult.observations });
       if (!windowsCheckPassed(preWinResult)) {
         reportWindowsCheckFailure(report, preWinResult);
@@ -4478,7 +4512,7 @@ async function runLanding(
           after,
           awakeClock,
           onWaitState,
-          checkAbort: () => checkHeadDrift() ?? conflictFound,
+          checkAbort: () => endedStarter() ?? checkHeadDrift() ?? conflictFound,
           ...rest,
         },
         async (turn, signal, pushMain, publishCandidate, progress) => {
@@ -5822,6 +5856,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "sync-lease",
   "format-failed",
   "release-notes-failed",
+  "orphaned",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -6999,9 +7034,11 @@ function parseLandArgs(command, rest) {
 
 /**
  * Runs the landing again from its rebased copy of this script, as a child that a stop of this process reaches too:
- * the stop would otherwise end only this process and leave the relaunched landing and its check running.
+ * the stop would otherwise end only this process and leave the relaunched landing and its check running. Once the
+ * process that started this one ended, this one ends too, and the relaunched landing, then an orphan itself, gives up
+ * before its turn or goes on to its push.
  */
-function relaunchLanding(cwd, args, env) {
+function relaunchLanding(cwd, args, env, { orphaned, starterPollMs }) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [__filename, ...args], { cwd, stdio: "inherit", env });
     let forwardedSignal;
@@ -7009,7 +7046,14 @@ function relaunchLanding(cwd, args, env) {
       forwardedSignal ??= stopSignal;
       child.kill(stopSignal);
     };
+    const stopFollowing = repeatEvery(starterPollMs, () => {
+      if (!orphaned()) return;
+      stopForwarding();
+      child.unref();
+      resolve({ orphaned: true });
+    });
     const stopForwarding = () => {
+      stopFollowing();
       for (const stopSignal of STOP_SIGNALS) process.removeListener(stopSignal, forward);
     };
     for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, forward);
@@ -7044,6 +7088,8 @@ async function main(
     probeRetryMs,
     statfs,
     terminalOutcome,
+    orphaned = watchStarter(),
+    starterPollMs = STARTER_POLL_MS,
   } = {},
 ) {
   const [command, ...rest] = argv;
@@ -7113,8 +7159,9 @@ async function main(
     delete process.env[RECORD_ENV];
     let carry;
     let checkFailure = {};
-    // A landed worktree is retired, and a relaunch stopped by a signal is being cancelled; any other stays for the
-    // next fix to be formatted and committed in, a landing that threw included.
+    // A landed worktree is retired, a relaunch stopped by a signal is being cancelled, and one this process left when its
+    // starter ended still runs there; any other stays for the next fix to be formatted and committed in, a landing that
+    // threw included.
     let staysForWork = true;
     try {
       const result = await land({
@@ -7123,6 +7170,8 @@ async function main(
         ...limits,
         rebased,
         carried,
+        orphaned,
+        starterPollMs,
         onRebased: (state) => (carry = state),
         onCheckFailed: (failure) => (checkFailure = failure),
         finalize:
@@ -7164,7 +7213,13 @@ async function main(
             ...(finalizeCommand ? ["--finalize", finalizeCommand] : []),
           ],
           { ...process.env, [RECORD_ENV]: carry },
+          { orphaned, starterPollMs },
         );
+        if (relaunch.orphaned) {
+          terminalOutcome?.("orphaned");
+          staysForWork = false;
+          return 1;
+        }
         if (relaunch.status !== null && relaunch.status !== undefined) terminalOutcome?.("rebased");
         if (relaunch.status === 0 || relaunch.signal) staysForWork = false;
         return relaunch.status ?? 1;
@@ -7310,6 +7365,7 @@ module.exports = {
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
     dropTransientRef,
+    watchStarter,
     fetchMain,
     rebaseOnto,
     refreshRebasedDependencies,
