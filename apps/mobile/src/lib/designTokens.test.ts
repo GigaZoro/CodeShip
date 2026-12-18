@@ -1,6 +1,6 @@
 import * as NodeFS from "node:fs";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const platform = vi.hoisted(() => ({ OS: "ios" as "ios" | "android" }));
 
