@@ -22,6 +22,7 @@ const delegateSubagentSql = (row: string) => `CASE WHEN ${row}.origin='app_owned
   END IS NOT TRUE`;
 // subagent_id is the projection's primary key. Each failure settles the row anew, so a restart's failure stays
 // distinct, while started_at can be NULL for a queued workflow member and can still change after the failure.
+// A failed row gets its key, and its receipt, once it has a failure time.
 export const subagentAttemptSql = (row: string) =>
   `'subagent:'||json_array(${row}.subagent_id,${row}.completed_at)`;
 // Matches the turn item i that stands for a delegate row.
@@ -123,35 +124,35 @@ export const turnCaptureTriggers = ["INSERT", "UPDATE OF status,payload_json"].m
 
 // Some delegates never have a turn item: a Claude workflow's members exist only as subagent rows.
 // A delegate with a turn item keeps the turn's receipt, which carries the failure's class and code.
-// Its row usually fails before the item does, so the item stands for the failure until it ends
-// without failing, unless it already recorded a receipt.
-const settledStatuses = "('completed','cancelled','interrupted')";
+// Its row usually fails before the item does, so an unfinished item stands for the failure, and so
+// does a finished one that recorded its receipt. A failed item without one gave way to the row's.
+const endedWithoutFailing = "('completed','cancelled','interrupted')";
 export function captureSubagents(source: string, row: string, range: string, live: boolean) {
   return `INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence,facets,environment)
     SELECT ${subagentAttemptSql(row)},'codeship','subagent','turn_failed','subagent_failed',
-      coalesce(${row}.completed_at,${row}.updated_at),
+      ${row}.completed_at,
       json_object('threadId',${row}.thread_id,'subagentId',${row}.subagent_id,'runId',${row}.run_id),
       json_object('provider',${row}.provider,'accountAlias',${row}.provider_instance_id,
         'machineAlias',${live ? "ctx.machine_alias" : "NULL"}),${live ? liveEnvironment : "'{}'"}
     FROM ${source}
-    WHERE (${range}) AND ${row}.status='failed' AND ${delegateSubagentSql(row)}
-      AND NOT EXISTS(SELECT 1 FROM ${turnTable} i WHERE ${delegateTurnSql(row)} AND (i.status NOT IN ${settledStatuses}
+    WHERE (${range}) AND ${row}.status='failed' AND ${row}.completed_at IS NOT NULL AND ${delegateSubagentSql(row)}
+      AND NOT EXISTS(SELECT 1 FROM ${turnTable} i WHERE ${delegateTurnSql(row)} AND ((i.status<>'failed' AND i.status NOT IN ${endedWithoutFailing})
         OR EXISTS(SELECT 1 FROM failure_events e WHERE e.attempt_id=${turnAttemptSql})))
     ${live ? "" : `ORDER BY ${row}.completed_at,${row}.subagent_id`}
     ON CONFLICT(attempt_id) DO NOTHING`;
 }
 
 export const subagentCaptureTriggers = [
-  ...["INSERT", "UPDATE OF status"].map(
+  ...["INSERT", "UPDATE OF status,completed_at"].map(
     (operation, index) =>
       `CREATE TRIGGER failure_subagent_${index} AFTER ${operation} ON ${subagentTable}
-      WHEN NEW.status='failed'${index ? " AND OLD.status IS NOT 'failed'" : ""}
+      WHEN NEW.status='failed'${index ? " AND (OLD.status IS NOT 'failed' OR OLD.completed_at IS NULL)" : ""}
       BEGIN ${captureSubagents("failure_runtime ctx", "NEW", "1", true)}; END`,
   ),
   ...["INSERT", "UPDATE OF status"].map(
     (operation, index) =>
       `CREATE TRIGGER failure_subagent_item_${index} AFTER ${operation} ON ${turnTable}
-      WHEN NEW.type='subagent' AND NEW.status IN ${settledStatuses}
+      WHEN NEW.type='subagent' AND NEW.status IN ${endedWithoutFailing}
       BEGIN ${captureSubagents(
         `failure_runtime ctx JOIN ${subagentTable} s ON s.subagent_id=CASE WHEN json_valid(NEW.payload_json)
           THEN json_extract(NEW.payload_json,'$.subagentId') END AND s.thread_id=NEW.thread_id`,

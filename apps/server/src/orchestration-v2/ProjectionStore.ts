@@ -3853,9 +3853,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 origin = excluded.origin,
                 status = excluded.status,
                 started_at = excluded.started_at,
-                -- The failure ledger keys a subagent's receipt on the failure time, so a re-emit of the same failure keeps it.
+                -- The failure ledger keys a subagent's receipt on the failure time, so a provider's re-emit of the
+                -- same failure keeps it. App-owned tasks keep the payload's time, which their read evidence compares.
                 completed_at = CASE
-                  WHEN orchestration_v2_projection_subagents.status = 'failed'
+                  WHEN excluded.origin = 'provider_native'
+                    AND orchestration_v2_projection_subagents.status = 'failed'
                     AND excluded.status = 'failed'
                     AND orchestration_v2_projection_subagents.completed_at IS NOT NULL
                   THEN orchestration_v2_projection_subagents.completed_at

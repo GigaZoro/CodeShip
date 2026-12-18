@@ -576,56 +576,73 @@ it.effect("calls freezeTurnIdentities for each uncoded error on a reused turn it
   }).pipe(Effect.provide(layerTest)),
 );
 
+const sendSubagentFailureUpdate = (
+  origin: "provider_native" | "app_owned",
+  index: number,
+  status: "running" | "failed",
+  completedAt: string | null,
+  startedAt: string | null = "2026-12-02T09:50:00.000Z",
+) =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const id = NodeId.make(`node:frozen-failure:${origin}`);
+    const threadId = ThreadId.make("thread:frozen-failure");
+    yield* store.apply({
+      id: EventId.make(`event:frozen-failure:${origin}:${index}`),
+      type: "subagent.updated",
+      threadId,
+      nodeId: id,
+      driver,
+      providerInstanceId,
+      occurredAt: DateTime.makeUnsafe("2026-12-02T10:30:00.000Z"),
+      payload: {
+        id,
+        threadId,
+        runId: null,
+        parentNodeId: NodeId.make("node:frozen-failure:coordinator"),
+        origin,
+        createdBy: "agent",
+        driver,
+        providerInstanceId,
+        providerThreadId: null,
+        childThreadId: ThreadId.make(`thread:frozen-failure:${origin}:child`),
+        nativeTaskRef: null,
+        prompt: "Do the work",
+        title: "member",
+        model: null,
+        status,
+        result: null,
+        startedAt: startedAt === null ? null : DateTime.makeUnsafe(startedAt),
+        completedAt: completedAt === null ? null : DateTime.makeUnsafe(completedAt),
+        updatedAt: DateTime.makeUnsafe("2026-12-02T10:30:00.000Z"),
+      },
+    });
+    return id;
+  });
+const subagentCompletedAt = (id: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{
+      readonly completed_at: string;
+    }>`SELECT completed_at FROM orchestration_v2_projection_subagents WHERE subagent_id=${id}`;
+    return rows.map((row) => row.completed_at);
+  });
+
 it.effect(
   "keeps a failed subagent's failure time and receipt when the same failure is re-sent",
   () =>
     Effect.gen(function* () {
-      const store = yield* ProjectionStore.ProjectionStoreV2;
       const sql = yield* SqlClient.SqlClient;
-      const id = NodeId.make("node:frozen-failure:member");
-      const threadId = ThreadId.make("thread:frozen-failure");
       const send = (
         index: number,
         status: "running" | "failed",
         completedAt: string | null,
-        startedAt: string | null = "2026-12-02T09:50:00.000Z",
-      ) =>
-        store.apply({
-          id: EventId.make(`event:frozen-failure:${index}`),
-          type: "subagent.updated",
-          threadId,
-          nodeId: id,
-          driver,
-          providerInstanceId,
-          occurredAt: DateTime.makeUnsafe("2026-12-02T10:30:00.000Z"),
-          payload: {
-            id,
-            threadId,
-            runId: null,
-            parentNodeId: NodeId.make("node:frozen-failure:coordinator"),
-            origin: "provider_native",
-            createdBy: "agent",
-            driver,
-            providerInstanceId,
-            providerThreadId: null,
-            childThreadId: ThreadId.make("thread:frozen-failure:child"),
-            nativeTaskRef: null,
-            prompt: "Do the work",
-            title: "member",
-            model: null,
-            status,
-            result: null,
-            startedAt: startedAt === null ? null : DateTime.makeUnsafe(startedAt),
-            completedAt: completedAt === null ? null : DateTime.makeUnsafe(completedAt),
-            updatedAt: DateTime.makeUnsafe("2026-12-02T10:30:00.000Z"),
-          },
-        });
-      yield* send(0, "running", null);
+        startedAt?: string | null,
+      ) => sendSubagentFailureUpdate("provider_native", index, status, completedAt, startedAt);
+      const id = yield* send(0, "running", null);
       yield* send(1, "failed", "2026-12-02T10:00:00.000Z", null);
       yield* send(2, "failed", "2026-12-02T10:05:00.000Z");
-      const frozen = yield* sql<{
-        readonly completed_at: string;
-      }>`SELECT completed_at FROM orchestration_v2_projection_subagents WHERE subagent_id=${id}`;
+      const frozen = yield* subagentCompletedAt(id);
       yield* send(3, "running", null);
       yield* send(4, "failed", "2026-12-02T10:20:00.000Z");
       const receipts = yield* sql<{
@@ -634,7 +651,7 @@ it.effect(
 
       assert.deepEqual(
         {
-          frozen: frozen.map((row) => row.completed_at),
+          frozen,
           receipts: receipts.map((row) => row.attempt_id),
         },
         {
@@ -646,6 +663,20 @@ it.effect(
         },
       );
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("keeps an app-owned task's latest failure time, which its read evidence compares", () =>
+  Effect.gen(function* () {
+    yield* sendSubagentFailureUpdate("app_owned", 0, "failed", "2026-12-02T10:00:00.000Z");
+    const id = yield* sendSubagentFailureUpdate(
+      "app_owned",
+      1,
+      "failed",
+      "2026-12-02T10:05:00.000Z",
+    );
+
+    assert.deepEqual(yield* subagentCompletedAt(id), ["2026-12-02T10:05:00.000Z"]);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("routes full projection reads to readers and retains uncommitted writer state", () =>

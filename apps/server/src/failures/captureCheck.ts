@@ -192,15 +192,17 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
   // and unresolved delegates take the sample first so newer recorded ones cannot push them out.
   // A failed item that later ended otherwise keeps standing for the failure it recorded.
   for (const child of db
-    .prepare(`SELECT own,attempt FROM (SELECT ${subagentAttemptSql("a")} AS own,(
+    .prepare(`SELECT own,attempt FROM (SELECT own,recorded,completed_at,CASE WHEN NOT recorded THEN (
       SELECT ${turnAttemptSql} FROM orchestration_v2_projection_turn_items i
       WHERE ${delegateTurnSql("a")} ORDER BY i.status='failed' DESC,i.rowid DESC LIMIT 1
-    ) AS attempt,completed_at FROM orchestration_v2_projection_subagents a
+    ) END AS attempt FROM (SELECT thread_id,subagent_id,completed_at,${subagentAttemptSql("a")} AS own,
+      EXISTS(SELECT 1 FROM failure_events WHERE attempt_id=${subagentAttemptSql("a")} AND class<>'pipeline') AS recorded
+    FROM orchestration_v2_projection_subagents a
     WHERE status='failed' AND completed_at BETWEEN ? AND ?
       AND CASE WHEN origin='app_owned' AND child_thread_id IS NULL AND json_valid(payload_json)
         THEN json_type(payload_json,'$.command')='object' AND json_extract(payload_json,'$.remoteChild') IS NULL
-      END IS NOT TRUE)
-    ORDER BY EXISTS(SELECT 1 FROM failure_events WHERE attempt_id IN (own,attempt) AND class<>'pipeline'),
+      END IS NOT TRUE) a)
+    ORDER BY recorded OR EXISTS(SELECT 1 FROM failure_events WHERE attempt_id=attempt AND class<>'pipeline'),
       completed_at DESC LIMIT 100`)
     .all(from, until)) {
     const own = String(child.own);

@@ -424,8 +424,8 @@ function nativeSubagent(db: NodeSqlite.DatabaseSync) {
       (subagent_id,thread_id,run_id,origin,child_thread_id,status,provider,provider_instance_id,started_at,completed_at,updated_at)
     VALUES(?,?,NULL,'provider_native',?,?,'claudeAgent','claudeAgent',?,?,?)
     ON CONFLICT(subagent_id) DO UPDATE SET status=excluded.status,started_at=excluded.started_at,
-      completed_at=CASE WHEN status='failed' AND excluded.status='failed' AND completed_at IS NOT NULL
-        THEN completed_at ELSE excluded.completed_at END,updated_at=excluded.updated_at`);
+      completed_at=CASE WHEN excluded.origin='provider_native' AND status='failed' AND excluded.status='failed'
+        AND completed_at IS NOT NULL THEN completed_at ELSE excluded.completed_at END,updated_at=excluded.updated_at`);
   return (
     id: string,
     thread: string,
@@ -627,6 +627,32 @@ it("keeps one receipt when the failure is re-sent with a later time after its tu
   db.exec("UPDATE orchestration_v2_projection_turn_items SET status='completed'");
   write(member, "thread:parent", "failed", "2026-12-02T10:04:00.000Z");
   db.exec("UPDATE orchestration_v2_projection_turn_items SET status='interrupted'");
+  expect(delegateReceipts(db)).toEqual([{ attempt_id: memberAttempt, subagent: member }]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("records a restarted delegate's second failure after its turn item gave way to the first", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const write = nativeSubagent(db);
+  write(member, "thread:parent", "failed");
+  failedTurn(db, "turn-item:late", "thread:parent", member);
+  write(member, "thread:parent", "running");
+  write(member, "thread:parent", "failed", "2026-12-02T10:04:00.000Z");
+  expect(delegateReceipts(db).map((row) => row.attempt_id)).toEqual([
+    memberAttempt,
+    `subagent:["${member}","2026-12-02T10:04:00.000Z"]`,
+  ]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("records a failure first sent without its time once the time arrives", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const write = nativeSubagent(db);
+  write(member, "thread:subagent:workflow", "failed", null);
+  expect(delegateReceipts(db)).toEqual([]);
+  write(member, "thread:subagent:workflow", "failed");
   expect(delegateReceipts(db)).toEqual([{ attempt_id: memberAttempt, subagent: member }]);
   expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
 });
