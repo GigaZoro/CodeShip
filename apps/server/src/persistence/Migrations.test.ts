@@ -297,6 +297,7 @@ describe("runMigrations", () => {
           [94, "DelegateResultReceipts"],
           [95, "PinnedReviewIndexes"],
           [96, "FailureLedgerState"],
+          [97, "SubagentFailureReceipts"],
         ]);
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },

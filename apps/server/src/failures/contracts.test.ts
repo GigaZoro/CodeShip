@@ -18,6 +18,7 @@ it.effect(
       yield* sql`CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,provider,provider_instance_id,payload_json)`;
       yield* sql`CREATE TABLE scheduled_task_runs(run_id,thread_id,started_at,outcome,completed_at)`;
       yield* sql`CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation,lost_reason)`;
+      yield* sql`CREATE TABLE orchestration_v2_projection_subagents(subagent_id TEXT PRIMARY KEY,thread_id,run_id,origin,child_thread_id,status,provider,provider_instance_id,started_at,completed_at,updated_at,payload_json)`;
       for (const statement of failureSchema) yield* sql.unsafe(statement);
       const message = "Cannot parse HTTP 429 on private-host";
       const expected = identifyFailureCause({

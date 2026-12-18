@@ -14,6 +14,7 @@ import failureTurnIdentity from "../persistence/CodeShipMigrations/086_FailureTu
 import overflowReceipts from "../persistence/CodeShipMigrations/089_OverflowReceipts.ts";
 import nativeCommands from "../persistence/CodeShipMigrations/091_NativeCommandFailures.ts";
 import commandOwnership from "../persistence/CodeShipMigrations/090_CommandFailureOwnership.ts";
+import subagentFailureReceipts from "../persistence/CodeShipMigrations/097_SubagentFailureReceipts.ts";
 import { recoverySchema } from "./recovery.ts";
 import { failureRetention, failureSchema, ledgerStateSchema } from "./ledger.ts";
 import { receiptPage } from "./receipts.ts";
@@ -23,7 +24,10 @@ function openLedger(filename = ":memory:") {
   db.exec(`CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id,run_id,updated_at,status,type,payload_json);
     CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,provider,provider_instance_id,payload_json,thread_id,status,completed_at,requested_at);
     CREATE TABLE scheduled_task_runs(run_id,thread_id,started_at,outcome,completed_at,failover_from,failover_reason);
-    CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation,lost_reason);`);
+    CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation,lost_reason);
+    CREATE TABLE orchestration_v2_projection_subagents(subagent_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT,
+      completed_at TEXT,status TEXT NOT NULL,origin TEXT NOT NULL DEFAULT 'app_owned',child_thread_id TEXT,
+      payload_json TEXT NOT NULL DEFAULT '{}',provider TEXT,provider_instance_id TEXT,started_at TEXT,updated_at TEXT);`);
   for (const statement of [...failureSchema, ...recoverySchema, ...ledgerStateSchema])
     db.exec(statement);
   return db;
@@ -396,9 +400,7 @@ function openAuditLedger() {
     `ALTER TABLE command_runs ADD COLUMN command TEXT;
     ALTER TABLE command_runs ADD COLUMN started_at TEXT DEFAULT '${at}';
     CREATE TABLE codeship_migrations(name,created_at);
-    INSERT INTO codeship_migrations VALUES('FailureLedger','2026-12-02 09:00:00');
-    CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status,
-      origin DEFAULT 'app_owned', child_thread_id, payload_json DEFAULT '{}')`,
+    INSERT INTO codeship_migrations VALUES('FailureLedger','2026-12-02 09:00:00')`,
   );
   return db;
 }
@@ -411,11 +413,191 @@ it("counts the real failed subagent turn once and detects a missing projection i
     INSERT INTO orchestration_v2_projection_turn_items VALUES('turn-item:delegated-task:cmd','chat','run','${at}','failed','subagent',
       '{"subagentId":"node:delegated-task:cmd","retry":{"attempt":2}}')`);
   expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
-  db.exec(
-    `INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status) VALUES('node:delegated-task:cmd','other',NULL,'${at}','failed')`,
-  );
+  db.exec(`INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status) VALUES('node:delegated-task:lost','other',NULL,'${at}','failed');
+    DELETE FROM failure_events WHERE json_extract(evidence,'$.subagentId')='node:delegated-task:lost'`);
   expect(checkCapture(db, now).coverage).toEqual({ expected: 2, observed: 1 });
 });
+
+// The projection writes subagents through this upsert, so status changes reach the UPDATE trigger.
+function nativeSubagent(db: NodeSqlite.DatabaseSync) {
+  const upsert = db.prepare(`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id,thread_id,run_id,origin,child_thread_id,status,provider,provider_instance_id,started_at,completed_at,updated_at)
+    VALUES(?,?,NULL,'provider_native',?,?,'claudeAgent','claudeAgent',?,?,?)
+    ON CONFLICT(subagent_id) DO UPDATE SET status=excluded.status,started_at=excluded.started_at,
+      completed_at=excluded.completed_at,updated_at=excluded.updated_at`);
+  return (id: string, thread: string, status: string, started = "2026-12-02T09:50:00.000Z") =>
+    upsert.run(id, thread, "child:" + id, status, started, status === "running" ? null : at, at);
+}
+const failedTurn = (db: NodeSqlite.DatabaseSync, id: string, thread: string, subagentId: string) =>
+  db
+    .prepare(
+      "INSERT INTO orchestration_v2_projection_turn_items VALUES(?,?,'run',?,'failed','subagent',?)",
+    )
+    .run(id, thread, at, JSON.stringify({ subagentId }));
+const delegateReceipts = (db: NodeSqlite.DatabaseSync) =>
+  db
+    .prepare(
+      "SELECT attempt_id,json_extract(evidence,'$.subagentId') subagent FROM failure_events WHERE stage='subagent' ORDER BY seq",
+    )
+    .all();
+const member = "node:provider:claudeAgent:native-item:thread:subagent:workflow:agent:1";
+const memberAttempt = `subagent:["${member}","2026-12-02T09:50:00.000Z"]`;
+
+it("records a failed provider-native subagent that has no turn item under its production key", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const write = nativeSubagent(db);
+  write(member, "thread:subagent:workflow", "running");
+  write(member, "thread:subagent:workflow", "failed");
+  db.exec(`INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,completed_at,status,payload_json)
+    VALUES('card','thread:subagent:workflow','${at}','failed','{"command":{"command":"probe"}}')`);
+  expect(delegateReceipts(db)).toEqual([{ attempt_id: memberAttempt, subagent: member }]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("does not let a failed turn on another parent stand for a native subagent's receipt", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const now = Date.parse(at) + 600000;
+  nativeSubagent(db)(member, "thread:subagent:workflow", "failed");
+  failedTurn(db, "turn-item:elsewhere", "thread:elsewhere", member);
+  expect(delegateReceipts(db)).toEqual([
+    { attempt_id: memberAttempt, subagent: member },
+    { attempt_id: "turn:turn-item:elsewhere", subagent: null },
+  ]);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 2, observed: 2 });
+  db.exec(`DELETE FROM failure_events WHERE attempt_id='${memberAttempt}'`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 2, observed: 1 });
+});
+
+it("keeps one receipt and full coverage when the matching parent turn item arrives later", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const now = Date.parse(at) + 600000;
+  nativeSubagent(db)(member, "thread:subagent:workflow", "failed");
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
+  failedTurn(db, "turn-item:late", "thread:subagent:workflow", member);
+  db.exec(
+    "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.retry',json('{\"attempt\":2}'))",
+  );
+  expect(delegateReceipts(db)).toEqual([{ attempt_id: memberAttempt, subagent: member }]);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("keeps the turn receipt when the turn item fails before its subagent row", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  failedTurn(db, "turn-item:first", "thread:parent", member);
+  nativeSubagent(db)(member, "thread:parent", "failed");
+  expect(delegateReceipts(db)).toEqual([{ attempt_id: "turn:turn-item:first", subagent: null }]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({
+    expected: 1,
+    observed: 1,
+  });
+});
+
+it("keeps the turn receipt when the subagent row fails before its existing turn item", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  db.prepare(
+    "INSERT INTO orchestration_v2_projection_turn_items VALUES('turn-item:open','thread:parent','run',?,'running','subagent',?)",
+  ).run(at, JSON.stringify({ subagentId: member }));
+  nativeSubagent(db)(member, "thread:parent", "failed");
+  db.exec("UPDATE orchestration_v2_projection_turn_items SET status='failed'");
+  expect(delegateReceipts(db)).toEqual([{ attempt_id: "turn:turn-item:open", subagent: null }]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({
+    expected: 1,
+    observed: 1,
+  });
+});
+
+it("gives a native subagent and a failed turn on another parent two independent receipts", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const write = nativeSubagent(db);
+  failedTurn(db, "turn-item:coordinator", "thread:parent", "coordinator");
+  write("coordinator", "thread:parent", "failed");
+  write(member, "thread:subagent:workflow", "failed");
+  expect(delegateReceipts(db)).toEqual([
+    { attempt_id: "turn:turn-item:coordinator", subagent: null },
+    { attempt_id: memberAttempt, subagent: member },
+  ]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({
+    expected: 2,
+    observed: 2,
+  });
+});
+
+it("keeps a restarted subagent's failures distinct and ignores a replayed failure", () => {
+  using db = openLedger();
+  const write = nativeSubagent(db);
+  write(member, "thread:subagent:workflow", "failed");
+  write(member, "thread:subagent:workflow", "failed");
+  write(member, "thread:subagent:workflow", "running", "2026-12-02T09:55:00.000Z");
+  write(member, "thread:subagent:workflow", "failed", "2026-12-02T09:55:00.000Z");
+  write(member, "thread:subagent:workflow", "failed", "2026-12-02T09:55:00.000Z");
+  expect(delegateReceipts(db).map((row) => row.attempt_id)).toEqual([
+    memberAttempt,
+    `subagent:["${member}","2026-12-02T09:55:00.000Z"]`,
+  ]);
+});
+
+it("records every workflow member when a usage limit aborts the coordinator's turn", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const write = nativeSubagent(db);
+  const members = [1, 2, 3].map(
+    (n) => `node:provider:claudeAgent:native-item:thread:subagent:workflow:agent:${n}`,
+  );
+  for (const id of members) write(id, "thread:subagent:workflow", "running");
+  db.prepare(
+    "INSERT INTO orchestration_v2_projection_turn_items VALUES('usage','thread:parent','run',?,'failed','error',?)",
+  ).run(at, '{"failure":{"class":"usage_limit","code":"usage_limit_reached"}}');
+  failedTurn(db, "turn-item:coordinator", "thread:parent", "coordinator");
+  write("coordinator", "thread:parent", "failed");
+  for (const id of members) write(id, "thread:subagent:workflow", "failed");
+  expect(delegateReceipts(db).map((row) => row.subagent)).toEqual([null, ...members]);
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({
+    expected: 5,
+    observed: 5,
+  });
+});
+
+it.effect("backfills a week of failed native subagents on upgrade and survives replay", () =>
+  withLedgerFile((db) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      // The migration's window follows SQLite's clock, so the fixtures take their dates from it too.
+      const daysAgo = (days: number) =>
+        String(
+          db.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',?) at").get(`-${days} days`)?.at,
+        );
+      const recent = daysAgo(1);
+      const old = daysAgo(8);
+      db.exec("DROP TRIGGER failure_subagent_0; DROP TRIGGER failure_subagent_1");
+      const insert = db.prepare(`INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id,thread_id,origin,child_thread_id,status,started_at,completed_at) VALUES(?,?,'provider_native','child',?,?,?)`);
+      insert.run("recent", "workflow", "failed", recent, recent);
+      insert.run("old", "workflow", "failed", old, old);
+      insert.run("covered", "parent", "failed", recent, recent);
+      insert.run("running", "workflow", "running", recent, null);
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES('covered','parent','run',?,'failed','subagent',?)",
+      ).run(recent, '{"subagentId":"covered"}');
+      yield* subagentFailureReceipts;
+      yield* subagentFailureReceipts;
+      expect(delegateReceipts(db)).toEqual([
+        { attempt_id: "turn:covered", subagent: null },
+        { attempt_id: `subagent:["recent","${recent}"]`, subagent: "recent" },
+      ]);
+      const installed = yield* sql<{ sql: string }>`SELECT sql FROM sqlite_master
+        WHERE type='trigger' AND name IN ('failure_subagent_0','failure_subagent_1') ORDER BY name`;
+      expect(installed.map((row) => row.sql)).toEqual(
+        failureSchema.filter((statement) => statement.includes("failure_subagent_")),
+      );
+    }),
+  ),
+);
 
 it("recognizes a watched landing receipt and detects a missing admission trigger", async () => {
   const { checkCapture } = await import("./captureCheck.ts");
@@ -459,10 +641,11 @@ it("fails every drill when retention would remove records without evidence", asy
 it("keeps a missing delegate in the audit behind 100 newer command cards with no runner rows", async () => {
   const { checkCapture } = await import("./captureCheck.ts");
   using db = openAuditLedger();
-  db.exec(`INSERT INTO orchestration_v2_projection_subagents
+  db.exec(`DROP TRIGGER failure_subagent_0;
+    INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status,origin,child_thread_id,payload_json)
     VALUES('missing','t','run','2026-12-02T09:59:00.000Z','failed','app_owned',NULL,'{}');
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
-    INSERT INTO orchestration_v2_projection_subagents
+    INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status,origin,child_thread_id,payload_json)
       SELECT 'command'||i,'t','run','${at}','failed','app_owned',NULL,
         json_object('origin','app_owned','command',json_object('command','private command'),'subagentId','command'||i)
       FROM n;
@@ -554,6 +737,7 @@ it("independently finds failed producers even when a ledger trigger is missing",
   db.exec(`INSERT INTO command_runs VALUES('task','chat','running',NULL,'${at}','repository_gate',NULL,'vp run check:changed','${at}');
     UPDATE command_runs SET status='exited',exit_code=1;
     DROP TRIGGER failure_turn_0;
+    DROP TRIGGER failure_subagent_0;
     INSERT INTO orchestration_v2_projection_turn_items VALUES('private','private',NULL,'${at}','failed','error','{}');
     INSERT INTO scheduled_task_runs VALUES('schedule','private','${at}','running','${at}',NULL,NULL);
     UPDATE scheduled_task_runs SET outcome='failed';
@@ -729,7 +913,7 @@ it("shares the relay's 556 sample limit across runners, orphan cards and other p
     UPDATE scheduled_task_runs SET outcome='failed';
     INSERT INTO command_runs SELECT 'task'||i,'t','running',1,'${at}',NULL,NULL,'test','${at}' FROM n;
     UPDATE command_runs SET status='exited';
-    INSERT INTO orchestration_v2_projection_subagents
+    INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,run_id,completed_at,status,origin,child_thread_id,payload_json)
       SELECT 'delegate'||i,'t','run','2026-12-02T09:59:00.000Z','failed','app_owned','child'||i,json_object('subagentId','delegate'||i) FROM n WHERE i<=100;
     INSERT INTO orchestration_v2_projection_turn_items
       SELECT 'delegate'||subagent_id,thread_id,run_id,completed_at,status,'subagent',payload_json FROM orchestration_v2_projection_subagents;

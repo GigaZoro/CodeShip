@@ -13,7 +13,8 @@ function install(db: NodeSqlite.DatabaseSync) {
   db.exec(`CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id,run_id,updated_at,status,type,payload_json);
     CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,provider,provider_instance_id,payload_json);
     CREATE TABLE scheduled_task_runs(run_id,thread_id,started_at,outcome,completed_at);
-    CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation,lost_reason);`);
+    CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation,lost_reason);
+    CREATE TABLE orchestration_v2_projection_subagents(subagent_id TEXT PRIMARY KEY,thread_id,run_id,origin,child_thread_id,status,provider,provider_instance_id,started_at,completed_at,updated_at,payload_json);`);
   for (const statement of failureSchema) db.exec(statement);
 }
 const table = "orchestration_v2_projection_turn_items";
