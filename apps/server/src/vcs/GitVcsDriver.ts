@@ -35,6 +35,7 @@ import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -442,6 +443,19 @@ export type RepositoryHooksPolicy =
 export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/RepositoryHooks", {
   defaultValue: () => ({ _tag: "all" }),
 });
+
+/** Commands with a deadline up to this long share the driver's process lanes. */
+export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+
+/**
+ * The deadline of a Git command run through the driver core with none of its own, read when the
+ * driver is built (VcsProcess keeps its own). Live tests over real Git lift it to
+ * `Duration.infinity`, so a stalled runner cannot change their answer.
+ */
+export const DefaultCommandTimeout = Context.Reference<Duration.Duration>(
+  "t3/vcs/DefaultCommandTimeout",
+  { defaultValue: () => Duration.millis(DEFAULT_COMMAND_TIMEOUT_MS) },
+);
 
 /** Set by background discovery so its Git commands run in their own small lane, not the user's. */
 export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGitWork", {

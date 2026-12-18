@@ -10,6 +10,7 @@ import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -100,6 +101,12 @@ const releaseReceipt = (worktreePath: string) => ({
     },
   ],
 });
+
+it.effect("the shared real-Git test layer lifts Git's default deadline", () =>
+  Effect.gen(function* () {
+    expect(Duration.isFinite(yield* GitVcsDriver.DefaultCommandTimeout)).toBe(false);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest)),
+);
 
 it.effect("holds a valid case-variant release record without spreading damage to other paths", () =>
   Effect.gen(function* () {

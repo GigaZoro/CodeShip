@@ -90,7 +90,6 @@ import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 
-const DEFAULT_TIMEOUT_MS = 30_000;
 /** T3's record of the branch, named as on the host, that a branch was cut from. */
 const branchBaseConfigKey = (branch: string) => `branch.${branch}.t3-merge-base`;
 /**
@@ -1557,6 +1556,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
+  const defaultCommandTimeout = yield* GitVcsDriver.DefaultCommandTimeout;
+  const defaultTimeoutMs = Duration.isFinite(defaultCommandTimeout)
+    ? Duration.toMillis(defaultCommandTimeout)
+    : null;
   type StatusFetchState = {
     phase: "queued" | "running" | "claimed";
     claimed: Deferred.Deferred<void>;
@@ -1850,7 +1853,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ...input,
         args: [...input.args],
       } as const;
-      const timeoutMs = input.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : input.timeoutMs;
+      const timeoutMs = input.timeoutMs === undefined ? defaultTimeoutMs : input.timeoutMs;
       const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
       const appendTruncationMarker = input.appendTruncationMarker ?? false;
       // Starting Git and running it each get the whole limit, so a slow start does not shorten the run.
@@ -2063,7 +2066,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         },
       }),
       (execution) =>
-        input.timeoutMs === null || (input.timeoutMs ?? DEFAULT_TIMEOUT_MS) > DEFAULT_TIMEOUT_MS
+        input.timeoutMs === null ||
+        (input.timeoutMs ?? GitVcsDriver.DEFAULT_COMMAND_TIMEOUT_MS) >
+          GitVcsDriver.DEFAULT_COMMAND_TIMEOUT_MS
           ? execution
           : Effect.gen(function* () {
               const lane = (yield* GitVcsDriver.BackgroundGitWork)

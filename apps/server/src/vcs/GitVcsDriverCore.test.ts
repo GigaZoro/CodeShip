@@ -344,6 +344,56 @@ it.effect("reports a typed timeout when a local Git command does not exit", () =
   ),
 );
 
+it.effect.each([
+  { name: "times out at the default", lift: false },
+  { name: "outlasts the default once a live test lifts it", lift: true },
+])("a command with no deadline of its own $name", ({ lift }) =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          ...makeSuccessfulHandle(".git\n"),
+          exitCode: Deferred.await(exited),
+          isRunning: Effect.succeed(true),
+        }),
+      ),
+    );
+    const driver = yield* makeGitVcsDriverCore().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      lift
+        ? Effect.provideService(GitVcsDriver.DefaultCommandTimeout, Duration.infinity)
+        : (make) => make,
+    );
+    const cwd = yield* makeTmpDir();
+    const command = yield* driver
+      .execute({
+        operation: "GitVcsDriver.test.revParse",
+        cwd,
+        args: ["rev-parse", "--git-common-dir"],
+        progress: {
+          onProcessStarted: () => Deferred.succeed(started, undefined).pipe(Effect.asVoid),
+        },
+      })
+      .pipe(Effect.result, Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("1 hour");
+    yield* Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0));
+    const result = yield* Fiber.join(command);
+
+    if (lift) assert.deepInclude(result, { _tag: "Success" });
+    else
+      assert.deepInclude(Result.isFailure(result) ? result.failure : {}, { reason: "timed_out" });
+  }).pipe(
+    Effect.provide(
+      layerServerConfig.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
 it.effect("names the credential helper that never answered when a fetch times out", () =>
   Effect.gen(function* () {
     const helperStarted = yield* Deferred.make<void>();
