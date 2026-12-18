@@ -579,6 +579,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     "--thinking-display summarized -- --thinking-display omitted",
   ])("does not treat operands after -- as SDK flags: %s", (launchArgs) => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "thinking-thread",
       resume: false,
@@ -596,6 +597,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
   ])("folds %s into the SDK permission mode", (launchArgs, expected) => {
     const optionsWith = (permissionMode: "default" | "dontAsk") =>
       ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
         nativeThreadId: "native-permission-override",
         resume: false,
@@ -612,6 +614,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
 
   it.each([false, true])("isolates a read-only guest's SDK query (resume %s)", (resume) => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "guest-analysis",
       resume,
@@ -670,6 +673,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     ],
   ] as const)("passes %s", (_, model, selectedEffort, effort, launchEffort) => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: {
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         model,
@@ -685,6 +689,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
   });
   it("passes the thread's other folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-add-dir",
       resume: false,
@@ -723,6 +728,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     ]);
     assert.isUndefined(options.extraArgs?.["plugin-dir"]);
     const bare = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-bare-plugin-dir",
       resume: false,
@@ -792,6 +798,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     }
 
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-tool-search",
       resume: false,
@@ -807,6 +814,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
 
   it("sends the auto-compact window as the env var Claude Code prefers", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-auto-compact",
       resume: false,
@@ -1040,6 +1048,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     }
 
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-tool-search",
       resume: false,
@@ -1238,6 +1247,7 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
     });
 
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: {
         instanceId: ProviderInstanceId.make("claudeAgent"),
         model: "claude-sonnet-4-6",
@@ -1267,6 +1277,7 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
 
   it("logs --settings key names without their values", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-thread-claude-settings-log",
       resume: false,
@@ -1310,6 +1321,7 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
     });
 
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: {
         instanceId: ProviderInstanceId.make("claudeAgent"),
         model: "claude-sonnet-4-6",
@@ -1338,6 +1350,7 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
 
   it("logs --settings key names without their values (fork regression)", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-thread-claude-settings-log",
       resume: false,
@@ -1357,6 +1370,7 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
     readonly agentFeedback?: "off" | "on-request" | "auto";
   }) =>
     ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: {
         instanceId: ProviderInstanceId.make("claudeAgent"),
         model: "claude-opus-5-5",
@@ -1648,6 +1662,7 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
       });
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -1777,6 +1792,7 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
       });
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -1907,6 +1923,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
     const fileSystem = yield* FileSystem.FileSystem;
     const opened: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: {
         ...DEFAULT_CLAUDE_SETTINGS,
@@ -2222,6 +2239,7 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
       const log: Array<string> = [];
       const instanceId = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -2405,6 +2423,7 @@ describe("ClaudeAdapterV2 pinned system instructions", () => {
           // A new adapter stands in for a restarted server: it has no in-memory pins.
           const makeAdapter = Effect.gen(function* () {
             return yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+              modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
               instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
               settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath },
               environment: {},
@@ -2580,6 +2599,7 @@ describe("ClaudeAdapterV2 pinned system instructions", () => {
 
   it("uses the resolved instructions verbatim and keeps dynamic options live", () => {
     const resumed = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-thread-claude-pinned",
       resume: true,
@@ -2709,7 +2729,7 @@ const captureSdkExecutablePaths = Effect.fn("captureSdkExecutablePaths")(functio
       enabled: true,
       config: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath },
     },
-    {},
+    { modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG) },
   ).pipe(
     Effect.provide(
       ServerConfig.layerTest(process.cwd(), {
@@ -2863,6 +2883,7 @@ describe("ClaudeAdapterV2 resumeThread", () => {
           `{"type":"user","message":{"role":"user","content":"hello"},"sessionId":"native-thread-saved"}\n`,
         );
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: { CLAUDE_CONFIG_DIR: configDir },
@@ -3013,6 +3034,7 @@ describe("ClaudeAdapterV2 saved thinking", () => {
     );
     const forkedSessions: Array<string> = [];
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: input.settings ?? DEFAULT_CLAUDE_SETTINGS,
       environment: { ...input.environment, CLAUDE_CONFIG_DIR: configDir },
@@ -3230,6 +3252,7 @@ describe("ClaudeAdapterV2 resume compaction", () => {
       });
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -3595,6 +3618,7 @@ describe("ClaudeAdapterV2 attachments", () => {
         let cancelAfterQueue = false;
         const queued = yield* Deferred.make<void>();
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: claudeHome },
           environment: {},
@@ -4168,6 +4192,7 @@ describe("ClaudeAdapterV2 native fork", () => {
       const openedQueries: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput> = [];
       const forkCalls: Array<ClaudeAdapterV2.ClaudeAgentSdkSessionForkInput> = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: { CLAUDE_CONFIG_DIR: configDir },
@@ -4430,6 +4455,7 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
         providerSessionId: ProviderSessionId.make("provider-session-claude-mcp-channel"),
         options: {
           ...ClaudeAdapterV2.makeClaudeQueryOptions({
+            modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
             modelSelection: CLAUDE_TEST_MODEL_SELECTION,
             readOnlyGuestShare: guest,
             nativeThreadId: "native-thread-claude-mcp-channel",
@@ -4603,6 +4629,7 @@ describe("ClaudeAdapterV2 native session identity", () => {
         }
         const openedQueries: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput> = [];
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: { CLAUDE_CONFIG_DIR: attachmentsDir },
@@ -5078,7 +5105,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
-        ...(options?.modelCatalog === undefined ? {} : { modelCatalog: options.modelCatalog }),
+        modelCatalog: options?.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         ...(options?.onUsageLimits
           ? { bindUsageLimits: Effect.succeed(options.onUsageLimits) }
           : {}),
@@ -5404,11 +5431,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     attest: (
       evidence: McpProviderSession.ReviewAssignmentSessionEvidence,
     ) => Effect.Effect<void, McpProviderSession.ReviewAssignmentRefusedError> = () => Effect.void,
+    settings?: ClaudeSettings,
   ) =>
     Effect.gen(function* () {
       const closes = yield* Ref.make(0);
       const harness = yield* makeWakeHarnessWithOptions({
         ...(inspect === undefined ? {} : { inspect }),
+        ...(settings === undefined ? {} : { settings }),
         close: () => Ref.update(closes, (count) => count + 1),
       });
       const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
@@ -5719,6 +5748,41 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect(
+    "refuses a restricted review turn with Ultracode on a custom model before Claude starts",
+    () =>
+      Effect.gen(function* () {
+        const review = yield* makeReviewHarness(
+          Effect.succeed(reviewInspection),
+          undefined,
+          ULTRACODE_CUSTOM_MODEL_CLAUDE_SETTINGS,
+        );
+
+        const refused = yield* review.harness.runtime
+          .startTurn({
+            ...review.turnInput,
+            modelSelection: {
+              instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+              model: "claude-custom-tuned",
+              options: [{ id: "ultracode", value: true }],
+            },
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(reviewRefusalIn(refused)?.reason, "ultracode is not supported");
+        assert.isUndefined(review.harness.getOpenedOptions());
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   // A continuation this session never asked for arrives as a fresh prompt, so only a requested one
   // could reach the process; a review requests none, and the check refuses one anyway.
   it.effect("refuses to continue a restricted review's interrupted turn", () =>
@@ -5734,6 +5798,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           message: { ...review.turnInput.message, createdBy: "agent", creationSource: "provider" },
         },
         mcpSession,
+        modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       }).pipe(Effect.flip);
 
       assert.equal(refused.reason, "a restricted review does not continue an interrupted turn");
@@ -8809,7 +8874,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 fileSystem,
                 path,
               }),
-              modelSelection,
+              selection: compileClaudeModelSelection(modelSelection, BUNDLED_CLAUDE_MODEL_CATALOG),
               settings: DEFAULT_CLAUDE_SETTINGS,
             }),
             fileSystem,
@@ -8828,29 +8893,40 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(NodeServices.layer)),
     );
 
-    it.each([
+    const ultracodeSelections = [
       ["omitted", [], false],
       ["off", [{ id: "ultracode", value: false }], false],
       ["on", [{ id: "ultracode", value: true }], true],
-    ] as const)(
-      "launches a selection with Ultracode %s with each setting a live switch to it sends, over launch --settings",
-      (_, options, ultracode) => {
+    ] as const;
+    it.each(
+      ["claude-opus-5-5", "claude-custom-tuned"].flatMap((model) =>
+        ultracodeSelections.map(
+          ([state, options, ultracode]) => [state, model, options, ultracode] as const,
+        ),
+      ),
+    )(
+      "launches a selection with Ultracode %s on %s with each setting a live switch to it sends, over launch --settings",
+      (_, model, options, ultracode) => {
         const modelSelection: ModelSelection = {
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
-          model: "claude-opus-5-5",
+          model,
           options,
         };
+        const modelCatalog = scopeClaudeModelCatalog(
+          BUNDLED_CLAUDE_MODEL_CATALOG,
+          ULTRACODE_CUSTOM_MODEL_CLAUDE_SETTINGS.customModels,
+        );
         // Effort reaches a launch as --effort, not as a setting.
         const { effortLevel: _effortLevel, ...switched } =
           ClaudeAdapterV2.claudeLiveSelectionFlagSettings(
-            compileClaudeModelSelection(modelSelection),
+            compileClaudeModelSelection(modelSelection, modelCatalog),
           );
         const launched = ClaudeAdapterV2.claudeFlagSettings({
           launchArgSettings: Object.fromEntries(
             Object.entries(switched).map(([key, value]) => [key, value !== true]),
           ),
-          modelSelection,
-          settings: DEFAULT_CLAUDE_SETTINGS,
+          selection: compileClaudeModelSelection(modelSelection, modelCatalog),
+          settings: ULTRACODE_CUSTOM_MODEL_CLAUDE_SETTINGS,
         }) as Readonly<Record<string, unknown>>;
         // A live switch clears with null what a launch leaves out.
         const launchedFields: Readonly<Record<string, unknown>> = Object.fromEntries(
@@ -9064,7 +9140,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             sent,
             ClaudeAdapterV2.claudeFlagSettings({
               launchArgSettings: undefined,
-              modelSelection,
+              selection: compileClaudeModelSelection(modelSelection, BUNDLED_CLAUDE_MODEL_CATALOG),
               settings: claudeSettings,
             })!,
           );
@@ -20802,6 +20878,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -20997,6 +21074,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     const deadStreamEnded = yield* Deferred.make<void>();
     let opened = 0;
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: DEFAULT_CLAUDE_SETTINGS,
       environment: {},
@@ -21217,6 +21295,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }> = [];
         const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: {},
@@ -21497,6 +21576,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }> = [];
           const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
           const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+            modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
             instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
             settings: DEFAULT_CLAUDE_SETTINGS,
             environment: {},
@@ -26307,6 +26387,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const closeRequested = [yield* Deferred.make<void>(), yield* Deferred.make<void>()];
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -29796,6 +29877,63 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect(
+    "launches a custom model with Ultracode off over launch --settings that turn it on, as a live switch to it does",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          settings: {
+            ...ULTRACODE_CUSTOM_MODEL_CLAUDE_SETTINGS,
+            launchArgs: `--settings '{"ultracode":true}'`,
+          },
+        });
+        const custom = (ultracode: boolean) =>
+          ({
+            instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+            model: "claude-custom-tuned",
+            options: [
+              { id: "effort", value: "high" },
+              { id: "ultracode", value: ultracode },
+            ],
+          }) satisfies ModelSelection;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-custom-ultracode-off"),
+            text: "Plan the work.",
+            attachments: [],
+            modelSelection: custom(false),
+          }),
+        );
+        assert.equal(
+          (harness.getOpenedOptions()!.settings as { ultracode?: boolean }).ultracode,
+          false,
+        );
+
+        for (const ultracode of [true, false]) {
+          yield* harness.runtime.applyModelSelection!({
+            providerThread: harness.providerThread,
+            modelSelection: custom(ultracode),
+          });
+        }
+        assert.deepEqual(harness.liveSelectionChanges, [
+          { effortLevel: "high", fastMode: null, ultracode: true },
+          { effortLevel: "high", fastMode: null, ultracode: false },
+        ]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("resolves a subagent's model and effort against the instance's custom models", () =>
     Effect.gen(function* () {
       const TUNED_TOOL_USE_ID = "toolu-effort-custom-tuned";
@@ -30664,6 +30802,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -30845,6 +30984,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: {},
@@ -31031,6 +31171,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const processQueues: Array<Queue.Queue<SDKMessage>> = [];
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -31228,6 +31369,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       let closes = 0;
       const firstTurnTerminal = yield* Deferred.make<void>();
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: {
           ...DEFAULT_CLAUDE_SETTINGS,
@@ -31372,6 +31514,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const processQueues: Array<Queue.Queue<SDKMessage>> = [];
         const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: {},
@@ -31512,6 +31655,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       >();
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -35800,6 +35944,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           let closes = 0;
           const turnTerminals = yield* Queue.unbounded<void>();
           const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+            modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
             instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
             settings: {
               ...DEFAULT_CLAUDE_SETTINGS,

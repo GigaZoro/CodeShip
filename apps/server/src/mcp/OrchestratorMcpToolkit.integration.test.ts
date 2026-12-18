@@ -41,6 +41,7 @@ import { McpSchema, McpServer } from "effect/ai";
 import { HttpRouter } from "effect/http";
 
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../provider/ClaudeModelCatalog.ts";
 import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -372,6 +373,7 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
   const adapterOptions = {
     instanceId,
     settings: claudeSettings,
+    modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
     environment: options.environment,
     attachmentsDir: cwd,
     fileSystem,

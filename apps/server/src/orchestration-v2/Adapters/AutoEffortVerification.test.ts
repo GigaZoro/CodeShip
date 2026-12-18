@@ -37,6 +37,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import { verifyClaudeModelSelection } from "../../claudeModelOptions.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../../provider/ClaudeModelCatalog.ts";
 import {
   CODEX_KNOWN_REASONING_EFFORTS,
   mapCodexModelCapabilities,
@@ -830,27 +831,36 @@ describe("AB#7416 pre-send model and effort verification", () => {
   it.effect("Claude Opus verifies exact effort and rejects unsupported named effort pre-send", () =>
     Effect.gen(function* () {
       const claudeId = ProviderInstanceId.make("claude_1");
-      const ok = yield* verifyClaudeModelSelection({
-        instanceId: claudeId,
-        model: "claude-opus-5-5",
-        options: [{ id: "effort", value: "max" }],
-      });
+      const ok = yield* verifyClaudeModelSelection(
+        {
+          instanceId: claudeId,
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "max" }],
+        },
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+      );
       assert.equal(ok.effort, "max");
 
       // Effort-free selection remains eligible
-      const noEffort = yield* verifyClaudeModelSelection({
-        instanceId: claudeId,
-        model: "claude-opus-5-5",
-      });
+      const noEffort = yield* verifyClaudeModelSelection(
+        {
+          instanceId: claudeId,
+          model: "claude-opus-5-5",
+        },
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+      );
       assert.isDefined(noEffort.apiModelId);
 
       // Unsupported named effort fails pre-send instead of silently downgrading to default
       const unsupportedExit = yield* Effect.exit(
-        verifyClaudeModelSelection({
-          instanceId: claudeId,
-          model: "claude-opus-5-5",
-          options: [{ id: "effort", value: "unsupported-level" }],
-        }),
+        verifyClaudeModelSelection(
+          {
+            instanceId: claudeId,
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "unsupported-level" }],
+          },
+          BUNDLED_CLAUDE_MODEL_CATALOG,
+        ),
       );
       if (!Exit.isFailure(unsupportedExit)) {
         throw new Error("expected unsupportedExit failure");
@@ -865,11 +875,14 @@ describe("AB#7416 pre-send model and effort verification", () => {
         false,
       );
       const unknown = yield* Effect.exit(
-        verifyClaudeModelSelection({
-          instanceId: claudeId,
-          model: "unlisted-test-model",
-          options: [{ id: "effort", value: "unsupported-level" }],
-        }),
+        verifyClaudeModelSelection(
+          {
+            instanceId: claudeId,
+            model: "unlisted-test-model",
+            options: [{ id: "effort", value: "unsupported-level" }],
+          },
+          BUNDLED_CLAUDE_MODEL_CATALOG,
+        ),
       );
       if (!Exit.isFailure(unknown))
         throw new Error("expected invalid effort on an uncatalogued model to fail");

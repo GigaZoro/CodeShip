@@ -38,6 +38,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ClaudeAdapterV2 from "./Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../provider/ClaudeModelCatalog.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
@@ -153,6 +154,7 @@ it.effect.each(deliveries)(
       // @effect-diagnostics-next-line abortControllerInEffect:off - The fake SDK interrupts its batch independently of the test fiber.
       const batchAbort = new AbortController();
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: modelSelection.instanceId,
         settings,
         environment: {},
@@ -518,6 +520,7 @@ it.effect("applies an effort change to the running Claude query without waiting 
     const sdkMessages = yield* Queue.unbounded<SDKMessage>();
     const flagSettings: unknown[] = [];
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: modelSelection.instanceId,
       settings,
       environment: {},
@@ -637,6 +640,7 @@ const renamedClaudeSessionTitles = (options: { readonly renameDuringStartup: boo
     const startupEntered = yield* Deferred.make<void>();
     const startupReleased = yield* Deferred.make<void>();
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: modelSelection.instanceId,
       settings,
       environment: {},
@@ -847,6 +851,7 @@ it.effect("offers a continuation for a later wake after a queued continuation is
       Effect.gen(function* () {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: modelSelection.instanceId,
           settings,
           environment: {},
@@ -1076,6 +1081,7 @@ it.effect.each([
     const sdkMessages = yield* Queue.unbounded<SDKMessage>();
     const offers: SDKUserMessage[] = [];
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: modelSelection.instanceId,
       settings,
       environment: {},
@@ -1403,6 +1409,7 @@ const exitWhileIdle = (options: {
       const registry = Layer.unwrap(
         Effect.gen(function* () {
           const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+            modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
             instanceId: modelSelection.instanceId,
             settings,
             environment: {},

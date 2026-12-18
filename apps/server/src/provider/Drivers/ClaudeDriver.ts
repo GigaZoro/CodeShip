@@ -20,6 +20,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Option from "effect/Option";
 
 import { makeClaudeTextGeneration } from "../../textGeneration/ClaudeTextGeneration.ts";
+import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ServerConfig from "../../config.ts";
@@ -65,6 +66,7 @@ import { makeManagedServerProvider } from "@t3tools/provider-core/server/managed
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import {
   resolveClaudeModelCatalog,
+  scopeClaudeModelCatalog,
   scopeClaudeUpgradeMessageToChannel,
 } from "../ClaudeModelCatalog.ts";
 import {
@@ -804,20 +806,27 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       shellEnvironment: (cwd, inherited, modelSelection) =>
         readClaudeLaunchArgSettings({ settings: effectiveConfig, cwd, fileSystem, path }).pipe(
           Effect.flatMap((launchArgSettings) =>
-            readClaudeSettingsEnvironment({
-              homePath: configDir,
-              environment: processEnv,
-              cwd,
-              settingSources: claudeSettingSources(effectiveConfig),
-              projectConfigRoot: claudeProjectConfigRoot(effectiveConfig),
-              flagSettings: claudeFlagSettings({
-                launchArgSettings,
-                modelSelection,
-                settings: effectiveConfig,
-              }),
-              fileSystem,
-              path,
-            }),
+            modelCatalog.pipe(
+              Effect.flatMap((catalog) =>
+                readClaudeSettingsEnvironment({
+                  homePath: configDir,
+                  environment: processEnv,
+                  cwd,
+                  settingSources: claudeSettingSources(effectiveConfig),
+                  projectConfigRoot: claudeProjectConfigRoot(effectiveConfig),
+                  flagSettings: claudeFlagSettings({
+                    launchArgSettings,
+                    selection: compileClaudeModelSelection(
+                      modelSelection,
+                      scopeClaudeModelCatalog(catalog, effectiveConfig.customModels),
+                    ),
+                    settings: effectiveConfig,
+                  }),
+                  fileSystem,
+                  path,
+                }),
+              ),
+            ),
           ),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.mapError(

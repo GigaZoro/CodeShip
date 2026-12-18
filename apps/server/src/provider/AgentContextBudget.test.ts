@@ -32,6 +32,7 @@ import {
   CLAUDE_PROVIDER,
   makeClaudeQueryOptions,
 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "./ClaudeModelCatalog.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ThreadIssueService } from "../orchestration-v2/ThreadIssueService.ts";
@@ -136,6 +137,7 @@ const utf8Bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
 const claudeSystemAppend = () => {
   const { systemPrompt } = makeClaudeQueryOptions({
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     modelSelection: {
       instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
       model: "claude-opus-5-5",

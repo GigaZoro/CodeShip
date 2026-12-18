@@ -289,7 +289,6 @@ import {
 } from "../../provider/Drivers/ClaudeHome.ts";
 import type { ClaudeMcpSignInRenewalPendingError } from "../../provider/Drivers/ClaudeMcpSignInRenewal.ts";
 import {
-  BUNDLED_CLAUDE_MODEL_CATALOG,
   resolveClaudeCatalogContextWindowTokens,
   type ClaudeModelCatalog,
   getClaudeCatalogModelCapabilities,
@@ -3347,7 +3346,7 @@ export function resolveClaudePinnedSystemInstructions(input: {
 
 export function makeClaudeQueryOptions(input: {
   readonly modelSelection: ModelSelection;
-  readonly modelCatalog?: ClaudeModelCatalog;
+  readonly modelCatalog: ClaudeModelCatalog;
   readonly readOnlyGuestShare?: boolean;
   readonly nativeThreadId: string;
   readonly title?: string;
@@ -3464,7 +3463,7 @@ export function makeClaudeQueryOptions(input: {
     launchArgSettings:
       input.launchArgSettings ??
       (typeof input.sdkSettings === "object" ? input.sdkSettings : undefined),
-    modelSelection: input.modelSelection,
+    selection: compiledSelection,
     settings: input.settings,
   });
   const selectionSettings =
@@ -3723,7 +3722,7 @@ const CLAUDE_RESTRICTED_REVIEW_SYSTEM_PROMPT =
  * launch arguments, and no MCP server but the assignment's, in the assignment's empty directory.
  */
 function makeRestrictedClaudeQueryOptions(input: {
-  readonly modelSelection: ModelSelection;
+  readonly selection: CompiledClaudeModelSelection;
   readonly nativeThreadId: string;
   readonly resume: boolean;
   readonly resumeSessionAt?: string;
@@ -3732,7 +3731,7 @@ function makeRestrictedClaudeQueryOptions(input: {
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers: NonNullable<ClaudeQueryOptions["mcpServers"]>;
 }): ClaudeAgentSdkQueryOptions {
-  const selection = compileClaudeModelSelection(input.modelSelection);
+  const { selection } = input;
   const threadIdentity: ClaudeAgentSdkThreadIdentity = input.resume
     ? { resume: input.nativeThreadId }
     : { sessionId: input.nativeThreadId };
@@ -3827,6 +3826,7 @@ const RESTRICTED_CLAUDE_REVIEW_CONTEXT_ROWS: ReadonlySet<string> = new Set([
 export function restrictedClaudeReview(input: {
   readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
+  readonly modelCatalog: ClaudeModelCatalog;
 }): Effect.Effect<
   McpProviderSession.ReviewAssignmentSession | undefined,
   McpProviderSession.ReviewAssignmentRefusedError
@@ -3852,7 +3852,10 @@ export function restrictedClaudeReview(input: {
   if (input.turnInput.autoModeInstructions !== undefined) {
     return refuse("auto mode is not supported");
   }
-  if (compileClaudeModelSelection(input.turnInput.modelSelection).settings.ultracode === true) {
+  if (
+    compileClaudeModelSelection(input.turnInput.modelSelection, input.modelCatalog).settings
+      .ultracode === true
+  ) {
     return refuse("ultracode is not supported");
   }
   return Effect.succeed(session);
@@ -4954,10 +4957,10 @@ function claudeRequestsThinkingSummaries(
  */
 export function claudeFlagSettings(input: {
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
-  readonly modelSelection: ModelSelection;
+  readonly selection: CompiledClaudeModelSelection;
   readonly settings: ClaudeSettings | undefined;
 }): ClaudeSdkSettings | undefined {
-  const selection = compileClaudeModelSelection(input.modelSelection);
+  const { selection } = input;
   const autoCompactWindow = input.settings?.autoCompactWindow;
   const launchArgSettings: ClaudeSdkSettings =
     input.launchArgSettings === undefined ? {} : claudeSdkShapedSettings(input.launchArgSettings);
@@ -7440,7 +7443,7 @@ function claudeProposedPlan(input: unknown): string | null {
 export interface ClaudeAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: ClaudeSettings;
-  readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
+  readonly modelCatalog: Effect.Effect<ClaudeModelCatalog>;
   readonly environment: NodeJS.ProcessEnv;
   readonly attachmentsDir: string;
   /** Where to link the shared skills folder; without it, Claude gets no shared skills. */
@@ -7559,9 +7562,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     },
   );
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
-  const loadModelCatalog = (
-    adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
-  ).pipe(
+  const loadModelCatalog = adapterOptions.modelCatalog.pipe(
     Effect.map((catalog) => scopeClaudeModelCatalog(catalog, adapterOptions.settings.customModels)),
   );
   // Reloaded at each turn and steer so downloaded manifest updates apply without a release.
@@ -7779,7 +7780,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     );
     const envWindow = envValue === undefined ? undefined : validWindow(Number(envValue));
     if (envWindow !== undefined) return envWindow;
-    const model = compileClaudeModelSelection(modelSelection).apiModelId.replace(/\[1m\]$/i, "");
+    const model = compileClaudeModelSelection(modelSelection, modelCatalog).apiModelId.replace(
+      /\[1m\]$/i,
+      "",
+    );
     const windowFrom = (settings: unknown) => {
       if (typeof settings !== "object" || settings === null) return undefined;
       const models = Reflect.get(settings, "modelSettings");
@@ -16769,9 +16773,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const policyFor = Effect.fnUntraced(function* (
             launchArgSettings: ClaudeSdkSettings | undefined,
           ) {
+            // A restricted review reads no settings files, so no settings route its model ids.
+            const catalog =
+              restrictedReview !== undefined
+                ? modelCatalog
+                : yield* routeModelCatalog(
+                    modelCatalog,
+                    turnInput.runtimePolicy.cwd,
+                    launchArgSettings,
+                  );
+            const compiledSelection = compileClaudeModelSelection(
+              turnInput.modelSelection,
+              catalog,
+            );
             const flagSettings = claudeFlagSettings({
               launchArgSettings,
-              modelSelection: turnInput.modelSelection,
+              selection: compiledSelection,
               settings: adapterOptions.settings,
             });
             const flagKey = encodeClaudeJson(flagSettings ?? {});
@@ -16811,6 +16828,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
             return {
               launchArgSettings,
+              catalog,
+              compiledSelection,
               turnCascade,
               queryPolicy,
               mcpOverrides,
@@ -16835,12 +16854,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const livePolicy = yield* policyFor(
             reusable === null ? yield* readLaunchArgSettings : reusable.launchArgSettings,
           );
-          let catalog = yield* routeModelCatalog(
-            modelCatalog,
-            turnInput.runtimePolicy.cwd,
-            livePolicy.launchArgSettings,
-          );
-          let compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
+          let { catalog, compiledSelection } = livePolicy;
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           // The live process can end while its settings are read.
           let existing = yield* Ref.get(queryContext);
@@ -16969,17 +16983,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           // Read before closing the live process so a bad path leaves it running.
-          const { launchArgSettings, turnCascade, queryPolicy, mcpOverrides, queryPolicyKey } =
+          const launchPolicy =
             reusable === null ? livePolicy : yield* policyFor(yield* readLaunchArgSettings);
-          catalog =
-            restrictedReview !== undefined
-              ? modelCatalog
-              : yield* routeModelCatalog(
-                  modelCatalog,
-                  turnInput.runtimePolicy.cwd,
-                  launchArgSettings,
-                );
-          compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
+          const { launchArgSettings, turnCascade, queryPolicy, mcpOverrides, queryPolicyKey } =
+            launchPolicy;
+          ({ catalog, compiledSelection } = launchPolicy);
           const onStop: HookCallback = () =>
             runPromise(
               Effect.gen(function* () {
@@ -17409,7 +17417,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const queryOptions: ClaudeAgentSdkQueryOptions =
             launchOptions.restricted !== undefined
               ? makeRestrictedClaudeQueryOptions({
-                  modelSelection: turnInput.modelSelection,
+                  selection: compiledSelection,
                   nativeThreadId,
                   resume: shouldResume,
                   ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
@@ -17839,6 +17847,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const restrictedReview = yield* restrictedClaudeReview({
               turnInput,
               mcpSession: yield* mcpSessions.read(turnInput.threadId),
+              modelCatalog,
             }).pipe(Effect.mapError(refusedRestrictedReview));
             yield* Ref.update(lastTurnRouteByNativeThread, (current) => {
               const updated = new Map(current);
@@ -19851,7 +19860,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       | "onSessionInit"
       | "modelCatalog"
       | "routeModelCatalog"
-    > = {},
+    >,
   ) {
     const { instanceId, environment, enabled, config } = input;
     const fileSystem = yield* FileSystem.FileSystem;

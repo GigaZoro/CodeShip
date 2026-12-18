@@ -27,7 +27,6 @@ import {
 } from "@t3tools/provider-core/server/textGenerationUtils";
 import { compileClaudeModelSelection, withClaudeSelectionSettings } from "../claudeModelOptions.ts";
 import {
-  BUNDLED_CLAUDE_MODEL_CATALOG,
   type ClaudeModelCatalog,
   resolveClaudeModelSlug,
   scopeClaudeModelCatalog,
@@ -243,8 +242,8 @@ function claudeCallUsage(
 
 export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(function* (
   claudeSettings: ClaudeSettings,
-  environment?: NodeJS.ProcessEnv,
-  modelCatalog: Effect.Effect<ClaudeModelCatalog> = Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
+  environment: NodeJS.ProcessEnv | undefined,
+  modelCatalog: Effect.Effect<ClaudeModelCatalog>,
   routeModelCatalog: (
     catalog: ClaudeModelCatalog,
     cwd: string,

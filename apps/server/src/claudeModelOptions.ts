@@ -10,7 +10,6 @@ import {
 import * as Effect from "effect/Effect";
 
 import {
-  BUNDLED_CLAUDE_MODEL_CATALOG,
   getClaudeCatalogModelCapabilities,
   normalizeClaudeCatalogEffort,
   resolveClaudeCatalogApiModelId,
@@ -39,7 +38,7 @@ export interface CompiledClaudeModelSelection {
  */
 export function verifyClaudeModelSelection(
   selection: ModelSelection,
-  catalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
+  catalog: ClaudeModelCatalog,
 ): Effect.Effect<CompiledClaudeModelSelection, ProviderOptionSelectionError> {
   const rawEffort = getModelSelectionStringOptionValue(selection, "effort")?.trim();
   if (rawEffort && rawEffort.length > 0) {
@@ -86,7 +85,7 @@ export function verifyClaudeModelSelection(
 
 export function compileClaudeModelSelection(
   selection: ModelSelection,
-  catalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
+  catalog: ClaudeModelCatalog,
 ): CompiledClaudeModelSelection {
   const capabilities = getClaudeCatalogModelCapabilities(catalog, selection.model);
   const descriptors = getProviderOptionDescriptors({
