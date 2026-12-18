@@ -88,6 +88,7 @@ import {
 } from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
+import { failNamingFolderHolders } from "../process/windowsFolderHolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { explicitBareRepositoryEnv } from "../vcs/VcsProcess.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -3759,7 +3760,11 @@ const make = Effect.gen(function* () {
     const removeFolder = (folder: string) =>
       fs
         .truncate(path.join(folder, LOG_FILE), 0)
-        .pipe(Effect.ignore, Effect.andThen(fs.remove(folder, { recursive: true, force: true })));
+        .pipe(
+          Effect.ignore,
+          Effect.andThen(fs.remove(folder, { recursive: true, force: true })),
+          Effect.catch(failNamingFolderHolders(folder)),
+        );
     yield* Effect.forEach(old, (row) =>
       releaseHolder(row.directory).pipe(
         Effect.andThen(removeFolder(row.directory)),

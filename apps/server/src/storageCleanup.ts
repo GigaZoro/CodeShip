@@ -63,6 +63,7 @@ import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointServi
 import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementService.ts";
 import { MAX_OVERDUE_ARM_MS } from "./orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
+import { failNamingFolderHolders } from "./process/windowsFolderHolders.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
@@ -2962,7 +2963,9 @@ const make = Effect.gen(function* () {
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
-              yield* fs.remove(worktreePath, { recursive: true });
+              yield* fs
+                .remove(worktreePath, { recursive: true })
+                .pipe(Effect.catch(failNamingFolderHolders(worktreePath)));
               entries.push({
                 ...entry,
                 outcome: "removed",

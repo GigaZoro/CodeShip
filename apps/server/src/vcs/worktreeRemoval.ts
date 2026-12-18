@@ -27,6 +27,7 @@ import {
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
+import { folderHoldersOf, formatFolderHolders } from "../process/windowsFolderHolders.ts";
 import { matchesSavedCaches } from "../workspace/setupCacheBackup.ts";
 import { verifyCopies, verifySavedPair, type SavedCopy } from "../workspace/worktreeBackup.ts";
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
@@ -564,6 +565,17 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       ...(cause === undefined ? {} : { cause }),
     });
   const notAWorktree = refuse(`'${worktreePath}' is not a working tree`);
+  const failedToDelete = (folders: ReadonlyArray<string>) => (cause: unknown) =>
+    folderHoldersOf(folders, cause).pipe(
+      Effect.flatMap((holders) =>
+        Effect.fail(
+          refuse(
+            `failed to delete '${worktreePath}'${holders.length > 0 ? `: ${formatFolderHolders(holders)}` : ""}`,
+            cause,
+          ),
+        ),
+      ),
+    );
   const windows = yield* HostProcess.isWindows;
   const legacyStage = windowsRemovalStage(worktreePath);
   let stage = legacyStage;
@@ -795,7 +807,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
         ),
       ),
       Effect.andThen(input.run([...statusConfig, "worktree", "remove", "--", worktreePath])),
-      Effect.mapError((cause) => refuse(`failed to delete '${worktreePath}'`, cause)),
+      Effect.catch(failedToDelete([worktreePath])),
     );
   }
   const approved = input.release;
@@ -1121,7 +1133,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     )
       return yield* changed;
     return result;
-  }).pipe(Effect.mapError((cause) => refuse(`failed to delete '${worktreePath}'`, cause)));
+  }).pipe(Effect.catch(failedToDelete([worktreePath, stage])));
 });
 
 /**
