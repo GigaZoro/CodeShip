@@ -491,7 +491,10 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       Effect.provideService(HostProcess.Platform, platform),
     );
     const child = yield* spawner.spawn(
-      ChildProcess.make(resolved.command, resolved.args, { shell: resolved.shell }),
+      ChildProcess.make(resolved.command, resolved.args, {
+        shell: resolved.shell,
+        forceKillAfter: "1 second",
+      }),
     );
     const [output, , exitCode] = yield* Effect.all(
       [

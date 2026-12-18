@@ -131,7 +131,9 @@ const output = Effect.fn("ServerDurations.output")(function* (
   cwd: string,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const child = yield* spawner.spawn(ChildProcess.make(exe, args, { cwd, stderr: "inherit" }));
+  const child = yield* spawner.spawn(
+    ChildProcess.make(exe, args, { cwd, stderr: "inherit", forceKillAfter: "1 second" }),
+  );
   const [code, text] = yield* Effect.all(
     [child.exitCode, Stream.mkString(Stream.decodeText(child.stdout))],
     { concurrency: 2 },
