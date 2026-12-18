@@ -2213,11 +2213,12 @@ export default function Sidebar({
     awaySummary !== null && awaySummary.finished + awaySummary.recovered > 0 ? awaySummary : null;
   const repairGroups = collectAutomationRepairs(threads, operatorBlockers.repairs, nowMs);
   const needsYouBoxShown =
-    repairGroups.length > 0 ||
-    needsYouThreads.length > 0 ||
-    finishedNotSeenThreads.length > 0 ||
-    operatorBlockers.blockers.length > 0 ||
-    whileAway !== null;
+    !isSearchingThreads &&
+    (repairGroups.length > 0 ||
+      needsYouThreads.length > 0 ||
+      finishedNotSeenThreads.length > 0 ||
+      operatorBlockers.blockers.length > 0 ||
+      whileAway !== null);
   const needsYouFocusFallbackRef = useRef<HTMLDivElement>(null);
   const signInWalk = useSignInWalk();
   const needsYouFocusProps = useNeedsYouFocusFallback(
@@ -4592,27 +4593,26 @@ export default function Sidebar({
     );
   };
   // One box, under the chat when its Details column offers a slot, else at the foot of the list.
-  const needsYouPanel =
-    needsYouBoxShown && !isSearchingThreads ? (
-      <SidebarNeedsYouPanel
-        rows={operatorBlockers.entries.flatMap((entry) =>
-          entry.type === "thread" ? [renderBoxRow(entry.thread, "box")] : [],
-        )}
-        laterRows={needsYouLaterThreads.map((thread) => renderBoxRow(thread, "later"))}
-        system={
-          <>
-            <SidebarNeedsYouSystemGroup selection={operatorBlockers} onSignIn={signInWalk.start} />
-            <AutomationRepairRows groups={repairGroups} onOpen={navigateToThread} />
-          </>
-        }
-        systemCount={operatorBlockers.blockers.length}
-        finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
-        onSettleAllFinished={settleAllFinished}
-        whileAway={whileAway}
-        onCaughtUp={markCaughtUp}
-        focusProps={needsYouFocusProps}
-      />
-    ) : null;
+  const needsYouPanel = needsYouBoxShown ? (
+    <SidebarNeedsYouPanel
+      rows={operatorBlockers.entries.flatMap((entry) =>
+        entry.type === "thread" ? [renderBoxRow(entry.thread, "box")] : [],
+      )}
+      laterRows={needsYouLaterThreads.map((thread) => renderBoxRow(thread, "later"))}
+      system={
+        <>
+          <SidebarNeedsYouSystemGroup selection={operatorBlockers} onSignIn={signInWalk.start} />
+          <AutomationRepairRows groups={repairGroups} onOpen={navigateToThread} />
+        </>
+      }
+      systemCount={operatorBlockers.blockers.length}
+      finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
+      onSettleAllFinished={settleAllFinished}
+      whileAway={whileAway}
+      onCaughtUp={markCaughtUp}
+      focusProps={needsYouFocusProps}
+    />
+  ) : null;
   return (
     <SidebarFolderDrop>
       <SidebarContent
