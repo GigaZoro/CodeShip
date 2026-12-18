@@ -95,7 +95,11 @@ vi.mock("../../components/ui/Button", () => ({
   ),
 }));
 vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
-vi.mock("../../components/ui/AppText", () => ({ AppText: Contents }));
+vi.mock("../../components/ui/AppText", () => ({
+  AppText: ({ className, children }: { className?: string; children?: ReactNode }) => (
+    <div className={className}>{children}</div>
+  ),
+}));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/ScreenScrollView", () => ({
   ScreenScrollView: ({
@@ -497,9 +501,12 @@ it("stops saying Updating on mobile once previous usage stays after every enviro
   const month = makeWindow(30, new Date("2026-11-21T18:56:00Z"));
   const week = makeWindow(7, new Date("2026-11-21T18:56:00Z"));
   const desk = { ...liveEnvironment("desk", "Desk"), summary: { ...observedSummary(), ...month } };
+  const headlineDimmed = () =>
+    screen.container.querySelector(".text-4xl")?.classList.contains("text-foreground-muted");
   state.requestedWindow = month;
   state.live = [desk];
   await screen.render();
+  expect(headlineDimmed()).toBe(false);
 
   state.requestedWindow = week;
   state.live = [{ ...desk, summary: null, isPending: true }];
@@ -507,12 +514,14 @@ it("stops saying Updating on mobile once previous usage stays after every enviro
   expect(screen.container.textContent).toContain("Showing previous usage for Desk");
   expect(screen.container.textContent).toContain("Updating…");
   expect(screen.container.querySelector('[aria-busy="true"]')).not.toBeNull();
+  expect(headlineDimmed()).toBe(true);
 
   state.live = [{ ...desk, summary: null, error: "Read failed" }];
   await screen.render();
   expect(screen.container.textContent).toContain("Showing previous usage for Desk");
   expect(screen.container.textContent).not.toContain("Updating…");
   expect(screen.container.querySelector('[aria-busy="true"]')).toBeNull();
+  expect(headlineDimmed()).toBe(true);
 });
 
 function observedSummary(contractVersion: number = USAGE_CONTRACT_VERSION) {

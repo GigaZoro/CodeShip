@@ -1135,6 +1135,23 @@ describe("usageFiguresProgress", () => {
       usageFiguresProgress(behind, { ...rolling, refreshing: true }).label,
     ]).toEqual([null, "Updating…"]);
   });
+
+  it.each([
+    { settled: false, progressLabel: null },
+    { settled: false, progressLabel: "Scanning provider transcripts…" },
+    { settled: true, progressLabel: null },
+    { settled: true, progressLabel: "Updating…" },
+  ])(
+    "shows only the environments' own label over the requested period (settled: $settled, label: $progressLabel)",
+    ({ settled, progressLabel }) => {
+      expect(
+        usageFiguresProgress(
+          { kept: false, settled, window: week },
+          { requestedWindow: week, progressLabel, refreshing: false },
+        ),
+      ).toEqual({ updating: false, label: progressLabel });
+    },
+  );
 });
 
 describe("settleUsageView identity", () => {
