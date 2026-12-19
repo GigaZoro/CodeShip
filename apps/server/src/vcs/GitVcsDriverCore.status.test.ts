@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - these fixtures observe native filesystem paths or Node child process behavior directly.
 import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -12,10 +13,12 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { layerChildProcessSpawner } from "../process/childProcessSpawner.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
@@ -24,10 +27,37 @@ import {
   makeTmpDir,
   writeTextFile,
   git,
+  gitHasAttrSource,
   initRepoWithCommit,
   layerServerConfig,
   makeSuccessfulHandle,
 } from "./GitVcsDriverCore.testkit.ts";
+
+// On Windows a merge driver killed with its Git resets its connection.
+const ignoreKilledDriverReset = (error: NodeJS.ErrnoException) => {
+  if (error.code !== "ECONNRESET") throw error;
+};
+
+// notes.md changes on both branches, so merging feature into main runs the `notes` merge driver.
+const commitDivergedNotes = (cwd: string, driverCommand: string) =>
+  Effect.gen(function* () {
+    yield* initRepoWithCommit(cwd);
+    yield* git(cwd, ["branch", "-M", "main"]);
+    yield* git(cwd, ["config", "merge.notes.driver", driverCommand]);
+    yield* writeTextFile(cwd, ".gitattributes", "notes.md merge=notes\n");
+    yield* writeTextFile(cwd, "notes.md", "old\n");
+    yield* git(cwd, ["add", "."]);
+    yield* git(cwd, ["commit", "-m", "notes"]);
+    yield* git(cwd, ["switch", "-c", "feature"]);
+    yield* writeTextFile(cwd, "notes.md", "feature\nold\n");
+    yield* writeTextFile(cwd, "feature.txt", "feature\n");
+    yield* git(cwd, ["add", "."]);
+    yield* git(cwd, ["commit", "-m", "feature"]);
+    yield* git(cwd, ["switch", "main"]);
+    yield* writeTextFile(cwd, "notes.md", "main\nold\n");
+    yield* git(cwd, ["commit", "-am", "main"]);
+    yield* git(cwd, ["switch", "feature"]);
+  });
 
 it.layer(layerTest)("Git repository status", (it) => {
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -222,6 +252,108 @@ it.layer(layerTest)("Git repository status", (it) => {
       const error = yield* Effect.flip(driver.countUnmergedCommits({ cwd }));
       assert.equal(error.operation, "GitVcsDriver.countUnmergedCommits.base");
     }),
+  );
+
+  it.effect(
+    "counts a rebased commit as merged when the repository's merge driver settles its conflict",
+    (ctx) =>
+      Effect.gen(function* () {
+        if (!gitHasAttrSource)
+          return ctx.skip("Needs Git 2.40 or later to read attributes from HEAD.");
+        const cwd = yield* makeTmpDir();
+        // Keeps main's side, as a release-notes driver keeps the notes main already has.
+        yield* commitDivergedNotes(cwd, "true");
+        // main ships the feature by rebase, its notes holding both sides' lines.
+        yield* git(cwd, ["switch", "main"]);
+        yield* writeTextFile(cwd, "notes.md", "main\nfeature\nold\n");
+        yield* writeTextFile(cwd, "feature.txt", "feature\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "feature, rebased"]);
+        yield* git(cwd, ["switch", "feature"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+
+        assert.equal(yield* driver.countUnmergedCommits({ cwd, baseRef: "main" }), 0);
+      }),
+  );
+
+  it.effect.each(["interrupt", "timeout"] as const)(
+    "a merge probe stopped by $0 while a merge driver runs leaves the driver's files out of the checkout",
+    (stop, ctx) =>
+      Effect.gen(function* () {
+        if (!gitHasAttrSource)
+          return ctx.skip("Needs Git 2.40 or later to read attributes from HEAD.");
+        const cwd = yield* makeTmpDir();
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const driverCwd = yield* Deferred.make<string>();
+        const sockets = new Set<NodeNet.Socket>();
+        const server = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeNet.createServer((socket) => {
+              sockets.add(socket);
+              socket.on("error", ignoreKilledDriverReset);
+              let received = "";
+              socket.setEncoding("utf8");
+              socket.on("data", (chunk: string) => {
+                received += chunk;
+                if (received.endsWith("\n"))
+                  Deferred.doneUnsafe(driverCwd, Exit.succeed(received.trimEnd()));
+              });
+            }),
+          ),
+          (server) =>
+            Effect.sync(() => {
+              for (const socket of sockets) socket.destroy();
+              server.close();
+            }),
+        );
+        yield* Effect.callback<void, Error>((resume) => {
+          server.once("error", (error) => resume(Effect.fail(error)));
+          server.listen(0, "127.0.0.1", () => resume(Effect.void));
+        });
+        const address = server.address();
+        if (address === null || typeof address === "string") return assert.fail("no TCP port");
+        // Reports where Git runs it, then holds the merge open until the test ends; Git has
+        // written its inputs by then.
+        const mergeDriver = pathService.join(yield* makeTmpDir(), "held-merge.cjs");
+        yield* fileSystem.writeFileString(
+          mergeDriver,
+          `const s = require('node:net').connect(${address.port}, '127.0.0.1', () => s.write(process.cwd() + '\\n')); s.resume(); s.on('error', () => process.exit(1)); s.on('close', () => process.exit(1));`,
+        );
+        yield* commitDivergedNotes(cwd, `"${process.execPath}" "${mergeDriver}" %O %A %B`);
+        // The server's spawner: on Windows only it ends a killed Git's merge driver, which otherwise
+        // keeps the scratch directory as its cwd and so in use.
+        const driver = yield* makeGitVcsDriverCore().pipe(Effect.provide(layerChildProcessSpawner));
+
+        const probe = yield* driver
+          .countUnmergedCommits({ cwd, baseRef: "main" })
+          .pipe(Effect.result, Effect.forkChild);
+        const scratch = yield* Deferred.await(driverCwd).pipe(
+          Effect.raceFirst(
+            Fiber.join(probe).pipe(
+              Effect.andThen(Effect.die("the probe ended before its merge driver started")),
+            ),
+          ),
+        );
+        if (stop === "interrupt") yield* Fiber.interrupt(probe);
+        else yield* TestClock.adjust("30 seconds");
+        const result = yield* Fiber.await(probe);
+
+        if (stop === "interrupt")
+          assert.isTrue(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause));
+        else
+          assert.deepInclude(
+            Exit.isSuccess(result) && Result.isFailure(result.value) ? result.value.failure : {},
+            { reason: "timed_out", cwd },
+          );
+        assert.deepEqual(
+          (yield* fileSystem.readDirectory(cwd)).filter((entry) =>
+            entry.startsWith(".merge_file_"),
+          ),
+          [],
+        );
+        assert.isFalse(yield* fileSystem.exists(scratch), "the scratch directory is removed");
+      }),
   );
 
   it.effect("does not open a project folder laid out as a bare repository", () =>

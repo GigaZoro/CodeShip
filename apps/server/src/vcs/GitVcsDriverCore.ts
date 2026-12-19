@@ -7998,11 +7998,40 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
       if (!Number.isFinite(bySha) || bySha <= 0) return 0;
       // A rebase or squash that shipped the same changes leaves the base's tree unchanged by HEAD.
-      const merged = yield* executeGit(
-        "GitVcsDriver.countUnmergedCommits.mergeTree",
-        cwd,
-        ["merge-tree", "--write-tree", "--end-of-options", base, "HEAD"],
-        { allowNonZeroExit: true },
+      const gitDir = (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.gitDir", cwd, [
+        "rev-parse",
+        "--absolute-git-dir",
+      ])).trim();
+      // A merge driver reads its inputs from .merge_file_* in Git's cwd, which a stopped Git leaves
+      // behind, so the merge runs in a scratch directory, with attributes from HEAD (Git 2.40+). A
+      // merge only a driver settles stays conflicted, and its commits counted, on older Git or when
+      // the driver names a checkout-relative path.
+      const merged = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const scratch = yield* fileSystem
+            .makeTempDirectoryScoped({ prefix: "t3code-merge-check-" })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new GitCommandError({
+                    operation: "GitVcsDriver.countUnmergedCommits.mergeTree",
+                    command: "git",
+                    cwd,
+                    detail: "Could not create a scratch directory for the merge check.",
+                    cause,
+                  }),
+              ),
+            );
+          return yield* executeGit(
+            "GitVcsDriver.countUnmergedCommits.mergeTree",
+            scratch,
+            ["--git-dir", gitDir, "merge-tree", "--write-tree", "--end-of-options", base, "HEAD"],
+            { allowNonZeroExit: true, env: { GIT_ATTR_SOURCE: "HEAD" } },
+          );
+        }),
+      ).pipe(
+        // Name the checkout, not the scratch directory, which is gone by now.
+        Effect.mapError((error) => new GitCommandError({ ...error, cwd, cause: error.cause })),
       );
       if (merged.exitCode === 0) {
         const baseTree = (yield* runGitStdout("GitVcsDriver.countUnmergedCommits.baseTree", cwd, [

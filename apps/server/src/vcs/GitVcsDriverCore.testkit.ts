@@ -318,6 +318,8 @@ const [, gitMajor, gitMinor] =
   [];
 export const gitHasReftable =
   Number(gitMajor) > 2 || (Number(gitMajor) === 2 && Number(gitMinor) >= 45);
+export const gitHasAttrSource =
+  Number(gitMajor) > 2 || (Number(gitMajor) === 2 && Number(gitMinor) >= 40);
 
 export const gitWithStdin = (
   cwd: string,
