@@ -732,7 +732,13 @@ describe("SidebarThreadRow receded working rows", () => {
               <SortableThreadRow {...makeRowProps({ thread, variant: "folder" })} />
               <SortableThreadRow {...makeRowProps({ thread: draftThread, variant: "folder" })} />
               <SortableThreadRow {...makeRowProps({ thread: stalledThread })} />
-              <SortableThreadRow {...makeRowProps({ thread, variant: "slim" })} />
+              {/* Slim rows live on the Settled and Snoozed shelves. */}
+              <SortableThreadRow
+                {...makeRowProps({ thread, variant: "slim", variantAction: "unsettle" })}
+              />
+              <SortableThreadRow
+                {...makeRowProps({ thread, variant: "slim", variantAction: "unsnooze" })}
+              />
               <SortableThreadRow {...makeRowProps({ thread, variant: "line" })} />
             </ul>
           </div>
@@ -760,8 +766,13 @@ describe("SidebarThreadRow receded working rows", () => {
         ].join(", "),
       ),
     );
-    const [workingCard, , , stalledCard, workingSlim] = rows;
-    if (workingCard === undefined || stalledCard === undefined || workingSlim === undefined) {
+    const [workingCard, , , stalledCard, settledSlim, snoozedSlim] = rows;
+    if (
+      workingCard === undefined ||
+      stalledCard === undefined ||
+      settledSlim === undefined ||
+      snoozedSlim === undefined
+    ) {
       throw new Error("Rows missing");
     }
 
@@ -774,13 +785,12 @@ describe("SidebarThreadRow receded working rows", () => {
         applyThemePalette("system", appearance);
         const mode = `${statusColors} ${appearance}`;
         const recededColor = getComputedStyle(recededProbe).color;
-        for (const row of [workingCard, workingSlim]) {
+        const titledRows = { card: workingCard, settled: settledSlim, snoozed: snoozedSlim };
+        for (const [name, row] of Object.entries(titledRows)) {
           if (
             getComputedStyle(textElement(row, "Refactor the settings panel")).color !== recededColor
           ) {
-            failures.push(
-              `${mode} ${row.dataset.testid}: the resting title is not in the receded color`,
-            );
+            failures.push(`${mode} ${name}: the resting title is not in the receded color`);
           }
         }
         const attentionColor = getComputedStyle(attentionProbe).color;
