@@ -113,6 +113,39 @@ function commitThroughHook(input: {
   });
 }
 
+/**
+ * Commits through the hook and the installed `vp` with two partly staged files, `notes.txt` and
+ * `other.txt`, whose staged and unstaged edits are on different lines. The staged task rewrites
+ * `notes.txt` as `formatted` and leaves `other.txt` alone.
+ */
+function commitTwoPartlyStagedFiles<T>(
+  formatted: string,
+  use: (repo: {
+    readonly commit: NodeChildProcess.SpawnSyncReturns<string>;
+    readonly dir: string;
+    readonly run: (...args: ReadonlyArray<string>) => string;
+  }) => T,
+): T {
+  return withHookedRepo(RUN_INSTALLED_VP, ({ dir, git, run, write }) => {
+    write("vite.config.ts", 'export default { staged: { "*": "node format.cjs" } };\n');
+    write(
+      "format.cjs",
+      `for (const file of process.argv.slice(2).filter((file) => file.endsWith("notes.txt"))) require("node:fs").writeFileSync(file, ${JSON.stringify(formatted)});\n`,
+    );
+    write("notes.txt", "base\n");
+    write("other.txt", "one\ntwo\nthree\n");
+    run("add", "--", "vite.config.ts", "format.cjs", "notes.txt", "other.txt");
+    run("commit", "-q", "--no-verify", "-m", "base");
+    write("notes.txt", "staged\n");
+    write("other.txt", "ONE\ntwo\nthree\n");
+    run("add", "--", "notes.txt", "other.txt");
+    write("notes.txt", "unstaged\n");
+    write("other.txt", "ONE\ntwo\nTHREE\n");
+
+    return use({ commit: git("commit", "-q", "-m", "change"), dir, run });
+  });
+}
+
 /** The result of a commit the hook let through after running `commands`. */
 const committedAfter = (...commands: ReadonlyArray<string>) => ({
   committed: true,
@@ -171,21 +204,7 @@ describe("pre-commit hook", () => {
   // Without the backup nothing reverts a task's edit, so one that conflicts with the unstaged part of
   // a partly staged file fails the commit and leaves the file for the developer to resolve.
   it("keeps the unstaged part in a patch when a task's edit conflicts with it", () => {
-    withHookedRepo(RUN_INSTALLED_VP, ({ dir, git, run, write }) => {
-      write("vite.config.ts", 'export default { staged: { "*": "node format.cjs" } };\n');
-      write(
-        "format.cjs",
-        'for (const file of process.argv.slice(2)) require("node:fs").writeFileSync(file, "formatted\\n");\n',
-      );
-      write("notes.txt", "base\n");
-      run("add", "--", "vite.config.ts", "format.cjs", "notes.txt");
-      run("commit", "-q", "--no-verify", "-m", "base");
-      write("notes.txt", "staged\n");
-      run("add", "--", "notes.txt");
-      write("notes.txt", "unstaged\n");
-
-      const commit = git("commit", "-q", "-m", "change");
-
+    commitTwoPartlyStagedFiles("formatted\n", ({ commit, dir, run }) => {
       const runs = NodePath.join(dir, ".git/lint-staged");
       const patches = NodeFS.readdirSync(runs).map((id) =>
         NodeFS.readFileSync(NodePath.join(runs, id, "unstaged.patch"), "utf8"),
@@ -196,6 +215,24 @@ describe("pre-commit hook", () => {
       expect(run("stash", "list")).toBe("");
     });
   });
+
+  // lint-staged puts unstaged parts back with `git apply --3way` once a task's edit touches one, and
+  // that apply stages every part it restores; patches/vite-plus@1.8.0.patch puts the index back.
+  it.each([
+    { edit: "conflicts with", formatted: "formatted\n", committed: "one\ntwo\nthree" },
+    { edit: "matches", formatted: "unstaged\n", committed: "ONE\ntwo\nthree" },
+  ])(
+    "keeps another file's unstaged part out of the index when a task's edit $edit one",
+    ({ formatted, committed }) => {
+      commitTwoPartlyStagedFiles(formatted, ({ dir, run }) => {
+        expect(run("show", ":other.txt")).toBe("ONE\ntwo\nthree");
+        expect(run("show", "HEAD:other.txt")).toBe(committed);
+        expect(NodeFS.readFileSync(NodePath.join(dir, "other.txt"), "utf8")).toBe(
+          "ONE\ntwo\nTHREE\n",
+        );
+      });
+    },
+  );
 
   describe("agent context budget", () => {
     // Each JSON the budget test imports gets a case below, so a new one fails until the hook knows it.
