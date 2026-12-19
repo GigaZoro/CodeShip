@@ -4,6 +4,7 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
+  CommandId,
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
@@ -30,6 +31,7 @@ import {
   __setClientSettingsForTests,
 } from "../../hooks/useSettings";
 import { useComposerDraftStore } from "../../composerDraftStore";
+import { snoozeWakeLabel } from "../Sidebar.snooze";
 import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadOutboxStore } from "../../threadOutboxStore";
 import { TooltipProvider } from "../ui/tooltip";
@@ -708,6 +710,21 @@ describe("SidebarThreadRow receded working rows", () => {
     useComposerDraftStore
       .getState()
       .setPrompt(scopeThreadRef(localEnvId, draftThread.id), "Unsent follow-up");
+    // Naming can run while the thread works.
+    const regeneratingThread = makeShell(localEnvId, {
+      id: ThreadId.make("thread-receded-regenerating"),
+      title: "Rename the upload queue",
+      status: "running",
+      latestRunId: RunId.make("run-receded-regenerating"),
+      activeRunId: RunId.make("run-receded-regenerating"),
+      titleRegeneration: {
+        requestId: CommandId.make("command-receded-regenerating"),
+        startedAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
+      },
+    });
+    const wakeLabel = snoozeWakeLabel("2026-11-27T03:00:00.000Z", {
+      now: "2026-11-27T00:00:00.000Z",
+    });
     // Quiet past its stall limit, so it still works but reads as Stalled.
     const stalledThread = {
       ...makeShell(localEnvId, {
@@ -731,13 +748,27 @@ describe("SidebarThreadRow receded working rows", () => {
               <SortableThreadRow {...makeRowProps({ thread })} />
               <SortableThreadRow {...makeRowProps({ thread, variant: "folder" })} />
               <SortableThreadRow {...makeRowProps({ thread: draftThread, variant: "folder" })} />
+              <SortableThreadRow {...makeRowProps({ thread: draftThread })} />
               <SortableThreadRow {...makeRowProps({ thread: stalledThread })} />
+              <SortableThreadRow {...makeRowProps({ thread: regeneratingThread })} />
               {/* Slim rows live on the Settled and Snoozed shelves. */}
               <SortableThreadRow
                 {...makeRowProps({ thread, variant: "slim", variantAction: "unsettle" })}
               />
               <SortableThreadRow
-                {...makeRowProps({ thread, variant: "slim", variantAction: "unsnooze" })}
+                {...makeRowProps({
+                  thread: draftThread,
+                  variant: "slim",
+                  variantAction: "unsettle",
+                })}
+              />
+              <SortableThreadRow
+                {...makeRowProps({
+                  thread,
+                  variant: "slim",
+                  variantAction: "unsnooze",
+                  snoozeWakeLabelText: wakeLabel,
+                })}
               />
               <SortableThreadRow {...makeRowProps({ thread, variant: "line" })} />
             </ul>
@@ -751,7 +782,7 @@ describe("SidebarThreadRow receded working rows", () => {
       )
       .toBeVisible();
     await expect
-      .element(screen.getByTestId("sidebar-draft-indicator-thread-receded-draft"))
+      .element(screen.getByTestId("sidebar-draft-indicator-thread-receded-draft").first())
       .toBeInTheDocument();
     const sidebar = screen.getByTestId("sidebar").element() as HTMLElement;
     const recededProbe = screen.getByTestId("receded-probe").element() as HTMLElement;
@@ -766,15 +797,22 @@ describe("SidebarThreadRow receded working rows", () => {
         ].join(", "),
       ),
     );
-    const [workingCard, , , stalledCard, settledSlim, snoozedSlim] = rows;
+    const [workingCard, , , , stalledCard, regeneratingCard, settledSlim, , snoozedSlim] = rows;
     if (
       workingCard === undefined ||
       stalledCard === undefined ||
+      regeneratingCard === undefined ||
       settledSlim === undefined ||
       snoozedSlim === undefined
     ) {
       throw new Error("Rows missing");
     }
+    const titledRows = [
+      ["card", workingCard, thread.title],
+      ["regenerating", regeneratingCard, regeneratingThread.title],
+      ["settled", settledSlim, thread.title],
+      ["snoozed", snoozedSlim, thread.title],
+    ] as const;
 
     const checked: string[] = [];
     const failures: string[] = [];
@@ -785,11 +823,8 @@ describe("SidebarThreadRow receded working rows", () => {
         applyThemePalette("system", appearance);
         const mode = `${statusColors} ${appearance}`;
         const recededColor = getComputedStyle(recededProbe).color;
-        const titledRows = { card: workingCard, settled: settledSlim, snoozed: snoozedSlim };
-        for (const [name, row] of Object.entries(titledRows)) {
-          if (
-            getComputedStyle(textElement(row, "Refactor the settings panel")).color !== recededColor
-          ) {
+        for (const [name, row, title] of titledRows) {
+          if (getComputedStyle(textElement(row, title)).color !== recededColor) {
             failures.push(`${mode} ${name}: the resting title is not in the receded color`);
           }
         }
@@ -809,7 +844,9 @@ describe("SidebarThreadRow receded working rows", () => {
     }
     expect(checked.some((label) => label.includes('"Working"'))).toBe(true);
     expect(checked.some((label) => label.includes('"Stalled"'))).toBe(true);
-    expect(checked.some((label) => label.includes("Write the release notes"))).toBe(true);
+    expect(checked.some((label) => label.includes('card: "Write the release notes"'))).toBe(true);
+    expect(checked.some((label) => label.includes('slim: "Write the release notes"'))).toBe(true);
+    expect(checked.some((label) => label.includes(`"${wakeLabel}"`))).toBe(true);
     expect(checked.some((label) => label.includes("sidebar-row-slim"))).toBe(true);
     expect(checked.some((label) => label.includes("sidebar-row-line"))).toBe(true);
     expect(failures).toEqual([]);
