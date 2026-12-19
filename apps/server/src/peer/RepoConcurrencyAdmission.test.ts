@@ -10,6 +10,7 @@ import type {
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
@@ -5618,6 +5619,307 @@ describe("RepoConcurrencyAdmission.seatShares", () => {
         assert.deepEqual([...shares.peers], [[PEER_A_ID, 3 / 9]]);
         assert.deepEqual(yield* admission.recentDecisions!, []);
       }).pipe(Effect.provide(layer));
+    }),
+  );
+});
+
+describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
+  const HEAD = "a".repeat(40);
+  const REPO_KEY = REPO_IDENTITY.canonicalKey;
+
+  const pullRequest = (
+    snapshot: Partial<NonNullable<ThreadPullRequestLink["snapshot"]>> = {},
+  ): ThreadPullRequestLink =>
+    ({
+      host: "github.com",
+      repository: "GigaZoro/CodeShip",
+      number: 7,
+      url: "https://github.com/GigaZoro/CodeShip/pull/7",
+      source: "created",
+      linkedAt: "2026-12-19T00:00:00Z",
+      snapshot: {
+        state: "open",
+        title: "Submitted change",
+        headBranch: "topic",
+        baseBranch: "main",
+        isDraft: false,
+        updatedAt: null,
+        syncedAt: "2026-12-19T00:00:00Z",
+        ...snapshot,
+      },
+      stack: null,
+      watch: {
+        startedAt: "2026-12-19T00:00:00Z",
+        headSha: HEAD,
+        failedChecks: [],
+        passedChecks: [],
+        passed: false,
+        remarksThrough: "2026-12-19T00:00:00Z",
+        remarkIds: [],
+        conflicting: false,
+        wakes: 0,
+      },
+    }) as ThreadPullRequestLink;
+
+  const makeFixture = (
+    names: ReadonlyArray<string>,
+    link: ThreadPullRequestLink = pullRequest(),
+    wakeReason: "watched pull request" | null = "watched pull request",
+  ) => {
+    const threads = new Map<ThreadId, OrchestrationV2AppThread>();
+    const ids = names.map((name, index) => {
+      const id = ThreadId.make(`thread:${name}`);
+      threads.set(id, {
+        id,
+        title: name,
+        projectId: TARGET_PROJECT_ID,
+        worktreePath: `/wt/codeship-${name}`,
+        interactionMode: "default",
+        archivedAt: null,
+        createdAt: DateTime.makeUnsafe(`2026-12-19T0${index}:00:00Z`),
+        pullRequests: [link],
+      } as unknown as OrchestrationV2AppThread);
+      return id;
+    });
+    const worktrees = ids.map((threadId) => ({
+      threadId,
+      projectId: TARGET_PROJECT_ID,
+      revision: "submitted",
+      wakeReason,
+    }));
+    const activeWorkspaces: Array<ActiveTurnWorkspace> = [];
+    // Every checkout has unmerged commits; a clean one at HEAD is the pull request's head.
+    const git = { head: HEAD, dirty: false, defaultBranch: "main" as string | null, broken: false };
+    const worktreeCapacity = RepoWorktreeCapacity.layer.pipe(
+      Layer.provide(
+        Layer.mock(GitWorkflowService.GitWorkflowService)({
+          unmergedWork: () =>
+            Effect.sync(() => ({
+              refName: "topic",
+              changedFileCount: git.dirty ? 1 : 0,
+              unmergedCommitCount: 1,
+            })),
+          resolveCommit: () =>
+            git.broken ? Effect.die("git failed") : Effect.sync(() => ({ commitSha: git.head })),
+          resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+          resolveDefaultBranchName: () => Effect.sync(() => git.defaultBranch),
+        }),
+      ),
+    );
+    const deps = Layer.merge(
+      makeAdmissionDependencies({ threads, worktrees, activeWorkspaces }),
+      worktreeCapacity,
+    );
+    return { ids, threads, worktrees, activeWorkspaces, git, deps };
+  };
+
+  const provideFixture = (
+    deps: ReturnType<typeof makeFixture>["deps"],
+    env: Record<string, string> = {},
+  ) =>
+    Effect.provide(
+      deps.pipe(Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+    );
+
+  const readCapacity = (extra: Partial<MachinePlacement.ReadLocalCapacityDeps> = {}) =>
+    Effect.gen(function* () {
+      return yield* MachinePlacement.readLocalCapacityWithUnits({
+        hostResources: Option.some(yield* HostResources.HostResources),
+        memoryAdmission: yield* MemoryAdmission.MemoryAdmission,
+        projections: Option.some(yield* ProjectionStoreV2),
+        projects: yield* ProjectService.ProjectService,
+        readRepositoryIdentity: (yield* ProjectEnrichmentService.ProjectEnrichmentService)
+          .readRepositoryIdentity,
+        worktreeCapacity: yield* RepoWorktreeCapacity.RepoWorktreeCapacity,
+        ...extra,
+      }).pipe(withIsolatedMachineChecks);
+    });
+
+  const holders = (extra?: Partial<MachinePlacement.ReadLocalCapacityDeps>) =>
+    readCapacity(extra).pipe(
+      Effect.map(({ capacity }) =>
+        (capacity.implementationSlotHoldersByRepo?.[REPO_KEY] ?? []).map(({ title, reason }) => [
+          title,
+          reason,
+        ]),
+      ),
+    );
+
+  const counted = (extra?: Partial<MachinePlacement.ReadLocalCapacityDeps>) =>
+    readCapacity(extra).pipe(
+      Effect.map(({ capacity }) => [
+        capacity.activeImplementationThreadsByRepo?.[REPO_KEY] ?? 0,
+        capacity.occupiedImplementationSeats,
+      ]),
+    );
+
+  it.effect(
+    "a submitted thread holds no slot or seat until a turn, an uncommitted change or a HEAD move",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeFixture(["submitted"]);
+        const [threadId] = fixture.ids;
+        const worktree = fixture.worktrees[0]!;
+        yield* Effect.gen(function* () {
+          assert.deepEqual(yield* counted(), [0, 0]);
+
+          fixture.activeWorkspaces.push({
+            threadId: threadId!,
+            projectId: TARGET_PROJECT_ID,
+            worktreePath: "/wt/codeship-submitted",
+          });
+          assert.deepEqual(yield* counted(), [1, 1]);
+          fixture.activeWorkspaces.length = 0;
+
+          fixture.worktrees[0] = { ...worktree, revision: "uncommitted" };
+          fixture.git.dirty = true;
+          assert.deepEqual(yield* counted(), [1, 1]);
+
+          fixture.worktrees[0] = { ...worktree, revision: "moved" };
+          fixture.git.dirty = false;
+          fixture.git.head = "c".repeat(40);
+          assert.deepEqual(yield* counted(), [1, 1]);
+
+          fixture.worktrees[0] = { ...worktree, revision: "back at the head" };
+          fixture.git.head = HEAD;
+          assert.deepEqual(yield* counted(), [0, 0]);
+        }).pipe(provideFixture(fixture.deps));
+      }),
+  );
+
+  it.effect.each([
+    ["into another branch", { baseBranch: "stack-base" }],
+    ["in draft", { isDraft: true }],
+    ["sent back", { reviewDecision: "changes-requested" }],
+    ["with failing checks", { checksState: "failing" }],
+    ["with conflicts", { mergeability: "conflicting" }],
+    ["needing a rebase", { rebaseRequired: true }],
+    ["merged", { state: "merged" }],
+  ] as const)("a pull request %s keeps its slot", ([, snapshot]) =>
+    Effect.gen(function* () {
+      const fixture = makeFixture(["kept"], pullRequest(snapshot));
+      yield* Effect.gen(function* () {
+        assert.deepEqual(yield* counted(), [1, 1]);
+      }).pipe(provideFixture(fixture.deps));
+    }),
+  );
+
+  it.effect.each([
+    ["whose remote names no default branch", { defaultBranch: null }],
+    ["whose git check fails", { broken: true }],
+  ] as const)("a submitted checkout %s keeps its slot", ([, git]) =>
+    Effect.gen(function* () {
+      const fixture = makeFixture(["unchecked"]);
+      Object.assign(fixture.git, git);
+      yield* Effect.gen(function* () {
+        assert.deepEqual(yield* counted(), [1, 1]);
+      }).pipe(provideFixture(fixture.deps));
+    }),
+  );
+
+  it.effect(
+    "releases at most T3CODE_SUBMITTED_RELEASE_LIMIT submitted threads per repository, oldest first, and the repository cap by default",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeFixture(["oldest", "middle", "newest"]);
+        yield* Effect.gen(function* () {
+          assert.deepEqual(yield* holders(), [["newest", "watched pull request"]]);
+        }).pipe(provideFixture(fixture.deps, { T3CODE_SUBMITTED_RELEASE_LIMIT: "2" }));
+        yield* Effect.gen(function* () {
+          assert.deepEqual(yield* holders({ repoCap: () => Effect.succeed(1) }), [
+            ["middle", "watched pull request"],
+            ["newest", "watched pull request"],
+          ]);
+          assert.deepEqual(yield* holders(), []);
+        }).pipe(provideFixture(fixture.deps));
+        yield* Effect.gen(function* () {
+          assert.deepEqual(yield* counted(), [3, 3]);
+        }).pipe(provideFixture(fixture.deps, { T3CODE_SUBMITTED_RELEASE_LIMIT: "0" }));
+      }),
+  );
+
+  it.effect(
+    "a submitted thread with no reason of its own is released, and one over the limit holds as unmerged commits",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeFixture(["released", "kept"], pullRequest(), null);
+        yield* Effect.gen(function* () {
+          assert.deepEqual(yield* holders({ repoCap: () => Effect.succeed(1) }), [
+            ["kept", RepoWorktreeCapacity.UNMERGED],
+          ]);
+        }).pipe(provideFixture(fixture.deps));
+      }),
+  );
+
+  const admissionWith = (
+    fixture: ReturnType<typeof makeFixture>,
+    mode: "enforce" | "shadow",
+    limit: number,
+    records: Array<Record<string, unknown>> = [],
+  ) =>
+    RepoConcurrencyAdmission.layerLive({ limit }).pipe(
+      Layer.provide(fixture.deps),
+      Layer.provide(
+        Layer.succeed(AdmissionJournal.AdmissionJournal, {
+          recent: Effect.succeed([]),
+          record: (decision) =>
+            Effect.sync(() => void records.push(decision as Record<string, unknown>)),
+        }),
+      ),
+      Layer.provide(gateSettings(mode, limit)),
+    );
+
+  // Shadow mode judges the repository cap, enforce mode the machine's seats: both are full of
+  // idle holders here, which a woken holder is not judged against.
+  it.effect.each(["shadow", "enforce"] as const)(
+    "a submitted thread woken for rework in %s mode continues in its slot, not behind the work its release let in",
+    (mode) =>
+      Effect.gen(function* () {
+        const fixture = makeFixture(["rework", "parked-1", "parked-2"]);
+        const [rework, ...parked] = fixture.ids;
+        // Pull requests into another branch keep their slots and seats.
+        for (const id of parked) {
+          fixture.threads.set(id!, {
+            ...fixture.threads.get(id!)!,
+            pullRequests: [pullRequest({ baseBranch: "stack-base" })],
+          });
+        }
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const decision = yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: rework!,
+          });
+          assert.isTrue(decision.allowed);
+        }).pipe(Effect.provide(admissionWith(fixture, mode, 2)));
+      }),
+  );
+
+  it.effect("the woken thread leaves its release to the next submitted thread", () =>
+    Effect.gen(function* () {
+      const fixture = makeFixture(["woken", "next"]);
+      yield* Effect.gen(function* () {
+        const { capacity } = yield* readCapacity({
+          wakeThreadId: fixture.ids[0],
+          repoCap: () => Effect.succeed(1),
+        });
+        assert.deepEqual(capacity.implementationSlotHoldersByRepo?.[REPO_KEY] ?? [], []);
+      }).pipe(provideFixture(fixture.deps));
+    }),
+  );
+
+  it.effect("journals how many submitted threads a decision released", () =>
+    Effect.gen(function* () {
+      const fixture = makeFixture(["journaled-1", "journaled-2"]);
+      const records: Array<Record<string, unknown>> = [];
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const decision = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+        assert.deepEqual(
+          [decision.activeCount, records.map((record) => record.submittedReleased)],
+          [0, [2]],
+        );
+      }).pipe(Effect.provide(admissionWith(fixture, "enforce", 4, records)));
     }),
   );
 });

@@ -14,18 +14,35 @@ const MAX_SAMPLE_AGE_MS = 60_000;
 const INITIAL_SAMPLE_WAIT = "250 millis";
 const UNAVAILABLE = "worktree status unavailable";
 const UNCOMMITTED = "uncommitted work";
-const UNMERGED = "unmerged commits";
+export const UNMERGED = "unmerged commits";
 /** The slot is kept because the check has not answered, not because the worktree has work. */
 export const CHECK_PENDING = "worktree check pending";
 /** Every reason an idle thread's worktree keeps its slot. */
 export const WORKTREE_REASONS = [UNAVAILABLE, UNCOMMITTED, UNMERGED, CHECK_PENDING] as const;
+/** A clean worktree whose unmerged commits end at the head of a pull request into the default branch. */
+export const SUBMITTED = "submitted pull request";
+
+/** The head commit of a pull request and the branch it merges into. */
+export interface PullRequestHead {
+  readonly sha: string;
+  readonly baseBranch: string;
+}
 
 interface Worktree {
   readonly threadId: ThreadId;
   readonly cwd: string;
   readonly revision: string;
   readonly mergedPullRequestRepositoryKey?: string;
+  /** Pull requests whose head, when it is HEAD, makes the worktree's unmerged commits submitted. */
+  readonly submittedTo?: ReadonlyArray<PullRequestHead>;
 }
+
+const sameHeads = (
+  a: ReadonlyArray<PullRequestHead> = [],
+  b: ReadonlyArray<PullRequestHead> = [],
+) =>
+  a.length === b.length &&
+  a.every((head, index) => head.sha === b[index]?.sha && head.baseBranch === b[index]?.baseBranch);
 
 interface Sample {
   readonly reason: string | null;
@@ -50,11 +67,26 @@ const make = Effect.gen(function* () {
   const cache = new Map<ThreadId, Entry>();
   let lastPruneMs = 0;
 
+  // A remote with no named default branch submits nothing, so its worktree keeps its slot.
+  const isSubmitted = Effect.fnUntraced(function* (
+    cwd: string,
+    heads: ReadonlyArray<PullRequestHead>,
+  ) {
+    const { commitSha } = yield* git.resolveCommit({ cwd, revision: "HEAD" });
+    const atHead = heads.filter((head) => head.sha === commitSha);
+    if (atHead.length === 0) return false;
+    const defaultBranch = yield* git.resolveDefaultBranchName(
+      cwd,
+      yield* git.resolvePrimaryRemoteName(cwd),
+    );
+    return atHead.some((head) => head.baseBranch === defaultBranch);
+  });
+
   const refresh = Effect.fn("RepoWorktreeCapacity.refresh")(function* (
     worktree: Worktree,
     entry: Entry,
   ) {
-    const { threadId, cwd, mergedPullRequestRepositoryKey } = worktree;
+    const { threadId, cwd, mergedPullRequestRepositoryKey, submittedTo = [] } = worktree;
     if (cache.get(threadId) !== entry) return;
     const reason = yield* git
       .unmergedWork({
@@ -63,8 +95,16 @@ const make = Effect.gen(function* () {
           mergedPullRequestRepositoryKey === undefined ? {} : { mergedPullRequestRepositoryKey },
       })
       .pipe(
-        Effect.map(({ changedFileCount, unmergedCommitCount }) =>
-          changedFileCount > 0 ? UNCOMMITTED : unmergedCommitCount > 0 ? UNMERGED : null,
+        Effect.flatMap(({ changedFileCount, unmergedCommitCount }) =>
+          changedFileCount > 0
+            ? Effect.succeed(UNCOMMITTED)
+            : unmergedCommitCount === 0
+              ? Effect.succeed(null)
+              : submittedTo.length === 0
+                ? Effect.succeed(UNMERGED)
+                : isSubmitted(cwd, submittedTo).pipe(
+                    Effect.map((submitted) => (submitted ? SUBMITTED : UNMERGED)),
+                  ),
         ),
         Effect.timeout("10 seconds"),
         Effect.catchCause((cause) =>
@@ -104,7 +144,9 @@ const make = Effect.gen(function* () {
     const entry: Entry =
       previous?.worktree.cwd === worktree.cwd &&
       previous.worktree.revision === worktree.revision &&
-      previous.worktree.mergedPullRequestRepositoryKey === worktree.mergedPullRequestRepositoryKey
+      previous.worktree.mergedPullRequestRepositoryKey ===
+        worktree.mergedPullRequestRepositoryKey &&
+      sameHeads(previous.worktree.submittedTo, worktree.submittedTo)
         ? previous
         : { worktree, sample: undefined, pending: undefined };
     cache.set(worktree.threadId, entry);

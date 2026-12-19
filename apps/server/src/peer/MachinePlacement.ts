@@ -56,6 +56,7 @@ import { sourceControlDefinitions } from "../sourceControl/sourceControlDefiniti
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
+import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import {
   isCheckOrTestCommand,
@@ -124,7 +125,28 @@ export interface ReadLocalCapacityDeps extends SlotRepositoryDeps {
   readonly wakeLeavesPassiveIntent?: boolean | undefined;
   /** Publishes the tuned caps and landing waits to `orchestrator_capabilities`. */
   readonly repoCapTuner?: Option.Option<Pick<RepoCapTuner.RepoCapTuner["Service"], "published">>;
+  /**
+   * The implementation cap of the repository with these keys, which bounds how many submitted
+   * threads it releases; without it, `T3CODE_REPO_IMPLEMENTATION_CAP` or the initial cap.
+   */
+  readonly repoCap?: ((keys: ReadonlyArray<string>) => Effect.Effect<number>) | undefined;
 }
+
+/** Overrides how many submitted threads a repository releases; 0 releases none. */
+const SUBMITTED_RELEASE_LIMIT_ENV = "T3CODE_SUBMITTED_RELEASE_LIMIT";
+
+const readRepoCapOverride = Config.String(RepoCapTuning.REPO_IMPLEMENTATION_CAP_ENV).pipe(
+  Config.option,
+  Effect.map((raw) => RepoCapTuning.parseRepoCapOverride(Option.getOrUndefined(raw))),
+  Effect.orElseSucceed(() => null),
+);
+
+/** `T3CODE_SUBMITTED_RELEASE_LIMIT` as a nonnegative integer; null when unset or invalid. */
+const readReleaseLimit = Config.Int(SUBMITTED_RELEASE_LIMIT_ENV).pipe(
+  Config.option,
+  Effect.map((limit) => Option.getOrNull(Option.filter(limit, (value) => value >= 0))),
+  Effect.orElseSucceed(() => null),
+);
 
 export interface ResolveAutomaticPlacementInput {
   readonly scope: McpInvocationScope;
@@ -462,6 +484,26 @@ const isReadyPullRequest = (link: ThreadPullRequestLink) =>
   link.snapshot.reviewDecision !== "changes-requested";
 
 /**
+ * The heads of a thread's pull requests that its change is submitted in: ready ones its watch saw
+ * a head of, unless a failing check, conflict or required rebase sends the change back for rework.
+ */
+const submittedHeadsOf = (
+  thread: Pick<OrchestrationV2AppThread, "pullRequests">,
+): ReadonlyArray<RepoWorktreeCapacity.PullRequestHead> =>
+  (thread.pullRequests ?? []).flatMap((link) => {
+    const sha = (link.watch ?? link.endedWatch)?.headSha;
+    const { snapshot } = link;
+    return sha == null ||
+      snapshot === null ||
+      !isReadyPullRequest(link) ||
+      snapshot.checksState === "failing" ||
+      snapshot.mergeability === "conflicting" ||
+      snapshot.rebaseRequired === true
+      ? []
+      : [{ sha, baseBranch: snapshot.baseBranch }];
+  });
+
+/**
  * Where a change with no landing running waits to land: its ready pull requests' repositories,
  * with every key of a checkout the chat works in that one names, or its home without any.
  */
@@ -657,7 +699,6 @@ export interface WakeDelta {
 }
 
 export interface LocalCapacityWithUnits {
-  readonly wakeDrainsBuffer: boolean;
   readonly capacity: OrchestratorMcpMachineCapacity;
   /** Each counted landing unit on this machine by its landing chat, without `wakeThreadId`; kept off the wire. */
   readonly unitsByHead: ReadonlyMap<ThreadId, CountedUnit>;
@@ -679,6 +720,8 @@ export interface LocalCapacityWithUnits {
   readonly targetSlots: number;
   /** Finished units waiting to land under any of `targetRepoKeys`, each counted once. */
   readonly targetFinished: number;
+  /** Submitted threads released from their slots under any of `targetRepoKeys`, or anywhere without them. */
+  readonly submittedReleased: number;
 }
 
 /**
@@ -758,7 +801,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         return {
           occupiedImplementationSeats,
           finishedChangesByRepo,
-          finishedThreadIds,
           activeThreads,
           activeLandingCommands,
           activeImplementationThreadsByRepo,
@@ -773,6 +815,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           idleSeats: 0,
           targetSlots,
           targetFinished,
+          submittedReleased: 0,
         };
       }
 
@@ -870,6 +913,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let wakeUnitHead: ThreadId | undefined;
       let wakeMember: SeatMember | undefined;
       let idleSeats = 0;
+      let submittedReleased = 0;
 
       if (countedThreadIds.size > 0) {
         const threadEntries = yield* Effect.forEach(
@@ -928,9 +972,12 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
               (commandThreadIds.has(threadId) && "running command") ||
               worktree?.wakeReason ||
               null;
+            // A submitted thread that keeps its slot shows why it would without its pull request.
+            const parkedReason = reason ?? RepoWorktreeCapacity.UNMERGED;
+            const submittedTo = submittedHeadsOf(thread);
             const cwd = thread.worktreePath;
             const identity =
-              reason === null &&
+              (reason === null || (reason === "watched pull request" && submittedTo.length > 0)) &&
               worktree !== undefined &&
               cwd != null &&
               worktreeCapacity !== undefined
@@ -948,28 +995,54 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                   link.snapshot?.state === "merged" &&
                   (link.watch !== undefined || link.endedWatch !== undefined),
               );
-              reason = yield* worktreeCapacity.read({
+              const checked = yield* worktreeCapacity.read({
                 threadId,
                 cwd,
                 revision: worktree.revision,
                 ...(watchedMerge
                   ? { mergedPullRequestRepositoryKey: repositoryGroupingKeyOf(identity) }
                   : {}),
+                ...(submittedTo.length === 0 ? {} : { submittedTo }),
               });
+              if (checked === RepoWorktreeCapacity.SUBMITTED || reason === null) reason = checked;
             }
             if (reason === null && threadId !== deps.wakeThreadId) return null;
             const head = yield* repositories.unitHead(thread, readThread);
-            return { threadId, thread, head, reason, keys };
+            return { threadId, thread, head, reason, parkedReason, keys };
           }),
           // Each new checkout may run git once; the lookups are cached after that.
           { concurrency: 8 },
         );
+        type CountedThread = NonNullable<(typeof implementationThreads)[number]>;
+        const createdMs = ({ thread }: CountedThread) =>
+          thread.createdAt == null ? 0 : DateTime.toEpochMillis(thread.createdAt);
+        // The oldest submitted threads are released, so the same ones stay released between reads.
+        const submitted = implementationThreads
+          .filter(
+            (entry): entry is CountedThread =>
+              entry !== null &&
+              entry.reason === RepoWorktreeCapacity.SUBMITTED &&
+              entry.threadId !== deps.wakeThreadId &&
+              entry.keys.length > 0,
+          )
+          .toSorted((a, b) => createdMs(a) - createdMs(b) || a.threadId.localeCompare(b.threadId));
+        const released = new Set<ThreadId>();
+        if (submitted.length > 0) {
+          const override = yield* readReleaseLimit;
+          const defaultCap = (yield* readRepoCapOverride) ?? RepoCapTuning.REPO_CAP_INITIAL;
+          const releasedByKey = new Map<string, number>();
+          for (const entry of submitted) {
+            const limit =
+              override ??
+              (deps.repoCap === undefined ? defaultCap : yield* deps.repoCap(entry.keys));
+            if (!entry.keys.every((key) => (releasedByKey.get(key) ?? 0) < limit)) continue;
+            released.add(entry.threadId);
+            for (const key of entry.keys) releasedByKey.set(key, (releasedByKey.get(key) ?? 0) + 1);
+            if (targetRepoKeys === undefined || inTarget(entry.keys)) submittedReleased += 1;
+          }
+        }
         const units = new Map<ThreadId, Array<UnitMember>>();
-        const addToUnits = (
-          entry: NonNullable<(typeof implementationThreads)[number]>,
-          running: boolean,
-          lends: boolean,
-        ) => {
+        const addToUnits = (entry: CountedThread, running: boolean, lends: boolean) => {
           const unit = entry.head ?? entry.threadId;
           const members = units.get(unit) ?? [];
           const { lineage } = entry.thread;
@@ -992,8 +1065,10 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const running = (member: UnitMember) => member.running;
         for (const entry of implementationThreads) {
           if (entry === null || entry.threadId === deps.wakeThreadId) continue;
-          const { threadId, thread, head, reason, keys } = entry;
-          const holderReason = reason ?? "implementation";
+          if (released.has(entry.threadId)) continue;
+          const { threadId, thread, head, reason, parkedReason, keys } = entry;
+          const holderReason =
+            reason === RepoWorktreeCapacity.SUBMITTED ? parkedReason : (reason ?? "implementation");
           addToUnits(entry, isRunningReason(holderReason), LENDING_REASONS.has(holderReason));
           for (const key of keys) {
             (implementationSlotHoldersByRepo[key] ??= []).push({
@@ -1084,7 +1159,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       return {
         occupiedImplementationSeats,
         finishedChangesByRepo,
-        finishedThreadIds,
         activeThreads,
         activeLandingCommands,
         activeImplementationThreadsByRepo,
@@ -1099,6 +1173,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         idleSeats,
         targetSlots,
         targetFinished,
+        submittedReleased,
       };
     });
 
@@ -1120,9 +1195,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     const loadPerCore = hostMetrics.loadAverage1m / Math.max(1, hostMetrics.cpuCores);
 
     return {
-      wakeDrainsBuffer:
-        deps.wakeThreadId !== undefined &&
-        projectionCounts.finishedThreadIds.has(deps.wakeThreadId),
       capacity: {
         implementationBudget: yield* readImplementationBudget,
         occupiedImplementationSeats: projectionCounts.occupiedImplementationSeats,
@@ -1150,6 +1222,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       idleSeats: projectionCounts.idleSeats,
       targetSlots: projectionCounts.targetSlots,
       targetFinished: projectionCounts.targetFinished,
+      submittedReleased: projectionCounts.submittedReleased,
     };
   },
 );

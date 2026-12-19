@@ -1980,6 +1980,7 @@ const make = Effect.gen(function* () {
       projects,
       readRepositoryIdentity,
       repoCapTuner,
+      repoCap: Option.getOrUndefined(repoCapTuner)?.capFor,
       worktreeCapacity,
     });
 

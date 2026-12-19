@@ -384,6 +384,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
         projects,
         readRepositoryIdentity,
         repoCapTuner,
+        repoCap: Option.getOrUndefined(repoCapTuner)?.capFor,
         worktreeCapacity,
       }),
     peerLinks: peerLinks.value,
