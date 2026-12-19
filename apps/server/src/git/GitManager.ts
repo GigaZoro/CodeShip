@@ -2484,10 +2484,12 @@ export const make = Effect.gen(function* () {
     if (!upstreamHeadIsBase) {
       return { headContext, lookup: true };
     }
+    // A tracked remote in another repository only gave the branch its base; its copy of the name
+    // is someone else's branch, so origin, where a contributor publishes, comes first.
     const remoteName = yield* findRemoteTrackingRemote(
       cwd,
       details.branch,
-      headContext.remoteName,
+      headContext.isCrossRepository ? null : headContext.remoteName,
     ).pipe(Effect.orElseSucceed(() => null));
     if (remoteName === null) {
       // A fork's default branch can be a PR head. When that fork is origin it is also where new

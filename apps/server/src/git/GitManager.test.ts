@@ -3542,68 +3542,69 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
+  // A fork contributor's `checkout --track -b feature/from-upstream upstream/main`, with a pull
+  // request from the fork's copy of that branch into upstream.
+  const forkBranchFromUpstream = Effect.gen(function* () {
+    const repoDir = yield* makeTempDir("t3code-git-manager-");
+    yield* initRepo(repoDir);
+    const forkDir = yield* createBareRemote();
+    const upstreamDir = yield* createBareRemote();
+    yield* runGit(repoDir, ["remote", "add", "origin", forkDir]);
+    yield* runGit(repoDir, ["remote", "add", "upstream", upstreamDir]);
+    yield* runGit(repoDir, ["push", "origin", "main"]);
+    yield* runGit(repoDir, ["push", "upstream", "main"]);
+    yield* runGit(repoDir, ["remote", "set-head", "origin", "main"]);
+    yield* configureVisibleRemoteUrlWithLocalRewrite(
+      repoDir,
+      "origin",
+      "git@github.com:contributor/codething-mvp.git",
+      forkDir,
+    );
+    yield* configureVisibleRemoteUrlWithLocalRewrite(
+      repoDir,
+      "upstream",
+      "git@github.com:pingdotgg/codething-mvp.git",
+      upstreamDir,
+    );
+    yield* runGit(repoDir, ["checkout", "--track", "-b", "feature/from-upstream", "upstream/main"]);
+    yield* runGit(repoDir, ["commit", "--allow-empty", "-m", "Contribution"]);
+
+    const { service, calls } = createFakeSourceControlProvider({
+      prListByHeadSelector: {
+        "feature/from-upstream": [
+          {
+            number: 226,
+            title: "Contribution",
+            url: "https://github.com/pingdotgg/codething-mvp/pull/226",
+            baseRefName: "main",
+            headRefName: "feature/from-upstream",
+            state: "open",
+            isCrossRepository: true,
+            headRepositoryNameWithOwner: "contributor/codething-mvp",
+            headRepositoryOwnerLogin: "contributor",
+          },
+        ],
+      },
+    });
+    const { manager } = yield* makeManager({
+      sourceControlProvider: {
+        ...service,
+        createsChangeRequestsIn: ({ repository }) =>
+          Effect.succeed(repository === "pingdotgg/codething-mvp"),
+      },
+    });
+    const lookup = manager.branchPullRequest(
+      { cwd: repoDir, branch: "feature/from-upstream" },
+      { freshGitState: true },
+    );
+    return { repoDir, calls, lookup };
+  });
+
   it.effect(
     "branch PR lookup finds a fork branch started from upstream's default branch once pushed",
     () =>
       Effect.gen(function* () {
-        const repoDir = yield* makeTempDir("t3code-git-manager-");
-        yield* initRepo(repoDir);
-        const forkDir = yield* createBareRemote();
-        const upstreamDir = yield* createBareRemote();
-        yield* runGit(repoDir, ["remote", "add", "origin", forkDir]);
-        yield* runGit(repoDir, ["remote", "add", "upstream", upstreamDir]);
-        yield* runGit(repoDir, ["push", "origin", "main"]);
-        yield* runGit(repoDir, ["push", "upstream", "main"]);
-        yield* runGit(repoDir, ["remote", "set-head", "origin", "main"]);
-        yield* configureVisibleRemoteUrlWithLocalRewrite(
-          repoDir,
-          "origin",
-          "git@github.com:contributor/codething-mvp.git",
-          forkDir,
-        );
-        yield* configureVisibleRemoteUrlWithLocalRewrite(
-          repoDir,
-          "upstream",
-          "git@github.com:pingdotgg/codething-mvp.git",
-          upstreamDir,
-        );
-        yield* runGit(repoDir, [
-          "checkout",
-          "--track",
-          "-b",
-          "feature/from-upstream",
-          "upstream/main",
-        ]);
-        yield* runGit(repoDir, ["commit", "--allow-empty", "-m", "Contribution"]);
-
-        const { service, calls } = createFakeSourceControlProvider({
-          prListByHeadSelector: {
-            "feature/from-upstream": [
-              {
-                number: 226,
-                title: "Contribution",
-                url: "https://github.com/pingdotgg/codething-mvp/pull/226",
-                baseRefName: "main",
-                headRefName: "feature/from-upstream",
-                state: "open",
-                isCrossRepository: true,
-                headRepositoryNameWithOwner: "contributor/codething-mvp",
-                headRepositoryOwnerLogin: "contributor",
-              },
-            ],
-          },
-        });
-        const { manager } = yield* makeManager({
-          sourceControlProvider: {
-            ...service,
-            createsChangeRequestsIn: ({ repository }) =>
-              Effect.succeed(repository === "pingdotgg/codething-mvp"),
-          },
-        });
-        const lookup = manager.branchPullRequest(
-          { cwd: repoDir, branch: "feature/from-upstream" },
-          { freshGitState: true },
-        );
+        const { repoDir, calls, lookup } = yield* forkBranchFromUpstream;
 
         expect(yield* lookup).toBeNull();
         // `git push origin <branch>` publishes it without changing the upstream/main it tracks.
@@ -3611,6 +3612,17 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect((yield* lookup)?.number).toBe(226);
         expect(listedSelectors(calls)).toContain("feature/from-upstream");
       }),
+  );
+
+  it.effect("branch PR lookup in a fork takes the fork's copy of a name upstream also has", () =>
+    Effect.gen(function* () {
+      const { repoDir, lookup } = yield* forkBranchFromUpstream;
+      // A maintainer's branch of the same name, fetched from upstream.
+      yield* runGit(repoDir, ["push", "upstream", "feature/from-upstream"]);
+      yield* runGit(repoDir, ["push", "origin", "feature/from-upstream"]);
+
+      expect((yield* lookup)?.number).toBe(226);
+    }),
   );
 
   it.effect("branch PR lookup ignores the PR of a local branch the branch tracks", () =>
