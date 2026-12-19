@@ -139,6 +139,9 @@ const PID_FILE = "pid";
 // The wrapper older servers started on Windows, which a row without a job names.
 const LEGACY_WRAPPER_FILE = "run.ps1";
 const WINDOWS_SCRIPT = "command.ps1";
+// The launcher moves its script from here to WINDOWS_SCRIPT just before it asks WMI for the host,
+// so a launch whose launcher never ran leaves cleanup no host to look for.
+const WINDOWS_STAGED_SCRIPT = "command.staged.ps1";
 const LAUNCH_PENDING = "launch-pending";
 const LAUNCH_STARTED = "launch-started";
 const LAUNCH_CANCELLED = "launch-cancelled";
@@ -1930,7 +1933,7 @@ const make = Effect.gen(function* () {
     if (launching.has(row.task_id) || row.pid !== null || (!windows && row.unit !== null))
       return true;
     // A Windows record names its job before it launches; its host can publish after this read,
-    // once the launcher wrote the script it creates the host with.
+    // once its launcher moved into place the script it creates the host with.
     if (
       windows &&
       row.unit?.startsWith(jobUnitPrefix) &&
@@ -2595,11 +2598,12 @@ const make = Effect.gen(function* () {
     // trusts it only while it holds the process and its command line names this job.
     const host = yield* windowsJobHost;
     const scriptPath = path.join(directory, WINDOWS_SCRIPT);
+    const stagedScriptPath = path.join(directory, WINDOWS_STAGED_SCRIPT);
     const bashScriptPath = path.join(directory, "command.sh");
     if (shell === "bash") yield* fs.writeFileString(bashScriptPath, command);
     yield* writePowerShellScript(
       fs,
-      scriptPath,
+      stagedScriptPath,
       [
         "$ErrorActionPreference = 'Continue'",
         UTF8_OUTPUT,
@@ -2629,7 +2633,7 @@ const make = Effect.gen(function* () {
         // Windows folds names by a case table only it has, so the launcher keeps the last of the
         // spellings Windows reads as one name. It keeps them in a list: a dictionary key named
         // like a member (Values) hides that member in PowerShell.
-        `$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())).Split([char]0); $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $environment = [Collections.Generic.List[string]]::new(); for ($i = $entries.Length - 1; $i -ge 0; $i--) { if ($names.Add($entries[$i].Substring(0, [Math]::Max(0, $entries[$i].IndexOf('=', 1))))) { $environment.Insert(0, $entries[$i]) } }; $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'; $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $environment.ToArray(); CreateFlags = [uint32]${WINDOWS_HOST_CREATE_FLAGS} }; $commandLine = ${escapePowerShellStringLiteral(`${hostCommand} "`)} + $powershell + ${escapePowerShellStringLiteral(`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${windowsPathArgument(scriptPath)}`)}; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = ${escapePowerShellStringLiteral(directory)}; ProcessStartupInformation = $startup }; if ($r.ReturnValue -ne 0) { [Console]::Error.WriteLine("Win32_Process.Create returned $($r.ReturnValue)"); exit 1 }; $pidFile = ${escapePowerShellStringLiteral(path.join(directory, PID_FILE))}; $hostProcess = $null; try { $hostProcess = [Diagnostics.Process]::GetProcessById([int]$r.ProcessId) } catch [ArgumentException] {}; if ($null -ne $hostProcess) { try { $null = $hostProcess.Handle; if ((Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($hostProcess.Id)").CommandLine -cne $commandLine) { $hostProcess = $null } } catch { [Console]::Error.WriteLine("Could not watch the command host: $($_.Exception.Message)"); exit 1 } }; while (-not [IO.File]::Exists($pidFile)) { if (($null -eq $hostProcess -or $hostProcess.WaitForExit(50) -or [IO.File]::Exists(${escapePowerShellStringLiteral(statusPath)})) -and -not [IO.File]::Exists($pidFile)) { [Console]::Error.WriteLine('The command host ended before publishing its pid.'); exit 1 } }; Get-Content -LiteralPath $pidFile`,
+        `$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())).Split([char]0); $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $environment = [Collections.Generic.List[string]]::new(); for ($i = $entries.Length - 1; $i -ge 0; $i--) { if ($names.Add($entries[$i].Substring(0, [Math]::Max(0, $entries[$i].IndexOf('=', 1))))) { $environment.Insert(0, $entries[$i]) } }; $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'; $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $environment.ToArray(); CreateFlags = [uint32]${WINDOWS_HOST_CREATE_FLAGS} }; $commandLine = ${escapePowerShellStringLiteral(`${hostCommand} "`)} + $powershell + ${escapePowerShellStringLiteral(`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${windowsPathArgument(scriptPath)}`)}; try { [IO.File]::Move(${escapePowerShellStringLiteral(stagedScriptPath)}, ${escapePowerShellStringLiteral(scriptPath)}) } catch { [Console]::Error.WriteLine("Could not place the command script: $($_.Exception.Message)"); exit 1 }; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = ${escapePowerShellStringLiteral(directory)}; ProcessStartupInformation = $startup }; if ($r.ReturnValue -ne 0) { [Console]::Error.WriteLine("Win32_Process.Create returned $($r.ReturnValue)"); exit 1 }; $pidFile = ${escapePowerShellStringLiteral(path.join(directory, PID_FILE))}; $hostProcess = $null; try { $hostProcess = [Diagnostics.Process]::GetProcessById([int]$r.ProcessId) } catch [ArgumentException] {}; if ($null -ne $hostProcess) { try { $null = $hostProcess.Handle; if ((Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($hostProcess.Id)").CommandLine -cne $commandLine) { $hostProcess = $null } } catch { [Console]::Error.WriteLine("Could not watch the command host: $($_.Exception.Message)"); exit 1 } }; while (-not [IO.File]::Exists($pidFile)) { if (($null -eq $hostProcess -or $hostProcess.WaitForExit(50) -or [IO.File]::Exists(${escapePowerShellStringLiteral(statusPath)})) -and -not [IO.File]::Exists($pidFile)) { [Console]::Error.WriteLine('The command host ended before publishing its pid.'); exit 1 } }; Get-Content -LiteralPath $pidFile`,
       ],
       // Base64, since PowerShell decodes stdin with the console code page.
       stdin: Buffer.from(

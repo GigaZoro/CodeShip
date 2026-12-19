@@ -440,11 +440,14 @@ class Fixture {
         const quoted = (value: string) => `"${value}"`;
         const hostArguments = (directory: string) =>
           ["command", name, directory].map(quoted).join(" ");
+        // Passed on to the command as well, so the host and its child both carry it after their own
+        // arguments without being the host started for that folder.
+        const carried = hostArguments(path.join(home, "carried"));
         const running = yield* Effect.acquireRelease(
           Effect.sync(() =>
             NodeChildProcess.spawn(
               host,
-              [hostArguments(folder), ...[home, process.execPath, script].map(quoted)],
+              [hostArguments(folder), ...[home, process.execPath, script].map(quoted), carried],
               {
                 argv0: quoted(host),
                 windowsVerbatimArguments: true,
@@ -465,6 +468,7 @@ class Fixture {
           yield* invoke(["stop-launch", name, hostArguments(path.join(home, "command-1"))]),
           "not ours",
         );
+        assert.include(yield* invoke(["stop-launch", name, carried]), "not ours");
         assert.isNull(running.exitCode);
         assert.equal(
           yield* invoke([

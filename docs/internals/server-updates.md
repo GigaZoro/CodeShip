@@ -431,10 +431,12 @@ creates the command inside a named Job Object before any command code executes, 
 holds the job until the command ends. A restarted server opens the job, pins the recorded
 child process, and verifies its full 100 ns FILETIME creation identity and membership before stopping it.
 That identity stays a decimal string through IPC and persistence, and authorizes the stop. A launch
-whose gate closed before its host published a PID has no identity yet: once its launcher wrote
-`command.ps1`, recovery keeps it watched, and its job is stopped only when a member is a process
-whose command line holds the host arguments naming that command's folder, which only the host
-launched for that folder has. A reused job name never authorizes termination. Windows retains descendant membership even when an intermediate process
+whose gate closed before its host published a PID has no identity yet: once its launcher moved
+`command.ps1` into place, just before it asks WMI for the host, recovery keeps it watched, and its
+job is stopped only when a member is a process whose command line is the quoted host path followed
+by the host arguments naming that command's folder, as only the host launched for that folder
+starts. A launcher that never started, as when policy blocks the host it runs through, leaves no
+`command.ps1`, so cleanup has nothing to stop. A reused job name never authorizes termination. Windows retains descendant membership even when an intermediate process
 exits; PID ancestry snapshots cannot establish that ownership. The host closes admission
 and terminates the job before reporting completion. A host crash also terminates the job.
 

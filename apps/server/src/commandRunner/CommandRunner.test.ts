@@ -166,7 +166,18 @@ const providerShell = (shellEnvironment?: ProviderInstance["shellEnvironment"]) 
           : undefined,
       ),
   });
-/** Fails the Windows launch, after its scripts are written, and hands over the launcher's input. */
+/** Moves the launcher's script into place, as the Windows launcher does before Create. */
+const placeWindowsScript = (input: ProcessRunner.ProcessRunInput) => {
+  // Each path is a PowerShell literal, whose quotes (typographic ones too) are doubled.
+  const literal = "'((?:[^'\u2018-\u201b]|['\u2018-\u201b]{2})*)'";
+  const [, from, to] =
+    new RegExp(`\\[IO\\.File\\]::Move\\(${literal}, ${literal}\\)`)
+      .exec(input.args.join(" "))
+      ?.map((path) => path.replace(/(['\u2018-\u201b])\1/g, "$1")) ?? [];
+  assert.isDefined(to, "The launcher moves its script into place");
+  NodeFS.renameSync(from!, to!);
+};
+/** Fails the Windows launch where Create refuses it, and hands over the launcher's input. */
 const refuseWindowsLaunch = (
   processRunner: ProcessRunner.ProcessRunner["Service"],
   launcher: Deferred.Deferred<ProcessRunner.ProcessRunInput>,
@@ -174,7 +185,8 @@ const refuseWindowsLaunch = (
   run: (input) =>
     !input.args.some((arg) => arg.includes("Win32_Process -MethodName Create"))
       ? processRunner.run(input)
-      : Deferred.succeed(launcher, input).pipe(
+      : Effect.sync(() => placeWindowsScript(input)).pipe(
+          Effect.andThen(Deferred.succeed(launcher, input)),
           Effect.as({
             stdout: "",
             stderr: "Win32_Process.Create returned 9",
@@ -4137,6 +4149,8 @@ const windowsFixture = Effect.gen(function* () {
     stopRequests: [] as Array<ReadonlyArray<string>>,
     /** The arguments of each stop of a launch whose host published no pid. */
     launchStops: [] as Array<ReadonlyArray<string>>,
+    /** Runs as each stop of a launch whose host published no pid starts. */
+    onLaunchStop: Effect.void as Effect.Effect<void>,
     /** The pid and FILETIME pairs each stop of a command without a job started from. */
     treeStops: [] as Array<ReadonlyArray<string>>,
     /** What the host prints after it stops the processes a stop without a job starts from. */
@@ -4145,6 +4159,8 @@ const windowsFixture = Effect.gen(function* () {
     failGate: false,
     /** Its launches leave a job host whose startup stalls before it reaches its gate. */
     stalledHost: false,
+    /** False: its launcher cannot start, as where AppLocker or WDAC blocks the job host. */
+    launcherSpawns: true,
     failRead: "",
     launches: 0,
     kills: 0,
@@ -4265,6 +4281,13 @@ const windowsFixture = Effect.gen(function* () {
           }
           if (input.command === "job-host.exe" && input.args[0] === "stop-launch") {
             fixture.launchStops.push(input.args);
+            yield* fixture.onLaunchStop;
+            if (fixture.stopError !== "")
+              return {
+                ...processOutput(),
+                code: ChildProcessSpawner.ExitCode(1),
+                stderr: fixture.stopError,
+              };
             const member = jobs.get(input.args[1]!.split(".").at(-1)!);
             const entry = member === undefined ? undefined : processes.get(member.pid);
             // The host stops the job only when a member's command line holds the text it was given.
@@ -4277,6 +4300,13 @@ const windowsFixture = Effect.gen(function* () {
           }
           if (script.includes("Win32_Process -MethodName Create")) {
             fixture.launches++;
+            if (!fixture.launcherSpawns)
+              return yield* new ProcessRunner.ProcessSpawnError({
+                command: input.command,
+                argumentCount: input.args.length,
+                cause: new Error("Could not start the Windows process host job-host.exe (1260)"),
+              });
+            placeWindowsScript(input);
             const scriptPath = /-File "(.+command\.ps1)"/.exec(script)?.[1];
             assert.isDefined(scriptPath);
             return yield* fixture.launch(input, NodePath.dirname(scriptPath!));
@@ -4365,6 +4395,46 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         assert.include(message, "Win32_Process.Create returned 2");
         assert.notInclude(message, "AppLocker or WDAC");
       }),
+  );
+
+  it.effect("leaves cleanup nothing to stop when the Windows launcher never started", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-no-launcher");
+      const fixture = yield* windowsFixture;
+      fixture.state.launcherSpawns = false;
+      // The job host cannot run, so a stop it would make fails too, on every check.
+      fixture.state.stopError = "Could not start the Windows process host job-host.exe (1260)";
+      let job: string | undefined;
+      // The server also cleans up what earlier tests left behind; only this launch's stops count.
+      const ownStops = () => fixture.state.launchStops.filter((args) => args[1] === job);
+      const settled = yield* Deferred.make<void>();
+      fixture.state.onLaunchStop = Effect.suspend(() =>
+        ownStops().length > 0 ? Deferred.succeed(settled, undefined) : Effect.void,
+      ).pipe(Effect.asVoid);
+      let taskId: unknown;
+      const result = yield* withServer((runner) =>
+        runner
+          .run(callerOf(chat.threadId), keyed({ command: "echo blocked" }))
+          .pipe(Effect.tap(() => Deferred.await(settled))),
+      ).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (...args) => {
+          const [query, params] = args[0].compile();
+          if (query.includes("INSERT INTO command_runs") && params[1] === chat.threadId) {
+            taskId = params[0];
+            job = windowsJobName(NodePath.basename(String(params[7])));
+          }
+          return typeof taskId === "string"
+            ? observeDelivery(taskId, settled)(...args)
+            : Effect.succeed(args[0]);
+        }),
+        Effect.provide(fixture.layer),
+      );
+      assert.deepEqual(ownStops(), []);
+      assert.include(
+        (yield* taskOf(chat.threadId, result.taskId))?.result ?? "",
+        "Failed to spawn process 'powershell.exe'",
+      );
+    }),
   );
 
   it.effect.each(["cancelled", "already stopped"] as const)(
@@ -4747,8 +4817,10 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         // Cleanup that has no pid proves the host by its folder; one that read the late pid checks its identity.
         assert.deepEqual(
           {
-            launchStops: fixture.launchStops,
-            stops: fixture.stopRequests.map((args) => args.slice(0, 3)),
+            launchStops: fixture.launchStops.filter((args) => args[1] === job),
+            stops: fixture.stopRequests
+              .filter((args) => args[1] === job)
+              .map((args) => args.slice(0, 3)),
           },
           state === "running"
             ? {

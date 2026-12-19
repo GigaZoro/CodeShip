@@ -111,6 +111,12 @@ public static class CodeShipJobHost {
    return length==0 ? "" : Marshal.PtrToStringUni(Marshal.ReadIntPtr(p,IntPtr.Size),length/2);
   } finally { Marshal.FreeHGlobal(p); }
  }
+ // The launcher quotes the host path first, then its arguments: text a member only passes along
+ // sits elsewhere in its command line.
+ static bool LaunchedWith(string line, string arguments) {
+  int end=line.StartsWith("\"",StringComparison.Ordinal) ? line.IndexOf('"',1) : -1;
+  return end>0 && line.Substring(end+1).StartsWith(" "+arguments+" ",StringComparison.Ordinal);
+ }
  static void Publish(string path, string text) {
   File.WriteAllText(path + ".tmp", text);
   File.Move(path + ".tmp", path);
@@ -443,7 +449,7 @@ public static class CodeShipJobHost {
      try {
       bool inside;
       Check(IsProcessInJob(member,job,out inside));
-      if(inside && CommandLine(member).IndexOf(args[2],StringComparison.Ordinal)>=0) { Stop(job); return 0; }
+      if(inside && LaunchedWith(CommandLine(member),args[2])) { Stop(job); return 0; }
      } finally { CloseHandle(member); }
     }
     Console.WriteLine("Job not ours: no member is this command's host.");
