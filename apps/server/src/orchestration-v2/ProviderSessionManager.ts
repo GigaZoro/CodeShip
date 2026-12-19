@@ -2237,41 +2237,61 @@ export const layerWithOptions = (
         scope: Scope.Closeable,
         annotations: { readonly providerSessionId?: ProviderSessionId; readonly reason: string },
       ) {
-        // scope-close-awaited: joined below, and tracked in pendingScopeCloses until it ends.
-        const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
-          Effect.tap(() => Effect.sync(() => scopeWorkspaces.delete(scope))),
-          Effect.exit,
-          Effect.forkDetach({ startImmediately: true }),
-          Effect.tap((fiber) =>
-            Effect.sync(() => {
-              pendingScopeCloses.add(fiber);
-              fiber.addObserver(() => pendingScopeCloses.delete(fiber));
-            }),
-          ),
-          Effect.uninterruptible,
-        );
-        const closeExit = yield* withinScopeCloseDeadline(Fiber.join(closeFiber));
-        if (Option.isNone(closeExit)) {
-          yield* Effect.logWarning("orchestration-v2.provider-session-scope-close-timeout", {
-            ...annotations,
-            timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
-          });
-          yield* Fiber.join(closeFiber).pipe(
-            Effect.flatMap((exit) =>
-              Exit.isFailure(exit)
-                ? Effect.logWarning("orchestration-v2.provider-session-scope-close-failed", {
-                    ...annotations,
-                    cause: exit.cause,
-                  })
-                : Effect.logInfo(
-                    "orchestration-v2.provider-session-scope-close-completed-late",
-                    annotations,
-                  ),
+        // Once the caller stops waiting, at the deadline or by interruption, whichever of it and the
+        // close ends last logs how the close ended; both checks are synchronous, so exactly one does.
+        let endedClose: Exit.Exit<void> | undefined;
+        let callerStoppedWaiting = false;
+        const logCloseOutcome = (exit: Exit.Exit<void>) =>
+          Exit.isFailure(exit)
+            ? Effect.logWarning("orchestration-v2.provider-session-scope-close-failed", {
+                ...annotations,
+                cause: exit.cause,
+              })
+            : Effect.logInfo(
+                "orchestration-v2.provider-session-scope-close-completed-late",
+                annotations,
+              );
+        const stopWaiting = Effect.suspend(() => {
+          if (endedClose !== undefined) return logCloseOutcome(endedClose);
+          callerStoppedWaiting = true;
+          return Effect.void;
+        });
+        // Only the wait is interruptible: an interruption that arrives while the close starts still
+        // reaches the caller's stopWaiting.
+        return yield* Effect.uninterruptibleMask((restore) =>
+          // scope-close-awaited: joined below, and tracked in pendingScopeCloses until it ends.
+          Scope.close(scope, Exit.void).pipe(
+            Effect.tap(() => Effect.sync(() => scopeWorkspaces.delete(scope))),
+            Effect.exit,
+            Effect.tap((exit) =>
+              Effect.suspend(() => {
+                if (callerStoppedWaiting) return logCloseOutcome(exit);
+                endedClose = exit;
+                return Effect.void;
+              }),
             ),
-            Effect.forkDetach,
-          );
-        }
-        return closeExit;
+            Effect.forkDetach({ startImmediately: true }),
+            Effect.tap((fiber) =>
+              Effect.sync(() => {
+                pendingScopeCloses.add(fiber);
+                fiber.addObserver(() => pendingScopeCloses.delete(fiber));
+              }),
+            ),
+            Effect.flatMap((closeFiber) =>
+              restore(withinScopeCloseDeadline(Fiber.join(closeFiber))).pipe(
+                Effect.onInterrupt(() => stopWaiting),
+              ),
+            ),
+            Effect.tap((closeExit) =>
+              Option.isNone(closeExit)
+                ? Effect.logWarning("orchestration-v2.provider-session-scope-close-timeout", {
+                    ...annotations,
+                    timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
+                  }).pipe(Effect.andThen(stopWaiting))
+                : Effect.void,
+            ),
+          ),
+        );
       });
 
       const releaseEntry = (input: {

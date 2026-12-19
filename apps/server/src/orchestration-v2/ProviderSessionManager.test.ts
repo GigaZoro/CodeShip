@@ -36,6 +36,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -4844,10 +4845,22 @@ it.effect(
     }),
 );
 
+const captureLogs = (logs: Array<Logger.Options<unknown>>) =>
+  Logger.layer([Logger.make((entry) => logs.push(entry))], { mergeWithExisting: false });
+
+const scopeCloseLogMessages = (logs: ReadonlyArray<Logger.Options<unknown>>) =>
+  logs
+    .map((entry) => entry.message)
+    .flat()
+    .filter(
+      (message) => typeof message === "string" && message.includes("provider-session-scope-close"),
+    );
+
 it.effect(
   "ProviderSessionManagerV2 shutdown waits for a session close its release stopped waiting for",
   () =>
     Effect.gen(function* () {
+      const logs: Array<Logger.Options<unknown>> = [];
       const state = yield* Ref.make(emptyState);
       const scopeCloseReached = yield* Deferred.make<void>();
       const scopeCloseMayEnd = yield* Deferred.make<void>();
@@ -4888,13 +4901,17 @@ it.effect(
             hangSessionScopeClose: true,
             scopeCloseReached,
             scopeCloseMayEnd,
-          }),
+          }).pipe(Layer.provideMerge(captureLogs(logs))),
         ),
         Effect.andThen(Ref.get(state)),
         Effect.map((current) => current.closeCount),
       );
 
       assert.equal(closeCount, 1);
+      assert.deepStrictEqual(scopeCloseLogMessages(logs), [
+        "orchestration-v2.provider-session-scope-close-timeout",
+        "orchestration-v2.provider-session-scope-close-completed-late",
+      ]);
     }),
 );
 
@@ -4948,6 +4965,53 @@ it.effect(
       );
 
       assert.equal(closeCount, 1);
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 logs how a session close ends after its release was interrupted",
+  () =>
+    Effect.gen(function* () {
+      const logs: Array<Logger.Options<unknown>> = [];
+      const state = yield* Ref.make(emptyState);
+      const scopeCloseReached = yield* Deferred.make<void>();
+      const scopeCloseMayEnd = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-interrupted-close-fails");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const release = yield* manager
+          .release({ providerSessionId, reason: "idle_timeout" })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(scopeCloseReached);
+        yield* Fiber.interrupt(release);
+        // The provider process fails to stop after nothing waits for its close any more.
+        yield* Deferred.die(scopeCloseMayEnd, new Error("provider process did not stop"));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            hangSessionScopeClose: true,
+            scopeCloseReached,
+            scopeCloseMayEnd,
+          }).pipe(Layer.provideMerge(captureLogs(logs))),
+        ),
+      );
+
+      assert.deepStrictEqual(scopeCloseLogMessages(logs), [
+        "orchestration-v2.provider-session-scope-close-failed",
+      ]);
     }),
 );
 
