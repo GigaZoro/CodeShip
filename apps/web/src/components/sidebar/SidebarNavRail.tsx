@@ -38,7 +38,7 @@ import {
 } from "../usage/UsageLimitsGlance";
 import { resolveRailDestination, useNavigateToMainApp } from "./mainAppLocation";
 import { useNavigateToRailPage } from "./RailGroupTabs";
-import { SidebarMachinesLink } from "./SidebarMachinesLink";
+import { SidebarMachinesLink, useLeaveSidebar } from "./SidebarMachinesLink";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { useThreadsRailBadge } from "./useSidebarNavRailBadges";
@@ -104,9 +104,10 @@ function SidebarNavRailGlanceItem({
   isActive: boolean;
   title: string;
   renderActions: (close: () => void) => ReactNode;
-  children: ReactNode;
+  children: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const close = () => setOpen(false);
   return (
     <SidebarMenuItem>
       <Popover open={open} onOpenChange={setOpen}>
@@ -133,12 +134,12 @@ function SidebarNavRailGlanceItem({
         <PopoverPopup side="right" align="end" width="lg">
           <div className="flex flex-col gap-3">
             <PopoverTitle>{title}</PopoverTitle>
-            {children}
+            {children(close)}
             <div
               data-ui-usage-area="nav-rail"
               className="flex flex-wrap justify-end gap-2 border-t border-border/60 pt-3"
             >
-              {renderActions(() => setOpen(false))}
+              {renderActions(close)}
             </div>
           </div>
         </PopoverPopup>
@@ -229,15 +230,16 @@ export function SidebarNavRailUsageItem({
         </Button>
       )}
     >
-      <UsageLimitsGlance accounts={accounts} />
+      {() => <UsageLimitsGlance accounts={accounts} />}
     </SidebarNavRailGlanceItem>
   );
 }
 
 /** Mounted only while the Fleet glance is open, so the closed rail does not follow machines. */
-function FleetMachineRows() {
+function FleetMachineRows(props: { readonly onLeave: () => void }) {
   const machines = useSidebarMachines();
-  return <MachineRows machines={machines} />;
+  const leave = useLeaveSidebar(props.onLeave);
+  return <MachineRows machines={machines} onLeave={leave} />;
 }
 
 /** Its glance reads each machine, and opens the group's pages. */
@@ -277,7 +279,7 @@ export function SidebarNavRailFleetItem({
         </>
       )}
     >
-      <FleetMachineRows />
+      {(close) => <FleetMachineRows onLeave={close} />}
     </SidebarNavRailGlanceItem>
   );
 }

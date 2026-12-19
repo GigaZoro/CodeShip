@@ -2426,7 +2426,11 @@ export default function Sidebar({
     },
   );
   const reconnectEnvironment = useReconnectEnvironment();
-  const pairAgain = usePairAgain();
+  const pairAgain = usePairAgain({
+    onLeave: () => {
+      if (isMobile) setOpenMobile(false);
+    },
+  });
   const handleMachineFolderContextMenu = useStableCallback(
     (machine: SidebarMachine, position: { x: number; y: number }, source: ContextMenuSource) => {
       const api = readLocalApi();

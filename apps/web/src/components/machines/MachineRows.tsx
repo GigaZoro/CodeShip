@@ -58,10 +58,11 @@ export function machineStateLabel(machine: SidebarMachine): string {
 export function MachineConnectButton(props: {
   readonly machine: SidebarMachine;
   readonly describedBy: string;
+  readonly onLeave?: (() => void) | undefined;
 }) {
   const { machine } = props;
   const reconnect = useReconnectEnvironment();
-  const pairAgain = usePairAgain();
+  const pairAgain = usePairAgain({ onLeave: props.onLeave });
   const pairing = usePairingAgain(machine.environmentId);
   if (sidebarMachineNeedsPairing(machine)) {
     return (
@@ -180,6 +181,7 @@ function MachineRow(props: {
   readonly nearLimit: TightestLimit;
   /** Null while this client has no thread snapshot for the machine. */
   readonly counts: MachineThreadCounts | null;
+  readonly onLeave: (() => void) | undefined;
 }) {
   const { machine, load, nearLimit } = props;
   const nameId = useId();
@@ -260,7 +262,7 @@ function MachineRow(props: {
         ) : null}
       </div>
       {machine.disconnected ? (
-        <MachineConnectButton machine={machine} describedBy={nameId} />
+        <MachineConnectButton machine={machine} describedBy={nameId} onLeave={props.onLeave} />
       ) : null}
     </li>
   );
@@ -317,9 +319,13 @@ export function useMachineRowData(machines: readonly SidebarMachine[]): MachineR
 
 /**
  * Every machine at a glance: a healthy one is a quiet line and only an exception draws a bar.
- * Machines are polled only while this is mounted.
+ * Machines are polled only while this is mounted. `onLeave` runs when a row's action opens
+ * another page, so the popover holding the rows can close.
  */
-export function MachineRows(props: { readonly machines: readonly SidebarMachine[] }) {
+export function MachineRows(props: {
+  readonly machines: readonly SidebarMachine[];
+  readonly onLeave?: () => void;
+}) {
   const rows = useMachineRowData(props.machines);
   return (
     <div className="flex min-w-0 flex-col gap-2">
@@ -336,7 +342,7 @@ export function MachineRows(props: { readonly machines: readonly SidebarMachine[
       </p>
       <ul className="flex flex-col divide-y divide-border/60">
         {rows.map(({ health: _health, tightest: _tightest, ...row }) => (
-          <MachineRow key={row.machine.environmentId} {...row} />
+          <MachineRow key={row.machine.environmentId} {...row} onLeave={props.onLeave} />
         ))}
       </ul>
     </div>

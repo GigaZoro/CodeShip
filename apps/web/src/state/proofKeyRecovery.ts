@@ -84,9 +84,12 @@ export function ProofKeyRecoveryCoordinator() {
 /**
  * The Pair again action for an environment this device lost the key for: through a connected
  * environment's full-access link when one can get a pairing, otherwise in the add-environment
- * dialog, with the machine filled in, for a pairing link from it.
+ * dialog, with the machine filled in, for a pairing link from it. `onLeave` runs just before it
+ * opens that dialog's page, so a popover the action sits in can close.
  */
-export function usePairAgain(): (environmentId: EnvironmentId) => Promise<void> {
+export function usePairAgain(options?: {
+  readonly onLeave?: (() => void) | undefined;
+}): (environmentId: EnvironmentId) => Promise<void> {
   const pairThroughLink = usePairThroughLink();
   const setPrefill = useAtomSet(addEnvironmentPrefillAtom);
   const navigate = useNavigate();
@@ -105,6 +108,7 @@ export function usePairAgain(): (environmentId: EnvironmentId) => Promise<void> 
       label: outcome?.label ?? environment.label,
       host: (outcome?.type === "manual" ? outcome.host : null) ?? environment.displayUrl,
     });
+    options?.onLeave?.();
     void navigate({ to: "/settings/connections" });
   };
 }

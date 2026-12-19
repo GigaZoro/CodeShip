@@ -1125,6 +1125,7 @@ function connectionStateText(
   if (!node.enabled && node.phase !== "unsupported") {
     return gt(msg("Off"));
   }
+  if (environment?.needsPairing === true) return gt(msg("Needs pairing"));
   if (refused) return gt(msg("Sign-in refused"));
   switch (node.phase) {
     case "connected":
