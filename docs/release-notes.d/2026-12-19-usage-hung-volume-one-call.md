@@ -1,0 +1,4 @@
+## 2026-12-19 — A hung disk holds at most one file system call during Usage scans
+
+- When a disk that holds transcripts stops answering, for example a network mount that went away, Usage scans now start at most one file system call on it, where they used to start one per file or folder until every Node file system thread was stuck. Saved usage, other disks and the rest of the server keep answering. This covers listing and reading transcripts, resolving a transcript folder's real path and disk, and the checks that a folder or an expired file still exists. A single file that stops answering before it opens holds back the rest of its disk the same way: Usage shows that disk's saved usage until the file answers.
+- An expired transcript whose existence check has not answered is no longer counted as deleted: it is checked again once the check returns, and its usage stays in Usage until a check finds the file gone.

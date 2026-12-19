@@ -75,7 +75,8 @@ import {
   USAGE_SCAN_CACHE_VERSION,
   type ScanCache,
 } from "./usageScanCache.ts";
-import { isPathCallPending, STAT_CONCURRENCY } from "./usageTranscriptReader.ts";
+import { isPathCallPending } from "./usageFileCallGate.ts";
+import { STAT_CONCURRENCY } from "./usageTranscriptReader.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 vi.mock("../../../../packages/provider-muse/src/server/sdk.ts", async (importOriginal) => {
@@ -6441,7 +6442,8 @@ describe("UsageService", () => {
           yield* TestClock.adjust("93 days");
           if (scenario === "does not finish") {
             const began = yield* Deferred.make<void>();
-            let hangs = true;
+            const release = yield* Deferred.make<void>();
+            const returned = yield* Deferred.make<void>();
             let checks = 0;
             const service = yield* UsageService.make.pipe(
               Effect.provideService(FileSystem.FileSystem, {
@@ -6451,9 +6453,13 @@ describe("UsageService", () => {
                     ? fs.exists(path)
                     : Effect.suspend(() => {
                         checks += 1;
-                        return hangs
-                          ? Deferred.succeed(began, undefined).pipe(Effect.andThen(Effect.never))
-                          : fs.exists(path);
+                        return checks > 1
+                          ? fs.exists(path)
+                          : Deferred.succeed(began, undefined).pipe(
+                              Effect.andThen(Deferred.await(release)),
+                              Effect.andThen(fs.exists(path)),
+                              Effect.ensuring(Deferred.succeed(returned, undefined)),
+                            );
                       }),
               }),
             );
@@ -6463,13 +6469,19 @@ describe("UsageService", () => {
             assert.strictEqual(totalOutputTokens(yield* Fiber.join(answer)), 0);
             yield* service.awaitPersisted;
             assert.deepStrictEqual(yield* storedFileKeys(stateDir), [transcript]);
-            hangs = false;
             // The backoff runs on time awake, so a wall clock stepped back does not stretch it.
             yield* TestClock.setTime((yield* Clock.currentTimeMillis) - 6 * HOUR_MS);
             yield* TestClock.adjust("59 minutes");
             assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
             assert.strictEqual(checks, 1);
+            // Past the backoff the first check has still not returned: no second check starts on
+            // its path, and the file is not taken as gone.
             yield* TestClock.adjust("1 minute");
+            assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
+            assert.strictEqual(checks, 1);
+            yield* Deferred.succeed(release, undefined);
+            yield* Deferred.await(returned);
+            yield* TestClock.adjust("1 hour");
             assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
             assert.strictEqual(checks, 2);
             yield* service.awaitPersisted;
@@ -6488,7 +6500,7 @@ describe("UsageService", () => {
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
   it.live(
-    "answers at the check time limit when more expired files hang than are checked at once",
+    "starts one existence check on a volume whose expired files all hang, and answers at the time limit",
     () =>
       Effect.gen(function* () {
         const { transcript, settings, home } = yield* setup;
@@ -6520,9 +6532,11 @@ describe("UsageService", () => {
           assert.strictEqual(yield* outputTokensAfterRestart, 5 * transcripts.length);
           denied = true;
           yield* TestClock.adjust("93 days");
-          const allBegan = yield* Deferred.make<void>();
+          const began = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const returned = yield* Deferred.make<void>();
           const checked: string[] = [];
-          let hangs = true;
+          let held = 0;
           const service = yield* UsageService.make.pipe(
             Effect.provideService(FileSystem.FileSystem, {
               ...fs,
@@ -6530,26 +6544,37 @@ describe("UsageService", () => {
                 transcripts.includes(path)
                   ? Effect.suspend(() => {
                       checked.push(path);
-                      if (!hangs) return fs.exists(path);
-                      return (
-                        checked.length === STAT_CONCURRENCY
-                          ? Deferred.succeed(allBegan, undefined)
-                          : Effect.void
-                      ).pipe(Effect.andThen(Effect.never));
+                      held += 1;
+                      return Deferred.succeed(began, undefined).pipe(
+                        Effect.andThen(Deferred.await(release)),
+                        Effect.andThen(fs.exists(path)),
+                        Effect.ensuring(
+                          Effect.suspend(() =>
+                            --held === 0 ? Deferred.succeed(returned, undefined) : Effect.void,
+                          ),
+                        ),
+                      );
                     })
                   : fs.exists(path),
             }),
           );
           const answer = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
-          yield* Deferred.await(allBegan);
+          yield* Deferred.await(began);
           yield* TestClock.adjust("5 seconds");
           assert.strictEqual(totalOutputTokens(yield* Fiber.join(answer)), 0);
-          assert.lengthOf(checked, STAT_CONCURRENCY);
-          const unreached = transcripts.filter((file) => !checked.includes(file));
-          hangs = false;
+          assert.lengthOf(checked, 1);
+          // While that check has not returned, a scan starts no call on its volume and answers.
           yield* TestClock.adjust("1 minute");
           assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
-          assert.deepStrictEqual(checked.slice(STAT_CONCURRENCY), unreached);
+          assert.lengthOf(checked, 1);
+          yield* Deferred.succeed(release, undefined);
+          yield* Deferred.await(returned);
+          yield* TestClock.adjust("1 hour");
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
+          assert.deepStrictEqual(
+            { checks: checked.length, files: new Set(checked).size },
+            { checks: transcripts.length + 1, files: transcripts.length },
+          );
         }).pipe(Effect.provide(layerService({ prefix: "usage-hung-checks", home, settings })));
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
@@ -8052,12 +8077,19 @@ describe("UsageService", () => {
             const release = Promise.withResolvers<void>();
             const readSecond = Promise.withResolvers<void>();
             yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()));
+            // The open answers, so the volume reads the second copy while this read hangs.
             using _open = vi.spyOn(NodeFSP, "open").mockImplementation(async (...args) => {
-              if (args[0] === first) {
-                entered.resolve();
-                await release.promise;
-              }
-              return actual.open(...args);
+              const handle = await actual.open(...args);
+              if (args[0] !== first) return handle;
+              const stat = handle.stat.bind(handle);
+              Object.defineProperty(handle, "stat", {
+                value: async () => {
+                  entered.resolve();
+                  await release.promise;
+                  return stat();
+                },
+              });
+              return handle;
             });
             const original = yield* UsageService.make;
             const base = yield* Effect.tracer;
@@ -8916,6 +8948,140 @@ describe("UsageService", () => {
         ),
       );
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live.each(["realPath", "stat"] as const)(
+    "starts one call on a source volume whose %s hangs, and answers from saved usage and other volumes",
+    (firstHung) =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        const claudeDir = NodePath.join(home, "claude", "projects");
+        yield* Effect.promise(async () => {
+          await NodeFSP.writeFile(transcript, claudeLine(1, 5));
+          const rollout = NodePath.join(home, "codex", "sessions", "rollout.jsonl");
+          await NodeFSP.mkdir(NodePath.dirname(rollout), { recursive: true });
+          await NodeFSP.writeFile(
+            rollout,
+            [
+              { type: "turn_context", payload: { model: "gpt-6-astra" } },
+              {
+                type: "event_msg",
+                timestamp: "2026-08-01T10:00:00Z",
+                payload: {
+                  type: "token_count",
+                  info: {
+                    last_token_usage: { input_tokens: 10, output_tokens: 7 },
+                    total_token_usage: { input_tokens: 10, output_tokens: 7 },
+                  },
+                },
+              },
+            ]
+              .map((line) => `${JSON.stringify(line)}\n`)
+              .join(""),
+          );
+        });
+        const actual = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let hung = false;
+        let held = 0;
+        const returned = Promise.withResolvers<void>();
+        const calls: string[] = [];
+        const onVolume = (target: unknown) =>
+          typeof target === "string" &&
+          (target === claudeDir || target.startsWith(claudeDir + NodePath.sep));
+        // Once the volume hangs, a call on it returns only after the release.
+        const enter = async (method: string, target: unknown) => {
+          if (!hung || !onVolume(target)) return false;
+          calls.push(`${method} ${String(target)}`);
+          if (method === "realPath" && firstHung === "stat") return false;
+          held += 1;
+          entered.resolve();
+          await release.promise;
+          return true;
+        };
+        const leave = (wasHeld: boolean) => {
+          if (wasHeld && --held === 0) returned.resolve();
+        };
+        const call = async <A>(method: string, target: unknown, run: () => Promise<A>) => {
+          const wasHeld = await enter(method, target);
+          try {
+            return await run();
+          } finally {
+            leave(wasHeld);
+          }
+        };
+        const callEffect = <A, E>(method: string, target: string, run: Effect.Effect<A, E>) =>
+          Effect.promise(() => enter(method, target)).pipe(
+            Effect.flatMap((wasHeld) =>
+              run.pipe(Effect.ensuring(Effect.sync(() => leave(wasHeld)))),
+            ),
+          );
+        using _stat = vi
+          .spyOn(NodeFSP, "stat")
+          .mockImplementation((...args) => call("stat", args[0], () => actual.stat(...args)));
+        using _readdir = vi
+          .spyOn(NodeFSP, "readdir")
+          .mockImplementation((...args) => call("readdir", args[0], () => actual.readdir(...args)));
+        using _open = vi
+          .spyOn(NodeFSP, "open")
+          .mockImplementation((...args) => call("open", args[0], () => actual.open(...args)));
+        yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()));
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          assert.strictEqual(yield* outputTokensAfterRestart, 12);
+          hung = true;
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              realPath: (path) => callEffect("realPath", path, fs.realPath(path)),
+              exists: (path) => callEffect("exists", path, fs.exists(path)),
+            }),
+          );
+          const stuck = yield* service.readSummary(WINDOW).pipe(Effect.result, Effect.forkChild);
+          yield* Effect.promise(() => entered.promise);
+          yield* TestClock.adjust("299 seconds");
+          const atCutoff = yield* service
+            .readSummary({ ...WINDOW, awaitRefresh: true })
+            .pipe(Effect.result, Effect.forkChild);
+          yield* TestClock.adjust("1 second");
+          const stopped = yield* Fiber.join(atCutoff);
+          // A new service has no figures before its first scan resolves its directories.
+          assert.strictEqual(stopped._tag === "Failure" && stopped.failure.reason, "scanPending");
+          yield* Fiber.join(stuck);
+
+          for (let scan = 0; scan < 2; scan++) {
+            yield* TestClock.adjust("5 seconds");
+            const answered = yield* service.readSummary(WINDOW);
+            assert.deepStrictEqual(
+              {
+                tokens: totalOutputTokens(answered),
+                partialReason: answered.partialReason,
+                status: claudeSource(answered)?.status,
+              },
+              { tokens: 12, partialReason: undefined, status: "failed" },
+            );
+          }
+          assert.deepStrictEqual(
+            calls,
+            firstHung === "realPath"
+              ? [`realPath ${claudeDir}`]
+              : [`realPath ${claudeDir}`, `stat ${claudeDir}`],
+          );
+
+          release.resolve();
+          yield* Effect.promise(() => returned.promise);
+          hung = false;
+          yield* TestClock.adjust("5 seconds");
+          const healthy = yield* service.readSummary(WINDOW);
+          assert.deepStrictEqual(
+            { tokens: totalOutputTokens(healthy), status: claudeSource(healthy)?.status },
+            { tokens: 12, status: "ok" },
+          );
+        }).pipe(Effect.provide(layerService({ prefix: "usage-hung-volume", home, settings })));
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
   it.live("uses a completed window at the deadline only with matching pricing settings", () =>
     Effect.gen(function* () {

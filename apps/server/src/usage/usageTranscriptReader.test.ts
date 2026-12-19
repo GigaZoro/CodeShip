@@ -660,7 +660,7 @@ describe("readPhysicalSourceId", () => {
       `${mountPoint}/users/user/.claude/projects`,
       scope,
       "linux",
-      mountInfoPath,
+      { mountInfoPath },
     );
     assert.strictEqual(wslId, physicalSourceIdOf(scope, windowsPath));
   });
@@ -670,8 +670,8 @@ describe("readPhysicalSourceId", () => {
       (escaped) => `90 81 8:48 / ${escaped}/Users rw,relatime - ext4 /dev/sdd rw`,
     );
     const projects = `${mountPoint}/Users/User/.claude/projects`;
-    assert.isUndefined(await readPhysicalSourceId(projects, scope, "linux", mountInfoPath));
-    assert.isUndefined(await readPhysicalSourceId(dir, scope, "linux", mountInfoPath));
-    assert.isUndefined(await readPhysicalSourceId(projects, undefined, "linux", mountInfoPath));
+    assert.isUndefined(await readPhysicalSourceId(projects, scope, "linux", { mountInfoPath }));
+    assert.isUndefined(await readPhysicalSourceId(dir, scope, "linux", { mountInfoPath }));
+    assert.isUndefined(await readPhysicalSourceId(projects, undefined, "linux", { mountInfoPath }));
   });
 });
