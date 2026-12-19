@@ -29,8 +29,9 @@ export interface FileCallGate {
 }
 
 /**
- * Stalled volumes that lanes of directories with no known device may leave before such a lane
- * starts no new call: those lanes may all sit on one hung volume.
+ * First calls that lanes of directories with no known device may have unanswered at once, running
+ * or abandoned: those lanes may all sit on one hung volume. A lane that would start one more waits
+ * while they run and is refused once they are abandoned.
  */
 export const UNKNOWN_DEVICE_STALL_LIMIT = 2;
 
@@ -65,6 +66,8 @@ export function makeFileCallGate(): FileCallGate {
   const devices = new Map<string, number>();
   const volumes = new Map<string, Volume>();
   const abandonedPaths = new Map<string, number>();
+  /** Running first calls of unknown-device lanes that have not answered. */
+  const unknownLeaders = new Set<Promise<void>>();
   let unknownDeviceStalls = 0;
 
   const release = (key: string, volume: Volume) => {
@@ -99,6 +102,14 @@ export function makeFileCallGate(): FileCallGate {
       ) {
         throw new PathCallPendingError();
       }
+      if (
+        leads &&
+        !deviceKnown &&
+        unknownDeviceStalls + unknownLeaders.size >= UNKNOWN_DEVICE_STALL_LIMIT
+      ) {
+        await untilSettled(Promise.race(unknownLeaders), signal);
+        continue;
+      }
       if (joined || waiting?.firstCall === undefined) break;
       // A first call abandoned unanswered leaves its volume stalled, so the next check refuses.
       await untilSettled(waiting.firstCall.promise, signal);
@@ -111,7 +122,10 @@ export function makeFileCallGate(): FileCallGate {
     }
     const current = volume;
     const firstCall = !joined && current.live === 0 ? Promise.withResolvers<void>() : undefined;
-    if (firstCall !== undefined) current.firstCall = firstCall;
+    if (firstCall !== undefined) {
+      current.firstCall = firstCall;
+      if (!deviceKnown) unknownLeaders.add(firstCall.promise);
+    }
     let answered = firstCall === undefined;
     let callerWaits = true;
     let abandoned = false;
@@ -120,6 +134,7 @@ export function makeFileCallGate(): FileCallGate {
       if (answered) return;
       answered = true;
       if (current.firstCall === firstCall) current.firstCall = undefined;
+      if (firstCall !== undefined) unknownLeaders.delete(firstCall.promise);
       firstCall?.resolve();
     };
     current.live += 1;

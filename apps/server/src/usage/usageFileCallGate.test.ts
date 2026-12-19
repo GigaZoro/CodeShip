@@ -188,6 +188,46 @@ describe("makeFileCallGate", () => {
     assert.isTrue(isPathCallPending(await refused));
   });
 
+  it("starts at most the limit of first calls on lanes of unknown devices at once, and the next once one answers", async () => {
+    const gate = makeFileCallGate();
+    const { events, start, finish } = recorder();
+    const dirs = Array.from(
+      { length: UNKNOWN_DEVICE_STALL_LIMIT + 1 },
+      (_, index) => `/unknown-${index}`,
+    );
+    const capped = dirs.slice(0, UNKNOWN_DEVICE_STALL_LIMIT).map((dir) => `${dir}/a`);
+    const next = `${dirs[UNKNOWN_DEVICE_STALL_LIMIT]}/a`;
+    gate.noteDevice("/known", 9);
+
+    for (const dir of dirs) void start(gate.lane(dir), `${dir}/a`);
+    void start(gate.lane("/known"), "/known/a");
+    const startedTogether = [...events];
+    await finish(`${dirs[0]}/a`);
+    await finish(next);
+
+    assert.deepStrictEqual(
+      { startedTogether, events },
+      { startedTogether: [...capped, "/known/a"], events: [...capped, "/known/a", next] },
+    );
+  });
+
+  it("refuses a lane of an unknown device that waited for the limit of first calls once they are abandoned", async () => {
+    const gate = makeFileCallGate();
+    const { events, start } = recorder();
+    const scan = new AbortController();
+    const hung = Array.from({ length: UNKNOWN_DEVICE_STALL_LIMIT }, (_, index) => `/hung-${index}`);
+    const abandoned = hung.map((dir) => start(gate.lane(dir), `${dir}/a`, { signal: scan.signal }));
+    const waiting = start(gate.lane("/other"), "/other/a");
+    scan.abort(new Error("scan stalled"));
+    await Promise.all(abandoned.map(failureOf));
+
+    assert.deepStrictEqual(
+      events,
+      hung.map((dir) => `${dir}/a`),
+    );
+    assert.isTrue(isPathCallPending(await failureOf(waiting)));
+  });
+
   it("starts the calls a failed first call held, and keeps nothing of it", async () => {
     const lane = makeFileCallGate().lane("/volume");
     const { events, start, finish, fail } = recorder();
