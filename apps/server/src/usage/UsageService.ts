@@ -153,6 +153,9 @@ const CACHE_GAP_RETRY_MS = 60_000;
 // Past this a sync is taken as stuck on disk, and the scan goes on with what memory holds
 // in the rest of the caller's deadline.
 const SAVED_USAGE_LOAD_WAIT_MS = 20_000;
+// A store disk that hangs must not hang server shutdown: past this the final save is abandoned,
+// and the rows it had not saved are lost.
+const SHUTDOWN_SAVE_LIMIT_MS = 10_000;
 // A row no summary used for one pass's interval keeps its records packed until a summary needs them.
 const IDLE_ROW_PACK_INTERVAL_MS = 10 * 60 * 1000;
 const MAX_STORE_RELISTS = 3;
@@ -1516,16 +1519,28 @@ export const make = Effect.gen(function* () {
     return forkSync(persist).pipe(Effect.asVoid);
   });
   const awaitPersisted = Effect.suspend(() => Fiber.awaitAll([...syncFibers])).pipe(Effect.asVoid);
-  // An interrupted sync loses nothing: the final sync writes whatever it left unsaved.
+  // An interrupted sync loses nothing: the final sync writes whatever it left unsaved. It runs
+  // detached so its limit holds even while an interrupted sync's cleanup waits on a hung disk.
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
-      yield* Fiber.interruptAll([...syncFibers]);
-      if (yield* syncLock.withPermit(syncScanCache(true))) return;
-      yield* Effect.logError("Could not finish saving transcript usage at shutdown", {
-        path: storeDir,
-        unsavedRows: [...fileCache].filter(([file, entry]) => durableFiles.get(file) !== entry)
-          .length,
-      });
+      const finalSync = yield* Effect.forkDetach(
+        Effect.suspend(() => Fiber.interruptAll([...syncFibers])).pipe(
+          Effect.andThen(syncLock.withPermit(syncScanCache(true))),
+        ),
+      );
+      const saved = yield* Fiber.join(finalSync).pipe(Effect.timeoutOption(SHUTDOWN_SAVE_LIMIT_MS));
+      if (Option.isSome(saved) && saved.value) return;
+      if (Option.isNone(saved)) yield* Effect.forkDetach(Fiber.interrupt(finalSync));
+      yield* Effect.logError(
+        Option.isSome(saved)
+          ? "Could not finish saving transcript usage at shutdown"
+          : "Saving transcript usage at shutdown did not finish in time",
+        {
+          path: storeDir,
+          unsavedRows: [...fileCache].filter(([file, entry]) => durableFiles.get(file) !== entry)
+            .length,
+        },
+      );
     }),
   );
   /**
