@@ -5487,10 +5487,15 @@ describe("UsageService", () => {
                       return fs.readDirectory(directory, options);
                     }
                     hangs += 1;
-                    return Deferred.succeed(
-                      hangs === 1 ? scanSaveHung : shutdownSaveHung,
-                      undefined,
-                    ).pipe(Effect.andThen(Effect.never));
+                    if (hangs === 1) {
+                      return Deferred.succeed(scanSaveHung, undefined).pipe(
+                        Effect.andThen(Effect.never),
+                      );
+                    }
+                    // A dead disk ignores interruption too, so shutdown must not wait for the save to stop.
+                    return Deferred.succeed(shutdownSaveHung, undefined).pipe(
+                      Effect.andThen(Effect.uninterruptible(Effect.never)),
+                    );
                   }),
               }),
             );
