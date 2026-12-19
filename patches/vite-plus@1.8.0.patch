@@ -1,0 +1,43 @@
+diff --git a/dist/staged/bin.js b/dist/staged/bin.js
+index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..091c47a64b987f54ce5b90b148465f5036b50cab 100644
+--- a/dist/staged/bin.js
++++ b/dist/staged/bin.js
+@@ -1881,12 +1881,32 @@ var GitWorkflow = class {
+ 			debugLog$7(applyError);
+ 			debugLog$7("Retrying with 3-way merge");
+ 			try {
+-				await this.execGit([
+-					"apply",
+-					...GIT_APPLY_ARGS,
+-					"--3way",
+-					unstagedPatch
+-				]);
++				// `--3way` implies `--index`: it stages the unstaged changes it restores, so the commit
++				// would take them. Put the index back, except the conflicts left to resolve.
++				const stagedTree = await this.execGit(["write-tree"]);
++				try {
++					await this.execGit([
++						"apply",
++						...GIT_APPLY_ARGS,
++						"--3way",
++						unstagedPatch
++					]);
++				} finally {
++					const unmerged = new Set(parseGitZOutput(await this.execGit([
++						"diff",
++						"--name-only",
++						"--diff-filter=U",
++						"-z"
++					])));
++					const restored = processRenames(this.unstagedFiles, false).filter((file) => !unmerged.has(file));
++					if (restored.length) await this.execGit([
++						"reset",
++						"-q",
++						stagedTree,
++						"--",
++						...restored.map((file) => `:(literal)${file}`)
++					]);
++				}
+ 				await removeDir(this.hiddenPath);
+ 				ctx.unstagedPatch = null;
+ 			} catch (threeWayApplyError) {
