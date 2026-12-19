@@ -732,6 +732,8 @@ describe("SidebarThreadRow receded working rows", () => {
               <SortableThreadRow {...makeRowProps({ thread, variant: "folder" })} />
               <SortableThreadRow {...makeRowProps({ thread: draftThread, variant: "folder" })} />
               <SortableThreadRow {...makeRowProps({ thread: stalledThread })} />
+              <SortableThreadRow {...makeRowProps({ thread, variant: "slim" })} />
+              <SortableThreadRow {...makeRowProps({ thread, variant: "line" })} />
             </ul>
           </div>
         </TooltipProvider>
@@ -750,11 +752,18 @@ describe("SidebarThreadRow receded working rows", () => {
     const attentionProbe = screen.getByTestId("attention-probe").element() as HTMLElement;
     const rows = Array.from(
       sidebar.querySelectorAll<HTMLElement>(
-        '[data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"]',
+        [
+          '[data-testid="sidebar-row-card"]',
+          '[data-testid="sidebar-row-folder"]',
+          '[data-testid="sidebar-row-slim"]',
+          '[data-testid="sidebar-row-line"]',
+        ].join(", "),
       ),
     );
-    const [workingCard, , , stalledCard] = rows;
-    if (workingCard === undefined || stalledCard === undefined) throw new Error("Rows missing");
+    const [workingCard, , , stalledCard, workingSlim] = rows;
+    if (workingCard === undefined || stalledCard === undefined || workingSlim === undefined) {
+      throw new Error("Rows missing");
+    }
 
     const checked: string[] = [];
     const failures: string[] = [];
@@ -765,11 +774,14 @@ describe("SidebarThreadRow receded working rows", () => {
         applyThemePalette("system", appearance);
         const mode = `${statusColors} ${appearance}`;
         const recededColor = getComputedStyle(recededProbe).color;
-        if (
-          getComputedStyle(textElement(workingCard, "Refactor the settings panel")).color !==
-          recededColor
-        ) {
-          failures.push(`${mode}: the resting title is not in the receded color`);
+        for (const row of [workingCard, workingSlim]) {
+          if (
+            getComputedStyle(textElement(row, "Refactor the settings panel")).color !== recededColor
+          ) {
+            failures.push(
+              `${mode} ${row.dataset.testid}: the resting title is not in the receded color`,
+            );
+          }
         }
         const attentionColor = getComputedStyle(attentionProbe).color;
         if (getComputedStyle(textElement(stalledCard, "Stalled")).color !== attentionColor) {
@@ -788,6 +800,8 @@ describe("SidebarThreadRow receded working rows", () => {
     expect(checked.some((label) => label.includes('"Working"'))).toBe(true);
     expect(checked.some((label) => label.includes('"Stalled"'))).toBe(true);
     expect(checked.some((label) => label.includes("Write the release notes"))).toBe(true);
+    expect(checked.some((label) => label.includes("sidebar-row-slim"))).toBe(true);
+    expect(checked.some((label) => label.includes("sidebar-row-line"))).toBe(true);
     expect(failures).toEqual([]);
   });
 });

@@ -1246,6 +1246,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       isActive: props.isActive,
       isSelected,
     });
+  // Background work rests quieter than rows that need a human, in a color solved for AA:
+  // opacity would take the row's status and meta text below it. A dragged row sits on the
+  // active surface, which that color is not solved for.
+  const titleRestsReceded = shouldRecede && status === "working" && !props.sortable?.isDragging;
   const stall = useThreadStall(thread);
   const machineNamedByIncident = useThreadMachineNamedByIncident(threadRef);
   const topStatus = resolveThreadRowStatus({
@@ -1676,12 +1680,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                 "truncate",
                 shouldRecede
                   ? cn(
-                      // Background work rests quieter than rows that need a human, in a color
-                      // solved for AA: opacity would take the row's status and meta text below it.
-                      // A dragged row sits on the active surface, which that color is not solved for.
-                      status === "working" && !props.sortable?.isDragging
-                        ? "text-sidebar-receded-foreground"
-                        : "text-foreground/75",
+                      titleRestsReceded ? "text-sidebar-receded-foreground" : "text-foreground/75",
                       "group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground",
                     )
                   : status === "failed" && !isUnread && !isWoke
@@ -1690,13 +1689,15 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               )
             : cn(
                 "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
-                shouldRecede
-                  ? "text-secondary-label"
-                  : props.isActive || isWoke || status === "input" || status === "request"
-                    ? "text-foreground"
-                    : isUnread
-                      ? "text-muted-foreground"
-                      : "text-secondary-label/70",
+                titleRestsReceded
+                  ? "text-sidebar-receded-foreground"
+                  : shouldRecede
+                    ? "text-secondary-label"
+                    : props.isActive || isWoke || status === "input" || status === "request"
+                      ? "text-foreground"
+                      : isUnread
+                        ? "text-muted-foreground"
+                        : "text-secondary-label/70",
               ),
       )}
       dir={textDirection(thread.title)}
