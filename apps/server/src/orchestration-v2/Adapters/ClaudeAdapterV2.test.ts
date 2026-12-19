@@ -5099,6 +5099,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "provider_thread.updated" }>
         >();
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
+      let openedInput:
+        | Parameters<ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["open"]>[0]
+        | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
@@ -5138,6 +5141,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Effect.succeed(options?.nativeSessionId ?? WAKE_NATIVE_SESSION),
           open: (input) =>
             Effect.gen(function* () {
+              openedInput = input;
               openedOptions = input.options;
               if (options?.startupError !== undefined)
                 return yield* new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
@@ -5355,6 +5359,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         runtimeRequestReceipts,
         planReceipts,
         providerThreadReceipts,
+        getOpenedInput: () => openedInput,
         getOpenedOptions: () => openedOptions,
         terminalEvents,
         hasPendingBackgroundWork,
@@ -6305,6 +6310,396 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ["start", own, own, true, "projects"],
             ["end", 7],
           ]);
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, fixtures.balanceService),
+          Effect.provide(layers),
+        );
+      },
+    );
+
+    it.effect(
+      "verifies Auto workspace funding for a plan turn using included API credits and refuses unverified payers",
+      () => {
+        const events: Array<unknown> = [];
+        const fixtures = consolidatedCreditFixtures(events);
+        const setupEnv = {
+          CLAUDE_CODE_ENTRYPOINT: "t3-code",
+          CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-consolidated-plan",
+        };
+        const nowIso = "2026-12-08T12:00:00.000Z";
+        const workspaceFundingAccount: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+          auth: {
+            status: "authenticated",
+            profileId: claudeOAuthTokenProfileId(setupEnv)!,
+            type: "oauthToken",
+            fundingScope: "workspace",
+          },
+          checkedAt: nowIso,
+          usageLimits: {
+            checkedAt: nowIso,
+            windows: [],
+            overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+            overageObservedAt: nowIso,
+          },
+        };
+        const makeFundingQuery = (overrides?: {
+          readonly account?: Record<string, unknown>;
+          readonly effective?: Record<string, unknown>;
+        }) => ({
+          initializationResult: async () => ({
+            account: {
+              tokenSource: "none",
+              apiKeySource: "ANTHROPIC_API_KEY",
+              apiProvider: "firstParty",
+              ...overrides?.account,
+            },
+          }),
+          getSettings: async () => ({
+            effective: overrides?.effective ?? {},
+            applied: { apiProvider: "firstParty" },
+            sources: [],
+          }),
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+            throw new Error("usage endpoint must not be queried for included API-credit turns");
+          },
+        });
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(nowIso));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              let harness!: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+              harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: setupEnv,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                readWorkspaceFunding: (expected, fundingOptions) =>
+                  DateTime.now.pipe(
+                    Effect.flatMap((now) =>
+                      Effect.promise(() =>
+                        ClaudeAdapterV2.readClaudeSessionFunding(
+                          makeFundingQuery(),
+                          harness.getOpenedOptions()?.env ?? {},
+                          expected,
+                          undefined,
+                          DateTime.toEpochMillis(now),
+                          fundingOptions,
+                        ),
+                      ),
+                    ),
+                  ),
+              });
+              yield* harness.runtime.startTurn({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("consolidated-credit-auto-turn"),
+                  text: "Use included API credits on Auto",
+                  attachments: [],
+                  nativeThreadHasTurns: false,
+                }),
+                workspaceFundingAccount,
+              });
+              assert.lengthOf(harness.offeredMessages, 1);
+              assert.equal(
+                harness.getOpenedOptions()?.env?.ANTHROPIC_API_KEY,
+                "consolidated-api-key",
+              );
+              assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_OAUTH_TOKEN, "");
+              assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_ENTRYPOINT, "sdk-ts");
+            }),
+          );
+
+          // Live query whose settings override ANTHROPIC_API_KEY must fail closed and close the unverified query.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              let closed = 0;
+              let harness!: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+              harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: setupEnv,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                close: () =>
+                  Effect.sync(() => {
+                    closed += 1;
+                  }),
+                readWorkspaceFunding: (expected, fundingOptions) =>
+                  DateTime.now.pipe(
+                    Effect.flatMap((now) =>
+                      Effect.promise(() =>
+                        ClaudeAdapterV2.readClaudeSessionFunding(
+                          makeFundingQuery({ effective: { env: { ANTHROPIC_API_KEY: "other" } } }),
+                          harness.getOpenedOptions()?.env ?? {},
+                          expected,
+                          undefined,
+                          DateTime.toEpochMillis(now),
+                          fundingOptions,
+                        ),
+                      ),
+                    ),
+                  ),
+              });
+              const error = yield* Effect.flip(
+                harness.runtime.startTurn({
+                  ...makeClaudeTestTurnInput({
+                    threadId: harness.threadId,
+                    providerThread: harness.providerThread,
+                    now: yield* DateTime.now,
+                    attemptId: RunAttemptId.make("consolidated-credit-auto-tampered"),
+                    text: "Should refuse",
+                    attachments: [],
+                    nativeThreadHasTurns: false,
+                  }),
+                  workspaceFundingAccount,
+                }),
+              );
+              assert.equal(error._tag, "ProviderAdapterTurnStartError");
+              assert.equal("beforePrompt" in error && error.beforePrompt, true);
+              assert.lengthOf(harness.offeredMessages, 0);
+              assert.equal(closed, 1);
+            }),
+          );
+
+          // A Keychain-backed plan account using included API credits passes and skips Keychain guardedWorkspacePayer.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              let harness!: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+              harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: { CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                readWorkspaceFunding: (expected, fundingOptions) =>
+                  DateTime.now.pipe(
+                    Effect.flatMap((now) =>
+                      Effect.promise(() =>
+                        ClaudeAdapterV2.readClaudeSessionFunding(
+                          makeFundingQuery({ account: { tokenSource: "claude.ai" } }),
+                          harness.getOpenedOptions()?.env ?? {},
+                          expected,
+                          undefined,
+                          DateTime.toEpochMillis(now),
+                          fundingOptions,
+                        ),
+                      ),
+                    ),
+                  ),
+              });
+              const keychainAccount: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+                auth: {
+                  status: "authenticated",
+                  email: "plan@example.test",
+                  workspaceId: "org-123",
+                  fundingScope: "workspace",
+                },
+                checkedAt: nowIso,
+                usageLimits: {
+                  checkedAt: nowIso,
+                  accountKey: "acct-123",
+                  windows: [],
+                },
+              };
+              yield* harness.runtime.startTurn({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("consolidated-credit-auto-keychain"),
+                  text: "Keychain plan on included API credits",
+                  attachments: [],
+                  nativeThreadHasTurns: false,
+                }),
+                workspaceFundingAccount: keychainAccount,
+              });
+              assert.lengthOf(harness.offeredMessages, 1);
+              assert.equal(harness.getOpenedInput()?.guardedWorkspacePayer, undefined);
+            }),
+          );
+
+          // A payPerUse account must never pass a workspace-funding check via included API credits.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              let closed = 0;
+              let harness!: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+              harness = yield* makeWakeHarnessWithOptions({
+                settings: { ...fixtures.settings, billingKind: "payPerUse" },
+                environment: setupEnv,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                close: () =>
+                  Effect.sync(() => {
+                    closed += 1;
+                  }),
+                readWorkspaceFunding: (expected, fundingOptions) =>
+                  DateTime.now.pipe(
+                    Effect.flatMap((now) =>
+                      Effect.promise(() =>
+                        ClaudeAdapterV2.readClaudeSessionFunding(
+                          makeFundingQuery(),
+                          harness.getOpenedOptions()?.env ?? {},
+                          expected,
+                          undefined,
+                          DateTime.toEpochMillis(now),
+                          fundingOptions,
+                        ),
+                      ),
+                    ),
+                  ),
+              });
+              const error = yield* Effect.flip(
+                harness.runtime.startTurn({
+                  ...makeClaudeTestTurnInput({
+                    threadId: harness.threadId,
+                    providerThread: harness.providerThread,
+                    now: yield* DateTime.now,
+                    attemptId: RunAttemptId.make("pay-per-use-workspace-funding-refused"),
+                    text: "Should refuse payPerUse",
+                    attachments: [],
+                    nativeThreadHasTurns: false,
+                  }),
+                  workspaceFundingAccount,
+                }),
+              );
+              assert.equal(error._tag, "ProviderAdapterTurnStartError");
+              assert.equal("beforePrompt" in error && error.beforePrompt, true);
+              assert.lengthOf(harness.offeredMessages, 0);
+              assert.equal(closed, 1);
+            }),
+          );
+
+          // A reused included API-credit query succeeds on a second Auto turn and fails closed once the grant exhausts.
+          let exhaustedReason: string | null = null;
+          const mutableBalance: ApiCreditBalance.ApiCreditBalance["Service"] = {
+            ...fixtures.balanceService,
+            assertAvailable: (instanceId) =>
+              Effect.suspend(() =>
+                exhaustedReason === null
+                  ? Effect.void
+                  : Effect.fail(
+                      new ApiCreditBalance.ApiCreditExhausted({
+                        instanceId,
+                        reason: exhaustedReason,
+                      }),
+                    ),
+              ),
+          };
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              let closed = 0;
+              let harness!: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+              harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: setupEnv,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                close: () =>
+                  Effect.sync(() => {
+                    closed += 1;
+                  }),
+                readWorkspaceFunding: (expected, fundingOptions) =>
+                  DateTime.now.pipe(
+                    Effect.flatMap((now) =>
+                      Effect.promise(() =>
+                        ClaudeAdapterV2.readClaudeSessionFunding(
+                          makeFundingQuery(),
+                          harness.getOpenedOptions()?.env ?? {},
+                          expected,
+                          undefined,
+                          DateTime.toEpochMillis(now),
+                          fundingOptions,
+                        ),
+                      ),
+                    ),
+                  ),
+              });
+              yield* harness.runtime.startTurn({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("consolidated-credit-reuse-1"),
+                  text: "First Auto turn",
+                  attachments: [],
+                  nativeThreadHasTurns: false,
+                }),
+                workspaceFundingAccount,
+              });
+              yield* harness.offerAndWait({
+                type: "result",
+                subtype: "success",
+                is_error: false,
+                num_turns: 1,
+                result: "Done",
+                session_id: WAKE_NATIVE_SESSION,
+                duration_ms: 10,
+                duration_api_ms: 10,
+                total_cost_usd: 0,
+                usage: {
+                  input_tokens: 1,
+                  output_tokens: 1,
+                  cache_creation_input_tokens: 0,
+                  cache_read_input_tokens: 0,
+                },
+                modelUsage: {},
+                permission_denials: [],
+                uuid: "11111111-1111-4111-8111-111111111111",
+              } as unknown as SDKMessage);
+              yield* harness.awaitTerminal(1);
+
+              yield* harness.runtime.startTurn({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("consolidated-credit-reuse-2"),
+                  text: "Second Auto turn reusing API-credit query",
+                  attachments: [],
+                  nativeThreadHasTurns: true,
+                }),
+                workspaceFundingAccount,
+              });
+              assert.lengthOf(harness.offeredMessages, 2);
+              assert.equal(closed, 0);
+
+              yield* harness.offerAndWait({
+                type: "result",
+                subtype: "success",
+                is_error: false,
+                num_turns: 1,
+                result: "Done 2",
+                session_id: WAKE_NATIVE_SESSION,
+                duration_ms: 10,
+                duration_api_ms: 10,
+                total_cost_usd: 0,
+                usage: {
+                  input_tokens: 1,
+                  output_tokens: 1,
+                  cache_creation_input_tokens: 0,
+                  cache_read_input_tokens: 0,
+                },
+                modelUsage: {},
+                permission_denials: [],
+                uuid: "22222222-2222-4222-8222-222222222222",
+              } as unknown as SDKMessage);
+              yield* harness.awaitTerminal(2);
+
+              exhaustedReason = "Included API credit grant exhausted.";
+              const error = yield* Effect.flip(
+                harness.runtime.startTurn({
+                  ...makeClaudeTestTurnInput({
+                    threadId: harness.threadId,
+                    providerThread: harness.providerThread,
+                    now: yield* DateTime.now,
+                    attemptId: RunAttemptId.make("consolidated-credit-reuse-exhausted"),
+                    text: "Third turn after exhaustion",
+                    attachments: [],
+                    nativeThreadHasTurns: true,
+                  }),
+                  workspaceFundingAccount,
+                }),
+              );
+              assert.equal(error._tag, "ProviderAdapterTurnStartError");
+              assert.equal("beforePrompt" in error && error.beforePrompt, true);
+              assert.lengthOf(harness.offeredMessages, 2);
+            }),
+          ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, mutableBalance));
         }).pipe(
           Effect.provideService(ApiCreditBalance.ApiCreditBalance, fixtures.balanceService),
           Effect.provide(layers),
@@ -11383,6 +11778,223 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             overageObservedAt: nowIso,
           },
         },
+        undefined,
+        nowMs,
+      ),
+    ).toBe(false);
+  });
+
+  it("verifies Claude included API-credit session funding and fails closed on payer or env mismatches", async () => {
+    const apiCreditKey = "sk-ant-included-api-credit-fixture";
+    const nowIso = "2026-12-19T22:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+    const launchEnv: NodeJS.ProcessEnv = {
+      ANTHROPIC_API_KEY: apiCreditKey,
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+      CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
+      CLAUDE_CONFIG_DIR: "/Users/test/.claude-plan",
+    };
+    const setupTokenExpected: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        profileId: claudeOAuthTokenProfileId({
+          CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-included-credit-fixture",
+        })!,
+        type: "oauthToken",
+        fundingScope: "workspace",
+      },
+      checkedAt: nowIso,
+      usageLimits: {
+        checkedAt: nowIso,
+        windows: [],
+        overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+        overageObservedAt: nowIso,
+      },
+    };
+    const regularExpected: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        email: "plan@example.test",
+        workspaceId: "org-123",
+        fundingScope: "workspace",
+      },
+      checkedAt: nowIso,
+    };
+    const makeApiCreditQuery = (
+      overrides: {
+        readonly account?: Record<string, unknown>;
+        readonly effective?: Record<string, unknown>;
+        readonly applied?: unknown;
+        readonly errors?: ReadonlyArray<unknown>;
+      } = {},
+    ) => ({
+      initializationResult: async () => ({
+        account: {
+          tokenSource: "none",
+          apiKeySource: "ANTHROPIC_API_KEY",
+          apiProvider: "firstParty",
+          ...overrides.account,
+        },
+      }),
+      getSettings: async () => ({
+        effective: overrides.effective ?? {},
+        applied: "applied" in overrides ? overrides.applied : { apiProvider: "firstParty" },
+        ...(overrides.errors ? { errors: overrides.errors } : {}),
+        sources: [],
+      }),
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+        throw new Error("usage endpoint must not be called for API-credit sessions");
+      },
+    });
+
+    // Setup-token, Keychain, and oauth-backed plan accounts pass when Claude reports firstParty + ANTHROPIC_API_KEY;
+    // settings.env.CLAUDE_CODE_ENTRYPOINT is ignored by Claude CLI (process launchEnv governs it).
+    expect(
+      await ClaudeAdapterV2.readClaudeSessionFunding(
+        makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_ENTRYPOINT: "t3-code" } } }),
+        launchEnv,
+        setupTokenExpected,
+        undefined,
+        nowMs,
+        { apiCreditKey },
+      ),
+    ).toBe(true);
+    expect(
+      await ClaudeAdapterV2.readClaudeSessionFunding(
+        makeApiCreditQuery({ account: { tokenSource: "claude.ai" } }),
+        launchEnv,
+        regularExpected,
+        undefined,
+        nowMs,
+        { apiCreditKey },
+      ),
+    ).toBe(true);
+    expect(
+      await ClaudeAdapterV2.readClaudeSessionFunding(
+        makeApiCreditQuery({ account: { tokenSource: "oauth" } }),
+        launchEnv,
+        regularExpected,
+        undefined,
+        nowMs,
+        { apiCreditKey },
+      ),
+    ).toBe(true);
+
+    // Rejects blank key, missing/mismatched/mixed-case launchEnv values, masked launchEnv hazards,
+    // non-allowlisted tokenSource, malformed applied config, wrong apiKeySource/provider, and settings overrides.
+    const invalidCases: ReadonlyArray<{
+      readonly query?: ReturnType<typeof makeApiCreditQuery>;
+      readonly env?: NodeJS.ProcessEnv;
+      readonly expected?: ProviderAdapter.ProviderWorkspaceFundingAccount;
+      readonly key?: string;
+    }> = [
+      { key: "" },
+      { key: "   " },
+      { env: { ...launchEnv, ANTHROPIC_API_KEY: "sk-ant-wrong" } },
+      { env: { ...launchEnv, anthropic_api_key: "sk-ant-wrong" } },
+      { env: { CLAUDE_CODE_OAUTH_TOKEN: "", CLAUDE_CODE_ENTRYPOINT: "sdk-ts" } },
+      { env: { ...launchEnv, CLAUDE_CODE_ENTRYPOINT: "t3-code" } },
+      { env: { ...launchEnv, claude_code_entrypoint: "t3-code" } },
+      { env: { ANTHROPIC_API_KEY: apiCreditKey, CLAUDE_CODE_OAUTH_TOKEN: "" } },
+      { env: { ...launchEnv, CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-leak" } },
+      { env: { ...launchEnv, claude_code_oauth_token: "sk-ant-oat01-leak" } },
+      { env: { ...launchEnv, CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } },
+      { env: { ...launchEnv, claude_code_oauth_token_file_descriptor: "3" } },
+      {
+        env: { ...launchEnv, ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-paid" },
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "" } } }),
+      },
+      {
+        env: { ...launchEnv, ANTHROPIC_BASE_URL: "https://proxy.example" },
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_BASE_URL: "" } } }),
+      },
+      {
+        env: { ...launchEnv, CLAUDE_CODE_USE_BEDROCK: "1" },
+        query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_USE_BEDROCK: "0" } } }),
+      },
+      { query: makeApiCreditQuery({ account: { apiKeySource: "none" } }) },
+      { query: makeApiCreditQuery({ account: { apiKeySource: "apiKeyHelper" } }) },
+      { query: makeApiCreditQuery({ account: { apiProvider: "bedrock" } }) },
+      { query: makeApiCreditQuery({ account: { tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" } }) },
+      { query: makeApiCreditQuery({ account: { tokenSource: "ANTHROPIC_AUTH_TOKEN" } }) },
+      { query: makeApiCreditQuery({ account: { tokenSource: "gateway" } }) },
+      { query: makeApiCreditQuery({ account: { tokenSource: 123 } }) },
+      { query: makeApiCreditQuery({ applied: { apiProvider: "vertex" } }) },
+      { query: makeApiCreditQuery({ applied: "invalid" }) },
+      { query: makeApiCreditQuery({ applied: null }) },
+      { query: makeApiCreditQuery({ errors: [{ message: "unreadable policy" }] }) },
+      { query: makeApiCreditQuery({ effective: { apiKeyHelper: "/usr/local/bin/key" } }) },
+      { query: makeApiCreditQuery({ effective: { forceLoginMethod: "console" } }) },
+      {
+        expected: regularExpected,
+        query: makeApiCreditQuery({ effective: { forceLoginOrgUUID: "org-other" } }),
+      },
+      { query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_API_KEY: "sk-ant-other" } } }) },
+      { query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_API_KEY: "" } } }) },
+      { query: makeApiCreditQuery({ effective: { env: { anthropic_api_key: "sk-ant-evil" } } }) },
+      {
+        query: makeApiCreditQuery({
+          effective: { env: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-override" } },
+        }),
+      },
+      { query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } }) },
+      {
+        query: makeApiCreditQuery({
+          effective: { env: { ANTHROPIC_BASE_URL: "https://proxy.example" } },
+        }),
+      },
+      { query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_AUTH_TOKEN: "tok" } } }) },
+      {
+        query: makeApiCreditQuery({
+          effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "x-api-key: evil" } },
+        }),
+      },
+      {
+        query: makeApiCreditQuery({
+          effective: { env: { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } },
+        }),
+      },
+      {
+        query: makeApiCreditQuery({
+          effective: { env: { CLAUDE_CONFIG_DIR: "/Users/test/.claude-other" } },
+        }),
+      },
+    ];
+    for (const invalid of invalidCases) {
+      expect(
+        await ClaudeAdapterV2.readClaudeSessionFunding(
+          invalid.query ?? makeApiCreditQuery(),
+          invalid.env ?? launchEnv,
+          invalid.expected ?? setupTokenExpected,
+          undefined,
+          nowMs,
+          { apiCreditKey: invalid.key ?? apiCreditKey },
+        ),
+      ).toBe(false);
+    }
+
+    // OAuth sessions also refuse unsafe launchEnv variables even when settings.env tries to blank them.
+    const oauthToken = "sk-ant-oat01-included-credit-fixture";
+    expect(
+      await ClaudeAdapterV2.readClaudeSessionFunding(
+        {
+          initializationResult: async () => ({
+            account: { apiProvider: "firstParty", tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" },
+          }),
+          getSettings: async () => ({
+            effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "" } },
+            sources: [],
+          }),
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+            rate_limits_available: false,
+            rate_limits: null,
+          }),
+        },
+        {
+          CLAUDE_CODE_OAUTH_TOKEN: oauthToken,
+          ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-paid",
+        },
+        setupTokenExpected,
         undefined,
         nowMs,
       ),

@@ -58,6 +58,7 @@ import {
   ClaudeSettings,
   resolveIdleCompaction,
 } from "@t3tools/contracts/settings";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { WindowsJobHost, windowsJobOf } from "@t3tools/shared/windowsJob";
 import { windowsJobSpawn } from "@t3tools/shared/windowsJobNode";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
@@ -166,9 +167,11 @@ import {
 } from "@t3tools/shared/windowsProcessTree";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import {
+  allClaudeEnvEntriesMatch,
   classifyClaudeStreamedOverageFunding,
   classifyClaudeUsageFunding,
   hasConflictingClaudeEnvOverride,
+  hasNonEmptyClaudeEnvEntry,
   hasUnsafeClaudeEnvironment,
   hasUnsafeClaudeSettingsTier,
   isClaudeOverageMetered,
@@ -1074,6 +1077,8 @@ export async function readClaudeExecutionProfile(query: {
   return { model, effort: isClaudeNativeToolInputRecord(applied) ? applied.effort : undefined };
 }
 
+const ALLOWED_API_CREDIT_TOKEN_SOURCES = new Set(["none", "claude.ai", "oauth"]);
+
 export async function readClaudeSessionFunding(
   query: {
     readonly initializationResult: () => Promise<unknown>;
@@ -1091,8 +1096,60 @@ export async function readClaudeSessionFunding(
       }
     | undefined,
   nowMs: number,
+  options?: { readonly apiCreditKey?: string },
 ) {
   if (typeof query.getSettings !== "function") return false;
+  if (options?.apiCreditKey !== undefined) {
+    const expectedApiKey = options.apiCreditKey;
+    if (
+      expectedApiKey.trim().length === 0 ||
+      !allClaudeEnvEntriesMatch(launchEnv, "ANTHROPIC_API_KEY", expectedApiKey) ||
+      !allClaudeEnvEntriesMatch(launchEnv, "CLAUDE_CODE_ENTRYPOINT", "sdk-ts") ||
+      hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN") ||
+      hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR") ||
+      hasUnsafeClaudeEnvironment(launchEnv, { allowedApiKey: expectedApiKey })
+    )
+      return false;
+    const [init, config] = await Promise.all([query.initializationResult(), query.getSettings()]);
+    const account = isClaudeNativeToolInputRecord(init) ? init.account : undefined;
+    const hasMalformedApplied =
+      isClaudeNativeToolInputRecord(config) &&
+      config.applied !== undefined &&
+      !isClaudeNativeToolInputRecord(config.applied);
+    const applied =
+      isClaudeNativeToolInputRecord(config) && isClaudeNativeToolInputRecord(config.applied)
+        ? config.applied
+        : undefined;
+    // Live Claude CLI still reports `tokenSource: "claude.ai"` when a Keychain login coexists with
+    // `ANTHROPIC_API_KEY`, so API-key payer verification keys on `apiKeySource` and `apiProvider`.
+    if (
+      !isClaudeNativeToolInputRecord(account) ||
+      account.apiProvider !== "firstParty" ||
+      account.apiKeySource !== "ANTHROPIC_API_KEY" ||
+      (account.tokenSource !== undefined &&
+        (typeof account.tokenSource !== "string" ||
+          !ALLOWED_API_CREDIT_TOKEN_SOURCES.has(account.tokenSource))) ||
+      !isClaudeNativeToolInputRecord(config) ||
+      (Array.isArray(config.errors) && config.errors.length > 0) ||
+      !isClaudeNativeToolInputRecord(config.effective) ||
+      hasMalformedApplied ||
+      (applied?.apiProvider !== undefined && applied.apiProvider !== "firstParty")
+    )
+      return false;
+    const settings = config.effective;
+    if (hasUnsafeClaudeSettingsTier(settings, expected.auth.workspaceId)) return false;
+    const overrides = isClaudeNativeToolInputRecord(settings.env) ? settings.env : {};
+    if (hasConflictingClaudeEnvOverride(launchEnv, overrides)) return false;
+    const env = {
+      ...launchEnv,
+      ...overrides,
+    };
+    return (
+      allClaudeEnvEntriesMatch(env, "ANTHROPIC_API_KEY", expectedApiKey) &&
+      !hasNonEmptyClaudeEnvEntry(env, "CLAUDE_CODE_OAUTH_TOKEN") &&
+      !hasUnsafeClaudeEnvironment(env, { allowedApiKey: expectedApiKey })
+    );
+  }
   const tokenProfile = claudeOAuthTokenProfileId(launchEnv);
   const expectedTokenProfile = expected.auth.profileId?.startsWith("oauth-token:")
     ? expected.auth.profileId
@@ -1147,13 +1204,14 @@ export async function readClaudeSessionFunding(
       (!expectedId || payer.workspaceId === expectedId);
     if (
       account.tokenSource !== "claude.ai" ||
-      launchEnv.CLAUDE_CODE_OAUTH_TOKEN ||
-      launchEnv.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ||
+      hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN") ||
+      hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR") ||
       !samePayer(credential?.opened) ||
       !samePayer(credential?.current)
     )
       return false;
   }
+  if (hasUnsafeClaudeEnvironment(launchEnv)) return false;
   const env = {
     ...launchEnv,
     ...overrides,
@@ -1171,6 +1229,7 @@ export async function readClaudeSessionFunding(
 export interface ClaudeAgentSdkQuerySession {
   readonly readWorkspaceFunding?: (
     expected: ProviderAdapter.ProviderWorkspaceFundingAccount,
+    options?: { readonly apiCreditKey?: string },
   ) => Effect.Effect<boolean, ClaudeAgentSdkQueryRunnerError>;
   readonly readExecutionProfile?: Effect.Effect<
     { readonly model: string; readonly effort: unknown },
@@ -2433,8 +2492,9 @@ export const layerQueryRunner: Layer.Layer<
       const explicitConfigDir = launchEnv.CLAUDE_CONFIG_DIR?.trim();
       const observePayer =
         input.guardedWorkspacePayer &&
-        !launchEnv.CLAUDE_CODE_OAUTH_TOKEN &&
-        !launchEnv.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+        !hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN") &&
+        !hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR") &&
+        !hasNonEmptyClaudeEnvEntry(launchEnv, "ANTHROPIC_API_KEY")
           ? readClaudeCredentials({
               configDir: explicitConfigDir
                 ? path.resolve(options.cwd ?? home, explicitConfigDir)
@@ -2730,8 +2790,13 @@ export const layerQueryRunner: Layer.Layer<
               }),
             ),
           ),
-        readWorkspaceFunding: (expected) =>
-          Effect.all([observePayer, DateTime.now]).pipe(
+        readWorkspaceFunding: (expected, fundingOptions) =>
+          Effect.all([
+            fundingOptions?.apiCreditKey !== undefined
+              ? Effect.succeed(Option.none<ReturnType<typeof claudeCredentialPayer>>())
+              : observePayer,
+            DateTime.now,
+          ]).pipe(
             Effect.flatMap(([current, now]) =>
               Effect.tryPromise({
                 try: () =>
@@ -2744,6 +2809,7 @@ export const layerQueryRunner: Layer.Layer<
                       current: Option.getOrUndefined(current),
                     },
                     DateTime.toEpochMillis(now),
+                    fundingOptions,
                   ),
                 catch: (cause) => queryRunnerError(cause, "getWorkspaceFunding"),
               }),
@@ -16684,6 +16750,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             providerSessionId: input.providerSessionId,
             cause: refusal,
           });
+        const closeUnverifiedQuery = Effect.fn("ClaudeAdapterV2.closeUnverifiedQuery")(function* (
+          live: ClaudeLiveQueryContext,
+        ) {
+          live.closeRequested = true;
+          live.stopping = true;
+          yield* Ref.update(queryContext, (current) => (current === live ? null : current));
+          // A process that never took a prompt created no session a later open could resume.
+          if (live.lastTurn === null) {
+            yield* Ref.update(openedNativeThreads, (current) => {
+              if (!current.has(live.nativeThreadId)) return current;
+              const updated = new Set(current);
+              updated.delete(live.nativeThreadId);
+              return updated;
+            });
+          }
+          yield* live.query.close.pipe(Effect.ignore);
+        });
         // Runs on the opened process before its prompt is offered, so a refusal ends the turn uninferred.
         const verifyRestrictedReview = Effect.fn("ClaudeAdapterV2.verifyRestrictedReview")(
           function* (review: {
@@ -16722,23 +16805,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
             }).pipe(
               // A refused or interrupted check leaves no process a later turn could prompt unchecked.
-              Effect.onError(() =>
-                Effect.gen(function* () {
-                  live.closeRequested = true;
-                  live.stopping = true;
-                  yield* Ref.update(queryContext, (current) => (current === live ? null : current));
-                  // A process that never took a prompt created no session a later open could resume.
-                  if (live.lastTurn === null) {
-                    yield* Ref.update(openedNativeThreads, (current) => {
-                      if (!current.has(live.nativeThreadId)) return current;
-                      const updated = new Set(current);
-                      updated.delete(live.nativeThreadId);
-                      return updated;
-                    });
-                  }
-                  yield* live.query.close.pipe(Effect.ignore);
-                }),
-              ),
+              Effect.onError(() => closeUnverifiedQuery(live)),
               Effect.mapError(refusedRestrictedReview),
             );
           },
@@ -17507,8 +17574,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             launchId = yield* startLaunch(nativeThreadId, useApiCredits);
             const querySession = yield* queryRunner
               .open({
-                ...(turnInput.workspaceFundingAccount?.auth.workspaceId ||
-                turnInput.workspaceFundingAccount?.usageLimits?.accountKey
+                ...(!useApiCredits &&
+                (turnInput.workspaceFundingAccount?.auth.workspaceId ||
+                  turnInput.workspaceFundingAccount?.usageLimits?.accountKey)
                   ? { guardedWorkspacePayer: true }
                   : {}),
                 threadId: turnInput.threadId,
@@ -17991,27 +18059,49 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
             }
             const account = turnInput.workspaceFundingAccount;
+            let apiCreditVerified = false;
             if (account) {
-              const liveFunding = querySession.query.readWorkspaceFunding;
-              const included = liveFunding
-                ? yield* liveFunding(account).pipe(
-                    Effect.timeout("8 seconds"),
-                    Effect.tapError((cause) =>
-                      Effect.logWarning("orchestration-v2.claude-workspace-funding-check-failed", {
-                        threadId: turnInput.threadId,
-                        runId: turnInput.runId,
-                        causeTag: cause._tag,
-                      }),
-                    ),
-                    Effect.orElseSucceed(() => false),
-                  )
-                : false;
-              if (!included)
-                return yield* ProviderAdapter.executionProfileRefusal(
-                  CLAUDE_PROVIDER,
-                  turnInput,
-                  "Claude could not verify the payer of its active query.",
-                );
+              yield* Effect.gen(function* () {
+                const liveFunding = querySession.query.readWorkspaceFunding;
+                const apiCreditKey = querySession.usingApiCredits
+                  ? adapterOptions.settings.billingKind === "plan" &&
+                    adapterOptions.settings.apiCreditsEnabled
+                    ? settingsSecretLiteral(adapterOptions.settings.apiKey)
+                    : ""
+                  : undefined;
+                const hasUsableKey = apiCreditKey === undefined || apiCreditKey.trim().length > 0;
+                if (querySession.usingApiCredits && hasUsableKey) {
+                  yield* assertApiCredit(true);
+                  apiCreditVerified = true;
+                }
+                const included =
+                  liveFunding && hasUsableKey
+                    ? yield* (
+                        apiCreditKey === undefined
+                          ? liveFunding(account)
+                          : liveFunding(account, { apiCreditKey })
+                      ).pipe(
+                        Effect.timeout("8 seconds"),
+                        Effect.tapError((cause) =>
+                          Effect.logWarning(
+                            "orchestration-v2.claude-workspace-funding-check-failed",
+                            {
+                              threadId: turnInput.threadId,
+                              runId: turnInput.runId,
+                              causeTag: cause._tag,
+                            },
+                          ),
+                        ),
+                        Effect.orElseSucceed(() => false),
+                      )
+                    : false;
+                if (!included)
+                  return yield* ProviderAdapter.executionProfileRefusal(
+                    CLAUDE_PROVIDER,
+                    turnInput,
+                    "Claude could not verify the payer of its active query.",
+                  );
+              }).pipe(Effect.onError(() => closeUnverifiedQuery(querySession)));
             }
             const expected = turnInput.expectedExecutionProfile;
             if (expected !== undefined) {
@@ -18249,7 +18339,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ),
                   );
             if (userMessage !== null && !turnInput.resume) {
-              yield* assertApiCredit(querySession.usingApiCredits);
+              if (!apiCreditVerified) yield* assertApiCredit(querySession.usingApiCredits);
               yield* attachTurn;
               yield* offerUserMessage.pipe(
                 // Only a close shuts the prompt queue, and whoever closed the query settles this turn.

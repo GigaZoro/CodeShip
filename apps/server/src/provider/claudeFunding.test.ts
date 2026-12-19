@@ -252,4 +252,67 @@ describe("claudeFunding", () => {
     );
     expect(hasUnsafeClaudeSettingsTier({ forceLoginOrgUUID: ["org-a"] }, "org-b")).toBe(true);
   });
+
+  it("allows only the exact authorized ANTHROPIC_API_KEY when allowedApiKey is specified", () => {
+    const allowed = { allowedApiKey: "sk-ant-allowed" } as const;
+    expect(hasUnsafeClaudeEnvironment({ ANTHROPIC_API_KEY: "sk-ant-allowed" }, allowed)).toBe(
+      false,
+    );
+    expect(
+      hasUnsafeClaudeEnvironment(
+        {
+          ANTHROPIC_API_KEY: "sk-ant-allowed",
+          ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+        },
+        allowed,
+      ),
+    ).toBe(false);
+    expect(hasUnsafeClaudeEnvironment({ ANTHROPIC_API_KEY: "sk-ant-other" }, allowed)).toBe(true);
+    expect(hasUnsafeClaudeEnvironment({ ANTHROPIC_API_KEY: "" }, allowed)).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed", anthropic_api_key: "sk-ant-evil" },
+        allowed,
+      ),
+    ).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed", anthropic_api_key: "" },
+        allowed,
+      ),
+    ).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment({ ANTHROPIC_API_KEY: "sk-ant-allowed" }, { allowedApiKey: "   " }),
+    ).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed", ANTHROPIC_AUTH_TOKEN: "bearer" },
+        allowed,
+      ),
+    ).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed", ANTHROPIC_CUSTOM_HEADERS: "x-api-key: evil" },
+        allowed,
+      ),
+    ).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed", CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" },
+        allowed,
+      ),
+    ).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed", CLAUDE_CODE_USE_BEDROCK: "1" },
+        allowed,
+      ),
+    ).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed", ANTHROPIC_BASE_URL: "https://proxy.example" },
+        allowed,
+      ),
+    ).toBe(true);
+  });
 });

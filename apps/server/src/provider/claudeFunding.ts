@@ -43,6 +43,31 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isNonEmptyEnvValue = (value: unknown): boolean =>
   typeof value === "string" ? value.trim().length > 0 : value !== undefined && value !== null;
 
+export function allClaudeEnvEntriesMatch(
+  env: Readonly<Record<string, unknown>>,
+  upperKey: string,
+  expectedValue: string,
+): boolean {
+  let matched = false;
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== upperKey) continue;
+    if (value !== expectedValue) return false;
+    matched = true;
+  }
+  return matched;
+}
+
+export function hasNonEmptyClaudeEnvEntry(
+  env: Readonly<Record<string, unknown>>,
+  upperKey: string,
+): boolean {
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== upperKey) continue;
+    if (isNonEmptyEnvValue(value)) return true;
+  }
+  return false;
+}
+
 const readEnvValue = (env: NodeJS.ProcessEnv, upperKey: string): string | undefined => {
   if (env[upperKey] !== undefined) return env[upperKey];
   for (const [key, value] of Object.entries(env)) {
@@ -52,7 +77,14 @@ const readEnvValue = (env: NodeJS.ProcessEnv, upperKey: string): string | undefi
 };
 
 /** Rejects alternate cloud backends, custom gateways, API keys, and token file descriptors. */
-export function hasUnsafeClaudeEnvironment(env: Readonly<Record<string, unknown>>): boolean {
+export function hasUnsafeClaudeEnvironment(
+  env: Readonly<Record<string, unknown>>,
+  options?: { readonly allowedApiKey?: string },
+): boolean {
+  const allowedApiKey =
+    options?.allowedApiKey && options.allowedApiKey.trim().length > 0
+      ? options.allowedApiKey
+      : undefined;
   for (const [key, raw] of Object.entries(env)) {
     const upper = key.toUpperCase();
     if (ALTERNATE_BACKEND_ENV_KEYS.has(upper)) {
@@ -69,6 +101,10 @@ export function hasUnsafeClaudeEnvironment(env: Readonly<Record<string, unknown>
       if (typeof raw !== "string") return true;
       const trimmed = raw.trim();
       if (trimmed && URL.parse(trimmed)?.href !== "https://api.anthropic.com/") return true;
+      continue;
+    }
+    if (upper === "ANTHROPIC_API_KEY" && allowedApiKey !== undefined) {
+      if (raw !== allowedApiKey) return true;
       continue;
     }
     if (FORBIDDEN_AUTH_ENV_KEYS.has(upper) && isNonEmptyEnvValue(raw)) return true;

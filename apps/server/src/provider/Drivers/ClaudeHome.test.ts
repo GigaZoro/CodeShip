@@ -283,6 +283,35 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         );
         expect(apiFromMerged.CLAUDE_CODE_ENTRYPOINT).toBe("sdk-ts");
         expect(apiFromMerged.CLAUDE_CODE_ENTRYPOINT).not.toBe("t3-code");
+
+        const mixedCaseHost = {
+          anthropic_api_key: "ambient-key",
+          Anthropic_Auth_Token: "ambient-auth",
+          claude_code_oauth_token: "sk-ant-oat01-ambient",
+          claude_code_entrypoint: "t3-code",
+        };
+        const apiFromMixed = yield* makeClaudeEnvironment(
+          { homePath, billingKind: "plan", apiKey: "stored" },
+          mixedCaseHost,
+          { useApiCredits: true },
+        );
+        expect(apiFromMixed.ANTHROPIC_API_KEY).toBe("stored");
+        expect(apiFromMixed.ANTHROPIC_AUTH_TOKEN).toBe("");
+        expect(apiFromMixed.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
+        expect(apiFromMixed.CLAUDE_CODE_ENTRYPOINT).toBe("sdk-ts");
+        expect(apiFromMixed).not.toHaveProperty("anthropic_api_key");
+        expect(apiFromMixed).not.toHaveProperty("Anthropic_Auth_Token");
+        expect(apiFromMixed).not.toHaveProperty("claude_code_oauth_token");
+        expect(apiFromMixed).not.toHaveProperty("claude_code_entrypoint");
+
+        const planFromMixed = yield* makeClaudeEnvironment(
+          { homePath, billingKind: "plan", apiKey: "" },
+          mixedCaseHost,
+        );
+        expect(planFromMixed.ANTHROPIC_API_KEY).toBe("");
+        expect(planFromMixed.ANTHROPIC_AUTH_TOKEN).toBe("");
+        expect(planFromMixed).not.toHaveProperty("anthropic_api_key");
+        expect(planFromMixed).not.toHaveProperty("Anthropic_Auth_Token");
       }),
   );
 });
