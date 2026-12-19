@@ -8,6 +8,7 @@ import { DpopProof } from "@t3tools/client-runtime/relay";
 import { verifyDpopProof } from "@t3tools/shared/dpop";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
 
 import { loadOrCreateDpopProofKeyPair, loadOrCreateProofKey } from "./dpop";
 import * as Dpop from "./dpop";
@@ -64,6 +65,21 @@ describe("mobile DPoP", () => {
       const second = yield* loadOrCreateDpopProofKeyPair();
 
       expect(second.privateJwk).toEqual(first.privateJwk);
+    }).pipe(Effect.provide(Dpop.layer)),
+  );
+
+  it.effect("records the moment it makes a new key, never when it loads the stored one", () =>
+    Effect.gen(function* () {
+      secureStore.clear();
+      const logs: Array<unknown> = [];
+      const captured = Logger.layer([Logger.make(({ message }) => logs.push(message))], {
+        mergeWithExisting: false,
+      });
+
+      yield* loadOrCreateProofKey().pipe(Effect.provide(captured));
+      yield* loadOrCreateProofKey().pipe(Effect.provide(captured));
+
+      expect(logs.flat()).toEqual(["Made a new DPoP proof key for this device."]);
     }).pipe(Effect.provide(Dpop.layer)),
   );
 

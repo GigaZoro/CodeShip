@@ -149,7 +149,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     if (result.failure.reason === "unsupported") return yield* result.failure;
   }
   return yield* (
-    (transient !== undefined && keyLost !== undefined
+    // Approving this device connects the host, so its code stays on show.
+    (transient !== undefined && keyLost !== undefined && transient.reason !== "approval-pending"
       ? proofKeyLostWhileRetrying(keyLost, transient)
       : transient) ??
     blocked ??

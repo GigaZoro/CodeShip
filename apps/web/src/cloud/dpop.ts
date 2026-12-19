@@ -145,12 +145,20 @@ const generateBrowserDpopKey = Effect.gen(function* () {
   };
 });
 
+// A lost key store shows only as a new key, so the moment one is made is recorded. Never the key.
+const recordNewProofKey = Effect.annotateCurrentSpan("dpop.proof_key.created", true).pipe(
+  Effect.andThen(Effect.logInfo("Made a new DPoP proof key for this device.")),
+);
+
 /** The stored key, or a new one persisted on first use, as a DPoP proof key. */
 export const loadOrCreateProofKey = Effect.fn("dpop.loadOrCreateProofKey")(function* () {
   const signature = yield* Signature.Signature;
-  const stored = yield* readStoredBrowserDpopKey();
-  const browserKey =
-    stored ?? (yield* generateBrowserDpopKey.pipe(Effect.flatMap(storeBrowserDpopKeyIfAbsent)));
+  let browserKey = yield* readStoredBrowserDpopKey();
+  if (browserKey === null) {
+    const candidate = yield* generateBrowserDpopKey;
+    browserKey = yield* storeBrowserDpopKeyIfAbsent(candidate);
+    if (browserKey === candidate) yield* recordNewProofKey;
+  }
   const privateKey = yield* Signature.privateKeyFromCryptoKey(
     Signature.ecdsaP256,
     browserKey.privateKey,

@@ -57,6 +57,23 @@ describe("connectOverRoutes", () => {
     }),
   );
 
+  it.effect("keeps a pending approval and its code on show, since approving connects", () =>
+    Effect.gen(function* () {
+      const approval = new ConnectionTransientError({
+        reason: "approval-pending",
+        detail: "Waiting for approval.",
+        verificationCode: "code-shown-on-host",
+      });
+
+      const failure = yield* failEachRoute({
+        "ssh-first": proofKeyLostError(),
+        "ssh-second": approval,
+      });
+
+      expect(failure).toBe(approval);
+    }),
+  );
+
   it.effect("retries an unreachable host as before when no route lost its key", () =>
     Effect.gen(function* () {
       const failure = yield* failEachRoute({ "ssh-first": unreachable, "ssh-second": unreachable });

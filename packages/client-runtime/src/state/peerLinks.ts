@@ -324,8 +324,12 @@ export function pairAgainThroughLink(
 ): Promise<LinkedEnvironmentConnection> {
   const underWay = registry.get(pairingAgainAtom).get(route.environmentId);
   if (underWay !== undefined) return underWay;
-  const attempt = connectLinkedEnvironment({ label: route.label, ...steps }).finally(() =>
+  const attempt: Promise<LinkedEnvironmentConnection> = connectLinkedEnvironment({
+    label: route.label,
+    ...steps,
+  }).finally(() =>
     registry.update(pairingAgainAtom, (current) => {
+      if (current.get(route.environmentId) !== attempt) return current;
       const next = new Map(current);
       next.delete(route.environmentId);
       return next;

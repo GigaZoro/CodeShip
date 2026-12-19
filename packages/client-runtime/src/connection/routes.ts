@@ -406,10 +406,10 @@ function carriesTokenInClear(
 }
 
 /**
- * The host's other paired addresses the credential just paired over `credentialId` may travel
- * to: none learned or behind T3 Connect, and no plain HTTP it was not paired over.
+ * The host's other addresses that hold a paired credential of their own: none learned, which
+ * borrow one, or behind T3 Connect, which signs in through it.
  */
-export function pairedRoutesSharingCredential(
+export function pairedSiblings(
   routes: ReadonlyArray<ConnectionRoute>,
   credentialId: string,
 ): ReadonlyArray<ConnectionRoute> {
@@ -420,10 +420,22 @@ export function pairedRoutesSharingCredential(
       route.target.connectionId !== credentialId &&
       profile?._tag === "BearerConnectionProfile" &&
       profile.learned !== true &&
-      profile.authorization !== "t3-connect" &&
-      !carriesTokenInClear(routes, route, credentialId)
+      profile.authorization !== "t3-connect"
     );
   });
+}
+
+/**
+ * The paired siblings the credential just paired over `credentialId` may travel to: no plain HTTP
+ * it was not paired over.
+ */
+export function pairedRoutesSharingCredential(
+  routes: ReadonlyArray<ConnectionRoute>,
+  credentialId: string,
+): ReadonlyArray<ConnectionRoute> {
+  return pairedSiblings(routes, credentialId).filter(
+    (route) => !carriesTokenInClear(routes, route, credentialId),
+  );
 }
 
 /** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */

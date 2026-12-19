@@ -11,7 +11,11 @@ import {
   ConnectionProfile,
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
-import { connectionRouteId, pairedRoutesSharingCredential } from "../connection/routes.ts";
+import {
+  connectionRouteId,
+  pairedRoutesSharingCredential,
+  pairedSiblings,
+} from "../connection/routes.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 
@@ -145,48 +149,56 @@ export function registerConnectionInCatalog(
         (value) => value.connectionId,
         registration.profile,
       );
-      const holders =
+      const siblings =
         registration._tag === "SshConnectionRegistration"
-          ? [registration.target.connectionId]
-          : [
-              registration.target.connectionId,
-              ...siblingsBoundToLostKey(
-                next.credentials,
-                routesWithProfiles(routes, profiles),
-                registration,
-              ),
-            ];
+          ? NO_LOST_SIBLINGS
+          : siblingsBoundToLostKey(
+              next.credentials,
+              routesWithProfiles(routes, profiles),
+              registration,
+            );
       return {
         ...next,
         profiles,
-        credentials: holders.reduce(
+        credentials: [registration.target.connectionId, ...siblings.replaced].reduce<
+          ReadonlyArray<StoredConnectionCredential>
+        >(
           (credentials, connectionId) =>
             replaceCatalogValue(credentials, (value) => value.connectionId, {
               connectionId,
               credential: registration.credential,
             }),
-          next.credentials,
+          next.credentials.filter((value) => !siblings.dropped.includes(value.connectionId)),
         ),
       };
     }
   }
 }
 
+interface LostSiblings {
+  /** Addresses the new sign-in may travel to, which take it. */
+  readonly replaced: ReadonlyArray<string>;
+  /** Addresses it may not, such as plain HTTP it was not paired over, which forget the dead one. */
+  readonly dropped: ReadonlyArray<string>;
+}
+
+const NO_LOST_SIBLINGS: LostSiblings = { replaced: [], dropped: [] };
+
 /**
- * The host's other paired addresses whose sign-in this pairing replaces: once a saved sign-in to
- * the host proves this device's key changed, every one not bound to the new key is dead, since one
+ * The host's other paired addresses whose sign-in this pairing ends: once a saved sign-in to the
+ * host proves this device's key changed, every one not bound to the new key is dead, since one
  * with no recorded key predates it. Without that proof each keeps its own, which may grant more.
  */
 function siblingsBoundToLostKey(
   credentials: ReadonlyArray<StoredConnectionCredential>,
   routes: ReadonlyArray<ConnectionRoute>,
   registration: BearerConnectionRegistration,
-): ReadonlyArray<string> {
+): LostSiblings {
   const newKey =
     registration.credential._tag === "DpopConnectionCredential"
       ? registration.credential.proofKeyThumbprint
       : undefined;
-  if (newKey === undefined) return [];
+  if (newKey === undefined) return NO_LOST_SIBLINGS;
   const savedDpop = (connectionId: string | null) => {
     const saved = credentials.find((value) => value.connectionId === connectionId)?.credential;
     return saved?._tag === "DpopConnectionCredential" ? saved : undefined;
@@ -195,13 +207,23 @@ function siblingsBoundToLostKey(
     const key = savedDpop(connectionIdOf(route.target))?.proofKeyThumbprint;
     return key !== undefined && key !== newKey;
   });
-  if (!lost) return [];
-  return pairedRoutesSharingCredential(routes, registration.target.connectionId)
+  if (!lost) return NO_LOST_SIBLINGS;
+  const credentialId = registration.target.connectionId;
+  const dead = pairedSiblings(routes, credentialId)
     .map((route) => connectionRouteId(route.target))
     .filter((connectionId) => {
       const saved = savedDpop(connectionId);
       return saved !== undefined && saved.proofKeyThumbprint !== newKey;
     });
+  const sharing = new Set(
+    pairedRoutesSharingCredential(routes, credentialId).map((route) =>
+      connectionRouteId(route.target),
+    ),
+  );
+  return {
+    replaced: dead.filter((connectionId) => sharing.has(connectionId)),
+    dropped: dead.filter((connectionId) => !sharing.has(connectionId)),
+  };
 }
 
 function routesWithProfiles(

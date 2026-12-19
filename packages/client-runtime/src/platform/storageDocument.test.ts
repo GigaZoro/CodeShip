@@ -429,10 +429,19 @@ describe("ConnectionCatalogDocument", () => {
 
       expect(credentialOf(repaired, https.target.connectionId)).toEqual(newCredential);
       expect(credentialOf(repaired, magicDns.target.connectionId)).toEqual(newCredential);
-      expect(credentialOf(repaired, loopback.target.connectionId)).toEqual(deadCredential);
-      expect(credentialOf(repaired, lan.target.connectionId)).toEqual(deadCredential);
       expect(credentialOf(repaired, learned.target.connectionId)).toEqual(deadCredential);
       expect(credentialOf(repaired, connect.target.connectionId)).toEqual(deadCredential);
+    });
+
+    it("drops the dead sign-in of plain HTTP addresses the new one may not travel to", () => {
+      const repaired = registerConnectionInCatalog(
+        saved,
+        new BearerConnectionRegistration({ ...https, credential: newCredential }),
+        routes,
+      );
+
+      expect(credentialOf(repaired, loopback.target.connectionId)).toBeUndefined();
+      expect(credentialOf(repaired, lan.target.connectionId)).toBeUndefined();
     });
 
     it("gives a sign-in paired over plain HTTP on the LAN to every paired address", () => {
