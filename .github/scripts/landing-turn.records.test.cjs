@@ -736,7 +736,7 @@ test("land() accumulates inner check:changed slotWaitMs across preWaitCheck and 
   }
 });
 
-test("a landing's record counts the installs its checks ran or skipped and the test groups they replayed", async () => {
+test("a landing's record counts the installs its checks ran or skipped and the test groups they replayed, and times their publish", async () => {
   const { root, clone, commit, origin } = setup();
   try {
     const dir = clone("lander");
@@ -747,14 +747,18 @@ test("a landing's record counts the installs its checks ran or skipped and the t
       warmLimit: 1,
       check: (turn, base, budgetSeconds, directory, signal, checkoutContext) => {
         checkoutContext.recordInstall("skipped");
-        checkoutContext.recordTestCache({ hits: 12, misses: 3 });
+        checkoutContext.recordTestCache({ hits: 12, misses: 3, publishMs: 400 });
+        checkoutContext.recordTestCache({ hits: 1, misses: 0, publishMs: 0 });
         return true;
       },
     });
     assert.equal(result.status, "landed");
     const [record] = recordsOf(dir);
     assert.deepEqual(record.installs, { ran: 0, skipped: 1 });
-    assert.deepEqual(record.testCache, { hits: 12, misses: 3 });
+    assert.deepEqual(
+      [record.testCache, record.phases.testCachePublish],
+      [{ hits: 13, misses: 3 }, 400],
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

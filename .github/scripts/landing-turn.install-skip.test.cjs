@@ -129,7 +129,7 @@ test("a check that fails after a skipped install runs the full install and the c
   }
 });
 
-test("a check:changed metrics file's test cache counts reach the landing", async () => {
+test("a check:changed metrics file's test cache counts and publish time reach the landing", async () => {
   const { root, dir } = checkoutFixture();
   try {
     const helper = path.join(root, "emit.cjs");
@@ -153,10 +153,22 @@ test("a check:changed metrics file's test cache counts reach the landing", async
       return seen;
     };
     assert.deepEqual(
-      await run({ schema: 1, slotWaitMs: 0, failedSteps: [], testCache: { hits: 7, misses: 2 } }),
-      [{ hits: 7, misses: 2 }],
+      await run({
+        schema: 1,
+        slotWaitMs: 0,
+        failedSteps: [],
+        testCache: { hits: 7, misses: 2, publishMs: 340 },
+      }),
+      [{ hits: 7, misses: 2, publishMs: 340 }],
     );
-    for (const testCache of [undefined, { hits: -1, misses: 2 }, { hits: 1.5, misses: 0 }, "7/2"]) {
+    for (const testCache of [
+      undefined,
+      { hits: 7, misses: 2 },
+      { hits: -1, misses: 2, publishMs: 0 },
+      { hits: 1.5, misses: 0, publishMs: 0 },
+      { hits: 1, misses: 0, publishMs: -5 },
+      "7/2",
+    ]) {
       assert.deepEqual(await run({ schema: 1, slotWaitMs: 0, failedSteps: [], testCache }), []);
     }
   } finally {

@@ -884,6 +884,14 @@ const FailedStep = Schema.Struct({
 type FailedStep = typeof FailedStep.Type;
 const CheckMode = Schema.Literals(["fail-fast", "full"]);
 type CheckMode = typeof CheckMode.Type;
+// The test groups replayed from the cache (`hits`) and run (`misses`), and the time spent
+// publishing the passes to the shared cache.
+const TestCacheMetrics = Schema.Struct({
+  hits: Schema.Number,
+  misses: Schema.Number,
+  publishMs: Schema.Number,
+});
+type TestCacheMetrics = typeof TestCacheMetrics.Type;
 const encodeCheckMetrics = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -891,6 +899,7 @@ const encodeCheckMetrics = Schema.encodeEffect(
       slotWaitMs: Schema.Number,
       failedSteps: Schema.Array(FailedStep),
       checkMode: CheckMode,
+      testCache: Schema.optional(TestCacheMetrics),
     }),
   ),
 );
@@ -923,6 +932,7 @@ const decodeTestSummary = Schema.decodeEffect(
         Schema.Struct({
           task_name: Schema.String,
           result: Schema.Struct({
+            CacheHit: Schema.optional(Schema.Struct({})),
             Spawned: Schema.optional(
               Schema.Struct({
                 outcome: Schema.Struct({
@@ -1983,11 +1993,14 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const failFast = (options.landing ?? false) || (options.failFast ?? false);
-  const remaining = new Set(
+  const groups: ReadonlySet<string> = new Set(
     cachedTestTasks(yield* encodeTestRequest(request), undefined, platform)["test-cache"]
       ?.dependsOn,
   );
+  const remaining = new Set(groups);
   const completed: Array<string> = [];
+  // Each group's latest result: replayed from the cache or run.
+  const replayed = new Map<string, boolean>();
   let output = "";
   let ok = true;
   let sleepRetried = false;
@@ -2006,6 +2019,23 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     yield* fs.writeFileString(requestFile, yield* encodeTestRequest({ ...request, completed }));
     const result = yield* run(limit);
     output += result.output;
+    const summary = yield* summaries.pipe(
+      Effect.flatMap(([summaryFile]) =>
+        summaryFile === undefined
+          ? Effect.undefined
+          : fs.readFileString(summaryFile).pipe(Effect.flatMap(decodeTestSummary)),
+      ),
+      // A pass needs its summary only for the cache counts, which never fail a check.
+      Effect.catchIf(
+        () => result.ok,
+        () => Effect.undefined,
+      ),
+    );
+    for (const task of summary?.tasks ?? []) {
+      if (groups.has(task.task_name)) {
+        replayed.set(task.task_name, task.result.CacheHit !== undefined);
+      }
+    }
     if (result.ok) break;
     const retryAfterSleep = result.slept === true && !sleepRetried;
     if (retryAfterSleep) {
@@ -2025,12 +2055,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     // Vite+ 1.4 kills in-flight siblings after a failure. Leave those groups pending so they get a
     // complete run and report their own failures. Unix reports a killed task as exit 137; Windows
     // gives it a status a failed task can have, so there only a serial attempt settles one.
-    const [summaryFile] = yield* summaries;
-    if (!summaryFile) {
+    if (summary === undefined) {
       if (retryAfterSleep) continue;
       break;
     }
-    const summary = yield* decodeTestSummary(yield* fs.readFileString(summaryFile));
     const settled = summary.tasks
       .filter((task) => {
         const failure = task.result.Spawned?.outcome.Failed;
@@ -2056,7 +2084,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     completed.push(...settled);
     if (killedExit === undefined) limit = 1;
   }
-  return { ok, output };
+  const hits = [...replayed.values()].filter(Boolean).length;
+  return { ok, output, cache: { hits, misses: replayed.size - hits } };
 });
 
 /** Each install has its own module cache, and one from an earlier install is never read again. */
@@ -2241,6 +2270,13 @@ const testInputChanges = (before: TestInputs, after: TestInputs) => {
   ];
 };
 
+const unpublishedTestsNote = (failures: ReadonlyArray<string>) =>
+  failures.length === 0
+    ? []
+    : [
+        "test results not shared with later runs, which rerun these groups:",
+        ...failures.map((failure) => `  ${failure}`),
+      ];
 const discardedTestsNote = (changes: ReadonlyArray<string>) => [
   "test results discarded, whatever the tests reported: these inputs changed while they ran or could",
   "not be compared.",
@@ -2318,6 +2354,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     readonly slotWaitMs: () => number;
     readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
     readonly onCheckMode: (mode: CheckMode) => void;
+    readonly onTestCache: (testCache: TestCacheMetrics) => void;
   },
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -3064,11 +3101,18 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               ),
             { landing, failFast },
           );
-          const changed = yield* finish;
+          const { changed, publishFailures, publishMillis } = yield* finish;
+          metrics.onTestCache({ ...result.cache, publishMs: Math.round(publishMillis) });
           const { tests: slowTests, cleanedOutput } = extractSlowPassingTests(result.output);
+          const unpublished = unpublishedTestsNote(publishFailures);
           return changed.length === 0
-            ? { ...result, output: cleanedOutput, slowTests }
-            : { ...result, output: cleanedOutput, ok: false, note: discardedTestsNote(changed) };
+            ? { ...result, output: cleanedOutput, slowTests, note: unpublished }
+            : {
+                ...result,
+                output: cleanedOutput,
+                ok: false,
+                note: [...discardedTestsNote(changed), ...unpublished],
+              };
         }),
       ).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
@@ -3308,6 +3352,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   let totalSlotWaitMs = 0;
   let failedSteps: ReadonlyArray<FailedStep> = [];
   let checkMode: CheckMode = "full";
+  let testCache: TestCacheMetrics | undefined;
   const recordSlotWaitMs = (ms: number) => {
     if (Number.isFinite(ms) && ms > 0) totalSlotWaitMs += ms;
   };
@@ -3322,6 +3367,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
           slotWaitMs: Math.round(totalSlotWaitMs),
           failedSteps,
           checkMode,
+          ...(testCache === undefined ? {} : { testCache }),
         });
         yield* fs.writeFileString(temp, payload);
         yield* fs.rename(temp, file);
@@ -3341,6 +3387,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     },
     onCheckMode: (mode) => {
       checkMode = mode;
+    },
+    onTestCache: (counts) => {
+      testCache = counts;
     },
   }).pipe(Effect.ensuring(writeMetrics));
 });

@@ -4110,9 +4110,10 @@ async function runLanding(
     const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
     const recordCheckFailure = (failure) => record.note({ failedGroupHash: null, ...failure });
     const recordInstall = (outcome) => record.tally("installs", outcome);
-    const recordTestCache = ({ hits, misses }) => {
+    const recordTestCache = ({ hits, misses, publishMs }) => {
       record.tally("testCache", "hits", hits);
       record.tally("testCache", "misses", misses);
+      record.measure("testCachePublish", publishMs);
     };
     const recordCheckMode = (checkMode) => record.note({ checkMode });
     const recordCheckLoad = (kind, load) => record.noteCheckLoad(kind, load);
@@ -5280,15 +5281,19 @@ async function executeCheck(
   }
 }
 
-/** check:changed's count of test groups it replayed from its cache (`hits`) and ran (`misses`), when it has one. */
+/**
+ * check:changed's count of test groups it replayed from its cache (`hits`) and ran (`misses`), and the milliseconds
+ * it spent publishing passed groups to that cache (`publishMs`), when it has them.
+ */
 function parseTestCache(value) {
   const count = (n) => Number.isSafeInteger(n) && n >= 0;
   return value !== null &&
     typeof value === "object" &&
     !Array.isArray(value) &&
     count(value.hits) &&
-    count(value.misses)
-    ? { hits: value.hits, misses: value.misses }
+    count(value.misses) &&
+    count(value.publishMs)
+    ? { hits: value.hits, misses: value.misses, publishMs: value.publishMs }
     : undefined;
 }
 

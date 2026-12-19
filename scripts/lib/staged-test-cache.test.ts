@@ -258,8 +258,7 @@ describe("staged-test-cache", () => {
           Effect.gen(function* () {
             const unseeded = NodePath.join(root, "unseeded");
             yield* stageTestCache(shared, unseeded, Effect.succeed([]));
-            // Remove seed snapshot to simulate a run that started before shared was populated.
-            NodeFS.rmSync(`${unseeded}.seed`, { recursive: true, force: true });
+            // Replace the seeded copy, as a run that started before shared was populated has.
             NodeFS.cpSync(cache, unseeded, { recursive: true });
           }),
         );
