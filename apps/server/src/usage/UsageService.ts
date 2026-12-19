@@ -373,15 +373,19 @@ export const make = Effect.gen(function* () {
     .pipe(Effect.orDie);
   // Host values place readers' folders too. They change only with a restart, so the scan key
   // within this process leaves them out. Windows reads variable names without regard to case.
+  // No path or environment entry can hold NUL, so it separates them without ambiguity.
   const readerEnvironment = yield* mergeProviderInstanceEnvironment(undefined, hostEnvironment);
-  const hostReadKey = JSON.stringify({
-    home: yield* HostProcess.HomeDirectory,
-    environment: Object.entries(readerEnvironment)
-      .filter(([name]) =>
-        readerEnvironmentVariables.has(hostPlatform === "win32" ? name.toUpperCase() : name),
+  const hostReadKey = [
+    yield* HostProcess.HomeDirectory,
+    ...Object.entries(readerEnvironment)
+      .filter(
+        ([name, value]) =>
+          value !== undefined &&
+          readerEnvironmentVariables.has(hostPlatform === "win32" ? name.toUpperCase() : name),
       )
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-  });
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, value]) => `${name}=${value}`),
+  ].join("\0");
   const clientSettingsKey = (settings: ServerSettingsValue) =>
     NodeCrypto.createHmac("sha256", settingsKeySecret)
       .update(usageScanSettingsKey(settings))
