@@ -17,14 +17,14 @@ NodeFS.rmSync(NodePath.join(out, "beats"), { recursive: true, force: true });
 NodeFS.mkdirSync(NodePath.join(out, "shots"), { recursive: true });
 
 const { browser, page } = await openBrowser();
-const started = Date.now();
+const started = performance.now();
 const beat = async (name) => {
   // Park the pointer off the app so no hover state is frozen in.
   await page.mouse.move(1439, 719);
   await page.waitForTimeout(250);
   await saveBeat(page, out, name);
   await page.screenshot({ path: NodePath.join(out, "shots", `${name}.png`) });
-  console.log(`beat ${name} at ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  console.log(`beat ${name} at ${((performance.now() - started) / 1000).toFixed(1)}s`);
 };
 
 try {
@@ -51,7 +51,7 @@ try {
   await page.waitForTimeout(600);
   await beat("delegated");
 
-  console.log(`click at ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  console.log(`click at ${((performance.now() - started) / 1000).toFixed(1)}s`);
   await row.click();
   // The devbox run streams for about 25 s: freeze it early, mid-run, and once it reports.
   await page.waitForTimeout(1500);

@@ -1073,7 +1073,7 @@ export const make = Effect.gen(function* () {
     // Repeated shortcuts must not replace a capture during its flight.
     if (shortcutSuppressed || transition.isAnimating) return;
     shortcutVerified = true;
-    const now = yield* Clock.currentTimeNanos;
+    const now = yield* Clock.monotonicTimeNanos;
     if (lastShortcutAt !== undefined && now - lastShortcutAt < SHORTCUT_COOLDOWN_NS) return;
     lastShortcutAt = now;
     yield* capture;

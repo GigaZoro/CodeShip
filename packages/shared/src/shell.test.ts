@@ -50,6 +50,9 @@ import {
 } from "./shell.ts";
 
 const decodeDesktopHostMessage = Schema.decodeUnknownSync(DesktopHostTelemetryMessage);
+const WALL_CLOCK_EPOCH_MS = Date.parse("2026-12-01T12:00:00Z");
+// NTP, a manual change or a resume from sleep can step the wall clock this far.
+const WALL_CLOCK_STEP_MS = 60 * 60 * 1000;
 
 const nativeProbe = vi.hoisted(() => ({
   execFile: vi.fn<typeof import("node:child_process").execFile>(),
@@ -1802,6 +1805,21 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
       }).pipe(Effect.provideService(CommandResolutionCache, new Map())),
     );
 
+    it.effect("looks git up again 30 seconds on even after the wall clock steps back", () =>
+      Effect.gen(function* () {
+        const { host, resolve } = setup({ gitOnPath: "/usr/bin/git", xcrunGit: XCODE_GIT });
+        yield* TestClock.setTime(WALL_CLOCK_EPOCH_MS);
+        expect(yield* resolve).toBe(XCODE_GIT);
+        yield* TestClock.setTime(WALL_CLOCK_EPOCH_MS - WALL_CLOCK_STEP_MS);
+        yield* TestClock.adjust("29 seconds");
+        expect(yield* resolve).toBe(XCODE_GIT);
+        expect(host.xcrunCalls).toBe(1);
+        yield* TestClock.adjust("1 second");
+        expect(yield* resolve).toBe(XCODE_GIT);
+        expect(host.xcrunCalls).toBe(2);
+      }).pipe(Effect.provideService(CommandResolutionCache, new Map())),
+    );
+
     it.effect("looks again when the resolved git disappears", () =>
       Effect.gen(function* () {
         const betaGit = "/Applications/Xcode-beta.app/Contents/Developer/usr/bin/git";
@@ -1816,6 +1834,33 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
       }).pipe(Effect.provideService(CommandResolutionCache, new Map())),
     );
   });
+
+  it.effect(
+    "looks a Windows command up again 30 seconds on even after the wall clock steps back",
+    () =>
+      Effect.gen(function* () {
+        let lookups = 0;
+        const resolve = resolveSpawnCommand("codex", [], {
+          env: { PATH: "C:\\Tools", PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        }).pipe(
+          Effect.map((resolved) => resolved.command),
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(SpawnExecutableResolution, () => {
+            lookups += 1;
+            return "C:\\Tools\\codex.exe";
+          }),
+        );
+        yield* TestClock.setTime(WALL_CLOCK_EPOCH_MS);
+        expect(yield* resolve).toBe("C:\\Tools\\codex.exe");
+        yield* TestClock.setTime(WALL_CLOCK_EPOCH_MS - WALL_CLOCK_STEP_MS);
+        yield* TestClock.adjust("29 seconds");
+        expect(yield* resolve).toBe("C:\\Tools\\codex.exe");
+        expect(lookups).toBe(1);
+        yield* TestClock.adjust("1 second");
+        expect(yield* resolve).toBe("C:\\Tools\\codex.exe");
+        expect(lookups).toBe(2);
+      }).pipe(Effect.provideService(CommandResolutionCache, new Map())),
+  );
 
   it.effect("does not fall back to a shell for unresolved Windows commands", () =>
     Effect.gen(function* () {

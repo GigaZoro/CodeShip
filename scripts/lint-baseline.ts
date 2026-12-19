@@ -4,6 +4,7 @@
 // the rule each file still has. Run it after fixing findings, or after an upstream sync brings new ones:
 //   node scripts/lint-baseline.ts require-toast-source
 //   node scripts/lint-baseline.ts no-provider-driver-branching
+//   node scripts/lint-baseline.ts no-wall-clock-duration
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -20,6 +21,20 @@ const RATCHETS: Record<string, { paths: string[]; ignorePatterns: string[] }> = 
     // The rule itself skips provider code and tests (PROVIDER_CODE_PATH).
     paths: ["apps", "packages"],
     ignorePatterns: ["**/node_modules/**", "**/dist/**", "apps/marketing/**"],
+  },
+  "no-wall-clock-duration": {
+    // The rule runs on the whole repository and skips tests itself (TEST_PATH); these mirror lint.ignorePatterns.
+    paths: ["."],
+    ignorePatterns: [
+      ".repos/**",
+      "infra/task-cache/vendor/**",
+      "**/routeTree.gen.ts",
+      "**/*.graphql.ts",
+      "packages/source-control-github/schema/**",
+      "apps/server/schema/**",
+      "apps/mobile/android/**",
+      "apps/mobile/ios/**",
+    ],
   },
 };
 
@@ -49,12 +64,13 @@ try {
         { name: "t3code", specifier: NodePath.join(ROOT, "oxlint-plugin-t3code/index.ts") },
       ],
       rules: { [`t3code/${RULE}`]: ["error", { grandfathered: {} }] },
-      ignorePatterns: ratchet.ignorePatterns,
     }),
   );
+  // A config's ignorePatterns resolve from the config's folder, a temp folder here; the flag's resolve from cwd.
+  const ignores = ratchet.ignorePatterns.flatMap((pattern) => ["--ignore-pattern", pattern]);
   const run = NodeChildProcess.spawnSync(
     process.execPath,
-    [oxlintBin, "--config", configPath, "-f", "json", ...ratchet.paths],
+    [oxlintBin, "--config", configPath, "-f", "json", ...ignores, ...ratchet.paths],
     { cwd: ROOT, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 },
   );
   // oxlint exits 1 when it reports anything, which is the point here.

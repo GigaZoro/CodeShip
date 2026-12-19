@@ -1202,7 +1202,7 @@ const resolveMacosGit = Effect.fnUntraced(function* (
 ) {
   const locateXcodeGit = yield* XcodeGitLocation;
   const cache = yield* CommandResolutionCache;
-  const nowNanos = yield* Clock.currentTimeNanos;
+  const nowNanos = yield* Clock.monotonicTimeNanos;
   const services = yield* Effect.context();
   const explicitWorkingDirectory = services.mapUnsafe.has(HostProcess.WorkingDirectory.key)
     ? (services.mapUnsafe.get(HostProcess.WorkingDirectory.key) as string)
@@ -1354,7 +1354,7 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
     options.cwd ?? "",
     command,
   ].join(COMMAND_RESOLUTION_CACHE_KEY_SEPARATOR);
-  const nowNanos = yield* Clock.currentTimeNanos;
+  const nowNanos = yield* Clock.monotonicTimeNanos;
   const cached = explicitPath ? undefined : cache.get(cacheKey);
   let resolvedExecutable: string | null;
   if (cached !== undefined && cached.expiresAtNanos > nowNanos) {

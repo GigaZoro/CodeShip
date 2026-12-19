@@ -256,6 +256,7 @@ export const cases: ReadonlyArray<Case> = [
               }
               const match = /^a:(\d+):now$/.exec(String(done.value.result));
               if (match === null) return [`It returned ${String(done.value.result)}.`];
+              // oxlint-disable-next-line t3code/no-wall-clock-duration -- Compares two timestamps; the workflow recorded its own from the wall clock.
               return Number(match[1]) <= before
                 ? []
                 : [

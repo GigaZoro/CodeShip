@@ -313,13 +313,13 @@ async function playTurn(prompt) {
         // `run` executes the command for real in the session's cwd, e.g. to push and open a PR.
         let output = step.output ?? "";
         if (step.run) {
-          const started = Date.now();
+          const started = performance.now();
           output = NodeChildProcess.execSync(step.bash, {
             cwd,
             encoding: "utf8",
             stdio: ["ignore", "pipe", "pipe"],
           }).trim();
-          await sleep(Math.max(0, (step.ms ?? 1200) - (Date.now() - started)));
+          await sleep(Math.max(0, (step.ms ?? 1200) - (performance.now() - started)));
         } else await sleep(step.ms ?? 1200);
         if (step.as)
           local[step.as] = step.pick ? (new RegExp(step.pick).exec(output)?.[0] ?? output) : output;

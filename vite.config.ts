@@ -360,6 +360,7 @@ export default defineConfig({
       "t3code/no-test-timeout-or-unreasoned-skip": "error",
       "t3code/no-rpc-permission-bypass": ["error", { allowRawClientAccess: true }],
       "t3code/no-unscoped-has": "error",
+      "t3code/no-wall-clock-duration": "error",
       "t3code/no-wall-clock-in-tests": "error",
       "t3code/no-wildcard-listen-in-tests": "error",
       "t3code/no-wow64-binary-path": "error",
