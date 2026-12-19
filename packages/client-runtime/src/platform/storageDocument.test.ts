@@ -9,6 +9,7 @@ import {
   BearerConnectionCredential,
   BearerConnectionProfile,
   BearerConnectionRegistration,
+  DpopConnectionCredential,
   RelayConnectionRegistration,
   SshConnectionProfile,
   SshConnectionRegistration,
@@ -364,6 +365,90 @@ describe("ConnectionCatalogDocument", () => {
     ]);
     // Removing the route forgets its token too.
     expect(removeConnectionFromCatalog(document, ENVIRONMENT_ID).credentials).toEqual([]);
+  });
+
+  describe("pairing one address of a host again", () => {
+    const address = (connectionId: string, httpBaseUrl: string, extra: object = {}) => {
+      const target = new BearerConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Remote",
+        connectionId,
+      });
+      const profile = new BearerConnectionProfile({
+        connectionId,
+        environmentId: ENVIRONMENT_ID,
+        label: "Remote",
+        httpBaseUrl,
+        wsBaseUrl: httpBaseUrl.replace(/^http/, "ws"),
+        ...extra,
+      });
+      return { target, profile };
+    };
+    const https = address("https-1", "https://remote.example.test/");
+    const magicDns = address("https-2", "https://remote.tailnet-1.ts.net/");
+    const lan = address("lan-1", "http://192.168.1.20:3773/");
+    const loopback = address("loopback-1", "http://127.0.0.1:3773/");
+    const learned = address(
+      "learned:environment-1:https://other.example.test@https-1",
+      "https://other.example.test/",
+      { learned: true },
+    );
+    const connect = address("connect-1", "https://tunnel.example.test/", {
+      authorization: "t3-connect",
+    });
+    const deadCredential = new DpopConnectionCredential({
+      accessToken: "dead-token",
+      expiresAtEpochMs: 1_000,
+      proofKeyThumbprint: "old-key",
+    });
+    const newCredential = new DpopConnectionCredential({
+      accessToken: "new-token",
+      expiresAtEpochMs: 2_000,
+      proofKeyThumbprint: "new-key",
+    });
+    const all = [lan, https, magicDns, loopback, learned, connect];
+    const routes = all.map((route) => route.target);
+    const saved = all.reduce(
+      (document, route) =>
+        registerConnectionInCatalog(
+          document,
+          new BearerConnectionRegistration({ ...route, credential: deadCredential }),
+          routes.slice(0, routes.indexOf(route.target) + 1),
+        ),
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+    );
+    const credentialOf = (document: ConnectionCatalogDocument, connectionId: string) =>
+      document.credentials.find((value) => value.connectionId === connectionId)?.credential;
+
+    it("gives a sign-in paired over HTTPS to the host's other encrypted addresses only", () => {
+      const repaired = registerConnectionInCatalog(
+        saved,
+        new BearerConnectionRegistration({ ...https, credential: newCredential }),
+        routes,
+      );
+
+      expect(credentialOf(repaired, https.target.connectionId)).toEqual(newCredential);
+      expect(credentialOf(repaired, magicDns.target.connectionId)).toEqual(newCredential);
+      expect(credentialOf(repaired, loopback.target.connectionId)).toEqual(deadCredential);
+      expect(credentialOf(repaired, lan.target.connectionId)).toEqual(deadCredential);
+      expect(credentialOf(repaired, learned.target.connectionId)).toEqual(deadCredential);
+      expect(credentialOf(repaired, connect.target.connectionId)).toEqual(deadCredential);
+    });
+
+    it("gives a sign-in paired over plain HTTP on the LAN to every paired address", () => {
+      const repaired = registerConnectionInCatalog(
+        saved,
+        new BearerConnectionRegistration({ ...lan, credential: newCredential }),
+        routes,
+      );
+
+      expect(credentialOf(repaired, lan.target.connectionId)).toEqual(newCredential);
+      expect(credentialOf(repaired, https.target.connectionId)).toEqual(newCredential);
+      expect(credentialOf(repaired, magicDns.target.connectionId)).toEqual(newCredential);
+      expect(credentialOf(repaired, loopback.target.connectionId)).toEqual(newCredential);
+      expect(credentialOf(repaired, learned.target.connectionId)).toEqual(deadCredential);
+      expect(credentialOf(repaired, connect.target.connectionId)).toEqual(deadCredential);
+    });
   });
 
   it("keeps every route of an environment and drops only a removed route's records", () => {

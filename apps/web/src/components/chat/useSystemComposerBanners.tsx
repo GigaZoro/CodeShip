@@ -26,6 +26,7 @@ import type { ThreadNotice } from "./threadNoticeSlot.logic";
 import { ENVIRONMENT_RECONNECT_WARNING_GRACE_MS } from "../ChatView.logic";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useReconnectEnvironment } from "../../hooks/useReconnectEnvironment";
+import { usePairAgain, usePairingAgain } from "../../state/proofKeyRecovery";
 import { Button } from "../ui/button";
 import { ServerUpdateAction, serverUpdateStageLabel } from "../ServerUpdateAction";
 import { useAutoBalanceUpdateBanner } from "./useAutoBalanceUpdateBanner";
@@ -88,6 +89,8 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     ENVIRONMENT_RECONNECT_WARNING_GRACE_MS,
   );
   const handleReconnectActiveEnvironmentStable = useStableCallback(useReconnectEnvironment());
+  const pairAgain = usePairAgain();
+  const pairingActiveEnvironment = usePairingAgain(activeEnvironment?.environmentId ?? null);
   const disconnectDelayElapsed = useEnvironmentDisconnectDelay(
     activeEnvironmentUnavailable && activeEnvironment ? activeEnvironment.environmentId : null,
   );
@@ -175,6 +178,8 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       activeEnvironmentUnavailableState !== null &&
       unavailableConnection !== null &&
       !suppressUnavailableBanner;
+    // Reconnecting cannot help a device that lost the key its sign-in depends on.
+    const needsPairing = activeEnvironment?.needsPairing === true;
     if (showUnavailableBanner) {
       items.push({
         id: `environment-unavailable:${activeEnvironmentUnavailableState.environmentId}`,
@@ -186,9 +191,13 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           ? t("{name} is waiting to approve this device", {
               name: activeEnvironmentUnavailableState.label,
             })
-          : environmentReconnecting
-            ? t("{name} is reconnecting", { name: activeEnvironmentUnavailableState.label })
-            : t("{name} is offline", { name: activeEnvironmentUnavailableState.label }),
+          : needsPairing
+            ? t("{name} needs this device to pair again", {
+                name: activeEnvironmentUnavailableState.label,
+              })
+            : environmentReconnecting
+              ? t("{name} is reconnecting", { name: activeEnvironmentUnavailableState.label })
+              : t("{name} is offline", { name: activeEnvironmentUnavailableState.label }),
         description: awaitingApproval ? (
           (unavailableConnection.error ?? undefined)
         ) : activeEnvironment ? (
@@ -196,7 +205,18 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
         ) : undefined,
         actions: (
           <>
-            {unavailableConnection.phase !== "connecting" ? (
+            {needsPairing ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={pairingActiveEnvironment}
+                onClick={() => {
+                  if (activeEnvironment) void pairAgain(activeEnvironment.environmentId);
+                }}
+              >
+                {pairingActiveEnvironment ? t("Pairing…") : t("Pair again")}
+              </Button>
+            ) : unavailableConnection.phase !== "connecting" ? (
               <Button
                 size="xs"
                 variant="ghost"

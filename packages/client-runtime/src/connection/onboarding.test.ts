@@ -579,7 +579,11 @@ describe("connection onboarding", () => {
       });
       expect(registration.credential).toMatchObject(
         dpop
-          ? { _tag: "DpopConnectionCredential", accessToken: "dpop-token" }
+          ? {
+              _tag: "DpopConnectionCredential",
+              accessToken: "dpop-token",
+              proofKeyThumbprint: "device-key",
+            }
           : { _tag: "BearerConnectionCredential", token: "bearer-token" },
       );
     }).pipe(

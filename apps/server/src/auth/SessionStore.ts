@@ -147,6 +147,18 @@ export class SessionTokenNotRenewableError extends Schema.TaggedError<SessionTok
   }
 }
 
+/** A renewable token presented with a proof from a key other than the one it is bound to. */
+export class SessionTokenProofKeyMismatchError extends Schema.TaggedError<SessionTokenProofKeyMismatchError>()(
+  "SessionTokenProofKeyMismatchError",
+  {
+    sessionId: AuthSessionId,
+  },
+) {
+  override get message(): string {
+    return "Session token is bound to a different proof key.";
+  }
+}
+
 export class SessionTokenRevokedError extends Schema.TaggedError<SessionTokenRevokedError>()(
   "SessionTokenRevokedError",
   {
@@ -257,6 +269,7 @@ export const SessionCredentialInvalidError = Schema.Union([
   UnknownSessionTokenError,
   SessionTokenRevokedError,
   SessionTokenNotRenewableError,
+  SessionTokenProofKeyMismatchError,
   InvalidSessionExpirationClaimError,
   MalformedWebSocketTokenError,
   InvalidWebSocketTokenSignatureError,
@@ -1052,6 +1065,12 @@ const make = Effect.gen(function* () {
       );
       // The token's own expiry is ignored here: the session row's expiry is the renewal window.
       const claims = renewableClaims(presented, input);
+      // Told apart so the client knows its key is gone and only pairing again helps. The key a
+      // token is bound to is readable in its payload, so this tells a token holder nothing new.
+      if (claims === undefined && presented.rnw === 1) {
+        yield* Effect.annotateCurrentSpan({ "auth.session.renewal_refusal": "key_mismatch" });
+        return yield* new SessionTokenProofKeyMismatchError({ sessionId: presented.sid });
+      }
       if (claims === undefined) {
         return yield* new SessionTokenNotRenewableError({ sessionId: presented.sid });
       }

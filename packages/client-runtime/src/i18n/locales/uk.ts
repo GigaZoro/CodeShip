@@ -1889,6 +1889,7 @@ const catalog: MessageCatalog = {
   "{name} is unavailable.": "{name} недоступний.",
   "{name} is waiting to approve this device": "{name} очікує схвалення цього пристрою",
   "{name} models": "Моделі {name}",
+  "{name} needs this device to pair again": "{name}: цей пристрій треба сполучити знову",
   "{name} options": "Параметри {name}",
   "{name} provider settings": "Налаштування провайдера {name}",
   "{name} pull request routing": "Маршрутизація пул-реквестів: {name}",
@@ -4495,6 +4496,8 @@ const catalog: MessageCatalog = {
     "Виберіть одне середовище, щоб редагувати його список. Додавання дії тут додає її в кожному вибраному середовищі.",
   "Choose one to list only the chats it hit.":
     "Виберіть одне, щоб показати лише чати, яких воно торкнулося.",
+  "Choose Pair again. When a connected machine has a full-access link to {host}, it pairs this device for you; otherwise use a new pairing link from {host}.":
+    "Виберіть «Сполучити знову». Якщо підключений комп’ютер має зв’язок із повним доступом до {host}, він сполучить цей пристрій сам; інакше скористайтеся новим посиланням сполучення від {host}.",
   "Choose project": "Виберіть проєкт",
   "Choose project action": "Виберіть дію проєкту",
   "Choose project icon": "Виберіть значок проєкту",
@@ -10767,6 +10770,7 @@ const catalog: MessageCatalog = {
   "Needs input": "Потрібна відповідь",
   "Needs Keychain access to read its cookies.":
     "Потрібен доступ до Keychain, щоб прочитати його cookie.",
+  "Needs pairing": "Потрібне сполучення",
   "Needs sign-in": "Потрібен вхід",
   "Needs you": "Потрібні ви",
   "Needs you ({count})": "Потрібні ви ({count})",
@@ -12190,6 +12194,7 @@ const catalog: MessageCatalog = {
   "Pages on {environment}’s localhost load through its connection. Try again once it reconnects.":
     "Сторінки localhost у середовищі {environment} завантажуються через його підключення. Повторіть спробу після відновлення з’єднання.",
   pair: "сполучити",
+  "Pair again": "Сполучити знову",
   "Pair another environment to this client.": "Сполучіть інше середовище з цим клієнтом.",
   "Pair this client again with permission to run terminal commands.":
     "Сполучіть цей клієнт знову з дозволом запускати команди термінала.",
@@ -12211,6 +12216,7 @@ const catalog: MessageCatalog = {
   "Pairing URL is missing its token.": "В URL сполучення бракує токена.",
   "Pairing with this environment": "Сполучення із цим середовищем",
   "Pairing...": "Сполучення...",
+  "Pairing…": "Сполучення…",
   "Parent folder": "Батьківська папка",
   "Parent thread": "Батьківський чат",
   "Park idle worktree threads": "Паркувати неактивні чати у worktree",
@@ -17885,10 +17891,15 @@ const catalog: MessageCatalog = {
   "This device is waiting for approval on the host.": "Цей пристрій очікує схвалення на хості.",
   "This device isn't allowed to change source control on this environment.":
     "Цьому пристрою не дозволено змінювати керування версіями в цьому середовищі.",
+  "This device lost the key its sign-in to {host} was tied to, so that sign-in no longer works.":
+    "Цей пристрій втратив ключ, до якого був прив’язаний його сеанс на {host}, тому цей сеанс більше не працює.",
+  "This device lost the key its sign-in to this environment depends on. Pair it again.":
+    "Цей пристрій втратив ключ, від якого залежить його сеанс у цьому середовищі. Сполучіть його знову.",
   "This device needs the Manage access permission on {environment}.":
     "Цьому пристрою потрібен дозвіл «Керування доступом» на {environment}.",
   "This device needs the View relay permission on {environment}.":
     "Цьому пристрою потрібен дозвіл «Перегляд ретранслятора» на {environment}.",
+  "This device needs to pair with {host} again": "Цей пристрій треба знову сполучити з {host}",
   "This device's clock is off": "Годинник цього пристрою спішить або відстає",
   "This device's sign-in to {host} expired or was revoked. Pair it again with a new pairing link from {host}.":
     "Сеанс цього пристрою на {host} завершився або його відкликано. Створіть пару знову за новим посиланням від {host}.",

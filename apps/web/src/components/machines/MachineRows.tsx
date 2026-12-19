@@ -26,9 +26,11 @@ import { useReconnectEnvironment } from "../../hooks/useReconnectEnvironment";
 import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import { cn } from "../../lib/utils";
 import { environmentPresentations } from "../../state/presentation";
+import { usePairAgain, usePairingAgain } from "../../state/proofKeyRecovery";
 import { MachineBadge, MachineLastSeen } from "../MachineBadge";
 import {
   sidebarMachineLocalTailscaleReason,
+  sidebarMachineNeedsPairing,
   type SidebarMachine,
 } from "../sidebar/SidebarFolderHeader";
 import { Button } from "../ui/button";
@@ -41,11 +43,49 @@ import { t, tn } from "~/i18n";
 
 export function machineStateLabel(machine: SidebarMachine): string {
   if (!machine.enabled) return t("Switched off");
+  if (sidebarMachineNeedsPairing(machine)) return t("Needs pairing");
   const localTailscaleReason = sidebarMachineLocalTailscaleReason(machine);
   if (localTailscaleReason !== null) {
     return localTailscaleStatusLabel(localTailscaleReason);
   }
   return machineAvailabilityLabel(machine.availability);
+}
+
+/**
+ * The action for a machine this client is not connected to: Pair again when this device lost the
+ * key its sign-in depends on, since reconnecting cannot help then; otherwise Reconnect or Switch on.
+ */
+export function MachineConnectButton(props: {
+  readonly machine: SidebarMachine;
+  readonly describedBy: string;
+}) {
+  const { machine } = props;
+  const reconnect = useReconnectEnvironment();
+  const pairAgain = usePairAgain();
+  const pairing = usePairingAgain(machine.environmentId);
+  if (sidebarMachineNeedsPairing(machine)) {
+    return (
+      <Button
+        size="xs"
+        variant="outline"
+        aria-describedby={props.describedBy}
+        disabled={pairing}
+        onClick={() => void pairAgain(machine.environmentId)}
+      >
+        {pairing ? t("Pairing…") : t("Pair again")}
+      </Button>
+    );
+  }
+  return (
+    <Button
+      size="xs"
+      variant="outline"
+      aria-describedby={props.describedBy}
+      onClick={() => void reconnect(machine.environmentId)}
+    >
+      {machine.enabled ? t("Reconnect") : t("Switch on")}
+    </Button>
+  );
 }
 
 type TightestLimit = ReturnType<typeof tightestLimitWindow>;
@@ -142,7 +182,6 @@ function MachineRow(props: {
   readonly counts: MachineThreadCounts | null;
 }) {
   const { machine, load, nearLimit } = props;
-  const reconnect = useReconnectEnvironment();
   const nameId = useId();
   const view = load?.view ?? null;
   const live = machine.availability === "live";
@@ -153,7 +192,9 @@ function MachineRow(props: {
       ? []
       : [machine.disconnected ? t("{counts} (last known)", { counts: countText }) : countText]),
   ].join(" · ");
-  const localTailscaleReason = sidebarMachineLocalTailscaleReason(machine);
+  const localTailscaleReason = sidebarMachineNeedsPairing(machine)
+    ? null
+    : sidebarMachineLocalTailscaleReason(machine);
   const state = live ? null : (
     <>
       {localTailscaleReason !== null
@@ -219,14 +260,7 @@ function MachineRow(props: {
         ) : null}
       </div>
       {machine.disconnected ? (
-        <Button
-          size="xs"
-          variant="outline"
-          aria-describedby={nameId}
-          onClick={() => void reconnect(machine.environmentId)}
-        >
-          {machine.enabled ? t("Reconnect") : t("Switch on")}
-        </Button>
+        <MachineConnectButton machine={machine} describedBy={nameId} />
       ) : null}
     </li>
   );

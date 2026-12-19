@@ -70,6 +70,11 @@ export class DpopConnectionCredential extends Schema.TaggedClass<DpopConnectionC
   {
     accessToken: Schema.String,
     expiresAtEpochMs: Schema.Number,
+    /**
+     * The RFC 7638 thumbprint of the key the host bound this token to. Absent on credentials
+     * saved before it was recorded; the next renewal records it.
+     */
+    proofKeyThumbprint: Schema.optionalKey(Schema.String),
   },
 ) {}
 

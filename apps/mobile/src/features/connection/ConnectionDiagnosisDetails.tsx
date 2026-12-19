@@ -49,11 +49,18 @@ export function useConnectionDiagnosis(
   return { diagnosis, state };
 }
 
+export interface PairAgainAction {
+  readonly pairing: boolean;
+  readonly onPairAgain: () => void;
+}
+
 export function ConnectionDiagnosisDetails(props: {
   readonly hostLabel: string;
   readonly diagnosis: ConnectionDiagnosis;
+  /** Set only when this device lost the key its sign-in depends on. */
+  readonly pairAgain?: PairAgainAction | null;
 }) {
-  const { diagnosis } = props;
+  const { diagnosis, pairAgain } = props;
   const { moreInfoUrl } = diagnosis;
   return (
     <View className="gap-3">
@@ -85,6 +92,14 @@ export function ConnectionDiagnosisDetails(props: {
           </Text>
         ))}
       </View>
+      {pairAgain ? (
+        <Button
+          label={pairAgain.pairing ? t("Pairing…") : t("Pair again")}
+          tone="primary"
+          loading={pairAgain.pairing}
+          onPress={pairAgain.onPairAgain}
+        />
+      ) : null}
       <Text selectable className="font-mono text-xs text-foreground-muted">
         {diagnosis.facts.map(([label, value]) => `${label}: ${value}`).join("\n")}
       </Text>

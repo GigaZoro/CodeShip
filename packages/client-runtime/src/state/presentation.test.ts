@@ -4,7 +4,12 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
-import { AVAILABLE_CONNECTION_STATE, PrimaryConnectionTarget } from "../connection/model.ts";
+import { proofKeyLostError } from "../connection/errors.ts";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  ConnectionBlockedError,
+  PrimaryConnectionTarget,
+} from "../connection/model.ts";
 import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
@@ -203,6 +208,45 @@ describe("connection presentation", () => {
       h.registry.set(h.catalog, { isReady: true, entries: new Map([[FIRST, entry(FIRST)]]) });
       h.registry.set(h.state, AsyncResult.success({ ...AVAILABLE_CONNECTION_STATE }));
       expect(phase()).toBe("available");
+    } finally {
+      stop();
+      h.registry.dispose();
+    }
+  });
+
+  it("asks to pair again only for a lost key, never for a revoked sign-in", () => {
+    const h = harness();
+    const blocked = (lastFailure: ConnectionBlockedError) =>
+      AsyncResult.success({
+        ...AVAILABLE_CONNECTION_STATE,
+        desired: true,
+        phase: "blocked" as const,
+        lastFailure,
+      });
+    const needsPairing = () =>
+      h.registry.get(h.environmentsAtom).find((environment) => environment.environmentId === FIRST)
+        ?.needsPairing;
+    const stop = h.registry.subscribe(h.environmentsAtom, () => {});
+    try {
+      h.registry.set(h.state, blocked(proofKeyLostError()));
+      expect(needsPairing()).toBe(true);
+      h.registry.set(
+        h.state,
+        blocked(
+          new ConnectionBlockedError({
+            reason: "authentication",
+            detail: "Revoked.",
+            hop: "server",
+          }),
+        ),
+      );
+      expect(needsPairing()).toBe(false);
+      h.registry.set(h.state, blocked(proofKeyLostError()));
+      h.registry.set(h.catalog, {
+        isReady: true,
+        entries: new Map([[FIRST, { ...entry(FIRST), enabled: false }]]),
+      });
+      expect(needsPairing()).toBe(false);
     } finally {
       stop();
       h.registry.dispose();

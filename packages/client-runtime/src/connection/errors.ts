@@ -39,6 +39,28 @@ export function credentialMissingError(connectionId: string): ConnectionBlockedE
   });
 }
 
+/**
+ * This device no longer holds the key its direct sign-in to the host is bound to, so only pairing
+ * again restores it. A revoked or expired sign-in is a host refusal instead.
+ */
+export function proofKeyLostError(traceId?: string): ConnectionBlockedError {
+  return new ConnectionBlockedError({
+    reason: "authentication",
+    ...translatableDetail(
+      msg("This device lost the key its sign-in to this environment depends on. Pair it again."),
+    ),
+    ...(traceId === undefined ? {} : { traceId }),
+    hop: "device",
+    via: "direct",
+    failureCause: "key_lost",
+  });
+}
+
+/** The failure `proofKeyLostError` reports: only pairing again restores the sign-in. */
+export function isProofKeyLost(failure: ConnectionAttemptError | null): boolean {
+  return failure?._tag === "ConnectionBlockedError" && failure.failureCause === "key_lost";
+}
+
 /** The host itself answered and refused this device's credential, which pairing again fixes. */
 export function isHostCredentialRefusal(error: ConnectionAttemptError): boolean {
   return (
@@ -328,6 +350,11 @@ export function mapRemoteDpopEnvironmentError(
   connectionMethod: "relay" | "direct" = "relay",
 ): ConnectionAttemptError {
   if (error._tag === "EnvironmentAuthInvalidError" && error.reason === "invalid_credential") {
+    // A T3 Connect token is issued for the current key on every bootstrap, so only a direct
+    // sign-in outlives the key it is bound to.
+    if (connectionMethod === "direct" && error.dpopFailureReason === "key_mismatch") {
+      return proofKeyLostError(error.traceId);
+    }
     return new ConnectionBlockedError({
       reason: "authentication",
       ...translatableDetail(

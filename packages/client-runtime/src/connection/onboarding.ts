@@ -169,27 +169,29 @@ export const preparePairingRegistration = Effect.fn(
   // A key-bound session renews itself, but only on a host that can renew it. The proof is made
   // before the one-time code is sent, so a device that cannot sign keeps the code for bearer.
   const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
-  const dpopProof =
+  const proofKey =
     descriptor.capabilities.accessTokenRenewal === true && Option.isSome(signer)
-      ? yield* signer.value
-          .createProof({
+      ? yield* Effect.all({
+          thumbprint: signer.value.thumbprint,
+          proof: signer.value.createProof({
             method: "POST",
             url: environmentEndpointUrl(target.httpBaseUrl, "/oauth/token"),
-          })
-          .pipe(Effect.option)
-      : Option.none<string>();
-  if (Option.isSome(dpopProof)) {
+          }),
+        }).pipe(Effect.option)
+      : Option.none<{ readonly thumbprint: string; readonly proof: string }>();
+  if (Option.isSome(proofKey)) {
     const access = yield* exchangeRemoteDpopAccessToken({
       httpBaseUrl: target.httpBaseUrl,
       credential: target.credential,
       clientMetadata: presentation.metadata,
-      dpopProof: dpopProof.value,
+      dpopProof: proofKey.value.proof,
     }).pipe(Effect.mapError(mapRemoteEnvironmentError));
     return new BearerConnectionRegistration({
       ...route,
       credential: new DpopConnectionCredential({
         accessToken: access.access_token,
         expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+        proofKeyThumbprint: proofKey.value.thumbprint,
       }),
     });
   }

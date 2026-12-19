@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { isLocalTailscaleBlockerState } from "../connection/diagnosis.ts";
+import { isProofKeyLost } from "../connection/errors.ts";
 import { machineAccents, type MachineAccent } from "../connection/machineAccent.ts";
 import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
 import {
@@ -133,6 +134,11 @@ export function createEnvironmentPresentationAtoms<E>(input: {
           entry.enabled &&
           entry.unsupportedReason === undefined &&
           isLocalTailscaleBlockerState(state, isTailnetOnlyEntry(entry)),
+        needsPairing:
+          entry.enabled &&
+          entry.unsupportedReason === undefined &&
+          state.phase === "blocked" &&
+          isProofKeyLost(state.lastFailure),
       } satisfies EnvironmentPresentation;
       return previous !== null &&
         previous.entry === next.entry &&
@@ -140,7 +146,8 @@ export function createEnvironmentPresentationAtoms<E>(input: {
         previous.serverConfig === next.serverConfig &&
         previous.lastSeenAt === next.lastSeenAt &&
         previous.refusedRouteIds === next.refusedRouteIds &&
-        previous.isTailscaleBlocked === next.isTailscaleBlocked
+        previous.isTailscaleBlocked === next.isTailscaleBlocked &&
+        previous.needsPairing === next.needsPairing
         ? previous
         : next;
     }).pipe(Atom.withLabel(`environment-presentation:${environmentId}`)),
@@ -293,6 +300,8 @@ export interface EnvironmentConnectionSummary {
   readonly displayUrl: string;
   readonly isRelayManaged: boolean;
   readonly isTailscaleBlocked?: boolean;
+  /** See `EnvironmentPresentation.needsPairing`. */
+  readonly needsPairing?: boolean;
   readonly isEnabled: boolean;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
@@ -312,6 +321,7 @@ export function projectEnvironmentConnectionSummary(
     displayUrl: connectionCatalogDisplayUrl(environment.entry) ?? "",
     isRelayManaged: hasRelayRoute(environment.entry),
     isTailscaleBlocked: environment.isTailscaleBlocked === true,
+    needsPairing: environment.needsPairing === true,
     isEnabled: environment.entry.enabled,
     connectionState: environment.connection.phase,
     connectionError: environment.connection.error,
@@ -369,6 +379,7 @@ export function createEnvironmentSummaryAtoms(input: {
         previous.displayUrl === next.displayUrl &&
         previous.isRelayManaged === next.isRelayManaged &&
         previous.isTailscaleBlocked === next.isTailscaleBlocked &&
+        previous.needsPairing === next.needsPairing &&
         previous.isEnabled === next.isEnabled &&
         previous.connectionState === next.connectionState &&
         previous.connectionError === next.connectionError &&

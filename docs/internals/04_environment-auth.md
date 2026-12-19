@@ -27,6 +27,18 @@ model.
   them off. A paired bearer is traded once for such a session, under an id made from the bearer's
   session and the proof key. The client may lose the answer or fail to save it, so the same bearer
   and key keep reaching that session after the bearer itself is revoked.
+- **A lost proof key needs a new pairing, never a retry.** A saved direct DPoP credential records
+  the thumbprint of the key it is bound to, so a client holding another key stops before it calls
+  the host; a credential with no thumbprint gets one at its next renewal, and until then the host's
+  `key_mismatch` refusal proves the loss. A key that fails to load is a device error and never
+  offers pairing, since the key may come back. Only a proven loss pairs again without asking,
+  through a connected environment's full-access peer link, once per loss: a revoked or expired
+  sign-in must never re-pair through a link, or the link would undo the revocation. The host checks
+  the proof key before the session, so a revoked session presented with another key also reads as
+  lost; re-pairing it still needs a full-access link, which grants nothing the user could not do by
+  hand. A new pairing replaces the credential on every saved address of the host that may carry
+  it, because sibling addresses borrow one credential; an address that would carry it over plain
+  HTTP, outside the tailnet, keeps the old one.
 - **WebSocket tickets and per-RPC authorization.** Bearer and DPoP clients mint short-lived tickets
   over authenticated HTTP so long-lived tokens never appear in socket URLs. DPoP RPC tickets stay
   proof-key bound at upgrade. A successful handshake grants no extra authority: every RPC declares

@@ -200,6 +200,8 @@ function headline(
       return resolve(msg("{host} runs an older T3.CodeShip"), { host });
     case "clock_skew":
       return resolve(msg("This device's clock is off"));
+    case "key_lost":
+      return resolve(msg("This device needs to pair with {host} again"), { host });
     case "not_linked":
       return resolve(msg("{host} is not linked to your T3 Connect account"), { host });
     case "relay_error":
@@ -313,6 +315,21 @@ function steps(
           host,
         }),
       ];
+    case "key_lost":
+      return [
+        resolve(
+          msg(
+            "This device lost the key its sign-in to {host} was tied to, so that sign-in no longer works.",
+          ),
+          { host },
+        ),
+        resolve(
+          msg(
+            "Choose Pair again. When a connected machine has a full-access link to {host}, it pairs this device for you; otherwise use a new pairing link from {host}.",
+          ),
+          { host },
+        ),
+      ];
     case "not_linked":
       return [
         resolve(
@@ -420,6 +437,7 @@ function helpSection(
     case "approval_pending":
     case "not_linked":
     case "tunnel_not_enabled":
+    case "key_lost":
       return "sign-in-account-or-link-problems";
     case "relay_error":
       return "t3-connect-returned-an-error";

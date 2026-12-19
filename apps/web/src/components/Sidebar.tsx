@@ -356,6 +356,7 @@ import {
 import { SETTLED_SHELF_EXPANDED_KEY } from "./sidebar/settledShelf";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { useReconnectEnvironment } from "../hooks/useReconnectEnvironment";
+import { usePairAgain } from "../state/proofKeyRecovery";
 import { titleRegenerationToast } from "./threadTitleRegenerationToast";
 import { copyThreadReference } from "../lib/copyThreadReference";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -404,6 +405,7 @@ import {
   SidebarProjectFolderHeader,
   SidebarUserFolderHeader,
   sidebarFolderMoreRowId,
+  sidebarMachineNeedsPairing,
   sidebarFolderRowId,
   type SidebarFolderMoreState,
   type SidebarMachine,
@@ -2424,6 +2426,7 @@ export default function Sidebar({
     },
   );
   const reconnectEnvironment = useReconnectEnvironment();
+  const pairAgain = usePairAgain();
   const handleMachineFolderContextMenu = useStableCallback(
     (machine: SidebarMachine, position: { x: number; y: number }, source: ContextMenuSource) => {
       const api = readLocalApi();
@@ -2434,7 +2437,11 @@ export default function Sidebar({
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             [
-              ...(machine.disconnected ? [{ id: "reconnect", label: t("Reconnect") }] : []),
+              ...(machine.disconnected
+                ? sidebarMachineNeedsPairing(machine)
+                  ? [{ id: "pair-again", label: t("Pair again") }]
+                  : [{ id: "reconnect", label: t("Reconnect") }]
+                : []),
               { id: "new-thread", label: t("New thread"), disabled: machine.disconnected },
               ...(projectFolders.length > 1
                 ? [
@@ -2475,6 +2482,9 @@ export default function Sidebar({
         switch (clicked.value) {
           case "reconnect":
             void reconnectEnvironment(machine.environmentId);
+            return;
+          case "pair-again":
+            void pairAgain(machine.environmentId);
             return;
           case "new-thread":
             startThreadOnMachine(machine);

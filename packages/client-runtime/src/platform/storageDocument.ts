@@ -1,13 +1,16 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
   type ConnectionRegistration,
+  type ConnectionRoute,
   ConnectionCredential,
   ConnectionProfile,
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
+import { connectionRouteId, pairedRoutesSharingCredential } from "../connection/routes.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 
@@ -135,20 +138,53 @@ export function registerConnectionInCatalog(
     case "RelayConnectionRegistration":
       return next;
     case "BearerConnectionRegistration":
-    case "SshConnectionRegistration":
+    case "SshConnectionRegistration": {
+      const profiles = replaceCatalogValue(
+        next.profiles,
+        (value) => value.connectionId,
+        registration.profile,
+      );
+      const holders =
+        registration._tag === "SshConnectionRegistration"
+          ? [registration.target.connectionId]
+          : [
+              registration.target.connectionId,
+              ...pairedRoutesSharingCredential(
+                routesWithProfiles(routes, profiles),
+                registration.target.connectionId,
+              ).map((route) => connectionRouteId(route.target)),
+            ];
       return {
         ...next,
-        profiles: replaceCatalogValue(
-          next.profiles,
-          (value) => value.connectionId,
-          registration.profile,
+        profiles,
+        credentials: holders.reduce(
+          (credentials, connectionId) =>
+            replaceCatalogValue(credentials, (value) => value.connectionId, {
+              connectionId,
+              credential: registration.credential,
+            }),
+          next.credentials,
         ),
-        credentials: replaceCatalogValue(next.credentials, (value) => value.connectionId, {
-          connectionId: registration.target.connectionId,
-          credential: registration.credential,
-        }),
       };
+    }
   }
+}
+
+function routesWithProfiles(
+  targets: ReadonlyArray<PersistedConnectionTarget>,
+  profiles: ReadonlyArray<ConnectionProfile>,
+): ReadonlyArray<ConnectionRoute> {
+  return targets.map((target) => {
+    const connectionId = connectionIdOf(target);
+    return {
+      target,
+      profile: Option.fromUndefinedOr(
+        connectionId === null
+          ? undefined
+          : profiles.find((profile) => profile.connectionId === connectionId),
+      ),
+    };
+  });
 }
 
 export function removeConnectionFromCatalog(

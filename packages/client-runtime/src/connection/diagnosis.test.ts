@@ -6,7 +6,7 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 
 import { isLocalTailscaleBlockerState, presentConnectionDiagnosis } from "./diagnosis.ts";
-import { mapManagedRelayError, mapRemoteEnvironmentError } from "./errors.ts";
+import { mapManagedRelayError, mapRemoteEnvironmentError, proofKeyLostError } from "./errors.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   ConnectionBlockedError,
@@ -175,6 +175,14 @@ describe("presentConnectionDiagnosis", () => {
     const steps = diagnose(backoff(failure), "direct")?.steps.join(" ");
     expect(steps).not.toContain("Make sure T3 Code is running");
     expect(steps).toMatch(/pair|sign in/i);
+  });
+
+  it("asks to pair again, instead of restarting this device, once its key is lost", () => {
+    const diagnosis = diagnose({ ...backoff(proofKeyLostError()), phase: "blocked" }, "direct");
+
+    expect(diagnosis?.headline).toBe("This device needs to pair with Mac mini again");
+    expect(diagnosis?.steps.join(" ")).toContain("Pair again");
+    expect(diagnosis?.steps.join(" ")).not.toContain("Restart T3.CodeShip");
   });
 
   it("does not report hops as working when the failure names none", () => {

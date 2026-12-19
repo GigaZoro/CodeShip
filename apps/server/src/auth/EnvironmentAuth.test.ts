@@ -526,6 +526,58 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
+    it.effect("names a renewal refused for another proof key, and only that refusal", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const admin = yield* serverAuth.issueSession({ label: "Owner" });
+        const key = makeDpopKey();
+        const other = makeDpopKey();
+        const pairing = yield* serverAuth.issuePairingCredential({
+          scopes: ["orchestration:read"],
+        });
+        const paired = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          pairing.credential,
+          undefined,
+          requestMetadata,
+          { proofKeyThumbprint: key.thumbprint },
+        );
+        const refusal = (token: string, thumbprint: string) =>
+          serverAuth
+            .renewAccessToken(
+              token,
+              thumbprint,
+              Effect.die("Invalid credentials cannot consume a proof."),
+            )
+            .pipe(Effect.flip);
+        const connect = yield* serverAuth.issueConnectCredential({
+          proofKeyThumbprint: key.thumbprint,
+          requireApproval: false,
+        });
+        const connected = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          connect.credential,
+          undefined,
+          requestMetadata,
+          { proofKeyThumbprint: key.thumbprint },
+        );
+
+        const otherKey = yield* refusal(paired.access_token, other.thumbprint);
+        const notRenewable = yield* refusal(connected.access_token, other.thumbprint);
+        const { sessionId } = yield* sessions.verify(paired.access_token);
+        yield* serverAuth.revokeClientSession(admin.sessionId, sessionId);
+        const revoked = yield* refusal(paired.access_token, key.thumbprint);
+
+        expect(otherKey).toMatchObject({
+          _tag: "ServerAuthInvalidCredentialError",
+          dpopFailureReason: "key_mismatch",
+        });
+        expect(notRenewable).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+        expect(notRenewable).not.toHaveProperty("dpopFailureReason");
+        expect(revoked).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+        expect(revoked).not.toHaveProperty("dpopFailureReason");
+      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
     describe("a pairing-link bearer traded for a renewable session", () => {
       const key = makeDpopKey();
       const otherKey = makeDpopKey();

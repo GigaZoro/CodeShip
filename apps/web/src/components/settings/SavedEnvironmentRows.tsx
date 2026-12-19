@@ -63,6 +63,7 @@ import { readEnvironmentScope } from "~/state/session";
 import { type EnvironmentPresentation, useRelayEnvironmentDiscovery } from "~/state/environments";
 import { APP_VERSION } from "~/branding";
 import { useManagedPolicy } from "~/state/managedPolicy";
+import { usePairAgain, usePairingAgain } from "~/state/proofKeyRecovery";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useUpdateEnvironmentSettings } from "~/hooks/useSettings";
 import { serverEnvironment } from "~/state/server";
@@ -210,6 +211,8 @@ export function SavedBackendListRow({
     setLastRelayHttpBaseUrl(discoveredRelayHttpBaseUrl);
   }
   const retryNow = useAtomCommand(environmentCatalog.retryNow);
+  const pairAgain = usePairAgain();
+  const pairing = usePairingAgain(environmentId);
   const {
     diagnosis: currentDiagnosis,
     state: connectionState,
@@ -337,6 +340,11 @@ export function SavedBackendListRow({
               attempt={connectionState.attempt}
               expanded={diagnosisOpen}
               onToggle={() => setDiagnosisOpen((open) => !open)}
+              pairAgain={
+                environment.needsPairing === true
+                  ? { pairing, onPairAgain: () => void pairAgain(environmentId) }
+                  : null
+              }
             />
           ) : null}
           {serverUpdateState.status !== "idle" ? (

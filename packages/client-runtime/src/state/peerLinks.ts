@@ -227,10 +227,7 @@ export interface LinkThroughRoute {
  */
 export function linkThroughRoutes(input: {
   readonly sourceEnvironmentId: EnvironmentId;
-  readonly hosts: ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly links: ReadonlyArray<PeerLinkSummary>;
-  }>;
+  readonly hosts: ReadonlyArray<LinkHost>;
   readonly now: DateTime.Utc;
 }): ReadonlyMap<EnvironmentId, LinkThroughRoute> {
   const routes = new Map<EnvironmentId, LinkThroughRoute>();
@@ -239,19 +236,71 @@ export function linkThroughRoutes(input: {
     for (const link of host.links) {
       if (
         link.environmentId === input.sourceEnvironmentId ||
-        link.access !== "full-access" ||
         routes.has(link.environmentId) ||
-        peerLinkHealth(link, input.now).kind !== "reachable"
+        !pairsThroughLink(link, input.now)
       ) {
         continue;
       }
-      routes.set(link.environmentId, {
-        viaEnvironmentId: host.environmentId,
-        environmentId: link.environmentId,
-        label: link.label,
-        urls: link.urls,
-      });
+      routes.set(link.environmentId, linkThroughRoute(host, link));
     }
   }
   return routes;
+}
+
+/** An environment the client is connected to and manages access on, with the links it holds. */
+export interface LinkHost {
+  readonly environmentId: EnvironmentId;
+  readonly links: ReadonlyArray<PeerLinkSummary>;
+}
+
+const pairsThroughLink = (link: PeerLinkSummary, now: DateTime.Utc) =>
+  link.access === "full-access" && peerLinkHealth(link, now).kind === "reachable";
+
+const linkThroughRoute = (host: LinkHost, link: PeerLinkSummary): LinkThroughRoute => ({
+  viaEnvironmentId: host.environmentId,
+  environmentId: link.environmentId,
+  label: link.label,
+  urls: link.urls,
+});
+
+/** The first of `hosts` that can get this client a pairing with `environmentId`, as `linkThroughRoutes` decides. */
+export function pairingRouteTo(input: {
+  readonly environmentId: EnvironmentId;
+  readonly hosts: ReadonlyArray<LinkHost>;
+  readonly now: DateTime.Utc;
+}): LinkThroughRoute | null {
+  for (const host of input.hosts) {
+    if (host.environmentId === input.environmentId) continue;
+    const link = host.links.find(
+      (link) => link.environmentId === input.environmentId && pairsThroughLink(link, input.now),
+    );
+    if (link !== undefined) return linkThroughRoute(host, link);
+  }
+  return null;
+}
+
+/**
+ * Lost environments a host can pair again through a link, not yet tried for this loss. `lost`
+ * holds only proven key losses, never a revoked or expired sign-in, so a link never undoes a
+ * revocation. `tried` drops environments no longer lost, so a later loss is tried again.
+ */
+export function proofKeyRecoveriesDue(input: {
+  readonly lost: ReadonlyArray<EnvironmentId>;
+  readonly hosts: ReadonlyArray<LinkHost>;
+  readonly now: DateTime.Utc;
+  readonly tried: ReadonlySet<EnvironmentId>;
+}): {
+  readonly due: ReadonlyArray<LinkThroughRoute>;
+  readonly tried: ReadonlySet<EnvironmentId>;
+} {
+  const tried = new Set(input.lost.filter((environmentId) => input.tried.has(environmentId)));
+  const due: Array<LinkThroughRoute> = [];
+  for (const environmentId of input.lost) {
+    if (tried.has(environmentId)) continue;
+    const route = pairingRouteTo({ environmentId, hosts: input.hosts, now: input.now });
+    if (route === null) continue;
+    tried.add(environmentId);
+    due.push(route);
+  }
+  return { due, tried };
 }

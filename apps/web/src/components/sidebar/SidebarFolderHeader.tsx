@@ -47,6 +47,8 @@ export interface SidebarMachine {
   readonly lastSeenAt: number | null;
   /** Set when this machine only connects over Tailscale and local desktop Tailscale is unavailable. */
   readonly localTailscaleUnavailableReason?: TailscaleUnavailableReason | null;
+  /** True when this device lost the key its sign-in to the machine depends on. */
+  readonly needsPairing?: boolean;
 }
 
 /** Local Tailscale blocker active on an enabled disconnected machine, or null. */
@@ -56,6 +58,11 @@ export function sidebarMachineLocalTailscaleReason(
   return machine.enabled && machine.disconnected
     ? (machine.localTailscaleUnavailableReason ?? null)
     : null;
+}
+
+/** Whether only pairing again reconnects this enabled, disconnected machine. */
+export function sidebarMachineNeedsPairing(machine: SidebarMachine): boolean {
+  return machine.enabled && machine.disconnected && machine.needsPairing === true;
 }
 
 const FOLDER_DOT_CLASS_NAME = {
@@ -141,10 +148,17 @@ export const SidebarMachineFolderHeader = memo(function SidebarMachineFolderHead
   const { machine } = props;
   const folderKey = sidebarMachineFolderKey(machine.environmentId);
   const localTailscaleReason = sidebarMachineLocalTailscaleReason(machine);
-  const statusLabel =
-    localTailscaleReason !== null
+  const needsPairing = sidebarMachineNeedsPairing(machine);
+  const statusLabel = needsPairing
+    ? t("Needs pairing")
+    : localTailscaleReason !== null
       ? localTailscaleStatusLabel(localTailscaleReason)
       : machineAvailabilityLabel(machine.availability);
+  const statusHeadline = needsPairing
+    ? t("This device needs to pair with {host} again", { host: machine.label })
+    : localTailscaleReason !== null
+      ? localTailscaleHeadline(localTailscaleReason)
+      : null;
   return (
     <SidebarFolderHeader
       rowId={sidebarFolderRowId(folderKey)}
@@ -165,12 +179,10 @@ export const SidebarMachineFolderHeader = memo(function SidebarMachineFolderHead
                 </span>
               ) : null}
             </TooltipTrigger>
-            {localTailscaleReason !== null || machine.lastSeenAt !== null ? (
+            {statusHeadline !== null || machine.lastSeenAt !== null ? (
               <TooltipPopup>
-                {localTailscaleReason !== null
-                  ? localTailscaleHeadline(localTailscaleReason)
-                  : null}
-                {localTailscaleReason !== null && machine.lastSeenAt !== null ? " · " : null}
+                {statusHeadline}
+                {statusHeadline !== null && machine.lastSeenAt !== null ? " · " : null}
                 {machine.lastSeenAt !== null ? (
                   <MachineLastSeen lastSeenAt={machine.lastSeenAt} />
                 ) : null}

@@ -5,17 +5,57 @@ import {
   offersLinkedEnvironments,
   ownLinkUrls,
 } from "@t3tools/client-runtime/link-request";
-import { createPeerLinkEnvironmentAtoms } from "@t3tools/client-runtime/state/peerLinks";
-import type { EnvironmentId } from "@t3tools/contracts";
+import {
+  createPeerLinkEnvironmentAtoms,
+  type LinkHost,
+} from "@t3tools/client-runtime/state/peerLinks";
+import { AuthAccessWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { useContext, useEffect, useEffectEvent, useMemo } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { useEnvironments } from "./environments";
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
+import { useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
+
+/** Each environment's link list, in the order of the newline-joined ids, so equal lists share one atom. */
+const peerLinkListsAtom = Atom.family((key: string) =>
+  Atom.make((get) =>
+    key === ""
+      ? []
+      : (key.split("\n") as EnvironmentId[]).map((environmentId) =>
+          get(peerLinkEnvironment.list({ environmentId, input: {} })),
+        ),
+  ).pipe(Atom.withLabel(`peer-links:lists:${key}`)),
+);
+
+/**
+ * The environments this app may ask for a pairing with another machine, with the links each
+ * holds: connected, offering links, and managed by this app. Reads the links only while
+ * `enabled`: listing them asks every linked machine whether it answers.
+ */
+export function useLinkHosts(enabled: boolean): ReadonlyArray<LinkHost> {
+  const { environments } = useEnvironments();
+  const writable = useEnvironmentsWithScope(environments, AuthAccessWriteScope);
+  const hosts = environments
+    .filter(
+      (environment) =>
+        enabled &&
+        environment.connection.phase === "connected" &&
+        offersLinkedEnvironments(environment.serverConfig) &&
+        writable.has(environment.environmentId),
+    )
+    .map((environment) => environment.environmentId);
+  const lists = useAtomValue(peerLinkListsAtom(hosts.join("\n")));
+  return hosts.map((environmentId, index) => {
+    const list = lists[index];
+    return { environmentId, links: list?._tag === "Success" ? list.value.links : [] };
+  });
+}
 
 /**
  * The machines `environmentId` links to, by name, while it offers links, and none otherwise.

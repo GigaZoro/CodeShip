@@ -23,6 +23,7 @@ import {
   mapManagedRelayError,
   mapRemoteDpopEnvironmentError,
   mapRemoteEnvironmentError,
+  proofKeyLostError,
 } from "../connection/errors.ts";
 import { DpopConnectionCredential } from "../connection/catalog.ts";
 import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
@@ -430,6 +431,19 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  // A key that fails to load is this device's fault; it never means the sign-in is lost.
+  const proofKeyThumbprint = signer.thumbprint.pipe(
+    Effect.mapError(
+      () =>
+        new ConnectionBlockedError({
+          reason: "configuration",
+          ...translatableDetail(msg("Could not load the environment authorization key.")),
+          hop: "device",
+        }),
+    ),
+    Effect.withSpan("environment.authorization.dpopKey.resolve"),
+  );
+
   const getDpopToken = Effect.fn("clientRuntime.connection.remote.getDpopToken")(function* (
     input: Parameters<RemoteEnvironmentAuthorization["Service"]["authorizeDpopHttp"]>[0],
   ) {
@@ -438,16 +452,7 @@ export const make = Effect.gen(function* () {
       return yield* sessionPending();
     }
     const identity = session.value;
-    const thumbprint = yield* signer.thumbprint.pipe(
-      Effect.mapError(
-        () =>
-          new ConnectionBlockedError({
-            reason: "configuration",
-            ...translatableDetail(msg("Could not load the environment authorization key.")),
-          }),
-      ),
-      Effect.withSpan("environment.authorization.dpopKey.resolve"),
-    );
+    const thumbprint = yield* proofKeyThumbprint;
     const selected = yield* tokenLock.withPermits(1)(
       Effect.gen(function* () {
         yield* assertSession(identity);
@@ -548,7 +553,46 @@ export const make = Effect.gen(function* () {
   });
 
   const proofError = (detail: string) => () =>
-    new ConnectionBlockedError({ reason: "configuration", ...translatableDetail(detail) });
+    new ConnectionBlockedError({
+      reason: "configuration",
+      ...translatableDetail(detail),
+      hop: "device",
+    });
+
+  // Once per sign-in, since the better-route check repeats every minute. Never logs the key.
+  const warnedLostKeys = new Set<string>();
+  const warnProofKeyLost = (connectionId: string, detectedBy: "saved-thumbprint" | "host") =>
+    Effect.suspend(() => {
+      if (warnedLostKeys.has(connectionId)) return Effect.void;
+      warnedLostKeys.add(connectionId);
+      return Effect.logWarning(
+        "This device made a new proof key while a direct sign-in was bound to the old one.",
+        { detectedBy },
+      );
+    });
+
+  // The host binds a direct sign-in to the key that proved it. Once this device holds another
+  // key the token can never be used again, so it is refused here instead of sent.
+  const savedDirectCredential = Effect.fn("clientRuntime.connection.remote.savedDirectCredential")(
+    function* (connectionId: string) {
+      const stored = yield* credentials.get(connectionId);
+      if (Option.isNone(stored)) {
+        return yield* credentialMissingError(connectionId);
+      }
+      const thumbprint = yield* proofKeyThumbprint;
+      const credential = stored.value;
+      if (
+        credential._tag === "DpopConnectionCredential" &&
+        credential.proofKeyThumbprint !== undefined &&
+        credential.proofKeyThumbprint !== thumbprint
+      ) {
+        yield* Effect.annotateCurrentSpan({ "connection.proof_key": "lost" });
+        yield* warnProofKeyLost(connectionId, "saved-thumbprint");
+        return yield* proofKeyLostError();
+      }
+      return { credential, thumbprint };
+    },
+  );
 
   // Requests for the same credential share a renewal without waiting on other hosts. A saved
   // bearer is traded for a token that renews.
@@ -559,11 +603,9 @@ export const make = Effect.gen(function* () {
     return yield* directTokenLocks.withLock(
       connection.connectionId,
       Effect.gen(function* () {
-        const stored = yield* credentials.get(connection.connectionId);
-        if (Option.isNone(stored)) {
-          return yield* credentialMissingError(connection.connectionId);
-        }
-        const current = stored.value;
+        const { credential: current, thumbprint } = yield* savedDirectCredential(
+          connection.connectionId,
+        );
         const now = yield* Clock.currentTimeMillis;
         if (
           current._tag === "DpopConnectionCredential" &&
@@ -590,12 +632,18 @@ export const make = Effect.gen(function* () {
           dpopProof: proof,
         }).pipe(
           Effect.mapError((error) => mapRemoteDpopEnvironmentError(error, "direct")),
+          Effect.tapError((error) =>
+            error.failureCause === "key_lost"
+              ? warnProofKeyLost(connection.connectionId, "host")
+              : Effect.void,
+          ),
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.withSpan("environment.authorization.directRenewal"),
         );
         const renewed = new DpopConnectionCredential({
           accessToken: access.access_token,
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+          proofKeyThumbprint: thumbprint,
         });
         // The saved credential still renews this session, so an unsaved token costs one more trade.
         yield* credentials.put(connection.connectionId, renewed).pipe(
@@ -670,6 +718,7 @@ export const make = Effect.gen(function* () {
     function* (
       input: Parameters<RemoteEnvironmentAuthorization["Service"]["authorizeDirectDpop"]>[0],
     ) {
+      yield* savedDirectCredential(input.connectionId);
       const descriptor = yield* verifyDirectEndpoint({ ...input, connectionMethod: "direct" });
       return yield* openDirectDpop(input, descriptor);
     },

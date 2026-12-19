@@ -379,6 +379,20 @@ export function sendsTokenInClear(
   route: ConnectionRoute,
   tailscale?: boolean,
 ): boolean {
+  return carriesTokenInClear(
+    routes,
+    route,
+    credentialConnectionId(connectionRouteId(route.target)),
+    tailscale,
+  );
+}
+
+function carriesTokenInClear(
+  routes: ReadonlyArray<ConnectionRoute>,
+  route: ConnectionRoute,
+  credentialId: string,
+  tailscale?: boolean,
+): boolean {
   const profile = Option.getOrNull(route.profile);
   if (profile?._tag !== "BearerConnectionProfile" || profile.authorization === "t3-connect") {
     return false;
@@ -386,10 +400,30 @@ export function sendsTokenInClear(
   if ((tailscale ?? profile.network === "tailscale") || !profile.httpBaseUrl.startsWith("http:")) {
     return false;
   }
-  const credentialId = credentialConnectionId(connectionRouteId(route.target));
   return (
     credentialId !== connectionRouteId(route.target) && !tokenAllowsPlainHttp(routes, credentialId)
   );
+}
+
+/**
+ * The host's other paired addresses that should hold the credential just paired over
+ * `credentialId`: a sign-in from pairing again replaces the dead one everywhere it may travel.
+ */
+export function pairedRoutesSharingCredential(
+  routes: ReadonlyArray<ConnectionRoute>,
+  credentialId: string,
+): ReadonlyArray<ConnectionRoute> {
+  return routes.filter((route) => {
+    const profile = Option.getOrNull(route.profile);
+    return (
+      route.target._tag === "BearerConnectionTarget" &&
+      route.target.connectionId !== credentialId &&
+      profile?._tag === "BearerConnectionProfile" &&
+      profile.learned !== true &&
+      profile.authorization !== "t3-connect" &&
+      !carriesTokenInClear(routes, route, credentialId)
+    );
+  });
 }
 
 /** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */

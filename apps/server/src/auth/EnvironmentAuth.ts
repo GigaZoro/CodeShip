@@ -745,7 +745,12 @@ const rejectMcpClientAudience = <S extends { readonly subject: string }>(session
 
 const toSessionVerificationError = (cause: SessionStore.SessionCredentialError) =>
   SessionStore.isSessionCredentialInvalidError(cause)
-    ? new ServerAuthInvalidCredentialError({ cause })
+    ? new ServerAuthInvalidCredentialError({
+        cause,
+        ...(cause._tag === "SessionTokenProofKeyMismatchError"
+          ? { dpopFailureReason: "key_mismatch" as const }
+          : {}),
+      })
     : new ServerAuthSessionCredentialValidationError({ cause });
 
 const mapSessionVerificationErrors = <A, R>(

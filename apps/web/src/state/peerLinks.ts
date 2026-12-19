@@ -8,6 +8,7 @@ import {
 import { linkBackOffer, type LinkBackOffer } from "@t3tools/client-runtime/link-batch";
 import {
   createPeerLinkEnvironmentAtoms,
+  type LinkHost,
   linkThroughRoutes,
 } from "@t3tools/client-runtime/state/peerLinks";
 import { AuthAccessReadScope, AuthAccessWriteScope, type EnvironmentId } from "@t3tools/contracts";
@@ -128,31 +129,40 @@ export function useOwnLinkUrls(environmentId: EnvironmentId) {
 }
 
 /**
- * The machines `sourceId` can link to through another environment's full-access link, by
- * environment id. Reads those environments' links only while `enabled`: listing them asks every
- * linked machine whether it answers.
+ * The environments this client may ask for a pairing with another machine, with the links each
+ * holds: connected, offering links, and managed by this client, other than `excluded`. Reads the
+ * links only while `enabled`: listing them asks every linked machine whether it answers.
  */
-export function useLinkThroughRoutes(sourceId: EnvironmentId, enabled: boolean) {
+export function useLinkHosts(enabled: boolean, excluded?: EnvironmentId): ReadonlyArray<LinkHost> {
   const { environments } = useEnvironments();
   const writable = useEnvironmentsWithScope(environments, AuthAccessWriteScope);
-  const nowMinute = useNowMinute();
   const hosts = environments
     .filter(
       (environment) =>
         enabled &&
-        environment.environmentId !== sourceId &&
+        environment.environmentId !== excluded &&
         environment.connection.phase === "connected" &&
         offersLinkedEnvironments(environment.serverConfig) &&
         writable.has(environment.environmentId),
     )
     .map((environment) => environment.environmentId);
   const lists = useAtomValue(peerLinkListsAtom(environmentIdsKey(hosts)));
+  return hosts.map((environmentId, index) => {
+    const list = lists[index];
+    return { environmentId, links: list?._tag === "Success" ? list.value.links : [] };
+  });
+}
+
+/**
+ * The machines `sourceId` can link to through another environment's full-access link, by
+ * environment id. Reads those environments' links only while `enabled`.
+ */
+export function useLinkThroughRoutes(sourceId: EnvironmentId, enabled: boolean) {
+  const hosts = useLinkHosts(enabled, sourceId);
+  const nowMinute = useNowMinute();
   return linkThroughRoutes({
     sourceEnvironmentId: sourceId,
-    hosts: hosts.map((environmentId, index) => {
-      const list = lists[index];
-      return { environmentId, links: list?._tag === "Success" ? list.value.links : [] };
-    }),
+    hosts,
     now: DateTime.makeUnsafe(nowMinute),
   });
 }
