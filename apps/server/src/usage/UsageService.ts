@@ -48,7 +48,10 @@ import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider
 import { ClaudeDriver } from "../provider/Drivers/ClaudeDriver.ts";
 import { claudeUsageReader } from "../provider/Drivers/claudeUsage.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  mergedProviderInstanceEnvironmentName,
+  mergeProviderInstanceEnvironment,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import type {
   ProviderUsageInstance,
   TranscriptUsageFormat,
@@ -381,7 +384,7 @@ export const make = Effect.gen(function* () {
       .filter(
         ([name, value]) =>
           value !== undefined &&
-          readerEnvironmentVariables.has(hostPlatform === "win32" ? name.toUpperCase() : name),
+          readerEnvironmentVariables.has(mergedProviderInstanceEnvironmentName(name, hostPlatform)),
       )
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([name, value]) => `${name}=${value}`),

@@ -9609,77 +9609,70 @@ describe("UsageService", () => {
     }).pipe(Effect.scoped),
   );
 
-  const clientSettingsKeyAfterRestart = (input: {
-    readonly home: string;
-    readonly settings: Parameters<typeof ServerSettings.layerTest>[0];
-    readonly environment: NodeJS.ProcessEnv;
-  }) =>
-    Effect.gen(function* () {
-      const settingsService = yield* ServerSettings.ServerSettingsService;
-      const service = yield* UsageService.make;
-      return service.clientSettingsKey(yield* settingsService.getSettings);
-    }).pipe(Effect.provide(layerService({ prefix: "usage-service-restart-key-test", ...input })));
-
-  it.effect("changes the client settings key when a restart moves a reader's folders", () =>
+  it.effect.each([
+    {
+      change: "a reader's folder moves",
+      sameKey: false,
+      restart: (home: string, run: number) => ({
+        environment: { CODEX_HOME: NodePath.join(home, `codex-${run}`) },
+      }),
+    },
+    {
+      change: "the home folder moves while every variable stays",
+      sameKey: false,
+      restart: (home: string, run: number) => ({
+        home: NodePath.join(home, `home-${run}`),
+        environment: {
+          HOME: home,
+          GROK_HOME: NodePath.join(home, "grok"),
+          PI_CODING_AGENT_DIR: NodePath.join(home, "pi"),
+          OPENCODE_DATA_DIR: NodePath.join(home, "opencode"),
+          ANTIGRAVITY_DATA_DIR: NodePath.join(home, "antigravity"),
+        },
+      }),
+    },
+    {
+      change: "a Windows reader's folder moves under a name in another case",
+      sameKey: false,
+      restart: (home: string, run: number) => ({
+        platform: "win32" as const,
+        environment: { Codex_Home: NodePath.join(home, `codex-${run}`) },
+      }),
+    },
+    {
+      change: "only a variable no reader reads changes",
+      sameKey: true,
+      restart: (_home: string, run: number) => ({ environment: { T3CODE_PORT: `5100${run}` } }),
+    },
+  ])("client settings key after a restart where $change: same $sameKey", ({ sameKey, restart }) =>
     Effect.gen(function* () {
       const { home } = yield* setup;
-      const codexHome = (name: string) => NodePath.join(home, name, "secret-codex-home");
 
-      const before = yield* clientSettingsKeyAfterRestart({
-        home,
-        settings: { providerInstances: {} },
-        environment: { CODEX_HOME: codexHome("before") },
-      });
-      const after = yield* clientSettingsKeyAfterRestart({
-        home,
-        settings: { providerInstances: {} },
-        environment: { CODEX_HOME: codexHome("after") },
-      });
-
-      assert.notStrictEqual(after, before);
-      for (const key of [before, after]) assert.notInclude(key, "secret-codex-home");
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("changes the client settings key when a restart moves the home folder", () =>
-    Effect.gen(function* () {
-      const { home } = yield* setup;
-
-      const keys = yield* Effect.forEach(["first", "second"], (name) =>
-        clientSettingsKeyAfterRestart({
-          home: NodePath.join(home, name),
-          settings: { providerInstances: {} },
-          // Only the home directory moves; every variable stays.
-          environment: {
-            HOME: home,
-            GROK_HOME: NodePath.join(home, "grok"),
-            PI_CODING_AGENT_DIR: NodePath.join(home, "pi"),
-            OPENCODE_DATA_DIR: NodePath.join(home, "opencode"),
-            ANTIGRAVITY_DATA_DIR: NodePath.join(home, "antigravity"),
-          },
-        }),
+      const keys = yield* Effect.forEach([0, 1], (run) =>
+        Effect.gen(function* () {
+          const settingsService = yield* ServerSettings.ServerSettingsService;
+          const service = yield* UsageService.make;
+          return service.clientSettingsKey(yield* settingsService.getSettings);
+        }).pipe(
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-restart-key-test",
+              home,
+              settings: { providerInstances: {} },
+              ...restart(home, run),
+            }),
+          ),
+        ),
       );
 
-      assert.notStrictEqual(keys[1], keys[0]);
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("keeps the client settings key when a restart changes only unread variables", () =>
-    Effect.gen(function* () {
-      const { settings, home } = yield* setup;
-
-      const keys = yield* Effect.forEach(["51000", "51001"], (port) =>
-        clientSettingsKeyAfterRestart({ home, settings, environment: { T3CODE_PORT: port } }),
-      );
-
-      assert.strictEqual(keys[1], keys[0]);
+      assert.strictEqual(keys[1] === keys[0], sameKey);
     }).pipe(Effect.scoped),
   );
 
   it.effect("declares every environment variable a built-in usage reader reads", () =>
     Effect.gen(function* () {
       const { home } = yield* setup;
-      const undeclared = yield* Effect.forEach(
+      const readers = yield* Effect.forEach(
         BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
           driver.usage === undefined ? [] : [{ driver, reader: driver.usage }],
         ),
@@ -9715,9 +9708,11 @@ describe("UsageService", () => {
             });
           }
           const declared = new Set(reader.environmentVariables);
-          return [...read]
-            .filter((name) => !declared.has(name))
-            .map((name) => `${reader.provider}: ${name}`);
+          return {
+            provider: reader.provider,
+            read: read.size > 0,
+            undeclared: [...read].filter((name) => !declared.has(name)),
+          };
         }),
       ).pipe(
         Effect.provide(
@@ -9729,7 +9724,18 @@ describe("UsageService", () => {
         ),
       );
 
-      assert.deepStrictEqual(undeclared.flat(), []);
+      assert.deepStrictEqual(
+        readers.flatMap(({ provider, undeclared }) =>
+          undeclared.map((name) => `${provider}: ${name}`),
+        ),
+        [],
+      );
+      // Muse passes its whole environment to the Muse CLI, which a recorder cannot see into, so its
+      // list is reasoned from the CLI. Any other reader this test cannot watch fails here.
+      assert.deepStrictEqual(
+        readers.flatMap(({ provider, read }) => (read ? [] : [provider])),
+        ["muse"],
+      );
     }).pipe(Effect.scoped),
   );
 
