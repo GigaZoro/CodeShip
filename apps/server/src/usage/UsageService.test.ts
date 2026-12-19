@@ -5461,6 +5461,75 @@ describe("UsageService", () => {
         );
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
+  it.live(
+    "a shutdown whose save hangs on the store finishes at its limit and logs what it lost",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+        const logs = captureLogs();
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const storeDir = storeDirOf(stateDir);
+          let storeHung = false;
+          let hangs = 0;
+          const scanSaveHung = yield* Deferred.make<void>();
+          const shutdownSaveHung = yield* Deferred.make<void>();
+          const shutdown = yield* Effect.gen(function* () {
+            const service = yield* UsageService.make.pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                readDirectory: (directory, options) =>
+                  Effect.suspend(() => {
+                    if (!storeHung || directory !== storeDir) {
+                      return fs.readDirectory(directory, options);
+                    }
+                    hangs += 1;
+                    return Deferred.succeed(
+                      hangs === 1 ? scanSaveHung : shutdownSaveHung,
+                      undefined,
+                    ).pipe(Effect.andThen(Effect.never));
+                  }),
+              }),
+            );
+            yield* service.readSummary(WINDOW);
+            yield* service.awaitPersisted;
+
+            storeHung = true;
+            yield* fs.writeFileString(transcript, claudeLine(1, 5) + claudeLine(2, 7));
+            yield* TestClock.adjust("5 seconds");
+            assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+            // The scan's own save hangs first, so the next hung list is the shutdown's.
+            yield* Deferred.await(scanSaveHung);
+          }).pipe(Effect.scoped, Effect.forkChild);
+
+          yield* Deferred.await(shutdownSaveHung);
+          yield* TestClock.adjust("10 seconds");
+          yield* Fiber.join(shutdown);
+
+          assert.deepStrictEqual(
+            {
+              hangs,
+              timedOut: logs.of(
+                "Error",
+                "Saving transcript usage at shutdown did not finish in time",
+              ),
+              failed: logs.of("Error", "Could not finish saving transcript usage at shutdown"),
+            },
+            { hangs: 2, timedOut: [{ path: storeDir, unsavedRows: 1 }], failed: [] },
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layerService({ prefix: "usage-cache-shutdown-hung", home, settings }),
+              logs.layer,
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
   it.live("keeps a damaged older cache as a reported gap until it is removed", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
