@@ -408,6 +408,10 @@ export default defineConfig({
         rules: { "t3code/no-dom-test-environment": "error" },
       },
       {
+        files: ["apps/server/src/**"],
+        rules: { "t3code/no-raw-powershell-script-write": "error" },
+      },
+      {
         // The rule skips provider code and tests itself; see its PROVIDER_CODE_PATH.
         files: ["apps/{server,web,mobile,desktop}/src/**", "packages/**/src/**"],
         rules: { "t3code/no-provider-driver-branching": "error" },

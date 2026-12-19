@@ -88,6 +88,7 @@ import {
 } from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
+import { writePowerShellScript } from "../process/powerShellScript.ts";
 import { failNamingFolderHolders } from "../process/windowsFolderHolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { explicitBareRepositoryEnv } from "../vcs/VcsProcess.ts";
@@ -179,9 +180,6 @@ const COMMAND_DRIVER = ProviderDriverKind.make("command");
 // Detached_Process: the job host has no console, so no window opens on the user's desktop and no
 // console event of the command's reaches it. The host gives the command a console of its own.
 const WINDOWS_HOST_CREATE_FLAGS = 0x400 | 0x8;
-// Without it, Windows PowerShell reads a script in the ANSI code page, which changes what the script
-// holds outside that page, such as a command's text or folder.
-const UTF8_BOM = "﻿";
 // Windows PowerShell 5.1 reads a program's output and writes its own in the console's code page, and
 // pipes text to a program as ASCII, so text outside them reached a variable, a program or the log changed.
 const UTF8_OUTPUT = `try { [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { [Console]::Error.WriteLine("CodeShip could not set UTF-8 for the command's output: $_") }`;
@@ -2579,10 +2577,11 @@ const make = Effect.gen(function* () {
     const scriptPath = path.join(directory, "command.ps1");
     const bashScriptPath = path.join(directory, "command.sh");
     if (shell === "bash") yield* fs.writeFileString(bashScriptPath, command);
-    yield* fs.writeFileString(
+    yield* writePowerShellScript(
+      fs,
       scriptPath,
       [
-        `${UTF8_BOM}$ErrorActionPreference = 'Continue'`,
+        "$ErrorActionPreference = 'Continue'",
         UTF8_OUTPUT,
         `$t3JobHost = ${escapePowerShellStringLiteral(host)}`,
         ...(shell === "bash"

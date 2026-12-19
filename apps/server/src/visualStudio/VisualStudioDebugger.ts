@@ -30,6 +30,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
+import { writePowerShellScript } from "../process/powerShellScript.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { VISUAL_STUDIO_SCRIPT } from "./visualStudioScript.ts";
 
@@ -145,7 +146,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         if (yield* Ref.get(scriptWritten)) return scriptPath;
         yield* fileSystem.makeDirectory(directory, { recursive: true });
-        yield* fileSystem.writeFileString(scriptPath, VISUAL_STUDIO_SCRIPT);
+        yield* writePowerShellScript(fileSystem, scriptPath, VISUAL_STUDIO_SCRIPT);
         yield* Ref.set(scriptWritten, true);
         return scriptPath;
       }),

@@ -1130,3 +1130,11 @@ export function resolvePropertyName(sourceCode: SourceCode, node: unknown): Opti
     isBracketedKey(key) ? resolveStringValue(sourceCode, key) : getPropertyName(key),
   );
 }
+
+/** The name a call's callee ends in: `f` in `f()`, `b` in `a.b()`, or in `a[key]()` after `const key = "b"`. */
+export const calleeName = (sourceCode: SourceCode, callee: unknown) =>
+  Option.flatMap(unwrapExpression(callee), (expression) =>
+    expression.type === "MemberExpression"
+      ? resolvePropertyName(sourceCode, expression.property)
+      : getPropertyName(expression),
+  );
