@@ -12,8 +12,10 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import {
+  connectLinkedEnvironment,
   followLinkedThread,
   keepLinkedThreadView,
+  type LinkedEnvironmentConnection,
   type LinkedThreadView,
 } from "../linkedThread.ts";
 import { request, subscribe } from "../rpc/client.ts";
@@ -280,9 +282,10 @@ export function pairingRouteTo(input: {
 }
 
 /**
- * Lost environments a host can pair again through a link, not yet tried for this loss. `lost`
+ * Lost environments a host can pair again through a link, not yet tried this app session. `lost`
  * holds only proven key losses, never a revoked or expired sign-in, so a link never undoes a
- * revocation. `tried` drops environments no longer lost, so a later loss is tried again.
+ * revocation. Windows of one app can hold different keys, so each pairing would lose the other's:
+ * an environment lost again after its pairing waits for the user's Pair again.
  */
 export function proofKeyRecoveriesDue(input: {
   readonly lost: ReadonlyArray<EnvironmentId>;
@@ -293,7 +296,7 @@ export function proofKeyRecoveriesDue(input: {
   readonly due: ReadonlyArray<LinkThroughRoute>;
   readonly tried: ReadonlySet<EnvironmentId>;
 } {
-  const tried = new Set(input.lost.filter((environmentId) => input.tried.has(environmentId)));
+  const tried = new Set(input.tried);
   const due: Array<LinkThroughRoute> = [];
   for (const environmentId of input.lost) {
     if (tried.has(environmentId)) continue;
@@ -303,4 +306,33 @@ export function proofKeyRecoveriesDue(input: {
     due.push(route);
   }
   return { due, tried };
+}
+
+/** Environments this client is pairing with again right now, each with the attempt under way. */
+export const pairingAgainAtom = Atom.make<
+  ReadonlyMap<EnvironmentId, Promise<LinkedEnvironmentConnection>>
+>(new Map()).pipe(Atom.keepAlive, Atom.withLabel("proof-key:pairing-again"));
+
+/**
+ * Pairs this client with `route`'s environment through the environment that links to it. A
+ * pairing already under way is joined, so a second action never asks the host for another code.
+ */
+export function pairAgainThroughLink(
+  registry: AtomRegistry.AtomRegistry,
+  route: LinkThroughRoute,
+  steps: Omit<Parameters<typeof connectLinkedEnvironment>[0], "label">,
+): Promise<LinkedEnvironmentConnection> {
+  const underWay = registry.get(pairingAgainAtom).get(route.environmentId);
+  if (underWay !== undefined) return underWay;
+  const attempt = connectLinkedEnvironment({ label: route.label, ...steps }).finally(() =>
+    registry.update(pairingAgainAtom, (current) => {
+      const next = new Map(current);
+      next.delete(route.environmentId);
+      return next;
+    }),
+  );
+  registry.update(pairingAgainAtom, (current) =>
+    new Map(current).set(route.environmentId, attempt),
+  );
+  return attempt;
 }

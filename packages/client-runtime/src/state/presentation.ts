@@ -137,7 +137,9 @@ export function createEnvironmentPresentationAtoms<E>(input: {
         needsPairing:
           entry.enabled &&
           entry.unsupportedReason === undefined &&
-          state.phase === "blocked" &&
+          (state.phase === "blocked" ||
+            state.phase === "backoff" ||
+            state.phase === "connecting") &&
           isProofKeyLost(state.lastFailure),
       } satisfies EnvironmentPresentation;
       return previous !== null &&

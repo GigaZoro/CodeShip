@@ -7,7 +7,7 @@ import { EnvironmentAuthInvalidError } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
 import {
-  isHostCredentialRefusal,
+  isCredentialRefusal,
   mapManagedRelayError,
   mapRemoteDpopEnvironmentError,
 } from "./errors.ts";
@@ -121,6 +121,20 @@ describe("mapRemoteDpopEnvironmentError", () => {
       "direct",
     );
     expect(mapped).toMatchObject({ via: "direct", failureCause: "clock_skew" });
-    expect(isHostCredentialRefusal(mapped)).toBe(false);
+    expect(isCredentialRefusal(mapped)).toBe(false);
+  });
+
+  it("counts a sign-in bound to a key this device lost as a refused route", () => {
+    const mapped = mapRemoteDpopEnvironmentError(
+      new EnvironmentAuthInvalidError({
+        code: "auth_invalid",
+        reason: "invalid_credential",
+        dpopFailureReason: "key_mismatch",
+        traceId: "trace-key",
+      }),
+      "direct",
+    );
+    expect(mapped).toMatchObject({ hop: "device", failureCause: "key_lost" });
+    expect(isCredentialRefusal(mapped)).toBe(true);
   });
 });

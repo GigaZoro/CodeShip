@@ -14,10 +14,12 @@ import { Atom } from "effect/reactivity";
 import { useContext, useEffect, useEffectEvent, useMemo } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "./atom-registry";
 import { useEnvironments } from "./environments";
+import { environmentPresentations } from "./presentation";
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
-import { useEnvironmentsWithScope } from "./session";
+import { environmentSession, sessionHasScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
@@ -35,26 +37,39 @@ const peerLinkListsAtom = Atom.family((key: string) =>
 
 /**
  * The environments this app may ask for a pairing with another machine, with the links each
- * holds: connected, offering links, and managed by this app. Reads the links only while
- * `enabled`: listing them asks every linked machine whether it answers.
+ * holds: connected, offering links, and managed by this app.
  */
-export function useLinkHosts(enabled: boolean): ReadonlyArray<LinkHost> {
-  const { environments } = useEnvironments();
-  const writable = useEnvironmentsWithScope(environments, AuthAccessWriteScope);
-  const hosts = environments
+const linkHostsAtom = Atom.make((get): ReadonlyArray<LinkHost> => {
+  const hosts = [...get(environmentPresentations.presentationsAtom)]
     .filter(
-      (environment) =>
-        enabled &&
-        environment.connection.phase === "connected" &&
-        offersLinkedEnvironments(environment.serverConfig) &&
-        writable.has(environment.environmentId),
+      ([environmentId, presentation]) =>
+        presentation.connection.phase === "connected" &&
+        offersLinkedEnvironments(presentation.serverConfig) &&
+        sessionHasScope(
+          get(environmentSession.sessionStateAtom(environmentId)),
+          AuthAccessWriteScope,
+        ),
     )
-    .map((environment) => environment.environmentId);
-  const lists = useAtomValue(peerLinkListsAtom(hosts.join("\n")));
+    .map(([environmentId]) => environmentId);
+  const lists = get(peerLinkListsAtom(hosts.join("\n")));
   return hosts.map((environmentId, index) => {
     const list = lists[index];
     return { environmentId, links: list?._tag === "Success" ? list.value.links : [] };
   });
+}).pipe(Atom.withLabel("peer-links:hosts"));
+
+const noLinkHostsAtom = Atom.make<ReadonlyArray<LinkHost>>([]).pipe(
+  Atom.withLabel("peer-links:hosts:none"),
+);
+
+/** The link hosts, read only while `enabled`: listing links asks every linked machine whether it answers. */
+export function useLinkHosts(enabled: boolean): ReadonlyArray<LinkHost> {
+  return useAtomValue(enabled ? linkHostsAtom : noLinkHostsAtom);
+}
+
+/** The link hosts now, for handlers; their links are loaded while `useLinkHosts` reads them. */
+export function readLinkHosts(): ReadonlyArray<LinkHost> {
+  return appAtomRegistry.get(linkHostsAtom);
 }
 
 /**

@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  type BearerConnectionRegistration,
   type ConnectionRegistration,
   type ConnectionRoute,
   ConnectionCredential,
@@ -149,10 +150,11 @@ export function registerConnectionInCatalog(
           ? [registration.target.connectionId]
           : [
               registration.target.connectionId,
-              ...pairedRoutesSharingCredential(
+              ...siblingsBoundToLostKey(
+                next.credentials,
                 routesWithProfiles(routes, profiles),
-                registration.target.connectionId,
-              ).map((route) => connectionRouteId(route.target)),
+                registration,
+              ),
             ];
       return {
         ...next,
@@ -168,6 +170,38 @@ export function registerConnectionInCatalog(
       };
     }
   }
+}
+
+/**
+ * The host's other paired addresses whose sign-in this pairing replaces: once a saved sign-in to
+ * the host proves this device's key changed, every one not bound to the new key is dead, since one
+ * with no recorded key predates it. Without that proof each keeps its own, which may grant more.
+ */
+function siblingsBoundToLostKey(
+  credentials: ReadonlyArray<StoredConnectionCredential>,
+  routes: ReadonlyArray<ConnectionRoute>,
+  registration: BearerConnectionRegistration,
+): ReadonlyArray<string> {
+  const newKey =
+    registration.credential._tag === "DpopConnectionCredential"
+      ? registration.credential.proofKeyThumbprint
+      : undefined;
+  if (newKey === undefined) return [];
+  const savedDpop = (connectionId: string | null) => {
+    const saved = credentials.find((value) => value.connectionId === connectionId)?.credential;
+    return saved?._tag === "DpopConnectionCredential" ? saved : undefined;
+  };
+  const lost = routes.some((route) => {
+    const key = savedDpop(connectionIdOf(route.target))?.proofKeyThumbprint;
+    return key !== undefined && key !== newKey;
+  });
+  if (!lost) return [];
+  return pairedRoutesSharingCredential(routes, registration.target.connectionId)
+    .map((route) => connectionRouteId(route.target))
+    .filter((connectionId) => {
+      const saved = savedDpop(connectionId);
+      return saved !== undefined && saved.proofKeyThumbprint !== newKey;
+    });
 }
 
 function routesWithProfiles(

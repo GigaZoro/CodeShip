@@ -31,14 +31,17 @@ model.
   the thumbprint of the key it is bound to, so a client holding another key stops before it calls
   the host; a credential with no thumbprint gets one at its next renewal, and until then the host's
   `key_mismatch` refusal proves the loss. A key that fails to load is a device error and never
-  offers pairing, since the key may come back. Only a proven loss pairs again without asking,
-  through a connected environment's full-access peer link, once per loss: a revoked or expired
-  sign-in must never re-pair through a link, or the link would undo the revocation. The host checks
-  the proof key before the session, so a revoked session presented with another key also reads as
-  lost; re-pairing it still needs a full-access link, which grants nothing the user could not do by
-  hand. A new pairing replaces the credential on every saved address of the host that may carry
-  it, because sibling addresses borrow one credential; an address that would carry it over plain
-  HTTP, outside the tailnet, keeps the old one.
+  offers pairing, since the key may come back. A lost key on one route still shows while another
+  route of the host retries. Only a proven loss pairs again without asking, through a connected
+  environment's full-access peer link, once per environment per app session: windows of one app
+  can hold different keys after a wipe, so each pairing would lose the other's. A revoked or
+  expired sign-in must never re-pair through a link, or the link would undo the revocation. The
+  host checks the proof key before the session, so a revoked session presented with another key
+  also reads as lost; re-pairing it still needs a full-access link, which grants nothing the user
+  could not do by hand. Once a saved credential of the host proves the key changed, a new pairing
+  replaces every sibling address's credential not bound to the new key, since one with no
+  thumbprint predates it; without that proof each address keeps its own, which may grant more. An
+  address that would carry the credential over plain HTTP, outside the tailnet, keeps the old one.
 - **WebSocket tickets and per-RPC authorization.** Bearer and DPoP clients mint short-lived tickets
   over authenticated HTTP so long-lived tokens never appear in socket URLs. DPoP RPC tickets stay
   proof-key bound at upgrade. A successful handshake grants no extra authority: every RPC declares

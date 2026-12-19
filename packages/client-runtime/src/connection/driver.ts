@@ -18,7 +18,7 @@ import type {
   PreparedConnection,
 } from "./model.ts";
 import { ConnectionTransientError } from "./model.ts";
-import { isHostCredentialRefusal } from "./errors.ts";
+import { isCredentialRefusal, isProofKeyLost, proofKeyLostWhileRetrying } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import {
   connectionRouteId,
@@ -48,14 +48,14 @@ export interface RouteConnection {
 }
 
 export interface EnvironmentConnectionLease extends RouteConnection {
-  /** Saved routes whose host refused this device's credential before another route connected. */
+  /** Saved routes whose credential could not sign in before another route connected. */
   readonly refusedRouteIds: ReadonlyArray<string>;
 }
 
 export type RouteCheck = "answered" | "silent" | "unchecked";
 /**
  * "unprepared" means the route answered its check but could not be prepared;
- * "refused" means its host refused this device's credential.
+ * "refused" means its credential cannot sign in: the host refused it, or this device lost its key.
  */
 export type RoutePreflight = "ready" | "refused" | "unprepared" | "silent" | "unchecked";
 
@@ -95,8 +95,9 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       : yield* Effect.forEach(routes, (route) => Effect.forkChild(checkRoute(route)));
   const headStart = yield* Effect.forkChild(Effect.sleep(ROUTE_CHECK_HEAD_START_MS));
   const attemptScope = yield* Scope.Scope;
-  let transient: ConnectionAttemptError | undefined;
+  let transient: ConnectionTransientError | undefined;
   let blocked: ConnectionAttemptError | undefined;
+  let keyLost: ConnectionAttemptError | undefined;
   const refusedRouteIds: Array<string> = [];
   // Each route gets its own scope so a half-open session closes before the next try.
   const attempt = Effect.fnUntraced(function* (route: ConnectionRoute) {
@@ -109,7 +110,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     if (result._tag === "Failure") {
       if (result.failure._tag === "ConnectionTransientError") transient ??= result.failure;
       else blocked ??= result.failure;
-      if (isHostCredentialRefusal(result.failure))
+      if (isProofKeyLost(result.failure)) keyLost ??= result.failure;
+      if (isCredentialRefusal(result.failure))
         refusedRouteIds.push(connectionRouteId(route.target));
     }
     return result;
@@ -147,7 +149,9 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     if (result.failure.reason === "unsupported") return yield* result.failure;
   }
   return yield* (
-    transient ??
+    (transient !== undefined && keyLost !== undefined
+      ? proofKeyLostWhileRetrying(keyLost, transient)
+      : transient) ??
     blocked ??
     new ConnectionTransientError({
       reason: "endpoint-unavailable",
@@ -169,9 +173,7 @@ export const preflightRoute = (
         prepare.pipe(
           Effect.as<RoutePreflight>("ready"),
           Effect.catch((error) =>
-            Effect.succeed<RoutePreflight>(
-              isHostCredentialRefusal(error) ? "refused" : "unprepared",
-            ),
+            Effect.succeed<RoutePreflight>(isCredentialRefusal(error) ? "refused" : "unprepared"),
           ),
         ),
     ),

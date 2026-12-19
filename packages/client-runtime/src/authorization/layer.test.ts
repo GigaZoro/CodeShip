@@ -10,6 +10,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -625,6 +626,43 @@ describe("RemoteEnvironmentAuthorization", () => {
         expect(failure).toMatchObject({ reason: "authentication", hop: "server" });
         expect(failure.failureCause).toBeUndefined();
       }),
+    );
+
+    it.effect(
+      "warns once per lost sign-in, again for a new sign-in lost later, and never logs keys",
+      () =>
+        Effect.gen(function* () {
+          const logs: Array<unknown> = [];
+          const harness = yield* makeHarness({
+            responses: [accessToken("renewed-direct-token")],
+            credentials: [["direct-1", signedIn("thumbprint-1")]],
+          });
+          const pairAgain = ConnectionCredentialStore.ConnectionCredentialStore.pipe(
+            Effect.flatMap((credentials) => credentials.put("direct-1", signedIn("thumbprint-2"))),
+          );
+
+          yield* Effect.gen(function* () {
+            yield* Ref.set(harness.thumbprint, "thumbprint-2");
+            yield* Effect.forEach([authorize, authorize], Effect.flip);
+            yield* pairAgain;
+            yield* authorize;
+            yield* Ref.set(harness.thumbprint, "thumbprint-3");
+            yield* Effect.forEach([authorize, authorize], Effect.flip);
+          }).pipe(
+            Effect.provide(
+              Layer.merge(
+                harness.layer,
+                Logger.layer([Logger.make(({ message }) => logs.push(message))], {
+                  mergeWithExisting: false,
+                }),
+              ),
+            ),
+          );
+
+          const warnings = logs.filter((message) => JSON.stringify(message).includes("proof key"));
+          expect(warnings).toHaveLength(2);
+          expect(JSON.stringify(logs)).not.toContain("thumbprint-");
+        }),
     );
 
     it.effect("reports a key this device cannot load as a device fault, not a lost sign-in", () =>

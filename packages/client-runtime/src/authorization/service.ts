@@ -559,7 +559,7 @@ export const make = Effect.gen(function* () {
       hop: "device",
     });
 
-  // Once per sign-in, since the better-route check repeats every minute. Never logs the key.
+  // Once per lost sign-in, since the better-route check repeats every minute. Never logs the key.
   const warnedLostKeys = new Set<string>();
   const warnProofKeyLost = (connectionId: string, detectedBy: "saved-thumbprint" | "host") =>
     Effect.suspend(() => {
@@ -590,6 +590,11 @@ export const make = Effect.gen(function* () {
         yield* warnProofKeyLost(connectionId, "saved-thumbprint");
         return yield* proofKeyLostError();
       }
+      if (
+        credential._tag === "DpopConnectionCredential" &&
+        credential.proofKeyThumbprint === thumbprint
+      )
+        warnedLostKeys.delete(connectionId);
       return { credential, thumbprint };
     },
   );
@@ -645,6 +650,7 @@ export const make = Effect.gen(function* () {
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
           proofKeyThumbprint: thumbprint,
         });
+        warnedLostKeys.delete(connection.connectionId);
         // The saved credential still renews this session, so an unsaved token costs one more trade.
         yield* credentials.put(connection.connectionId, renewed).pipe(
           Effect.catch((error) =>

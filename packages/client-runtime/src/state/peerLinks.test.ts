@@ -33,6 +33,8 @@ import { v2MessageRow, v2Projection, v2ThreadId } from "./orchestrationV2TestFix
 import {
   createPeerLinkEnvironmentAtoms,
   linkThroughRoutes,
+  pairAgainThroughLink,
+  pairingAgainAtom,
   pairingRouteTo,
   proofKeyRecoveriesDue,
 } from "./peerLinks.ts";
@@ -232,7 +234,8 @@ describe("proofKeyRecoveriesDue", () => {
     expect(recoveries.due).toEqual([]);
   });
 
-  it("tries again after the environment recovered and lost its key once more", () => {
+  // Windows of one app can hold different keys after a wipe, and each pairing locks the others out.
+  it("pairs an environment once per app session, even after it recovered and was lost again", () => {
     const first = proofKeyRecoveriesDue({ lost: [id("lost")], hosts, now, tried: new Set() });
     const recovered = proofKeyRecoveriesDue({ lost: [], hosts, now, tried: first.tried });
     const lostAgain = proofKeyRecoveriesDue({
@@ -242,7 +245,7 @@ describe("proofKeyRecoveriesDue", () => {
       tried: recovered.tried,
     });
 
-    expect(lostAgain.due.map((route) => route.environmentId)).toEqual([id("lost")]);
+    expect(lostAgain.due).toEqual([]);
   });
 
   it("leaves an environment no host can pair to the Pair again action", () => {
@@ -257,6 +260,45 @@ describe("proofKeyRecoveriesDue", () => {
     });
 
     expect(recoveries).toEqual({ due: [], tried: new Set() });
+  });
+});
+
+describe("pairAgainThroughLink", () => {
+  const route = {
+    viaEnvironmentId: id("via"),
+    environmentId: id("lost"),
+    label: "lost",
+    urls: ["https://lost.example"],
+  };
+
+  it("joins a pairing already under way instead of asking the linking host again", async () => {
+    const registry = AtomRegistry.make();
+    const answer = Promise.withResolvers<null>();
+    let requests = 0;
+    const steps = {
+      requestPairing: () => {
+        requests += 1;
+        return answer.promise;
+      },
+      reaches: async () => false,
+      pair: async () => false,
+    };
+
+    const first = pairAgainThroughLink(registry, route, steps);
+    const second = pairAgainThroughLink(registry, route, steps);
+    const pairingWhileAsked = registry.get(pairingAgainAtom).has(id("lost"));
+    answer.resolve(null);
+    const outcomes = await Promise.all([first, second]);
+
+    expect({ requests, pairingWhileAsked, outcomes }).toEqual({
+      requests: 1,
+      pairingWhileAsked: true,
+      outcomes: [
+        { type: "manual", label: "lost", host: null },
+        { type: "manual", label: "lost", host: null },
+      ],
+    });
+    expect(registry.get(pairingAgainAtom).has(id("lost"))).toBe(false);
   });
 });
 

@@ -449,6 +449,69 @@ describe("ConnectionCatalogDocument", () => {
       expect(credentialOf(repaired, learned.target.connectionId)).toEqual(deadCredential);
       expect(credentialOf(repaired, connect.target.connectionId)).toEqual(deadCredential);
     });
+
+    const savedWith = (
+      credentialFor: (connectionId: string) => DpopConnectionCredential,
+    ): ConnectionCatalogDocument => {
+      const document = [https, magicDns].reduce(
+        (current, route) =>
+          registerConnectionInCatalog(
+            current,
+            new BearerConnectionRegistration({ ...route, credential: deadCredential }),
+            [https.target, magicDns.target],
+          ),
+        EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      );
+      return {
+        ...document,
+        credentials: [https, magicDns].map(({ target }) => ({
+          connectionId: target.connectionId,
+          credential: credentialFor(target.connectionId),
+        })),
+      };
+    };
+    const unrecordedKey = new DpopConnectionCredential({
+      accessToken: "unrecorded-key-token",
+      expiresAtEpochMs: 1_000,
+    });
+
+    it("keeps another address's sign-in when this device's key did not change", () => {
+      const healthy = new DpopConnectionCredential({
+        accessToken: "full-access-token",
+        expiresAtEpochMs: 3_000,
+        proofKeyThumbprint: "new-key",
+      });
+      const repaired = registerConnectionInCatalog(
+        savedWith(() => healthy),
+        new BearerConnectionRegistration({ ...https, credential: newCredential }),
+        [https.target, magicDns.target],
+      );
+
+      expect(credentialOf(repaired, https.target.connectionId)).toEqual(newCredential);
+      expect(credentialOf(repaired, magicDns.target.connectionId)).toEqual(healthy);
+    });
+
+    it("keeps a sign-in with no recorded key while nothing proves the key was lost", () => {
+      const repaired = registerConnectionInCatalog(
+        savedWith(() => unrecordedKey),
+        new BearerConnectionRegistration({ ...https, credential: newCredential }),
+        [https.target, magicDns.target],
+      );
+
+      expect(credentialOf(repaired, magicDns.target.connectionId)).toEqual(unrecordedKey);
+    });
+
+    it("replaces a sign-in with no recorded key once another proves the key was lost", () => {
+      const repaired = registerConnectionInCatalog(
+        savedWith((connectionId) =>
+          connectionId === https.target.connectionId ? deadCredential : unrecordedKey,
+        ),
+        new BearerConnectionRegistration({ ...https, credential: newCredential }),
+        [https.target, magicDns.target],
+      );
+
+      expect(credentialOf(repaired, magicDns.target.connectionId)).toEqual(newCredential);
+    });
   });
 
   it("keeps every route of an environment and drops only a removed route's records", () => {

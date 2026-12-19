@@ -56,18 +56,41 @@ export function proofKeyLostError(traceId?: string): ConnectionBlockedError {
   });
 }
 
-/** The failure `proofKeyLostError` reports: only pairing again restores the sign-in. */
-export function isProofKeyLost(failure: ConnectionAttemptError | null): boolean {
-  return failure?._tag === "ConnectionBlockedError" && failure.failureCause === "key_lost";
+/**
+ * `lost` while another saved route failed in a way that retries: the retries go on, since that
+ * route may still connect, and the loss shows meanwhile.
+ */
+export function proofKeyLostWhileRetrying(
+  lost: ConnectionAttemptError,
+  retrying: ConnectionTransientError,
+): ConnectionTransientError {
+  return new ConnectionTransientError({
+    reason: retrying.reason,
+    detail: lost.detail,
+    ...(lost.i18nMessage === undefined ? {} : { i18nMessage: lost.i18nMessage }),
+    ...(lost.traceId === undefined ? {} : { traceId: lost.traceId }),
+    hop: "device",
+    via: "direct",
+    failureCause: "key_lost",
+  });
 }
 
-/** The host itself answered and refused this device's credential, which pairing again fixes. */
-export function isHostCredentialRefusal(error: ConnectionAttemptError): boolean {
+/** The failure `proofKeyLostError` reports: only pairing again restores the sign-in. */
+export function isProofKeyLost(failure: ConnectionAttemptError | null): boolean {
+  return failure?.failureCause === "key_lost";
+}
+
+/**
+ * The route's credential can no longer sign in, which pairing again fixes: the host refused it, or
+ * it is bound to a key this device lost.
+ */
+export function isCredentialRefusal(error: ConnectionAttemptError): boolean {
   return (
-    error._tag === "ConnectionBlockedError" &&
-    error.hop === "server" &&
-    (error.reason === "authentication" || error.reason === "permission") &&
-    error.failureCause !== "clock_skew"
+    isProofKeyLost(error) ||
+    (error._tag === "ConnectionBlockedError" &&
+      error.hop === "server" &&
+      (error.reason === "authentication" || error.reason === "permission") &&
+      error.failureCause !== "clock_skew")
   );
 }
 

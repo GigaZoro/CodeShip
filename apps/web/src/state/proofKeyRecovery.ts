@@ -1,32 +1,23 @@
 import { RegistryContext, useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
-  connectLinkedEnvironment,
-  type LinkedEnvironmentConnection,
-} from "@t3tools/client-runtime/linked-thread";
-import {
   type LinkThroughRoute,
+  pairAgainThroughLink,
+  pairingAgainAtom,
   pairingRouteTo,
   proofKeyRecoveriesDue,
 } from "@t3tools/client-runtime/state/peerLinks";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
-import { Atom } from "effect/reactivity";
 import { useContext, useEffect, useEffectEvent, useRef } from "react";
 
 import { connectPairing, reachesEnvironment } from "../connection/onboarding";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { environmentIdsKey } from "./environmentAtomList";
-import { useEnvironments } from "./environments";
+import { readEnvironment, useEnvironments } from "./environments";
 import { addEnvironmentPrefillAtom } from "./linkedThreadView";
-import { peerLinkEnvironment, useLinkHosts } from "./peerLinks";
+import { peerLinkEnvironment, readLinkHosts, useLinkHosts } from "./peerLinks";
 import { useAtomCommand } from "./use-atom-command";
-
-/** Environments this client is pairing with again right now, so every Pair again action shows it. */
-const pairingAgainAtom = Atom.make<ReadonlySet<EnvironmentId>>(new Set<EnvironmentId>()).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("proof-key:pairing-again"),
-);
 
 /** Pairs this client with `route`'s environment through the environment that links to it. */
 function usePairThroughLink() {
@@ -35,17 +26,8 @@ function usePairThroughLink() {
   const requestPairing = useAtomCommand(peerLinkEnvironment.pairClient, quiet);
   const reaches = useAtomCommand(reachesEnvironment, quiet);
   const pair = useAtomCommand(connectPairing, quiet);
-  const mark = (environmentId: EnvironmentId, pairing: boolean) =>
-    registry.update(pairingAgainAtom, (current) => {
-      const next = new Set(current);
-      if (pairing) next.add(environmentId);
-      else next.delete(environmentId);
-      return next;
-    });
-  return async (route: LinkThroughRoute): Promise<LinkedEnvironmentConnection> => {
-    mark(route.environmentId, true);
-    return connectLinkedEnvironment({
-      label: route.label,
+  return (route: LinkThroughRoute) =>
+    pairAgainThroughLink(registry, route, {
       requestPairing: async () => {
         const result = await requestPairing({
           environmentId: route.viaEnvironmentId,
@@ -65,14 +47,13 @@ function usePairThroughLink() {
         });
         return result._tag === "Success";
       },
-    }).finally(() => mark(route.environmentId, false));
-  };
+    });
 }
 
 /**
  * Pairs this client again, without asking, with each environment whose sign-in this device's key
- * no longer proves, once per loss, wherever a connected environment's full-access link can get it
- * a pairing. The rest wait for the user's Pair again.
+ * no longer proves, once per app session, wherever a connected environment's full-access link can
+ * get it a pairing. The rest wait for the user's Pair again.
  */
 export function ProofKeyRecoveryCoordinator() {
   const { environments } = useEnvironments();
@@ -106,15 +87,17 @@ export function ProofKeyRecoveryCoordinator() {
  * dialog, with the machine filled in, for a pairing link from it.
  */
 export function usePairAgain(): (environmentId: EnvironmentId) => Promise<void> {
-  const { environments } = useEnvironments();
-  const hosts = useLinkHosts(environments.some((environment) => environment.needsPairing === true));
   const pairThroughLink = usePairThroughLink();
   const setPrefill = useAtomSet(addEnvironmentPrefillAtom);
   const navigate = useNavigate();
   return async (environmentId) => {
-    const environment = environments.find((saved) => saved.environmentId === environmentId);
-    if (environment === undefined) return;
-    const route = pairingRouteTo({ environmentId, hosts, now: DateTime.nowUnsafe() });
+    const environment = readEnvironment(environmentId);
+    if (environment === null) return;
+    const route = pairingRouteTo({
+      environmentId,
+      hosts: readLinkHosts(),
+      now: DateTime.nowUnsafe(),
+    });
     const outcome = route === null ? null : await pairThroughLink(route);
     if (outcome?.type === "connected") return;
     setPrefill({

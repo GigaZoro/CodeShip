@@ -170,16 +170,17 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       (unavailableConnection.phase === "connecting" ||
         unavailableConnection.phase === "reconnecting");
     const awaitingApproval = unavailableConnection?.awaitingApproval === true;
+    // Reconnecting cannot help a device that lost the key its sign-in depends on.
+    const needsPairing = activeEnvironment?.needsPairing === true;
     const suppressUnavailableBanner =
       environmentReconnecting &&
       !awaitingApproval &&
+      !needsPairing &&
       (updateRunning || !reconnectWarningGraceElapsed);
     const showUnavailableBanner =
       activeEnvironmentUnavailableState !== null &&
       unavailableConnection !== null &&
       !suppressUnavailableBanner;
-    // Reconnecting cannot help a device that lost the key its sign-in depends on.
-    const needsPairing = activeEnvironment?.needsPairing === true;
     if (showUnavailableBanner) {
       items.push({
         id: `environment-unavailable:${activeEnvironmentUnavailableState.environmentId}`,

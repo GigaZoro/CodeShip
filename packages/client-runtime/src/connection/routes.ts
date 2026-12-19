@@ -406,8 +406,8 @@ function carriesTokenInClear(
 }
 
 /**
- * The host's other paired addresses that should hold the credential just paired over
- * `credentialId`: a sign-in from pairing again replaces the dead one everywhere it may travel.
+ * The host's other paired addresses the credential just paired over `credentialId` may travel
+ * to: none learned or behind T3 Connect, and no plain HTTP it was not paired over.
  */
 export function pairedRoutesSharingCredential(
   routes: ReadonlyArray<ConnectionRoute>,

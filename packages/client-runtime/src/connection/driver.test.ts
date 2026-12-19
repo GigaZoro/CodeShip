@@ -10,7 +10,13 @@ import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
-import { ConnectionTransientError, SshConnectionTarget, type PreparedConnection } from "./model.ts";
+import { proofKeyLostError } from "./errors.ts";
+import {
+  type ConnectionAttemptError,
+  ConnectionTransientError,
+  SshConnectionTarget,
+  type PreparedConnection,
+} from "./model.ts";
 import * as ConnectionResolver from "./resolver.ts";
 
 const sshTarget = (connectionId: string) =>
@@ -26,6 +32,39 @@ const ENTRY: ConnectionCatalogEntry = {
   enabled: true,
   alternateRoutes: [{ target: sshTarget("ssh-second"), profile: Option.none() }],
 };
+
+describe("connectOverRoutes", () => {
+  const failEachRoute = (failures: Record<string, ConnectionAttemptError>) =>
+    ConnectionDriver.connectOverRoutes(
+      ENTRY,
+      () => Effect.succeed("answered" as const),
+      (route) => Effect.fail(failures[(route.target as SshConnectionTarget).connectionId]!),
+    ).pipe(Effect.scoped, Effect.flip);
+  const unreachable = new ConnectionTransientError({ reason: "network", detail: "Unreachable." });
+  const keyLost = { _tag: "ConnectionTransientError", hop: "device", failureCause: "key_lost" };
+
+  it.effect("retries another route but shows the key this device lost, whichever fails first", () =>
+    Effect.gen(function* () {
+      const failures = yield* Effect.forEach(
+        [
+          { "ssh-first": proofKeyLostError(), "ssh-second": unreachable },
+          { "ssh-first": unreachable, "ssh-second": proofKeyLostError() },
+        ],
+        failEachRoute,
+      );
+
+      expect(failures).toMatchObject([keyLost, keyLost]);
+    }),
+  );
+
+  it.effect("retries an unreachable host as before when no route lost its key", () =>
+    Effect.gen(function* () {
+      const failure = yield* failEachRoute({ "ssh-first": unreachable, "ssh-second": unreachable });
+
+      expect(failure).toBe(unreachable);
+    }),
+  );
+});
 
 describe("ConnectionDriver", () => {
   it.effect("reports preparing before each route it prepares", () =>

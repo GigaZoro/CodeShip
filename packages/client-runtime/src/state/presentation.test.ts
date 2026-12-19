@@ -4,10 +4,11 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
-import { proofKeyLostError } from "../connection/errors.ts";
+import { proofKeyLostError, proofKeyLostWhileRetrying } from "../connection/errors.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   ConnectionBlockedError,
+  ConnectionTransientError,
   PrimaryConnectionTarget,
 } from "../connection/model.ts";
 import {
@@ -247,6 +248,36 @@ describe("connection presentation", () => {
         entries: new Map([[FIRST, { ...entry(FIRST), enabled: false }]]),
       });
       expect(needsPairing()).toBe(false);
+    } finally {
+      stop();
+      h.registry.dispose();
+    }
+  });
+
+  it("keeps asking to pair again while another route of the host retries", () => {
+    const h = harness();
+    const lost = proofKeyLostWhileRetrying(
+      proofKeyLostError(),
+      new ConnectionTransientError({ reason: "network", detail: "Unreachable." }),
+    );
+    const state = (phase: "backoff" | "connecting" | "connected") =>
+      AsyncResult.success({
+        ...AVAILABLE_CONNECTION_STATE,
+        desired: true,
+        phase,
+        lastFailure: lost,
+      });
+    const needsPairing = () =>
+      h.registry.get(h.environmentsAtom).find((environment) => environment.environmentId === FIRST)
+        ?.needsPairing;
+    const stop = h.registry.subscribe(h.environmentsAtom, () => {});
+    try {
+      const seen = (["backoff", "connecting", "connected"] as const).map((phase) => {
+        h.registry.set(h.state, state(phase));
+        return needsPairing();
+      });
+
+      expect(seen).toEqual([true, true, false]);
     } finally {
       stop();
       h.registry.dispose();
