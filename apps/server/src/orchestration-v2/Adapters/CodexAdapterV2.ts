@@ -1083,10 +1083,9 @@ function advertisedCodexReasoningEfforts(
 }
 
 /**
- * Verifies an explicitly requested Codex reasoning effort before opening a session or sending a turn.
- * Validates against the live discovered model capabilities when available and falls back to the
- * known Codex effort set when the catalog has not loaded the model yet. Selections without an
- * explicit effort option remain eligible without restriction.
+ * Verifies an explicit Codex reasoning effort before opening a session or sending a turn, against the
+ * live model capabilities, or the known Codex effort set when the catalog has not loaded the model or
+ * a failed probe published it without capabilities. Selections without an explicit effort pass.
  */
 export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexModelSelection")(
   function* (

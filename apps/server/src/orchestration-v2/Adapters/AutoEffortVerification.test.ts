@@ -1056,6 +1056,31 @@ describe("AB#7416 pre-send model and effort verification", () => {
       }),
   );
 
+  it.effect(
+    "Codex Astra keeps its catalog-advertised persistent effort while the live catalog is unavailable",
+    () =>
+      Effect.gen(function* () {
+        // A failed Codex probe leaves only settings models without capabilities, so verification
+        // falls back to the static effort set. Saved persistent selections must not fail there.
+        const selection = {
+          instanceId: ProviderInstanceId.make("codex_1"),
+          model: "gpt-6.3-astra",
+          options: [{ id: "reasoningEffort", value: "persistent" }],
+        } as const;
+        const probeFailureModels: ReadonlyArray<ServerProviderModel> = [
+          { slug: "gpt-6.3-astra", name: "gpt-6.3-astra", isCustom: true, capabilities: null },
+        ];
+        assert.equal(yield* verifyCodexModelSelection(selection), "persistent");
+        assert.equal(yield* verifyCodexModelSelection(selection, probeFailureModels), "persistent");
+        const bogus = yield* verifyCodexModelSelection(
+          { ...selection, options: [{ id: "reasoningEffort", value: "turbo-bogus" }] },
+          probeFailureModels,
+        ).pipe(Effect.flip);
+        assert.instanceOf(bogus, ProviderOptionSelectionError);
+        assert.isUndefined(bogus.catalogAdvertised);
+      }),
+  );
+
   it("confirms an option rejection pre-send and never an ambiguous timeout", () => {
     assert.isTrue(
       isConfirmedPreSendOptionOrModelRejection(

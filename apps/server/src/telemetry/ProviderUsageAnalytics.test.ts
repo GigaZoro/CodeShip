@@ -327,6 +327,21 @@ describe("provider usage reporting", () => {
       observedModel: "custom:opencode",
     });
     expect(local).not.toHaveProperty("effort");
+    const codexPersistent = providerTurnProperties(
+      {
+        driver: "codex",
+        context: {
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-6.3-astra",
+            options: [{ id: "reasoningEffort", value: "persistent" }],
+          },
+        },
+        providerTurn: turn("t", complete(1, 1, { models: ["gpt-6.3-astra"] })),
+      },
+      label,
+    );
+    expect(codexPersistent).toMatchObject({ effort: "persistent" });
   });
 
   it("maps vendor catalog aliases to their slug and user-configured models to their driver", () => {

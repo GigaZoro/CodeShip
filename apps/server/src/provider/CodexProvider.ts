@@ -255,9 +255,13 @@ const REASONING_EFFORT_LABELS: Readonly<Record<string, string>> = {
   xhigh: "Extra High",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
-/** Fallback effort allowlist when a model is not yet in the live Codex catalog snapshot. */
+/**
+ * Fallback effort allowlist when a model is not yet in the live Codex catalog snapshot, or a failed
+ * probe published models without capabilities. Every effort Codex advertises must be listed (AB#12351).
+ */
 export const CODEX_KNOWN_REASONING_EFFORTS: ReadonlySet<string> = new Set(
   Object.keys(REASONING_EFFORT_LABELS),
 );
