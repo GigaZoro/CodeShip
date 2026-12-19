@@ -13935,11 +13935,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const since = yield* DateTime.now;
               context.unansweredRequestSince = since;
               const previousWatch = context.unansweredRequestWatch;
-              // Only the wait is interruptible: a fired failure runs on its own fiber.
-              context.unansweredRequestWatch = yield* Effect.sleep(PROVIDER_RETRY_BUDGET_MS).pipe(
+              // Only the wait is interruptible: a fired failure runs on its own fiber. Awake time
+              // only: a request left open while the Mac slept is not an API that stopped answering.
+              context.unansweredRequestWatch = yield* sleepAwake(PROVIDER_RETRY_BUDGET_MS).pipe(
                 Effect.andThen(
                   failUnansweredRequest(context, since).pipe(Effect.forkIn(sessionScope)),
                 ),
+                Effect.withSpan("ClaudeAdapterV2.unansweredRequestWatch"),
                 Effect.forkIn(sessionScope),
               );
               if (previousWatch !== undefined) yield* Fiber.interrupt(previousWatch);
@@ -14465,8 +14467,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               turnItem: claudeRetryTurnItem(context, state, "running", updatedAt),
             });
             if (previous === undefined) {
-              yield* failExpiredProviderRetry(context, state.startedAt).pipe(
-                Effect.delay(PROVIDER_RETRY_BUDGET_MS),
+              // Only awake time counts, so retries the Mac slept through do not fail on wake.
+              yield* sleepAwake(PROVIDER_RETRY_BUDGET_MS).pipe(
+                Effect.andThen(failExpiredProviderRetry(context, state.startedAt)),
                 Effect.forkIn(sessionScope),
               );
             }
