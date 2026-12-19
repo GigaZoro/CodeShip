@@ -299,6 +299,10 @@ patchedDependencies:
   react-native-pdf-jsi@6.1.0: patches/react-native-pdf-jsi@6.1.0.patch
   # The MCP Events extension (SEP-3415) on effect/ai, until Effect ships it.
   effect@4.1.5: patches/effect@4.1.5.patch
+  # vp staged (lint-staged) puts unstaged changes back with `git apply --3way` once a task edits one,
+  # and that apply stages them, so the commit took edits left out of it. The patch restores the index,
+  # except conflicts (scripts/pre-commit.test.ts).
+  vite-plus@1.8.0: patches/vite-plus@1.8.0.patch
 
 # Unmet peers fail resolution, so a pin outside a dependency's peer range is
 # caught when the lockfile changes instead of scrolling past as a warning.

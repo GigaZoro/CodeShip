@@ -153,10 +153,13 @@ The pre-commit hook formats and lints the staged files with `vp staged --no-stas
 shares the clone's `refs/stash`, so a lint-staged backup kept there would fail a commit, or drop
 another worktree's backup, whenever two worktrees commit at once. Without the backup nothing is
 reverted: the edits of a task that fails stay staged and in the working tree. lint-staged hides the
-unstaged part of a partly staged file while its tasks run and puts it back after them. When a task's
-edit conflicts with that part, the commit fails and the file is left conflicted, with conflict
-markers to resolve, and the unstaged part stays in `lint-staged/<run>/unstaged.patch` under the
-worktree's git dir. The warning it prints on every commit, that it skips its backup, is expected.
+unstaged part of a partly staged file while its tasks run and puts it back after them, still
+unstaged. Once a task's edit touches one such part, lint-staged puts them all back with a three-way
+apply, which stages them; `patches/vite-plus@1.8.0.patch` puts the index back afterwards. When a
+task's edit conflicts with a file's unstaged part, the commit fails and that file is left conflicted,
+with conflict markers to resolve, and the unstaged parts stay in `lint-staged/<run>/unstaged.patch`
+under the worktree's git dir. The warning it prints on every commit, that it skips its backup, is
+expected.
 
 Run `vp run check:changed` on the committed head before any review round, so a review starts on a
 commit that can land. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
