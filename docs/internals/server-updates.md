@@ -31,16 +31,23 @@ treated as migrating.
 
 For a migrating update, the launcher refuses before stopping the old child when
 the snapshot will not fit on disk, so a full disk does not cause an outage. After
-the old child exits, a WAL database is pinned rather than copied: the launcher
-checkpoints it empty and a helper process holds a read transaction, so SQLite
-cannot checkpoint the trial's frames into the main file and every trial write
-stays in the WAL. Rollback kills the helper (a clean close would checkpoint),
-deletes the WAL and its index, and checks that the main file's size and mtime are
-unchanged. The snapshot costs the WAL's growth, not the database's size, which a
-filesystem without reflink would otherwise copy in full. A database that is not
-in WAL mode, or whose checkpoint is busy, falls back to copying SQLite's main
-file, WAL, and shared-memory file. Either way trial migrations are reversible
-without down migrations. The snapshot is
+the old child exits, a WAL database is pinned, never copied: a helper process
+opens a read transaction, then checkpoints the WAL into the main file from a
+second connection. A checkpoint cannot copy frames past an open reader's
+snapshot, so every trial write stays in the WAL. The helper pins only once that
+checkpoint is complete; a commit that lands between the snapshot and the
+checkpoint leaves it short, and the helper starts over. Rollback kills the helper
+(a clean close would checkpoint), deletes the WAL and its index, and checks that
+the main file's size and mtime are unchanged. The snapshot costs the WAL's
+growth, not the database's size, and the space check sizes it that way, so a WAL
+database the helper cannot pin (another process keeps the checkpoint busy, or the
+helper dies or times out) fails the update with a `db-pin-*` reason and restarts
+the old version instead of copying it. The installed `t3` is a single executable
+that hands Node flags to the app, so the helper runs as its hidden `__wal-pin`
+subcommand (`t3code/no-node-flags-for-exec-path` refuses the flags form). A
+database that is not in WAL mode is copied: SQLite's main file, WAL, and
+shared-memory file. Either way trial migrations are reversible without down
+migrations. The snapshot is
 made once per update and survives launcher restarts; replacing it during a retry
 could capture changes from the failed trial. A pin dies with the launcher, so a
 launcher that restarts mid-trial undoes the trial's WAL first and pins again. An update that skips the snapshot

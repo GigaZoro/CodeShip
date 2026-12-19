@@ -57,6 +57,10 @@ if (
     // Single executables host the launcher here; other builds start process-launcher.mjs directly.
     const { runProcessLauncher } = await import("./process/processLauncherWorker.ts");
     runProcessLauncher();
+  } else if (process.argv[2] === "__wal-pin") {
+    // The service launcher's database pin; single executables cannot run it from Node flags.
+    const { runWalPinCommand } = await import("./walPin.ts");
+    runWalPinCommand(process.argv.slice(3));
   } else {
     const { runCliCommand } = await loadCliMain();
     await runCliCommand();

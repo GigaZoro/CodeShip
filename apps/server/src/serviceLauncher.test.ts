@@ -2189,6 +2189,99 @@ if (context.update?.status === "pending") {
     }),
   );
 
+  fakeRuntimeEach([
+    { refusal: "busy", detail: "unpinnable:busy" },
+    { refusal: "failed", detail: "file is not a database" },
+  ] as const)(
+    "fails the update with db-pin-$refusal instead of copying a WAL database it cannot pin",
+    ({ refusal, detail }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-walpin-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const trialMarker = path.join(root, "trial-started");
+        const backupListingPath = path.join(root, "backup-listing.json");
+        const logPath = path.join(root, "launcher.log");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        if (refusal === "busy") {
+          // A reader left on an older snapshot keeps every checkpoint from emptying the WAL.
+          const writer = new NodeSqlite.DatabaseSync(databasePath);
+          writer.exec(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+          );
+          const reader = new NodeSqlite.DatabaseSync(databasePath);
+          reader.exec("BEGIN");
+          reader.prepare("SELECT count(*) FROM t").get();
+          yield* Effect.addFinalizer(() => Effect.sync(() => reader.close()));
+          writer.exec("INSERT INTO t VALUES (2)");
+          writer.close();
+        } else {
+          // The header marks WAL mode, but its invalid page size makes the helper's SQLite throw.
+          const header = Buffer.alloc(4096);
+          header.write("SQLite format 3\0", 0, "latin1");
+          header.set([0, 3, 2, 2], 16);
+          yield* fs.writeFile(databasePath, header);
+        }
+        const logFd = NodeFS.openSync(logPath, "a");
+        yield* Effect.addFinalizer(() => Effect.sync(() => NodeFS.closeSync(logFd)));
+        const encoded = JSON.stringify({ root, databasePath, trialMarker, backupListingPath });
+        const childSource = `
+import { readdirSync, writeFileSync } from "node:fs";
+const paths = ${encoded};
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") {
+  writeFileSync(paths.trialMarker, "started");
+  writeFileSync(paths.backupListingPath, JSON.stringify(
+    readdirSync(paths.root + "/runtime/db-backup/" + context.update.id),
+  ));
+  process.exit(1);
+} else if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.databasePath });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+          );
+        }
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          }),
+        );
+
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          { walPinWaitMs: 200, output: logFd },
+        );
+        yield* Effect.promise(() =>
+          launcher.run().then(
+            () => Promise.reject(new Error("launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.deepInclude(state.update, { status: "failed", reason: `db-pin-${refusal}` });
+        assert.equal(state.activeVersion, "1.0.0");
+        assert.isFalse(yield* fs.exists(trialMarker));
+        assert.deepEqual(yield* fs.readDirectory(path.join(root, "runtime", "db-backup")), []);
+        const log = yield* fs.readFileString(logPath);
+        assert.include(log, `(db-pin-${refusal})`);
+        assert.include(log, detail);
+      }),
+  );
+
   fakeRuntimeEach(["wal", "delete"] as const)(
     "snapshots a %s-mode database once the server stops and restores its final state",
     (journalMode) =>

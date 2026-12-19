@@ -412,6 +412,15 @@ export default defineConfig({
         rules: { "t3code/no-raw-powershell-script-write": "error" },
       },
       {
+        // This code ships in the installed single executable, where process.execPath is `t3`.
+        files: ["apps/server/src/**", "packages/**/src/**"],
+        excludeFiles: [
+          "**/*.{test,spec,testkit}.{ts,tsx}",
+          "**/{test,tests,testkit,testing,testUtils,fixtures}/**",
+        ],
+        rules: { "t3code/no-node-flags-for-exec-path": "error" },
+      },
+      {
         // The rule skips provider code and tests itself; see its PROVIDER_CODE_PATH.
         files: ["apps/{server,web,mobile,desktop}/src/**", "packages/**/src/**"],
         rules: { "t3code/no-provider-driver-branching": "error" },
