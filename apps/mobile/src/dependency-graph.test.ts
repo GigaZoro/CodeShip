@@ -1,5 +1,6 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import { parseSync } from "vite-plus";
 import { describe, expect, it } from "vite-plus/test";
 
 /** Dynamic imports cannot create Metro initialization cycles: they resolve after both modules initialize. */
@@ -198,6 +199,106 @@ function findCycles(graph: PlatformGraph): ReadonlyArray<ReadonlyArray<string>> 
   return cycles;
 }
 
+interface ValueImport {
+  readonly specifier: string;
+  readonly name: string;
+}
+
+interface ModuleShape {
+  readonly valueImports: ReadonlyArray<ValueImport>;
+  readonly ownExports: ReadonlySet<string>;
+  readonly starExportSpecifiers: ReadonlyArray<string>;
+}
+
+const moduleShapes = new Map<string, ModuleShape>();
+
+function readModuleShape(file: string): ModuleShape {
+  const cached = moduleShapes.get(file);
+  if (cached) return cached;
+  const { module, errors } = parseSync(file, NodeFS.readFileSync(file, "utf8"));
+  if (errors.length > 0) {
+    throw new Error(`${file} does not parse: ${errors[0]!.message}`);
+  }
+  const valueImports: ValueImport[] = [];
+  const ownExports = new Set<string>();
+  const starExportSpecifiers: string[] = [];
+  for (const { moduleRequest, entries } of module.staticImports) {
+    for (const { importName, isType } of entries) {
+      if (isType || importName.kind === "NamespaceObject") continue;
+      valueImports.push({
+        specifier: moduleRequest.value,
+        name: importName.kind === "Default" ? "default" : importName.name!,
+      });
+    }
+  }
+  for (const { entries } of module.staticExports) {
+    for (const { moduleRequest, importName, exportName, isType } of entries) {
+      if (exportName.kind === "Default") ownExports.add("default");
+      if (exportName.kind === "Name") ownExports.add(exportName.name!);
+      if (moduleRequest === null) continue;
+      if (importName.kind === "AllButDefault") {
+        starExportSpecifiers.push(moduleRequest.value);
+      } else if (!isType && importName.kind === "Name") {
+        valueImports.push({ specifier: moduleRequest.value, name: importName.name! });
+      }
+    }
+  }
+  const shape = { valueImports, ownExports, starExportSpecifiers };
+  moduleShapes.set(file, shape);
+  return shape;
+}
+
+interface ExportedNames {
+  readonly names: ReadonlySet<string>;
+  /** Re-exports a package or a file outside `src`, whose names this test does not list. */
+  readonly open: boolean;
+}
+
+function exportedNames(
+  file: string,
+  platform: Platform,
+  visiting: Set<string> = new Set(),
+): ExportedNames {
+  const shape = readModuleShape(file);
+  const names = new Set(shape.ownExports);
+  let open = false;
+  visiting.add(file);
+  for (const specifier of shape.starExportSpecifiers) {
+    const target = resolveRelative(file, specifier, PLATFORM_EXTENSION_ORDER[platform]);
+    if (target === null) {
+      open = true;
+      continue;
+    }
+    if (visiting.has(target)) continue;
+    const reexported = exportedNames(target, platform, visiting);
+    open ||= reexported.open;
+    for (const name of reexported.names) {
+      if (name !== "default") names.add(name);
+    }
+  }
+  return { names, open };
+}
+
+/** Metro picks a platform file per import, so a name only the base file exports is `undefined` on that platform. */
+function findImportsMissingFromResolvedModule(graph: PlatformGraph) {
+  const missing: string[] = [];
+  let platformFileImports = 0;
+  for (const file of graph.files) {
+    for (const { specifier, name } of readModuleShape(file).valueImports) {
+      const target = resolveRelative(file, specifier, PLATFORM_EXTENSION_ORDER[graph.platform]);
+      if (target === null) continue;
+      if (/\.(android|ios|native)\.tsx?$/.test(target)) platformFileImports += 1;
+      const exported = exportedNames(target, graph.platform);
+      if (!exported.open && !exported.names.has(name)) {
+        missing.push(
+          `${NodePath.relative(SOURCE_ROOT, file)} imports ${name} from ${NodePath.relative(SOURCE_ROOT, target)}`,
+        );
+      }
+    }
+  }
+  return { missing: [...new Set(missing)].sort(), platformFileImports };
+}
+
 const graphs = PLATFORMS.map(buildPlatformGraph);
 
 describe("mobile dependency graph", () => {
@@ -205,5 +306,12 @@ describe("mobile dependency graph", () => {
     const graph = graphs.find((candidate) => candidate.platform === platform)!;
     expect(graph.files.length).toBeGreaterThan(500);
     expect(findCycles(graph)).toEqual([]);
+  });
+
+  it.each(PLATFORMS)("finds every value import in the module %s resolves", (platform) => {
+    const graph = graphs.find((candidate) => candidate.platform === platform)!;
+    const { missing, platformFileImports } = findImportsMissingFromResolvedModule(graph);
+    expect(platformFileImports).toBeGreaterThan(20);
+    expect(missing).toEqual([]);
   });
 });
