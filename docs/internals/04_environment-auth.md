@@ -44,7 +44,8 @@ model.
   credential not bound to the new key, since one with no thumbprint predates it; without that
   proof each address keeps its own, which may grant more. An address that would carry the
   credential over plain HTTP, outside the tailnet, drops its dead one instead, so it never reads
-  as a lost key while the paired address merely retries.
+  as a lost key while the paired address merely retries, and a refusal from the host on another
+  address outranks its missing sign-in.
 - **WebSocket tickets and per-RPC authorization.** Bearer and DPoP clients mint short-lived tickets
   over authenticated HTTP so long-lived tokens never appear in socket URLs. DPoP RPC tickets stay
   proof-key bound at upgrade. A successful handshake grants no extra authority: every RPC declares

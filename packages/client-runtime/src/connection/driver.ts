@@ -109,7 +109,12 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     );
     if (result._tag === "Failure") {
       if (result.failure._tag === "ConnectionTransientError") transient ??= result.failure;
-      else blocked ??= result.failure;
+      // Pairing again restores a refused sign-in, so a refusal outranks a route with no sign-in.
+      else if (
+        blocked === undefined ||
+        (isCredentialRefusal(result.failure) && !isCredentialRefusal(blocked))
+      )
+        blocked = result.failure;
       if (isProofKeyLost(result.failure)) keyLost ??= result.failure;
       if (isCredentialRefusal(result.failure))
         refusedRouteIds.push(connectionRouteId(route.target));

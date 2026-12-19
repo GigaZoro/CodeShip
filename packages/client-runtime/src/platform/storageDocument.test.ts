@@ -444,6 +444,35 @@ describe("ConnectionCatalogDocument", () => {
       expect(credentialOf(repaired, lan.target.connectionId)).toBeUndefined();
     });
 
+    it("keeps a plain HTTP address's live sign-in once another proves the key was lost", () => {
+      const boundToNewKey = new DpopConnectionCredential({
+        accessToken: "lan-token",
+        expiresAtEpochMs: 3_000,
+        proofKeyThumbprint: "new-key",
+      });
+      const live: Record<string, BearerConnectionCredential | DpopConnectionCredential> = {
+        [lan.target.connectionId]: boundToNewKey,
+        [loopback.target.connectionId]: BEARER_CREDENTIAL,
+      };
+
+      const repaired = registerConnectionInCatalog(
+        {
+          ...saved,
+          credentials: saved.credentials.map((value) => ({
+            ...value,
+            credential: live[value.connectionId] ?? value.credential,
+          })),
+        },
+        new BearerConnectionRegistration({ ...https, credential: newCredential }),
+        routes,
+      );
+
+      expect([
+        credentialOf(repaired, lan.target.connectionId),
+        credentialOf(repaired, loopback.target.connectionId),
+      ]).toEqual([boundToNewKey, BEARER_CREDENTIAL]);
+    });
+
     it("gives a sign-in paired over plain HTTP on the LAN to every paired address", () => {
       const repaired = registerConnectionInCatalog(
         saved,

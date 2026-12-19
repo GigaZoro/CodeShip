@@ -10,9 +10,10 @@ import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
-import { proofKeyLostError } from "./errors.ts";
+import { credentialMissingError, proofKeyLostError } from "./errors.ts";
 import {
   type ConnectionAttemptError,
+  ConnectionBlockedError,
   ConnectionTransientError,
   SshConnectionTarget,
   type PreparedConnection,
@@ -71,6 +72,23 @@ describe("connectOverRoutes", () => {
       });
 
       expect(failure).toBe(approval);
+    }),
+  );
+
+  it.effect("shows the host's refusal over an address with no sign-in of its own", () =>
+    Effect.gen(function* () {
+      const refused = new ConnectionBlockedError({
+        reason: "authentication",
+        detail: "The host revoked this sign-in.",
+        hop: "server",
+      });
+
+      const failure = yield* failEachRoute({
+        "ssh-first": credentialMissingError("ssh-first"),
+        "ssh-second": refused,
+      });
+
+      expect(failure).toBe(refused);
     }),
   );
 
