@@ -1,6 +1,6 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { parseSync, Visitor } from "vite-plus";
+import { type ESTree, parseSync, Visitor } from "vite-plus";
 import { describe, expect, it } from "vite-plus/test";
 
 /** Dynamic imports cannot create Metro initialization cycles: they resolve after both modules initialize. */
@@ -210,8 +210,123 @@ interface ModuleShape {
   readonly starExportSpecifiers: ReadonlyArray<string>;
 }
 
+function addBoundNames(
+  pattern: ESTree.BindingPattern | ESTree.ParamPattern | ESTree.BindingRestElement,
+  names: Set<string>,
+): void {
+  switch (pattern.type) {
+    case "Identifier":
+      names.add(pattern.name);
+      return;
+    case "ObjectPattern":
+      for (const property of pattern.properties) {
+        addBoundNames(property.type === "RestElement" ? property.argument : property.value, names);
+      }
+      return;
+    case "ArrayPattern":
+      for (const element of pattern.elements) {
+        if (element !== null) addBoundNames(element, names);
+      }
+      return;
+    case "AssignmentPattern":
+      addBoundNames(pattern.left, names);
+      return;
+    case "RestElement":
+      addBoundNames(pattern.argument, names);
+      return;
+    case "TSParameterProperty":
+      addBoundNames(pattern.parameter, names);
+      return;
+  }
+}
+
+interface ProgramFacts {
+  readonly memberUses: ReadonlyArray<{ readonly object: string; readonly name: string }>;
+  /** Names bound anywhere outside the imports: a namespace whose name is rebound is not checked. */
+  readonly boundNames: ReadonlySet<string>;
+  /** oxc's module record marks `export type { local }` of a value import as a value export. */
+  readonly typeOnlyExports: ReadonlySet<string>;
+}
+
+function readProgram(program: ESTree.Program): ProgramFacts {
+  const memberUses: Array<{ object: string; name: string }> = [];
+  const boundNames = new Set<string>();
+  const typeOnlyExports = new Set<string>();
+  let erasedDepth = 0;
+  const enterErased = () => {
+    erasedDepth += 1;
+  };
+  const exitErased = () => {
+    erasedDepth -= 1;
+  };
+  const enterAmbient = (node: { readonly declare?: boolean }) => {
+    if (node.declare) erasedDepth += 1;
+  };
+  const exitAmbient = (node: { readonly declare?: boolean }) => {
+    if (node.declare) erasedDepth -= 1;
+  };
+  const useMember = (object: ESTree.Expression, name: string) => {
+    let target = object;
+    while (
+      target.type === "TSNonNullExpression" ||
+      target.type === "TSAsExpression" ||
+      target.type === "TSSatisfiesExpression" ||
+      target.type === "TSTypeAssertion"
+    ) {
+      target = target.expression;
+    }
+    if (erasedDepth === 0 && target.type === "Identifier")
+      memberUses.push({ object: target.name, name });
+  };
+  const bindFunction = (node: ESTree.Function | ESTree.ArrowFunctionExpression) => {
+    if (node.id) boundNames.add(node.id.name);
+    for (const param of node.params) addBoundNames(param, boundNames);
+  };
+  new Visitor({
+    MemberExpression(node) {
+      if (!node.computed) useMember(node.object, node.property.name);
+    },
+    JSXMemberExpression(node) {
+      if (erasedDepth === 0 && node.object.type === "JSXIdentifier") {
+        memberUses.push({ object: node.object.name, name: node.property.name });
+      }
+    },
+    VariableDeclarator(node) {
+      addBoundNames(node.id, boundNames);
+    },
+    CatchClause(node) {
+      if (node.param !== null) addBoundNames(node.param, boundNames);
+    },
+    FunctionDeclaration: bindFunction,
+    FunctionExpression: bindFunction,
+    ArrowFunctionExpression: bindFunction,
+    ClassDeclaration(node) {
+      if (node.id) boundNames.add(node.id.name);
+      enterAmbient(node);
+    },
+    "ClassDeclaration:exit": exitAmbient,
+    ClassExpression(node) {
+      if (node.id) boundNames.add(node.id.name);
+    },
+    TSInterfaceDeclaration: enterErased,
+    "TSInterfaceDeclaration:exit": exitErased,
+    TSClassImplements: enterErased,
+    "TSClassImplements:exit": exitErased,
+    TSModuleDeclaration: enterAmbient,
+    "TSModuleDeclaration:exit": exitAmbient,
+    ExportNamedDeclaration(node) {
+      for (const { exported, exportKind } of node.specifiers) {
+        if (node.exportKind === "type" || exportKind === "type") {
+          typeOnlyExports.add(exported.type === "Literal" ? exported.value : exported.name);
+        }
+      }
+    },
+  }).visit(program);
+  return { memberUses, boundNames, typeOnlyExports };
+}
+
 function moduleShapeOf(file: string, source: string): ModuleShape {
-  const parsed = parseSync(file, source);
+  const parsed = parseSync(file, source, { preserveParens: false });
   if (parsed.errors.length > 0) {
     throw new Error(`${file} does not parse: ${parsed.errors[0]!.message}`);
   }
@@ -234,25 +349,14 @@ function moduleShapeOf(file: string, source: string): ModuleShape {
       });
     }
   }
-  if (namespaceSpecifiers.size > 0) {
-    const useMember = (namespace: string, name: string) => {
-      const specifier = namespaceSpecifiers.get(namespace);
-      if (specifier !== undefined) valueImports.push({ specifier, name });
-    };
-    new Visitor({
-      MemberExpression(node) {
-        if (!node.computed && node.object.type === "Identifier") {
-          useMember(node.object.name, node.property.name);
-        }
-      },
-      JSXMemberExpression(node) {
-        if (node.object.type === "JSXIdentifier") useMember(node.object.name, node.property.name);
-      },
-    }).visit(parsed.program);
+  const { memberUses, boundNames, typeOnlyExports } = readProgram(parsed.program);
+  for (const { object, name } of memberUses) {
+    const specifier = namespaceSpecifiers.get(object);
+    if (specifier !== undefined && !boundNames.has(object)) valueImports.push({ specifier, name });
   }
   for (const { entries } of parsed.module.staticExports) {
     for (const { moduleRequest, importName, exportName, isType } of entries) {
-      if (isType) continue;
+      if (isType || (exportName.name !== null && typeOnlyExports.has(exportName.name))) continue;
       if (exportName.kind === "Default") ownExports.add("default");
       if (exportName.kind === "Name") ownExports.add(exportName.name!);
       if (moduleRequest === null) continue;
@@ -408,5 +512,46 @@ describe("module shape", () => {
       { specifier: "./Dialog", name: "Content" },
       { specifier: "./Dialog", name: "Root" },
     ]);
+  });
+
+  it("leaves a namespace unchecked when the module binds its name again", () => {
+    const shape = moduleShapeOf(
+      "label.tsx",
+      'import * as Dialog from "./Dialog";\nDialog.alert("Hi");\nexport function label(Dialog: { title: string }) { return Dialog.title; }\nexport const Row = ({ Dialog }) => <Dialog.Item />;',
+    );
+
+    expect(shape.valueImports).toEqual([]);
+  });
+
+  it("reads namespace members through wrappers and skips erased type positions", () => {
+    const shape = moduleShapeOf(
+      "classes.ts",
+      'import * as Dialog from "./Dialog";\nexport interface R extends Dialog.Req {}\nexport class C extends Dialog.Base implements Dialog.Impl {}\ndeclare class D extends Dialog.Decl {}\ndeclare namespace N { const v: typeof Dialog.Ambient; }\n(Dialog).alert();\nDialog!.confirm();\n(Dialog as typeof Dialog).prompt();\n(<typeof Dialog>Dialog).dismiss();',
+    );
+
+    expect(shape.valueImports).toEqual([
+      { specifier: "./Dialog", name: "Base" },
+      { specifier: "./Dialog", name: "alert" },
+      { specifier: "./Dialog", name: "confirm" },
+      { specifier: "./Dialog", name: "prompt" },
+      { specifier: "./Dialog", name: "dismiss" },
+    ]);
+  });
+
+  it("leaves type-only local re-exports of value imports out of the runtime exports", () => {
+    const shape = moduleShapeOf(
+      "host.ts",
+      'import { NativeThemeHost } from "./x";\nimport { y, z } from "./y";\nexport type { NativeThemeHost as Host };\nexport { type y, z };',
+    );
+
+    expect(shape).toEqual({
+      valueImports: [
+        { specifier: "./x", name: "NativeThemeHost" },
+        { specifier: "./y", name: "y" },
+        { specifier: "./y", name: "z" },
+      ],
+      ownExports: new Set(["z"]),
+      starExportSpecifiers: [],
+    });
   });
 });
