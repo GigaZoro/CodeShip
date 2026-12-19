@@ -1654,7 +1654,10 @@ export const make = Effect.gen(function* () {
             }
           }
           const forced = !(yield* AllowCachedPrLookup);
-          const { headContext, lookup } = yield* resolveLookupHeadContext(cwd, details);
+          const { headContext, lookup, awaitsOwnName } = yield* resolveLookupHeadContext(
+            cwd,
+            details,
+          );
           // Every snapshot read so far predates the host's answer, so a push during the lookup
           // still shows as a moved head next time.
           const snapshot = yield* readRepositorySnapshot(cwd).pipe(
@@ -1662,14 +1665,16 @@ export const make = Effect.gen(function* () {
           );
           const trackingRef =
             details.upstreamRef === null ? null : `refs/remotes/${details.upstreamRef}`;
+          const ownNameRefs = snapshot.remoteNames.map((name) => `refs/remotes/${name}/${branch}`);
           const answer = (latest: PullRequestInfo | null, queriedRef: string | null) => {
-            // A push moves the saved upstream when the lookup asked about it. Otherwise the head
-            // was found by the branch's own name, which a push to any remote moves or publishes;
-            // a worktree branch's upstream, the default branch, moves without one.
+            // A push moves the saved upstream when the lookup asked about it; a fork's default
+            // branch is asked about only until the branch's own name is pushed. Otherwise the head
+            // was found by that name, which a push to any remote moves or publishes; a worktree
+            // branch's upstream, the default branch, moves without one.
             const watchedRefs =
               trackingRef !== null && queriedRef === trackingRef
-                ? [trackingRef]
-                : snapshot.remoteNames.map((name) => `refs/remotes/${name}/${branch}`);
+                ? [trackingRef, ...(awaitsOwnName ? ownNameRefs : [])]
+                : ownNameRefs;
             return {
               latest,
               headContext,
@@ -2446,7 +2451,8 @@ export const make = Effect.gen(function* () {
     return remoteUrl === null ? null : remoteName;
   });
 
-  // worktree add can set the branch's base as upstream; that is not its published PR head.
+  // worktree add, or a fork contributor's `checkout -b <branch> upstream/main`, sets the branch's
+  // base as upstream; that is not its published PR head while a remote has the branch's own name.
   const resolveLookupHeadContext = Effect.fn("resolveLookupHeadContext")(function* (
     cwd: string,
     details: {
@@ -2468,12 +2474,7 @@ export const make = Effect.gen(function* () {
         };
       }
     }
-    // A fork's default branch can be a PR head. When that fork is origin it is also where new
-    // branches start, so only a branch made for a pull request takes it as its head.
-    const tracksForkHead =
-      headContext.isCrossRepository &&
-      (headContext.remoteName !== "origin" || isPullRequestWorktreeLocalBranchName(details.branch));
-    if (headContext.headBranch === details.branch || tracksForkHead) {
+    if (headContext.headBranch === details.branch) {
       return { headContext, lookup: true };
     }
     const upstreamHeadIsBase =
@@ -2489,7 +2490,13 @@ export const make = Effect.gen(function* () {
       headContext.remoteName,
     ).pipe(Effect.orElseSucceed(() => null));
     if (remoteName === null) {
-      return { headContext, lookup: false };
+      // A fork's default branch can be a PR head. When that fork is origin it is also where new
+      // branches start, so only a branch made for a pull request takes it as its head.
+      const tracksForkHead =
+        headContext.isCrossRepository &&
+        (headContext.remoteName !== "origin" ||
+          isPullRequestWorktreeLocalBranchName(details.branch));
+      return { headContext, lookup: tracksForkHead, awaitsOwnName: true };
     }
     const ownNameContext = yield* resolveBranchHeadContext(cwd, {
       branch: details.branch,
