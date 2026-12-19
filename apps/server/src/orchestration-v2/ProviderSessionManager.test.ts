@@ -27,6 +27,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { makeSleepingHost } from "@t3tools/shared/testing/hostSleep";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -4895,6 +4896,67 @@ it.effect(
 
       assert.equal(closeCount, 1);
     }),
+);
+
+// regression: AB#7339 a close the machine slept through has not wedged, so neither its release nor
+// shutdown gives up on it at wake.
+it.effect("ProviderSessionManagerV2 counts only awake time toward a session close's deadline", () =>
+  Effect.gen(function* () {
+    const host = yield* makeSleepingHost;
+    const state = yield* Ref.make(emptyState);
+    const scopeCloseReached = yield* Deferred.make<void>();
+    const scopeCloseMayEnd = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-session-manager-close-host-sleep");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+      const release = yield* manager
+        .release({ providerSessionId, reason: "idle_timeout" })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(scopeCloseReached);
+
+      yield* TestClock.adjust("10 seconds");
+      yield* host.sleep("10 minutes");
+      yield* TestClock.adjust("15 seconds");
+      assert.isUndefined(release.pollUnsafe(), "the release counted the host's sleep");
+      // At 30 awake seconds the release stops waiting for the close, which goes on.
+      yield* TestClock.adjust("20 seconds");
+      yield* Fiber.join(release);
+      assert.equal((yield* Ref.get(state)).closeCount, 0);
+
+      const shutdown = yield* manager.shutdown.pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      yield* host.sleep("10 minutes");
+      yield* TestClock.adjust("15 seconds");
+      assert.isUndefined(shutdown.pollUnsafe(), "shutdown counted the host's sleep");
+      yield* Deferred.succeed(scopeCloseMayEnd, undefined);
+      yield* Fiber.join(shutdown);
+      assert.equal((yield* Ref.get(state)).closeCount, 1);
+    }).pipe(
+      // A failed assertion must not leave the held close waiting at teardown.
+      Effect.ensuring(Deferred.succeed(scopeCloseMayEnd, undefined)),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          hangSessionScopeClose: true,
+          scopeCloseReached,
+          scopeCloseMayEnd,
+        }),
+      ),
+      host.provide,
+    );
+  }),
 );
 
 it.effect(

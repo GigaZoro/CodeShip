@@ -25,6 +25,7 @@ import {
 import { type ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { timeoutAwakeOrElse } from "@t3tools/shared/AwakeTime";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
@@ -97,6 +98,15 @@ const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 const NO_NATIVE_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
 const RELEASE_SCOPE_CLOSE_TIMEOUT_MS = 30 * 1000;
+// Awake time only: a close the machine slept through has not wedged.
+const withinScopeCloseDeadline = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.asSome,
+    timeoutAwakeOrElse({
+      duration: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
+      orElse: () => Effect.succeedNone,
+    }),
+  );
 /** Past adapters' own 10 s stop fallbacks, so they settle first when the provider answers at all. */
 export const PROVIDER_INTERRUPT_TIMEOUT_MS = 15 * 1000;
 
@@ -2233,9 +2243,7 @@ export const layerWithOptions = (
           Effect.exit,
           Effect.forkDetach({ startImmediately: true }),
         );
-        const closeExit = yield* Fiber.join(closeFiber).pipe(
-          Effect.timeoutOption(RELEASE_SCOPE_CLOSE_TIMEOUT_MS),
-        );
+        const closeExit = yield* withinScopeCloseDeadline(Fiber.join(closeFiber));
         if (Option.isNone(closeExit)) {
           yield* Effect.logWarning("orchestration-v2.provider-session-scope-close-timeout", {
             ...annotations,
@@ -4306,8 +4314,9 @@ export const layerWithOptions = (
             ),
           { concurrency: "unbounded", discard: true },
         );
-        const awaitEarlierLateCloses = Fiber.awaitAll(earlierLateCloses).pipe(
-          Effect.timeoutOption(RELEASE_SCOPE_CLOSE_TIMEOUT_MS),
+        const awaitEarlierLateCloses = withinScopeCloseDeadline(
+          Fiber.awaitAll(earlierLateCloses),
+        ).pipe(
           Effect.flatMap((done) =>
             Option.isNone(done)
               ? Effect.logWarning("orchestration-v2.provider-session-late-scope-closes-timeout", {
