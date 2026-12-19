@@ -602,6 +602,20 @@ const seedSnapshot = (stateDir: string, contents: string) =>
     return file;
   });
 
+/** Leaves the temporary of a save whose writer died over a day ago, as a crash mid-save does. */
+const leaveAbandonedSave = (stateDir: string) =>
+  Effect.promise(async () => {
+    const temporary = NodePath.join(
+      storeDirOf(stateDir),
+      "00000000-0000-4000-8000-00000000dead-1.json.tmp",
+    );
+    const pastADay = CURSOR_NOW / 1000 - 25 * 60 * 60;
+    await NodeFSP.mkdir(NodePath.dirname(temporary), { recursive: true });
+    await NodeFSP.writeFile(temporary, "{");
+    await NodeFSP.utimes(temporary, pastADay, pastADay);
+    return temporary;
+  });
+
 /** Collects log lines; `of` returns the fields logged with one message at one level. */
 const captureLogs = () => {
   const lines: { readonly level: string; readonly message: unknown }[] = [];
@@ -5721,22 +5735,30 @@ describe("UsageService", () => {
       yield* Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const { stateDir } = yield* ServerConfig.ServerConfig;
+        /** A service whose snapshot publishes wait for `release`, reporting the first to `publishing`. */
+        const pausingPublishes = Effect.fnUntraced(function* (
+          publishing: Deferred.Deferred<string>,
+          release: Deferred.Deferred<void>,
+        ) {
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              rename: (from, to) =>
+                isSnapshotPublish(stateDir, from, to)
+                  ? Deferred.succeed(publishing, from).pipe(
+                      Effect.andThen(Deferred.await(release)),
+                      Effect.andThen(fs.rename(from, to)),
+                    )
+                  : fs.rename(from, to),
+            }),
+          );
+          // After the service's own finalizer, so it runs first: its final save waits for it.
+          yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+          return service;
+        });
         const publishing = yield* Deferred.make<string>();
         const release = yield* Deferred.make<void>();
-        const writer = yield* UsageService.make.pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            rename: (from, to) =>
-              isSnapshotPublish(stateDir, from, to)
-                ? Deferred.succeed(publishing, from).pipe(
-                    Effect.andThen(Deferred.await(release)),
-                    Effect.andThen(fs.rename(from, to)),
-                  )
-                : fs.rename(from, to),
-          }),
-        );
-        // After the writer's own finalizer, so it runs first: the writer's final save waits for it.
-        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+        const writer = yield* pausingPublishes(publishing, release);
         yield* writer.readSummary(WINDOW);
         const live = yield* Deferred.await(publishing);
         const deadWriter = "00000000-0000-4000-8000-00000000dead";
@@ -5764,19 +5786,88 @@ describe("UsageService", () => {
           await NodeFSP.utimes(live, underADay, underADay);
         });
 
-        const peer = yield* UsageService.make;
+        const peerPublishing = yield* Deferred.make<string>();
+        const peerRelease = yield* Deferred.make<void>();
+        const peer = yield* pausingPublishes(peerPublishing, peerRelease);
+        const exist = (files: readonly string[]) =>
+          Effect.forEach(files, (file) => fs.exists(file));
         assert.strictEqual(totalOutputTokens(yield* peer.readSummary(WINDOW)), 5);
+        yield* Deferred.await(peerPublishing);
+        // Neither the load nor the save itself removes anything before the save is published.
+        assert.deepStrictEqual(yield* exist([dead, ...deadFolders]), [true, true, true]);
+        yield* Deferred.succeed(peerRelease, undefined);
         yield* peer.awaitPersisted;
-        assert.deepStrictEqual(
-          yield* Effect.forEach([dead, ...deadFolders, live], (file) => fs.exists(file)),
-          [false, false, false, true],
-        );
+        assert.deepStrictEqual(yield* exist([dead, ...deadFolders, live]), [
+          false,
+          false,
+          false,
+          true,
+        ]);
 
         yield* Deferred.succeed(release, undefined);
         yield* writer.awaitPersisted;
         assert.isTrue(yield* fs.exists(live.slice(0, -".tmp".length)));
       }).pipe(
         Effect.provide(layerService({ prefix: "usage-cache-abandoned-saves", home, settings })),
+      );
+    }),
+  );
+  it.effect("leaves unfinished saves to a later persist when it saves at shutdown", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(CURSOR_NOW);
+      const { transcript, settings, home } = yield* setup;
+      yield* writeTranscriptAtCursorNow(transcript, 5);
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const dead = yield* leaveAbandonedSave(stateDir);
+        yield* Effect.scoped(UsageService.make);
+        assert.isTrue(yield* fs.exists(dead));
+      }).pipe(
+        Effect.provide(
+          layerService({ prefix: "usage-cache-shutdown-keeps-saves", home, settings }),
+        ),
+      );
+    }),
+  );
+  it.effect("warns once about an unfinished save it cannot remove", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(CURSOR_NOW);
+      const { transcript, settings, home } = yield* setup;
+      yield* writeTranscriptAtCursorNow(transcript, 5);
+      const logs = captureLogs();
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const dead = yield* leaveAbandonedSave(stateDir);
+        let removals = 0;
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            remove: (file, options) =>
+              file === dead
+                ? Effect.sync(() => (removals += 1)).pipe(
+                    Effect.andThen(Effect.fail(PERMISSION_DENIED("remove"))),
+                  )
+                : fs.remove(file, options),
+          }),
+        );
+        for (const _ of [1, 2]) {
+          yield* service.readSummary(WINDOW);
+          yield* service.awaitPersisted;
+          yield* TestClock.adjust("1 minute");
+        }
+        assert.strictEqual(removals, 2);
+        const warnings = logs.of("Warn", "Could not remove an unfinished transcript usage save");
+        assert.lengthOf(warnings, 1);
+        assert.propertyVal(warnings[0], "path", dead);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerService({ prefix: "usage-cache-unremovable-save", home, settings }),
+            logs.layer,
+          ),
+        ),
       );
     }),
   );

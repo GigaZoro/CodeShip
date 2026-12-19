@@ -1305,6 +1305,9 @@ export const make = Effect.gen(function* () {
     return true;
   });
 
+  // The save temporaries the latest sync listed. Only a persist removes them, after its save, so
+  // they never spend the time shutdown gives the final save.
+  let unfinishedSaves = new Map<string, FileSystem.File.Type | undefined>();
   const unremovableSaves = new Set<string>();
   /** Removes a save's temporary its writer left behind; a peer may publish or remove it first. */
   const removeAbandonedSave = Effect.fnUntraced(
@@ -1331,6 +1334,12 @@ export const make = Effect.gen(function* () {
         });
       }),
   );
+  const removeUnfinishedSaves = Effect.gen(function* () {
+    const abandonedBefore = (yield* Clock.currentTimeMillis) - ABANDONED_SAVE_MS;
+    for (const [file, kind] of unfinishedSaves) {
+      yield* removeAbandonedSave(file, abandonedBefore, kind);
+    }
+  });
 
   /**
    * Lists the store, claims older single-file caches into it and merges every name not merged
@@ -1339,11 +1348,10 @@ export const make = Effect.gen(function* () {
    */
   const syncScanCache = Effect.fn("UsageService.syncScanCache")(function* (write: boolean) {
     const retryDue = (yield* monotonicMillis) >= retryCacheAt;
-    const listedAtMs = yield* Clock.currentTimeMillis;
-    const abandonedBefore = listedAtMs - ABANDONED_SAVE_MS;
     const recoveredLists: string[] = [];
     const present = new Set<string>();
     const listedStores = new Set<string>();
+    const unfinished = new Map<string, FileSystem.File.Type | undefined>();
     let mergedAllComplete = true;
 
     const list = Effect.fnUntraced(function* (dir: string) {
@@ -1372,9 +1380,7 @@ export const make = Effect.gen(function* () {
         listedStores.add(dir);
         for (const name of names) {
           const file = path.join(dir, name);
-          if (write && isScanCacheTemporaryName(name)) {
-            yield* removeAbandonedSave(file, abandonedBefore);
-          }
+          if (isScanCacheTemporaryName(name)) unfinished.set(file, undefined);
           if (!isScanCacheInput(name)) continue;
           present.add(file);
           (isClaimedLegacyScanCacheName(name) ? claims : inputs).push(file);
@@ -1383,14 +1389,15 @@ export const make = Effect.gen(function* () {
       return [...inputs, ...claims];
     });
 
+    const listedAtMs = yield* Clock.currentTimeMillis;
     let pending = yield* listStores;
     let missing = false;
     const stateNames = yield* list(config.stateDir);
     if (stateNames !== undefined) {
-      for (const name of write ? stateNames : []) {
+      for (const name of stateNames) {
         const suffix = name.lastIndexOf(".");
         if (suffix < 0 || !isLegacyScanCacheFileName(name.slice(0, suffix))) continue;
-        yield* removeAbandonedSave(path.join(config.stateDir, name), abandonedBefore, "Directory");
+        unfinished.set(path.join(config.stateDir, name), "Directory");
       }
       for (const gap of savedUsageGaps.values()) {
         if (gap.kind === "claim" && !stateNames.includes(path.basename(gap.path))) {
@@ -1501,6 +1508,7 @@ export const make = Effect.gen(function* () {
     const needsWrite =
       write && (generation !== savedGeneration || fullSaveDue(0, retiringListedAtMs, retentionMs));
     const saved = needsWrite ? yield* writeSnapshot(retiringListedAtMs, retentionMs) : true;
+    unfinishedSaves = unfinished;
 
     for (const dir of recoveredLists) {
       if (mergedAllComplete && !savedUsageGaps.has(gapKey("list", dir))) {
@@ -1576,7 +1584,7 @@ export const make = Effect.gen(function* () {
     persistWaiting = true;
     const persist = Effect.suspend(() => {
       persistWaiting = false;
-      return syncScanCache(true);
+      return syncScanCache(true).pipe(Effect.tap(() => removeUnfinishedSaves));
     });
     return forkSync(persist).pipe(Effect.asVoid);
   });
