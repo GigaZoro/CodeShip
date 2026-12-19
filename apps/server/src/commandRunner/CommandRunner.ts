@@ -138,6 +138,7 @@ const STATUS_FILE = "exit-status";
 const PID_FILE = "pid";
 // The wrapper older servers started on Windows, which a row without a job names.
 const LEGACY_WRAPPER_FILE = "run.ps1";
+const WINDOWS_SCRIPT = "command.ps1";
 const LAUNCH_PENDING = "launch-pending";
 const LAUNCH_STARTED = "launch-started";
 const LAUNCH_CANCELLED = "launch-cancelled";
@@ -739,6 +740,9 @@ const make = Effect.gen(function* () {
 
   const commandsDir = path.join(logsDir, "commands");
   const jobFor = (directory: string) => windowsJobName(path.basename(directory));
+  // Only the host launched for this folder has these arguments in its command line.
+  const hostArguments = (directory: string) =>
+    ["command", jobFor(directory), directory].map(windowsPathArgument).join(" ");
   const jobUnitPrefix = "windows-job:";
   // A systemd scope or Windows job outlives its command while any descendant runs, so an exited
   // command still stops it; otherwise a daemon it left behind keeps the scope for days.
@@ -1311,16 +1315,21 @@ const make = Effect.gen(function* () {
     if (forbidsSignals(verdict)) return !hasScope;
     if (isUnproven(verdict)) return true;
     if (windows && row.unit?.startsWith(jobUnitPrefix)) {
-      if (row.pid === null) return false;
-      // The host checks the job's recorded child against this identity before it stops anything.
-      const createdAt = row.windows_created_at ?? (yield* windowsStopIdentity(row));
-      if (typeof createdAt === "boolean") return createdAt;
+      const job = row.unit.slice(jobUnitPrefix.length);
+      // Without a pid the host stops the job only once a member is the host launched for this folder.
+      let args = ["stop-launch", job, hostArguments(row.directory)];
+      if (row.pid !== null) {
+        // The host checks the job's recorded child against this identity before it stops anything.
+        const createdAt = row.windows_created_at ?? (yield* windowsStopIdentity(row));
+        if (typeof createdAt === "boolean") return createdAt;
+        args = ["stop", job, String(row.pid), createdAt];
+      }
       const host = yield* windowsJobHost;
       const stopped = yield* stopSlots
         .withPermits(1)(
           processRunner.run({
             command: host,
-            args: ["stop", row.unit.slice(jobUnitPrefix.length), String(row.pid), createdAt],
+            args,
             timeout: Duration.seconds(30),
             maxOutputBytes: 16_384,
           }),
@@ -1911,13 +1920,24 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Whether a launch may have left a process: one still launching, or one its record or pid file
-   * names. A closed gate keeps that process from running the command, not from running: a wrapper
-   * or Windows job host whose startup stalls stays alive until cleanup stops it.
+   * Whether a launch may have left a process: one still launching, one its record or pid file
+   * names, or a Windows job host its launcher may have created. A closed gate keeps that process
+   * from running the command, not from running: a wrapper or Windows job host whose startup stalls
+   * stays alive until cleanup stops it.
    */
   const launcherMayRun = Effect.fn("CommandRunner.launcherMayRun")(function* (row: CommandRunRow) {
-    // A Windows record names its job before it launches; a POSIX one names its scope as it starts.
+    // A POSIX record names its scope as it starts.
     if (launching.has(row.task_id) || row.pid !== null || (!windows && row.unit !== null))
+      return true;
+    // A Windows record names its job before it launches; its host can publish after this read,
+    // once the launcher wrote the script it creates the host with.
+    if (
+      windows &&
+      row.unit?.startsWith(jobUnitPrefix) &&
+      (yield* fs
+        .exists(path.join(row.directory, WINDOWS_SCRIPT))
+        .pipe(Effect.orElseSucceed(() => true)))
+    )
       return true;
     const named = yield* readWrapperFile(path.join(row.directory, PID_FILE)).pipe(Effect.result);
     if (named._tag === "Success") return publishedPid(named.success) !== undefined;
@@ -2574,7 +2594,7 @@ const make = Effect.gen(function* () {
     // PowerShell. An ended host's PID can pass on before the launcher opens it, so the launcher
     // trusts it only while it holds the process and its command line names this job.
     const host = yield* windowsJobHost;
-    const scriptPath = path.join(directory, "command.ps1");
+    const scriptPath = path.join(directory, WINDOWS_SCRIPT);
     const bashScriptPath = path.join(directory, "command.sh");
     if (shell === "bash") yield* fs.writeFileString(bashScriptPath, command);
     yield* writePowerShellScript(
@@ -2599,9 +2619,7 @@ const make = Effect.gen(function* () {
       ].join("\r\n"),
     );
     yield* fs.writeFileString(logPath, "");
-    const hostCommand = [host, "command", jobFor(directory), directory, cwd]
-      .map(windowsPathArgument)
-      .join(" ");
+    const hostCommand = `${windowsPathArgument(host)} ${hostArguments(directory)} ${windowsPathArgument(cwd)}`;
     const created = yield* processRunner.run({
       command: "powershell.exe",
       args: [

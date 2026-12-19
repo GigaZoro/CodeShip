@@ -4117,7 +4117,7 @@ const windowsFixture = Effect.gen(function* () {
   }>();
   const processes = new Map<
     number,
-    { identity: number; ticks?: number; alive: boolean; directory: string }
+    { identity: number; ticks?: number; alive: boolean; directory: string; commandLine?: string }
   >();
   const jobs = new Map<string, { pid: number; identity: number; ticks?: number }>();
   const groups = new Set<number>();
@@ -4135,6 +4135,8 @@ const windowsFixture = Effect.gen(function* () {
     groups,
     groupSignals,
     stopRequests: [] as Array<ReadonlyArray<string>>,
+    /** The arguments of each stop of a launch whose host published no pid. */
+    launchStops: [] as Array<ReadonlyArray<string>>,
     /** The pid and FILETIME pairs each stop of a command without a job started from. */
     treeStops: [] as Array<ReadonlyArray<string>>,
     /** What the host prints after it stops the processes a stop without a job starts from. */
@@ -4154,11 +4156,11 @@ const windowsFixture = Effect.gen(function* () {
       if (!groups.has(pid)) throw Object.assign(new Error("gone"), { code: "ESRCH" });
       if (signal !== 0) groups.delete(pid);
     },
-    launch: (_input: ProcessRunner.ProcessRunInput, directory: string) =>
+    launch: (input: ProcessRunner.ProcessRunInput, directory: string) =>
       Effect.gen(function* () {
         const pid = nextPid++;
         const identity = DateTime.toEpochMillis(yield* DateTime.now);
-        processes.set(pid, { identity, alive: true, directory });
+        processes.set(pid, { identity, alive: true, directory, commandLine: input.args.join(" ") });
         groups.add(pid);
         jobs.set(NodePath.basename(directory), { pid, identity });
         NodeFS.writeFileSync(
@@ -4259,6 +4261,18 @@ const windowsFixture = Effect.gen(function* () {
             }
             if (original) entry.alive = false;
             yield* Queue.offer(stopped, member);
+            return processOutput();
+          }
+          if (input.command === "job-host.exe" && input.args[0] === "stop-launch") {
+            fixture.launchStops.push(input.args);
+            const member = jobs.get(input.args[1]!.split(".").at(-1)!);
+            const entry = member === undefined ? undefined : processes.get(member.pid);
+            // The host stops the job only when a member's command line holds the text it was given.
+            if (entry?.alive && entry.commandLine?.includes(input.args[2]!)) {
+              fixture.kills++;
+              entry.alive = false;
+              yield* Queue.offer(stopped, member!);
+            }
             return processOutput();
           }
           if (script.includes("Win32_Process -MethodName Create")) {
@@ -4684,6 +4698,54 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
       assert.equal(fixture.state.kills, 1);
       assert.isFalse(fixture.processes.get(2147483000)!.alive);
     }),
+  );
+
+  it.effect.each(["running", "cancelled"] as const)(
+    "stops the job of a %s command whose host published after restart recovery read its record",
+    (state) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(`restart-late-publish-${state}`);
+        const fixture = yield* windowsFixture;
+        fixture.state.stalledHost = true;
+        const first = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: "echo late publish" })),
+        ).pipe(Effect.provide(fixture.layer));
+        const directory = NodePath.dirname(first.logPath);
+        const pidPath = NodePath.join(directory, "pid");
+        const host = fixture.jobs.get(NodePath.basename(directory))!;
+        // The server stopped before the host it created published its job and pid.
+        yield* forgetPid(first.taskId);
+        NodeFS.unlinkSync(pidPath);
+        fixture.jobs.clear();
+        if (state === "cancelled") {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          yield* orchestrator.dispatch(cancellationOf(chat.threadId, first.taskId));
+        }
+        const delivered = yield* Deferred.make<void>();
+        let published = false;
+        yield* withServer(() => Deferred.await(delivered)).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (...args) => {
+            const [query, params] = args[0].compile();
+            // The host publishes as recovery, having read the record, reports the command.
+            if (
+              !published &&
+              query.includes("UPDATE command_runs") &&
+              params.at(-1) === first.taskId &&
+              params[12] != null
+            ) {
+              published = true;
+              fixture.jobs.set(NodePath.basename(directory), host);
+              NodeFS.writeFileSync(pidPath, `${host.pid} ft:${windowsTicks(host.identity)}`);
+            }
+            return observeDelivery(first.taskId, delivered)(...args);
+          }),
+          Effect.provide(fixture.layer),
+        );
+        assert.isTrue(NodeFS.existsSync(NodePath.join(directory, "launch-cancelled")));
+        assert.isTrue(published);
+        assert.equal(fixture.state.kills, 1);
+        assert.isFalse(fixture.processes.get(host.pid)!.alive);
+      }),
   );
 
   it.effect(

@@ -424,6 +424,33 @@ class Fixture {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live("stops a launch's job only when a member's command line names that launch's folder", () =>
+    Effect.gen(function* () {
+      const { host, home, path, name, spawner, invoke, commandFolder, assertJobGone } =
+        yield* fixture;
+      const member = yield* processPipe;
+      const source = `const s=require('node:net').connect(${JSON.stringify(member.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit());`;
+      const folder = yield* commandFolder("command");
+      const running = yield* spawner.spawn(
+        ChildProcess.make(host, ["command", name, folder, home, process.execPath, "-e", source]),
+      );
+      yield* member.started;
+      assert.include(
+        yield* invoke(["stop-launch", name, path.join(home, "another-command")]),
+        "not ours",
+      );
+      assert.isTrue(yield* running.isRunning);
+      assert.equal(
+        yield* invoke(["stop-launch", windowsJobName(NodeCrypto.randomUUID()), folder]),
+        "Job already gone.\r\n",
+      );
+      yield* invoke(["stop-launch", name, folder]);
+      yield* member.ended;
+      yield* running.exitCode;
+      yield* assertJobGone();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("tells whether a live process's command line names a text", () =>
     Effect.gen(function* () {
       const { spawner, invoke } = yield* fixture;

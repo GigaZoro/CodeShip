@@ -121,6 +121,23 @@ public static class CodeShipJobHost {
   try { Check(QueryInformationJobObject(job,1,p,48,IntPtr.Zero)); return unchecked((uint)Marshal.ReadInt32(p,40)); }
   finally { Marshal.FreeHGlobal(p); }
  }
+ // JOBOBJECT_BASIC_PROCESS_ID_LIST: two counts, then a pointer-sized pid each from offset 8.
+ static List<int> Members(IntPtr job) {
+  for(int room=64;;) {
+   int size=checked(8+room*IntPtr.Size);
+   IntPtr p=Marshal.AllocHGlobal(size);
+   try {
+    Marshal.WriteInt64(p,0,0);
+    bool ok=QueryInformationJobObject(job,3,p,(uint)size,IntPtr.Zero);
+    if(!ok && Marshal.GetLastWin32Error()!=234) throw new Win32Exception();
+    int assigned=Marshal.ReadInt32(p), listed=Marshal.ReadInt32(p,4);
+    if(!ok || listed<assigned) { room=checked(Math.Max(room*2,assigned+16)); continue; }
+    var pids=new List<int>();
+    for(int i=0;i<listed;i++) pids.Add((int)Marshal.ReadIntPtr(p,8+i*IntPtr.Size).ToInt64());
+    return pids;
+   } finally { Marshal.FreeHGlobal(p); }
+  }
+ }
  static void Limits(IntPtr job, bool closed) {
   int size=IntPtr.Size==8?144:112;
   IntPtr p=Marshal.AllocHGlobal(size);
@@ -412,6 +429,24 @@ public static class CodeShipJobHost {
     // The open handle keeps the pid from passing on, so both answers are about one process.
     try { Console.WriteLine(args.Length<3 ? Created(process).ToString() : Created(process)+(CommandLine(process).IndexOf(args[2],StringComparison.Ordinal)>=0 ? " named" : " other")); }
     finally { CloseHandle(process); }
+    return 0;
+   }
+   // A launch whose gate closed before its host published a pid: its job's name alone never
+   // authorizes a stop, a member whose command line is the host started for that command's folder does.
+   if(args[0]=="stop-launch") {
+    if(args.Length!=3) throw new ArgumentException("stop-launch takes a job name and the text its host's command line holds.");
+    job=OpenJobObject(14,false,args[1]);
+    if(job==IntPtr.Zero) { if(Marshal.GetLastWin32Error()==2) { Console.WriteLine("Job already gone."); return 0; } throw new Win32Exception(); }
+    foreach(int pid in Members(job)) {
+     IntPtr member=OpenProcess(0x1000,false,pid);
+     if(member==IntPtr.Zero) { if(Marshal.GetLastWin32Error()==87) continue; throw new Win32Exception(); }
+     try {
+      bool inside;
+      Check(IsProcessInJob(member,job,out inside));
+      if(inside && CommandLine(member).IndexOf(args[2],StringComparison.Ordinal)>=0) { Stop(job); return 0; }
+     } finally { CloseHandle(member); }
+    }
+    Console.WriteLine("Job not ours: no member is this command's host.");
     return 0;
    }
    if(args[0]=="stop" || args[0]=="count") {
