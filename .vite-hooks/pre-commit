@@ -16,7 +16,9 @@ if [ ! -e node_modules/.bin/vp ]; then
   exit 0
 fi
 PATH="$PWD/node_modules/.bin:$PATH"
-vp staged || exit 1
+# Every worktree shares refs/stash, so lint-staged's backup stash would fail a commit or drop another
+# worktree's entry when two commit at once. Partly staged files keep their unstaged part without it.
+vp staged --no-stash || exit 1
 # The text the agent-context budget measures, the values it records and the test itself; catch growth and
 # repeated text here, not at push.
 budget_inputs='^(AGENTS\.md$|packages/contracts/src/.*Mcp.*\.ts|apps/server/src/mcp/|(packages/provider-core/src/server|apps/server/src/provider)/[A-Za-z]*Instructions\.ts$|apps/server/src/provider/(agentContextBudget\.json|mcpToolCatalogRevisions\.json|mcpToolInputContracts\.json|AgentContextBudget\.test\.ts)$)'
