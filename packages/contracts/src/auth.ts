@@ -235,6 +235,11 @@ export const AuthTokenExchangeRequest = Schema.Struct({
   /** An access token renews its own session, with a DPoP proof from the key it is bound to. */
   subject_token_type: Schema.Literals([AuthEnvironmentBootstrapTokenType, AuthAccessTokenType]),
   requested_token_type: Schema.Literal(AuthAccessTokenType),
+  /**
+   * Moves an access token's session to the `DPoP` header's key: a DPoP proof from the key the
+   * token is bound to, whose `ath` hashes the header's proof so it consents to that key only.
+   */
+  subject_token_dpop_proof: Schema.optionalKey(TrimmedNonEmptyString),
   scope: Schema.optionalKey(TrimmedNonEmptyString),
   client_label: Schema.optionalKey(TrimmedNonEmptyString),
   client_device_type: Schema.optionalKey(AuthClientMetadataDeviceType),

@@ -758,6 +758,215 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       );
     });
 
+    describe("a renewable session moved to a new proof key", () => {
+      const current = makeDpopKey();
+      const next = makeDpopKey();
+      const stranger = makeDpopKey();
+      const layerRemote = layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" });
+      const pairWithCurrentKey = Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const pairing = yield* serverAuth.issuePairingCredential({
+          scopes: ["orchestration:read"],
+        });
+        const paired = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          pairing.credential,
+          undefined,
+          requestMetadata,
+          { proofKeyThumbprint: current.thumbprint },
+        );
+        return { token: paired.access_token, session: yield* sessions.verify(paired.access_token) };
+      });
+      const move = (token: string, to = next.thumbprint, from = current.thumbprint) =>
+        EnvironmentAuth.EnvironmentAuth.pipe(
+          Effect.flatMap((serverAuth) => serverAuth.renewAccessToken(token, to, Effect.void, from)),
+        );
+      const refusal = (token: string, to: string, from?: string) =>
+        EnvironmentAuth.EnvironmentAuth.pipe(
+          Effect.flatMap((serverAuth) =>
+            serverAuth.renewAccessToken(
+              token,
+              to,
+              Effect.die("Invalid credentials cannot consume a proof."),
+              from,
+            ),
+          ),
+          Effect.flip,
+        );
+
+      it.effect("binds a successor with the same subject, scopes and client to the new key", () =>
+        Effect.gen(function* () {
+          const sessions = yield* SessionStore.SessionStore;
+          const paired = yield* pairWithCurrentKey;
+
+          const moved = yield* sessions.verify((yield* move(paired.token)).access_token);
+
+          expect(moved.sessionId).not.toBe(paired.session.sessionId);
+          expect(moved).toMatchObject({
+            subject: paired.session.subject,
+            scopes: paired.session.scopes,
+            client: paired.session.client,
+            method: "dpop-access-token",
+            proofKeyThumbprint: next.thumbprint,
+          });
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("stops the old token renewing, while the new one renews with the new key", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const paired = yield* pairWithCurrentKey;
+          const moved = yield* move(paired.token);
+
+          const oldRenewal = yield* refusal(paired.token, current.thumbprint);
+          const renewed = yield* serverAuth.renewAccessToken(
+            moved.access_token,
+            next.thumbprint,
+            Effect.void,
+          );
+
+          expect(oldRenewal).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+          expect(oldRenewal).not.toHaveProperty("dpopFailureReason");
+          expect(renewed.scope).toBe("orchestration:read");
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("answers a repeated move with the same session, and refuses another key", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const paired = yield* pairWithCurrentKey;
+          const first = yield* sessions.verify((yield* move(paired.token)).access_token);
+
+          const repeated = yield* sessions.verify((yield* move(paired.token)).access_token);
+          const elsewhere = yield* refusal(paired.token, stranger.thumbprint, current.thumbprint);
+
+          expect(repeated.sessionId).toBe(first.sessionId);
+          expect(elsewhere).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+          expect((yield* serverAuth.listSessions()).map((session) => session.sessionId)).toEqual([
+            first.sessionId,
+          ]);
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("gives a session that two new keys race for to one of them", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const paired = yield* pairWithCurrentKey;
+
+          const results = yield* Effect.forEach(
+            [next, stranger],
+            ({ thumbprint }) => move(paired.token, thumbprint).pipe(Effect.result),
+            { concurrency: "unbounded" },
+          );
+
+          expect(results.map((result) => result._tag).toSorted()).toEqual(["Failure", "Success"]);
+          expect(yield* serverAuth.listSessions()).toHaveLength(1);
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("refuses a move without a proof from the current key as key_mismatch", () =>
+        Effect.gen(function* () {
+          const sessions = yield* SessionStore.SessionStore;
+          const paired = yield* pairWithCurrentKey;
+
+          const newKeyOnly = yield* refusal(paired.token, next.thumbprint);
+          const wrongCurrentKey = yield* refusal(
+            paired.token,
+            next.thumbprint,
+            stranger.thumbprint,
+          );
+
+          for (const refused of [newKeyOnly, wrongCurrentKey]) {
+            expect(refused).toMatchObject({
+              _tag: "ServerAuthInvalidCredentialError",
+              dpopFailureReason: "key_mismatch",
+            });
+          }
+          expect((yield* sessions.verify(paired.token)).proofKeyThumbprint).toBe(
+            current.thumbprint,
+          );
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("keeps the session on its current key when a proof is refused", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const paired = yield* pairWithCurrentKey;
+          const replay = new EnvironmentAuth.ServerAuthInvalidCredentialError({
+            dpopFailureReason: "replay",
+          });
+
+          const refused = yield* serverAuth
+            .renewAccessToken(
+              paired.token,
+              next.thumbprint,
+              Effect.fail(replay),
+              current.thumbprint,
+            )
+            .pipe(Effect.flip);
+
+          expect(refused).toBe(replay);
+          expect((yield* serverAuth.listSessions()).map((session) => session.sessionId)).toEqual([
+            paired.session.sessionId,
+          ]);
+          expect((yield* sessions.verify(paired.token)).proofKeyThumbprint).toBe(
+            current.thumbprint,
+          );
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("refuses a move for a token bound to no key, and keeps that session", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const pairing = yield* serverAuth.issuePairingCredential({
+            scopes: ["orchestration:read"],
+          });
+          const bearer = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            pairing.credential,
+            undefined,
+            requestMetadata,
+          );
+
+          const refused = yield* refusal(bearer.access_token, next.thumbprint, current.thumbprint);
+
+          expect(refused).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+          expect((yield* sessions.verify(bearer.access_token)).method).toBe("bearer-access-token");
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("refuses to move a T3 Connect session, whose approval names its own key", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const connect = yield* serverAuth.issueConnectCredential({
+            proofKeyThumbprint: current.thumbprint,
+            requireApproval: false,
+          });
+          const connected = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            connect.credential,
+            undefined,
+            requestMetadata,
+            { proofKeyThumbprint: current.thumbprint },
+          );
+
+          const refused = yield* refusal(
+            connected.access_token,
+            next.thumbprint,
+            current.thumbprint,
+          );
+
+          expect(refused).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+          expect(refused).not.toHaveProperty("dpopFailureReason");
+          expect((yield* sessions.verify(connected.access_token)).proofKeyThumbprint).toBe(
+            current.thumbprint,
+          );
+        }).pipe(Effect.provide(layerRemote)),
+      );
+    });
+
     it.effect("renews a peer link's session while it is used, and no other MCP client's", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

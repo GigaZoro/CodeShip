@@ -27,6 +27,15 @@ model.
   them off. A paired bearer is traded once for such a session, under an id made from the bearer's
   session and the proof key. The client may lose the answer or fail to save it, so the same bearer
   and key keep reaching that session after the bearer itself is revoked.
+- **A renewable session moves to a new proof key with proofs from both keys.** The `DPoP` header
+  carries the new key, as in every grant, so the token is bound to the header's key. The current
+  key's proof (`subject_token_dpop_proof`) puts the header proof's hash in its `ath`, so it
+  consents to that one key and a captured proof cannot move the session to another. A T3 Connect
+  session never moves, because its approval names its key. The move revokes the old session, and
+  only the old token with both keys reaches the successor again, so a client keeps all three until
+  it has saved the new token. A host without moves refuses one as `key_mismatch`, as it does a
+  wrong current key; a plain renewal with the current key tells them apart, so a refused move is
+  not a lost key.
 - **A lost proof key needs a new pairing, never a retry.** A saved direct DPoP credential records
   the thumbprint of the key it is bound to, so a client holding another key stops before it calls
   the host; a credential with no thumbprint gets one at its next renewal, and until then the
