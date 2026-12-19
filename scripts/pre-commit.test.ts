@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 const HOOK = NodePath.resolve(import.meta.dirname, "../.vite-hooks/pre-commit");
 const INSTALLED_VP = NodePath.resolve(import.meta.dirname, "../node_modules/.bin/vp");
 const STAGED = "vp staged --no-stash";
+const RUN_INSTALLED_VP = `#!/bin/sh\nexec "${INSTALLED_VP.replaceAll("\\", "/")}" "$@"\n`;
 const BUDGET_TEST = "apps/server/src/provider/AgentContextBudget.test.ts";
 const RUN_BUDGET_TEST = `vp test run ${BUDGET_TEST}`;
 const TOOL = "apps/server/src/mcp/toolkits/example.ts";
@@ -145,29 +146,55 @@ describe("pre-commit hook", () => {
   // Every worktree of a clone shares refs/stash. lint-staged's backup stores an entry there and drops
   // it by index after the tasks, so another worktree committing meanwhile holds the stash's lock and
   // fails this commit, or moves the index and loses that worktree's backup.
-  it("commits a partly staged file while another worktree holds the stash, and leaves it alone", () => {
-    withHookedRepo(
-      `#!/bin/sh\nexec "${INSTALLED_VP.replaceAll("\\", "/")}" "$@"\n`,
-      ({ dir, git, run, write }) => {
-        write("vite.config.ts", 'export default { staged: { "*": "node --version" } };\n');
-        write("notes.txt", "base\n");
-        run("add", "--", "vite.config.ts", "notes.txt");
-        run("commit", "-q", "--no-verify", "-m", "base");
-        write("notes.txt", "staged\n");
-        run("add", "--", "notes.txt");
-        const otherBackup = run("stash", "create");
-        run("stash", "store", "-m", "lint-staged automatic backup (other)", otherBackup);
-        NodeFS.writeFileSync(NodePath.join(dir, ".git/refs/stash.lock"), "");
-        write("notes.txt", "unstaged\n");
+  it("commits a partly staged file while another worktree holds the stash, and leaves the shared stash untouched", () => {
+    withHookedRepo(RUN_INSTALLED_VP, ({ dir, git, run, write }) => {
+      write("vite.config.ts", 'export default { staged: { "*": "node --version" } };\n');
+      write("notes.txt", "base\n");
+      run("add", "--", "vite.config.ts", "notes.txt");
+      run("commit", "-q", "--no-verify", "-m", "base");
+      write("notes.txt", "staged\n");
+      run("add", "--", "notes.txt");
+      const otherBackup = run("stash", "create");
+      run("stash", "store", "-m", "lint-staged automatic backup (other)", otherBackup);
+      NodeFS.writeFileSync(NodePath.join(dir, ".git/refs/stash.lock"), "");
+      write("notes.txt", "unstaged\n");
 
-        const commit = git("commit", "-q", "-m", "change");
+      const commit = git("commit", "-q", "-m", "change");
 
-        expect(commit.status, commit.stderr).toBe(0);
-        expect(run("show", "HEAD:notes.txt")).toBe("staged");
-        expect(NodeFS.readFileSync(NodePath.join(dir, "notes.txt"), "utf8")).toBe("unstaged\n");
-        expect(run("stash", "list", "--format=%H")).toBe(otherBackup);
-      },
-    );
+      expect(commit.status, commit.stderr).toBe(0);
+      expect(run("show", "HEAD:notes.txt")).toBe("staged");
+      expect(NodeFS.readFileSync(NodePath.join(dir, "notes.txt"), "utf8")).toBe("unstaged\n");
+      expect(run("stash", "list", "--format=%H")).toBe(otherBackup);
+    });
+  });
+
+  // Without the backup nothing reverts a task's edit, so one that conflicts with the unstaged part of
+  // a partly staged file fails the commit and leaves the file for the developer to resolve.
+  it("keeps the unstaged part in a patch when a task's edit conflicts with it", () => {
+    withHookedRepo(RUN_INSTALLED_VP, ({ dir, git, run, write }) => {
+      write("vite.config.ts", 'export default { staged: { "*": "node format.cjs" } };\n');
+      write(
+        "format.cjs",
+        'for (const file of process.argv.slice(2)) require("node:fs").writeFileSync(file, "formatted\\n");\n',
+      );
+      write("notes.txt", "base\n");
+      run("add", "--", "vite.config.ts", "format.cjs", "notes.txt");
+      run("commit", "-q", "--no-verify", "-m", "base");
+      write("notes.txt", "staged\n");
+      run("add", "--", "notes.txt");
+      write("notes.txt", "unstaged\n");
+
+      const commit = git("commit", "-q", "-m", "change");
+
+      const runs = NodePath.join(dir, ".git/lint-staged");
+      const patches = NodeFS.readdirSync(runs).map((id) =>
+        NodeFS.readFileSync(NodePath.join(runs, id, "unstaged.patch"), "utf8"),
+      );
+      expect(commit.status).not.toBe(0);
+      expect(patches).toEqual([expect.stringContaining("+unstaged")]);
+      expect(run("status", "--porcelain", "--", "notes.txt")).toBe("UU notes.txt");
+      expect(run("stash", "list")).toBe("");
+    });
   });
 
   describe("agent context budget", () => {
