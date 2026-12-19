@@ -1,6 +1,6 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { type ESTree, parseSync, Visitor } from "vite-plus";
+import { type ESTree, parseSync, transformWithOxc, Visitor } from "vite-plus";
 import { describe, expect, it } from "vite-plus/test";
 
 /** Dynamic imports cannot create Metro initialization cycles: they resolve after both modules initialize. */
@@ -234,113 +234,148 @@ function addBoundNames(
     case "RestElement":
       addBoundNames(pattern.argument, names);
       return;
-    case "TSParameterProperty":
-      addBoundNames(pattern.parameter, names);
-      return;
   }
 }
 
-interface ProgramFacts {
-  readonly memberUses: ReadonlyArray<{ readonly object: string; readonly name: string }>;
-  /** Names bound anywhere outside the imports: a namespace whose name is rebound is not checked. */
-  readonly boundNames: ReadonlySet<string>;
-  /** oxc's module record marks `export type { local }` of a value import as a value export. */
-  readonly typeOnlyExports: ReadonlySet<string>;
+interface Scope {
+  readonly names: Set<string>;
+  readonly parent: Scope | null;
+  /** A function or the module: where `var` declarations land. */
+  readonly holdsVar: boolean;
 }
 
-function readProgram(program: ESTree.Program): ProgramFacts {
-  const memberUses: Array<{ object: string; name: string }> = [];
-  const boundNames = new Set<string>();
-  const typeOnlyExports = new Set<string>();
-  let erasedDepth = 0;
-  const enterErased = () => {
-    erasedDepth += 1;
+/** The members a module reads through its namespace imports, except where a nearer scope binds the name again. */
+function namespaceMemberUses(
+  program: ESTree.Program,
+  namespaces: ReadonlyMap<string, string>,
+): ValueImport[] {
+  if (namespaces.size === 0) return [];
+  let scope: Scope = { names: new Set(), parent: null, holdsVar: true };
+  const uses: Array<{ readonly scope: Scope; readonly namespace: string; readonly name: string }> =
+    [];
+  const open = (holdsVar: boolean) => {
+    scope = { names: new Set(), parent: scope, holdsVar };
   };
-  const exitErased = () => {
-    erasedDepth -= 1;
+  const close = () => {
+    scope = scope.parent!;
   };
-  const enterAmbient = (node: { readonly declare?: boolean }) => {
-    if (node.declare) erasedDepth += 1;
+  const openFunction = (node: ESTree.Function | ESTree.ArrowFunctionExpression) => {
+    open(true);
+    for (const param of node.params) addBoundNames(param, scope.names);
   };
-  const exitAmbient = (node: { readonly declare?: boolean }) => {
-    if (node.declare) erasedDepth -= 1;
+  const use = (namespace: string, name: string) => {
+    if (namespaces.has(namespace)) uses.push({ scope, namespace, name });
   };
-  const useMember = (object: ESTree.Expression, name: string) => {
-    let target = object;
-    while (
-      target.type === "TSNonNullExpression" ||
-      target.type === "TSAsExpression" ||
-      target.type === "TSSatisfiesExpression" ||
-      target.type === "TSTypeAssertion"
-    ) {
-      target = target.expression;
-    }
-    if (erasedDepth === 0 && target.type === "Identifier")
-      memberUses.push({ object: target.name, name });
-  };
-  const bindFunction = (node: ESTree.Function | ESTree.ArrowFunctionExpression) => {
-    if (node.id) boundNames.add(node.id.name);
-    for (const param of node.params) addBoundNames(param, boundNames);
-  };
+  // A switch's cases share one block, and its discriminant is read outside that block.
+  const caseBlockOpened: boolean[] = [];
   new Visitor({
-    MemberExpression(node) {
-      if (!node.computed) useMember(node.object, node.property.name);
+    FunctionDeclaration(node) {
+      if (node.id) scope.names.add(node.id.name);
+      openFunction(node);
     },
-    JSXMemberExpression(node) {
-      if (erasedDepth === 0 && node.object.type === "JSXIdentifier") {
-        memberUses.push({ object: node.object.name, name: node.property.name });
+    "FunctionDeclaration:exit": close,
+    FunctionExpression(node) {
+      openFunction(node);
+      if (node.id) scope.names.add(node.id.name);
+    },
+    "FunctionExpression:exit": close,
+    ArrowFunctionExpression: openFunction,
+    "ArrowFunctionExpression:exit": close,
+    StaticBlock: () => open(true),
+    "StaticBlock:exit": close,
+    ClassDeclaration(node) {
+      if (node.id) scope.names.add(node.id.name);
+    },
+    ClassExpression(node) {
+      open(false);
+      if (node.id) scope.names.add(node.id.name);
+    },
+    "ClassExpression:exit": close,
+    BlockStatement: () => open(false),
+    "BlockStatement:exit": close,
+    ForStatement: () => open(false),
+    "ForStatement:exit": close,
+    ForInStatement: () => open(false),
+    "ForInStatement:exit": close,
+    ForOfStatement: () => open(false),
+    "ForOfStatement:exit": close,
+    SwitchStatement() {
+      caseBlockOpened.push(false);
+    },
+    SwitchCase() {
+      if (caseBlockOpened.at(-1) === false) {
+        caseBlockOpened[caseBlockOpened.length - 1] = true;
+        open(false);
       }
     },
-    VariableDeclarator(node) {
-      addBoundNames(node.id, boundNames);
+    "SwitchStatement:exit"() {
+      if (caseBlockOpened.pop()) close();
     },
     CatchClause(node) {
-      if (node.param !== null) addBoundNames(node.param, boundNames);
+      open(false);
+      if (node.param !== null) addBoundNames(node.param, scope.names);
     },
-    FunctionDeclaration: bindFunction,
-    FunctionExpression: bindFunction,
-    ArrowFunctionExpression: bindFunction,
-    ClassDeclaration(node) {
-      if (node.id) boundNames.add(node.id.name);
-      enterAmbient(node);
+    "CatchClause:exit": close,
+    VariableDeclaration(node) {
+      let target = scope;
+      if (node.kind === "var") while (!target.holdsVar) target = target.parent!;
+      for (const declarator of node.declarations) addBoundNames(declarator.id, target.names);
     },
-    "ClassDeclaration:exit": exitAmbient,
-    ClassExpression(node) {
-      if (node.id) boundNames.add(node.id.name);
-    },
-    TSInterfaceDeclaration: enterErased,
-    "TSInterfaceDeclaration:exit": exitErased,
-    TSClassImplements: enterErased,
-    "TSClassImplements:exit": exitErased,
-    TSModuleDeclaration: enterAmbient,
-    "TSModuleDeclaration:exit": exitAmbient,
-    ExportNamedDeclaration(node) {
-      for (const { exported, exportKind } of node.specifiers) {
-        if (node.exportKind === "type" || exportKind === "type") {
-          typeOnlyExports.add(exported.type === "Literal" ? exported.value : exported.name);
+    VariableDeclarator(node) {
+      if (node.init?.type !== "Identifier" || node.id.type !== "ObjectPattern") return;
+      for (const property of node.id.properties) {
+        if (
+          property.type === "Property" &&
+          !property.computed &&
+          property.key.type === "Identifier"
+        ) {
+          use(node.init.name, property.key.name);
         }
       }
     },
+    MemberExpression(node) {
+      if (!node.computed && node.object.type === "Identifier") {
+        use(node.object.name, node.property.name);
+      }
+    },
+    JSXMemberExpression(node) {
+      if (node.object.type === "JSXIdentifier") use(node.object.name, node.property.name);
+    },
   }).visit(program);
-  return { memberUses, boundNames, typeOnlyExports };
+  const isShadowed = (from: Scope, name: string) => {
+    for (let current: Scope | null = from; current !== null; current = current.parent) {
+      if (current.names.has(name)) return true;
+    }
+    return false;
+  };
+  return uses
+    .filter((entry) => !isShadowed(entry.scope, entry.namespace))
+    .map(({ namespace, name }) => ({ specifier: namespaces.get(namespace)!, name }));
 }
 
-function moduleShapeOf(file: string, source: string): ModuleShape {
-  const parsed = parseSync(file, source, { preserveParens: false });
+/**
+ * Expo's Babel preset strips types with `@babel/plugin-transform-typescript` defaults and no tsconfig,
+ * which also drops imports read only in type positions. oxc's defaults strip the same imports.
+ */
+const STRIP_TYPES = { jsx: "preserve", sourcemap: false, tsconfig: false } as const;
+
+/** Reads a module as Metro runs it: after its types are stripped. */
+async function moduleShapeOf(file: string, source: string): Promise<ModuleShape> {
+  const { code } = await transformWithOxc(source, file, STRIP_TYPES);
+  const parsed = parseSync(file, code, { preserveParens: false });
   if (parsed.errors.length > 0) {
     throw new Error(`${file} does not parse: ${parsed.errors[0]!.message}`);
   }
   const valueImports: ValueImport[] = [];
   const ownExports = new Set<string>();
   const starExportSpecifiers: string[] = [];
-  const namespaceSpecifiers = new Map<string, string>();
+  const namespaces = new Map<string, string>();
   const importNameStarts = new Set<number>();
   for (const { moduleRequest, entries } of parsed.module.staticImports) {
-    for (const { importName, localName, isType } of entries) {
+    for (const { importName, localName } of entries) {
       if (importName.start !== null) importNameStarts.add(importName.start);
-      if (isType) continue;
       if (importName.kind === "NamespaceObject") {
-        namespaceSpecifiers.set(localName.value, moduleRequest.value);
+        namespaces.set(localName.value, moduleRequest.value);
         continue;
       }
       valueImports.push({
@@ -349,14 +384,9 @@ function moduleShapeOf(file: string, source: string): ModuleShape {
       });
     }
   }
-  const { memberUses, boundNames, typeOnlyExports } = readProgram(parsed.program);
-  for (const { object, name } of memberUses) {
-    const specifier = namespaceSpecifiers.get(object);
-    if (specifier !== undefined && !boundNames.has(object)) valueImports.push({ specifier, name });
-  }
+  valueImports.push(...namespaceMemberUses(parsed.program, namespaces));
   for (const { entries } of parsed.module.staticExports) {
-    for (const { moduleRequest, importName, exportName, isType } of entries) {
-      if (isType || (exportName.name !== null && typeOnlyExports.has(exportName.name))) continue;
+    for (const { moduleRequest, importName, exportName } of entries) {
       if (exportName.kind === "Default") ownExports.add("default");
       if (exportName.kind === "Name") ownExports.add(exportName.name!);
       if (moduleRequest === null) continue;
@@ -373,13 +403,14 @@ function moduleShapeOf(file: string, source: string): ModuleShape {
   return { valueImports, ownExports, starExportSpecifiers };
 }
 
-const moduleShapes = new Map<string, ModuleShape>();
+const moduleShapes = new Map<string, Promise<ModuleShape>>();
 
-function readModuleShape(file: string): ModuleShape {
-  const cached = moduleShapes.get(file);
-  if (cached) return cached;
-  const shape = moduleShapeOf(file, NodeFS.readFileSync(file, "utf8"));
-  moduleShapes.set(file, shape);
+function readModuleShape(file: string): Promise<ModuleShape> {
+  let shape = moduleShapes.get(file);
+  if (shape === undefined) {
+    shape = moduleShapeOf(file, NodeFS.readFileSync(file, "utf8"));
+    moduleShapes.set(file, shape);
+  }
   return shape;
 }
 
@@ -390,12 +421,12 @@ interface ExportedNames {
   readonly files: ReadonlySet<string>;
 }
 
-function exportedNames(
+async function exportedNames(
   file: string,
   platform: Platform,
   files: Set<string> = new Set(),
-): ExportedNames {
-  const shape = readModuleShape(file);
+): Promise<ExportedNames> {
+  const shape = await readModuleShape(file);
   const names = new Set(shape.ownExports);
   let open = false;
   files.add(file);
@@ -406,7 +437,7 @@ function exportedNames(
       continue;
     }
     if (files.has(target)) continue;
-    const reexported = exportedNames(target, platform, files);
+    const reexported = await exportedNames(target, platform, files);
     open ||= reexported.open;
     for (const name of reexported.names) {
       if (name !== "default") names.add(name);
@@ -416,15 +447,16 @@ function exportedNames(
 }
 
 /** Metro picks a platform file per import, so a name only the base file exports is `undefined` on that platform. */
-function findImportsMissingFromResolvedModule(graph: PlatformGraph) {
+async function findImportsMissingFromResolvedModule(graph: PlatformGraph) {
+  const shapes = await Promise.all(graph.files.map(readModuleShape));
   const missing: string[] = [];
   let platformFileImports = 0;
-  for (const file of graph.files) {
-    for (const { specifier, name } of readModuleShape(file).valueImports) {
+  for (const [index, file] of graph.files.entries()) {
+    for (const { specifier, name } of shapes[index]!.valueImports) {
       const target = resolveRelative(file, specifier, PLATFORM_EXTENSION_ORDER[graph.platform]);
       if (target === null) continue;
       if (/\.(android|ios|native)\.tsx?$/.test(target)) platformFileImports += 1;
-      const exported = exportedNames(target, graph.platform);
+      const exported = await exportedNames(target, graph.platform);
       if (!exported.open && !exported.names.has(name)) {
         const [, ...reexported] = [...exported.files].map((f) => NodePath.relative(SOURCE_ROOT, f));
         missing.push(
@@ -446,17 +478,17 @@ describe("mobile dependency graph", () => {
     expect(findCycles(graph)).toEqual([]);
   });
 
-  it.each(PLATFORMS)("has no value imports missing under %s resolution", (platform) => {
+  it.each(PLATFORMS)("has no value imports missing under %s resolution", async (platform) => {
     const graph = graphs.find((candidate) => candidate.platform === platform)!;
-    const { missing, platformFileImports } = findImportsMissingFromResolvedModule(graph);
+    const { missing, platformFileImports } = await findImportsMissingFromResolvedModule(graph);
     expect(platformFileImports).toBeGreaterThan(20);
     expect(missing).toEqual([]);
   });
 });
 
 describe("module shape", () => {
-  it("reads a re-exported imported binding by the name it was imported under", () => {
-    const shape = moduleShapeOf(
+  it("reads a re-exported imported binding by the name it was imported under", async () => {
+    const shape = await moduleShapeOf(
       "barrel.ts",
       'export { Icon, c };\nimport Icon from "./icon";\nimport { b as c } from "./m";',
     );
@@ -471,8 +503,8 @@ describe("module shape", () => {
     });
   });
 
-  it("reads names an export statement takes from another module", () => {
-    const shape = moduleShapeOf(
+  it("reads names an export statement takes from another module", async () => {
+    const shape = await moduleShapeOf(
       "barrel.ts",
       'export { x, default as y, type T } from "./r";\nexport * from "./s";\nexport * as ns from "./t";',
     );
@@ -487,8 +519,8 @@ describe("module shape", () => {
     });
   });
 
-  it("leaves type-only exports out of the names a module exports at runtime", () => {
-    const shape = moduleShapeOf(
+  it("leaves type-only exports out of the names a module exports at runtime", async () => {
+    const shape = await moduleShapeOf(
       "types.ts",
       'export type T = number;\nexport interface I {}\nexport type * from "./u";\nexport const k = 1;',
     );
@@ -500,13 +532,50 @@ describe("module shape", () => {
     });
   });
 
-  it("reads the members a module uses through a namespace import", () => {
-    const shape = moduleShapeOf(
+  it("leaves type-only local re-exports of value imports out of the runtime exports", async () => {
+    const shape = await moduleShapeOf(
+      "host.ts",
+      'import { NativeThemeHost } from "./x";\nimport { y, z } from "./y";\nexport type { NativeThemeHost as Host };\nexport { type y, z };',
+    );
+
+    expect(shape).toEqual({
+      valueImports: [{ specifier: "./y", name: "z" }],
+      ownExports: new Set(["z"]),
+      starExportSpecifiers: [],
+    });
+  });
+
+  it("leaves exports inside an ambient namespace out of the module's exports", async () => {
+    const shape = await moduleShapeOf(
+      "ambient.ts",
+      "export const Shown = 1;\ndeclare namespace N {\n  type T = string;\n  export type { T as Shown };\n}",
+    );
+
+    expect(shape).toEqual({
+      valueImports: [],
+      ownExports: new Set(["Shown"]),
+      starExportSpecifiers: [],
+    });
+  });
+
+  it("drops imports a module reads only in type positions, as Metro's Babel does", async () => {
+    const shape = await moduleShapeOf(
+      "row.tsx",
+      'import { Row } from "./row";\nimport { Cls } from "./cls";\nimport * as Types from "./types";\ntype P = typeof Cls;\nlet t: Types.T;\nexport const S = () => <Row />;',
+    );
+
+    expect(shape.valueImports).toEqual([{ specifier: "./row", name: "Row" }]);
+  });
+
+  it("reads the members a module uses through a namespace import", async () => {
+    const shape = await moduleShapeOf(
       "screen.tsx",
-      'import * as Dialog from "./Dialog";\nexport const S = () => <Dialog.Root title={Dialog.title}><Dialog.Content.Inner /></Dialog.Root>;',
+      'import * as Dialog from "./Dialog";\nconst { alert, confirm: ask } = Dialog;\nexport const S = () => <Dialog.Root title={Dialog.title}><Dialog.Content.Inner /></Dialog.Root>;',
     );
 
     expect(shape.valueImports).toEqual([
+      { specifier: "./Dialog", name: "alert" },
+      { specifier: "./Dialog", name: "confirm" },
       { specifier: "./Dialog", name: "Root" },
       { specifier: "./Dialog", name: "title" },
       { specifier: "./Dialog", name: "Content" },
@@ -514,44 +583,64 @@ describe("module shape", () => {
     ]);
   });
 
-  it("leaves a namespace unchecked when the module binds its name again", () => {
-    const shape = moduleShapeOf(
-      "label.tsx",
-      'import * as Dialog from "./Dialog";\nDialog.alert("Hi");\nexport function label(Dialog: { title: string }) { return Dialog.title; }\nexport const Row = ({ Dialog }) => <Dialog.Item />;',
+  it("resolves each namespace reference in the scope that reads it", async () => {
+    const shape = await moduleShapeOf(
+      "scopes.tsx",
+      [
+        'import * as Dialog from "./Dialog";',
+        "export function label(Dialog: { title: string }) { return Dialog.title; }",
+        "export const Row = ({ Dialog }: { Dialog: any }) => <Dialog.Item />;",
+        "export function local() { enum Dialog { Confirm } return Dialog.Confirm; }",
+        "export function block() { { let Dialog = { open() {} }; const { open } = Dialog; Dialog.open(); } return Dialog.alert(); }",
+        "export function hoisted() { Dialog.close(); if (Math.random()) { var Dialog = { close() {} }; } }",
+        "export function loop(list: any[]) { for (const Dialog of list) Dialog.run(); }",
+        "export function chosen(k: number) { switch (Dialog.pick(k)) { case 0: const Dialog = { y: 1 }; return Dialog.y; } }",
+        "export function caught() { try { return 1; } catch (Dialog) { return Dialog.message; } }",
+        "export class Host { constructor(private Dialog: { hide(): void }) { Dialog.hide(); } show() { return Dialog.prompt(); } }",
+        "export const Named = class Dialog { static make() { return Dialog.name; } };",
+        "declare namespace Ambient { class Dialog {} }",
+        "export const confirm = Dialog.confirm;",
+      ].join("\n"),
     );
 
-    expect(shape.valueImports).toEqual([]);
+    expect(shape.valueImports).toEqual([
+      { specifier: "./Dialog", name: "alert" },
+      { specifier: "./Dialog", name: "pick" },
+      { specifier: "./Dialog", name: "prompt" },
+      { specifier: "./Dialog", name: "confirm" },
+    ]);
   });
 
-  it("reads namespace members through wrappers and skips erased type positions", () => {
-    const shape = moduleShapeOf(
+  it("reads namespace members through type wrappers and skips type positions", async () => {
+    const shape = await moduleShapeOf(
       "classes.ts",
-      'import * as Dialog from "./Dialog";\nexport interface R extends Dialog.Req {}\nexport class C extends Dialog.Base implements Dialog.Impl {}\ndeclare class D extends Dialog.Decl {}\ndeclare namespace N { const v: typeof Dialog.Ambient; }\n(Dialog).alert();\nDialog!.confirm();\n(Dialog as typeof Dialog).prompt();\n(<typeof Dialog>Dialog).dismiss();',
+      [
+        'import * as Dialog from "./Dialog";',
+        "export interface R extends Dialog.Req {}",
+        "export class C extends Dialog.Base implements Dialog.Impl { declare k: typeof Dialog.Key; }",
+        "export abstract class A { abstract m: typeof Dialog.Abstract; }",
+        "declare class D extends Dialog.Decl {}",
+        "declare namespace N { const v: typeof Dialog.Ambient; }",
+        "export type K = { [Dialog.key]: string };",
+        "export const runtime = { [Dialog.runtimeKey]: 1 };",
+        "(Dialog).alert();",
+        "Dialog!.confirm();",
+        "(Dialog as typeof Dialog).prompt();",
+        "(<typeof Dialog>Dialog).dismiss();",
+        "(Dialog satisfies typeof Dialog).show();",
+        "((Dialog as typeof Dialog & (<T>() => T))<string>).open();",
+      ].join("\n"),
     );
 
     expect(shape.valueImports).toEqual([
       { specifier: "./Dialog", name: "Base" },
+      { specifier: "./Dialog", name: "runtimeKey" },
       { specifier: "./Dialog", name: "alert" },
       { specifier: "./Dialog", name: "confirm" },
       { specifier: "./Dialog", name: "prompt" },
       { specifier: "./Dialog", name: "dismiss" },
+      { specifier: "./Dialog", name: "show" },
+      { specifier: "./Dialog", name: "open" },
     ]);
-  });
-
-  it("leaves type-only local re-exports of value imports out of the runtime exports", () => {
-    const shape = moduleShapeOf(
-      "host.ts",
-      'import { NativeThemeHost } from "./x";\nimport { y, z } from "./y";\nexport type { NativeThemeHost as Host };\nexport { type y, z };',
-    );
-
-    expect(shape).toEqual({
-      valueImports: [
-        { specifier: "./x", name: "NativeThemeHost" },
-        { specifier: "./y", name: "y" },
-        { specifier: "./y", name: "z" },
-      ],
-      ownExports: new Set(["z"]),
-      starExportSpecifiers: [],
-    });
   });
 });
