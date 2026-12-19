@@ -5674,7 +5674,7 @@ describe("UsageService", () => {
         );
         const hourSeconds = 60 * 60;
         const pastADay = CURSOR_NOW / 1000 - 25 * hourSeconds;
-        const anHourAgo = CURSOR_NOW / 1000 - hourSeconds;
+        const underADay = CURSOR_NOW / 1000 - 23 * hourSeconds;
         yield* Effect.promise(async () => {
           await NodeFSP.copyFile(live, dead);
           await NodeFSP.utimes(dead, pastADay, pastADay);
@@ -5683,8 +5683,8 @@ describe("UsageService", () => {
             await NodeFSP.writeFile(NodePath.join(folder, "contents.tmp"), "{");
             await NodeFSP.utimes(folder, pastADay, pastADay);
           }
-          // A live writer paused this long between pieces still owns its save.
-          await NodeFSP.utimes(live, anHourAgo, anHourAgo);
+          // A live writer paused nearly a day between pieces still owns its save.
+          await NodeFSP.utimes(live, underADay, underADay);
         });
 
         const peer = yield* UsageService.make;

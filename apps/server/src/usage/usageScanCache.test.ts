@@ -5,6 +5,8 @@ import {
   decodeScanCache,
   hasRetainedSuperseded,
   isFullSaveDue,
+  isScanCacheInput,
+  isScanCacheTemporaryName,
   MAX_PACKED_RECORDS,
   markMissing,
   markPresent,
@@ -87,6 +89,27 @@ const encode = (cache: ScanCache, extra: Readonly<Record<string, unknown>> = {})
   [...scanCacheDocumentPieces(cache, extra)].join("");
 const reload = (entry: CachedFile) =>
   decodeScanCache(JSON.parse(encode(new Map([["/a", entry]]))), TEST_FORMAT_MAP).get("/a")!;
+
+describe("scan cache store names", () => {
+  const writer = "0f8a1c2e-5b7d-4e9f-a3c6-1d2b4e6f8a0c";
+  it.each([
+    [`${writer}-1.json`, "input"],
+    [`legacy-${writer}-usage-scan-cache-v9.json`, "input"],
+    [`${writer}-12.json.tmp`, "temporary"],
+    [`${writer}-1.json.Xq3fZ9`, "temporary"],
+    ["t3-write-Xq3fZ9", "temporary"],
+    [`${writer}-1.json.`, "other"],
+    ["t3-write-", "other"],
+    [`legacy-${writer}-usage-scan-cache-v9.json.tmp`, "other"],
+    ["usage-scan-cache-v9.json.tmp", "other"],
+    ["notes.txt", "other"],
+  ] as const)("reads %s as %s", (name, kind) => {
+    expect([isScanCacheInput(name), isScanCacheTemporaryName(name)]).toEqual([
+      kind === "input",
+      kind === "temporary",
+    ]);
+  });
+});
 
 describe("scan cache round trip", () => {
   it("restores cached history unchanged except for Claude local placeholders", () => {

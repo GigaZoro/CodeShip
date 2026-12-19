@@ -1268,6 +1268,7 @@ export const make = Effect.gen(function* () {
     return true;
   });
 
+  const unremovableSaves = new Set<string>();
   /** Removes a save's temporary its writer left behind; a peer may publish or remove it first. */
   const removeAbandonedSave = Effect.fnUntraced(
     function* (temporary: string, staleBefore: number, kind?: FileSystem.File.Type) {
@@ -1282,7 +1283,16 @@ export const make = Effect.gen(function* () {
       (error) => error.reason._tag === "NotFound",
       () => Effect.void,
     ),
-    Effect.ignore({ log: true }),
+    // Every persist retries it, so a temporary that cannot be removed warns once.
+    (effect, temporary) =>
+      Effect.catch(effect, (cause) => {
+        if (unremovableSaves.has(temporary)) return Effect.void;
+        unremovableSaves.add(temporary);
+        return Effect.logWarning("Could not remove an unfinished transcript usage save", {
+          path: temporary,
+          cause,
+        });
+      }),
   );
 
   /**
@@ -1292,7 +1302,8 @@ export const make = Effect.gen(function* () {
    */
   const syncScanCache = Effect.fn("UsageService.syncScanCache")(function* (write: boolean) {
     const retryDue = (yield* monotonicMillis) >= retryCacheAt;
-    const abandonedBefore = (yield* Clock.currentTimeMillis) - ABANDONED_SAVE_MS;
+    const listedAtMs = yield* Clock.currentTimeMillis;
+    const abandonedBefore = listedAtMs - ABANDONED_SAVE_MS;
     const recoveredLists: string[] = [];
     const present = new Set<string>();
     const listedStores = new Set<string>();
@@ -1324,7 +1335,9 @@ export const make = Effect.gen(function* () {
         listedStores.add(dir);
         for (const name of names) {
           const file = path.join(dir, name);
-          if (isScanCacheTemporaryName(name)) yield* removeAbandonedSave(file, abandonedBefore);
+          if (write && isScanCacheTemporaryName(name)) {
+            yield* removeAbandonedSave(file, abandonedBefore);
+          }
           if (!isScanCacheInput(name)) continue;
           present.add(file);
           (isClaimedLegacyScanCacheName(name) ? claims : inputs).push(file);
@@ -1333,12 +1346,11 @@ export const make = Effect.gen(function* () {
       return [...inputs, ...claims];
     });
 
-    const listedAtMs = yield* Clock.currentTimeMillis;
     let pending = yield* listStores;
     let missing = false;
     const stateNames = yield* list(config.stateDir);
     if (stateNames !== undefined) {
-      for (const name of stateNames) {
+      for (const name of write ? stateNames : []) {
         const suffix = name.lastIndexOf(".");
         if (suffix < 0 || !isLegacyScanCacheFileName(name.slice(0, suffix))) continue;
         yield* removeAbandonedSave(path.join(config.stateDir, name), abandonedBefore, "Directory");
