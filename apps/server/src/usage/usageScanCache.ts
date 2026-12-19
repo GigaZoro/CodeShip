@@ -28,8 +28,6 @@ const SPEED_COMPATIBLE_SINCE_VERSION = 4;
  */
 export const PREVIOUS_SCAN_CACHE_DIRECTORY_NAME = "usage-scan-cache-v11";
 export const SCAN_CACHE_DIRECTORY_NAME = `usage-scan-cache-v${USAGE_SCAN_CACHE_VERSION}`;
-/** Single-file caches of older builds, which a sync moves into the store as legacy inputs. */
-export const LEGACY_SCAN_CACHE_DIRECTORY_NAMES = ["usage-scan-cache-v11"] as const;
 const LEGACY_SCAN_CACHE_FILE_NAMES = [
   "usage-scan-cache-v17.json",
   "usage-scan-cache-v16.json",
@@ -49,6 +47,7 @@ const LEGACY_SCAN_CACHE_FILE_NAMES = [
 
 const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const SNAPSHOT_NAME = new RegExp(`^${UUID_PATTERN}-\\d+\\.json$`);
+const SNAPSHOT_TEMPORARY_NAME = new RegExp(`^(?:${UUID_PATTERN}-\\d+\\.json\\.|t3-write-).+$`);
 const CLAIMED_LEGACY_NAME = new RegExp(`^legacy-${UUID_PATTERN}-(.+)$`);
 
 export const isLegacyScanCacheFileName = (name: string): boolean =>
@@ -63,6 +62,12 @@ export function isClaimedLegacyScanCacheName(name: string): boolean {
 /** Temporary files of an atomic write never match, so a sync cannot read a half-written file. */
 export const isScanCacheInput = (name: string): boolean =>
   SNAPSHOT_NAME.test(name) || isClaimedLegacyScanCacheName(name);
+/**
+ * A save's `<snapshot>.tmp` file, or the folder a v11 save wrote through: `<snapshot>.<random>`,
+ * or `t3-write-<random>` once the shared atomic writer named its folders so.
+ */
+export const isScanCacheTemporaryName = (name: string): boolean =>
+  SNAPSHOT_TEMPORARY_NAME.test(name);
 
 const SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
 

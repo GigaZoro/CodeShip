@@ -97,6 +97,7 @@ import {
   isRetained,
   isFullSaveDue,
   isScanCacheInput,
+  isScanCacheTemporaryName,
   markMissing,
   markPresent,
   MAX_PACKED_RECORDS,
@@ -159,7 +160,9 @@ const SHUTDOWN_SAVE_LIMIT_MS = 10_000;
 // A row no summary used for one pass's interval keeps its records packed until a summary needs them.
 const IDLE_ROW_PACK_INTERVAL_MS = 10 * 60 * 1000;
 const MAX_STORE_RELISTS = 3;
-const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
+// Each piece a save writes renews its temporary's time, so one this old outlived its writer. A
+// writer paused longer, such as on a sleeping laptop, only fails that save and writes it again.
+const ABANDONED_SAVE_MS = 24 * 60 * 60 * 1000;
 
 const TRANSCRIPT_READ_CONCURRENCY = 4;
 const LISTING_TTL_MS = 5_000;
@@ -1265,6 +1268,23 @@ export const make = Effect.gen(function* () {
     return true;
   });
 
+  /** Removes a save's temporary its writer left behind; a peer may publish or remove it first. */
+  const removeAbandonedSave = Effect.fnUntraced(
+    function* (temporary: string, staleBefore: number, kind?: FileSystem.File.Type) {
+      const info = yield* fileSystem.stat(temporary);
+      const modified = Option.getOrUndefined(info.mtime)?.getTime();
+      if (modified === undefined || modified > staleBefore) return;
+      if (kind !== undefined && info.type !== kind) return;
+      yield* fileSystem.remove(temporary, { recursive: true });
+      yield* Effect.logInfo("Removed an unfinished transcript usage save", { path: temporary });
+    },
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.void,
+    ),
+    Effect.ignore({ log: true }),
+  );
+
   /**
    * Lists the store, claims older single-file caches into it and merges every name not merged
    * before. With `write`, it then saves what memory holds that no snapshot does, or compacts the
@@ -1272,6 +1292,7 @@ export const make = Effect.gen(function* () {
    */
   const syncScanCache = Effect.fn("UsageService.syncScanCache")(function* (write: boolean) {
     const retryDue = (yield* monotonicMillis) >= retryCacheAt;
+    const abandonedBefore = (yield* Clock.currentTimeMillis) - ABANDONED_SAVE_MS;
     const recoveredLists: string[] = [];
     const present = new Set<string>();
     const listedStores = new Set<string>();
@@ -1301,8 +1322,10 @@ export const make = Effect.gen(function* () {
         const names = yield* list(dir);
         if (names === undefined) continue;
         listedStores.add(dir);
-        for (const name of names.filter(isScanCacheInput)) {
+        for (const name of names) {
           const file = path.join(dir, name);
+          if (isScanCacheTemporaryName(name)) yield* removeAbandonedSave(file, abandonedBefore);
+          if (!isScanCacheInput(name)) continue;
           present.add(file);
           (isClaimedLegacyScanCacheName(name) ? claims : inputs).push(file);
         }
@@ -1315,20 +1338,10 @@ export const make = Effect.gen(function* () {
     let missing = false;
     const stateNames = yield* list(config.stateDir);
     if (stateNames !== undefined) {
-      const staleBefore = (yield* Clock.currentTimeMillis) - STALE_TEMP_DIRECTORY_MS;
       for (const name of stateNames) {
         const suffix = name.lastIndexOf(".");
         if (suffix < 0 || !isLegacyScanCacheFileName(name.slice(0, suffix))) continue;
-        const temporary = path.join(config.stateDir, name);
-        yield* fileSystem.stat(temporary).pipe(
-          Effect.flatMap((info) => {
-            const modified = Option.getOrUndefined(info.mtime)?.getTime();
-            return info.type === "Directory" && modified !== undefined && modified <= staleBefore
-              ? fileSystem.remove(temporary, { recursive: true })
-              : Effect.void;
-          }),
-          Effect.ignore,
-        );
+        yield* removeAbandonedSave(path.join(config.stateDir, name), abandonedBefore, "Directory");
       }
       for (const gap of savedUsageGaps.values()) {
         if (gap.kind === "claim" && !stateNames.includes(path.basename(gap.path))) {

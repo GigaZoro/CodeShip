@@ -65,9 +65,9 @@ import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import {
   isLegacyScanCacheFileName,
-  LEGACY_SCAN_CACHE_DIRECTORY_NAMES,
   isScanCacheInput,
   packedRecordDecodes,
+  PREVIOUS_SCAN_CACHE_DIRECTORY_NAME,
   SCAN_CACHE_DIRECTORY_NAME,
   SCAN_CACHE_PIECE_CHARS,
   scanCacheDocumentPieces,
@@ -4949,7 +4949,7 @@ describe("UsageService", () => {
           assert.strictEqual(totalOutputTokens(yield* first.readSummary(WINDOW)), 5);
           yield* first.awaitPersisted;
           const snapshot = yield* onlySnapshot(stateDir);
-          const legacyDir = NodePath.join(stateDir, LEGACY_SCAN_CACHE_DIRECTORY_NAMES[0]);
+          const legacyDir = NodePath.join(stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAME);
           const legacyFile = NodePath.join(legacyDir, NodePath.basename(snapshot.path));
           yield* Effect.promise(async () => {
             await NodeFSP.mkdir(legacyDir, { recursive: true });
@@ -5635,6 +5635,73 @@ describe("UsageService", () => {
         Effect.provide(layerService({ prefix: "usage-cache-concurrent-start", home, settings })),
       );
     }).pipe(Effect.scoped),
+  );
+  it.effect("removes the temporary a dead writer's save left and keeps a live peer's", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(CURSOR_NOW);
+      const { transcript, settings, home } = yield* setup;
+      yield* writeTranscriptAtCursorNow(transcript, 5);
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const publishing = yield* Deferred.make<string>();
+        const release = yield* Deferred.make<void>();
+        const writer = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            rename: (from, to) =>
+              isSnapshotPublish(stateDir, from, to)
+                ? Deferred.succeed(publishing, from).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.andThen(fs.rename(from, to)),
+                  )
+                : fs.rename(from, to),
+          }),
+        );
+        // After the writer's own finalizer, so it runs first: the writer's final save waits for it.
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+        yield* writer.readSummary(WINDOW);
+        const live = yield* Deferred.await(publishing);
+        const deadWriter = "00000000-0000-4000-8000-00000000dead";
+        // The same save from a writer that died before publishing it, and the folders v11 saves
+        // wrote through, named before and after the shared atomic writer took its own prefix.
+        const dead = NodePath.join(
+          NodePath.dirname(live),
+          NodePath.basename(live).replace(/^[0-9a-f-]{36}/, deadWriter),
+        );
+        const deadFolders = [`${deadWriter}-1.json.Xq3fZ9`, "t3-write-Xq3fZ9"].map((name) =>
+          NodePath.join(stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAME, name),
+        );
+        const hourSeconds = 60 * 60;
+        const pastADay = CURSOR_NOW / 1000 - 25 * hourSeconds;
+        const anHourAgo = CURSOR_NOW / 1000 - hourSeconds;
+        yield* Effect.promise(async () => {
+          await NodeFSP.copyFile(live, dead);
+          await NodeFSP.utimes(dead, pastADay, pastADay);
+          for (const folder of deadFolders) {
+            await NodeFSP.mkdir(folder, { recursive: true });
+            await NodeFSP.writeFile(NodePath.join(folder, "contents.tmp"), "{");
+            await NodeFSP.utimes(folder, pastADay, pastADay);
+          }
+          // A live writer paused this long between pieces still owns its save.
+          await NodeFSP.utimes(live, anHourAgo, anHourAgo);
+        });
+
+        const peer = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* peer.readSummary(WINDOW)), 5);
+        yield* peer.awaitPersisted;
+        assert.deepStrictEqual(
+          yield* Effect.forEach([dead, ...deadFolders, live], (file) => fs.exists(file)),
+          [false, false, false, true],
+        );
+
+        yield* Deferred.succeed(release, undefined);
+        yield* writer.awaitPersisted;
+        assert.isTrue(yield* fs.exists(live.slice(0, -".tmp".length)));
+      }).pipe(
+        Effect.provide(layerService({ prefix: "usage-cache-abandoned-saves", home, settings })),
+      );
+    }),
   );
   it.live("retires an imported legacy cache after an interrupted import without reading it", () =>
     Effect.gen(function* () {
