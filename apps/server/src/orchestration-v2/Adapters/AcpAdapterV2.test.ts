@@ -97,6 +97,7 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import {
   AcpProviderCapabilitiesV2,
   AcpWakeEvidence,
+  acpNativeWakeStartSignal,
   acpPerTurnPromptUsage,
   acpScopedNativeId,
   acpPostSettleContinuationOfferEvidence,
@@ -15795,6 +15796,181 @@ describe("AcpAdapterV2", () => {
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
       }).pipe(Effect.provide(layerTest)),
   );
+
+  describe("nativeWakeStarted on an agent that reports its work state", () => {
+    type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+    const sessionId = "mock-session-1";
+
+    // The agent answers the first prompt and goes idle; the test then sends frames as the agent.
+    const openWorkStateSession = Effect.fnUntraced(function* (name: string) {
+      const instanceId = ProviderInstanceId.make(`acp-test-wake-start-${name}`);
+      const threadId = ThreadId.make(`thread-acp-wake-start-${name}`);
+      const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+      let notify: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const send = (update: EffectAcpSchema.SessionUpdate) =>
+        notify === undefined
+          ? Effect.die("the session update handler must be wired")
+          : notify({ sessionId, update });
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        continuationRequests: {
+          offer: (request) =>
+            Effect.sync(() => {
+              offers.push(request);
+            }),
+        },
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          followAgentWorkState: true,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  notify = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: () =>
+                Effect.gen(function* () {
+                  yield* send({
+                    sessionUpdate: "user_message_chunk",
+                    content: { type: "text", text: "test prompt" },
+                  });
+                  yield* send({
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Started it in the background." },
+                  });
+                  yield* send({
+                    sessionUpdate: "state_update",
+                    state: "idle",
+                    stopReason: "end_turn",
+                  });
+                  return { stopReason: "end_turn" as const };
+                }),
+            }),
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make(`provider-session-acp-wake-start-${name}`),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      // The provider turn as the turn's terminal left it.
+      const settledProviderTurn = Effect.gen(function* () {
+        let last: ProviderAdapter.ProviderAdapterV2Event | undefined;
+        while (true) {
+          const event = yield* Queue.take(events);
+          if (event.type === "provider_turn.updated") last = event;
+          if (event.type === "turn.terminal") {
+            if (last?.type !== "provider_turn.updated") {
+              return yield* Effect.die("a terminal turn must report its provider turn first");
+            }
+            return last.providerTurn;
+          }
+        }
+      });
+      const startTurn = (
+        input: Omit<
+          Parameters<typeof makeTurnInput>[0],
+          "threadId" | "providerThread" | "instanceId" | "runtimePolicy" | "now"
+        >,
+      ) =>
+        DateTime.now.pipe(
+          Effect.flatMap((now) =>
+            runtime.startTurn(
+              makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ...input }),
+            ),
+          ),
+        );
+      yield* startTurn({ ordinal: 1 });
+      const promptedTurn = yield* settledProviderTurn;
+      // Sends frames the agent writes after its idle report, then runs the wake they offer.
+      const wake = Effect.fnUntraced(function* (
+        frames: ReadonlyArray<EffectAcpSchema.SessionUpdate>,
+      ) {
+        yield* Effect.forEach(frames, send, { discard: true });
+        const offer = offers.at(0);
+        if (offer?.messageId === undefined || offer.dispatchIfCurrent === undefined) {
+          return yield* Effect.die("the agent's own frames must offer a wake");
+        }
+        yield* offer.dispatchIfCurrent(Effect.void);
+        yield* startTurn({
+          ordinal: 2,
+          messageId: offer.messageId,
+          messageCreatedBy: "agent",
+          messageCreationSource: "provider",
+          messageText: "Background activity updated",
+        });
+        return yield* settledProviderTurn;
+      });
+      return { promptedTurn, wake };
+    });
+
+    it.effect("omits the field from a prompted turn", () =>
+      Effect.gen(function* () {
+        const session = yield* openWorkStateSession("prompted");
+
+        assert.notProperty(session.promptedTurn, "nativeWakeStarted");
+      }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("records true on a wake the agent starts that errors before any output", () =>
+      Effect.gen(function* () {
+        const session = yield* openWorkStateSession("errors-before-output");
+
+        const wakeTurn = yield* session.wake([
+          {
+            sessionUpdate: "user_message",
+            messageId: "wake-prompt",
+            content: [{ type: "text", text: "A background task finished." }],
+          },
+          { sessionUpdate: "state_update", state: "running" },
+          { sessionUpdate: "state_update", state: "idle", stopReason: "error" },
+        ]);
+
+        assert.deepInclude(wakeTurn, { status: "failed", nativeWakeStarted: true });
+      }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("records false when a late tool update after idle offers the wake", () =>
+      Effect.gen(function* () {
+        const session = yield* openWorkStateSession("late-tool-update");
+
+        const wakeTurn = yield* session.wake([
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "late-tool",
+            title: "Terminal",
+            kind: "execute",
+            status: "completed",
+          },
+        ]);
+
+        assert.deepInclude(wakeTurn, { status: "completed", nativeWakeStarted: false });
+      }).pipe(Effect.provide(layerTest)),
+    );
+  });
 });
 
 describe("acpPostSettleContinuationOfferEvidence", () => {
@@ -15839,4 +16015,122 @@ describe("acpPostSettleContinuationOfferEvidence", () => {
       ),
     );
   });
+});
+
+describe("acpNativeWakeStartSignal", () => {
+  const sessionId = "session-wake-start";
+  const signals = (
+    frames: Readonly<Record<string, EffectAcpSchema.SessionUpdate>>,
+    session: Parameters<typeof acpNativeWakeStartSignal>[1],
+  ) =>
+    Object.fromEntries(
+      Object.entries(frames).map(([label, update]) => [
+        label,
+        acpNativeWakeStartSignal({ sessionId, update }, session),
+      ]),
+    );
+  const workState = { isProviderWakeNotification: undefined, reportsWorkState: true };
+  const noWorkState = { isProviderWakeNotification: undefined, reportsWorkState: false };
+
+  it("counts the agent's start reports only when it reports its work state", () => {
+    const starts = {
+      userMessage: {
+        sessionUpdate: "user_message",
+        messageId: "wake",
+        content: [{ type: "text", text: "wake" }],
+      },
+      userChunk: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "wake" } },
+      running: { sessionUpdate: "state_update", state: "running" },
+    } satisfies Record<string, EffectAcpSchema.SessionUpdate>;
+
+    assert.deepEqual(
+      { workState: signals(starts, workState), noWorkState: signals(starts, noWorkState) },
+      {
+        workState: { userMessage: true, userChunk: true, running: true },
+        noWorkState: { userMessage: false, userChunk: false, running: false },
+      },
+    );
+  });
+
+  it("counts text and tool calls only the model writes", () => {
+    const output = {
+      text: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } },
+      thought: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Hm" } },
+      message: {
+        sessionUpdate: "agent_message",
+        messageId: "reply",
+        content: [{ type: "text", text: "Done" }],
+      },
+      toolCall: { sessionUpdate: "tool_call", toolCallId: "read-1", title: "Read", kind: "read" },
+      emptyText: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "" } },
+    } satisfies Record<string, EffectAcpSchema.SessionUpdate>;
+
+    assert.deepEqual(signals(output, noWorkState), {
+      text: true,
+      thought: true,
+      message: true,
+      toolCall: true,
+      emptyText: false,
+    });
+  });
+
+  it("never counts a tool update, an idle or action report, a plan or usage", () => {
+    const trailing = {
+      toolUpdate: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "late-tool",
+        title: "Terminal",
+        kind: "execute",
+        status: "completed",
+      },
+      idle: { sessionUpdate: "state_update", state: "idle", stopReason: "error" },
+      requiresAction: { sessionUpdate: "state_update", state: "requires_action" },
+      plan: {
+        sessionUpdate: "plan",
+        entries: [{ content: "Check", priority: "high", status: "pending" }],
+      },
+      usage: { sessionUpdate: "usage_update", used: 10, size: 100 },
+    } satisfies Record<string, EffectAcpSchema.SessionUpdate>;
+
+    assert.deepEqual(signals(trailing, workState), {
+      toolUpdate: false,
+      idle: false,
+      requiresAction: false,
+      plan: false,
+      usage: false,
+    });
+  });
+
+  it.effect("counts Grok's task-completed prompt frames, not its other prompts", () =>
+    Effect.gen(function* () {
+      const grok = makeGrokAcpAdapterFlavor(
+        {
+          instanceId: ProviderInstanceId.make("grok-wake-start"),
+          settings: DEFAULT_GROK_SETTINGS,
+          environment: {},
+          hostPlatform: yield* HostProcess.Platform,
+          selfInvocation: yield* resolveSelfInvocation(),
+        },
+        yield* HostProcess.HomeDirectory,
+      );
+      const session = {
+        isProviderWakeNotification: grok.isProviderWakeNotification,
+        reportsWorkState: false,
+      };
+      const echo = (promptId: string) =>
+        acpNativeWakeStartSignal(
+          {
+            sessionId,
+            _meta: { promptId },
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "x" } },
+          },
+          session,
+        );
+
+      assert.deepEqual(
+        { wake: echo("task-completed-7"), userPrompt: echo("prompt-7") },
+        { wake: true, userPrompt: false },
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
 });

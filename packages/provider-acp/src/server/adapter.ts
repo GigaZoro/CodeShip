@@ -1958,7 +1958,7 @@ interface ActiveAcpTurn {
   /** Clock millis of the prompt's last progress, for `promptInactivityTimeout`. */
   lastProgressAt: number;
   inactivityWatchdog: Fiber.Fiber<void> | undefined;
-  // Set only on a native wake turn: whether the provider produced output for it.
+  // Set only on a native wake turn: whether the agent opened a native turn for it.
   nativeWakeStarted: boolean | undefined;
 }
 
@@ -1999,6 +1999,37 @@ function acpRootSessionUpdateIngestsOutput(
       return parseSessionUpdateEvent(notification).events.some(
         (event) => event._tag === "ToolCallUpdated" || event._tag === "PlanUpdated",
       );
+    default:
+      return false;
+  }
+}
+
+/**
+ * A root frame proving the agent opened a native turn: ACP has no single start frame, so this
+ * takes the agent's own start reports, else text or a tool call only the model writes. A tool
+ * update can trail a turn that already ended, so it proves nothing.
+ */
+export function acpNativeWakeStartSignal(
+  notification: EffectAcpSchema.SessionNotification,
+  session: {
+    readonly isProviderWakeNotification: AcpAdapterV2Flavor["isProviderWakeNotification"];
+    readonly reportsWorkState: boolean;
+  },
+): boolean {
+  if (session.isProviderWakeNotification?.(notification) === true) return true;
+  const update = notification.update;
+  switch (update.sessionUpdate) {
+    case "user_message":
+    case "user_message_chunk":
+      return session.reportsWorkState;
+    case "state_update":
+      return session.reportsWorkState && update.state === "running";
+    case "agent_message_chunk":
+    case "agent_thought_chunk":
+    case "agent_message":
+    case "agent_thought":
+    case "tool_call":
+      return acpRootSessionUpdateIngestsOutput(notification);
     default:
       return false;
   }
@@ -7057,7 +7088,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             context?.nativeWakeStarted === false &&
             !context.finalized &&
             notification.sessionId === context.nativeThreadId &&
-            acpRootSessionUpdateIngestsOutput(notification)
+            acpNativeWakeStartSignal(notification, {
+              isProviderWakeNotification: flavor.isProviderWakeNotification,
+              reportsWorkState: followsAgentWorkState,
+            })
           ) {
             context.nativeWakeStarted = true;
             const runningTurn = providerTurnPayload(context, "running", null);
