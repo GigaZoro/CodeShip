@@ -2226,10 +2226,10 @@ export const layerWithOptions = (
         },
       );
 
-      // A close that outlives its deadline goes on, and shutdown waits for it: Effect detaches a
-      // closing scope from its parent, so closing sessionScopes alone would let a session's processes
-      // outlive the server's teardown.
-      const lateScopeCloses = new Set<Fiber.Fiber<Exit.Exit<void>>>();
+      // A close goes on when its caller stops waiting for it, at the deadline or by interruption, and
+      // shutdown waits for it: Effect detaches a closing scope from its parent, so closing
+      // sessionScopes alone would let a session's processes outlive the server's teardown.
+      const pendingScopeCloses = new Set<Fiber.Fiber<Exit.Exit<void>>>();
 
       // Scope close can wedge on a misbehaving adapter finalizer (e.g. a
       // provider process that never yields its message stream).
@@ -2237,11 +2237,18 @@ export const layerWithOptions = (
         scope: Scope.Closeable,
         annotations: { readonly providerSessionId?: ProviderSessionId; readonly reason: string },
       ) {
-        // scope-close-awaited: joined below, and a late close is tracked in lateScopeCloses.
+        // scope-close-awaited: joined below, and tracked in pendingScopeCloses until it ends.
         const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
           Effect.tap(() => Effect.sync(() => scopeWorkspaces.delete(scope))),
           Effect.exit,
           Effect.forkDetach({ startImmediately: true }),
+          Effect.tap((fiber) =>
+            Effect.sync(() => {
+              pendingScopeCloses.add(fiber);
+              fiber.addObserver(() => pendingScopeCloses.delete(fiber));
+            }),
+          ),
+          Effect.uninterruptible,
         );
         const closeExit = yield* withinScopeCloseDeadline(Fiber.join(closeFiber));
         if (Option.isNone(closeExit)) {
@@ -2249,7 +2256,6 @@ export const layerWithOptions = (
             ...annotations,
             timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
           });
-          lateScopeCloses.add(closeFiber);
           yield* Fiber.join(closeFiber).pipe(
             Effect.flatMap((exit) =>
               Exit.isFailure(exit)
@@ -2262,7 +2268,6 @@ export const layerWithOptions = (
                     annotations,
                   ),
             ),
-            Effect.ensuring(Effect.sync(() => lateScopeCloses.delete(closeFiber))),
             Effect.forkDetach,
           );
         }
@@ -4295,9 +4300,9 @@ export const layerWithOptions = (
       const sessionScopes = yield* Scope.make("parallel");
       const shutdown = Effect.gen(function* () {
         const activeSessions = [...(yield* Ref.get(sessions)).values()];
-        // A close that ran late before shutdown shares the releases' deadline; one a shutdown release
+        // A close that started before shutdown shares the releases' deadline; one a shutdown release
         // gives up on has had its deadline already.
-        const earlierLateCloses = [...lateScopeCloses];
+        const earlierCloses = [...pendingScopeCloses];
         const releaseActiveSessions = Effect.forEach(
           activeSessions,
           (entry) =>
@@ -4314,19 +4319,20 @@ export const layerWithOptions = (
             ),
           { concurrency: "unbounded", discard: true },
         );
-        const awaitEarlierLateCloses = withinScopeCloseDeadline(
-          Fiber.awaitAll(earlierLateCloses),
-        ).pipe(
+        const awaitEarlierCloses = withinScopeCloseDeadline(Fiber.awaitAll(earlierCloses)).pipe(
           Effect.flatMap((done) =>
             Option.isNone(done)
-              ? Effect.logWarning("orchestration-v2.provider-session-late-scope-closes-timeout", {
-                  count: earlierLateCloses.length,
-                  timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
-                })
+              ? Effect.logWarning(
+                  "orchestration-v2.provider-session-earlier-scope-closes-timeout",
+                  {
+                    count: earlierCloses.length,
+                    timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
+                  },
+                )
               : Effect.void,
           ),
         );
-        yield* Effect.all([releaseActiveSessions, awaitEarlierLateCloses], {
+        yield* Effect.all([releaseActiveSessions, awaitEarlierCloses], {
           concurrency: "unbounded",
           discard: true,
         }).pipe(Effect.withSpan("ProviderSessionManager.shutdown"));
