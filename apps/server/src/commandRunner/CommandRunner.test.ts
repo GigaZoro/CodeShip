@@ -4743,6 +4743,26 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         );
         assert.isTrue(NodeFS.existsSync(NodePath.join(directory, "launch-cancelled")));
         assert.isTrue(published);
+        const job = windowsJobName(NodePath.basename(directory));
+        // Cleanup that has no pid proves the host by its folder; one that read the late pid checks its identity.
+        assert.deepEqual(
+          {
+            launchStops: fixture.launchStops,
+            stops: fixture.stopRequests.map((args) => args.slice(0, 3)),
+          },
+          state === "running"
+            ? {
+                launchStops: [
+                  [
+                    "stop-launch",
+                    job,
+                    ["command", job, directory].map((value) => `"${value}"`).join(" "),
+                  ],
+                ],
+                stops: [],
+              }
+            : { launchStops: [], stops: [["stop", job, String(host.pid)]] },
+        );
         assert.equal(fixture.state.kills, 1);
         assert.isFalse(fixture.processes.get(host.pid)!.alive);
       }),

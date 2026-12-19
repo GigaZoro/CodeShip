@@ -424,31 +424,61 @@ class Fixture {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("stops a launch's job only when a member's command line names that launch's folder", () =>
-    Effect.gen(function* () {
-      const { host, home, path, name, spawner, invoke, commandFolder, assertJobGone } =
-        yield* fixture;
-      const member = yield* processPipe;
-      const source = `const s=require('node:net').connect(${JSON.stringify(member.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit());`;
-      const folder = yield* commandFolder("command");
-      const running = yield* spawner.spawn(
-        ChildProcess.make(host, ["command", name, folder, home, process.execPath, "-e", source]),
-      );
-      yield* member.started;
-      assert.include(
-        yield* invoke(["stop-launch", name, path.join(home, "another-command")]),
-        "not ours",
-      );
-      assert.isTrue(yield* running.isRunning);
-      assert.equal(
-        yield* invoke(["stop-launch", windowsJobName(NodeCrypto.randomUUID()), folder]),
-        "Job already gone.\r\n",
-      );
-      yield* invoke(["stop-launch", name, folder]);
-      yield* member.ended;
-      yield* running.exitCode;
-      yield* assertJobGone();
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  it.live(
+    "stops a launch's job only when a member's command line holds that launch's host arguments",
+    () =>
+      Effect.gen(function* () {
+        const { fs, host, home, path, name, invoke, commandFolder, assertJobGone } = yield* fixture;
+        const member = yield* processPipe;
+        const script = path.join(home, "member.cjs");
+        yield* fs.writeFileString(
+          script,
+          `const s=require('node:net').connect(${JSON.stringify(member.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit());`,
+        );
+        const folder = yield* commandFolder("command-10");
+        // The command runner's launcher creates the host through WMI with each argument quoted.
+        const quoted = (value: string) => `"${value}"`;
+        const hostArguments = (directory: string) =>
+          ["command", name, directory].map(quoted).join(" ");
+        const running = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeChildProcess.spawn(
+              host,
+              [hostArguments(folder), ...[home, process.execPath, script].map(quoted)],
+              {
+                argv0: quoted(host),
+                windowsVerbatimArguments: true,
+                windowsHide: true,
+                stdio: "ignore",
+              },
+            ),
+          ),
+          (child) =>
+            Effect.sync(() => {
+              child.kill();
+            }),
+        );
+        const exit = exited(running);
+        yield* member.started;
+        // The closing quote keeps a folder whose name the host's folder starts with from matching it.
+        assert.include(
+          yield* invoke(["stop-launch", name, hostArguments(path.join(home, "command-1"))]),
+          "not ours",
+        );
+        assert.isNull(running.exitCode);
+        assert.equal(
+          yield* invoke([
+            "stop-launch",
+            windowsJobName(NodeCrypto.randomUUID()),
+            hostArguments(folder),
+          ]),
+          "Job already gone.\r\n",
+        );
+        yield* invoke(["stop-launch", name, hostArguments(folder)]);
+        yield* member.ended;
+        yield* Effect.promise(() => exit);
+        yield* assertJobGone();
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.live("tells whether a live process's command line names a text", () =>
