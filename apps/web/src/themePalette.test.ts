@@ -13,7 +13,6 @@ import {
   applyThemePalettePreview,
   CALM_STATUS_VARIABLES,
   CALM_DONE_UNREAD_VARIABLE,
-  calmStatusVariables,
   canonicalThemePreference,
   contextChipVariables,
   getThemeDefinition,
@@ -25,6 +24,7 @@ import {
   getCustomThemes,
   getStandardPaintedThemeColors,
   diffToolVariables,
+  DRAFT_ROW_TINT,
   getStandardThemeColors,
   getStoredCustomThemeCollection,
   invalidateCustomThemes,
@@ -37,6 +37,8 @@ import {
   resolveDesktopTheme,
   resolveThemeAppearance,
   serializeThemeFile,
+  SIDEBAR_RECEDED_FOREGROUND_VARIABLE,
+  statusTextVariables,
   T3_CHAT_THEME,
   GROVE_THEME,
   updateCustomTheme,
@@ -731,7 +733,7 @@ describe("calm status colors", () => {
   it("keeps every calm status color at AA on every surface it is painted on", () => {
     const failures: string[] = [];
     for (const { name, colors } of palettes) {
-      const variables = calmStatusVariables(colors);
+      const variables = statusTextVariables(colors);
       const canvas = opaque(colors.canvas, "#ffffff");
       const sidebar = opaque(colors.sidebar, canvas);
       const popover = opaque(colors.surfaceOverlay, canvas);
@@ -760,11 +762,11 @@ describe("calm status colors", () => {
 
   it("solves done-unread like the quiet color when a theme sets no status roles", () => {
     for (const { name, colors } of palettes) {
-      const variables = calmStatusVariables(colors);
+      const variables = statusTextVariables(colors);
       expect(variables[CALM_DONE_UNREAD_VARIABLE], name).toBe(
         variables[CALM_STATUS_VARIABLES.calm],
       );
-      expect(calmStatusVariables(colors, {}), name).toEqual(variables);
+      expect(statusTextVariables(colors, {}), name).toEqual(variables);
     }
   });
 
@@ -782,7 +784,7 @@ describe("calm status colors", () => {
         alarmSurface: opaque("#ff3355", canvas, dark ? 0.16 : 0.08),
         doneUnreadSurface: opaque("#33aaff", canvas, dark ? 0.16 : 0.08),
       };
-      const variables = calmStatusVariables(colors, roles);
+      const variables = statusTextVariables(colors, roles);
       const pairs = [
         [CALM_STATUS_VARIABLES.attention, roles.attentionSurface],
         [CALM_STATUS_VARIABLES.alarm, roles.alarmSurface],
@@ -801,7 +803,7 @@ describe("calm status colors", () => {
   it("keeps the fallback surfaces of the status roles readable in every built-in theme", () => {
     const failures: string[] = [];
     for (const { name, colors } of palettes) {
-      const variables = calmStatusVariables(colors);
+      const variables = statusTextVariables(colors);
       const canvas = opaque(colors.canvas, "#ffffff");
       const fallbacks = [
         [CALM_STATUS_VARIABLES.attention, colors.warningSurface],
@@ -812,6 +814,32 @@ describe("calm status colors", () => {
         const ratio = contrastRatio(variables[variable], opaque(surface, canvas));
         if (ratio < 4.5)
           failures.push(`${name}: ${variable} on its fallback surface ${ratio.toFixed(2)}`);
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  // A receded working row rests on the sidebar, on the hover tint while a file is dragged over it,
+  // on the selected surface during a sweep, or on its draft tint; its text needs 4.5:1 on each.
+  it("keeps a receded row's resting text at AA on every surface the row rests on", () => {
+    expect(NodeFS.readFileSync(new URL("./index.css", import.meta.url), "utf8")).toMatch(
+      /--color-sidebar-receded-foreground:\s*color-mix\(\s*in oklab,\s*var\(--sidebar-receded-foreground,/,
+    );
+    const failures: string[] = [];
+    for (const { name, colors } of palettes) {
+      const receded = statusTextVariables(colors)[SIDEBAR_RECEDED_FOREGROUND_VARIABLE];
+      const canvas = opaque(colors.canvas, "#ffffff");
+      const sidebar = opaque(colors.sidebar, canvas);
+      const surfaces = {
+        sidebar,
+        sidebarRowHover: opaque(colors.sidebarRowHover, sidebar),
+        sidebarRowSelected: opaque(colors.sidebarRowSelected, sidebar),
+        draft: opaque(colors.warning, sidebar, DRAFT_ROW_TINT),
+      };
+      for (const [surfaceName, surface] of Object.entries(surfaces)) {
+        const ratio = contrastRatio(receded, surface);
+        if (ratio < 4.5)
+          failures.push(`${name}: receded text on ${surfaceName} ${ratio.toFixed(2)}`);
       }
     }
     expect(failures).toEqual([]);

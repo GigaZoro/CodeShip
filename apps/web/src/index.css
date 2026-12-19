@@ -300,7 +300,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-warning: var(--warning);
   --color-warning-surface: var(--warning-surface);
   --color-error-foreground: var(--error-foreground);
-  /* Calm status colors, solved for every sidebar row state (calmStatusVariables); the contrast
+  /* Calm status colors, solved for every sidebar row state (statusTextVariables); the contrast
      setting can raise them, never lower them below AA. */
   --color-calm-quiet: color-mix(
     in oklab,
@@ -320,6 +320,13 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-calm-done-unread: color-mix(
     in oklab,
     var(--calm-status-done-unread, var(--muted-foreground)),
+    var(--appearance-contrast-target) var(--appearance-contrast-boost)
+  );
+  /* A receded working row's resting text: dimmer than a receded row's title, still AA on every
+     surface the row rests on (statusTextVariables). The contrast setting can raise it. */
+  --color-sidebar-receded-foreground: color-mix(
+    in oklab,
+    var(--sidebar-receded-foreground, var(--sidebar-muted-foreground)),
     var(--appearance-contrast-target) var(--appearance-contrast-boost)
   );
   --color-status-attention-surface: var(--status-attention-surface, var(--warning-surface));

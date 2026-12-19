@@ -21,7 +21,10 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
+import stylesheet from "~/index.css?inline";
+
 import { render } from "../../../test/render";
+import { applyThemePalette } from "../../themePalette";
 import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
@@ -612,5 +615,138 @@ describe("SidebarThreadRow marker priority", () => {
     await expect
       .element(screen.getByRole("img", { name: "Finished, not yet opened" }))
       .toBeInTheDocument();
+  });
+});
+
+describe("SidebarThreadRow receded working rows", () => {
+  // Paints the row's resting surface, then the text at the opacity it inherits, as Chromium would.
+  function paintedContrast(text: HTMLElement, sidebar: HTMLElement): number {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true })!;
+    const pixel = () => {
+      const [r = 0, g = 0, b = 0] = context.getImageData(0, 0, 1, 1).data;
+      return [r, g, b];
+    };
+    const chain: HTMLElement[] = [];
+    for (let node: HTMLElement | null = text; node && node !== sidebar; node = node.parentElement) {
+      chain.unshift(node);
+    }
+    context.fillStyle = getComputedStyle(sidebar).backgroundColor;
+    context.fillRect(0, 0, 1, 1);
+    let opacity = 1;
+    for (const node of chain) {
+      const style = getComputedStyle(node);
+      opacity *= Number(style.opacity);
+      context.globalAlpha = opacity;
+      context.fillStyle = style.backgroundColor;
+      context.fillRect(0, 0, 1, 1);
+    }
+    const surface = pixel();
+    context.globalAlpha = opacity;
+    context.fillStyle = getComputedStyle(text).color;
+    context.fillRect(0, 0, 1, 1);
+    const luminance = (channels: number[]) => {
+      const [r, g, b] = channels.map((value) => {
+        const normalized = value / 255;
+        return normalized <= 0.03928 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+    };
+    const [painted, beneath] = [luminance(pixel()), luminance(surface)];
+    return (Math.max(painted, beneath) + 0.05) / (Math.min(painted, beneath) + 0.05);
+  }
+
+  function visibleTextElements(row: HTMLElement): HTMLElement[] {
+    return Array.from(row.querySelectorAll<HTMLElement>("*")).filter((node) => {
+      const ownText = Array.from(node.childNodes).some(
+        (child) => child.nodeType === Node.TEXT_NODE && child.textContent?.trim(),
+      );
+      // A project's monogram stands in for its logo, which WCAG exempts as a logotype.
+      if (!ownText || node.closest('[data-slot="project-monogram"]')) return false;
+      const box = node.getBoundingClientRect();
+      return box.width > 1 && box.height > 1 && node.checkVisibility({ opacityProperty: true });
+    });
+  }
+
+  it("keeps every resting text of a working row at AA in Calm and Vivid, light and dark", async () => {
+    using env = setup();
+    const root = document.documentElement;
+    const style = document.createElement("style");
+    style.textContent = stylesheet;
+    document.head.append(style);
+    using _style = {
+      [Symbol.dispose]: () => {
+        style.remove();
+        delete root.dataset.statusColors;
+        root.classList.remove("dark");
+        applyThemePalette("system", "light");
+      },
+    };
+    const thread = makeShell(localEnvId, {
+      id: ThreadId.make("thread-receded-working"),
+      title: "Refactor the settings panel",
+      status: "running",
+      latestRunId: RunId.make("run-receded-working"),
+      activeRunId: RunId.make("run-receded-working"),
+    });
+    // A draft row rests on its warning tint instead of the sidebar.
+    const draftThread = makeShell(localEnvId, {
+      id: ThreadId.make("thread-receded-draft"),
+      title: "Write the release notes",
+      status: "running",
+      latestRunId: RunId.make("run-receded-draft"),
+      activeRunId: RunId.make("run-receded-draft"),
+    });
+    useComposerDraftStore
+      .getState()
+      .setPrompt(scopeThreadRef(localEnvId, draftThread.id), "Unsent follow-up");
+
+    await using screen = await render(
+      <RegistryContext.Provider value={env.registry}>
+        <TooltipProvider delay={0}>
+          <div data-testid="sidebar" className="bg-sidebar">
+            <ul>
+              <SortableThreadRow {...makeRowProps({ thread })} />
+              <SortableThreadRow {...makeRowProps({ thread, variant: "folder" })} />
+              <SortableThreadRow {...makeRowProps({ thread: draftThread, variant: "folder" })} />
+            </ul>
+          </div>
+        </TooltipProvider>
+      </RegistryContext.Provider>,
+    );
+    await expect.element(screen.getByTestId("sidebar-row-card")).toBeVisible();
+    await expect
+      .element(screen.getByTestId("sidebar-draft-indicator-thread-receded-draft"))
+      .toBeInTheDocument();
+    const sidebar = screen.getByTestId("sidebar").element() as HTMLElement;
+    const rows = Array.from(
+      sidebar.querySelectorAll<HTMLElement>(
+        '[data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"]',
+      ),
+    );
+
+    const checked: string[] = [];
+    const failures: string[] = [];
+    for (const statusColors of ["calm", "vivid"] as const) {
+      for (const appearance of ["light", "dark"] as const) {
+        root.dataset.statusColors = statusColors;
+        root.classList.toggle("dark", appearance === "dark");
+        applyThemePalette("system", appearance);
+        for (const row of rows) {
+          for (const text of visibleTextElements(row)) {
+            const label = `${statusColors} ${appearance} ${row.dataset.testid}: "${text.textContent?.trim()}"`;
+            checked.push(label);
+            const ratio = paintedContrast(text, sidebar);
+            if (ratio < 4.5) failures.push(`${label} ${ratio.toFixed(2)}`);
+          }
+        }
+      }
+    }
+    expect(checked.some((label) => label.includes('"Working"'))).toBe(true);
+    expect(checked.some((label) => label.includes("Refactor the settings panel"))).toBe(true);
+    expect(checked.some((label) => label.includes("Write the release notes"))).toBe(true);
+    expect(failures).toEqual([]);
   });
 });
