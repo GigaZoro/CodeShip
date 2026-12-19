@@ -1,6 +1,6 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { parseSync } from "vite-plus";
+import { parseSync, Visitor } from "vite-plus";
 import { describe, expect, it } from "vite-plus/test";
 
 /** Dynamic imports cannot create Metro initialization cycles: they resolve after both modules initialize. */
@@ -210,40 +210,71 @@ interface ModuleShape {
   readonly starExportSpecifiers: ReadonlyArray<string>;
 }
 
-const moduleShapes = new Map<string, ModuleShape>();
-
-function readModuleShape(file: string): ModuleShape {
-  const cached = moduleShapes.get(file);
-  if (cached) return cached;
-  const { module, errors } = parseSync(file, NodeFS.readFileSync(file, "utf8"));
-  if (errors.length > 0) {
-    throw new Error(`${file} does not parse: ${errors[0]!.message}`);
+function moduleShapeOf(file: string, source: string): ModuleShape {
+  const parsed = parseSync(file, source);
+  if (parsed.errors.length > 0) {
+    throw new Error(`${file} does not parse: ${parsed.errors[0]!.message}`);
   }
   const valueImports: ValueImport[] = [];
   const ownExports = new Set<string>();
   const starExportSpecifiers: string[] = [];
-  for (const { moduleRequest, entries } of module.staticImports) {
-    for (const { importName, isType } of entries) {
-      if (isType || importName.kind === "NamespaceObject") continue;
+  const namespaceSpecifiers = new Map<string, string>();
+  const importNameStarts = new Set<number>();
+  for (const { moduleRequest, entries } of parsed.module.staticImports) {
+    for (const { importName, localName, isType } of entries) {
+      if (importName.start !== null) importNameStarts.add(importName.start);
+      if (isType) continue;
+      if (importName.kind === "NamespaceObject") {
+        namespaceSpecifiers.set(localName.value, moduleRequest.value);
+        continue;
+      }
       valueImports.push({
         specifier: moduleRequest.value,
         name: importName.kind === "Default" ? "default" : importName.name!,
       });
     }
   }
-  for (const { entries } of module.staticExports) {
+  if (namespaceSpecifiers.size > 0) {
+    const useMember = (namespace: string, name: string) => {
+      const specifier = namespaceSpecifiers.get(namespace);
+      if (specifier !== undefined) valueImports.push({ specifier, name });
+    };
+    new Visitor({
+      MemberExpression(node) {
+        if (!node.computed && node.object.type === "Identifier") {
+          useMember(node.object.name, node.property.name);
+        }
+      },
+      JSXMemberExpression(node) {
+        if (node.object.type === "JSXIdentifier") useMember(node.object.name, node.property.name);
+      },
+    }).visit(parsed.program);
+  }
+  for (const { entries } of parsed.module.staticExports) {
     for (const { moduleRequest, importName, exportName, isType } of entries) {
+      if (isType) continue;
       if (exportName.kind === "Default") ownExports.add("default");
       if (exportName.kind === "Name") ownExports.add(exportName.name!);
       if (moduleRequest === null) continue;
+      // oxc gives `export { local }` of an imported binding that import's request and name span,
+      // and the import loop above has already read it.
+      if (importName.start !== null && importNameStarts.has(importName.start)) continue;
       if (importName.kind === "AllButDefault") {
         starExportSpecifiers.push(moduleRequest.value);
-      } else if (!isType && importName.kind === "Name") {
+      } else if (importName.kind === "Name") {
         valueImports.push({ specifier: moduleRequest.value, name: importName.name! });
       }
     }
   }
-  const shape = { valueImports, ownExports, starExportSpecifiers };
+  return { valueImports, ownExports, starExportSpecifiers };
+}
+
+const moduleShapes = new Map<string, ModuleShape>();
+
+function readModuleShape(file: string): ModuleShape {
+  const cached = moduleShapes.get(file);
+  if (cached) return cached;
+  const shape = moduleShapeOf(file, NodeFS.readFileSync(file, "utf8"));
   moduleShapes.set(file, shape);
   return shape;
 }
@@ -252,31 +283,32 @@ interface ExportedNames {
   readonly names: ReadonlySet<string>;
   /** Re-exports a package or a file outside `src`, whose names this test does not list. */
   readonly open: boolean;
+  readonly files: ReadonlySet<string>;
 }
 
 function exportedNames(
   file: string,
   platform: Platform,
-  visiting: Set<string> = new Set(),
+  files: Set<string> = new Set(),
 ): ExportedNames {
   const shape = readModuleShape(file);
   const names = new Set(shape.ownExports);
   let open = false;
-  visiting.add(file);
+  files.add(file);
   for (const specifier of shape.starExportSpecifiers) {
     const target = resolveRelative(file, specifier, PLATFORM_EXTENSION_ORDER[platform]);
     if (target === null) {
       open = true;
       continue;
     }
-    if (visiting.has(target)) continue;
-    const reexported = exportedNames(target, platform, visiting);
+    if (files.has(target)) continue;
+    const reexported = exportedNames(target, platform, files);
     open ||= reexported.open;
     for (const name of reexported.names) {
       if (name !== "default") names.add(name);
     }
   }
-  return { names, open };
+  return { names, open, files };
 }
 
 /** Metro picks a platform file per import, so a name only the base file exports is `undefined` on that platform. */
@@ -290,8 +322,10 @@ function findImportsMissingFromResolvedModule(graph: PlatformGraph) {
       if (/\.(android|ios|native)\.tsx?$/.test(target)) platformFileImports += 1;
       const exported = exportedNames(target, graph.platform);
       if (!exported.open && !exported.names.has(name)) {
+        const [, ...reexported] = [...exported.files].map((f) => NodePath.relative(SOURCE_ROOT, f));
         missing.push(
-          `${NodePath.relative(SOURCE_ROOT, file)} imports ${name} from ${NodePath.relative(SOURCE_ROOT, target)}`,
+          `${NodePath.relative(SOURCE_ROOT, file)} imports ${name} from ${NodePath.relative(SOURCE_ROOT, target)}` +
+            (reexported.length > 0 ? `, which re-exports ${reexported.join(", ")}` : ""),
         );
       }
     }
@@ -308,10 +342,71 @@ describe("mobile dependency graph", () => {
     expect(findCycles(graph)).toEqual([]);
   });
 
-  it.each(PLATFORMS)("finds every value import in the module %s resolves", (platform) => {
+  it.each(PLATFORMS)("has no value imports missing under %s resolution", (platform) => {
     const graph = graphs.find((candidate) => candidate.platform === platform)!;
     const { missing, platformFileImports } = findImportsMissingFromResolvedModule(graph);
     expect(platformFileImports).toBeGreaterThan(20);
     expect(missing).toEqual([]);
+  });
+});
+
+describe("module shape", () => {
+  it("reads a re-exported imported binding by the name it was imported under", () => {
+    const shape = moduleShapeOf(
+      "barrel.ts",
+      'export { Icon, c };\nimport Icon from "./icon";\nimport { b as c } from "./m";',
+    );
+
+    expect(shape).toEqual({
+      valueImports: [
+        { specifier: "./icon", name: "default" },
+        { specifier: "./m", name: "b" },
+      ],
+      ownExports: new Set(["Icon", "c"]),
+      starExportSpecifiers: [],
+    });
+  });
+
+  it("reads names an export statement takes from another module", () => {
+    const shape = moduleShapeOf(
+      "barrel.ts",
+      'export { x, default as y, type T } from "./r";\nexport * from "./s";\nexport * as ns from "./t";',
+    );
+
+    expect(shape).toEqual({
+      valueImports: [
+        { specifier: "./r", name: "x" },
+        { specifier: "./r", name: "default" },
+      ],
+      ownExports: new Set(["x", "y", "ns"]),
+      starExportSpecifiers: ["./s"],
+    });
+  });
+
+  it("leaves type-only exports out of the names a module exports at runtime", () => {
+    const shape = moduleShapeOf(
+      "types.ts",
+      'export type T = number;\nexport interface I {}\nexport type * from "./u";\nexport const k = 1;',
+    );
+
+    expect(shape).toEqual({
+      valueImports: [],
+      ownExports: new Set(["k"]),
+      starExportSpecifiers: [],
+    });
+  });
+
+  it("reads the members a module uses through a namespace import", () => {
+    const shape = moduleShapeOf(
+      "screen.tsx",
+      'import * as Dialog from "./Dialog";\nexport const S = () => <Dialog.Root title={Dialog.title}><Dialog.Content.Inner /></Dialog.Root>;',
+    );
+
+    expect(shape.valueImports).toEqual([
+      { specifier: "./Dialog", name: "Root" },
+      { specifier: "./Dialog", name: "title" },
+      { specifier: "./Dialog", name: "Content" },
+      { specifier: "./Dialog", name: "Root" },
+    ]);
   });
 });
