@@ -15,8 +15,10 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
+import { usageScanSettings } from "@t3tools/shared/usageScanSettings";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import {
   USAGE_CONTRACT_VERSION,
   UsageDay,
@@ -57,6 +59,7 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as AntigravityUsage from "../provider/Drivers/AntigravityUsage.ts";
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
+import { BUILT_IN_USAGE_DRIVERS } from "../provider/builtInDrivers.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
 import * as UsageService from "./UsageService.ts";
@@ -9603,6 +9606,130 @@ describe("UsageService", () => {
           }),
         ),
       );
+    }).pipe(Effect.scoped),
+  );
+
+  const clientSettingsKeyAfterRestart = (input: {
+    readonly home: string;
+    readonly settings: Parameters<typeof ServerSettings.layerTest>[0];
+    readonly environment: NodeJS.ProcessEnv;
+  }) =>
+    Effect.gen(function* () {
+      const settingsService = yield* ServerSettings.ServerSettingsService;
+      const service = yield* UsageService.make;
+      return service.clientSettingsKey(yield* settingsService.getSettings);
+    }).pipe(Effect.provide(layerService({ prefix: "usage-service-restart-key-test", ...input })));
+
+  it.effect("changes the client settings key when a restart moves a reader's folders", () =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+      const codexHome = (name: string) => NodePath.join(home, name, "secret-codex-home");
+
+      const before = yield* clientSettingsKeyAfterRestart({
+        home,
+        settings: { providerInstances: {} },
+        environment: { CODEX_HOME: codexHome("before") },
+      });
+      const after = yield* clientSettingsKeyAfterRestart({
+        home,
+        settings: { providerInstances: {} },
+        environment: { CODEX_HOME: codexHome("after") },
+      });
+
+      assert.notStrictEqual(after, before);
+      for (const key of [before, after]) assert.notInclude(key, "secret-codex-home");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("changes the client settings key when a restart moves the home folder", () =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+
+      const keys = yield* Effect.forEach(["first", "second"], (name) =>
+        clientSettingsKeyAfterRestart({
+          home: NodePath.join(home, name),
+          settings: { providerInstances: {} },
+          // Only the home directory moves; every variable stays.
+          environment: {
+            HOME: home,
+            GROK_HOME: NodePath.join(home, "grok"),
+            PI_CODING_AGENT_DIR: NodePath.join(home, "pi"),
+            OPENCODE_DATA_DIR: NodePath.join(home, "opencode"),
+            ANTIGRAVITY_DATA_DIR: NodePath.join(home, "antigravity"),
+          },
+        }),
+      );
+
+      assert.notStrictEqual(keys[1], keys[0]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps the client settings key when a restart changes only unread variables", () =>
+    Effect.gen(function* () {
+      const { settings, home } = yield* setup;
+
+      const keys = yield* Effect.forEach(["51000", "51001"], (port) =>
+        clientSettingsKeyAfterRestart({ home, settings, environment: { T3CODE_PORT: port } }),
+      );
+
+      assert.strictEqual(keys[1], keys[0]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("declares every environment variable a built-in usage reader reads", () =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+      const undeclared = yield* Effect.forEach(
+        BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
+          driver.usage === undefined ? [] : [{ driver, reader: driver.usage }],
+        ),
+        Effect.fnUntraced(function* ({ driver, reader }) {
+          const read = new Set<string>();
+          const record = (name: string | symbol) => {
+            if (typeof name === "string") read.add(name);
+          };
+          const instance = {
+            instanceId: ProviderInstanceId.make(driver.driverKind),
+            config: driver.defaultConfig(),
+            environment: new Proxy({} as NodeJS.ProcessEnv, {
+              get: (target, name) => {
+                record(name);
+                return Reflect.get(target, name);
+              },
+              has: (target, name) => {
+                record(name);
+                return Reflect.has(target, name);
+              },
+            }),
+            configured: false,
+          };
+          if (reader.kind === "transcripts") {
+            yield* reader.directories(instance, { awaitRefresh: true });
+          } else {
+            yield* reader.scan({
+              instances: [instance],
+              settings: usageScanSettings(DEFAULT_SERVER_SETTINGS),
+              windowStartMs: 0,
+              retentionCutoffMs: 0,
+              awaitRefresh: true,
+            });
+          }
+          const declared = new Set(reader.environmentVariables);
+          return [...read]
+            .filter((name) => !declared.has(name))
+            .map((name) => `${reader.provider}: ${name}`);
+        }),
+      ).pipe(
+        Effect.provide(
+          layerService({
+            prefix: "usage-service-reader-environment-test",
+            home,
+            settings: { providerInstances: {} },
+          }),
+        ),
+      );
+
+      assert.deepStrictEqual(undeclared.flat(), []);
     }).pipe(Effect.scoped),
   );
 

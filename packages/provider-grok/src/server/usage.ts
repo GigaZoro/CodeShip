@@ -200,6 +200,7 @@ export const grokUsageReader: ProviderUsageReader<GrokSettings, Path.Path> = {
   kind: "transcripts",
   provider: "grok",
   format: grokUsageFormat,
+  environmentVariables: ["GROK_HOME", "HOME", "USERPROFILE"],
   directories: Effect.fn("grokUsageReader.directories")(function* ({ environment }) {
     const path = yield* Path.Path;
     const home = grokHomePath(path, environment, yield* HostProcess.HomeDirectory);

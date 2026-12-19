@@ -186,6 +186,10 @@ const scanReaders = BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
   driver.usage?.kind === "scan" ? [{ driver, reader: driver.usage }] : [],
 );
 
+const readerEnvironmentVariables = new Set(
+  BUILT_IN_USAGE_DRIVERS.flatMap(({ usage }) => usage?.environmentVariables ?? []),
+);
+
 const providerRateModels = new Map(
   BUILT_IN_USAGE_DRIVERS.flatMap(({ usage }) =>
     usage?.rateModel === undefined ? [] : [[usage.provider, usage.rateModel] as const],
@@ -367,9 +371,22 @@ export const make = Effect.gen(function* () {
   const settingsKeySecret = yield* (yield* ServerSecretStore.ServerSecretStore)
     .getOrCreateRandom("usage-settings-key", 32)
     .pipe(Effect.orDie);
+  // Host values place readers' folders too. They change only with a restart, so the scan key
+  // within this process leaves them out. Windows reads variable names without regard to case.
+  const readerEnvironment = yield* mergeProviderInstanceEnvironment(undefined, hostEnvironment);
+  const hostReadKey = JSON.stringify({
+    home: yield* HostProcess.HomeDirectory,
+    environment: Object.entries(readerEnvironment)
+      .filter(([name]) =>
+        readerEnvironmentVariables.has(hostPlatform === "win32" ? name.toUpperCase() : name),
+      )
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  });
   const clientSettingsKey = (settings: ServerSettingsValue) =>
     NodeCrypto.createHmac("sha256", settingsKeySecret)
       .update(usageScanSettingsKey(settings))
+      .update("\0")
+      .update(hostReadKey)
       .digest("base64url");
 
   const fileCache: ScanCache = new Map();

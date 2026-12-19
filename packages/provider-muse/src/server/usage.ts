@@ -122,6 +122,8 @@ export const museUsageReader: ProviderUsageReader<
   kind: "transcripts",
   provider: "muse",
   format: museUsageFormat,
+  // Muse names its home itself: these decide which Muse runs and the home it defaults to.
+  environmentVariables: ["PATH", "PATHEXT", "HOME", "USERPROFILE"],
   directories: Effect.fn("museUsageReader.directories")(function* (
     { config, environment },
     { awaitRefresh },
