@@ -7,26 +7,25 @@ import * as NodePath from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const HOOK = NodePath.resolve(import.meta.dirname, "../.vite-hooks/pre-commit");
+const INSTALLED_VP = NodePath.resolve(import.meta.dirname, "../node_modules/.bin/vp");
+const STAGED = "vp staged --no-stash";
 const BUDGET_TEST = "apps/server/src/provider/AgentContextBudget.test.ts";
 const RUN_BUDGET_TEST = `vp test run ${BUDGET_TEST}`;
 const TOOL = "apps/server/src/mcp/toolkits/example.ts";
 
 /**
- * Commits through the real hook, which Git runs with its own shell on every OS. `staged` files are
- * staged; `unstaged` files then get edits left out of the index, after staging when in both.
- * `moved` files are renamed with `git mv` when staged, else moved and added with `--intent-to-add`.
+ * Runs `use` in a new repository whose commits go through the real hook, which Git runs with its own
+ * shell on every OS. `vp` is the script the hook finds as the checkout's install.
  */
-function commitThroughHook(input: {
-  readonly staged: ReadonlyArray<string>;
-  readonly unstaged?: ReadonlyArray<string>;
-  readonly moved?: ReadonlyArray<{
-    readonly from: string;
-    readonly to: string;
-    readonly staged: boolean;
-  }>;
-}) {
-  const unstaged = input.unstaged ?? [];
-  const moved = input.moved ?? [];
+function withHookedRepo<T>(
+  vp: string,
+  use: (repo: {
+    readonly dir: string;
+    readonly git: (...args: ReadonlyArray<string>) => NodeChildProcess.SpawnSyncReturns<string>;
+    readonly run: (...args: ReadonlyArray<string>) => string;
+    readonly write: (file: string, text: string) => void;
+  }) => T,
+): T {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pre-commit-"));
   try {
     const repo = NodePath.join(root, "repo");
@@ -60,8 +59,31 @@ function commitThroughHook(input: {
     ] as const) {
       run("config", key, value);
     }
-    write("node_modules/.bin/vp", '#!/bin/sh\necho "vp $*" >> .git/vp.log\n');
+    write("node_modules/.bin/vp", vp);
     NodeFS.chmodSync(NodePath.join(repo, "node_modules/.bin/vp"), 0o755);
+    return use({ dir: repo, git, run, write });
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Commits through the hook with a stand-in `vp` that logs its arguments. `staged` files are
+ * staged; `unstaged` files then get edits left out of the index, after staging when in both.
+ * `moved` files are renamed with `git mv` when staged, else moved and added with `--intent-to-add`.
+ */
+function commitThroughHook(input: {
+  readonly staged: ReadonlyArray<string>;
+  readonly unstaged?: ReadonlyArray<string>;
+  readonly moved?: ReadonlyArray<{
+    readonly from: string;
+    readonly to: string;
+    readonly staged: boolean;
+  }>;
+}) {
+  const unstaged = input.unstaged ?? [];
+  const moved = input.moved ?? [];
+  return withHookedRepo('#!/bin/sh\necho "vp $*" >> .git/vp.log\n', ({ dir, git, run, write }) => {
     const files = [...new Set([...input.staged, ...unstaged, ...moved.map(({ from }) => from)])];
     for (const file of files) write(file, "base\n");
     run("add", "--", ...files);
@@ -75,21 +97,19 @@ function commitThroughHook(input: {
       if (staged) {
         run("mv", from, to);
       } else {
-        NodeFS.renameSync(NodePath.join(repo, from), NodePath.join(repo, to));
+        NodeFS.renameSync(NodePath.join(dir, from), NodePath.join(dir, to));
         run("add", "--intent-to-add", "--", to);
       }
     }
     const commit = git("commit", "-q", "-m", "change");
 
-    const log = NodePath.join(repo, ".git/vp.log");
+    const log = NodePath.join(dir, ".git/vp.log");
     return {
       committed: run("rev-parse", "HEAD") !== base,
       output: commit.stderr,
       commands: NodeFS.existsSync(log) ? NodeFS.readFileSync(log, "utf8").trim().split("\n") : [],
     };
-  } finally {
-    NodeFS.rmSync(root, { recursive: true, force: true });
-  }
+  });
 }
 
 /** The result of a commit the hook let through after running `commands`. */
@@ -122,6 +142,34 @@ describe("pre-commit hook", () => {
     });
   });
 
+  // Every worktree of a clone shares refs/stash. lint-staged's backup stores an entry there and drops
+  // it by index after the tasks, so another worktree committing meanwhile holds the stash's lock and
+  // fails this commit, or moves the index and loses that worktree's backup.
+  it("commits a partly staged file while another worktree holds the stash, and leaves it alone", () => {
+    withHookedRepo(
+      `#!/bin/sh\nexec "${INSTALLED_VP.replaceAll("\\", "/")}" "$@"\n`,
+      ({ dir, git, run, write }) => {
+        write("vite.config.ts", 'export default { staged: { "*": "node --version" } };\n');
+        write("notes.txt", "base\n");
+        run("add", "--", "vite.config.ts", "notes.txt");
+        run("commit", "-q", "--no-verify", "-m", "base");
+        write("notes.txt", "staged\n");
+        run("add", "--", "notes.txt");
+        const otherBackup = run("stash", "create");
+        run("stash", "store", "-m", "lint-staged automatic backup (other)", otherBackup);
+        NodeFS.writeFileSync(NodePath.join(dir, ".git/refs/stash.lock"), "");
+        write("notes.txt", "unstaged\n");
+
+        const commit = git("commit", "-q", "-m", "change");
+
+        expect(commit.status, commit.stderr).toBe(0);
+        expect(run("show", "HEAD:notes.txt")).toBe("staged");
+        expect(NodeFS.readFileSync(NodePath.join(dir, "notes.txt"), "utf8")).toBe("unstaged\n");
+        expect(run("stash", "list", "--format=%H")).toBe(otherBackup);
+      },
+    );
+  });
+
   describe("agent context budget", () => {
     // Each JSON the budget test imports gets a case below, so a new one fails until the hook knows it.
     it("finds the files the budget test records its values in", () => {
@@ -137,18 +185,18 @@ describe("pre-commit hook", () => {
       ...recordedBudgetFiles,
     ])("is checked for %s", (file) => {
       expect(commitThroughHook({ staged: [file] })).toEqual(
-        committedAfter("vp staged", RUN_BUDGET_TEST),
+        committedAfter(STAGED, RUN_BUDGET_TEST),
       );
     });
 
     it.each(["apps/web/AGENTS.md", "README.md"])("is not checked for %s", (file) => {
-      expect(commitThroughHook({ staged: [file] })).toEqual(committedAfter("vp staged"));
+      expect(commitThroughHook({ staged: [file] })).toEqual(committedAfter(STAGED));
     });
 
     it("is checked for a tool moved out of the budget's inputs", () => {
       expect(
         commitThroughHook({ staged: [], moved: [{ from: TOOL, to: "moved.ts", staged: true }] }),
-      ).toEqual(committedAfter("vp staged", RUN_BUDGET_TEST));
+      ).toEqual(committedAfter(STAGED, RUN_BUDGET_TEST));
     });
 
     it("refuses a commit while a tool is moved out of the budget's inputs unstaged, and names it", () => {
@@ -185,13 +233,13 @@ describe("pre-commit hook", () => {
       const result = commitThroughHook(input);
 
       expect(result.committed).toBe(false);
-      expect(result.commands).toEqual(["vp staged"]);
+      expect(result.commands).toEqual([STAGED]);
       for (const file of input.unstaged) expect(result.output).toContain(`  ${file}\n`);
     });
 
     it("commits with unstaged edits outside the budget's inputs", () => {
       expect(commitThroughHook({ staged: ["AGENTS.md"], unstaged: ["README.md"] })).toEqual(
-        committedAfter("vp staged", RUN_BUDGET_TEST),
+        committedAfter(STAGED, RUN_BUDGET_TEST),
       );
     });
 
@@ -201,7 +249,7 @@ describe("pre-commit hook", () => {
           staged: ["README.md"],
           unstaged: ["apps/server/src/provider/agentContextBudget.json"],
         }),
-      ).toEqual(committedAfter("vp staged"));
+      ).toEqual(committedAfter(STAGED));
     });
   });
 });
