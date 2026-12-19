@@ -337,7 +337,7 @@ export const make = Effect.gen(function* () {
   const fileCalls = makeFileCallGate();
   const runFileCall = Effect.runPromiseExitWith(yield* Effect.context<never>());
   // Runs apart from the caller's fiber: interrupting it would not take back a started native call.
-  const callThrough = <A, E>(lane: FileCallLane, filePath: string, call: Effect.Effect<A, E>) =>
+  const callOnLane = <A, E>(lane: FileCallLane, filePath: string, call: Effect.Effect<A, E>) =>
     Effect.tryPromise({
       try: (signal) => lane.call(filePath, signal, () => runFileCall(call)),
       // The lane rejects only to refuse the call, or once its caller is interrupted.
@@ -345,21 +345,17 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.flatten);
   // A mount or a directory's on-disk name does not change under a running server.
   // A miss is not cached: the directory may not exist yet, or the scan that asked stopped.
-  const physicalSourceIds = new Map<string, Promise<string | undefined>>();
+  // A read in flight is not shared either: it would end for every caller with its first one's.
+  const physicalSourceIds = new Map<string, string>();
   const physicalSourceId = (dir: string) =>
-    Effect.promise((signal) => {
+    Effect.promise(async (signal) => {
       const cached = physicalSourceIds.get(dir);
       if (cached !== undefined) return cached;
-      const id = readPhysicalSourceId(dir, hostScope, hostPlatform, {
+      const id = await readPhysicalSourceId(dir, hostScope, hostPlatform, {
         lane: fileCalls.lane(dir),
         signal,
       });
-      physicalSourceIds.set(dir, id);
-      void id.then((resolved) => {
-        if (resolved === undefined && physicalSourceIds.get(dir) === id) {
-          physicalSourceIds.delete(dir);
-        }
-      });
+      if (id !== undefined) physicalSourceIds.set(dir, id);
       return id;
     });
   const hostname = yield* HostProcess.Hostname;
@@ -664,14 +660,14 @@ export const make = Effect.gen(function* () {
         }
         const sourceKey = provider + "\0" + directory;
         const previous = sourceCache.get(sourceKey);
-        const dir = yield* callThrough(
+        const dir = yield* callOnLane(
           fileCalls.lane(previous?.dir ?? directory),
           directory,
           fileSystem.realPath(directory),
         ).pipe(Effect.orElseSucceed(() => previous?.dir ?? directory));
         onProgress();
         const currentVolumeId = yield* Effect.promise((signal) =>
-          readDirectoryVolumeId(fileCalls, dir, signal),
+          readDirectoryVolumeId(dir, fileCalls, signal),
         );
         onProgress();
         const hasRetainedHistory = fileCache
@@ -1072,7 +1068,7 @@ export const make = Effect.gen(function* () {
       ([filePath, entry]) =>
         Effect.suspend(() => {
           unsettled.add(filePath);
-          return callThrough(laneOf(filePath), filePath, fileSystem.exists(filePath));
+          return callOnLane(laneOf(filePath), filePath, fileSystem.exists(filePath));
         }).pipe(
           Effect.map((exists) => {
             unsettled.delete(filePath);
@@ -1979,7 +1975,7 @@ export const make = Effect.gen(function* () {
     };
     const key = `${dir}\0${fileName ?? ""}`;
     const lane = fileCalls.lane(dir);
-    const exists = yield* callThrough(lane, dir, fileSystem.exists(dir)).pipe(
+    const exists = yield* callOnLane(lane, dir, fileSystem.exists(dir)).pipe(
       Effect.catchCause(() => Effect.void),
     );
     if (exists !== true) {
@@ -2092,7 +2088,7 @@ export const make = Effect.gen(function* () {
                 volumeId === undefined
                   ? Effect.all([
                       Effect.promise((signal) =>
-                        readDirectoryVolumeId(fileCalls, source.dir, signal),
+                        readDirectoryVolumeId(source.dir, fileCalls, signal),
                       ),
                       physicalSourceId(source.dir),
                     ])

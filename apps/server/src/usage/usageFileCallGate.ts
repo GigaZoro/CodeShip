@@ -28,25 +28,29 @@ export interface FileCallGate {
   readonly noteDevice: (dir: string, device: number) => void;
 }
 
-type FirstCallOutcome = "answered" | "abandoned";
+/**
+ * Stalled volumes that lanes of directories with no known device may leave before such a lane
+ * starts no new call: those lanes may all sit on one hung volume.
+ */
+export const UNKNOWN_DEVICE_STALL_LIMIT = 2;
 
 interface Volume {
   /** Calls whose callers still wait for them. */
   live: number;
-  /** Abandoned first calls that have not returned: the volume may be hung. */
+  /** First calls abandoned unanswered that have not returned: the volume may be hung. */
   stalled: number;
-  firstCall: PromiseWithResolvers<FirstCallOutcome> | undefined;
+  firstCall: PromiseWithResolvers<void> | undefined;
 }
 
-const untilSettled = <A>(promise: Promise<A>, signal: AbortSignal | undefined): Promise<A> => {
+const untilSettled = (promise: Promise<void>, signal: AbortSignal | undefined): Promise<void> => {
   if (signal === undefined) return promise;
   signal.throwIfAborted();
-  return new Promise<A>((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
-    void promise.then((value) => {
+    void promise.then(() => {
       signal.removeEventListener("abort", onAbort);
-      resolve(value);
+      resolve();
     });
   });
 };
@@ -55,12 +59,13 @@ const untilSettled = <A>(promise: Promise<A>, signal: AbortSignal | undefined): 
  * A call on a hung mount holds a libuv thread until the kernel returns, and the pool has four.
  * A volume with no call in flight starts one call and holds the rest until it answers; once a
  * first call is abandoned unanswered, the volume takes no call until that one returns. A path
- * takes no second call while its earlier one has not returned.
+ * with an abandoned call takes no new call until it returns.
  */
 export function makeFileCallGate(): FileCallGate {
   const devices = new Map<string, number>();
   const volumes = new Map<string, Volume>();
-  const pendingPaths = new Set<string>();
+  const abandonedPaths = new Map<string, number>();
+  let unknownDeviceStalls = 0;
 
   const release = (key: string, volume: Volume) => {
     if (
@@ -75,6 +80,7 @@ export function makeFileCallGate(): FileCallGate {
 
   const call = async <A>(
     key: string,
+    deviceKnown: boolean,
     path: string,
     signal: AbortSignal | undefined,
     run: (returned: () => void) => Promise<A>,
@@ -85,11 +91,18 @@ export function makeFileCallGate(): FileCallGate {
     for (;;) {
       signal?.throwIfAborted();
       const waiting = volumes.get(key);
-      if (pendingPaths.has(path) || (waiting !== undefined && waiting.stalled > 0)) {
+      const leads = !joined && (waiting === undefined || waiting.live === 0);
+      if (
+        abandonedPaths.has(path) ||
+        (waiting !== undefined && waiting.stalled > 0) ||
+        (leads && !deviceKnown && unknownDeviceStalls >= UNKNOWN_DEVICE_STALL_LIMIT)
+      ) {
         throw new PathCallPendingError();
       }
       if (joined || waiting?.firstCall === undefined) break;
-      joined = (await untilSettled(waiting.firstCall.promise, signal)) === "answered";
+      // A first call abandoned unanswered leaves its volume stalled, so the next check refuses.
+      await untilSettled(waiting.firstCall.promise, signal);
+      joined = true;
     }
     let volume = volumes.get(key);
     if (volume === undefined) {
@@ -97,38 +110,47 @@ export function makeFileCallGate(): FileCallGate {
       volumes.set(key, volume);
     }
     const current = volume;
-    const firstCall =
-      !joined && current.live === 0 ? Promise.withResolvers<FirstCallOutcome>() : undefined;
+    const firstCall = !joined && current.live === 0 ? Promise.withResolvers<void>() : undefined;
     if (firstCall !== undefined) current.firstCall = firstCall;
     let answered = firstCall === undefined;
     let callerWaits = true;
     let abandoned = false;
-    const answer = (outcome: FirstCallOutcome) => {
+    let stalls = false;
+    const answer = () => {
       if (answered) return;
       answered = true;
       if (current.firstCall === firstCall) current.firstCall = undefined;
-      firstCall?.resolve(outcome);
+      firstCall?.resolve();
     };
-    pendingPaths.add(path);
     current.live += 1;
     return new Promise<A>((resolve, reject) => {
       const onAbort = () => {
         if (!callerWaits) return;
         callerWaits = false;
+        abandoned = true;
         current.live -= 1;
+        abandonedPaths.set(path, (abandonedPaths.get(path) ?? 0) + 1);
         if (!answered) {
-          abandoned = true;
+          stalls = true;
           current.stalled += 1;
-          answer("abandoned");
+          if (!deviceKnown) unknownDeviceStalls += 1;
+          answer();
         }
         reject(signal?.reason);
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       const settle = () => {
         signal?.removeEventListener("abort", onAbort);
-        pendingPaths.delete(path);
-        if (abandoned) current.stalled -= 1;
-        answer("answered");
+        if (abandoned) {
+          const left = (abandonedPaths.get(path) ?? 1) - 1;
+          if (left === 0) abandonedPaths.delete(path);
+          else abandonedPaths.set(path, left);
+        }
+        if (stalls) {
+          current.stalled -= 1;
+          if (!deviceKnown) unknownDeviceStalls -= 1;
+        }
+        answer();
         if (callerWaits) {
           callerWaits = false;
           current.live -= 1;
@@ -137,7 +159,7 @@ export function makeFileCallGate(): FileCallGate {
       };
       let running: Promise<A>;
       try {
-        running = run(() => answer("answered"));
+        running = run(answer);
       } catch (cause) {
         running = Promise.reject(cause);
       }
@@ -158,7 +180,7 @@ export function makeFileCallGate(): FileCallGate {
     lane: (dir) => {
       const device = devices.get(dir);
       const key = device === undefined ? `dir:${dir}` : `dev:${device}`;
-      return { call: (path, signal, run) => call(key, path, signal, run) };
+      return { call: (path, signal, run) => call(key, device !== undefined, path, signal, run) };
     },
     noteDevice: (dir, device) => {
       devices.set(dir, device);

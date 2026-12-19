@@ -1,6 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { isPathCallPending, makeFileCallGate, type FileCallLane } from "./usageFileCallGate.ts";
+import {
+  isPathCallPending,
+  makeFileCallGate,
+  UNKNOWN_DEVICE_STALL_LIMIT,
+  type FileCallLane,
+} from "./usageFileCallGate.ts";
 
 const failureOf = (promise: Promise<unknown>) =>
   promise.then(
@@ -34,14 +39,24 @@ function recorder() {
       if (options.answersAtOnce === true) returned();
       return native.promise;
     });
-  /** Waits for the call to start, returns it, and returns once the gate has seen it return. */
-  const finish = async (path: string) => {
+  const started = async (path: string) => {
     const native = calls.get(path) ?? (await startOf(path).promise);
     calls.delete(path);
+    return native;
+  };
+  /** Waits for the call to start, returns it, and returns once the gate has seen it return. */
+  const finish = async (path: string) => {
+    const native = await started(path);
     native.resolve(path);
     await native.promise;
   };
-  return { events, start, finish };
+  /** Waits for the call to start, fails it, and returns once the gate has seen it fail. */
+  const fail = async (path: string, cause: Error) => {
+    const native = await started(path);
+    native.reject(cause);
+    await native.promise.catch(() => undefined);
+  };
+  return { events, start, finish, fail };
 }
 
 describe("makeFileCallGate", () => {
@@ -89,21 +104,121 @@ describe("makeFileCallGate", () => {
     assert.deepStrictEqual(events, ["/volume/a", "/volume/c"]);
   });
 
-  it("refuses a second call on a path whose answered call has not returned, and no other path", async () => {
+  it("refuses only the paths of abandoned answered calls, and starts one first call beside them", async () => {
     const lane = makeFileCallGate().lane("/volume");
-    const { events, start, finish } = recorder();
-    const controller = new AbortController();
-    const first = start(lane, "/volume/a", { signal: controller.signal, answersAtOnce: true });
-    controller.abort(new Error("scan stalled"));
-    await failureOf(first);
+    const { events, start } = recorder();
+    const scan = new AbortController();
+    const first = start(lane, "/volume/a", { signal: scan.signal, answersAtOnce: true });
+    const second = start(lane, "/volume/b", { signal: scan.signal });
+    scan.abort(new Error("scan stalled"));
+    await Promise.all([failureOf(first), failureOf(second)]);
 
     assert.isTrue(isPathCallPending(await failureOf(start(lane, "/volume/a"))));
-    void start(lane, "/volume/b");
-    assert.deepStrictEqual(events, ["/volume/a", "/volume/b"]);
-    await finish("/volume/a");
+    void start(lane, "/volume/c");
+    void start(lane, "/volume/d");
+    assert.deepStrictEqual(events, ["/volume/a", "/volume/b", "/volume/c"]);
+  });
+
+  it("starts no call on a volume whose calls hung mid-scan once the first call after them hangs too", async () => {
+    const lane = makeFileCallGate().lane("/volume");
+    const { events, start, finish } = recorder();
+    const scan = new AbortController();
+    const midScan = [
+      start(lane, "/volume/a", { signal: scan.signal, answersAtOnce: true }),
+      start(lane, "/volume/b", { signal: scan.signal }),
+    ];
+    scan.abort(new Error("scan stalled"));
+    await Promise.all(midScan.map(failureOf));
+    const nextScan = new AbortController();
+    const probe = start(lane, "/volume/c", { signal: nextScan.signal });
+    nextScan.abort(new Error("scan stalled"));
+    await failureOf(probe);
+
+    assert.isTrue(isPathCallPending(await failureOf(start(lane, "/volume/d"))));
+    assert.deepStrictEqual(events, ["/volume/a", "/volume/b", "/volume/c"]);
+    await finish("/volume/c");
+    void start(lane, "/volume/d");
+    assert.deepStrictEqual(events, ["/volume/a", "/volume/b", "/volume/c", "/volume/d"]);
+  });
+
+  it("refuses a path whose abandoned call has not returned after its directory moved lanes", async () => {
+    const gate = makeFileCallGate();
+    const { events, start } = recorder();
+    const controller = new AbortController();
+    const first = start(gate.lane("/mnt/share"), "/mnt/share/a", { signal: controller.signal });
+    controller.abort(new Error("scan stalled"));
+    await failureOf(first);
+    gate.noteDevice("/mnt/share", 7);
+
+    assert.isTrue(
+      isPathCallPending(await failureOf(start(gate.lane("/mnt/share"), "/mnt/share/a"))),
+    );
+    void start(gate.lane("/mnt/share"), "/mnt/share/b");
+    assert.deepStrictEqual(events, ["/mnt/share/a", "/mnt/share/b"]);
+  });
+
+  it("starts a second call on a path whose first call runs on an answering volume", () => {
+    const lane = makeFileCallGate().lane("/volume");
+    const { events, start } = recorder();
+
+    void start(lane, "/volume/a", { answersAtOnce: true });
+    void start(lane, "/volume/a");
+
+    assert.deepStrictEqual(events, ["/volume/a", "/volume/a"]);
+  });
+
+  it("starts no lane of an unknown device once such lanes hold their limit of abandoned calls", async () => {
+    const gate = makeFileCallGate();
+    const { events, start, finish } = recorder();
+    const controller = new AbortController();
+    const hung = Array.from({ length: UNKNOWN_DEVICE_STALL_LIMIT }, (_, index) => `/hung-${index}`);
+    const abandoned = hung.map((dir) =>
+      start(gate.lane(dir), `${dir}/a`, { signal: controller.signal }),
+    );
+    controller.abort(new Error("scan stalled"));
+    await Promise.all(abandoned.map(failureOf));
+    gate.noteDevice("/known", 9);
+
+    const refused = start(gate.lane("/other"), "/other/a").catch((cause: unknown) => cause);
+    void start(gate.lane("/known"), "/known/a");
+    await finish(`${hung[0]}/a`);
+    void start(gate.lane("/other"), "/other/a");
+
+    assert.deepStrictEqual(events, [...hung.map((dir) => `${dir}/a`), "/known/a", "/other/a"]);
+    assert.isTrue(isPathCallPending(await refused));
+  });
+
+  it("starts the calls a failed first call held, and keeps nothing of it", async () => {
+    const lane = makeFileCallGate().lane("/volume");
+    const { events, start, finish, fail } = recorder();
+    const gone = new Error("ENOENT");
+    const first = start(lane, "/volume/a");
+    const waiting = start(lane, "/volume/b");
+
+    await fail("/volume/a", gone);
+
+    assert.strictEqual(await failureOf(first), gone);
     await finish("/volume/b");
+    assert.strictEqual(await waiting, "/volume/b");
     void start(lane, "/volume/a");
     assert.deepStrictEqual(events, ["/volume/a", "/volume/b", "/volume/a"]);
+  });
+
+  it("rejects a call whose start throws, and keeps nothing of it", async () => {
+    const lane = makeFileCallGate().lane("/volume");
+    const { events, start } = recorder();
+    const broken = new Error("bad argument");
+
+    const thrown = await failureOf(
+      lane.call("/volume/a", undefined, () => {
+        throw broken;
+      }),
+    );
+
+    assert.strictEqual(thrown, broken);
+    void start(lane, "/volume/a");
+    void start(lane, "/volume/b");
+    assert.deepStrictEqual(events, ["/volume/a"]);
   });
 
   it("stops waiting for a first call when its own caller aborts, without starting", async () => {

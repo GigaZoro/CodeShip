@@ -75,7 +75,7 @@ import {
   USAGE_SCAN_CACHE_VERSION,
   type ScanCache,
 } from "./usageScanCache.ts";
-import { isPathCallPending } from "./usageFileCallGate.ts";
+import { isPathCallPending, UNKNOWN_DEVICE_STALL_LIMIT } from "./usageFileCallGate.ts";
 import { STAT_CONCURRENCY } from "./usageTranscriptReader.ts";
 
 vi.mock("node:fs/promises", { spy: true });
@@ -509,6 +509,82 @@ const outputTokensAfterRestart = Effect.scoped(
     return tokens;
   }),
 );
+
+/**
+ * Holds native calls on a volume once it hangs, until `recover`: each call `hangs` picks waits,
+ * and the others answer. Records the calls that started while one was held.
+ */
+function volumeHang(isOnVolume: (target: string) => boolean, hangs: (method: string) => boolean) {
+  const release = Promise.withResolvers<void>();
+  const returned = Promise.withResolvers<void>();
+  const heldCalls: string[] = [];
+  const startedWhileHeld: string[] = [];
+  const waiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
+  let hung = false;
+  let held = 0;
+  const enter = async (method: string, target: unknown) => {
+    if (!hung || typeof target !== "string" || !isOnVolume(target)) return false;
+    const call = `${method} ${target}`;
+    if (held > 0) startedWhileHeld.push(call);
+    if (!hangs(method)) return false;
+    heldCalls.push(call);
+    held += 1;
+    for (const waiter of waiters) if (heldCalls.length >= waiter.count) waiter.resolve();
+    await release.promise;
+    return true;
+  };
+  const leave = (wasHeld: boolean) => {
+    if (wasHeld && --held === 0) returned.resolve();
+  };
+  const call = async <A>(method: string, target: unknown, run: () => Promise<A>) => {
+    const wasHeld = await enter(method, target);
+    try {
+      return await run();
+    } finally {
+      leave(wasHeld);
+    }
+  };
+  const callEffect = <A, E>(method: string, target: string, run: Effect.Effect<A, E>) =>
+    Effect.promise(() => enter(method, target)).pipe(
+      Effect.flatMap((wasHeld) => run.pipe(Effect.ensuring(Effect.sync(() => leave(wasHeld))))),
+    );
+  return {
+    heldCalls,
+    startedWhileHeld,
+    hang: () => {
+      hung = true;
+    },
+    untilHeld: (count: number) =>
+      heldCalls.length >= count
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => waiters.push({ count, resolve })),
+    /** Lets held calls return, waits until they have, and stops holding calls. */
+    recover: async () => {
+      release.resolve();
+      if (held > 0) await returned.promise;
+      hung = false;
+    },
+    spyOnNodeFs: (actual: typeof NodeFSP) => {
+      const spies = [
+        vi
+          .spyOn(NodeFSP, "stat")
+          .mockImplementation((...args) => call("stat", args[0], () => actual.stat(...args))),
+        vi
+          .spyOn(NodeFSP, "readdir")
+          .mockImplementation((...args) => call("readdir", args[0], () => actual.readdir(...args))),
+        vi
+          .spyOn(NodeFSP, "open")
+          .mockImplementation((...args) => call("open", args[0], () => actual.open(...args))),
+      ];
+      return { [Symbol.dispose]: () => spies.forEach((spy) => spy.mockRestore()) };
+    },
+    fileSystem: (fs: FileSystem.FileSystem) => ({
+      ...fs,
+      realPath: (target: string) => callEffect("realPath", target, fs.realPath(target)),
+      exists: (target: string) => callEffect("exists", target, fs.exists(target)),
+    }),
+  };
+}
 
 const encodeSnapshot = (rows: ScanCache, extra: Readonly<Record<string, unknown>> = {}) =>
   [...scanCacheDocumentPieces(rows, extra)].join("");
@@ -8949,9 +9025,9 @@ describe("UsageService", () => {
       );
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
-  it.live.each(["realPath", "stat"] as const)(
+  it.live.each(["realPath", "stat", "readdir", "open"] as const)(
     "starts one call on a source volume whose %s hangs, and answers from saved usage and other volumes",
-    (firstHung) =>
+    (hungMethod) =>
       Effect.gen(function* () {
         const { transcript, settings, home } = yield* setup;
         yield* TestClock.setTime(CURSOR_NOW);
@@ -8983,72 +9059,34 @@ describe("UsageService", () => {
         const actual = yield* Effect.promise(() =>
           vi.importActual<typeof NodeFSP>("node:fs/promises"),
         );
-        const entered = Promise.withResolvers<void>();
-        const release = Promise.withResolvers<void>();
-        let hung = false;
-        let held = 0;
-        const returned = Promise.withResolvers<void>();
-        const calls: string[] = [];
-        const onVolume = (target: unknown) =>
-          typeof target === "string" &&
-          (target === claudeDir || target.startsWith(claudeDir + NodePath.sep));
-        // Once the volume hangs, a call on it returns only after the release.
-        const enter = async (method: string, target: unknown) => {
-          if (!hung || !onVolume(target)) return false;
-          calls.push(`${method} ${String(target)}`);
-          if (method === "realPath" && firstHung === "stat") return false;
-          held += 1;
-          entered.resolve();
-          await release.promise;
-          return true;
-        };
-        const leave = (wasHeld: boolean) => {
-          if (wasHeld && --held === 0) returned.resolve();
-        };
-        const call = async <A>(method: string, target: unknown, run: () => Promise<A>) => {
-          const wasHeld = await enter(method, target);
-          try {
-            return await run();
-          } finally {
-            leave(wasHeld);
-          }
-        };
-        const callEffect = <A, E>(method: string, target: string, run: Effect.Effect<A, E>) =>
-          Effect.promise(() => enter(method, target)).pipe(
-            Effect.flatMap((wasHeld) =>
-              run.pipe(Effect.ensuring(Effect.sync(() => leave(wasHeld)))),
-            ),
-          );
-        using _stat = vi
-          .spyOn(NodeFSP, "stat")
-          .mockImplementation((...args) => call("stat", args[0], () => actual.stat(...args)));
-        using _readdir = vi
-          .spyOn(NodeFSP, "readdir")
-          .mockImplementation((...args) => call("readdir", args[0], () => actual.readdir(...args)));
-        using _open = vi
-          .spyOn(NodeFSP, "open")
-          .mockImplementation((...args) => call("open", args[0], () => actual.open(...args)));
-        yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()));
+        const volume = volumeHang(
+          (target) => target === claudeDir || target.startsWith(claudeDir + NodePath.sep),
+          (method) => method === hungMethod,
+        );
+        using _nodeFs = volume.spyOnNodeFs(actual);
+        yield* Effect.addFinalizer(() => Effect.promise(volume.recover));
         yield* Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
           assert.strictEqual(yield* outputTokensAfterRestart, 12);
-          hung = true;
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(NodePath.dirname(transcript), "later.jsonl"),
+              claudeLine(2, 9, "claude-fable-5", "session-2"),
+            ),
+          );
+          volume.hang();
           const service = yield* UsageService.make.pipe(
-            Effect.provideService(FileSystem.FileSystem, {
-              ...fs,
-              realPath: (path) => callEffect("realPath", path, fs.realPath(path)),
-              exists: (path) => callEffect("exists", path, fs.exists(path)),
-            }),
+            Effect.provideService(FileSystem.FileSystem, volume.fileSystem(fs)),
           );
           const stuck = yield* service.readSummary(WINDOW).pipe(Effect.result, Effect.forkChild);
-          yield* Effect.promise(() => entered.promise);
+          yield* Effect.promise(() => volume.untilHeld(1));
           yield* TestClock.adjust("299 seconds");
           const atCutoff = yield* service
             .readSummary({ ...WINDOW, awaitRefresh: true })
             .pipe(Effect.result, Effect.forkChild);
           yield* TestClock.adjust("1 second");
           const stopped = yield* Fiber.join(atCutoff);
-          // A new service has no figures before its first scan resolves its directories.
+          // A new service has no figures before its first scan finishes.
           assert.strictEqual(stopped._tag === "Failure" && stopped.failure.reason, "scanPending");
           yield* Fiber.join(stuck);
 
@@ -9065,22 +9103,85 @@ describe("UsageService", () => {
             );
           }
           assert.deepStrictEqual(
-            calls,
-            firstHung === "realPath"
-              ? [`realPath ${claudeDir}`]
-              : [`realPath ${claudeDir}`, `stat ${claudeDir}`],
+            { held: volume.heldCalls.length, startedWhileHeld: volume.startedWhileHeld },
+            { held: 1, startedWhileHeld: [] },
           );
 
-          release.resolve();
-          yield* Effect.promise(() => returned.promise);
-          hung = false;
+          yield* Effect.promise(volume.recover);
           yield* TestClock.adjust("5 seconds");
           const healthy = yield* service.readSummary(WINDOW);
           assert.deepStrictEqual(
             { tokens: totalOutputTokens(healthy), status: claudeSource(healthy)?.status },
-            { tokens: 12, status: "ok" },
+            { tokens: 21, status: "ok" },
           );
         }).pipe(Effect.provide(layerService({ prefix: "usage-hung-volume", home, settings })));
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live(
+    "starts calls on at most the unknown-device limit of folders of a hung volume it never saw answer",
+    () =>
+      Effect.gen(function* () {
+        const { settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        const roots = ["claude", "codex", "claude-b", "codex-b"].map((name) =>
+          NodePath.join(home, name),
+        );
+        const wideSettings = {
+          providerInstances: {
+            ...settings.providerInstances,
+            [ProviderInstanceId.make("claudeB")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              config: { homePath: NodePath.join(home, "claude-b") },
+            },
+            [ProviderInstanceId.make("codexB")]: {
+              driver: ProviderDriverKind.make("codex"),
+              config: { homePath: NodePath.join(home, "codex-b") },
+            },
+          },
+        };
+        const actual = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const volume = volumeHang(
+          (target) =>
+            roots.some((root) => target === root || target.startsWith(root + NodePath.sep)),
+          () => true,
+        );
+        using _nodeFs = volume.spyOnNodeFs(actual);
+        yield* Effect.addFinalizer(() => Effect.promise(volume.recover));
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          volume.hang();
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, volume.fileSystem(fs)),
+          );
+          for (let stalled = 1; stalled <= UNKNOWN_DEVICE_STALL_LIMIT; stalled++) {
+            const scan = yield* service.readSummary(WINDOW).pipe(Effect.result, Effect.forkChild);
+            yield* Effect.promise(() => volume.untilHeld(stalled));
+            yield* TestClock.adjust("300 seconds");
+            yield* Fiber.join(scan);
+            yield* TestClock.adjust("5 seconds");
+          }
+          const anotherHeldCall = Effect.promise(() =>
+            volume.untilHeld(UNKNOWN_DEVICE_STALL_LIMIT + 1),
+          );
+          for (let scan = 0; scan < 2; scan++) {
+            yield* Effect.raceFirst(
+              service.readSummary(WINDOW).pipe(Effect.result, Effect.asVoid),
+              anotherHeldCall,
+            );
+            yield* TestClock.adjust("5 seconds");
+          }
+          assert.strictEqual(volume.heldCalls.length, UNKNOWN_DEVICE_STALL_LIMIT);
+
+          yield* Effect.promise(volume.recover);
+          const healthy = yield* service.readSummary(WINDOW);
+          assert.strictEqual(claudeSource(healthy)?.status, "ok");
+        }).pipe(
+          Effect.provide(
+            layerService({ prefix: "usage-hung-unknown-volume", home, settings: wideSettings }),
+          ),
+        );
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
   it.live("uses a completed window at the deadline only with matching pricing settings", () =>

@@ -66,7 +66,7 @@ export interface TranscriptPathFailure {
 export const isGone = (cause: unknown) =>
   cause instanceof Error && "code" in cause && cause.code === "ENOENT";
 
-const callThrough = <A>(
+const onLane = <A>(
   options: TranscriptIoOptions | undefined,
   path: string,
   run: (returned: () => void) => Promise<A>,
@@ -129,9 +129,7 @@ export async function listTranscriptFiles(
     let entries;
     try {
       options?.signal?.throwIfAborted();
-      entries = await callThrough(options, dir, () =>
-        NodeFSP.readdir(dir, { withFileTypes: true }),
-      );
+      entries = await onLane(options, dir, () => NodeFSP.readdir(dir, { withFileTypes: true }));
     } catch (cause) {
       if (!isGone(cause)) failures.push({ path: dir, cause });
       return [];
@@ -175,7 +173,7 @@ export async function statTranscriptFiles(
     for (const [index, path] of queue) {
       options?.signal?.throwIfAborted();
       try {
-        const stats = await callThrough(options, path, () => NodeFSP.stat(path));
+        const stats = await onLane(options, path, () => NodeFSP.stat(path));
         if (stats.isFile() && stats.mtimeMs >= sinceMs) {
           found[index] = { path, size: stats.size, mtimeMs: stats.mtimeMs };
         }
@@ -193,8 +191,8 @@ export async function statTranscriptFiles(
 }
 
 export async function readDirectoryVolumeId(
-  gate: FileCallGate,
   path: string,
+  gate: FileCallGate,
   signal?: AbortSignal,
 ): Promise<string> {
   try {
@@ -285,7 +283,7 @@ async function onDiskNames(
     let entries: string[];
     const dir = current;
     try {
-      entries = await callThrough(options, dir, () => NodeFSP.readdir(dir));
+      entries = await onLane(options, dir, () => NodeFSP.readdir(dir));
     } catch {
       return undefined;
     }
@@ -322,7 +320,7 @@ export async function readPhysicalSourceId(
   try {
     if (platform === "win32") {
       // The native realpath reports on-disk casing; the JS one keeps the input's.
-      const real = await callThrough(options, dir, () => NodeFSP.realpath(dir));
+      const real = await onLane(options, dir, () => NodeFSP.realpath(dir));
       return physicalSourceIdOf(scope, normalizeWindowsPath(real));
     }
     if (platform !== "linux") return undefined;
@@ -383,7 +381,7 @@ export async function readTranscriptRecords<State>(
   options?: TranscriptReadOptions,
 ): Promise<TranscriptParseResult> {
   options?.signal?.throwIfAborted();
-  return callThrough(options, filePath, (returned) =>
+  return onLane(options, filePath, (returned) =>
     readRecords(filePath, format, resumeFrom, options, returned),
   );
 }
