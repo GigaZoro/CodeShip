@@ -1611,12 +1611,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           : shouldRecede
             ? "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
             : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
-    // Background work rests quieter than rows that need a human, at a color that keeps AA;
-    // opacity would composite every text pair in the row below it.
-    shouldRecede &&
-      status === "working" &&
-      !props.sortable?.isDragging &&
-      "[&:not(:hover):not(:focus-within)_[data-recedes]]:text-sidebar-receded-foreground",
     isFileDragOver && "ring-1 ring-inset ring-primary/70",
     isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
     props.sortable?.isDragging &&
@@ -1672,7 +1666,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   ) : (
     <span
       ref={isRegeneratingTitle ? observeVisibleAnimation : undefined}
-      data-recedes
       className={cn(
         "min-w-0 flex-1 text-start text-sm transition-opacity motion-reduce:transition-none",
         shouldRecede ? "font-normal" : "font-medium",
@@ -1682,7 +1675,15 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             ? cn(
                 "truncate",
                 shouldRecede
-                  ? "text-foreground/75 group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground"
+                  ? cn(
+                      // Background work rests quieter than rows that need a human, in a color
+                      // solved for AA: opacity would take the row's status and meta text below it.
+                      // A dragged row sits on the active surface, which that color is not solved for.
+                      status === "working" && !props.sortable?.isDragging
+                        ? "text-sidebar-receded-foreground"
+                        : "text-foreground/75",
+                      "group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground",
+                    )
                   : status === "failed" && !isUnread && !isWoke
                     ? "text-foreground/95"
                     : "text-foreground",
@@ -2241,7 +2242,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                           ? statusMomentAttribute(statusMoment, pickedMarkers.primary)
                           : undefined
                       }
-                      data-recedes
                       className={cn(
                         "inline-flex items-center gap-1 text-xs font-medium",
                         topStatus.className,
@@ -2462,7 +2462,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                             ? statusMomentAttribute(statusMoment, pickedMarkers.primary)
                             : undefined
                         }
-                        data-recedes
                         className={cn(
                           "inline-flex items-center gap-1 font-medium",
                           topStatus.className,

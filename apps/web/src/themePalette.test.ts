@@ -820,11 +820,8 @@ describe("calm status colors", () => {
   });
 
   // A receded working row rests on the sidebar, on the hover tint while a file is dragged over it,
-  // on the selected surface during a sweep, or on its draft tint; its text needs 4.5:1 on each.
-  it("keeps a receded row's resting text at AA on every surface the row rests on", () => {
-    expect(NodeFS.readFileSync(new URL("./index.css", import.meta.url), "utf8")).toMatch(
-      /--color-sidebar-receded-foreground:\s*color-mix\(\s*in oklab,\s*var\(--sidebar-receded-foreground,/,
-    );
+  // on the selected surface during a sweep, or on its draft tint; its title needs 4.5:1 on each.
+  it("keeps a receded row's resting title at AA on every surface the row rests on", () => {
     const failures: string[] = [];
     for (const { name, colors } of palettes) {
       const receded = statusTextVariables(colors)[SIDEBAR_RECEDED_FOREGROUND_VARIABLE];
@@ -839,7 +836,7 @@ describe("calm status colors", () => {
       for (const [surfaceName, surface] of Object.entries(surfaces)) {
         const ratio = contrastRatio(receded, surface);
         if (ratio < 4.5)
-          failures.push(`${name}: receded text on ${surfaceName} ${ratio.toFixed(2)}`);
+          failures.push(`${name}: receded title on ${surfaceName} ${ratio.toFixed(2)}`);
       }
     }
     expect(failures).toEqual([]);

@@ -24,7 +24,7 @@ import { userEvent } from "vite-plus/test/browser";
 import stylesheet from "~/index.css?inline";
 
 import { render } from "../../../test/render";
-import { applyThemePalette } from "../../themePalette";
+import { applyThemePalette, themeColorContrast } from "../../themePalette";
 import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
@@ -35,6 +35,7 @@ import { useThreadOutboxStore } from "../../threadOutboxStore";
 import { TooltipProvider } from "../ui/tooltip";
 import { SortableThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
 import { publishStatusMoment } from "./statusMomentStore";
+import { threadRowToneClass } from "./threadRowStatus";
 
 const localEnvId = EnvironmentId.make("local-env");
 const remoteEnvId = EnvironmentId.make("remote-env");
@@ -624,10 +625,11 @@ describe("SidebarThreadRow receded working rows", () => {
     const canvas = document.createElement("canvas");
     canvas.width = 1;
     canvas.height = 1;
-    const context = canvas.getContext("2d", { willReadFrequently: true })!;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (context === null) throw new Error("No 2D canvas context");
     const pixel = () => {
       const [r = 0, g = 0, b = 0] = context.getImageData(0, 0, 1, 1).data;
-      return [r, g, b];
+      return `rgb(${r} ${g} ${b})`;
     };
     const chain: HTMLElement[] = [];
     for (let node: HTMLElement | null = text; node && node !== sidebar; node = node.parentElement) {
@@ -647,27 +649,31 @@ describe("SidebarThreadRow receded working rows", () => {
     context.globalAlpha = opacity;
     context.fillStyle = getComputedStyle(text).color;
     context.fillRect(0, 0, 1, 1);
-    const luminance = (channels: number[]) => {
-      const [r, g, b] = channels.map((value) => {
-        const normalized = value / 255;
-        return normalized <= 0.03928 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
-    };
-    const [painted, beneath] = [luminance(pixel()), luminance(surface)];
-    return (Math.max(painted, beneath) + 0.05) / (Math.min(painted, beneath) + 0.05);
+    return themeColorContrast(pixel(), surface);
+  }
+
+  // A status span also holds its elapsed time, so text is matched on an element's own text nodes.
+  function ownText(node: HTMLElement): string {
+    return Array.from(node.childNodes)
+      .filter((child) => child.nodeType === Node.TEXT_NODE)
+      .map((child) => child.textContent ?? "")
+      .join("")
+      .trim();
   }
 
   function visibleTextElements(row: HTMLElement): HTMLElement[] {
     return Array.from(row.querySelectorAll<HTMLElement>("*")).filter((node) => {
-      const ownText = Array.from(node.childNodes).some(
-        (child) => child.nodeType === Node.TEXT_NODE && child.textContent?.trim(),
-      );
       // A project's monogram stands in for its logo, which WCAG exempts as a logotype.
-      if (!ownText || node.closest('[data-slot="project-monogram"]')) return false;
+      if (!ownText(node) || node.closest('[data-slot="project-monogram"]')) return false;
       const box = node.getBoundingClientRect();
       return box.width > 1 && box.height > 1 && node.checkVisibility({ opacityProperty: true });
     });
+  }
+
+  function textElement(row: HTMLElement, text: string): HTMLElement {
+    const element = visibleTextElements(row).find((node) => ownText(node) === text);
+    if (element === undefined) throw new Error(`No visible "${text}" in ${row.dataset.testid}`);
+    return element;
   }
 
   it("keeps every resting text of a working row at AA in Calm and Vivid, light and dark", async () => {
@@ -702,30 +708,53 @@ describe("SidebarThreadRow receded working rows", () => {
     useComposerDraftStore
       .getState()
       .setPrompt(scopeThreadRef(localEnvId, draftThread.id), "Unsent follow-up");
+    // Quiet past its stall limit, so it still works but reads as Stalled.
+    const stalledThread = {
+      ...makeShell(localEnvId, {
+        id: ThreadId.make("thread-receded-stalled"),
+        title: "Investigate the flaky upload",
+        status: "running",
+        latestRunId: RunId.make("run-receded-stalled"),
+        activeRunId: RunId.make("run-receded-stalled"),
+        updatedAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
+      }),
+      stalledAfterMs: 60_000,
+    };
 
     await using screen = await render(
       <RegistryContext.Provider value={env.registry}>
         <TooltipProvider delay={0}>
           <div data-testid="sidebar" className="bg-sidebar">
+            <span data-testid="receded-probe" className="text-sidebar-receded-foreground" />
+            <span data-testid="attention-probe" className={threadRowToneClass("attention")} />
             <ul>
               <SortableThreadRow {...makeRowProps({ thread })} />
               <SortableThreadRow {...makeRowProps({ thread, variant: "folder" })} />
               <SortableThreadRow {...makeRowProps({ thread: draftThread, variant: "folder" })} />
+              <SortableThreadRow {...makeRowProps({ thread: stalledThread })} />
             </ul>
           </div>
         </TooltipProvider>
       </RegistryContext.Provider>,
     );
-    await expect.element(screen.getByTestId("sidebar-row-card")).toBeVisible();
+    await expect
+      .element(
+        screen.getByRole("button", { name: "Investigate the flaky upload, Stalled, CodeShip" }),
+      )
+      .toBeVisible();
     await expect
       .element(screen.getByTestId("sidebar-draft-indicator-thread-receded-draft"))
       .toBeInTheDocument();
     const sidebar = screen.getByTestId("sidebar").element() as HTMLElement;
+    const recededProbe = screen.getByTestId("receded-probe").element() as HTMLElement;
+    const attentionProbe = screen.getByTestId("attention-probe").element() as HTMLElement;
     const rows = Array.from(
       sidebar.querySelectorAll<HTMLElement>(
         '[data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"]',
       ),
     );
+    const [workingCard, , , stalledCard] = rows;
+    if (workingCard === undefined || stalledCard === undefined) throw new Error("Rows missing");
 
     const checked: string[] = [];
     const failures: string[] = [];
@@ -734,9 +763,21 @@ describe("SidebarThreadRow receded working rows", () => {
         root.dataset.statusColors = statusColors;
         root.classList.toggle("dark", appearance === "dark");
         applyThemePalette("system", appearance);
+        const mode = `${statusColors} ${appearance}`;
+        const recededColor = getComputedStyle(recededProbe).color;
+        if (
+          getComputedStyle(textElement(workingCard, "Refactor the settings panel")).color !==
+          recededColor
+        ) {
+          failures.push(`${mode}: the resting title is not in the receded color`);
+        }
+        const attentionColor = getComputedStyle(attentionProbe).color;
+        if (getComputedStyle(textElement(stalledCard, "Stalled")).color !== attentionColor) {
+          failures.push(`${mode}: Stalled lost its attention color`);
+        }
         for (const row of rows) {
           for (const text of visibleTextElements(row)) {
-            const label = `${statusColors} ${appearance} ${row.dataset.testid}: "${text.textContent?.trim()}"`;
+            const label = `${mode} ${row.dataset.testid}: "${ownText(text)}"`;
             checked.push(label);
             const ratio = paintedContrast(text, sidebar);
             if (ratio < 4.5) failures.push(`${label} ${ratio.toFixed(2)}`);
@@ -745,7 +786,7 @@ describe("SidebarThreadRow receded working rows", () => {
       }
     }
     expect(checked.some((label) => label.includes('"Working"'))).toBe(true);
-    expect(checked.some((label) => label.includes("Refactor the settings panel"))).toBe(true);
+    expect(checked.some((label) => label.includes('"Stalled"'))).toBe(true);
     expect(checked.some((label) => label.includes("Write the release notes"))).toBe(true);
     expect(failures).toEqual([]);
   });

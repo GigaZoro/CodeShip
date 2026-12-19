@@ -322,7 +322,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     var(--calm-status-done-unread, var(--muted-foreground)),
     var(--appearance-contrast-target) var(--appearance-contrast-boost)
   );
-  /* A receded working row's resting text: dimmer than a receded row's title, still AA on every
+  /* A receded working row's resting title: quieter than other receded titles, still AA on every
      surface the row rests on (statusTextVariables). The contrast setting can raise it. */
   --color-sidebar-receded-foreground: color-mix(
     in oklab,

@@ -939,15 +939,15 @@ const STATUS_SURFACE_VARIABLES = {
   doneUnreadSurface: "--status-done-unread-surface",
 } as const satisfies Partial<Record<ThemeStatusRole, string>>;
 
-/** A receded working row's resting text, in Calm and Vivid; index.css maps it to a color token. */
+/** A receded working row's resting title, in Calm and Vivid; index.css maps it to a color token. */
 export const SIDEBAR_RECEDED_FOREGROUND_VARIABLE = "--sidebar-receded-foreground";
 
-/** The strongest warning tint a draft row paints (`draftSurfaceClassName`, hovered). */
-export const DRAFT_ROW_TINT = 0.08;
+/** The warning tint a draft row rests on (`draftSurfaceClassName`); hover reveals a receded title. */
+export const DRAFT_ROW_TINT = 0.04;
 
 /**
  * Each color is solved for every surface its text sits on, keeping its hue: the calm colors on
- * rows, lists and the palette, a receded row's text on the sidebar row surfaces. A theme's status
+ * rows, lists and the palette, a receded row's title on the sidebar row surfaces. A theme's status
  * roles replace a calm color's base hue; its surface for a role joins that role's.
  */
 export function statusTextVariables(
