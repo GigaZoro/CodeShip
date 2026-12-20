@@ -6719,28 +6719,49 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       checkedAt: "2026-12-08T12:00:00.000Z",
     };
 
+    // A grant the payer check spends; its snapshot then reads exhausted, as the real balance would.
+    const creditSpentByPayerCheck = () => {
+      const fixtures = consolidatedCreditFixtures([]);
+      let exhausted = false;
+      const balance: ApiCreditBalance.ApiCreditBalance["Service"] = {
+        ...fixtures.balanceService,
+        snapshot: (instanceId) =>
+          fixtures.balanceService
+            .snapshot(instanceId)
+            .pipe(
+              Effect.map((credit) =>
+                credit === undefined || !exhausted
+                  ? credit
+                  : { ...credit, balanceState: "exhausted" as const },
+              ),
+            ),
+        assertAvailable: (instanceId) =>
+          Effect.suspend(() =>
+            exhausted
+              ? Effect.fail(
+                  new ApiCreditBalance.ApiCreditExhausted({
+                    instanceId,
+                    reason: "Included API credit grant exhausted.",
+                  }),
+                )
+              : Effect.void,
+          ),
+      };
+      const readWorkspaceFunding = () =>
+        Effect.sync(() => {
+          exhausted = true;
+          return true;
+        });
+      return { fixtures, balance, readWorkspaceFunding };
+    };
+
     it.effect.each([
       { name: "a new prompt", resume: false },
       { name: "a resumed prompt", resume: true },
     ])(
       "refuses $name when the included API credit runs out while Claude verifies the payer",
       ({ resume }) => {
-        const fixtures = consolidatedCreditFixtures([]);
-        let exhausted = false;
-        const balance: ApiCreditBalance.ApiCreditBalance["Service"] = {
-          ...fixtures.balanceService,
-          assertAvailable: (instanceId) =>
-            Effect.suspend(() =>
-              exhausted
-                ? Effect.fail(
-                    new ApiCreditBalance.ApiCreditExhausted({
-                      instanceId,
-                      reason: "Included API credit grant exhausted.",
-                    }),
-                  )
-                : Effect.void,
-            ),
-        };
+        const { fixtures, balance, readWorkspaceFunding } = creditSpentByPayerCheck();
         return Effect.gen(function* () {
           yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
           const offered = yield* Effect.scoped(
@@ -6749,11 +6770,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 settings: fixtures.settings,
                 environment: fixtures.environment,
                 getProviderSnapshot: fixtures.getProviderSnapshot,
-                readWorkspaceFunding: () =>
-                  Effect.sync(() => {
-                    exhausted = true;
-                    return true;
-                  }),
+                readWorkspaceFunding,
               });
               yield* harness.runtime
                 .startTurn({
@@ -6781,13 +6798,63 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       },
     );
 
+    it.effect(
+      "starts a new session when a first prompt refused for spent API credit is retried",
+      () => {
+        // The spent grant sends the retry to the plan, which needs a process of its own.
+        const { fixtures, balance, readWorkspaceFunding } = creditSpentByPayerCheck();
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          const retried = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: fixtures.environment,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                freshQueueOnReopen: true,
+                readWorkspaceFunding,
+              });
+              const now = yield* DateTime.now;
+              const turn = (attempt: string) => ({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now,
+                  attemptId: RunAttemptId.make(attempt),
+                  text: "Spend the grant",
+                  attachments: [],
+                }),
+                workspaceFundingAccount: autoFundingAccount,
+              });
+              yield* harness.runtime
+                .startTurn(turn("spent-credit-first-prompt"))
+                .pipe(Effect.ignore);
+              yield* harness.runtime.startTurn(turn("spent-credit-first-prompt-retry"));
+              return {
+                processes: harness.processQueues.length,
+                prompts: harness.offeredMessages.length,
+                resume: harness.getOpenedOptions()?.resume,
+              };
+            }),
+          );
+          assert.deepEqual(retried, { processes: 2, prompts: 1, resume: undefined });
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+          Effect.provide(layers),
+        );
+      },
+    );
+
     // Turn 1 leaves a background task running; turn 2 reuses its process and fails the payer check.
-    const refusePayerOnProcessWithBackgroundWork = Effect.fnUntraced(function* (prefix: string) {
+    const refusePayerOnProcessWithBackgroundWork = Effect.fnUntraced(function* (
+      prefix: string,
+      close: (messages: Queue.Queue<SDKMessage>) => Effect.Effect<void>,
+    ) {
       const processEnded = yield* Deferred.make<void>();
       const journal = journaled([]);
       let payerVerified = true;
       const harness = yield* makeWakeHarnessWithOptions({
-        close: (messages) => Queue.shutdown(messages),
+        close,
         freshQueueOnReopen: true,
         readWorkspaceFunding: () => Effect.sync(() => payerVerified),
       }).pipe(
@@ -6818,24 +6885,67 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       yield* Queue.take(harness.terminalReceipts);
       payerVerified = false;
       yield* harness.runtime.startTurn(turn(2)).pipe(Effect.ignore);
-      yield* Deferred.await(processEnded);
       payerVerified = true;
-      return { harness, turn };
+      const rosters = () =>
+        harness.events.flatMap((event) =>
+          event.type === "provider_thread.updated" ? [event] : [],
+        );
+      // Roster updates reach the harness after the adapter emits them; whoever ends the task clears it.
+      const rosterCleared = harness.until(
+        () => rosters().at(-1)?.providerThread.pendingBackgroundTasks?.length === 0,
+      );
+      const lostReports = () =>
+        rosters().flatMap((event) =>
+          event.lostBackgroundTasks === undefined
+            ? []
+            : [
+                event.lostBackgroundTasks.map((task) => [
+                  task.taskId,
+                  event.lostBackgroundTasksCause,
+                ]),
+              ],
+        );
+      return { harness, turn, processEnded, rosterCleared, lostReports };
     });
+    const endProcessOnClose = (messages: Queue.Queue<SDKMessage>) => Queue.shutdown(messages);
 
     it.effect(
-      "settles the background tasks of a reused process whose payer check refuses a turn",
+      "reports the background work of a reused process whose payer check refuses a turn",
       () =>
         Effect.gen(function* () {
-          const pendingAfterRefusal = yield* Effect.scoped(
+          const settled = yield* Effect.scoped(
             Effect.gen(function* () {
-              const { harness } = yield* refusePayerOnProcessWithBackgroundWork(
-                "refused-payer-reused-process",
-              );
-              return yield* harness.hasPendingBackgroundWork;
+              const { harness, processEnded, rosterCleared, lostReports } =
+                yield* refusePayerOnProcessWithBackgroundWork(
+                  "refused-payer-reused-process",
+                  endProcessOnClose,
+                );
+              yield* Deferred.await(processEnded);
+              yield* rosterCleared;
+              return { pending: yield* harness.hasPendingBackgroundWork, lost: lostReports() };
             }),
           );
-          assert.isFalse(pendingAfterRefusal);
+          assert.deepEqual(settled, { pending: false, lost: [[[WAKE_TASK_ID, undefined]]] });
+        }).pipe(Effect.provide(layers)),
+    );
+
+    it.effect(
+      "reports the background work of a refused process once when a new process replaces it",
+      () =>
+        Effect.gen(function* () {
+          const lost = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const { harness, turn, rosterCleared, lostReports } =
+                yield* refusePayerOnProcessWithBackgroundWork(
+                  "refused-payer-replaced",
+                  () => Effect.void,
+                );
+              yield* harness.runtime.startTurn(turn(3));
+              yield* rosterCleared;
+              return lostReports();
+            }),
+          );
+          assert.deepEqual(lost, [[[WAKE_TASK_ID, undefined]]]);
         }).pipe(Effect.provide(layers)),
     );
 
@@ -6845,8 +6955,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.gen(function* () {
           const reopened = yield* Effect.scoped(
             Effect.gen(function* () {
-              const { harness, turn } =
-                yield* refusePayerOnProcessWithBackgroundWork("refused-payer-reopen");
+              const { harness, turn, processEnded } = yield* refusePayerOnProcessWithBackgroundWork(
+                "refused-payer-reopen",
+                endProcessOnClose,
+              );
+              yield* Deferred.await(processEnded);
               yield* harness.runtime.startTurn(turn(3));
               return {
                 processes: harness.processQueues.length,

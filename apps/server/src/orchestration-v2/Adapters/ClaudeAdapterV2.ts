@@ -16753,13 +16753,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             providerSessionId: input.providerSessionId,
             cause: refusal,
           });
-        const closeUnverifiedQuery = Effect.fn("ClaudeAdapterV2.closeUnverifiedQuery")(function* (
+        const closeRefusedQuery = Effect.fn("ClaudeAdapterV2.closeRefusedQuery")(function* (
           live: ClaudeLiveQueryContext,
         ) {
           live.closeRequested = true;
           live.stopping = true;
-          // A process that ran turns stays owned, so its exit settles their background tasks and subagents.
-          if (live.lastTurn === null) {
+          if (live.lastTurn !== null) {
+            // Its exit reports no loss for a requested close, and a replacement clears the roster
+            // silently, so the work it takes down is reported here. It stays owned to end its subagents.
+            yield* resetBackgroundTaskStateForNativeThreadProcess(live.nativeThreadId, {
+              lostTasks: { cause: "process-ended", process: live },
+            });
+          } else {
             yield* Ref.update(queryContext, (current) => (current === live ? null : current));
             // A process that never took a prompt created no session a later open could resume.
             yield* Ref.update(openedNativeThreads, (current) => {
@@ -16809,7 +16814,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
             }).pipe(
               // A refused or interrupted check leaves no process a later turn could prompt unchecked.
-              Effect.onError(() => closeUnverifiedQuery(live)),
+              Effect.onError(() => closeRefusedQuery(live)),
               Effect.mapError(refusedRestrictedReview),
             );
           },
@@ -18098,7 +18103,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     turnInput,
                     "Claude could not verify the payer of its active query.",
                   );
-              }).pipe(Effect.onError(() => closeUnverifiedQuery(querySession)));
+              }).pipe(Effect.onError(() => closeRefusedQuery(querySession)));
             }
             const expected = turnInput.expectedExecutionProfile;
             if (expected !== undefined) {
@@ -18336,7 +18341,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ),
                   );
             // The checks above wait on the CLI, so the grant is checked again just before a prompt can spend it.
-            if (userMessage !== null) yield* assertApiCredit(querySession.usingApiCredits);
+            if (userMessage !== null) {
+              yield* assertApiCredit(querySession.usingApiCredits).pipe(
+                // A process that never took a turn has nothing to keep; a reused one keeps its work.
+                Effect.onError(() =>
+                  querySession.lastTurn === null ? closeRefusedQuery(querySession) : Effect.void,
+                ),
+              );
+            }
             if (userMessage !== null && !turnInput.resume) {
               yield* attachTurn;
               yield* offerUserMessage.pipe(
