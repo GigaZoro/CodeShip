@@ -77,8 +77,11 @@ describe("AcpMcpStdioBridge", () => {
       );
     });
     using output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    using _stdin = vi
+      .spyOn(process, "stdin", "get")
+      .mockReturnValue(NodeStream.Readable.from(['{"taskId":"task-1"}']) as never);
 
-    await runAcpMcpCliFastPath("acp-mcp-call", ["task_status", '{"taskId":"task-1"}']);
+    await runAcpMcpCliFastPath("acp-mcp-call", ["task_status", "-"]);
 
     expect(output).toHaveBeenCalledExactlyOnceWith(
       `${JSON.stringify({ ...result, content: [explanation, image] })}\n`,
@@ -151,6 +154,45 @@ describe("AcpMcpStdioBridge", () => {
     expect(calls).toEqual([
       { name: "delegate_task", arguments: { task: 'say "hi"', mode: "async" } },
     ]);
+  });
+
+  it.each([
+    ["inline JSON", ["delegate_task", '{"task":"x"}'], false],
+    ["no stdin marker", ["delegate_task"], false],
+    ["no tool", [], false],
+    ["an empty tool", ["", "-"], false],
+    ["a tool that starts with -", ["-x", "-"], false],
+    ["an argument after -", ["delegate_task", "-", '{"task":"x"}'], false],
+    ["a terminal on stdin", ["delegate_task", "-"], true],
+  ])("refuses %s before calling any tool", async (_, args, isTTY) => {
+    const originalEnvironment = process.env;
+    const originalExitCode = process.exitCode;
+    using _restore = {
+      [Symbol.dispose]: () => {
+        process.env = originalEnvironment;
+        process.exitCode = originalExitCode;
+      },
+    };
+    process.env = {
+      ...originalEnvironment,
+      T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:1/mcp",
+      T3_ACP_MCP_AUTHORIZATION: "Bearer bridge-test",
+    };
+    using fetch = vi.spyOn(globalThis, "fetch");
+    using stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    using _stdin = vi
+      .spyOn(process, "stdin", "get")
+      .mockReturnValue(
+        Object.assign(NodeStream.Readable.from(['{"task":"x"}']), { isTTY }) as never,
+      );
+
+    await runAcpMcpCliFastPath("acp-mcp-call", args);
+
+    expect(process.exitCode).toBe(2);
+    expect(stderr).toHaveBeenCalledExactlyOnceWith(
+      "Usage: acp-mcp-call <tool> - with the tool's JSON arguments on stdin, as in: printf '%s' '{}' | acp-mcp-call orchestrator_capabilities -\n",
+    );
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it.effect("forwards requests and replays the session id and protocol version", () =>

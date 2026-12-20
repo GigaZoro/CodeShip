@@ -1109,25 +1109,93 @@ export interface AcpMcpToolCallIdentity {
   readonly input?: Record<string, unknown>;
 }
 
-const ACP_MCP_FALLBACK_CALL = /(?:^|[\s"'=])acp-mcp-call[\s"']+([A-Za-z0-9_.-]+)(?:\s+(.+?))?\s*$/u;
+// The terminal fallback only in the forms the instructions and the bridge's usage teach: a quoted heredoc or
+// `printf '%s'` into the node entry point, or a file on its stdin; in PowerShell, a piped string or
+// here-string into T3_ACP_MCP_CALL. Any other command stays a plain one, since reading more of the shell's
+// grammar here has named calls the shell never runs.
+const FALLBACK_TOOL = String.raw`(?<tool>[A-Za-z0-9_][A-Za-z0-9_.-]*)`;
+const SH_REDIRECTS = String.raw`(?:[ \t]+[12]?>&[12])*`;
+const SH_WORD = String.raw`(?:[\w./~+@%:,-]+|'[^'\n]+'|"[^"\\$\x60\n]+")`;
+const SH_NODE = String.raw`(?:"\$T3_ACP_MCP_NODE"|(?:[\w./~+@%:,-]*/)?node(?:\.exe)?|'(?:[^'\n]*[/\\])?node(?:\.exe)?'|"(?:[^"\\$\x60\n]*/)?node(?:\.exe)?")`;
+const SH_ENTRYPOINT = String.raw`(?:\$\{T3_ACP_MCP_ENTRYPOINT:\+"\$T3_ACP_MCP_ENTRYPOINT"\}|"\$T3_ACP_MCP_ENTRYPOINT"|[\w./~+@%:,-]*\.(?:[cm]?js|ts)|'[^'\n]*\.(?:[cm]?js|ts)'|"[^"\\$\x60\n]*\.(?:[cm]?js|ts)")`;
+const SH_CALL = String.raw`(?:(?:ELECTRON_RUN_AS_NODE=1[ \t]+(?:${SH_NODE}|${SH_WORD})|${SH_NODE})(?:[ \t]+${SH_ENTRYPOINT})?[ \t]+acp-mcp-call|"\$T3_ACP_MCP_CALL")[ \t]+${FALLBACK_TOOL}[ \t]+-${SH_REDIRECTS}`;
+const SH_HEREDOC_CALL = new RegExp(
+  String.raw`^[ \t]*${SH_CALL}[ \t]*<<[ \t]*(?<quote>['"])(?<delimiter>[A-Za-z_][\w-]*)\k<quote>${SH_REDIRECTS}[ \t]*$`,
+  "u",
+);
+const SH_PRINTF_CALL = new RegExp(
+  String.raw`^\s*printf[ \t]+'%s'[ \t]+'(?<json>[^']*)'[ \t]*\|[ \t]*${SH_CALL}\s*$`,
+  "u",
+);
+const SH_FILE_CALL = new RegExp(
+  String.raw`^\s*${SH_CALL}[ \t]*<[ \t]*${SH_WORD}${SH_REDIRECTS}\s*$`,
+  "u",
+);
+// PowerShell reads ‘ ’ ‚ ‛ as single quotes and “ ” „ as double quotes, and ignores case in variable names.
+const PS_LAUNCHER = String.raw`(?:\$env:T3_ACP_MCP_CALL|\$\{env:T3_ACP_MCP_CALL\}|'[^'\n\u2018-\u201B]*[\\/]acp-mcp-call\.cmd'|"[^"\n\x60$\u201C-\u201E]*[\\/]acp-mcp-call\.cmd")`;
+// PowerShell merges a stream only into the success stream: `2>&1` and `*>&1` parse, `1>&2` and `>&1` do not.
+const PS_CALL = String.raw`[ \t]*\|[ \t]*&[ \t]*${PS_LAUNCHER}[ \t]+${FALLBACK_TOOL}[ \t]+-(?:[ \t]+[2-6*]>&1)*`;
+const PS_PIPED_CALL = new RegExp(
+  String.raw`^\s*'(?<json>(?:[^'\u2018-\u201B]|'')*)'${PS_CALL}\s*$`,
+  "iu",
+);
+const PS_HERE_STRING_OPEN = /^[ \t]*@['\u2018-\u201B][ \t]*$/u;
+const PS_HERE_STRING_CLOSE = /^['\u2018-\u201B]@/u;
+const PS_HERE_STRING_CALL = new RegExp(String.raw`^['\u2018-\u201B]@${PS_CALL}[ \t]*$`, "iu");
 
-function acpMcpFallbackInput(value: string | undefined): Record<string, unknown> | undefined {
-  if (value === undefined) return undefined;
-  const trimmed = value.trim();
-  const candidates = [
-    trimmed,
-    ...(trimmed.startsWith("'") && trimmed.endsWith("'") ? [trimmed.slice(1, -1)] : []),
-  ];
-  for (const candidate of candidates) {
-    try {
-      const parsed: unknown = JSON.parse(candidate);
-      const unwrapped = typeof parsed === "string" ? JSON.parse(parsed) : parsed;
-      if (isRecord(unwrapped)) return unwrapped;
-    } catch {
-      // Unknown shell quoting retains MCP identity but omits unparseable input.
-    }
+function jsonRecord(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const unwrapped = typeof parsed === "string" ? JSON.parse(parsed) : parsed;
+    return isRecord(unwrapped) ? unwrapped : undefined;
+  } catch {
+    // Unknown shell quoting retains MCP identity but omits unparseable input.
+    return undefined;
   }
-  return undefined;
+}
+
+interface FallbackCall {
+  readonly tool: string;
+  readonly input?: Record<string, unknown>;
+}
+
+function fallbackInput(tool: string | undefined, stdin: string): FallbackCall | undefined {
+  if (tool === undefined) return undefined;
+  const input = jsonRecord(stdin);
+  return input === undefined ? { tool } : { tool, input };
+}
+
+/** The lines before the first that `closes` them, and that line, when only blank lines follow it. */
+function closedBody(lines: ReadonlyArray<string>, closes: (line: string) => boolean) {
+  const close = lines.findIndex(closes);
+  if (close === -1 || lines.slice(close + 1).some((line) => /\S/u.test(line))) return undefined;
+  return { body: lines.slice(0, close).join("\n"), closing: lines[close] ?? "" };
+}
+
+/** The tool `command` calls through the terminal fallback, with the JSON it feeds on stdin. */
+function fallbackCall(command: string): FallbackCall | undefined {
+  const text = command.replaceAll("\r\n", "\n");
+  const lines = text.split("\n");
+  const first = lines.findIndex((line) => /\S/u.test(line));
+  const opening = lines[first] ?? "";
+  const after = lines.slice(first + 1);
+  const heredoc = SH_HEREDOC_CALL.exec(opening)?.groups;
+  if (heredoc !== undefined) {
+    const stdin = closedBody(after, (line) => line === heredoc.delimiter);
+    return stdin === undefined ? undefined : fallbackInput(heredoc.tool, stdin.body);
+  }
+  if (PS_HERE_STRING_OPEN.test(opening)) {
+    const stdin = closedBody(after, (line) => PS_HERE_STRING_CLOSE.test(line));
+    const tool = stdin && PS_HERE_STRING_CALL.exec(stdin.closing)?.groups?.tool;
+    return stdin && fallbackInput(tool, stdin.body);
+  }
+  const printed = SH_PRINTF_CALL.exec(text)?.groups;
+  if (printed !== undefined) return fallbackInput(printed.tool, printed.json ?? "");
+  const piped = PS_PIPED_CALL.exec(text)?.groups;
+  if (piped !== undefined)
+    return fallbackInput(piped.tool, (piped.json ?? "").replaceAll("''", "'"));
+  const tool = SH_FILE_CALL.exec(text)?.groups?.tool;
+  return tool === undefined ? undefined : { tool };
 }
 
 // Known T3 inventory gates matches, so server-name separators can stay loose. Kiro titles "@t3-code/<tool>".
@@ -1222,7 +1290,7 @@ export function extractMcpToolCallIdentity(
   if (devicePath.startsWith("xd://") && typeof rawInput?.content === "string") {
     const deviceTool = T3_MCP_TITLE_CALL.exec(devicePath.slice("xd://".length))?.groups?.tool;
     if (deviceTool !== undefined && T3_MCP_TOOL_NAMES.has(deviceTool)) {
-      const input = acpMcpFallbackInput(rawInput.content);
+      const input = jsonRecord(rawInput.content);
       return { server: "t3-code", tool: deviceTool, ...(input === undefined ? {} : { input }) };
     }
   }
@@ -1263,11 +1331,8 @@ export function extractMcpToolCallIdentity(
     ...(options?.embeddedTerminalCommands ?? []),
   ];
   for (const command of commands) {
-    const match = ACP_MCP_FALLBACK_CALL.exec(command);
-    if (match?.[1] !== undefined) {
-      const input = acpMcpFallbackInput(match[2]);
-      return { server: "t3-code", tool: match[1], ...(input === undefined ? {} : { input }) };
-    }
+    const call = fallbackCall(command);
+    if (call !== undefined) return { server: "t3-code", ...call };
   }
   return undefined;
 }

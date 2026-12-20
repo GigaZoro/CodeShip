@@ -158,6 +158,17 @@ describe("T3 device instructions", () => {
   });
 });
 
+it("teaches ACP agents the terminal fallback with the JSON on stdin only", () => {
+  const prompt = t3AcpPromptWithInstructions({
+    prompt: "Hi.",
+    state: { interactionMode: "default", hasT3Mcp: true, hasDeviceTools: false },
+  });
+
+  assert.include(prompt, `acp-mcp-call delegate_task - <<'T3_ARGS'\n{"task":`);
+  assert.include(prompt, "'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -");
+  assert.notMatch(prompt, /(?:acp-mcp-call|T3_ACP_MCP_CALL)[ \t]+\w+[ \t]+(?!-(?:[\s`]|$))\S/u);
+});
+
 it("keeps the brief prefix byte-identical when only peer roster changes", () => {
   const prefix = (brief: string) => brief.slice(0, brief.indexOf(AUTO_BRIEF_ROSTER_MARKER));
   const peers = [{ driver: ProviderDriverKind.make("codex"), providerInstanceId: "a", model: "m" }];

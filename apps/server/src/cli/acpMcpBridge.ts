@@ -12,11 +12,13 @@ export const acpMcpBridgeCommand = Command.make("acp-mcp-bridge").pipe(
 
 export const acpMcpCallCommand = Command.make("acp-mcp-call", {
   tool: Argument.String("tool"),
-  argumentsJson: Argument.String("arguments-json"),
+  stdin: Argument.String("stdin").pipe(
+    Argument.withDescription("`-`: the tool's JSON arguments come on stdin."),
+  ),
 }).pipe(
   Command.withDescription("Call one T3.CodeShip MCP tool from an ACP agent terminal."),
   Command.unlisted,
-  Command.withHandler(({ tool, argumentsJson }) =>
-    Effect.promise(() => runAcpMcpCliFastPath("acp-mcp-call", [tool, argumentsJson])),
+  Command.withHandler(({ tool, stdin }) =>
+    Effect.promise(() => runAcpMcpCliFastPath("acp-mcp-call", [tool, stdin])),
   ),
 );

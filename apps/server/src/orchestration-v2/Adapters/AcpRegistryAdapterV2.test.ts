@@ -3279,7 +3279,8 @@ describe("AcpRegistryAdapterV2", () => {
               ...update("grandchild", {
                 sessionUpdate: "terminal_update",
                 terminalId: "nested-terminal",
-                command: "/usr/bin/node /srv/t3/bin.ts acp-mcp-call orchestrator_capabilities {}",
+                command:
+                  "/usr/bin/node /srv/t3/bin.ts acp-mcp-call orchestrator_capabilities - <<'T3_ARGS'\n{}\nT3_ARGS",
               }),
               label: "nested-output",
             },

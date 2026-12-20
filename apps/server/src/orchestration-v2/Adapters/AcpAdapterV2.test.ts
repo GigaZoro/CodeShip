@@ -5262,7 +5262,13 @@ describe("AcpAdapterV2", () => {
                   assert.isDefined(handler);
                   assert.isDefined(createTerminal);
                   const fallbackTerminal = yield* createTerminal(
-                    { sessionId: "mock-session-1", command: "true acp-mcp-call task_status {}" },
+                    {
+                      sessionId: "mock-session-1",
+                      // The instructions' form with "$T3_ACP_MCP_NODE" expanded; `true` stands in
+                      // for the Electron binary, so the terminal never reaches a live T3 server.
+                      command:
+                        "ELECTRON_RUN_AS_NODE=1 true acp-mcp-call task_status - <<'T3_ARGS'\n{}\nT3_ARGS",
+                    },
                     { requestId: "child-mcp-terminal", method: "terminal/create" },
                   );
                   const updates = [

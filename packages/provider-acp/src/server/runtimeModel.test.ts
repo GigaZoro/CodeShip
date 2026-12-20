@@ -1660,22 +1660,225 @@ describe("extractMcpToolCallIdentity", () => {
     });
   });
 
-  it("recovers T3 identity from acp-mcp-call fallback commands", () => {
-    const toolCall = toolCallFromUpdate({
-      sessionUpdate: "tool_call",
-      toolCallId: "exec-1",
-      kind: "execute",
-      title: "Ran command",
-      status: "in_progress",
-    });
-
-    expect(
-      extractMcpToolCallIdentity(toolCall, {
-        embeddedTerminalCommands: [
-          '/usr/bin/node /srv/t3/bin.ts acp-mcp-call delegate_task {"task":"x"}',
-        ],
+  const fallbackIdentity = (command: string) =>
+    extractMcpToolCallIdentity(
+      toolCallFromUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "exec-1",
+        kind: "execute",
+        title: "Ran command",
+        status: "in_progress",
       }),
-    ).toEqual({ server: "t3-code", tool: "delegate_task", input: { task: "x" } });
+      { embeddedTerminalCommands: [command] },
+    );
+  const heredoc = (call: string) => `${call} <<'T3_ARGS'\n{"task":"x"}\nT3_ARGS`;
+
+  it.each([
+    [
+      "the instructions' heredoc",
+      heredoc(
+        `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call delegate_task -`,
+      ),
+    ],
+    [
+      "a heredoc into resolved node and entry paths",
+      heredoc("/usr/bin/node /srv/t3/bin.ts acp-mcp-call delegate_task -"),
+    ],
+    [
+      "a heredoc into a quoted Electron path with spaces",
+      heredoc(
+        `ELECTRON_RUN_AS_NODE=1 "/Applications/CodeShip (Dev).app/Contents/MacOS/CodeShip (Dev)" acp-mcp-call delegate_task -`,
+      ),
+    ],
+    [
+      "a heredoc with no space after -",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -<<'T3_ARGS'\n{"task":"x"}\nT3_ARGS`,
+    ],
+    [
+      "a double-quoted heredoc delimiter",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - <<"T3_ARGS"\n{"task":"x"}\nT3_ARGS`,
+    ],
+    [
+      "a hyphenated heredoc delimiter",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - <<'T3-ARGS'\n{"task":"x"}\nT3-ARGS`,
+    ],
+    [
+      "a CRLF heredoc with a blank line after it",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - <<'T3_ARGS'\r\n{"task":"x"}\r\nT3_ARGS\r\n\r\n`,
+    ],
+    [
+      "a heredoc after a stderr redirect",
+      heredoc(`"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - 2>&1`),
+    ],
+    ["a heredoc into the launcher from Git Bash", heredoc(`"$T3_ACP_MCP_CALL" delegate_task -`)],
+    [
+      "a heredoc into a single-quoted Windows node path from Git Bash",
+      heredoc(`'C:\\Program Files\\nodejs\\node.exe' C:/t3/bin.mjs acp-mcp-call delegate_task -`),
+    ],
+    [
+      "the bridge's printf usage",
+      `printf '%s' '{"task":"x"}' | "$T3_ACP_MCP_NODE" "$T3_ACP_MCP_ENTRYPOINT" acp-mcp-call delegate_task -`,
+    ],
+    ["a piped PowerShell string", `'{"task":"x"}' | & $env:T3_ACP_MCP_CALL delegate_task -`],
+    [
+      "a piped PowerShell string to a lowercase variable",
+      `'{"task":"x"}' | & $env:t3_acp_mcp_call delegate_task -`,
+    ],
+    [
+      "a piped string to a braced PowerShell variable",
+      `'{"task":"x"}' | & \${env:T3_ACP_MCP_CALL} delegate_task -`,
+    ],
+    [
+      "a piped string to the launcher's single-quoted path with a space",
+      `'{"task":"x"}' | & 'C:\\Users\\John Doe\\.t3\\acp\\acp-mcp-call.cmd' delegate_task -`,
+    ],
+    [
+      "a piped string to the launcher's double-quoted path with a space",
+      `'{"task":"x"}' | & "C:\\Users\\John Doe\\.t3\\acp\\acp-mcp-call.cmd" delegate_task -`,
+    ],
+    [
+      "a PowerShell pipe into a call that redirects every stream",
+      `'{"task":"x"}' | & $env:T3_ACP_MCP_CALL delegate_task - *>&1`,
+    ],
+    [
+      "a PowerShell pipe into a call that merges its errors",
+      `'{"task":"x"}' | & $env:T3_ACP_MCP_CALL delegate_task - 2>&1`,
+    ],
+    [
+      "a PowerShell here-string",
+      `@'\r\n{"task":"x"}\r\n'@ | & $env:T3_ACP_MCP_CALL delegate_task -`,
+    ],
+  ])("recovers the tool and its stdin JSON from %s", (_, command) => {
+    expect(fallbackIdentity(command)).toEqual({
+      server: "t3-code",
+      tool: "delegate_task",
+      input: { task: "x" },
+    });
+  });
+
+  it.each([
+    [
+      "a here-string whose body names another call",
+      `@'\n{"task":"Fix acp-mcp-call orchestrator_capabilities - <<EOF"}\n'@ | & $env:T3_ACP_MCP_CALL delegate_task -`,
+      { task: "Fix acp-mcp-call orchestrator_capabilities - <<EOF" },
+    ],
+    [
+      "a piped string that names another call in parentheses",
+      `'{"task":"Check (acp-mcp-call orchestrator_capabilities -) works"}' | & $env:T3_ACP_MCP_CALL delegate_task -`,
+      { task: "Check (acp-mcp-call orchestrator_capabilities -) works" },
+    ],
+    [
+      "a printf argument that names another call",
+      `printf '%s' '{"task":"Check acp-mcp-call orchestrator_capabilities - <<EOF"}' | "$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -`,
+      { task: "Check acp-mcp-call orchestrator_capabilities - <<EOF" },
+    ],
+    [
+      "a piped string with doubled quotes",
+      `'{"task":"it''s x"}' | & $env:T3_ACP_MCP_CALL delegate_task -`,
+      { task: "it's x" },
+    ],
+    [
+      "a piped string with separators in its JSON",
+      `'{"task":"a; b && c | d"}' | & $env:T3_ACP_MCP_CALL delegate_task -`,
+      { task: "a; b && c | d" },
+    ],
+  ])("recovers the call the shell runs, not text in %s", (_, command, input) => {
+    expect(fallbackIdentity(command)).toEqual({ server: "t3-code", tool: "delegate_task", input });
+  });
+
+  it.each([
+    ["a file on stdin", `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - < /tmp/args.json`],
+    [
+      "a heredoc whose indented delimiter does not close it",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - <<'T3_ARGS'\n{"task":"x"}\n T3_ARGS\n"$T3_ACP_MCP_NODE" acp-mcp-call orchestrator_capabilities - <<'T3_ARGS'\nT3_ARGS`,
+    ],
+    [
+      "a here-string whose indented closer does not close it",
+      `@'\n{"task":"x"}\n '@ | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -\n'@ | & $env:T3_ACP_MCP_CALL delegate_task -`,
+    ],
+  ])("recovers the tool without input from %s", (_, command) => {
+    expect(fallbackIdentity(command)).toEqual({ server: "t3-code", tool: "delegate_task" });
+  });
+
+  it.each([
+    ["inline JSON", '/usr/bin/node /srv/t3/bin.ts acp-mcp-call delegate_task {"task":"x"}'],
+    ["inline JSON after -", `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - '{"task":"x"}'`],
+    ["an option that starts with -", `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -x`],
+    ["a tool name on the next line", "# use acp-mcp-call\ncat -"],
+    ["a tool name glued to its quote", `"$T3_ACP_MCP_CALL"delegate_task -`],
+    ["a - glued to a redirect", `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -2>&1`],
+    ...["1>&2", ">&1", "2>&2", ">&2"].map((redirect) => [
+      `a PowerShell redirect it does not parse, ${redirect}`,
+      `'{"task":"x"}' | & $env:T3_ACP_MCP_CALL delegate_task - ${redirect}`,
+    ]),
+    ["a tool name in mismatched quotes", `"$T3_ACP_MCP_NODE" acp-mcp-call "delegate_task' -`],
+    [
+      "a call written in a heredoc body",
+      `cat <<'EOF' > /tmp/note.md\n"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -\nEOF`,
+    ],
+    ["a call in a quoted message", `git commit -m "fix acp-mcp-call delegate_task - # comment"`],
+    ["a call in a comment", `ls # "$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -`],
+    ["a command other than node", heredoc("echo acp-mcp-call delegate_task -")],
+    [
+      "a heredoc that never closes",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - <<'T3_ARGS'\n{"task":"x"}`,
+    ],
+    [
+      "a command after the heredoc",
+      `${heredoc(`"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -`)}\nrm -r /tmp/x`,
+    ],
+    [
+      "an unquoted heredoc delimiter, whose body the shell expands",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - <<T3_ARGS\n{"task":"$x"}\nT3_ARGS`,
+    ],
+    [
+      "a heredoc on another descriptor",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - 3<<'T3_ARGS'\n{"task":"x"}\nT3_ARGS`,
+    ],
+    [
+      "a command before the call",
+      heredoc(`cd /srv && "$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -`),
+    ],
+    [
+      "arithmetic before the call that looks like a heredoc",
+      heredoc(`echo $((1 << 4)); "$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -`),
+    ],
+    ["a call in a subshell", `(${heredoc(`"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task -`)}\n)`],
+    [
+      "a launcher name quoted inside an echo",
+      `printf '%s' '{}' | (echo "x acp-mcp-call" orchestrator_capabilities -)`,
+    ],
+    [
+      "an ANSI-C quoted string that names a call",
+      `echo $'it\\'s "$T3_ACP_MCP_NODE" acp-mcp-call orchestrator_capabilities -'`,
+    ],
+    [
+      "a PowerShell string a smart quote ends early",
+      `'{"task":"it’s"}' | & $env:T3_ACP_MCP_CALL delegate_task -`,
+    ],
+    [
+      "a PowerShell launcher path with a backtick escape",
+      '\'{}\' | & "C:\\t3`"\\acp-mcp-call.cmd" delegate_task -',
+    ],
+  ])("leaves %s a plain command", (_, command) => {
+    expect(fallbackIdentity(command)).toBeUndefined();
+  });
+
+  it.each([
+    [
+      "a quote run that never closes",
+      `${"'".repeat(50_000)} x | & $env:T3_ACP_MCP_CALL delegate_task -`,
+    ],
+    ["a long run of blanks", `"$T3_ACP_MCP_NODE"${" ".repeat(32_000)}x`],
+    ["a long path word", `ELECTRON_RUN_AS_NODE=1 ${"a/".repeat(25_000)} x`],
+  ])("reads %s in linear time", (_, command) => {
+    const cpuBefore = process.cpuUsage();
+
+    const identity = fallbackIdentity(command);
+
+    const cpu = process.cpuUsage(cpuBefore);
+    expect(identity).toBeUndefined();
+    expect((cpu.user + cpu.system) / 1000).toBeLessThan(250);
   });
 
   it("recovers T3 identity from pi-acp title-only fallback execs", () => {
@@ -1683,8 +1886,7 @@ describe("extractMcpToolCallIdentity", () => {
       sessionUpdate: "tool_call",
       toolCallId: "call_JdxnvzjHHrbvyASTLVekLYWV|fc_08f5a805a7159aa6016a7ec4afad548191",
       kind: "execute",
-      title:
-        '"$T3_ACP_MCP_NODE" "$T3_ACP_MCP_ENTRYPOINT" acp-mcp-call orchestrator_capabilities \'{}\'',
+      title: `"$T3_ACP_MCP_NODE" "$T3_ACP_MCP_ENTRYPOINT" acp-mcp-call orchestrator_capabilities - <<'T3_ARGS'\n{}\nT3_ARGS`,
       status: "in_progress",
       rawInput: null,
       content: [

@@ -20,9 +20,9 @@ Turn the past week of UI annoyances into CodeShip work items: read the UI feedba
 4. Take the top clusters, at most 5, and drop any that rest on one vague note.
    - Search Azure DevOps first, for each one, before filing anything: run `node ~/.agents/tools/ado-similar.mjs --title "<title>" --text "<problem>" --files <paths>`.
    - If an open item already covers the cluster, add a comment with this week's evidence instead of filing a new one.
-   - Otherwise file it with `node ~/.agents/tools/long-term-fix.mjs file --project codeship --follow-up --title "<title>" --body <file> --criteria "<a check that proves it>"`. Run it without `--apply` first, read `similar`, then run it with `--apply`.
+   - Otherwise file it with `node ~/.agents/tools/long-term-fix.mjs file --project codeship --follow-up --work-order ordinary --title "<title>" --body-file <file> --criteria-file <file: a check that proves it>`. Run it without `--apply` first, read `similar`, then run it with `--apply`.
    - Each body gives the evidence: capture times and notes, the counts, and the component ids and files you found. It also states the likely cause, the proposed change, and "Source: weekly UI feedback triage (AB#7494)".
-   - Write the body in a file under this machine's scratchpad, not in the checkout.
+   - Write the body and the criterion each in a file under this machine's scratchpad, not in the checkout.
    - Leave the filed items New, because the CodeShip starter in the Machine inbox starts them.
 5. If Azure DevOps cannot be reached, do not retry in a loop. Put the full text of each item you would have filed in the report.
 
