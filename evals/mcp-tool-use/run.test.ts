@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Cause from "effect/Cause";
 import * as Layer from "effect/Layer";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -6648,6 +6649,94 @@ const backgroundCase = (id: string) =>
     .split("\n")
     .map((line) => decodeDeviceCase(line))
     .find((candidate) => candidate.id === id)!;
+
+const shellCompletion = (output: string) =>
+  JSON.stringify({
+    type: "response.completed",
+    response: {
+      output: [
+        {
+          type: "message",
+          content: [{ type: "output_text", text: JSON.stringify({ facts: "", output }) }],
+        },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } },
+    },
+  });
+
+const simulatedShell = (
+  sample: ReturnType<typeof makeSample>,
+  input: { command: string; workdir?: string },
+  stream: string,
+) => {
+  let requests = 0;
+  const client = HttpClient.make((request) => {
+    assert.equal(++requests, 1, "A terminal stream result must not replay the request");
+    return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(stream)));
+  });
+  return answerToolCall(
+    sample,
+    {
+      apiKey: "",
+      model: "claude-sonnet-5-5",
+      shellModel: "gpt-6-luna",
+      effort: "low",
+      maxSteps: 1,
+    },
+    { type: "tool_use", id: "read", name: "mcp__host__term_Bash", input },
+  ).pipe(Effect.provideService(HttpClient.HttpClient, client));
+};
+
+it.effect("reads a completed shell response with standard event framing", () =>
+  Effect.gen(function* () {
+    const data = shellCompletion("fixture");
+    for (const stream of [
+      "data: " + data + "\n\n",
+      "data:" + data + "\r\n\r\n",
+      ": heartbeat\r\n\r\nevent: response.completed\r\ndata: " +
+        data.replace(',"response":', ',\r\ndata: "response":') +
+        "\r\n\r\ndata: [DONE]\r\n\r\n",
+    ]) {
+      const sample = makeSample(
+        childCase,
+        buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false }),
+      );
+      const result = yield* simulatedShell(sample, { command: "git status" }, stream);
+      assert.equal(result.content, "fixture");
+      assert.equal(sample.shell.at(-1)?.output, "fixture");
+      assert.equal(sample.shellUsage.input, 1);
+    }
+  }),
+);
+
+it.effect.each([
+  ['{"type":"response.failed","message":"private-value"}', "response.failed"],
+  ['{"type":"response.incomplete","message":"private-value"}', "response.incomplete"],
+  ['{"type":"error","message":"private-value"}', "terminal error"],
+  ['{"type":"response.created"}', "without response.completed"],
+  ['{"type":"response.completed","response":{"output":"private-value"}}', "invalid completion"],
+  ['{"private-value":', "malformed event"],
+  ["[DONE]", "without response.completed"],
+  ["[DONE]\n\ndata: " + shellCompletion("late"), "without response.completed"],
+  ['{"type":"response.failed"}\n\ndata: ' + shellCompletion("late"), "response.failed"],
+] as const)("reports a bounded stream error for %s", ([data, reason]) =>
+  Effect.gen(function* () {
+    const sample = makeSample(
+      childCase,
+      buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false }),
+    );
+    const before = sample.shell.length;
+    const failure = yield* simulatedShell(
+      sample,
+      { command: "git status" },
+      "data: " + data + "\n\n",
+    ).pipe(Effect.sandbox, Effect.flip);
+    const diagnostic = Cause.pretty(failure);
+    assert.include(diagnostic, reason);
+    assert.notInclude(diagnostic, "private-value");
+    assert.lengthOf(sample.shell, before);
+  }),
+);
 
 it("does not credit a rejected managed integration command", () => {
   const { expect } = backgroundCase("long-test-run-uses-command-run");

@@ -39,6 +39,7 @@ import * as Context from "effect/Context";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Sse from "effect/encoding/Sse";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -3734,8 +3735,38 @@ const CodexResponse = Schema.Struct({
   }),
 });
 
-const decodeCodexResponse = Schema.decodeUnknownEffect(CodexResponse);
+const decodeCodexResponse = Schema.decodeUnknownOption(CodexResponse);
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+// Read the first terminal frame. An error payload can include private prompt or response text.
+function completedResponse(raw: string) {
+  let response: typeof CodexResponse.Type | undefined;
+  const parser = Sse.makeParser((frame) => {
+    if (frame._tag !== "Event") return;
+    if (frame.data.trim() === "[DONE]") return parser.reset();
+    const event = Option.getOrUndefined(decodeJson(frame.data));
+    if (!isRecord(event) || typeof event.type !== "string")
+      throw new Error("Responses stream contained a malformed event.");
+    switch (event.type) {
+      case "response.failed":
+      case "response.incomplete":
+      case "response.cancelled":
+        throw new Error(`Responses stream stopped at ${event.type}.`);
+      case "error":
+        throw new Error("Responses stream reported a terminal error.");
+      case "response.completed":
+        response = Option.getOrThrowWith(
+          decodeCodexResponse(event.response),
+          () => new Error("Responses stream contained an invalid completion."),
+        );
+        parser.reset();
+    }
+  });
+  const error = parser.feed(raw) ?? parser.feed("\n\n");
+  if (error) throw new Error("Responses event exceeded the parser limit.");
+  if (!response) throw new Error("Responses stream ended without response.completed.");
+  return response;
+}
 
 const callCodex = Effect.fn("evaluateMcpToolUse.callCodex")(function* (
   config: Config,
@@ -3747,14 +3778,7 @@ const callCodex = Effect.fn("evaluateMcpToolUse.callCodex")(function* (
     config.proxy,
     true,
   );
-  const completed = raw
-    .split("\n")
-    .filter((line) => line.startsWith("data: ") && line.slice(6).trim() !== "[DONE]")
-    .map((line) => JSON.parse(line.slice(6)) as Record<string, unknown>)
-    .find((event) => event.type === "response.completed");
-  if (!completed)
-    return yield* Effect.die(new Error("Responses stream ended without response.completed."));
-  const response = yield* decodeCodexResponse(completed.response);
+  const response = completedResponse(raw);
   return {
     raw: response.output,
     content: response.output.flatMap((item): Array<Block> => {
