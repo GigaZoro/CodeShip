@@ -114,15 +114,64 @@ function storedValues(cache: string) {
 }
 
 // Another run writing the shared cache: holds the write lock of the database at workerData until
-// told how many milliseconds later to commit. A thread of its own, since SQLite's wait for that lock
-// blocks the test's.
+// told how many milliseconds later to commit, in a thread of its own since SQLite's wait blocks the
+// test's. Each try of a publish waiting for the lock reads for a moment, and a rollback journal's
+// COMMIT fails at once on a reader unless it has a busy timeout.
 const SHARED_WRITER = [
   'const { parentPort, workerData } = require("node:worker_threads");',
   'const database = new (require("node:sqlite").DatabaseSync)(workerData);',
+  'database.exec("PRAGMA busy_timeout = 10000");',
   'database.exec("BEGIN IMMEDIATE");',
-  'parentPort.postMessage("locked");',
-  'parentPort.once("message", (delay) => setTimeout(() => { database.exec("COMMIT"); database.close(); parentPort.close(); }, delay));',
+  'parentPort.postMessage({ step: "locked", busyTimeout: database.prepare("PRAGMA busy_timeout").get().timeout });',
+  'parentPort.once("message", (delay) => setTimeout(() => { parentPort.postMessage({ step: "committing" }); database.exec("COMMIT"); database.close(); parentPort.postMessage({ step: "committed" }); parentPort.close(); }, delay));',
 ].join("\n");
+
+interface SharedWriterStep {
+  readonly step: "locked" | "committing" | "committed";
+  readonly busyTimeout?: number;
+}
+
+const holdSharedWriteLock = (database: string) =>
+  Effect.gen(function* () {
+    const writer = yield* Effect.acquireRelease(
+      Effect.sync(
+        () => new NodeWorkerThreads.Worker(SHARED_WRITER, { eval: true, workerData: database }),
+      ),
+      (worker) => Effect.promise(() => worker.terminate()),
+    );
+    // Listening from the start: a worker that fails or exits before a step fails whoever awaits it,
+    // and only its own message, never its exit, shows that it committed.
+    const ended = new Promise<Error>((resolve) => {
+      writer.once("error", (error) =>
+        resolve(error instanceof Error ? error : new Error(`The writer threw ${String(error)}`)),
+      );
+      writer.once("exit", (code) => resolve(new Error(`The writer exited (${code}) unfinished`)));
+    });
+    const reached = (step: SharedWriterStep["step"]) => {
+      const message = new Promise<SharedWriterStep>((resolve) => {
+        writer.on("message", (value: SharedWriterStep) => value.step === step && resolve(value));
+      });
+      return Effect.promise(() => Promise.race([message, ended])).pipe(
+        Effect.filterOrElse(
+          (result): result is SharedWriterStep => !(result instanceof Error),
+          (error) => Effect.die(error),
+        ),
+      );
+    };
+    const locked = reached("locked");
+    const committing = reached("committing");
+    const committed = reached("committed");
+    const { busyTimeout } = yield* locked;
+    // Without its wait the writer still passes whenever no read overlaps its COMMIT, as on most runs.
+    assert.isAbove(busyTimeout ?? 0, 0, "the writer waits for readers before it commits");
+    return {
+      commitAfter: (delay: number) =>
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+        writer.postMessage(delay),
+      committing: Effect.asVoid(committing),
+      committed: Effect.asVoid(committed),
+    };
+  });
 
 // A fixture's whole check:changed run starts node, git and Vite+ several times over and can take 30 s on a
 // loaded machine. Each run is killed past the project's test timeout, and since a run blocks the worker,
@@ -947,19 +996,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
         const shared = NodePath.join(directory, "shared");
         const cache = NodePath.join(directory, "private");
         storePass(shared, "earlier");
-        const writer = yield* Effect.acquireRelease(
-          Effect.sync(
-            () =>
-              new NodeWorkerThreads.Worker(SHARED_WRITER, {
-                eval: true,
-                workerData: cacheDb(shared),
-              }),
-          ),
-          (worker) => Effect.promise(() => worker.terminate()),
-        );
-        yield* Effect.callback<void>((resume) => {
-          writer.once("message", () => resume(Effect.void));
-        });
+        const writer = yield* holdSharedWriteLock(cacheDb(shared));
         const outcome = yield* Effect.scoped(
           Effect.gen(function* () {
             const { finish } = yield* stageTestCache(shared, cache, Effect.succeed([]));
@@ -967,16 +1004,33 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
             yield* TestClock.adjust(PUBLISH_INTERVAL);
             assert.deepStrictEqual(storedPasses(shared), ["earlier"]);
             // Well inside the last publish's wait, which starts at once.
-            // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
-            writer.postMessage(500);
+            writer.commitAfter(500);
             return yield* finish;
           }),
         );
+        yield* writer.committed;
         assert.deepStrictEqual(
           [outcome.publishFailures, storedPasses(shared)],
           [[], ["earlier", "group 1"]],
         );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("commits the other run's write once a read that overlaps its commit ends", () =>
+    Effect.gen(function* () {
+      const shared = NodePath.join(yield* slotDirectory, "shared");
+      storePass(shared, "earlier");
+      const writer = yield* holdSharedWriteLock(cacheDb(shared));
+      {
+        using reader = new NodeSqlite.DatabaseSync(cacheDb(shared));
+        reader.exec("BEGIN");
+        reader.prepare("SELECT count(*) FROM passes").get();
+        writer.commitAfter(0);
+        yield* writer.committing;
+        reader.exec("COMMIT");
+      }
+      yield* writer.committed;
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect.each([
