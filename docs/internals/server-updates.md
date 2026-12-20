@@ -248,8 +248,9 @@ continuation, including bringing back a run a restart cut, and another agent's r
 Doctor's) passes one gate,
 [`resumeVerdict`](../../apps/server/src/orchestration-v2/ResumeEligibility.ts), which the
 orchestrator applies when the continuation is dispatched. A new resumer marks its command as a
-continuation of the run instead of checking eligibility itself; only a send from the person, or from
-the chat's own delegator, bypasses it. The gate refuses a closed chat, a run that a person's or an
+continuation of the run instead of checking eligibility itself; only a send from the person
+bypasses it. The chat's own delegator passes it too, but may reopen a chat that was settled, since
+it owns the chat's work. The gate refuses a closed chat, a run that a person's or an
 agent's Stop reached (a run guard's own abort does not count), a scope key that a later chat took
 over, and a run whose own worktree branch moved after it stopped. It reads the move from the
 reflog, so `main` moving does not count, and neither does a move that left HEAD where it was or one

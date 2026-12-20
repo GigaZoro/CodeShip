@@ -43,6 +43,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
@@ -343,7 +344,11 @@ function makeMultiProviderHarness(
       runEffectWorker: false,
       inMemoryCheckpoints: true,
     });
-    const layer = Layer.mergeAll(layerOrchestrator, layerDatabase).pipe(
+    // The gate's tests make their own repositories; the harness keeps its Git to itself.
+    const layerGit = GitVcsDriver.layer.pipe(
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-resume-gate-git-" })),
+    );
+    const layer = Layer.mergeAll(layerOrchestrator, layerDatabase, layerGit).pipe(
       Layer.provideMerge(NodeServices.layer),
       Layer.provideMerge(NodeCrypto.layer),
     );

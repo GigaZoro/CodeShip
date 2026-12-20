@@ -7,9 +7,10 @@ import { restartHeldBySnooze } from "./RestartBackgroundNote.ts";
 
 /**
  * Who continues a stopped run without the person asking: network and overload recovery, usage-limit
- * recovery, restart continuation, and another agent's resume such as Chat Doctor's.
+ * recovery, restart continuation, another agent's resume such as Chat Doctor's, and the chat's
+ * delegator continuing its own delegate.
  */
-export type ResumeOrigin = "automatic" | "usage_limit" | "restart" | "external_agent";
+export type ResumeOrigin = "automatic" | "usage_limit" | "restart" | "external_agent" | "delegator";
 
 export const RESUME_REFUSAL_REASONS = ["closed", "stopped", "scope_taken", "branch_moved"] as const;
 export type ResumeRefusalReason = (typeof RESUME_REFUSAL_REASONS)[number];
@@ -48,6 +49,7 @@ function snoozeHolds(facts: ResumeFacts): boolean {
     case "automatic":
       return facts.failureClass !== "transport_error" && snoozeHoldsStop(thread, runId, nowMs);
     case "external_agent":
+    case "delegator":
       return snoozeHoldsStop(thread, runId, nowMs);
   }
 }
@@ -58,17 +60,18 @@ function snoozeHolds(facts: ResumeFacts): boolean {
  * recovery lease, which only an agent's resume takes.
  */
 export function resumeVerdict(facts: ResumeFacts): ResumeVerdict {
-  const { thread } = facts;
+  const { thread, origin } = facts;
+  const askedByAgent = origin === "external_agent" || origin === "delegator";
   // A usage-limit recovery carries the Stop in its own arm: a Stop turns its auto-resume off, and
   // only the person turns it back on afterwards, which must outlast the run's old Stop marker.
   const stopHolds =
-    facts.origin !== "usage_limit" &&
-    (facts.stopRequest === "stop" ||
-      (facts.stopRequest === "guard" && facts.origin !== "external_agent"));
+    origin !== "usage_limit" &&
+    (facts.stopRequest === "stop" || (facts.stopRequest === "guard" && !askedByAgent));
+  // The delegating chat owns its delegate's work, so it may reopen the delegate after a settle.
   if (
     thread.archivedAt !== null ||
     thread.deletedAt !== null ||
-    thread.settledOverride === "settled"
+    (thread.settledOverride === "settled" && origin !== "delegator")
   )
     return {
       kind: "refuse",

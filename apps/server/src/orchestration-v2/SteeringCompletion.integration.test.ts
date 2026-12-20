@@ -4647,23 +4647,35 @@ it.effect("reports a restart that stops the running turn as restarted", () =>
 it.effect("sendToThread accepts a manual continuation that resumes a stopped run", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { layer, startFirstTurn } = yield* nextTurnSelectionHarness(
-        "manual-continuation-resume",
-      );
+      const { layer, events, started, drainPastStop, startFirstTurn } =
+        yield* nextTurnSelectionHarness("manual-continuation-resume");
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const threadManagement = yield* ThreadManagementService.ThreadManagementService;
         const threadId = yield* startFirstTurn;
-        const [stopped] = (yield* orchestrator.getThreadProjection(threadId)).runs;
-        assert.isDefined(stopped);
-
-        yield* orchestrator.dispatch({
-          type: "thread.stop",
-          commandId: CommandId.make("stop-before-resume"),
-          threadId,
-        });
-        yield* worker.drain();
+        const first = started[0]!;
+        // The provider ended the turn on its own, so no Stop holds the run.
+        yield* drainPastStop(
+          interruptedRun(first.runId),
+          Effect.gen(function* () {
+            const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+            yield* Queue.offer(events, {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: { ...turn, status: "interrupted", completedAt: yield* DateTime.now },
+            });
+            yield* Queue.offer(events, {
+              type: "turn.terminal",
+              driver,
+              providerThreadId: turn.providerThreadId,
+              providerTurnId: turn.id,
+              runOrdinal: first.runOrdinal,
+              status: "interrupted",
+              failure: null,
+              threadDisposition: "reusable",
+            });
+          }),
+        );
 
         const sent = yield* threadManagement.sendToThread({
           projectId: ProjectId.make("project:manual-continuation-resume"),
@@ -4673,13 +4685,13 @@ it.effect("sendToThread accepts a manual continuation that resumes a stopped run
           text: "Continue where you left off.",
           attachments: [],
           mode: "auto",
-          manualContinuationOfRunId: stopped.id,
+          manualContinuationOfRunId: first.runId,
           createdBy: "agent",
           creationSource: "mcp",
         });
 
         assert.equal(sent.delivery, "started");
-        assert.notEqual(sent.run.id, stopped.id);
+        assert.notEqual(sent.run.id, first.runId);
         assert.isNull(sent.turnItem);
         assert.isTrue(
           sent.projection.turnItems.some(
@@ -4699,6 +4711,61 @@ it.effect("sendToThread accepts a manual continuation that resumes a stopped run
       );
     }),
   ),
+);
+
+it.effect(
+  "sendToThread reports an agent's continuation of a run a person stopped as not resumed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { layer, started, startFirstTurn } = yield* nextTurnSelectionHarness(
+          "manual-continuation-person-stop",
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+          const threadId = yield* startFirstTurn;
+          const first = started[0]!;
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("stop-before-resume"),
+            threadId,
+          });
+          yield* worker.drain();
+
+          const refused = yield* threadManagement
+            .sendToThread({
+              projectId: ProjectId.make("project:manual-continuation-person-stop"),
+              commandId: CommandId.make("resume-stopped"),
+              threadId,
+              messageId: MessageId.make("message:resume-stopped"),
+              text: "Continue where you left off.",
+              attachments: [],
+              mode: "auto",
+              manualContinuationOfRunId: first.runId,
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(Effect.flip);
+
+          assert.deepEqual(
+            { tag: refused._tag, turnsStarted: started.length },
+            { tag: "ThreadManagementRunNotResumedError", turnsStarted: 1 },
+          );
+        }).pipe(
+          Effect.provide(
+            ThreadManagementService.layer.pipe(
+              Layer.provideMerge(layer),
+              Layer.provide(ServerSettings.layerTest()),
+              Layer.provide(
+                CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+              ),
+            ),
+          ),
+        );
+      }),
+    ),
 );
 
 it.effect("sendToThread accepts a manual continuation that restarts a running run", () =>

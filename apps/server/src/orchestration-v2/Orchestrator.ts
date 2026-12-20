@@ -10395,9 +10395,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // An agent naming a run the thread has moved past is refused below, without being skipped, and
     // the chat's delegator asked for this run itself, so its ask is not skipped as stale.
     if (
-      origin !== "external_agent" ||
-      (latestExecutedRun(projection.runs)?.id === sourceRunId &&
-        !(command.type === "message.dispatch" && isSentByThreadDelegator(thread, command)))
+      origin !== "delegator" &&
+      (origin !== "external_agent" || latestExecutedRun(projection.runs)?.id === sourceRunId)
     ) {
       const skipped = yield* skipStaleRecovery(command, sourceRunId, projection, events, effects);
       // Held work goes on to the gate, which resumes the run that can land it.
@@ -10737,6 +10736,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             explicitContinuation: command.manualContinuationOfRunId !== undefined,
           }
         : null);
+    const agentResumeRunId =
+      recoveryOrigin?.kind === "external_agent" && recoveryOrigin.targetRunId !== undefined
+        ? recoveryOrigin.targetRunId
+        : // The chat's delegator sends no recovery, yet its continuation still resumes a stopped run.
+          command.createdBy !== "user"
+          ? command.manualContinuationOfRunId
+          : undefined;
     const resume: { readonly origin: ResumeOrigin; readonly sourceRunId: RunId } | null =
       command.restartContinuationOfRunId !== undefined
         ? { origin: "restart", sourceRunId: command.restartContinuationOfRunId }
@@ -10744,12 +10750,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? { origin: "usage_limit", sourceRunId: command.usageLimitContinuationOfRunId }
           : command.automaticContinuationOfRunId !== undefined
             ? { origin: "automatic", sourceRunId: command.automaticContinuationOfRunId }
-            : recoveryOrigin?.kind === "external_agent" && recoveryOrigin.targetRunId !== undefined
-              ? { origin: "external_agent", sourceRunId: recoveryOrigin.targetRunId }
-              : // The chat's delegator sends no recovery, yet its continuation still resumes a stopped run.
-                command.manualContinuationOfRunId !== undefined && command.createdBy !== "user"
-                ? { origin: "external_agent", sourceRunId: command.manualContinuationOfRunId }
-                : null;
+            : agentResumeRunId !== undefined
+              ? {
+                  origin: isSentByThreadDelegator(projection.thread, command)
+                    ? "delegator"
+                    : "external_agent",
+                  sourceRunId: agentResumeRunId,
+                }
+              : null;
     if (resume !== null) {
       const held = yield* admitResume({ command, ...resume, projection, events, effects });
       if (held !== null) return held.cancelUnsettledEffects;
