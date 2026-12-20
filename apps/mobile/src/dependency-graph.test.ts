@@ -14,6 +14,9 @@ type Platform = (typeof PLATFORMS)[number];
 /** Expo's default `resolver.sourceExts`, which Metro tries in this order. */
 const SOURCE_EXTENSIONS = ["ts", "tsx", "mjs", "js", "jsx", "json", "cjs", "scss", "sass", "css"];
 
+/** Expo's default `resolver.resolverMainFields`: where Metro looks for a folder's entry file. */
+const PACKAGE_MAIN_FIELDS = ["react-native", "browser", "main"];
+
 const isGraphFile = (filePath: string): boolean =>
   /\.tsx?$/.test(filePath) &&
   !filePath.includes(".test.") &&
@@ -33,6 +36,8 @@ function collectSourceFiles(dir: string, out: string[] = []): string[] {
     const filePath = NodePath.join(dir, entry);
     if (NodeFS.statSync(filePath).isDirectory()) {
       collectSourceFiles(filePath, out);
+    } else if (entry === "package.json") {
+      packageMain(filePath, NodeFS.readFileSync(filePath, "utf8"));
     } else if (isGraphFile(filePath)) {
       out.push(filePath);
     }
@@ -54,7 +59,7 @@ const DISK: SourceTree = {
 
 /**
  * Metro's order (metro-resolver `resolveModulePath`): the path as written, then per extension
- * `.<platform>`, `.native` and plain, then the directory's index the same way.
+ * `.<platform>`, `.native` and plain, then the directory's entry file the same way.
  */
 function resolveRelative(
   tree: SourceTree,
@@ -68,8 +73,34 @@ function resolveRelative(
   const base = NodePath.join(NodePath.dirname(fromFile), specifier);
   const resolved =
     (base.endsWith(NodePath.sep) ? null : resolveFile(tree, base, platform)) ??
-    resolveFile(tree, NodePath.join(base, "index"), platform);
+    resolveDirectory(tree, base, platform);
   return resolved?.startsWith(tree.root + NodePath.sep) ? resolved : null;
+}
+
+/** metro-resolver `resolvePackageEntryPoint`: the file a folder's package.json names, else its index. */
+function resolveDirectory(tree: SourceTree, dir: string, platform: Platform): string | null {
+  const manifest = NodePath.join(dir, "package.json");
+  if (!tree.isFile(manifest)) return resolveFile(tree, NodePath.join(dir, "index"), platform);
+  const entry = NodePath.join(dir, packageMain(manifest, tree.read(manifest)));
+  return (
+    resolveFile(tree, NodePath.join(NodePath.dirname(entry), NodePath.basename(entry)), platform) ??
+    resolveFile(tree, NodePath.join(entry, "index"), platform)
+  );
+}
+
+/**
+ * The entry file a package.json names. A main field that maps paths (`"browser": { ... }`) makes Metro
+ * redirect imports inside the package, which this test does not model, so it fails instead.
+ */
+function packageMain(manifest: string, source: string): string {
+  const json: Record<string, unknown> = JSON.parse(source);
+  const fields = PACKAGE_MAIN_FIELDS.map((field) => json[field]);
+  if (fields.some((value) => typeof value === "object" && value !== null)) {
+    throw new Error(`${manifest} maps module paths, which this test does not model`);
+  }
+  return (
+    fields.find((value): value is string => typeof value === "string" && value !== "") ?? "index"
+  );
 }
 
 function resolveFile(tree: SourceTree, base: string, platform: Platform): string | null {
@@ -220,17 +251,26 @@ function findCycles(graph: PlatformGraph): ReadonlyArray<ReadonlyArray<string>> 
   return cycles;
 }
 
-/** What `import * as` binds: the module's namespace object rather than one of its exports. */
-const NAMESPACE = "*";
+/**
+ * What `import * as` binds: the module's namespace object rather than one of its exports. A symbol,
+ * since any string is a legal export name.
+ */
+const NAMESPACE = Symbol("namespace");
 
 interface ImportedName {
   readonly specifier: string;
-  /** An export name, `default`, or {@link NAMESPACE}. */
   readonly name: string;
 }
 
-interface MemberRead extends ImportedName {
-  readonly member: string;
+interface ImportedBinding {
+  readonly specifier: string;
+  /** An export name, `default`, or {@link NAMESPACE}. */
+  readonly name: string | typeof NAMESPACE;
+}
+
+interface MemberRead extends ImportedBinding {
+  /** The static property names read from the binding, outermost first. */
+  readonly path: ReadonlyArray<string>;
 }
 
 interface ModuleShape {
@@ -239,9 +279,18 @@ interface ModuleShape {
   readonly memberReads: ReadonlyArray<MemberRead>;
   readonly ownExports: ReadonlySet<string>;
   /** Exports that pass on an imported binding, by export name. */
-  readonly reexports: ReadonlyMap<string, ImportedName>;
+  readonly reexports: ReadonlyMap<string, ImportedBinding>;
   readonly starExportSpecifiers: ReadonlyArray<string>;
 }
+
+/** CommonJS, styles and assets: modules whose exports this test does not list. */
+const OPAQUE_SHAPE: ModuleShape = {
+  valueImports: [],
+  memberReads: [],
+  ownExports: new Set(),
+  reexports: new Map(),
+  starExportSpecifiers: [],
+};
 
 function addBoundNames(
   pattern: ESTree.BindingPattern | ESTree.ParamPattern | ESTree.BindingRestElement,
@@ -273,8 +322,15 @@ function addBoundNames(
 /** The property name a key spells out, or null when only running the code would tell. */
 function staticKey(key: ESTree.PropertyKey, computed: boolean): string | null {
   if (!computed && key.type === "Identifier") return key.name;
-  if (key.type === "Literal" && (typeof key.value === "string" || typeof key.value === "number")) {
-    return String(key.value);
+  if (key.type === "Literal") {
+    return "regex" in key && key.value === null ? null : String(key.value);
+  }
+  if (key.type === "UnaryExpression" && key.argument.type === "Literal") {
+    const { value } = key.argument;
+    if (key.operator === "-" && (typeof value === "number" || typeof value === "bigint")) {
+      return String(-value);
+    }
+    if (key.operator === "+" && typeof value === "number") return String(value);
   }
   if (key.type === "TemplateLiteral" && key.expressions.length === 0) {
     return key.quasis[0]!.value.cooked;
@@ -289,15 +345,39 @@ interface Scope {
   readonly holdsVar: boolean;
 }
 
+/**
+ * The identifier a member chain starts at and the static names it reads from it, up to its first
+ * dynamic key. `complete` is false when a dynamic key cut the chain short.
+ */
+function memberChain(node: ESTree.Expression) {
+  let path: string[] = [];
+  let complete = true;
+  let current = node;
+  while (current.type === "MemberExpression") {
+    const key = staticKey(current.property, current.computed);
+    if (key === null) {
+      path = [];
+      complete = false;
+    } else {
+      path.unshift(key);
+    }
+    current = current.object;
+  }
+  return current.type === "Identifier" ? { root: current.name, path, complete } : null;
+}
+
 /** The members a module reads through its imported bindings, except where a nearer scope binds the name again. */
 function memberReadsOf(
   program: ESTree.Program,
-  bindings: ReadonlyMap<string, ImportedName>,
+  bindings: ReadonlyMap<string, ImportedBinding>,
 ): MemberRead[] {
   if (bindings.size === 0) return [];
   let scope: Scope = { names: new Set(), parent: null, holdsVar: true };
-  const reads: Array<{ readonly scope: Scope; readonly binding: string; readonly member: string }> =
-    [];
+  const reads: Array<{
+    readonly scope: Scope;
+    readonly binding: string;
+    readonly path: ReadonlyArray<string>;
+  }> = [];
   const open = (holdsVar: boolean) => {
     scope = { names: new Set(), parent: scope, holdsVar };
   };
@@ -316,21 +396,35 @@ function memberReadsOf(
   const isRemovedField = (node: ESTree.PropertyDefinition) =>
     node.value === null && node.decorators.length === 0 && node.key.type !== "PrivateIdentifier";
   let removedFieldDepth = 0;
-  const read = (binding: string, member: string | null) => {
-    if (member !== null && removedFieldDepth === 0 && bindings.has(binding)) {
-      reads.push({ scope, binding, member });
+  const read = (binding: string, path: ReadonlyArray<string>) => {
+    if (path.length > 0 && removedFieldDepth === 0 && bindings.has(binding)) {
+      reads.push({ scope, binding, path });
+    }
+  };
+  const readPattern = (
+    binding: string,
+    path: ReadonlyArray<string>,
+    pattern: ESTree.BindingPattern | ESTree.AssignmentTargetMaybeDefault,
+  ): void => {
+    if (pattern.type === "AssignmentPattern") return readPattern(binding, path, pattern.left);
+    if (pattern.type !== "ObjectPattern") return;
+    for (const property of pattern.properties) {
+      if (property.type !== "Property") continue;
+      const key = staticKey(property.key, property.computed);
+      if (key === null) continue;
+      read(binding, [...path, key]);
+      readPattern(binding, [...path, key], property.value);
     }
   };
   const readDestructured = (
     pattern: ESTree.BindingPattern | ESTree.AssignmentTarget,
     source: ESTree.Expression | null,
   ) => {
-    if (source?.type !== "Identifier" || pattern.type !== "ObjectPattern") return;
-    for (const property of pattern.properties) {
-      if (property.type === "Property")
-        read(source.name, staticKey(property.key, property.computed));
-    }
+    const chain = source === null ? null : memberChain(source);
+    if (chain?.complete) readPattern(chain.root, chain.path, pattern);
   };
+  // A member chain is read once, from its outermost expression; the inner ones it covers are skipped.
+  const covered = new Set<object>();
   // A switch's cases share one block, and its discriminant is read outside that block.
   const caseBlockOpened: boolean[] = [];
   new Visitor({
@@ -402,12 +496,23 @@ function memberReadsOf(
       if (node.operator === "=") readDestructured(node.left, node.right);
     },
     MemberExpression(node) {
-      if (node.object.type === "Identifier") {
-        read(node.object.name, staticKey(node.property, node.computed));
+      if (covered.has(node)) return;
+      for (let inner = node.object; inner.type === "MemberExpression"; inner = inner.object) {
+        covered.add(inner);
       }
+      const chain = memberChain(node);
+      if (chain !== null) read(chain.root, chain.path);
     },
     JSXMemberExpression(node) {
-      if (node.object.type === "JSXIdentifier") read(node.object.name, node.property.name);
+      if (covered.has(node)) return;
+      const path = [node.property.name];
+      let current = node.object;
+      while (current.type === "JSXMemberExpression") {
+        covered.add(current);
+        path.unshift(current.property.name);
+        current = current.object;
+      }
+      read(current.name, path);
     },
   }).visit(program);
   const isShadowed = (from: Scope, name: string) => {
@@ -418,7 +523,7 @@ function memberReadsOf(
   };
   return reads
     .filter((entry) => !isShadowed(entry.scope, entry.binding))
-    .map(({ binding, member }) => ({ ...bindings.get(binding)!, member }));
+    .map(({ binding, path }) => ({ ...bindings.get(binding)!, path }));
 }
 
 /**
@@ -429,31 +534,37 @@ const STRIP_TYPES = { jsx: "preserve", sourcemap: false, tsconfig: false } as co
 
 /** Reads a module as Metro runs it: after its types are stripped. */
 async function moduleShapeOf(file: string, source: string): Promise<ModuleShape> {
-  const { code } = await transformWithOxc(source, file, STRIP_TYPES);
-  const parsed = parseSync(file, code, { preserveParens: false });
+  const isJavaScript = /\.[cm]?jsx?$/.test(file);
+  // Metro's Babel reads JSX in JavaScript files too.
+  const lang = isJavaScript ? ({ lang: "jsx" } as const) : {};
+  const { code } = await transformWithOxc(source, file, { ...STRIP_TYPES, ...lang });
+  const parsed = parseSync(file, code, { preserveParens: false, ...lang });
   if (parsed.errors.length > 0) {
     throw new Error(`${file} does not parse: ${parsed.errors[0]!.message}`);
   }
+  // A TypeScript file is always a module, so an empty platform stub still exports nothing.
+  if (isJavaScript && !file.endsWith(".mjs") && !parsed.module.hasModuleSyntax) {
+    return OPAQUE_SHAPE;
+  }
   const valueImports: ImportedName[] = [];
   const ownExports = new Set<string>();
-  const reexports = new Map<string, ImportedName>();
+  const reexports = new Map<string, ImportedBinding>();
   const starExportSpecifiers: string[] = [];
-  const bindings = new Map<string, ImportedName>();
-  const bindingsByNameStart = new Map<number, ImportedName>();
+  const bindings = new Map<string, ImportedBinding>();
+  const bindingsByNameStart = new Map<number, ImportedBinding>();
   for (const { moduleRequest, entries } of parsed.module.staticImports) {
     for (const { importName, localName } of entries) {
-      const binding = {
-        specifier: moduleRequest.value,
-        name:
-          importName.kind === "NamespaceObject"
-            ? NAMESPACE
-            : importName.kind === "Default"
-              ? "default"
-              : importName.name!,
-      };
+      const specifier = moduleRequest.value;
+      const name =
+        importName.kind === "NamespaceObject"
+          ? NAMESPACE
+          : importName.kind === "Default"
+            ? "default"
+            : importName.name!;
+      const binding: ImportedBinding = { specifier, name };
       bindings.set(localName.value, binding);
       if (importName.start !== null) bindingsByNameStart.set(importName.start, binding);
-      if (binding.name !== NAMESPACE) valueImports.push(binding);
+      if (name !== NAMESPACE) valueImports.push({ specifier, name });
     }
   }
   for (const { entries } of parsed.module.staticExports) {
@@ -501,15 +612,24 @@ function readModuleShape(tree: SourceTree, file: string): Promise<ModuleShape> {
   }
   let shape = shapes.get(file);
   if (shape === undefined) {
-    shape = moduleShapeOf(file, tree.read(file));
+    shape = shapeOfFile(tree, file);
     shapes.set(file, shape);
   }
   return shape;
 }
 
+/** Metro resolves styles and assets too; JSON exports its data as the default and its keys by name. */
+async function shapeOfFile(tree: SourceTree, file: string): Promise<ModuleShape> {
+  if (/\.([cm]?jsx?|tsx?)$/.test(file)) return moduleShapeOf(file, tree.read(file));
+  if (!file.endsWith(".json")) return OPAQUE_SHAPE;
+  const data: unknown = JSON.parse(tree.read(file));
+  const keys = typeof data === "object" && data !== null ? Object.keys(data) : [];
+  return { ...OPAQUE_SHAPE, ownExports: new Set(["default", ...keys]) };
+}
+
 interface ExportedNames {
   readonly names: ReadonlySet<string>;
-  /** Re-exports a package or a file outside the tree, whose names this test does not list. */
+  /** Passes on names this test does not list: from a package, a file outside the tree, or {@link OPAQUE_SHAPE}. */
   readonly open: boolean;
   readonly files: ReadonlySet<string>;
 }
@@ -521,9 +641,10 @@ async function exportedNames(
   files: Set<string> = new Set(),
 ): Promise<ExportedNames> {
   const shape = await readModuleShape(tree, file);
+  files.add(file);
+  if (shape === OPAQUE_SHAPE) return { names: new Set(["default"]), open: true, files };
   const names = new Set(shape.ownExports);
   let open = false;
-  files.add(file);
   for (const specifier of shape.starExportSpecifiers) {
     const target = resolveRelative(tree, file, specifier, platform);
     if (target === null) {
@@ -583,7 +704,7 @@ async function findImportsMissingFromResolvedModule(
   let platformFileImports = 0;
   const relative = (file: string) => NodePath.relative(tree.root, file);
   const check = async (file: string, verb: string, name: string, module: string) => {
-    if (/\.(android|ios|native)\.tsx?$/.test(module)) platformFileImports += 1;
+    if (/\.(android|ios|native)\.\w+$/.test(module)) platformFileImports += 1;
     const exported = await exportedNames(tree, module, platform);
     if (provides(exported, name)) return;
     const [, ...reexported] = [...exported.files].map(relative);
@@ -598,13 +719,17 @@ async function findImportsMissingFromResolvedModule(
       const target = resolveRelative(tree, file, specifier, platform);
       if (target !== null) await check(file, "imports", name, target);
     }
-    for (const { specifier, name, member } of memberReads) {
+    for (const { specifier, name, path } of memberReads) {
       const target = resolveRelative(tree, file, specifier, platform);
-      const namespace =
+      let namespace =
         target === null || name === NAMESPACE
           ? target
           : await namespaceBehind(tree, target, name, platform);
-      if (namespace !== null) await check(file, "reads", member, namespace);
+      for (const member of path) {
+        if (namespace === null) break;
+        await check(file, "reads", member, namespace);
+        namespace = await namespaceBehind(tree, namespace, member, platform);
+      }
     }
   }
   return { missing: [...new Set(missing)].sort(), platformFileImports };
@@ -622,7 +747,9 @@ async function missingInFixture(sources: Record<string, string>, platform: Platf
     isFile: (path) => byPath.has(path),
     read: (path) => byPath.get(path)!,
   };
-  const files = [...byPath.keys()].filter((file) => isRelevantForPlatform(file, platform));
+  const files = [...byPath.keys()].filter(
+    (file) => isGraphFile(file) && isRelevantForPlatform(file, platform),
+  );
   return (await findImportsMissingFromResolvedModule(tree, platform, files)).missing;
 }
 
@@ -691,6 +818,130 @@ describe("platform resolution", () => {
     expect(missing).toEqual([
       "Screen.ts imports default from barrel.ts, which re-exports inner.ts",
       "Screen.ts imports default from outer.ts, which re-exports mid.ts",
+    ]);
+  });
+
+  it("checks an import of a folder against the entry file its package.json names first", async () => {
+    const missing = await missingInFixture({
+      "dialog/package.json": '{ "main": "entry", "react-native": "native-entry" }',
+      "dialog/index.ts": "export const alert = 1;",
+      "dialog/entry.ts": "export const alert = 1;",
+      "dialog/native-entry.ts": "export const alert = 1;",
+      "dialog/native-entry.android.ts": "export const confirm = 1;",
+      "Screen.ts": 'import { alert } from "./dialog";\nexport const S = alert;',
+    });
+
+    expect(missing).toEqual(["Screen.ts imports alert from dialog/native-entry.android.ts"]);
+  });
+
+  it("checks an import of a folder whose package.json names a folder against its index", async () => {
+    const missing = await missingInFixture({
+      "dialog/package.json": '{ "main": "./lib", "browser": "" }',
+      "dialog/lib/index.ts": "export const alert = 1;",
+      "dialog/lib/index.android.ts": "export const confirm = 1;",
+      "Screen.ts": 'import { alert } from "./dialog/";\nexport const S = alert;',
+    });
+
+    expect(missing).toEqual(["Screen.ts imports alert from dialog/lib/index.android.ts"]);
+  });
+
+  it("refuses a package.json that remaps module paths, which it does not model", async () => {
+    const checking = missingInFixture({
+      "dialog/package.json": '{ "main": "entry", "browser": { "./entry": "./web" } }',
+      "dialog/entry.ts": "export const alert = 1;",
+      "Screen.ts": 'import { alert } from "./dialog";\nexport const S = alert;',
+    });
+
+    await expect(checking).rejects.toThrow("maps module paths, which this test does not model");
+  });
+
+  it("checks named imports from JSON against the data file Metro picks", async () => {
+    const missing = await missingInFixture({
+      "config.json": '{ "value": 1, "other": 2 }',
+      "config.android.json": '{ "other": 2 }',
+      "Screen.ts": [
+        'import config from "./config";',
+        'import { value, other } from "./config";',
+        "export const S = [config, value, other];",
+      ].join("\n"),
+    });
+
+    expect(missing).toEqual(["Screen.ts imports value from config.android.json"]);
+  });
+
+  it("checks imports from JavaScript modules, JSX included", async () => {
+    const missing = await missingInFixture({
+      "Row.js": "export const Row = () => <View />;",
+      "Row.android.js": "export const Cell = () => <View />;",
+      "Screen.ts": 'import { Row } from "./Row";\nexport const S = Row;',
+    });
+
+    expect(missing).toEqual(["Screen.ts imports Row from Row.android.js"]);
+  });
+
+  it("accepts any import from CommonJS, styles and assets, whose exports it does not list", async () => {
+    const missing = await missingInFixture({
+      "legacy.js": "module.exports = { run() {} };",
+      "legacy.cjs": "exports.run = () => {};",
+      "theme.css": ".row { color: red; }",
+      "logo.png": "",
+      "barrel.ts": 'export * from "./legacy";',
+      "Screen.ts": [
+        'import legacy, { run } from "./legacy";',
+        'import * as Old from "./legacy.cjs";',
+        'import styles from "./theme.css";',
+        'import logo from "./logo.png";',
+        'import { run as again } from "./barrel";',
+        "export const S = [legacy, run, Old.run, styles, logo, again];",
+      ].join("\n"),
+    });
+
+    expect(missing).toEqual([]);
+  });
+
+  it("follows a namespace read through another namespace to the module it names", async () => {
+    const missing = await missingInFixture({
+      "dialog.ts": "export const alert = () => {};\nexport const close = () => {};",
+      "dialog.android.ts": "export const close = () => {};",
+      "ui.ts": 'export * as Dialog from "./dialog";',
+      "Screen.tsx": [
+        'import * as UI from "./ui";',
+        "UI.Dialog.alert();",
+        'UI["Dialog"]["confirm"]();',
+        "UI.Modal.open();",
+        "const { Dialog: { prompt } } = UI;",
+        "const { show } = UI.Dialog;",
+        "export const S = () => <UI.Dialog.Sheet />;",
+        "export const bound = UI.Dialog.close.bind(null);",
+        "export const late = UI.Dialog[prompt].dismiss;",
+      ].join("\n"),
+    });
+
+    expect(missing).toEqual([
+      "Screen.tsx reads Modal from ui.ts",
+      "Screen.tsx reads Sheet from dialog.android.ts",
+      "Screen.tsx reads alert from dialog.android.ts",
+      "Screen.tsx reads confirm from dialog.android.ts",
+      "Screen.tsx reads prompt from dialog.android.ts",
+      "Screen.tsx reads show from dialog.android.ts",
+    ]);
+  });
+
+  it("tells a namespace from an export named *", async () => {
+    const missing = await missingInFixture({
+      "dialog.ts": 'const star = { open() {} };\nexport { star as "*" };',
+      "dialog.android.ts": "export const alert = () => {};",
+      "barrel.ts": 'export { "*" as Star } from "./dialog";',
+      "Screen.ts": [
+        'import { "*" as D } from "./dialog";',
+        'import { Star } from "./barrel";',
+        "export const S = [D, Star.open];",
+      ].join("\n"),
+    });
+
+    expect(missing).toEqual([
+      "Screen.ts imports * from dialog.android.ts",
+      "barrel.ts imports * from dialog.android.ts",
     ]);
   });
 
@@ -842,16 +1093,16 @@ describe("module shape", () => {
     );
 
     expect(shape.memberReads).toEqual([
-      { specifier: "./Dialog", name: NAMESPACE, member: "alert" },
-      { specifier: "./Dialog", name: NAMESPACE, member: "confirm" },
-      { specifier: "./Dialog", name: NAMESPACE, member: "Root" },
-      { specifier: "./ui", name: "Sheet", member: "title" },
-      { specifier: "./Dialog", name: NAMESPACE, member: "Content" },
-      { specifier: "./Dialog", name: NAMESPACE, member: "Root" },
+      { specifier: "./Dialog", name: NAMESPACE, path: ["alert"] },
+      { specifier: "./Dialog", name: NAMESPACE, path: ["confirm"] },
+      { specifier: "./Dialog", name: NAMESPACE, path: ["Root"] },
+      { specifier: "./ui", name: "Sheet", path: ["title"] },
+      { specifier: "./Dialog", name: NAMESPACE, path: ["Content", "Inner"] },
+      { specifier: "./Dialog", name: NAMESPACE, path: ["Root"] },
     ]);
   });
 
-  it("reads members named by quoted, numeric and template keys", async () => {
+  it("reads members named by quoted, numeric, signed and template keys", async () => {
     const shape = await moduleShapeOf(
       "keys.ts",
       [
@@ -860,10 +1111,11 @@ describe("module shape", () => {
         "Dialog['prompt'](); Dialog[`show`](); Dialog[ask]();",
         "export function pick({ dismiss } = Dialog) { return dismiss; }",
         "let open; ({ open } = Dialog);",
+        "Dialog[-1](); Dialog[+2](); Dialog[-0]; Dialog[1n]; Dialog[null]; Dialog[-x];",
       ].join("\n"),
     );
 
-    expect(shape.memberReads.map(({ member }) => member)).toEqual([
+    expect(shape.memberReads.map(({ path }) => path.join("."))).toEqual([
       "alert",
       "confirm",
       "0",
@@ -871,6 +1123,41 @@ describe("module shape", () => {
       "show",
       "dismiss",
       "open",
+      "-1",
+      "2",
+      "0",
+      "1",
+      "null",
+    ]);
+  });
+
+  it("reads the whole static path of a member chain or nested destructuring", async () => {
+    const shape = await moduleShapeOf(
+      "paths.tsx",
+      [
+        'import * as UI from "./ui";',
+        "UI.Dialog.alert();",
+        'UI["Dialog"][`confirm`].bind(null);',
+        "UI.Dialog[key].dismiss;",
+        "const { Dialog: { prompt, Sheet: { show } = {} } } = UI;",
+        "const { open } = UI.Dialog;",
+        "const { skipped } = UI.Dialog[key];",
+        "export const S = () => <UI.Dialog.Root />;",
+      ].join("\n"),
+    );
+
+    expect(shape.memberReads.map(({ path }) => path.join("."))).toEqual([
+      "Dialog.alert",
+      "Dialog.confirm.bind",
+      "Dialog",
+      "Dialog",
+      "Dialog.prompt",
+      "Dialog.Sheet",
+      "Dialog.Sheet.show",
+      "Dialog.open",
+      "Dialog",
+      "Dialog",
+      "Dialog.Root",
     ]);
   });
 
@@ -896,7 +1183,7 @@ describe("module shape", () => {
       ].join("\n"),
     );
 
-    expect(shape.memberReads.map(({ member }) => member)).toEqual([
+    expect(shape.memberReads.map(({ path }) => path.join("."))).toEqual([
       "alert",
       "pick",
       "prompt",
@@ -927,7 +1214,7 @@ describe("module shape", () => {
       ].join("\n"),
     );
 
-    expect(shape.memberReads.map(({ member }) => member)).toEqual([
+    expect(shape.memberReads.map(({ path }) => path.join("."))).toEqual([
       "Base",
       "runtimeKey",
       "alert",
@@ -955,7 +1242,7 @@ describe("module shape", () => {
       ].join("\n"),
     );
 
-    expect(shape.memberReads.map(({ member }) => member)).toEqual([
+    expect(shape.memberReads.map(({ path }) => path.join("."))).toEqual([
       "initialized",
       "held",
       "method",
