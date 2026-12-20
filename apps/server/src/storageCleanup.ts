@@ -2150,6 +2150,7 @@ const make = Effect.gen(function* () {
   // list the worktree. The saved path lets us report that leftover, but cannot prove ownership
   // of a later registration with the same name.
   const leftoversPath = path.join(config.stateDir, "storage-cleanup-leftovers.json");
+  const releaseBackups = path.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
   // Only a missing file is empty: an unreadable one may hold records a write would replace.
   const readLeftovers = fs.readFileString(leftoversPath).pipe(
     Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("[]")),
@@ -3527,7 +3528,9 @@ const make = Effect.gen(function* () {
         const blocked = yield* blockedSinceCheck();
         if (blocked !== null) return keep(blocked);
         if (release && !isWindowsHost) {
-          const hold = yield* releaseHold(release.request, project.workspaceRoot);
+          const hold = yield* releaseHold(release.request, project.workspaceRoot, {
+            backups: releaseBackups,
+          });
           if (hold !== null) return keep(hold);
         }
         // Inspect before the lease; provider startup must not wait for directory traversal.
@@ -3610,7 +3613,9 @@ const make = Effect.gen(function* () {
                 if (lastHold !== null) return lastHold;
                 // The Windows preflight can walk the index and wait for Git status. Verify the
                 // receipt's checkout and local data after that wait, while the family locks are held.
-                const changed = yield* releaseHold(release.request, project.workspaceRoot);
+                const changed = yield* releaseHold(release.request, project.workspaceRoot, {
+                  backups: releaseBackups,
+                });
                 if (changed !== null) return changed;
                 // Report a receipt hold before a lower-level removal refusal (for example, dirty files).
                 if (Result.isFailure(prepared)) return yield* prepared.failure;
@@ -3633,12 +3638,13 @@ const make = Effect.gen(function* () {
                 // A different writer may have replaced the checkout while this claim waited.
                 const hold = yield* (
                   release.request.savedWork
-                    ? releaseHold(release.request, project.workspaceRoot)
-                    : finalReleaseHold(
-                        release.request,
-                        project.workspaceRoot,
-                        release.request.trackedModesV1,
-                      )
+                    ? releaseHold(release.request, project.workspaceRoot, {
+                        backups: releaseBackups,
+                      })
+                    : finalReleaseHold(release.request, project.workspaceRoot, {
+                        registration: release.request.trackedModesV1,
+                        backups: releaseBackups,
+                      })
                 ).pipe(Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))));
                 const current = yield* ownershipStore.getWorkspace(release.canonicalPath);
                 if (

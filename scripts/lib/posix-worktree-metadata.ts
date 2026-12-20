@@ -170,33 +170,41 @@ def verify_blob(fd, st, oid):
     os.lseek(fd, 0, os.SEEK_SET)
 
 directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
-def under(fd, parts):
-    # Never follows a symlink, so a name it finds lives in that folder itself.
-    held = []
-    try:
-        for part in parts[:-1]:
-            fd = os.open(part, directory_flags, dir_fd=fd)
-            held.append(fd)
-        return os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
-    except OSError:
-        return None
-    finally:
-        for fd in held:
-            os.close(fd)
-# A folder that cannot be listed adds no name, so a link it would explain still holds.
-def folders(fd, parts):
-    held = []
+@contextlib.contextmanager
+def inside(fd, parts):
+    # Opens each folder without following a symlink and keeps only the innermost one open.
+    owned = None
     try:
         for part in parts:
             fd = os.open(part, directory_flags, dir_fd=fd)
-            held.append(fd)
-        with os.scandir(fd) as entries:
+            if owned is not None:
+                os.close(owned)
+            owned = fd
+        yield fd
+    finally:
+        if owned is not None:
+            os.close(owned)
+def under(fd, parts):
+    # The entry, and the folder holding it, which no symlink led to.
+    try:
+        with inside(fd, parts[:-1]) as folder:
+            return os.fstat(folder), os.stat(parts[-1], dir_fd=folder, follow_symlinks=False)
+    except OSError:
+        return None
+# A folder that cannot be listed adds no name, so a link it would explain still holds.
+def folders(fd, parts):
+    try:
+        with inside(fd, parts) as folder, os.scandir(folder) as entries:
             return [os.fsencode(entry.name) for entry in entries if entry.is_dir(follow_symlinks=False)]
     except OSError:
         return []
-    finally:
-        for fd in held:
-            os.close(fd)
+def counted(found, st, seen):
+    # Every name tried ends in the tracked file's own name, so it is another link only in
+    # another folder. A folder reached twice, as through a rename during the search, counts once.
+    if not found or not os.path.samestat(found[1], st) or (found[0].st_dev, found[0].st_ino) in seen:
+        return False
+    seen.add((found[0].st_dev, found[0].st_ino))
+    return True
 
 pnpm_packages = backups = None
 def pnpm_linked(root):
@@ -217,9 +225,10 @@ def pnpm_linked(root):
                 else:
                     pnpm_packages.append(modules + (package,))
     return pnpm_packages
-def saved_copies(aliases, st, wanted):
+def saved_copies(aliases, st, wanted, seen):
     # A release backup mirrors the checkout's paths in its own saved-* folder, and a requeued
-    # release keeps the backup of the request it replaced.
+    # release keeps the backup of the request it replaced. Backups that held a copy are tried
+    # first for the next file, so the checkout's own are found without trying every other one.
     global backups
     if backups is None:
         backups = (None, [])
@@ -232,32 +241,34 @@ def saved_copies(aliases, st, wanted):
                 backups = (fd, [name for name in folders(fd, ()) if name.startswith(b"saved-")])
     fd, names = backups
     found = 0
+    hits = []
     for name in names:
         for alias in aliases:
-            copy = under(fd, (name,) + alias)
-            if copy and os.path.samestat(copy, st):
+            if counted(under(fd, (name,) + alias), st, seen):
                 found += 1
+                if name not in hits:
+                    hits.append(name)
         if found >= wanted:
             break
+    names[:] = hits + [name for name in names if name not in hits]
     return found
-def verify_links(root, st):
+def verify_links(root, parent, st):
     # Setup recreates the checkout's pnpm aliases, and release backups keep their copies.
     # Any other name, or one reached through a symlink, holds the tracked file.
     parts = current_path.split(b"/")
+    folder_st = os.fstat(parent)
+    seen = {(folder_st.st_dev, folder_st.st_ino)}
     aliases = []
     folder = None
     for package in pnpm_linked(root):
         for depth in range(1, len(parts)):
             alias = package + tuple(parts[depth:])
-            if b"/".join(alias).lower() == current_path.lower():
-                continue
-            other = under(root, alias)
-            if other and os.path.samestat(other, st):
+            if counted(under(root, alias), st, seen):
                 aliases.append(alias)
                 folder = folder or b"/".join(parts[:depth])
     others = st.st_nlink - 1 - len(aliases)
     if aliases and others > 0:
-        others -= saved_copies(aliases, st, others)
+        others -= saved_copies(aliases, st, others, seen)
     if not aliases or others != 0:
         raise MetadataHold("unverified hard links", (b"/".join(aliases[0]), folder) if aliases else None)
 
@@ -288,11 +299,11 @@ def inspect_tracked(root, root_st):
     current_path = b"."
     group = os.stat("..", dir_fd=root).st_gid if sys.platform == "darwin" else os.getegid()
     tracked_owner = "%d:%d" % (os.geteuid(), group)
-    def plain(st, mode, value):
+    def plain(st, mode, value, parent=None):
         require(st.st_uid == os.geteuid() and st.st_gid == group, "unexpected owner or group")
         require(stat.S_IMODE(st.st_mode) == mode, "nonstandard permissions")
         if not stat.S_ISDIR(st.st_mode) and st.st_nlink != 1:
-            verify_links(root, st)
+            verify_links(root, parent, st)
         require(not value or value == provenance, "foreign provenance")
     def walk(parent, entries, depth):
         global current_path
@@ -322,7 +333,7 @@ def inspect_tracked(root, root_st):
                     raise
                 if spec.get("symlinks") is False and stat.S_ISREG(before.st_mode):
                     with opened(name, parent, False) as (fd, st):
-                        plain(st, 0o666 & ~mask, stable_metadata(fd, st))
+                        plain(st, 0o666 & ~mask, stable_metadata(fd, st), parent)
                 else:
                     require(stat.S_ISLNK(before.st_mode))
                     if sys.platform == "darwin":
@@ -331,7 +342,7 @@ def inspect_tracked(root, root_st):
                         try:
                             st = os.fstat(fd)
                             require(os.path.samestat(before, st))
-                            plain(st, 0o777 & ~mask, stable_metadata(fd, st))
+                            plain(st, 0o777 & ~mask, stable_metadata(fd, st), parent)
                         finally:
                             os.close(fd)
                     else:
@@ -339,7 +350,7 @@ def inspect_tracked(root, root_st):
                         # llistxattr at the pinned parent and verify the link's change time.
                         require(not os.listxattr(b"/proc/self/fd/%d/" % parent + name, follow_symlinks=False),
                                 "extended attributes or ACL")
-                        plain(before, 0o777, b"")
+                        plain(before, 0o777, b"", parent)
                     after = os.stat(name, dir_fd=parent, follow_symlinks=False)
                     require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns)
             else:
@@ -359,13 +370,13 @@ def inspect_tracked(root, root_st):
                         # change to the owner's ability to read, write or execute the file.
                         require(actual & ~expected == 0 and (actual ^ expected) & 0o700 == 0,
                                 "nonstandard permissions")
-                        plain(st, actual, stable_metadata(fd, st))
+                        plain(st, actual, stable_metadata(fd, st), parent)
                         require(st.st_dev == root_st.st_dev and st.st_ino)
                         verify_blob(fd, st, oid)
                         saved_modes.append(dict(path=current_path.decode("utf8"), blob=oid.decode("ascii"),
                             mode=actual, uid=st.st_uid, gid=st.st_gid, source="%d/%d" % (st.st_ino, st.st_ctime_ns)))
                     else:
-                        plain(st, expected, stable_metadata(fd, st))
+                        plain(st, expected, stable_metadata(fd, st), parent)
     plain(root_st, 0o777 & ~mask, stable_metadata(root, root_st))
     walk(root, tracked_entries(), 0)
     current_path = b"."

@@ -108,12 +108,12 @@ it.skipIf(isWindowsHost)(
 );
 
 // A checkout under umask 0022 whose tracked files are `names`, all regular and plain.
-async function trackedCheckout(names: readonly string[]) {
+async function trackedCheckout(names: readonly string[], folder = "checkout") {
   const temp = await NodeFSP.realpath(
     await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "tracked-refusal-")),
   );
   onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
-  const root = NodePath.join(temp, "checkout");
+  const root = NodePath.join(temp, folder);
   await NodeFSP.mkdir(root);
   await NodeFSP.chmod(root, 0o755);
   await NodeFSP.writeFile(NodePath.join(root, ".git"), "pointer");
@@ -202,6 +202,19 @@ it.skipIf(isWindowsHost)(
 );
 
 it.skipIf(isWindowsHost)(
+  "counts the pnpm file: alias once when the backups folder holds the checkout itself",
+  async () => {
+    const checkout = await trackedCheckout([camSource], "saved-checkout");
+    await linkSource(checkout, checkout.root);
+    await linkSource(checkout, checkout.temp, "elsewhere.ts");
+
+    const refusal = checkout.inspect(checkout.temp);
+
+    await expect(refusal).rejects.toStrictEqual(new TrackedMetadataRefusal(camLinkFix));
+  },
+);
+
+it.skipIf(isWindowsHost)(
   "holds a backup name that is not a saved copy of the pnpm file: alias",
   async () => {
     const checkout = await trackedCheckout([camSource]);
@@ -247,6 +260,20 @@ it.skipIf(isWindowsHost)(
 
     await expect(refusal).rejects.toStrictEqual(
       new TrackedMetadataRefusal(`unverified hard links at "${camSource}". ${genericLinkFix}`),
+    );
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "does not count a tracked file inside a pnpm file: package folder as its own alias",
+  async () => {
+    const checkout = await trackedCheckout([camAlias]);
+    await linkSource(checkout, checkout.temp, "elsewhere.ts", camAlias);
+
+    const refusal = checkout.inspect();
+
+    await expect(refusal).rejects.toStrictEqual(
+      new TrackedMetadataRefusal(`unverified hard links at "${camAlias}". ${genericLinkFix}`),
     );
   },
 );

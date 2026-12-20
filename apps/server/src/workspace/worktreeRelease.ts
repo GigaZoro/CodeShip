@@ -582,17 +582,36 @@ const modeFailure = (cwd: string) => (error: unknown) =>
     : modeError(cwd, "Cannot verify the checkout or restore a trial copy.", error);
 
 const sameTrackedFiles = Schema.toEquivalence(trackedFiles);
+const withoutChangeTimes = (files: TrackedFiles) =>
+  files.map((file) => ({ ...file, source: file.source.slice(0, file.source.indexOf("/")) }));
+
+// Each pnpm alias the backup links changes the change time a captured tracked file records, so
+// the files are captured again once the backup exists. Nothing else about them may change.
+const recaptureModes = Effect.fn("WorktreeRelease.recaptureModes")(function* (
+  request: ReleaseRequest,
+  checked: NonNullable<Effect.Success<ReturnType<typeof checkModes>>>,
+  backups: string,
+) {
+  const cwd = request.worktreePath;
+  const files = yield* inspectTrackedModes(cwd, yield* trackedIndex(cwd), true, {
+    serverUmask: request.posixUmask,
+    backups,
+  });
+  if (!sameTrackedFiles(withoutChangeTimes(files), withoutChangeTimes(checked.files)))
+    return yield* modeError(cwd, "Tracked files changed while their backup was made.");
+  return { ...checked, files };
+});
 const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
   function* (
     request: ReleaseRequest,
     registration: { admin: string; common: string },
     index: string,
+    backups: string | undefined,
   ) {
     const saved = request.trackedModesV1;
     const cwd = request.worktreePath;
     const hold = umaskHold(request);
     if (hold) return hold;
-    const backups = request.savedFiles && NodePath.dirname(request.savedFiles);
     if (!saved) return yield* trackedPosixMetadataHold(cwd, index, { backups });
     if (
       windowsSetupHost ||
@@ -1914,9 +1933,8 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       ? { directoryIdentity: yield* checkoutDirectoryIdentity(cwd) }
       : {}),
   });
-  const modes = yield* checkModes(request, yield* existingWorkspacePath(directory)).pipe(
-    Effect.mapError(modeFailure(cwd)),
-  );
+  const backups = yield* existingWorkspacePath(directory);
+  const modes = yield* checkModes(request, backups).pipe(Effect.mapError(modeFailure(cwd)));
   const extras = input.saveIgnored
     ? null
     : yield* captureSetupExtras(cwd).pipe(
@@ -1993,10 +2011,14 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     ...(savedSetupCaches ? { savedSetupCaches } : {}),
     ...(extras?.records === "" ? { requiresSetupProof: true as const } : {}),
   };
-  const approved = yield* bindModes(savedRequest, modes).pipe(Effect.mapError(modeFailure(cwd)));
+  const checked =
+    savedFiles && modes
+      ? yield* recaptureModes(request, modes, backups).pipe(Effect.mapError(modeFailure(cwd)))
+      : modes;
+  const approved = yield* bindModes(savedRequest, checked).pipe(Effect.mapError(modeFailure(cwd)));
   if (save && registration) {
     // Use the original branch during preflight. Only an approved snapshot gets a durable pin.
-    const hold = yield* releaseHold(approved, save.projectRoot, true);
+    const hold = yield* releaseHold(approved, save.projectRoot, { preflight: true, backups });
     if (hold) return yield* refuseSave(hold);
     const trialHold = yield* checkSavedTree(cwd, approved.head, registration.common, "verify");
     if (trialHold) return yield* refuseSave(trialHold);
@@ -2373,7 +2395,12 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
   if (!changes && options.original) {
     const original = options.original;
     if (original.trackedModesV1) {
-      const hold = yield* verifyOriginalModes(original, registration, yield* trackedIndex(cwd));
+      const hold = yield* verifyOriginalModes(
+        original,
+        registration,
+        yield* trackedIndex(cwd),
+        original.backupDirectory,
+      );
       if (hold) return yield* refuse(hold);
     }
     const saved = original.savedFiles;
@@ -2694,11 +2721,17 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   return { setupProof };
 });
 
+interface ReleaseHoldOptions {
+  /** The release backups folder, whose saved copies of pnpm aliases count as known links. */
+  readonly backups?: string | undefined;
+}
+
 export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
   request: ReleaseRequest,
   projectRoot: string,
-  preflight = false,
+  options: ReleaseHoldOptions & { readonly preflight?: boolean } = {},
 ) {
+  const preflight = options.preflight ?? false;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const cwd = request.worktreePath;
@@ -2832,21 +2865,29 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
         trial.failure,
       );
   }
-  return yield* finalReleaseHold(request, projectRoot, registration, index);
+  return yield* finalReleaseHold(request, projectRoot, {
+    registration,
+    index,
+    backups: options.backups,
+  });
 });
 
 export const finalReleaseHold = Effect.fn("WorktreeRelease.finalHold")(function* (
   request: ReleaseRequest,
   projectRoot: string,
-  registration?: { admin: string; common: string },
-  index?: string,
+  options: ReleaseHoldOptions & {
+    readonly registration?: { admin: string; common: string } | undefined;
+    readonly index?: string | undefined;
+  } = {},
 ) {
   const cwd = request.worktreePath;
+  const { registration } = options;
   if (registration) {
     const metadataHold = yield* verifyOriginalModes(
       request,
       registration,
-      index ?? (yield* trackedIndex(cwd)),
+      options.index ?? (yield* trackedIndex(cwd)),
+      options.backups,
     );
     if (metadataHold) return metadataHold;
   }

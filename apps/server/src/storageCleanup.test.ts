@@ -97,6 +97,7 @@ import {
   sealSetupMarkers,
   sealSetupTrees,
   setupFileStamp,
+  setupProofName,
   writeSetupProof,
 } from "../../../scripts/lib/worktree-setup-proof.ts";
 import * as GitManager from "./git/GitManager.ts";
@@ -1376,6 +1377,126 @@ it.live.skipIf(isWindowsHost)(
 );
 
 it.live.skipIf(isWindowsHost)(
+  "releases a pnpm-linked tracked file with stricter permissions after its backup links the alias, requeued too",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, worktree, tracked, input, service, ownershipStore } =
+          yield* pnpmLinkedRelease();
+        yield* fs.chmod(tracked, 0o600);
+
+        yield* queueWorktreeRelease(input);
+        yield* queueWorktreeRelease(input);
+        const queued = yield* decodeReleaseRequest(
+          (yield* ownershipStore.getWorkspace(worktree))!.requestJson!,
+        );
+        const release = (yield* service.runNow).entries[0];
+
+        expect(queued.trackedModesV1?.files.map(({ path, mode }) => [path, mode])).toEqual([
+          ["modules/pkg/src/index.ts", 0o600],
+        ]);
+        expect(release?.outcome, release?.reason).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+      }),
+    ),
+);
+
+describe.skipIf(isWindowsHost)("a setup-sealed pnpm-linked checkout", () => {
+  it.live.each(["removal", "recovery"] as const)(
+    "passes %s when requeued without --save-ignored after a backup",
+    (step) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture(undefined, true);
+          fixture.disable();
+          const { fs, repo, worktree, command, service, ownershipStore } = fixture;
+          const runId = RunId.make("sealed-pnpm");
+          const owner = shell({
+            status: "completed",
+            branch: "feature",
+            worktreePath: worktree,
+            latestRunId: runId,
+            latestRunCompletedAt: at(-DAY_MS),
+            settledAt: at(-DAY_MS),
+          });
+          fixture.setThreads([owner]);
+          yield* fs.writeFileString(NodePath.join(repo, ".gitignore"), ".t3/\nnode_modules/\n");
+          yield* command(repo, ["add", ".gitignore"]);
+          yield* command(repo, ["commit", "-m", "ignore setup"]);
+          yield* command(worktree, ["merge", "--ff-only", "main"]);
+          const tracked = NodePath.join(worktree, "modules/pkg/src/index.ts");
+          yield* fs.makeDirectory(NodePath.dirname(tracked), { recursive: true });
+          yield* fs.writeFileString(tracked, "export {};\n");
+          yield* command(worktree, ["add", "modules/pkg"]);
+          yield* command(worktree, ["commit", "-m", "local package"]);
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const alias = NodePath.join(worktree, pnpmAlias);
+          yield* fs.makeDirectory(NodePath.dirname(alias), { recursive: true });
+          yield* fs.link(tracked, alias);
+          yield* fs.chmod(tracked, 0o600);
+          const admin = yield* sealTestInstall(fixture);
+          const input = {
+            stateDir: fixture.config.stateDir,
+            threadId: owner.id,
+            runId,
+            worktreePath: worktree,
+            durableRef: "refs/heads/main",
+          };
+
+          const backup = yield* queueWorktreeRelease({ ...input, saveIgnored: true });
+          // Setup runs again after the backup: a fresh marker and proof, while the pnpm alias keeps its saved link.
+          yield* fs.remove(NodePath.join(worktree, ".t3"), { recursive: true });
+          yield* fs.remove(NodePath.join(worktree, "node_modules", "installed.js"));
+          yield* fs.remove(NodePath.join(admin, setupProofName));
+          yield* sealTestInstall(fixture);
+          const requeued = yield* queueWorktreeRelease(input);
+          const links = (yield* Effect.promise(() => NodeFSP.lstat(tracked))).nlink;
+          const request = yield* decodeReleaseRequest(
+            (yield* ownershipStore.getWorkspace(worktree))!.requestJson!,
+          );
+          const outcome =
+            step === "removal"
+              ? yield* service.runNow.pipe(
+                  Effect.map(({ entries: [release] }) =>
+                    release?.outcome === "removed" ? "removed" : release?.reason,
+                  ),
+                )
+              : yield* Effect.gen(function* () {
+                  yield* ownershipStore.setReleaseStage({
+                    worktreePath: worktree,
+                    state: "quarantined",
+                    releaseStage: "releasing",
+                  });
+                  return yield* recoverInterruptedWorktree(worktree, repo, "feature", {
+                    original: {
+                      ...request,
+                      backupDirectory: NodePath.join(
+                        fixture.config.stateDir,
+                        ServerConfig.WORKTREE_RELEASE_DIRECTORY,
+                      ),
+                    },
+                  }).pipe(
+                    Effect.match({
+                      onFailure: (error) => error.message,
+                      onSuccess: () => "recovered",
+                    }),
+                  );
+                });
+
+          expect([
+            backup.savedFiles !== undefined,
+            requeued.savedFiles,
+            request.trackedModesV1?.files.length,
+            links,
+          ]).toEqual([true, undefined, 1, 3]);
+          expect(outcome).toBe(step === "removal" ? "removed" : "recovered");
+          expect(yield* fs.exists(worktree)).toBe(step === "recovery");
+        }),
+      ),
+  );
+});
+
+it.live.skipIf(isWindowsHost)(
   "refuses staged changes beside stricter tracked modes before any backup",
   () =>
     runCleanupTest(
@@ -1406,7 +1527,7 @@ const sealTestInstall = Effect.fn("test.sealInstall")(function* (
   const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
   yield* fs.makeDirectory(NodePath.join(fixture.worktree, ".t3"));
   yield* fs.writeFileString(NodePath.join(fixture.worktree, ".t3", "setup-done"), marker);
-  yield* fs.makeDirectory(NodePath.join(fixture.worktree, "node_modules"));
+  yield* fs.makeDirectory(NodePath.join(fixture.worktree, "node_modules"), { recursive: true });
   yield* fs.writeFileString(
     NodePath.join(fixture.worktree, "node_modules", "installed.js"),
     "module",
