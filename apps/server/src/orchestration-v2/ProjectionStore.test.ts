@@ -4742,6 +4742,30 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       },
     });
   }
+  // The shared session also runs another thread's provider thread that no task here names.
+  yield* store.apply({
+    id: EventId.make("event:settled-subagents:provider-thread:other-thread"),
+    type: "provider-thread.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: ProviderThreadId.make("provider-thread:settled-subagents:other-thread"),
+      appThreadId: ThreadId.make("thread:settled-subagents:other"),
+      driver,
+      providerInstanceId,
+      providerSessionId: sharedSessionId,
+      ownerNodeId: null,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      lastRunOrdinal: null,
+      handoffIds: [],
+      forkedFrom: null,
+      status: "idle",
+      firstRunOrdinal: null,
+      createdAt: now,
+      updatedAt: now,
+    },
+  });
   yield* sql`INSERT INTO orchestration_v2_projection_provider_session_bindings
     (provider_session_id, thread_id) VALUES (${sharedSessionId}, ${threadId})`;
   // A command drops the node and the provider thread of each task it drops. The provider thread
@@ -4782,7 +4806,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     yield* sql`INSERT INTO sqlite_stat1 VALUES ('orchestration_v2_projection_provider_threads', ${index}, ${stat})`;
   }
   yield* sql`ANALYZE sqlite_schema`;
-  for (const [table, seeks] of [
+  for (const [table, seeks, avoided] of [
     [
       "nodes",
       [
@@ -4792,14 +4816,18 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
         "subagents_settled_idx (thread_id=?)",
         "SEARCH run USING COVERING INDEX orchestration_v2_projection_runs_run_status_idx",
       ],
+      [],
     ],
     [
       "provider_threads",
       [
         "SEARCH orchestration_v2_projection_provider_threads USING INTEGER PRIMARY KEY",
-        "provider_threads_session_idx (provider_session_id=?)",
+        "SEARCH shared USING INDEX sqlite_autoindex_orchestration_v2_projection_provider_threads_1 (provider_thread_id=?)",
         "SEARCH run USING COVERING INDEX orchestration_v2_projection_runs_run_status_idx",
       ],
+      // A walk of the shared session reads every task of the thread once per session row: 15 s
+      // per read on a long thread, past the 60 s a client waits for a send (AB#13500).
+      ["provider_threads_session_idx"],
     ],
   ] as const) {
     const query = commandTrace.statements.find((statement) =>
@@ -4810,6 +4838,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       .map((row) => row.detail)
       .join("\n");
     for (const seek of seeks) assert.include(plan, seek);
+    for (const walk of avoided) assert.notInclude(plan, walk);
     assert.notInclude(plan, `SCAN orchestration_v2_projection_${table}`);
   }
   const subagentNames = (records: {

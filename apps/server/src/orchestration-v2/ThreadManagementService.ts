@@ -1752,7 +1752,14 @@ const make = Effect.gen(function* () {
         sent.modelSelection === undefined &&
         (threadShell?.modelSelection.quotaAwareAuto === true ||
           threadShell?.autoRouteOwnerRunId !== undefined));
-    return yield* isAuto ? quotaRouting.withAdmission(run) : run;
+    if (!isAuto) return yield* run;
+    // A refused command only replays its refusal, which needs no route and no Auto permit. A
+    // recovery retrying one every sweep held each Auto send behind it past its 60 s (AB#13500).
+    const receipt = yield* readReceipt(sent.commandId);
+    if (Option.isSome(receipt) && receipt.value.status === "rejected") {
+      return yield* orchestrator.dispatch(sent);
+    }
+    return yield* quotaRouting.withAdmission(run);
   });
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (

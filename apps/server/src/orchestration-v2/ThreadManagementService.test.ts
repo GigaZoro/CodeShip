@@ -1401,6 +1401,102 @@ it.effect(
 );
 
 it.effect(
+  "an Auto command refused earlier replays its refusal without routing or the Auto permit",
+  () => {
+    const claudeMain = ProviderInstanceId.make("claude_main");
+    const agMain = ProviderInstanceId.make("antigravity_main");
+    const threadId = ThreadId.make("thread:thread-management:chokepoint");
+    const ranOn = { instanceId: claudeMain, model: "claude-opus-5-5", quotaAwareAuto: true };
+    const reroutedSelection = { instanceId: agMain, model: "gemini-4-neon" };
+    let admissions = 0;
+    let selects = 0;
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layerTest = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [claudeMain]: { driver: "claudeAgent", enabled: true },
+          [agMain]: { driver: "antigravity", enabled: true },
+        },
+      }),
+      {
+        started: true,
+        modelSelection: ranOn,
+        latestRunModelSelection: { instanceId: claudeMain, model: "claude-opus-5-5" },
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) =>
+            Effect.sync(() => {
+              admissions += 1;
+            }).pipe(Effect.andThen(effect)),
+          select: () =>
+            Effect.sync(() => {
+              selects += 1;
+              return {
+                version: 1,
+                selection: reroutedSelection,
+                driver: ProviderDriverKind.make("antigravity"),
+                entitlement: "ag-plan",
+                decidedAt: "2026-12-09T08:40:00Z",
+                workClass: "interactive",
+                reason: "provider_rotation",
+                alternative: null,
+                observedAt: "2026-12-09T08:39:00Z",
+                resetsAt: null,
+                inventory: "measured",
+              } as const;
+            }),
+        }),
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          routeStartedAuto: () => Effect.succeed({ kind: "reroute" }),
+          accountsWithRoom: () => Effect.succeed([]),
+          scheduledRunBlock: () => Effect.succeed(null),
+          releaseAllowedHolds: Effect.succeed(false),
+          threadLimitStand: () => Effect.succeed(null),
+          launchLimit: () => Effect.succeed(null),
+          creditRefusal: () => Effect.succeed(null),
+          creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
+        }),
+      },
+    )(dispatched);
+    const send = (name: string) => ({
+      type: "message.dispatch" as const,
+      commandId: CommandId.make(`command:thread-management:${name}`),
+      threadId,
+      messageId: MessageId.make(`message:thread-management:${name}`),
+      modelSelection: ranOn,
+      text: "Continue on another account",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" as const },
+      createdBy: "agent" as const,
+      creationSource: "server" as const,
+    });
+
+    return Effect.gen(function* () {
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      yield* receipts.insertIfAbsent({
+        commandId: CommandId.make("command:thread-management:refused-failover"),
+        threadId,
+        commandType: "message.dispatch",
+        acceptedAt: yield* DateTime.now,
+        resultSequence: 0,
+        status: "rejected",
+        error: "Automatic resume limit reached.",
+      });
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+
+      // A recovery sweep retries the command its first attempt was refused for.
+      yield* threads.dispatch(send("refused-failover"));
+      expect({ admissions, selects }).toEqual({ admissions: 0, selects: 0 });
+      expect(dispatched).toMatchObject([{ modelSelection: ranOn }]);
+
+      // A new command still routes under the permit.
+      yield* threads.dispatch(send("new-send"));
+      expect({ admissions, selects }).toEqual({ admissions: 1, selects: 1 });
+      expect(dispatched.at(-1)).toMatchObject({ modelSelection: reroutedSelection });
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
+it.effect(
   "routes quota-aware Auto thread.create with initialMessage under admission and refuses before commit when unavailable",
   () => {
     const claudeMain = ProviderInstanceId.make("claude_main");

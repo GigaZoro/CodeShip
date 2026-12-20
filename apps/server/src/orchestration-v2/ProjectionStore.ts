@@ -5550,17 +5550,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND provider_thread_id IS NOT NULL
               )
               UNION
-              SELECT rowid FROM orchestration_v2_projection_provider_threads AS shared
-                INDEXED BY orchestration_v2_projection_provider_threads_session_idx
-              WHERE provider_session_id IN (
+              -- One provider session can hold thousands of other threads' provider threads, so
+              -- start from this thread's own tasks: a walk of the session read every task once
+              -- per session row and took 15 s on a long thread (AB#13500).
+              SELECT shared.rowid
+              FROM orchestration_v2_projection_subagents AS owner
+              CROSS JOIN orchestration_v2_projection_provider_threads AS shared
+                ON shared.provider_thread_id = owner.provider_thread_id
+              WHERE owner.thread_id = ${threadId}
+                AND owner.provider_thread_id IS NOT NULL
+                AND shared.provider_session_id IN (
                   SELECT provider_session_id
                   FROM orchestration_v2_projection_provider_session_bindings
                   WHERE thread_id = ${threadId}
-                )
-                AND EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_subagents AS owner
-                  WHERE owner.provider_thread_id = shared.provider_thread_id
-                    AND owner.thread_id = ${threadId}
                 )
             )`
                 : sql`(thread_id = ${threadId}
