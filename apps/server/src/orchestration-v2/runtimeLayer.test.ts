@@ -2934,6 +2934,142 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
+  it.effect.each([
+    "unverified-steer",
+    "unverified-restart",
+    "mismatched-restart",
+    "verified-restart",
+    "manual-restart",
+    "verified-promotion",
+    "unverified-promotion",
+    "stale-restart",
+    "next-turn-steer",
+  ] as const)("checks Auto funding before changing a live turn (%s)", (mode) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make(`auto-live-${mode}`);
+      const author = { threadId, createdBy: "user", creationSource: "web" } as const;
+      yield* orchestrator.dispatch({
+        ...author,
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Auto restart",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      const message = (name: string) =>
+        ({
+          ...author,
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:${name}`),
+          messageId: MessageId.make(`${threadId}:${name}`),
+          text: name,
+          attachments: [],
+        }) as const;
+      yield* orchestrator.dispatch({
+        ...message("original"),
+        modelSelection,
+        autoRoute: autoDecision,
+        requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+        dispatchMode: { type: "start_immediately" },
+      });
+      const [active] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.isDefined(active);
+      yield* attachRunningTurn(threadId, active);
+      const steer = mode === "unverified-steer" || mode === "next-turn-steer";
+      const destination = steer
+        ? { ...modelSelection, model: "gpt-5.5" }
+        : { ...modelSelection, instanceId: alternateInstanceId };
+      const decision = { ...autoDecision, selection: destination };
+      const approved = { autoRoute: decision, autoRoutePreviousRunId: active.id };
+      const requestedModelSelection = { ...destination, quotaAwareAuto: true };
+      const commandId = CommandId.make(`${threadId}:change`);
+      const manual = mode === "manual-restart";
+      const command = yield* Effect.gen(function* () {
+        if (mode === "verified-promotion" || mode === "unverified-promotion") {
+          yield* orchestrator.dispatch({
+            ...message("queued"),
+            ...(mode === "verified-promotion"
+              ? { ...approved, modelSelection: destination, requestedModelSelection }
+              : {}),
+            dispatchMode: { type: "queue_after_active" },
+          });
+          const queued = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+          if (mode === "unverified-promotion") {
+            yield* orchestrator.dispatch({
+              type: "queued-run.edit",
+              commandId: CommandId.make(`${threadId}:edit`),
+              threadId,
+              runId: queued.id,
+              modelSelection: requestedModelSelection,
+              text: "changed",
+            });
+            assert.isTrue(
+              (yield* orchestrator.getThreadProjection(threadId)).runs[1]?.queueNeedsAutoRoute,
+            );
+          }
+          return {
+            type: "queued-message.promote-to-steer",
+            commandId,
+            threadId,
+            queuedRunId: queued.id,
+            targetRunId: active.id,
+          } as const;
+        }
+        return {
+          ...message("change"),
+          modelSelection: destination,
+          ...(manual ? {} : { requestedModelSelection }),
+          ...(mode === "verified-restart" || mode === "next-turn-steer"
+            ? approved
+            : mode === "mismatched-restart"
+              ? { ...approved, autoRoute: autoDecision }
+              : mode === "stale-restart"
+                ? { ...approved, autoRoutePreviousRunId: RunId.make("earlier") }
+                : {}),
+          dispatchMode: { type: steer ? "steer_active" : "restart_active", targetRunId: active.id },
+        } as const;
+      });
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      if (
+        mode.startsWith("unverified") ||
+        mode === "mismatched-restart" ||
+        mode === "stale-restart"
+      ) {
+        const denied = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+        assert.equal(denied._tag, "OrchestratorAutoRouteUnavailableError");
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(after.runs, before.runs);
+        assert.deepEqual(after.messages, before.messages);
+        assert.deepEqual(after.thread.modelSelection, before.thread.modelSelection);
+        assert.isEmpty(yield* outbox.listByCommandId(commandId));
+        return;
+      }
+      yield* orchestrator.dispatch(command);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const replacement = after.runs.find((run) => run.id === active.id)!;
+      if (mode === "next-turn-steer") {
+        // The adapter applies this model on the next turn. The running turn keeps its own proof.
+        assert.equal(replacement.status, "running");
+        assert.deepEqual(replacement.autoRoute, autoDecision);
+        assert.deepEqual(replacement.modelSelection, modelSelection);
+        assert.deepEqual(after.thread.modelSelection, requestedModelSelection);
+        assert.isUndefined(after.thread.autoRouteOwnerRunId);
+        return;
+      }
+      assert.equal(replacement.status, "starting");
+      assert.deepEqual(replacement.modelSelection, destination);
+      assert.deepEqual(replacement.autoRoute, manual ? undefined : decision);
+      assert.equal(after.thread.autoRouteOwnerRunId, manual ? undefined : active.id);
+      assert.equal(after.thread.modelSelection.quotaAwareAuto === true, !manual);
+    }),
+  );
+
   it.effect("resolves delivery intent against the active run and starts after it completes", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

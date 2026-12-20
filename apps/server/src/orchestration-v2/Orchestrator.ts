@@ -8842,6 +8842,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  const routeUnavailable = (commandId: CommandId) =>
+    new OrchestratorAutoRouteUnavailableError({
+      commandId,
+      detail:
+        "Auto needs a verified route for this account and model. Retry to select a funded account.",
+    });
+
+  // Check before a promotion can cancel the queued message or interrupt the target. A
+  // replacement decision takes precedence over the one tied to the running attempt.
+  const verifySteeringRoute = Effect.fn("Orchestrator.verifySteeringRoute")(function* (
+    commandId: CommandId,
+    projection: Pick<OrchestrationV2ThreadProjection, "runs" | "thread">,
+    target: OrchestrationV2Run | undefined,
+    modelSelection: ModelSelection,
+    decision: OrchestrationV2Run["autoRoute"],
+    queued?: OrchestrationV2Run,
+  ) {
+    if (!target || queued?.queueNeedsAutoRoute) return yield* routeUnavailable(commandId);
+    const route = matchingAutoRoute(
+      projection.thread.autoRouteOwnerRunId,
+      { ordinal: target.ordinal, modelSelection, autoRoute: decision ?? target.autoRoute },
+      projection.runs,
+    );
+    if (!route || (queued && !matchesQueuedConstraints(queued, route)))
+      return yield* routeUnavailable(commandId);
+    return route;
+  });
+
   const dispatchSteerIntoRun = Effect.fn("Orchestrator.dispatchSteerIntoRun")(function* (input: {
     readonly command: Extract<
       OrchestrationV2Command,
@@ -8863,6 +8891,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | "turnItems"
     >;
     readonly modelSelection: ModelSelection;
+    readonly autoRoute: OrchestrationV2Run["autoRoute"];
     readonly targetRunId: OrchestrationV2Run["id"];
     readonly messageId: OrchestrationV2ConversationMessage["id"];
     readonly text: string;
@@ -9141,7 +9170,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Only a user's steer carries the picker's selection; the adapter applies it to the live turn.
       const steerCarriesSelection =
         input.delegatedCompletion === undefined && input.notification === undefined;
-      const steerKeepAuto = dispatchKeepsAuto(input.projection.thread, input.command, undefined);
+      // A deferred selection does not change the running attempt's decision. The next
+      // turn will need its own decision if the pick differs from the current owner.
+      const steerKeepAuto = input.autoRoute !== undefined;
       const nextSteerThreadSelection = threadSelectionWithAuto(input.modelSelection, steerKeepAuto);
       const nextSteerAutoOwner =
         steerKeepAuto &&
@@ -9457,8 +9488,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+    const { autoRoute: _priorRoute, ...priorRun } = targetRun;
     const restartedRun: OrchestrationV2Run = {
-      ...targetRun,
+      ...priorRun,
+      ...(input.autoRoute ? { autoRoute: input.autoRoute } : {}),
       ...(input.recoveryOrigin === true ? { recoveryOrigin: true as const } : {}),
       ...(input.abortRecovery ? { abortRecovery: input.abortRecovery } : {}),
       ...(input.crossProviderFailoverFrom === undefined
@@ -9525,16 +9558,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...currentRootNode, status: "interrupted", completedAt: now },
       });
     }
-    const restartKeepAuto = dispatchKeepsAuto(input.projection.thread, input.command, undefined);
     const nextRestartThreadSelection = threadSelectionWithAuto(
       input.modelSelection,
-      restartKeepAuto,
+      restartedRun.autoRoute !== undefined,
     );
-    const nextRestartAutoOwner =
-      restartKeepAuto &&
-      modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection)
-        ? input.projection.thread.autoRouteOwnerRunId
-        : undefined;
+    const nextRestartAutoOwner = restartedRun.autoRoute ? targetRun.id : undefined;
     if (
       selectionChanged ||
       !modelPicksEqual(input.projection.thread.modelSelection, nextRestartThreadSelection) ||
@@ -11333,17 +11361,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
-      yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+      // The admission was for a different previous run. Never redirect a live interruption.
+      if (boundRun !== undefined) return yield* routeUnavailable(command.commandId);
+      const target = projection.runs.find((run) => run.id === dispatchMode.targetRunId);
+      const steerSelection =
+        delegatedCompletion === undefined && notification === undefined
+          ? modelSelection
+          : (target?.modelSelection ?? modelSelection);
+      const steerRoute = dispatchKeepsAuto(projection.thread, command, autoRoute)
+        ? yield* verifySteeringRoute(
+            command.commandId,
+            projection,
+            target,
+            steerSelection,
+            autoRoute,
+          )
+        : undefined;
+      yield* ensureGoalCommandSupported(command, command, steerSelection.instanceId);
       yield* dispatchSteerIntoRun({
         command,
         events,
         effects,
         projection,
-        modelSelection:
-          delegatedCompletion === undefined && notification === undefined
-            ? modelSelection
-            : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
-              modelSelection),
+        modelSelection: steerSelection,
+        autoRoute: steerRoute,
         delegatedCompletion,
         ...(notification === undefined ? {} : { notification }),
         targetRunId: dispatchMode.targetRunId,
@@ -11594,11 +11635,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.runs,
       ) === null
     ) {
-      return yield* new OrchestratorAutoRouteUnavailableError({
-        commandId: command.commandId,
-        detail:
-          "Auto needs a verified route for this account and model. Retry to select a funded account.",
-      });
+      return yield* routeUnavailable(command.commandId);
     }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     for (const held of heldRunsToRelease) {
@@ -16505,13 +16542,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const emitEvent = emit(events, command);
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
     const modelSelection = queuedRunModelSelection(projection, queuedRun);
+    const target = projection.runs.find((run) => run.id === command.targetRunId);
+    const steerRoute = queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
+      ? yield* verifySteeringRoute(
+          command.commandId,
+          projection,
+          target,
+          modelSelection,
+          queuedRun.autoRoute,
+          queuedRun,
+        )
+      : undefined;
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
     const goalCommand =
       parsedGoalCommand === null ||
       (yield* goalDriverFor(command, modelSelection.instanceId)) === undefined
         ? null
         : parsedGoalCommand;
-    const target = projection.runs.find((run) => run.id === command.targetRunId);
     if (target !== undefined && queuedRun.readOnlyGuestShare && !target.readOnlyGuestShare) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -16708,6 +16755,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       effects,
       projection,
       modelSelection,
+      autoRoute: steerRoute,
       targetRunId: command.targetRunId,
       messageId: queuedMessage.id,
       text: queuedMessage.text,

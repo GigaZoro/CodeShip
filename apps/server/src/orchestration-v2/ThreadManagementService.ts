@@ -1542,15 +1542,17 @@ const make = Effect.gen(function* () {
             // A later turn of the same work names no constraints of its own.
             const routingConstraints =
               input.routingConstraints ??
-              (recoveryTarget && command.type === "message.dispatch"
-                ? yield* readRoutingConstraints(
+              (checked.kind === "reroute" && !recoveryTarget
+                ? checked.routingConstraints
+                : yield* readRoutingConstraints(
                     command.commandId,
                     input.threadId,
-                    command.automaticContinuationOfRunId,
-                  )
-                : checked.kind === "reroute"
-                  ? checked.routingConstraints
-                  : undefined);
+                    (command.type === "message.dispatch"
+                      ? command.automaticContinuationOfRunId
+                      : undefined) ??
+                      thread.latestRunId ??
+                      undefined,
+                  ));
             const rerouteOptions =
               command.requestedModelSelection !== undefined
                 ? command.requestedModelSelection.options
@@ -1857,7 +1859,8 @@ const make = Effect.gen(function* () {
               background,
               routingConstraints,
               ...(thread.worktreePath ? { cwd: thread.worktreePath } : {}),
-              ...(requested.options ? { requiredOptions: requested.options } : {}),
+              // Only a bound seat requires the old provider's concrete profile on retry.
+              ...(binding && requested.options ? { requiredOptions: requested.options } : {}),
               workClass:
                 binding || thread.delegatedFrom || queued.delegatedTaskId
                   ? "delegated"

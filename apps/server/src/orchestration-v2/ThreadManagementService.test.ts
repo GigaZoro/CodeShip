@@ -1068,8 +1068,13 @@ it.effect.each([
   const queuedId = RunId.make("held-review");
   const queued = type === "queue.resume" || type === "queued-run.start";
   const threadId = ThreadId.make("thread:thread-management:chokepoint");
-  const requested = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "test" };
+  const requested = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    model: "test",
+    options: [{ id: "effort", value: "xhigh" }],
+  };
   const constraints = { minTier: "deep", excludeVendorFamily: "openai" } as const;
+  let queuedSelection: ModelSelection = requested;
   const attempts: AutoQuotaRouting.QuotaDestinationRequest[] = [];
   const dispatched: OrchestrationV2ServerCommand[] = [];
   let readable = true;
@@ -1085,7 +1090,7 @@ it.effect.each([
               status: "queued",
               queueHeld: true,
               queueNeedsAutoRoute: true,
-              modelSelection: requested,
+              modelSelection: queuedSelection,
             },
           ]
         : [],
@@ -1142,12 +1147,24 @@ it.effect.each([
     expect((yield* dispatch("readable"))._tag).toBe("OrchestratorAutoRouteUnavailableError");
     const [request] = attempts;
     expect(request?.routingConstraints).toEqual(constraints);
+    expect(request?.requiredOptions).toBeUndefined();
     const accepts = (driver: string) =>
       request!.accepts({ driver: ProviderDriverKind.make(driver) } as ServerProvider, requested);
     expect([accepts("codex"), accepts("claudeAgent")]).toEqual([false, true]);
     readable = false;
     expect((yield* dispatch("unreadable"))._tag).toBe("OrchestratorAutoRouteUnavailableError");
     expect(attempts).toHaveLength(1);
+    if (queued) {
+      readable = true;
+      queuedSelection = {
+        ...requested,
+        quotaAwareAuto: true,
+        quotaBinding: { driver: ProviderDriverKind.make("claudeAgent"), proof: "0123456789abcdef" },
+      };
+      expect((yield* dispatch("bound"))._tag).toBe("OrchestratorAutoRouteUnavailableError");
+      expect(attempts.at(1)?.requiredOptions).toEqual(requested.options);
+      expect(attempts.at(1)?.linkedSeat).toBeDefined();
+    }
     expect(dispatched).toEqual([]);
   }).pipe(Effect.provide(layerTest));
 });
@@ -1399,67 +1416,87 @@ it.effect(
   },
 );
 
-it.effect("a started Auto thread re-routes at the tier its first task asked for", () => {
-  let unreadable = false;
-  const instanceId = ProviderInstanceId.make("claudeAgent");
-  const selection = { instanceId, model: "claude-opus-5-5", quotaAwareAuto: true };
-  const requested: Array<AutoRoutingConstraints | undefined> = [];
-  const layerTest = layerDispatchChokepointTest(
-    ServerSettings.layerTest({
-      providerInstances: { [instanceId]: { driver: "claudeAgent", enabled: true } },
-    }),
-    {
-      started: true,
-      modelSelection: selection,
-      latestRunModelSelection: selection,
-      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
-        withAdmission: (effect) => effect,
-        select: (request) => {
-          requested.push(request.routingConstraints);
-          return Effect.fail(
-            new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No eligible route." }),
-          );
-        },
+it.effect.each(["reroute", "same_provider", "stay"] as const)(
+  "a started Auto thread re-routes at the tier its first task asked for (%s)",
+  (kind) => {
+    let unreadable = false;
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const selection = { instanceId, model: "claude-sonnet-5-5", quotaAwareAuto: true };
+    const asked = { capabilityTier: "standard" } as const;
+    const requested: Array<AutoRoutingConstraints | undefined> = [];
+    const layerTest = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: { [instanceId]: { driver: "claudeAgent", enabled: true } },
       }),
-      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
-        routeStartedAuto: () =>
-          Effect.succeed(
-            unreadable
-              ? { kind: "unavailable" }
-              : { kind: "reroute", routingConstraints: { capabilityTier: "standard" } },
-          ),
-      }),
-    },
-  )([]);
-  const followUp = (key: string, routingConstraints?: AutoRoutingConstraints) =>
-    ThreadManagementService.ThreadManagementService.pipe(
-      Effect.flatMap((threads) =>
-        threads.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`command:${key}`),
-          threadId: ThreadId.make("thread:thread-management:chokepoint"),
-          messageId: MessageId.make(`message:${key}`),
-          ...(routingConstraints && { routingConstraints }),
-          text: "Continue",
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "agent",
-          creationSource: "server",
+      {
+        started: true,
+        modelSelection: selection,
+        latestRunModelSelection: selection,
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) => effect,
+          select: (request) => {
+            requested.push(request.routingConstraints);
+            return Effect.fail(
+              new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No eligible route." }),
+            );
+          },
         }),
-      ),
-      Effect.result,
-    );
-  return Effect.gen(function* () {
-    yield* followUp("later-turn");
-    yield* followUp("later-turn-with-own-tier", { capabilityTier: "deep" });
-    unreadable = true;
-    const blocked = yield* followUp("later-turn-unreadable");
-    expect(blocked._tag === "Failure" ? blocked.failure : undefined).toMatchObject({
-      _tag: "OrchestratorAutoRouteUnavailableError",
-    });
-    expect(requested).toEqual([{ capabilityTier: "standard" }, { capabilityTier: "deep" }]);
-  }).pipe(Effect.provide(layerTest));
-});
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          routeStartedAuto: () => {
+            if (kind === "reroute")
+              return Effect.succeed(
+                unreadable
+                  ? ({ kind: "unavailable" } as const)
+                  : { kind, routingConstraints: asked },
+              );
+            return Effect.succeed({
+              kind,
+              selection:
+                kind === "stay"
+                  ? selection
+                  : {
+                      ...selection,
+                      instanceId: ProviderInstanceId.make("claude_other"),
+                    },
+            });
+          },
+          getAutoRoutingConstraints: (threadId) =>
+            unreadable
+              ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+              : Effect.succeed(asked),
+        }),
+      },
+    )([]);
+    const followUp = (key: string, routingConstraints?: AutoRoutingConstraints) =>
+      ThreadManagementService.ThreadManagementService.pipe(
+        Effect.flatMap((threads) =>
+          threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`command:${key}`),
+            threadId: ThreadId.make("thread:thread-management:chokepoint"),
+            messageId: MessageId.make(`message:${key}`),
+            ...(routingConstraints && { routingConstraints }),
+            text: "Continue",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          }),
+        ),
+        Effect.result,
+      );
+    return Effect.gen(function* () {
+      yield* followUp("later-turn");
+      yield* followUp("later-turn-with-own-tier", { capabilityTier: "deep" });
+      unreadable = true;
+      const blocked = yield* followUp("later-turn-unreadable");
+      expect(blocked._tag === "Failure" ? blocked.failure : undefined).toMatchObject({
+        _tag: "OrchestratorAutoRouteUnavailableError",
+      });
+      expect(requested).toEqual([{ capabilityTier: "standard" }, { capabilityTier: "deep" }]);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
 
 it.effect("never falls back to the excluded owner of a scheduled Auto thread (AB#12057)", () => {
   const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -3359,6 +3396,7 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
     {
       latestRunModelSelection: { instanceId, model: "previous-auto" },
       accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        getAutoRoutingConstraints: () => Effect.undefined,
         routeStartedAuto: () =>
           Effect.succeed({ kind: "stay", selection: { instanceId, model: "test" } }),
       }),
