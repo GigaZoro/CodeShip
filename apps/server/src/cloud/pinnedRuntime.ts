@@ -31,6 +31,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+import { readServiceCurrentVersion, serviceCurrentDir } from "./serviceCurrentRuntime.ts";
 import {
   compareExactServiceVersions,
   isExactServiceVersion,
@@ -1034,6 +1035,12 @@ const shellLauncherTargets = Effect.fn("cloud.pinned_runtime.shell_launcher_targ
   const realVersionsDir = yield* fs
     .realPath(versionsDir)
     .pipe(Effect.orElseSucceed(() => versionsDir));
+  const realBaseDir = yield* fs.realPath(baseDir).pipe(Effect.orElseSucceed(() => baseDir));
+  const foldDir = (dir: string) => (platform === "win32" ? dir.toLowerCase() : dir);
+  const serviceCurrentDirs = new Set([
+    foldDir(path.resolve(serviceCurrentDir(baseDir, path))),
+    foldDir(path.resolve(serviceCurrentDir(realBaseDir, path))),
+  ]);
   const inVersionsDir = (candidate: string) =>
     launcherOwnsVersionsDir(path, versionsDir, candidate) ||
     launcherOwnsVersionsDir(path, realVersionsDir, candidate);
@@ -1088,7 +1095,12 @@ const shellLauncherTargets = Effect.fn("cloud.pinned_runtime.shell_launcher_targ
       continue;
     }
     targets.push(target);
-    if (inVersionsDir(target) && !recorded.includes(launcher) && !unrecorded.includes(launcher)) {
+    if (
+      !serviceCurrentDirs.has(foldDir(entryDir)) &&
+      inVersionsDir(target) &&
+      !recorded.includes(launcher) &&
+      !unrecorded.includes(launcher)
+    ) {
       unrecorded.push(launcher);
     }
   }
@@ -1144,6 +1156,48 @@ const runningExecutables = Effect.fn("cloud.pinned_runtime.running_executables")
     : Option.none<string>();
 });
 
+/** Resolves a path reference through symlinks, junctions, POSIX launcher scripts, and Windows shims. */
+const expandReferenceTargets = Effect.fn("cloud.pinned_runtime.expand_reference_targets")(
+  function* (reference: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
+    const targets: Array<string> = [];
+    const real = yield* fs.realPath(reference).pipe(Effect.orElseSucceed(() => undefined));
+    if (real !== undefined) targets.push(real);
+    if (platform === "win32") {
+      // Stat first so a runtime executable is never read whole.
+      const info = yield* fs.stat(reference).pipe(Effect.option);
+      const shimTarget =
+        Option.isSome(info) && info.value.type === "File" && info.value.size <= 4096n
+          ? yield* fs.readFileString(reference).pipe(
+              Effect.map(windowsShimTarget),
+              Effect.orElseSucceed(() => undefined),
+            )
+          : undefined;
+      if (shimTarget !== undefined) {
+        targets.push(shimTarget);
+        const realShim = yield* fs.realPath(shimTarget).pipe(Effect.orElseSucceed(() => undefined));
+        if (realShim !== undefined) targets.push(realShim);
+      }
+      return targets;
+    }
+    const linkTarget = yield* fs.readLink(reference).pipe(Effect.orElseSucceed(() => undefined));
+    if (linkTarget !== undefined) {
+      targets.push(path.resolve(path.dirname(reference), linkTarget));
+    }
+    const scriptTarget = yield* readPosixLauncherTarget(real ?? reference);
+    if (scriptTarget !== undefined) {
+      targets.push(scriptTarget);
+      const realScript = yield* fs
+        .realPath(scriptTarget)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (realScript !== undefined) targets.push(realScript);
+    }
+    return targets;
+  },
+);
+
 const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(function* (input: {
   readonly baseDir: string;
   readonly keep: ReadonlyArray<string>;
@@ -1196,6 +1250,14 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
   if (completed.length === 0) return pruned;
 
   const keep = new Set(input.keep);
+  // The service unit runs through `runtime/current`; fail closed if the link cannot be inspected.
+  const currentVersion = yield* Effect.tryPromise({
+    try: () => readServiceCurrentVersion(input.baseDir),
+    catch: (cause) =>
+      new PinnedRuntimeInstallError({ step: "reading the stable service launcher link", cause }),
+  }).pipe(Effect.option);
+  if (Option.isNone(currentVersion)) return pruned;
+  if (currentVersion.value !== undefined) keep.add(currentVersion.value);
   const stateText = yield* fs
     .readFileString(path.join(input.baseDir, PINNED_RUNTIME_DIR, SERVICE_STATE_FILE))
     .pipe(
@@ -1222,10 +1284,15 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
   const platform = yield* HostProcess.Platform;
   // Windows paths are case-insensitive, and shims and process lists need not agree on case.
   const foldCase = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
+  const expandedReferences: Array<string> = [];
+  for (const reference of input.references) {
+    expandedReferences.push(reference);
+    expandedReferences.push(...(yield* expandReferenceTargets(reference)));
+  }
   const references = [
     executables.value,
     ...(yield* shellLauncherTargets(input.baseDir)),
-    ...input.references,
+    ...expandedReferences,
   ].map(foldCase);
   // Process executables are resolved, so they name the real path of a symlinked T3 home.
   const realVersionsDir = yield* fs

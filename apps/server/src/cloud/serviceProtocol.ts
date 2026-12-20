@@ -23,6 +23,8 @@ export const SERVICE_UNIT_ENV = "T3_BOOT_SERVICE_UNIT";
 export const SERVICE_STOP_MARKER_FILE = ".service-stopping";
 /** Marks a repointed unit whose service still runs the old version; launcher startup clears it. */
 export const SERVICE_RESTART_PENDING_FILE = ".restart-pending";
+/** Marks a migrated service unit whose manager reload has not completed yet. */
+export const SERVICE_UNIT_RELOAD_PENDING_FILE = ".unit-reload-pending";
 /** Held by a Windows launcher while it runs: Task Scheduler tracks only the task's console host. */
 export const SERVICE_LAUNCHER_LOCK_FILE = "service-launcher.lock";
 /** Held by a launcher while it has, or is about to start, a server: an SSH launch waits for that
@@ -110,6 +112,35 @@ export function serviceUnitProgramOf(contents: string): string | undefined {
   if (plist !== undefined) return unescapeXmlText(plist);
   const task = /<Arguments>--headless "([^"]*)"/.exec(contents)?.[1];
   return task === undefined ? undefined : unquoteWindowsArgument(task);
+}
+
+// systemd's ExecStart value, or the plist string or task argument before __service-launcher.
+// Replaces `versions/<version>` with `current` so quoted, escaped, or aliased paths stay intact.
+// The launch agent's PATH names a versions directory without the executable; leave it.
+const LEGACY_SERVICE_UNIT_PROGRAMS = [
+  /^(ExecStart=.*?[\\/]runtime[\\/])versions[\\/]([^\\/\s"]+)([\\/]t3)(?=["\s])/m,
+  /(<string>[^<]*?[\\/]runtime[\\/])versions[\\/]([^\\/<]+)([\\/]t3<\/string>\s*<string>__service-launcher<\/string>)/,
+  /(<Arguments>--headless "[^"<]*?[\\/]runtime[\\/])versions[\\/]([^\\/"<]+)([\\/]t3\.exe" "__service-launcher")/,
+] as const;
+
+/**
+ * Rewrites a legacy unit whose launcher executable names `runtime/versions/<version>/t3[.exe]`
+ * to the stable `runtime/current/t3[.exe]` path. Returns `undefined` when the unit already uses
+ * a non-versioned path.
+ */
+export function migrateServiceUnitToCurrent(
+  contents: string,
+): { readonly contents: string; readonly fromVersion: string } | undefined {
+  for (const pattern of LEGACY_SERVICE_UNIT_PROGRAMS) {
+    const match = pattern.exec(contents);
+    if (match === null) continue;
+    const [, prefix = "", fromVersion = "", suffix = ""] = match;
+    return {
+      contents: contents.replace(pattern, () => `${prefix}current${suffix}`),
+      fromVersion,
+    };
+  }
+  return undefined;
 }
 
 export interface PendingServiceUpdate {

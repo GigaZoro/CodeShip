@@ -11,6 +11,11 @@ import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
+import {
+  pointServiceCurrentRuntime,
+  readServiceCurrentVersion,
+  serviceCurrentEntryPath,
+} from "./cloud/serviceCurrentRuntime.ts";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
@@ -42,10 +47,12 @@ import {
   decodeServiceUnit,
   disabledServiceTask,
   encodeServiceTask,
+  migrateServiceUnitToCurrent,
   parseServiceState,
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf,
   serviceUnitLogPathOf,
+  serviceUnitProgramOf,
   SERVER_EXIT_FILE,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_LOCK_FILE,
@@ -56,6 +63,7 @@ import {
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STOP_MARKER_FILE,
   SERVICE_UNIT_ENV,
+  SERVICE_UNIT_RELOAD_PENDING_FILE,
   systemdUnitDirectoryOf,
 } from "./cloud/serviceProtocol.ts";
 import {
@@ -121,11 +129,39 @@ const runtimePaths = (baseDir: string, version: string) => {
   };
 };
 
+/** Resolved once at startup so repointing `runtime/current` never changes which binary runs helpers. */
+const RESOLVED_EXEC_PATH = (() => {
+  if (!NodeSea.isSea()) return process.execPath;
+  try {
+    return NodeFS.realpathSync(process.execPath);
+  } catch {
+    return process.execPath;
+  }
+})();
+
 /** The release this launcher process runs from; undefined outside an installed runtime (dev, tests). */
-function runningLauncherVersion(baseDir: string, execPath: string): string | undefined {
-  const versionDir = NodePath.dirname(execPath);
-  const versionsDir = NodePath.join(baseDir, "runtime", "versions");
-  if (NodePath.dirname(versionDir) !== versionsDir) return undefined;
+export function runningLauncherVersion(baseDir: string, execPath: string): string | undefined {
+  const real = (target: string) => {
+    try {
+      return NodeFS.realpathSync(target);
+    } catch {
+      return NodePath.resolve(target);
+    }
+  };
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
+  const windows = process.platform === "win32";
+  const fold = (value: string) => {
+    if (!windows) return value;
+    const stripped = /^\\\\\?\\UNC\\/i.test(value)
+      ? `\\\\${value.slice(8)}`
+      : value.startsWith("\\\\?\\")
+        ? value.slice(4)
+        : value;
+    return stripped.toLowerCase();
+  };
+  const versionDir = NodePath.dirname(real(execPath));
+  const versionsDir = real(NodePath.join(baseDir, "runtime", "versions"));
+  if (fold(NodePath.dirname(versionDir)) !== fold(versionsDir)) return undefined;
   const version = NodePath.basename(versionDir);
   return isExactServiceVersion(version) ? version : undefined;
 }
@@ -298,31 +334,22 @@ async function serviceUnitFromEnvironment(
   };
 }
 
-// systemd's ExecStart value, or the plist string or task argument before __service-launcher.
-// Only the version segment changes, so quoted or escaped paths stay as rendered.
-// The launch agent's PATH names a versions directory without the executable; leave it.
-const SERVICE_UNIT_PROGRAMS = [
-  /^(ExecStart=.*?[\\/]runtime[\\/]versions[\\/])([^\\/\s"]+)([\\/]t3)(?=["\s])/m,
-  /(<string>[^<]*?[\\/]runtime[\\/]versions[\\/])([^\\/<]+)([\\/]t3<\/string>\s*<string>__service-launcher<\/string>)/,
-  /(<Arguments>--headless "[^"<]*?[\\/]runtime[\\/]versions[\\/])([^\\/"<]+)([\\/]t3\.exe" "__service-launcher")/,
-] as const;
+const normalizeProgram = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "");
 
-/**
- * The unit contents with their program pointed at `version`'s runtime. A unit
- * already at that version or a newer one is returned unchanged: `t3 update`
- * may have repointed it to a later version while this commit was in flight.
- */
-function repointServiceUnit(contents: string, version: string): string {
-  for (const program of SERVICE_UNIT_PROGRAMS) {
-    const match = program.exec(contents);
-    if (match === null) continue;
-    const [, prefix = "", current = "", suffix = ""] = match;
-    if (isExactServiceVersion(current) && compareExactServiceVersions(current, version) >= 0) {
-      return contents;
-    }
-    return contents.replace(program, () => `${prefix}${version}${suffix}`);
-  }
-  return contents;
+function isStableServiceUnitProgram(
+  program: string | undefined,
+  baseDirs: ReadonlyArray<string>,
+  windowsTask: boolean,
+): boolean {
+  if (program === undefined) return false;
+  const actual = normalizeProgram(program);
+  const fold = (value: string) => (windowsTask ? value.toLowerCase() : value);
+  const pathModule = windowsTask ? NodePath.win32 : NodePath.posix;
+  const platform: NodeJS.Platform = windowsTask ? "win32" : "linux";
+  return baseDirs.some((dir) => {
+    const expected = normalizeProgram(serviceCurrentEntryPath(dir, platform, pathModule));
+    return fold(actual) === fold(expected);
+  });
 }
 
 const SERVICE_LOG_MAX_BYTES = 10 * 1024 * 1024;
@@ -618,7 +645,7 @@ function startDatabasePin(
 ): Promise<WalPinRecord> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(signal.reason);
-    const helper = NodeChildProcess.spawn(process.execPath, walPinArguments(dbPath, waitMs), {
+    const helper = NodeChildProcess.spawn(RESOLVED_EXEC_PATH, walPinArguments(dbPath, waitMs), {
       stdio: ["pipe", "pipe", "pipe"],
     });
     let settled = false;
@@ -1112,6 +1139,8 @@ const stopMarkerPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_STOP_MARKER_FILE);
 const restartPendingPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_RESTART_PENDING_FILE);
+const unitReloadPendingPath = (baseDir: string) =>
+  NodePath.join(baseDir, "runtime", SERVICE_UNIT_RELOAD_PENDING_FILE);
 const failedLauncherPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", FAILED_LAUNCHER_FILE);
 const readFailedLauncher = (baseDir: string) =>
@@ -1133,6 +1162,7 @@ export class Launcher {
   #done = false;
   #delegate: NodeChildProcess.ChildProcess | null = null;
   readonly #launcherVersion: string | undefined;
+  #blockedLauncherVersion: string | undefined;
   readonly #completion = Promise.withResolvers<LauncherOutcome>();
   readonly #backupSpaceProbe: Partial<BackupSpaceProbe> | undefined;
   readonly #serviceUnit: ServiceUnit | undefined;
@@ -1167,7 +1197,7 @@ export class Launcher {
     this.#launcherVersion =
       "launcherVersion" in options
         ? options.launcherVersion
-        : runningLauncherVersion(baseDir, process.execPath);
+        : runningLauncherVersion(baseDir, RESOLVED_EXEC_PATH);
     this.#baseDir = baseDir;
     this.#stateDirOwnerPollMs = options.stateDirOwnerPollMs ?? STATE_DIR_OWNER_POLL_MS;
     this.#backupSpaceProbe = options.backupSpaceProbe;
@@ -1416,6 +1446,12 @@ export class Launcher {
     await this.#resume();
   }
 
+  #preferredLauncherVersion(activeVersion: string): string {
+    return this.#launcherVersion !== undefined && this.#blockedLauncherVersion === activeVersion
+      ? this.#launcherVersion
+      : activeVersion;
+  }
+
   /** Runs the service from the recorded state, whose update may still be pending after a restart. */
   async #resume(): Promise<void> {
     const update = this.#state.update;
@@ -1426,7 +1462,7 @@ export class Launcher {
       try {
         await this.#startChild(this.#state.activeVersion, "active", update);
       } finally {
-        if (update !== undefined) await this.#repointServiceUnit(this.#state.activeVersion);
+        await this.#reconcileServiceUnit(this.#preferredLauncherVersion(this.#state.activeVersion));
       }
       return;
     }
@@ -1684,13 +1720,24 @@ export class Launcher {
     };
     await this.#selectState(next);
     child.role = "active";
+    const deferReconcileToHandOff =
+      this.#launcherVersion !== undefined &&
+      compareExactServiceVersions(committed.targetVersion, this.#launcherVersion) > 0;
     // The commit is already durable, so answer before the cleanup: the trial waits only
     // 30 seconds for this reply, and dropping the backup can take longer than that.
+    let replied = false;
     try {
       await sendMessage(child.process, { type: "committed", updateId: committed.id });
+      replied = true;
     } finally {
       await discardDatabaseBackup(this.#baseDir, committed.id).catch(() => undefined);
-      await this.#repointServiceUnit(committed.targetVersion);
+      if (!deferReconcileToHandOff || !replied) {
+        await this.#reconcileServiceUnit(
+          deferReconcileToHandOff
+            ? (this.#launcherVersion ?? committed.targetVersion)
+            : committed.targetVersion,
+        );
+      }
     }
     if (await this.#handOff(child)) return;
     if (this.#child === null && !this.#stopping) await this.#resume();
@@ -1712,9 +1759,6 @@ export class Launcher {
       const own = this.#launcherVersion;
       if (
         own === undefined ||
-        // A delegate would wait for this launcher's own lock; the repointed unit starts the newer
-        // launcher at the service's next start instead.
-        this.#lockPath !== undefined ||
         this.#state.update?.status === "pending" ||
         compareExactServiceVersions(target, own) <= 0 ||
         !(await runtimeExists(this.#baseDir, target))
@@ -1722,20 +1766,31 @@ export class Launcher {
         return false;
       }
       if ((await readFailedLauncher(this.#baseDir)) === target) {
+        this.#blockedLauncherVersion = target;
         process.stderr.write(
           `[service-launcher] t3@${target} launcher failed before; t3@${own} keeps the service.\n`,
         );
+        await this.#reconcileServiceUnit(own, { allowCurrentDowngrade: true });
         return false;
       }
-      // Without a hand-off, recovery still repoints the unit before the queued stop ends it.
-      if (this.#ending) return true;
+      // Without a hand-off, recovery still reconciles the unit before the queued stop ends it.
+      if (this.#ending) {
+        await this.#reconcileServiceUnit(own);
+        return true;
+      }
       const entryPath = runtimePaths(this.#baseDir, target).entryPath;
       if (!(await probeLauncher(entryPath, this.#environment))) {
+        this.#blockedLauncherVersion = target;
         process.stderr.write(
           `[service-launcher] t3@${target} launcher failed its probe; t3@${own} keeps the service.\n`,
         );
+        await this.#reconcileServiceUnit(own, { allowCurrentDowngrade: true });
         return false;
       }
+      await this.#reconcileServiceUnit(target);
+      // A delegate would wait for this launcher's own lock; the updated stable launcher link
+      // starts the newer launcher at the service's next start instead.
+      if (this.#lockPath !== undefined) return false;
       if (this.#ending) return true;
       if (active !== undefined && this.#child === active) {
         this.#child = null;
@@ -1755,6 +1810,7 @@ export class Launcher {
         // Its server can outlive it, and only the service manager stops every process of the service.
         // Exiting 0 ends every launcher above this one too, since released launchers take a delegate's
         // exit 0 as done, and both service managers restart the service on any exit.
+        this.#blockedLauncherVersion = target;
         process.stderr.write(
           `[service-launcher] t3@${target} launcher exited (${String(outcome)}); the service restarts.\n`,
         );
@@ -1764,6 +1820,7 @@ export class Launcher {
               `[service-launcher] could not record the failed t3@${target} launcher: ${String(cause)}\n`,
             ),
         );
+        await this.#reconcileServiceUnit(own, { allowCurrentDowngrade: true });
       }
       if (this.#stopRequested || outcome !== HAND_BACK_EXIT_CODE) {
         this.#done = true;
@@ -1792,15 +1849,18 @@ export class Launcher {
     }
   }
 
-  // Selection is durable before this best-effort unit reconciliation.
-  async #repointServiceUnit(version: string): Promise<void> {
+  // Selection is durable before this best-effort stable-launcher and unit reconciliation.
+  async #reconcileServiceUnit(
+    version: string,
+    options: { readonly allowCurrentDowngrade?: boolean } = {},
+  ): Promise<void> {
     const unit = this.#serviceUnit;
-    if (unit === undefined) return;
+    const lockTarget = unit === undefined ? this.#statePath : unit.path;
     try {
-      const release = await acquireServiceSelectionLock(unit.path);
+      const release = await acquireServiceSelectionLock(lockTarget);
       try {
-        // The installer writes state before the unit under this lease. Do not
-        // acquire its state lease here: the installer takes that lease first.
+        // The installer writes state before the unit under this lease. Do not acquire its state
+        // lease while holding the unit lease: the installer takes the state lease first.
         const selected = await readServiceState(this.#statePath);
         if (
           selected.activeVersion !== this.#state.activeVersion ||
@@ -1809,6 +1869,22 @@ export class Launcher {
         ) {
           return;
         }
+        const keepNewerExisting = async (candidate: string | undefined): Promise<boolean> =>
+          options.allowCurrentDowngrade !== true &&
+          candidate !== undefined &&
+          isExactServiceVersion(candidate) &&
+          compareExactServiceVersions(candidate, version) > 0 &&
+          (await runtimeExists(this.#baseDir, candidate));
+
+        if (unit === undefined) {
+          const currentVersion = await readServiceCurrentVersion(this.#baseDir).catch(
+            () => undefined,
+          );
+          if (await keepNewerExisting(currentVersion)) return;
+          await pointServiceCurrentRuntime(this.#baseDir, version);
+          return;
+        }
+
         const contents = decodeServiceUnit(await NodeFSP.readFile(unit.path));
         const installedBaseDir = serviceUnitBaseDirOf(contents);
         const real = (dir: string) => NodeFSP.realpath(dir).catch(() => NodePath.resolve(dir));
@@ -1818,21 +1894,55 @@ export class Launcher {
         ) {
           return;
         }
-        const repointed = repointServiceUnit(contents, version);
-        if (repointed !== contents) {
+
+        const reloadPending = unitReloadPendingPath(this.#baseDir);
+        const migrated = migrateServiceUnitToCurrent(contents);
+        if (migrated !== undefined) {
+          if (await keepNewerExisting(migrated.fromVersion)) return;
+          await pointServiceCurrentRuntime(this.#baseDir, version);
+          await NodeFSP.writeFile(reloadPending, "", { mode: 0o600 }).catch(() => undefined);
           await replaceFileDurably(
             unit.path,
-            unit.path.endsWith(".xml") ? encodeServiceTask(repointed) : repointed,
+            unit.path.endsWith(".xml") ? encodeServiceTask(migrated.contents) : migrated.contents,
+          );
+          this.#log(
+            `[service-launcher] Migrated ${unit.path} from t3@${migrated.fromVersion} to the stable launcher (t3@${version}).\n`,
+          );
+          await unit.reload();
+          await NodeFSP.rm(reloadPending, { force: true }).catch(() => undefined);
+          return;
+        }
+
+        const currentVersion = await readServiceCurrentVersion(this.#baseDir).catch(
+          () => undefined,
+        );
+        if (!(await keepNewerExisting(currentVersion))) {
+          await pointServiceCurrentRuntime(this.#baseDir, version);
+        }
+
+        const program = serviceUnitProgramOf(contents);
+        const windowsTask = unit.path.endsWith(".xml") || contents.includes("<Task ");
+        if (!isStableServiceUnitProgram(program, [installedBaseDir, this.#baseDir], windowsTask)) {
+          const expected = serviceCurrentEntryPath(
+            installedBaseDir,
+            windowsTask ? "win32" : "linux",
+            windowsTask ? NodePath.win32 : NodePath.posix,
+          );
+          this.#log(
+            `[service-launcher] Service unit ${unit.path} starts ${program ?? "(unknown)"} instead of ${expected}; run \`t3 service install\` to repair it.\n`,
           );
         }
-        // A previous rename may have succeeded before reload failed.
-        await unit.reload();
+
+        if (await pathExists(reloadPending)) {
+          await unit.reload();
+          await NodeFSP.rm(reloadPending, { force: true }).catch(() => undefined);
+        }
       } finally {
         release();
       }
     } catch (error) {
-      process.stderr.write(
-        `[service-launcher] Could not point ${unit.path} at t3@${version}: ${error instanceof Error ? error.message : String(error)}\n`,
+      this.#log(
+        `[service-launcher] Could not point ${unit?.path ?? "runtime/current"} at t3@${version}: ${error instanceof Error ? error.message : String(error)}\n`,
       );
     }
   }
@@ -1905,7 +2015,7 @@ export class Launcher {
           update: terminalUpdate({ pending, status: "failed", reason: "state-dir-owned" }),
         };
         await this.#selectState(next);
-        await this.#repointServiceUnit(next.activeVersion);
+        await this.#reconcileServiceUnit(this.#preferredLauncherVersion(next.activeVersion));
       }
     }
     this.#releaseServing();
@@ -1972,7 +2082,7 @@ export class Launcher {
     try {
       await this.#startChild(next.activeVersion, "active", outcome);
     } finally {
-      await this.#repointServiceUnit(next.activeVersion);
+      await this.#reconcileServiceUnit(this.#preferredLauncherVersion(next.activeVersion));
     }
   }
 }

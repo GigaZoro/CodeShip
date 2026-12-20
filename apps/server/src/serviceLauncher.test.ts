@@ -15,13 +15,23 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as TestClock from "effect/testing/TestClock";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
 import {
+  bootServiceProgramOf,
   renderBootServicePlist,
   renderBootServiceTask,
   renderBootServiceUnit,
 } from "./cloud/bootService.ts";
+import { prunePinnedRuntimes } from "./cloud/pinnedRuntime.ts";
+import {
+  pointServiceCurrentRuntime,
+  readServiceCurrentVersion,
+  serviceCurrentEntryPath,
+} from "./cloud/serviceCurrentRuntime.ts";
+import * as ProcessRunner from "./processRunner.ts";
 import {
   databaseBackupBlocker,
   Launcher,
@@ -30,6 +40,7 @@ import {
   type BackupSpaceProbe,
   readServiceState,
   registerServiceTask,
+  runningLauncherVersion,
   serviceLauncherIsRunning,
   serviceLauncherIsServing,
   serviceLauncherLockPath,
@@ -156,6 +167,13 @@ it("rejects contradictory service state", () => {
 
 const unitPlan = (root: string, version: string) => ({
   program: [`${root}/runtime/versions/${version}/t3`, "__service-launcher"],
+  baseDir: root,
+  logPath: `${root}/logs/boot-service.log`,
+  unitPath: `${root}/unit/t3code.service`,
+});
+
+const stableUnitPlan = (root: string) => ({
+  program: [`${root}/runtime/current/t3`, "__service-launcher"],
   baseDir: root,
   logPath: `${root}/logs/boot-service.log`,
   unitPath: `${root}/unit/t3code.service`,
@@ -556,7 +574,11 @@ setInterval(() => {}, 1_000);
         expect(runLauncher(root)).rejects.toThrow("Active child exited unexpectedly (0)."),
       );
 
-      assert.equal(yield* fs.readFileString(unitPath), render("1.1.0"));
+      assert.equal(
+        yield* fs.readFileString(unitPath),
+        renderBootServicePlist(stableUnitPlan(root), { homeDir: home, environmentPath: "" }),
+      );
+      assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.1.0");
     }),
   );
 
@@ -572,6 +594,7 @@ setInterval(() => {}, 1_000);
         const unitPath = path.join(managerUnitDir, "t3code.service");
         const render = (version: string) =>
           renderBootServiceUnit({ ...unitPlan(root, version), unitPath });
+        const renderStable = () => renderBootServiceUnit({ ...stableUnitPlan(root), unitPath });
         yield* fs.makeDirectory(managerUnitDir, { recursive: true });
         yield* fs.writeFileString(unitPath, render("1.0.0"));
         // Fake manager: busctl reports the unit search path, systemctl reloads.
@@ -619,7 +642,8 @@ setInterval(() => {}, 1_000);
           expect(runLauncher(root)).rejects.toThrow("Active child exited unexpectedly (0)."),
         );
 
-        assert.equal(yield* fs.readFileString(unitPath), render("1.1.0"));
+        assert.equal(yield* fs.readFileString(unitPath), renderStable());
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.1.0");
         assert.equal(yield* fs.readFileString(path.join(root, "reloads")), "reload\n");
       }),
   );
@@ -902,6 +926,7 @@ process.exit(0);
         path.join(root, "runtime", "versions", version, "delegate-ran");
       return {
         fs,
+        root,
         ranPath,
         served: served.promise,
         relaunch,
@@ -961,10 +986,11 @@ process.exit(0);
     "keeps the old launcher running the service when the new launcher fails its probe",
     () =>
       Effect.gen(function* () {
-        const { launcher, served, running } = yield* launcherHandOff({
+        const { root, launcher, served, running } = yield* launcherHandOff({
           "1.1.0": "process.exit(1);",
         });
         assert.equal(yield* Effect.promise(() => served), "1.1.0");
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.0.0");
         yield* Effect.promise(() => launcher.stop("SIGTERM"));
         yield* Effect.promise(() => running);
       }),
@@ -974,7 +1000,7 @@ process.exit(0);
     "restarts the service when the new launcher fails, then keeps the old launcher for that release",
     () =>
       Effect.gen(function* () {
-        const { fs, ranPath, served, relaunch, running } = yield* launcherHandOff({
+        const { fs, root, ranPath, served, relaunch, running } = yield* launcherHandOff({
           "1.1.0": probeThenRun(`${recordRun} process.exit(1);`),
         });
         // Serving here would mean the launcher resumed beside processes the failed one may have left.
@@ -983,11 +1009,14 @@ process.exit(0);
           Promise.race([running, served.then((version) => `served:${version}`)]),
         );
         assert.equal(firstRun, "stopped");
+        // The parent points runtime/current back at itself so the manager restart does not boot 1.1.0.
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.0.0");
         yield* fs.remove(ranPath("1.1.0"));
 
         const restarted = yield* Effect.promise(relaunch);
         assert.equal(yield* Effect.promise(() => served), "1.1.0");
         assert.isFalse(yield* fs.exists(ranPath("1.1.0")));
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.0.0");
         yield* Effect.promise(() => restarted.launcher.stop("SIGTERM"));
         yield* Effect.promise(() => restarted.running);
       }),
@@ -1042,6 +1071,14 @@ process.exit(0);
           path.join(root, "runtime", "versions", "1.1.0"),
           "setInterval(() => {}, 1_000);\n",
         );
+        if (unitVersion === "1.2.0") {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", "1.2.0"),
+            "setInterval(() => {}, 1_000);\n",
+          );
+        }
         yield* Effect.promise(() =>
           writeServiceState(statePath, {
             protocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -1056,7 +1093,7 @@ process.exit(0);
         );
         const unit = yield* fakeServiceUnit(fs, path, root, unitVersion);
         const expected = renderBootServiceUnit(
-          unitPlan(root, unitVersion === "1.0.0" ? "1.1.0" : unitVersion),
+          unitVersion === "1.0.0" ? stableUnitPlan(root) : unitPlan(root, unitVersion),
         );
         const createLauncher = Effect.gen(function* () {
           return new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)), {
@@ -1164,9 +1201,233 @@ process.exit(0);
 
       assert.equal(
         yield* fs.readFileString(unit.path),
-        renderBootServiceUnit(unitPlan(alias, "1.1.0")),
+        renderBootServiceUnit(stableUnitPlan(alias)),
       );
+      assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.1.0");
     }),
+  );
+
+  fakeRuntimeIt(
+    "migrates a legacy versioned unit on startup without an update record and warns on custom ExecStart",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-startup-migrate-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.1.0"),
+          "setInterval(() => {}, 1_000);\n",
+        );
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.1.0",
+          }),
+        );
+        const unit = yield* fakeServiceUnit(fs, path, root, "1.0.0");
+        const runOnce = () =>
+          Effect.gen(function* () {
+            const launcher = new Launcher(
+              root,
+              yield* Effect.promise(() => readServiceState(statePath)),
+              { serviceUnit: unit },
+            );
+            const running = launcher.run();
+            yield* Effect.promise(() => launcher.stop("SIGTERM"));
+            yield* Effect.promise(() => running);
+          });
+
+        yield* runOnce();
+        const stableExpected = renderBootServiceUnit(stableUnitPlan(root));
+        assert.equal(yield* fs.readFileString(unit.path), stableExpected);
+        assert.equal(unit.loadedContents, stableExpected);
+        assert.equal(unit.reloads, 1);
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.1.0");
+
+        // Subsequent startups with a stable unit need no rewrite or reload.
+        yield* runOnce();
+        assert.equal(unit.reloads, 1);
+
+        // A legacy unit naming a missing/pruned newer version is also healed to the stable launcher.
+        yield* fs.writeFileString(unit.path, renderBootServiceUnit(unitPlan(root, "1.2.0")));
+        yield* runOnce();
+        assert.equal(yield* fs.readFileString(unit.path), stableExpected);
+        assert.equal(unit.reloads, 2);
+
+        // A manual custom ExecStart is reported rather than clobbered.
+        const customUnit = renderBootServiceUnit({
+          ...stableUnitPlan(root),
+          program: ["/custom/bin/t3", "__service-launcher"],
+        });
+        yield* fs.writeFileString(unit.path, customUnit);
+        const warnings: string[] = [];
+        const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+          warnings.push(String(chunk));
+          return true;
+        });
+        try {
+          yield* runOnce();
+        } finally {
+          spy.mockRestore();
+        }
+        assert.equal(yield* fs.readFileString(unit.path), customUnit);
+        assert.isTrue(
+          warnings.some(
+            (line) => line.includes("/custom/bin/t3") && line.includes("t3 service install"),
+          ),
+        );
+      }),
+  );
+
+  fakeRuntimeEach([
+    {
+      name: "systemd",
+      render: renderBootServiceUnit,
+      windows: false,
+    },
+    {
+      name: "launchd",
+      render: (plan: Parameters<typeof renderBootServicePlist>[0]) =>
+        renderBootServicePlist(plan, { homeDir: "/Users/test", environmentPath: "/usr/bin" }),
+      windows: false,
+    },
+    {
+      name: "Task Scheduler",
+      render: (plan: Parameters<typeof renderBootServiceTask>[0]) =>
+        renderBootServiceTask(
+          { ...plan, program: [`${plan.program[0]}.exe`, "__service-launcher"] },
+          { userId: "PC\\theo", homeDir: "C:\\Users\\theo", conhostPath: "conhost.exe" },
+        ),
+      windows: true,
+    },
+  ])(
+    "installs $name at version A, updates in-app to B, prunes A, and restarts cleanly from the stable unit path",
+    ({ render, windows }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-e2e-stable-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const startedVersionPath = path.join(root, "started-after-prune");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        yield* fs.writeFileString(databasePath, "before trial");
+
+        const childSource = (version: string) => `
+import { writeFileSync } from "node:fs";
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT ?? "{}");
+if (process.argv[2] === "__service-launcher") {
+  writeFileSync(${JSON.stringify(startedVersionPath)}, ${JSON.stringify(version)});
+  process.exit(0);
+}
+if (context.update?.status === "pending") {
+  process.on("message", (message) => {
+    if (message.type === "committed") process.exit(0);
+  });
+  process.send({ type: "prepared", updateId: context.update.id });
+} else if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          const versionDir = path.join(root, "runtime", "versions", version);
+          yield* writeFakeRuntime(fs, path, versionDir, childSource(version));
+          yield* fs.utimes(path.join(versionDir, ".install-complete"), 0, 0);
+        }
+
+        // Install at version A (1.0.0): unit uses the version-independent runtime/current path.
+        yield* Effect.promise(() => pointServiceCurrentRuntime(root, "1.0.0"));
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          }),
+        );
+        const plan = stableUnitPlan(root);
+        yield* fs.makeDirectory(path.dirname(plan.unitPath), { recursive: true });
+        const initialUnit = render(plan);
+        yield* fs.writeFileString(plan.unitPath, initialUnit);
+        const unit = {
+          path: plan.unitPath,
+          reloads: 0,
+          reload: async () => {
+            unit.reloads += 1;
+          },
+        };
+
+        assert.notInclude(initialUnit, "runtime/versions/");
+        const stableEntry = serviceCurrentEntryPath(root, "linux", path);
+        assert.equal(runningLauncherVersion(root, stableEntry), "1.0.0");
+
+        // In-app update A (1.0.0) -> B (1.1.0).
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          { serviceUnit: unit },
+        );
+        yield* Effect.promise(() =>
+          launcher.run().then(
+            () => Promise.reject(new Error("launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+
+        const unitAfterUpdate = yield* fs.readFileString(unit.path);
+        assert.equal(unitAfterUpdate, initialUnit);
+        assert.notInclude(unitAfterUpdate, "runtime/versions/");
+        assert.equal(unit.reloads, 0);
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.1.0");
+        assert.equal(runningLauncherVersion(root, stableEntry), "1.1.0");
+
+        // Prune A (1.0.0) with the service unit's program passed as a reference.
+        yield* TestClock.setTime(24 * 60 * 60 * 1_000);
+        const program = bootServiceProgramOf(unitAfterUpdate);
+        assert.isDefined(program);
+        const removed = yield* prunePinnedRuntimes({
+          baseDir: root,
+          keep: ["1.1.0"],
+          references: program === undefined ? [] : [program],
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            ProcessRunner.ProcessRunner.of({
+              run: () =>
+                Effect.succeed({
+                  stdout: "p1\nftxt\nn/bin/sh\n",
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+            }),
+          ),
+        );
+        assert.deepEqual(removed, ["1.0.0"]);
+        assert.isFalse(yield* fs.exists(path.join(root, "runtime", "versions", "1.0.0")));
+
+        // Starting the service through the unit's program still works after A is pruned.
+        const executable = windows ? stableEntry : program!;
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              NodeChildProcess.execFile(executable, ["__service-launcher"], (error) =>
+                error === null ? resolve() : reject(error),
+              );
+            }),
+        );
+        assert.equal(yield* fs.readFileString(startedVersionPath), "1.1.0");
+      }),
   );
 
   fakeRuntimeIt(
@@ -1581,9 +1842,10 @@ setInterval(() => {}, 1_000);
       yield* fs.writeFileString(databasePath, "before trial");
       const unit = yield* fakeServiceUnit(fs, path, root, "1.0.0", render);
       if (missingUnit) yield* fs.remove(unit.path);
+      const currentLink = path.join(root, "runtime", "current");
       const childSource = `
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
 assert.equal(context.protocol, ${SERVICE_LAUNCHER_PROTOCOL});
 if (context.update?.status === "pending") {
@@ -1593,7 +1855,7 @@ if (context.update?.status === "pending") {
   ${
     missingUnit
       ? `assert.equal(existsSync(${JSON.stringify(unit.path)}), false);`
-      : `assert.equal(readFileSync(${JSON.stringify(unit.path)}, "utf8"), ${JSON.stringify(unit.loadedContents)});`
+      : `assert.equal(readlinkSync(${JSON.stringify(currentLink)}), "versions/1.0.0");`
   }
   process.on("message", (message) => {
     if (message.type === "committed") {
@@ -1692,10 +1954,11 @@ if (context.update?.status === "pending") {
     ({ render, legacyInstall }) =>
       Effect.gen(function* () {
         const { fs, root, unit } = yield* commitUpdate(render, false, legacyInstall);
-        const expected = render(unitPlan(root, "1.1.0"));
+        const expected = render(stableUnitPlan(root));
         assert.equal(yield* fs.readFileString(unit.path), expected);
         assert.equal(unit.loadedContents, expected);
         assert.equal(unit.reloads, 1);
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.1.0");
       }),
   );
 
@@ -1706,12 +1969,13 @@ if (context.update?.status === "pending") {
         const { fs, root, unit, recover } = yield* commitUpdate(renderBootServiceUnit, true);
         assert.equal(unit.reloads, 0);
         const original = renderBootServiceUnit(unitPlan(root, "1.0.0"));
-        const expected = renderBootServiceUnit(unitPlan(root, "1.1.0"));
+        const expected = renderBootServiceUnit(stableUnitPlan(root));
         assert.equal(unit.loadedContents, original);
         yield* fs.writeFileString(unit.path, original);
         unit.failReload = true;
         yield* recover();
         assert.equal(yield* fs.readFileString(unit.path), expected);
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.1.0");
         assert.equal(unit.reloads, 1);
         assert.equal(unit.loadedContents, original);
 
@@ -1719,6 +1983,10 @@ if (context.update?.status === "pending") {
         yield* recover();
         assert.equal(yield* fs.readFileString(unit.path), expected);
         assert.equal(unit.loadedContents, expected);
+        assert.equal(unit.reloads, 2);
+
+        // Once the reload succeeded, another restart needs no reload.
+        yield* recover();
         assert.equal(unit.reloads, 2);
       }),
   );
@@ -1913,8 +2181,9 @@ if (context.update?.status === "pending") {
       assert.equal(state.update?.status, "rolled-back");
       assert.equal(
         yield* fs.readFileString(unit.path),
-        renderBootServiceUnit(unitPlan(root, "1.0.0")),
+        renderBootServiceUnit(stableUnitPlan(root)),
       );
+      assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.0.0");
       assert.equal(unit.reloads, 1);
       assert.equal(
         state.update?.status === "rolled-back" ? state.update.reason : undefined,

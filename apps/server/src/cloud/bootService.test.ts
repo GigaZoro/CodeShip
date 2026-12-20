@@ -27,6 +27,12 @@ import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { DELEGATE_EXTRA_GRACE_MS, SERVER_DRAIN_GRACE_MS } from "../serviceLauncher.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
+import {
+  pointServiceCurrentRuntime,
+  readServiceCurrentVersion,
+  serviceCurrentDir,
+  serviceCurrentEntryPath,
+} from "./serviceCurrentRuntime.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 import {
   decodeServiceUnit,
@@ -833,8 +839,12 @@ it.layer(posixServiceFixtures)("boot service install", (it) => {
           : setting === "manager-only"
             ? path.join(configRoot, "config root")
             : undefined;
-      const { service, makeService, home, statePath, timeouts, runtime, control } =
-        yield* makeHarness("linux", undefined, xdgConfigHome, managerXdgConfigHome);
+      const { service, makeService, home, statePath, timeouts, control } = yield* makeHarness(
+        "linux",
+        undefined,
+        xdgConfigHome,
+        managerXdgConfigHome,
+      );
       const unitPath = path.join(
         setting === "relocated" || setting === "manager-only" || setting === "manager-unavailable"
           ? path.join(configRoot, "config root")
@@ -856,9 +866,12 @@ it.layer(posixServiceFixtures)("boot service install", (it) => {
         protocol: SERVICE_LAUNCHER_PROTOCOL,
         activeVersion: "1.2.3",
       });
-      expect(plan.program).toEqual([runtime.entryPath, "__service-launcher"]);
+      const stableEntryPath = serviceCurrentEntryPath(plan.baseDir, "linux", path);
+      expect(plan.program).toEqual([stableEntryPath, "__service-launcher"]);
       const unit = yield* fs.readFileString(plan.unitPath);
-      expect(BootService.bootServiceProgramOf(unit)).toBe(runtime.entryPath);
+      expect(BootService.bootServiceProgramOf(unit)).toBe(stableEntryPath);
+      expect(unit).not.toContain("runtime/versions/");
+      expect(yield* Effect.promise(() => readServiceCurrentVersion(plan.baseDir))).toBe("1.2.3");
       expect(unit).toContain("OOMPolicy=continue");
       expect(unit).toContain("CPUWeight=1000");
       expect(unit).toContain("IOWeight=1000");
@@ -1040,9 +1053,11 @@ it.layer(posixServiceFixtures)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.4",
         });
+        const stableEntryPath = serviceCurrentEntryPath(baseDir, platform, path);
         expect(BootService.bootServiceProgramOf(yield* fs.readFileString(plan.unitPath))).toBe(
-          pinnedRuntimePaths(path, baseDir, "1.2.4", platform).entryPath,
+          stableEntryPath,
         );
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.4");
         expect(
           commands.filter(
             (command) =>
@@ -1064,7 +1079,10 @@ it.layer(posixServiceFixtures)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.5",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.5/t3");
+        const latestUnit = yield* fs.readFileString(plan.unitPath);
+        expect(BootService.bootServiceProgramOf(latestUnit)).toBe(stableEntryPath);
+        expect(latestUnit).not.toContain("runtime/versions/");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.5");
         expect((yield* latest.status).current).toBe(true);
         expect(
           yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
@@ -1083,7 +1101,7 @@ it.layer(posixServiceFixtures)("boot service install", (it) => {
         const unit = yield* fs.readFileString(plan.unitPath);
         yield* fs.writeFileString(
           plan.unitPath,
-          unit.replace("versions/1.2.3/t3", "versions/1.2.2/t3"),
+          unit.replace("runtime/current/t3", "runtime/versions/1.2.2/t3"),
         );
         yield* fs.writeFileString(
           statePath,
@@ -1211,7 +1229,10 @@ process.disconnect();
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.4",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/t3");
+        expect(BootService.bootServiceProgramOf(yield* fs.readFileString(plan.unitPath))).toBe(
+          serviceCurrentEntryPath(plan.baseDir, "linux", path),
+        );
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(plan.baseDir))).toBe("1.2.4");
         expect(
           yield* fs.readFileString(
             path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE),
@@ -1590,10 +1611,11 @@ process.disconnect();
 
   it.effect("installs, reports current state, and uninstalls on macOS", () =>
     Effect.gen(function* () {
-      const { service, fs, statePath, commands, timeouts, runtime, markersAtStop, control } =
+      const { service, fs, statePath, commands, timeouts, markersAtStop, control } =
         yield* makeHarness("darwin");
       const path = yield* Path.Path;
       const plan = yield* service.install();
+      const stableEntryPath = serviceCurrentEntryPath(plan.baseDir, "darwin", path);
 
       expect(
         plan.unitPath.endsWith(
@@ -1607,9 +1629,12 @@ process.disconnect();
         protocol: SERVICE_LAUNCHER_PROTOCOL,
         activeVersion: "1.2.3",
       });
-      expect(yield* fs.readFileString(plan.unitPath)).toContain(
-        `    <string>${runtime.entryPath}</string>\n    <string>__service-launcher</string>`,
+      const plist = yield* fs.readFileString(plan.unitPath);
+      expect(plist).toContain(
+        `    <string>${stableEntryPath}</string>\n    <string>__service-launcher</string>`,
       );
+      expect(plist).not.toContain("runtime/versions/");
+      expect(yield* Effect.promise(() => readServiceCurrentVersion(plan.baseDir))).toBe("1.2.3");
       expect(yield* service.status).toMatchObject({
         current: true,
         installedVersion: "1.2.3",
@@ -1636,20 +1661,49 @@ process.disconnect();
       );
     }),
   );
+
+  it.effect.each(["linux", "darwin"] as const)(
+    "reports not current when runtime/current drifts or is missing on %s, and repairs it",
+    (platform) =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, makeService } = yield* makeHarness(platform);
+        const path = yield* Path.Path;
+        yield* makeService(undefined, "1.2.2");
+        yield* service.install();
+        expect((yield* service.status).current).toBe(true);
+
+        yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.2.2"));
+        expect((yield* service.status).current).toBe(false);
+
+        yield* service.install();
+        expect((yield* service.status).current).toBe(true);
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+
+        yield* fs.remove(serviceCurrentDir(baseDir, path));
+        expect((yield* service.status).current).toBe(false);
+
+        yield* service.install();
+        expect((yield* service.status).current).toBe(true);
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+      }),
+  );
 });
 
 it.layer(NodeServices.layer)("Task Scheduler boot service", (it) => {
   it.effect("installs, reports a stopped launcher, and uninstalls on Windows", () =>
     Effect.gen(function* () {
-      const { service, fs, statePath, commands, control, runtime } = yield* makeHarness("win32");
+      const { service, fs, statePath, commands, control } = yield* makeHarness("win32");
       const path = yield* Path.Path;
       const plan = yield* service.install();
       const task = decodeServiceUnit(yield* fs.readFile(plan.unitPath));
+      const stableEntryPath = serviceCurrentEntryPath(plan.baseDir, "win32", path);
 
       expect(plan.unitPath).toBe(
         path.join(path.dirname(plan.baseDir), "AppData", "Local", "t3code", "t3code-task.xml"),
       );
-      expect(BootService.bootServiceProgramOf(task)).toBe(runtime.entryPath);
+      expect(BootService.bootServiceProgramOf(task)).toBe(stableEntryPath);
+      expect(task).not.toContain("versions");
+      expect(yield* Effect.promise(() => readServiceCurrentVersion(plan.baseDir))).toBe("1.2.3");
       expect(BootService.bootServiceBaseDirOf(task)).toBe(plan.baseDir);
       expect(task).toContain("<UserId>PC\\theo</UserId>");
       expect(task).toContain("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>");
@@ -1704,10 +1758,9 @@ it.layer(NodeServices.layer)("Task Scheduler boot service", (it) => {
       // Task Scheduler runs its own copy of the task, so a deferred restart registers the new one.
       const newer = yield* makeService(undefined, "1.2.4");
       yield* newer.install({ start: false });
-      const newerRuntime = pinnedRuntimePaths(yield* Path.Path, plan.baseDir, "1.2.4", "win32");
-      expect(BootService.bootServiceProgramOf(control.task?.xml ?? "")).toBe(
-        newerRuntime.entryPath,
-      );
+      const stableEntryPath = serviceCurrentEntryPath(plan.baseDir, "win32", yield* Path.Path);
+      expect(BootService.bootServiceProgramOf(control.task?.xml ?? "")).toBe(stableEntryPath);
+      expect(yield* Effect.promise(() => readServiceCurrentVersion(plan.baseDir))).toBe("1.2.4");
       expect(control.task?.enabled).toBe(true);
 
       // An interrupted stop disables the task and leaves its launcher running.
@@ -1715,7 +1768,8 @@ it.layer(NodeServices.layer)("Task Scheduler boot service", (it) => {
       control.task = { xml: control.task?.xml ?? "", enabled: false };
       yield* newer.install({ start: false });
       expect(control.task).toMatchObject({ enabled: false });
-      expect(BootService.bootServiceProgramOf(control.task.xml)).toBe(newerRuntime.entryPath);
+      expect(BootService.bootServiceProgramOf(control.task.xml)).toBe(stableEntryPath);
+      expect(yield* Effect.promise(() => readServiceCurrentVersion(plan.baseDir))).toBe("1.2.4");
       expect((yield* service.status).problems).toEqual(["service-disabled", "restart-pending"]);
 
       commands.length = 0;
@@ -1822,7 +1876,7 @@ it.layer(posixServiceFixtures)("launchd boot service environment", (it) => {
       const { makeService, fs, baseDir, runtime } = yield* makeHarness("darwin");
       const path = yield* Path.Path;
       const previous = runtime.versionDir;
-      const installed = pinnedRuntimePaths(path, baseDir, "1.2.4", "darwin").versionDir;
+      const stableDir = serviceCurrentDir(baseDir, path);
       // The 1.2.3 CLI, or the 1.2.3 service's own PATH, installs 1.2.4.
       const updated = yield* makeService(
         `/usr/bin:${previous}:/bin`,
@@ -1833,9 +1887,12 @@ it.layer(posixServiceFixtures)("launchd boot service environment", (it) => {
       );
       const plan = yield* updated.install();
 
-      expect(yield* fs.readFileString(plan.unitPath)).toContain(
-        `    <key>PATH</key>\n    <string>/usr/bin:${installed}:/bin:/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin</string>`,
+      const plist = yield* fs.readFileString(plan.unitPath);
+      expect(plist).toContain(
+        `    <key>PATH</key>\n    <string>/usr/bin:${stableDir}:/bin:/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin</string>`,
       );
+      expect(plist).not.toContain("runtime/versions/");
+      expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.4");
     }),
   );
 

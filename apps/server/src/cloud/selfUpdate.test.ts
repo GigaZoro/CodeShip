@@ -29,6 +29,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerActivation from "../serverActivation.ts";
 import { posixLauncherScript, readPosixLauncherTarget } from "./pinnedRuntime.ts";
+import { pointServiceCurrentRuntime, serviceCurrentEntryPath } from "./serviceCurrentRuntime.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
@@ -929,6 +930,11 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     readonly managed?: boolean;
     readonly symlinkedHome?: boolean;
     readonly servicePlistStarts?: string;
+    readonly servicePlistProgram?: (ctx: {
+      readonly baseDir: string;
+      readonly realHome: string;
+      readonly tempDir: string;
+    }) => Effect.Effect<string>;
     readonly servicePlistThroughLink?: boolean;
   }) {
     const fs = yield* FileSystem.FileSystem;
@@ -944,14 +950,17 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     ]);
     if (input.symlinkedHome) yield* linkDirectory(realHome, baseDir);
     const userHome = path.join(tempDir, "user");
-    if (input.servicePlistStarts !== undefined) {
+    if (input.servicePlistStarts !== undefined || input.servicePlistProgram !== undefined) {
       const agentsDir = path.join(userHome, "Library", "LaunchAgents");
       yield* fs.makeDirectory(agentsDir, { recursive: true });
       const programHome = input.servicePlistThroughLink
         ? path.join(tempDir, "alias-home")
         : baseDir;
       if (input.servicePlistThroughLink) yield* linkDirectory(realHome, programHome);
-      const program = path.join(programHome, "runtime", "versions", input.servicePlistStarts, "t3");
+      const program =
+        input.servicePlistProgram !== undefined
+          ? yield* input.servicePlistProgram({ baseDir, realHome, tempDir })
+          : path.join(programHome, "runtime", "versions", input.servicePlistStarts!, "t3");
       yield* fs.writeFileString(
         path.join(agentsDir, "com.t3tools.t3code.service.plist"),
         `<plist><dict>\n<key>ProgramArguments</key>\n<array>\n<string>${program}</string>\n<string>__service-launcher</string>\n</array>\n</dict></plist>\n`,
@@ -1012,6 +1021,48 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
       expect(removed).toEqual([]);
       expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
     }),
+  );
+
+  it.effect(
+    "keeps the runtime a stopped service's launch agent reaches through runtime/current",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const { removed, remaining } = yield* pruneOnStart({
+          executable: "own runtime",
+          servicePlistProgram: ({ baseDir }) =>
+            Effect.promise(() => pointServiceCurrentRuntime(baseDir, staleVersion)).pipe(
+              Effect.as(serviceCurrentEntryPath(baseDir, "darwin", path)),
+            ),
+        });
+        expect(removed).toEqual([]);
+        expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "keeps the runtime a stopped service's launch agent reaches through a POSIX launcher script",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { removed, remaining } = yield* pruneOnStart({
+          executable: "own runtime",
+          servicePlistProgram: ({ realHome, tempDir }) =>
+            Effect.gen(function* () {
+              const launcher = path.join(tempDir, "bin", "t3");
+              yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
+              yield* fs.writeFileString(
+                launcher,
+                posixLauncherScript(path.join(realHome, "runtime", "versions", staleVersion, "t3")),
+                { mode: 0o755 },
+              );
+              return launcher;
+            }).pipe(Effect.orDie),
+        });
+        expect(removed).toEqual([]);
+        expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
+      }),
   );
 
   it.effect("leaves runtimes alone for an unmanaged server started elsewhere", () =>

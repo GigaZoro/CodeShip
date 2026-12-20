@@ -18,6 +18,12 @@ import * as Schema from "effect/Schema";
 import { CLI_RELEASE_BASE_URL_ENV, matchesCliVersion } from "@t3tools/shared/cliRelease";
 
 import * as ProcessRunner from "../processRunner.ts";
+import {
+  pointServiceCurrentRuntime,
+  readServiceCurrentVersion,
+  serviceCurrentDir,
+  serviceCurrentEntryPath,
+} from "./serviceCurrentRuntime.ts";
 import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 import {
@@ -40,6 +46,7 @@ import {
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
   SERVICE_UNIT_ENV,
+  SERVICE_UNIT_RELOAD_PENDING_FILE,
   compareExactServiceVersions,
   decodeServiceUnit,
   disabledServiceTask,
@@ -871,6 +878,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const host = input.host ?? { execPath: hostExecPath };
   const runtimePaths = pinnedRuntimePaths(path, input.baseDir, input.cliVersion, platform);
   const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
+  const currentDir = serviceCurrentDir(input.baseDir, path);
+  const currentEntryPath = serviceCurrentEntryPath(input.baseDir, platform, path);
   const xmlSafeInstallerDirectories = installerPath.split(":").filter(
     (directory) =>
       directory.length > 0 &&
@@ -880,7 +889,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       }),
   );
   // During an update, the running CLI and a PATH inherited from the service name the runtime
-  // being replaced. The service and its agent shells should find the runtime it starts.
+  // being replaced. Point the launch agent PATH at the stable current link so updates stay current.
   const environmentPath = Array.from(
     new Set(
       [
@@ -893,7 +902,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         "/usr/sbin",
         "/sbin",
       ].map((directory) =>
-        launcherOwnsVersionsDir(path, versionsDir, directory) ? runtimePaths.versionDir : directory,
+        launcherOwnsVersionsDir(path, versionsDir, directory) ? currentDir : directory,
       ),
     ),
   ).join(":");
@@ -1027,7 +1036,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     });
     const unitPath = manager?.unitPath ?? "";
     const plan: BootServicePlan = {
-      program: [runtimePaths.entryPath, "__service-launcher"],
+      program: [currentEntryPath, "__service-launcher"],
       baseDir: input.baseDir,
       logPath,
       unitPath,
@@ -1038,6 +1047,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   let { manager: detectedManager, unitPath, plan } = resolveTarget(systemdUnitDir);
   const statePath = path.join(input.baseDir, "runtime", SERVICE_STATE_FILE);
   const restartPendingPath = path.join(input.baseDir, "runtime", SERVICE_RESTART_PENDING_FILE);
+  const unitReloadPendingPath = path.join(
+    input.baseDir,
+    "runtime",
+    SERVICE_UNIT_RELOAD_PENDING_FILE,
+  );
   const canonicalPath = (dir: string) =>
     fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
   const isThisHome = (dir: string) =>
@@ -1462,7 +1476,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
           // Files can match the new version even when activation fails; keep that install retryable.
           yield* fs.writeFileString(restartPendingPath, `${input.cliVersion}\n`, { mode: 0o600 });
-          const plan = planForUnit(currentlyInstalled ? yield* readUnit() : "");
+          const previousUnit = currentlyInstalled ? yield* readUnit() : "";
+          const plan = planForUnit(previousUnit);
           yield* writeDurably(
             statePath,
             // @effect-diagnostics-next-line globalJsonInEffect:off - fixed launcher-owned document.
@@ -1484,12 +1499,22 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               return yield* new BootServiceUpdatePendingError();
             }
           }
+          yield* Effect.tryPromise({
+            try: () => pointServiceCurrentRuntime(input.baseDir, input.cliVersion),
+            catch: (cause) => new BootServiceInstallError({ cause }),
+          });
           const unit = manager.render(plan);
+          if (!start && manager.kind === "systemd" && previousUnit !== unit) {
+            yield* fs.writeFileString(unitReloadPendingPath, "", { mode: 0o600 });
+          }
           yield* writeDurably(
             unitPath,
             manager.kind === "schtasks" ? encodeServiceTask(unit) : unit,
           );
-          if (!start && manager.kind === "schtasks") yield* refreshWindowsTask(unit);
+          if (!start && manager.kind === "schtasks") {
+            yield* refreshWindowsTask(unit);
+            yield* fs.remove(unitReloadPendingPath, { force: true }).pipe(Effect.ignore);
+          }
           return plan;
         }),
       ),
@@ -1498,8 +1523,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         Effect.gen(function* () {
           if (handoff !== undefined) {
             yield* handOffRestart(handoff);
+            yield* fs.remove(unitReloadPendingPath, { force: true }).pipe(Effect.ignore);
           } else if (start) {
             yield* runSteps(manager.activate);
+            yield* fs.remove(unitReloadPendingPath, { force: true }).pipe(Effect.ignore);
             yield* withSelectionLock(
               statePath,
               Effect.gen(function* () {
@@ -1544,6 +1571,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       Effect.tapError(() => runSteps(manager.restart).pipe(Effect.ignore)),
     );
     yield* fs.remove(restartPendingPath, { force: true });
+    yield* fs.remove(unitReloadPendingPath, { force: true }).pipe(Effect.ignore);
     return "restarted" as const;
   }).pipe(
     Effect.mapError((cause) =>
@@ -1633,11 +1661,23 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (!(yield* fs.exists(unitPath))) {
       return { supported: true, installed: false, current: false, unitPath, logPath };
     }
-    const [unit, runtimeEntryExists, runtimeSentinel, stateText] = yield* Effect.all([
+    const [
+      unit,
+      runtimeEntryExists,
+      runtimeSentinel,
+      stateText,
+      currentEntryExists,
+      currentVersion,
+    ] = yield* Effect.all([
       readUnit(),
       fs.exists(runtimePaths.entryPath),
       readRuntimeSentinel(runtimePaths.sentinelPath),
       fs.readFileString(statePath).pipe(Effect.option),
+      fs.exists(currentEntryPath),
+      Effect.tryPromise({
+        try: () => readServiceCurrentVersion(input.baseDir),
+        catch: (cause) => new BootServiceInstallError({ cause }),
+      }).pipe(Effect.orElseSucceed(() => undefined)),
     ]);
     const state = Option.isSome(stateText) ? parseServiceState(stateText.value) : undefined;
     const installedVersion = Option.isSome(stateText)
@@ -1673,6 +1713,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         !(manager.kind === "systemd" && systemdUnsafeValue(planForUnit(unit))) &&
         normalizeUnit(thisHomeUnit) === normalizeUnit(manager.render(planForUnit(unit))) &&
         runtimeEntryExists &&
+        currentEntryExists &&
+        currentVersion === input.cliVersion &&
         Option.isSome(runtimeSentinel) &&
         runtimeSentinel.value.trim() === input.cliVersion &&
         state?.activeVersion === input.cliVersion &&

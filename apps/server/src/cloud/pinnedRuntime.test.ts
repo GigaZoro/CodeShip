@@ -36,6 +36,7 @@ import {
   prunePinnedRuntimes,
   resolveLauncherPath,
 } from "./pinnedRuntime.ts";
+import { pointServiceCurrentRuntime, serviceCurrentDir } from "./serviceCurrentRuntime.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 
 const version = "1.2.3";
@@ -1404,6 +1405,85 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       yield* fs.writeFileString(path.join(baseDir, "runtime", "launchers"), `${shim}\n`);
 
       const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["2.0.0"] }).pipe(
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          lsofRunner("C:\\Windows\\explorer.exe\n"),
+        ),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(HostProcess.Environment, {}),
+      );
+      assert.deepEqual(removed, ["1.1.0"]);
+    }),
+  );
+
+  it.effect(
+    "keeps the version runtime/current links to without polling references or service state",
+    () =>
+      Effect.gen(function* () {
+        const { baseDir, versionsDir } = yield* setup(["1.0.0", "1.1.0"]);
+        yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"));
+
+        const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["2.0.0"] }).pipe(
+          Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner("p1\nftxt\nn/bin/sh\n")),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, {}),
+        );
+        assert.deepEqual(removed, ["1.1.0"]);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        assert.isTrue(yield* fs.exists(path.join(versionsDir, "1.0.0", "t3")));
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "keeps a runtime referenced by a POSIX launcher script or symlink without recording runtime/current in launchers",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { baseDir, versionsDir } = yield* setup(["1.0.0", "1.1.0", "1.2.0", "1.3.0"]);
+        yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"));
+        const scriptRef = path.join(baseDir, "custom-script-t3");
+        yield* fs.writeFileString(
+          scriptRef,
+          posixLauncherScript(path.join(versionsDir, "1.1.0", "t3")),
+          { mode: 0o755 },
+        );
+        const linkRef = path.join(baseDir, "custom-link-t3");
+        yield* fs.symlink(path.join(versionsDir, "1.2.0", "t3"), linkRef);
+
+        const removed = yield* prunePinnedRuntimes({
+          baseDir,
+          keep: ["2.0.0"],
+          references: [scriptRef, linkRef],
+        }).pipe(
+          Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner("p1\nftxt\nn/bin/sh\n")),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: `${serviceCurrentDir(baseDir, path)}:/usr/bin:/bin`,
+          }),
+        );
+        assert.deepEqual(removed, ["1.3.0"]);
+        assert.isFalse(yield* fs.exists(path.join(baseDir, "runtime", "launchers")));
+      }),
+  );
+
+  it.effect("keeps a runtime referenced by a Windows .cmd shim passed in references", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { baseDir, versionsDir } = yield* setup(["1.0.0", "1.1.0"]);
+      const shimRef = path.join(baseDir, "service-shim.cmd");
+      yield* fs.writeFileString(
+        shimRef,
+        `@echo off\r\n"${path.join(versionsDir, "1.0.0", "t3.exe")}" %*`,
+      );
+
+      const removed = yield* prunePinnedRuntimes({
+        baseDir,
+        keep: ["2.0.0"],
+        references: [shimRef],
+      }).pipe(
         Effect.provideService(
           ProcessRunner.ProcessRunner,
           lsofRunner("C:\\Windows\\explorer.exe\n"),
