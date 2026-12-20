@@ -17,6 +17,7 @@ import {
   readServiceCurrentVersion,
   readUnitReloadPending,
   reconcileInstalledServiceUnit,
+  recordFailedLauncher,
   recordUnitReloadPending,
   serviceCurrentDir,
   serviceCurrentEntryPath,
@@ -27,6 +28,7 @@ import {
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_STATE_FILE,
   migrateServiceUnitToCurrent,
+  serviceUnitInvocationsOf,
   serviceUnitInvocationTokensOf,
   serviceUnitProgramOf,
 } from "./serviceProtocol.ts";
@@ -257,6 +259,64 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
         expect(yield* Effect.promise(() => readCurrentUpdatePending(baseDir))).toEqual({
           pending: false,
         });
+
+        // Reconciling the identical running copy (distinct inode) must NOT attempt rename or create false deferrals.
+        expect(
+          yield* Effect.promise(() =>
+            pointServiceCurrentRuntime(baseDir, "1.1.0", {
+              windowsFs: true,
+              targetPlatform: "win32",
+              allowLocked: true,
+              windowsRenameRetryMs: 0,
+              fs: {
+                rename: async () => {
+                  throw lockError();
+                },
+              },
+            }),
+          ),
+        ).toEqual({ changed: false, locked: false });
+        expect(yield* Effect.promise(() => readCurrentUpdatePending(baseDir))).toEqual({
+          pending: false,
+        });
+
+        // A same-sized but different-content executable is NOT treated as identical even with matching .version.
+        yield* fs.writeFileString(currentExe, "exe-1.0.0");
+        expect(
+          yield* Effect.promise(() =>
+            pointServiceCurrentRuntime(baseDir, "1.1.0", {
+              windowsFs: true,
+              targetPlatform: "win32",
+              allowLocked: true,
+              windowsRenameRetryMs: 0,
+              fs: {
+                rename: async () => {
+                  throw lockError();
+                },
+              },
+            }),
+          ),
+        ).toEqual({ changed: false, locked: true });
+        expect(yield* Effect.promise(() => readCurrentUpdatePending(baseDir))).toEqual({
+          pending: true,
+          version: "1.1.0",
+        });
+
+        // Restore identical copy of 1.1.0, then verify copy survives removing versions/1.1.0.
+        expect(
+          yield* Effect.promise(() =>
+            pointServiceCurrentRuntime(baseDir, "1.1.0", {
+              windowsFs: true,
+              targetPlatform: "win32",
+              windowsRenameRetryMs: 0,
+              fs: {
+                link: async () => {
+                  throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+                },
+              },
+            }),
+          ),
+        ).toEqual({ changed: true, locked: false });
         yield* fs.remove(path.join(baseDir, "runtime", "versions", "1.1.0"), { recursive: true });
         expect(yield* fs.readFileString(currentExe)).toBe("exe-1.1.0");
         expect(operations.length).toBeGreaterThan(0);
@@ -412,7 +472,7 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
       previousProgram: "C:\\Users\\theo\\T3 a&b\\runtime\\versions\\1.2.3\\t3.exe",
     });
 
-    // Custom Task Scheduler <Command> wrapper must NOT be migrated; program & tokens reflect the wrapper.
+    // Custom Task Scheduler <Command> wrapper and custom-path `conhost.exe` must NOT be migrated.
     const customTask =
       '<Task><Actions><Exec><Command>C:\\custom\\wrapper.exe</Command><Arguments>--headless "C:\\Users\\theo\\.t3\\runtime\\versions\\1.2.3\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\.t3"</Arguments></Exec></Actions></Task>';
     expect(
@@ -422,6 +482,29 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
     expect(serviceUnitInvocationTokensOf(customTask)).toContain(
       "C:\\Users\\theo\\.t3\\runtime\\versions\\1.2.3\\t3.exe",
     );
+
+    const customConhostTask =
+      '<Task><Actions><Exec><Command>C:\\tools\\conhost.exe</Command><Arguments>--headless "C:\\Users\\theo\\.t3\\runtime\\versions\\1.2.3\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\.t3"</Arguments></Exec></Actions></Task>';
+    expect(
+      migrateServiceUnitToCurrent(customConhostTask, { ownedBaseDirs: ["C:\\Users\\theo\\.t3"] }),
+    ).toBeUndefined();
+    expect(serviceUnitProgramOf(customConhostTask)).toBe("C:\\tools\\conhost.exe");
+
+    // Non-default Windows SystemRoot accepts its own System32\conhost.exe and rejects C:\Windows.
+    const customRootTask =
+      '<Task><Actions><Exec><Command>D:\\WinNT\\System32\\conhost.exe</Command><Arguments>--headless "C:\\Users\\theo\\.t3\\runtime\\versions\\1.2.3\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\.t3"</Arguments></Exec></Actions></Task>';
+    expect(
+      migrateServiceUnitToCurrent(customRootTask, {
+        ownedBaseDirs: ["C:\\Users\\theo\\.t3"],
+        windowsSystemRoot: "C:\\Windows",
+      }),
+    ).toBeUndefined();
+    expect(
+      migrateServiceUnitToCurrent(customRootTask, {
+        ownedBaseDirs: ["C:\\Users\\theo\\.t3"],
+        windowsSystemRoot: "D:\\WinNT",
+      })?.fromVersion,
+    ).toBe("1.2.3");
 
     // Launchd plist with <key>Program</key> override must NOT be migrated; program & tokens reflect both.
     const customPlist = [
@@ -441,58 +524,107 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
       "__service-launcher",
     ]);
 
-    // Multi-ExecStart systemd unit must NOT be migrated.
+    // Multi-ExecStart systemd unit (including `ExecStart = ...` whitespace, continuations, and ExecStartPre) must NOT be migrated.
     const multiExecStart = [
       "[Service]",
-      "Environment=T3CODE_HOME=/home/me/.t3",
-      "ExecStart=/home/me/.t3/runtime/versions/1.2.3/t3 __service-launcher",
-      "ExecStart=/usr/bin/true",
+      "Type=oneshot",
+      "Environment = T3CODE_HOME=/home/me/.t3",
+      "ExecStart=/home/me/.t3/runtime/versions/1.1.0/t3 __service-launcher",
+      "ExecStart = /home/me/.t3/runtime/versions/1.0.0/t3 __service-launcher",
     ].join("\n");
     expect(migrateServiceUnitToCurrent(multiExecStart, owned)).toBeUndefined();
+    expect(serviceUnitInvocationsOf(multiExecStart)).toEqual([
+      ["/home/me/.t3/runtime/versions/1.1.0/t3", "__service-launcher"],
+      ["/home/me/.t3/runtime/versions/1.0.0/t3", "__service-launcher"],
+    ]);
+
+    const continuedExecStart = [
+      "[Service]",
+      "Environment=T3CODE_HOME=/home/me/.t3",
+      "ExecStart=/usr/bin/env \\",
+      "# comment inside continuation",
+      "  /home/me/.t3/runtime/versions/1.0.0/t3 \\",
+      "  __service-launcher",
+    ].join("\n");
+    expect(migrateServiceUnitToCurrent(continuedExecStart, owned)).toBeUndefined();
+    expect(serviceUnitInvocationsOf(continuedExecStart)).toEqual([
+      ["/usr/bin/env", "/home/me/.t3/runtime/versions/1.0.0/t3", "__service-launcher"],
+    ]);
+
+    const withExecStartPre = [
+      "[Service]",
+      "Environment=T3CODE_HOME=/home/me/.t3",
+      "ExecStartPre=/home/me/.t3/runtime/versions/1.0.0/t3 --version",
+      "ExecStart=/home/me/.t3/runtime/versions/1.1.0/t3 __service-launcher",
+    ].join("\n");
+    expect(migrateServiceUnitToCurrent(withExecStartPre, owned)).toBeUndefined();
+    expect(serviceUnitInvocationsOf(withExecStartPre)).toHaveLength(2);
   });
 
-  it.effect("preserves failed-launcher fallback during reconciliation", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-failed-" });
-      const entryName = isWindowsHost ? "t3.exe" : "t3";
-      for (const version of ["1.0.0", "1.1.0"]) {
-        const versionDir = path.join(baseDir, "runtime", "versions", version);
-        yield* fs.makeDirectory(versionDir, { recursive: true });
-        yield* fs.writeFileString(path.join(versionDir, entryName), version);
-      }
-      yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"));
-      yield* fs.writeFileString(
-        path.join(baseDir, "runtime", SERVICE_STATE_FILE),
-        JSON.stringify({
-          protocol: SERVICE_LAUNCHER_PROTOCOL,
-          activeVersion: "1.1.0",
-          update: {
-            id: "u1",
-            fromVersion: "1.0.0",
-            targetVersion: "1.1.0",
-            status: "committed",
-          },
-        }),
-      );
-      yield* fs.writeFileString(failedLauncherPath(baseDir, path), "1.1.0\n");
+  it.effect(
+    "preserves failed-launcher fallback and repairs interrupted failed current during reconciliation",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-failed-" });
+        const entryName = isWindowsHost ? "t3.exe" : "t3";
+        for (const version of ["1.0.0", "1.1.0"]) {
+          const versionDir = path.join(baseDir, "runtime", "versions", version);
+          yield* fs.makeDirectory(versionDir, { recursive: true });
+          yield* fs.writeFileString(path.join(versionDir, entryName), version);
+        }
+        yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"));
+        yield* fs.writeFileString(
+          path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.1.0",
+            update: {
+              id: "u1",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              status: "committed",
+            },
+          }),
+        );
+        yield* fs.writeFileString(failedLauncherPath(baseDir, path), "1.1.0\n");
 
-      const logs: Array<string> = [];
-      yield* Effect.promise(() =>
-        reconcileInstalledServiceUnit({
-          baseDir,
-          version: "1.1.0",
-          lockStateFirst: true,
-          runtimeExists: async () => true,
-          log: (line) => {
-            logs.push(line);
-          },
-        }),
-      );
-      expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.0.0");
-      expect(logs.some((line) => line.includes("previously failed"))).toBe(true);
-    }),
+        const logs: Array<string> = [];
+        yield* Effect.promise(() =>
+          reconcileInstalledServiceUnit({
+            baseDir,
+            version: "1.1.0",
+            lockStateFirst: true,
+            runtimeExists: async () => true,
+            log: (line) => {
+              logs.push(line);
+            },
+          }),
+        );
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.0.0");
+        expect(logs.some((line) => line.includes("previously failed"))).toBe(true);
+
+        // Interrupted failure recovery: runtime/current is still on failed 1.1.0 while .failed-launcher records fallback 1.0.0.
+        yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.1.0"));
+        yield* Effect.promise(() =>
+          recordFailedLauncher(baseDir, { failedVersion: "1.1.0", fallbackVersion: "1.0.0" }),
+        );
+        logs.length = 0;
+        yield* Effect.promise(() =>
+          reconcileInstalledServiceUnit({
+            baseDir,
+            version: "1.1.0",
+            lockStateFirst: true,
+            runtimeExists: async () => true,
+            log: (line) => {
+              logs.push(line);
+            },
+          }),
+        );
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.0.0");
+        expect(logs.some((line) => line.includes("Repaired runtime/current"))).toBe(true);
+      }),
   );
 
   it.effect.skipIf(isWindowsHost)(

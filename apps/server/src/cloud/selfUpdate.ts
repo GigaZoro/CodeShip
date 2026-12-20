@@ -230,6 +230,7 @@ export const reconcileBootServiceUnitOnStart = Effect.fn(
     return entryExists && Option.isSome(sentinel) && sentinel.value.trim() === version;
   };
   const messages: Array<string> = [];
+  const windowsSystemRoot = environment["SystemRoot"] ?? environment["windir"];
   yield* Effect.tryPromise({
     try: () =>
       reconcileInstalledServiceUnit({
@@ -239,6 +240,7 @@ export const reconcileBootServiceUnitOnStart = Effect.fn(
         lockStateFirst: true,
         allowLocked: platform === "win32",
         targetPlatform: platform,
+        ...(windowsSystemRoot === undefined ? {} : { windowsSystemRoot }),
         runtimeExists,
         log: (line) => {
           messages.push(line.trim());

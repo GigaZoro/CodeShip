@@ -137,8 +137,25 @@ export interface ServiceCurrentRuntimeFs {
   readonly readlink: (path: string) => Promise<string>;
   readonly realpath: (path: string) => Promise<string>;
   readonly readFileUtf8: (path: string) => Promise<string>;
+  readonly hashFile: (path: string) => Promise<string>;
   readonly replaceFile: (path: string, contents: string) => Promise<void>;
   readonly syncDir: (directory: string) => Promise<void>;
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = NodeCrypto.createHash("sha256");
+  const handle = await NodeFSP.open(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return hash.digest("hex");
+  } finally {
+    await handle.close();
+  }
 }
 
 const defaultFs: ServiceCurrentRuntimeFs = {
@@ -153,6 +170,7 @@ const defaultFs: ServiceCurrentRuntimeFs = {
   readlink: (path) => NodeFSP.readlink(path),
   realpath: (path) => NodeFSP.realpath(path),
   readFileUtf8: (path) => NodeFSP.readFile(path, "utf8"),
+  hashFile: (path) => sha256File(path),
   replaceFile: (path, contents) => replaceFileDurably(path, contents),
   syncDir: (directory) => syncDirectory(directory),
 };
@@ -367,13 +385,22 @@ export async function pointServiceCurrentRuntime(
     windowsFs: windows,
     fs,
   }).catch(() => undefined);
-  if (
-    existingEntryStats !== undefined &&
-    recordedVersion === version &&
-    existingEntryStats.dev === sourceStats.dev &&
-    existingEntryStats.ino === sourceStats.ino &&
-    existingEntryStats.ino !== 0
-  ) {
+  const sameExecutable = async (): Promise<boolean> => {
+    if (existingEntryStats === undefined || recordedVersion !== version) return false;
+    if (
+      existingEntryStats.dev === sourceStats.dev &&
+      existingEntryStats.ino === sourceStats.ino &&
+      existingEntryStats.ino !== 0
+    ) {
+      return true;
+    }
+    if (existingEntryStats.size !== sourceStats.size) return false;
+    // Copy-fallback executables have distinct inodes; verify byte equality before rewriting.
+    return Promise.all([fs.hashFile(sourceEntry), fs.hashFile(currentEntry)])
+      .then(([sourceDigest, existingDigest]) => sourceDigest === existingDigest)
+      .catch(() => false);
+  };
+  if (await sameExecutable()) {
     await fs.unlink(currentUpdatePendingPath(baseDir)).catch(() => undefined);
     return { changed: false, locked: false };
   }
@@ -510,6 +537,11 @@ export async function clearUnitReloadPending(baseDir: string): Promise<void> {
   await NodeFSP.rm(unitReloadPendingPath(baseDir), { force: true });
 }
 
+export interface FailedLauncherRecord {
+  readonly failedVersion: string;
+  readonly fallbackVersion?: string;
+}
+
 export function failedLauncherPath(
   baseDir: string,
   pathModule: Pick<typeof NodePath, "join"> = NodePath,
@@ -517,16 +549,85 @@ export function failedLauncherPath(
   return pathModule.join(baseDir, "runtime", SERVICE_FAILED_LAUNCHER_FILE);
 }
 
-/** Exact version recorded in `.failed-launcher`, or `undefined` when absent. Rethrows I/O errors. */
-export async function readFailedLauncherVersion(baseDir: string): Promise<string | undefined> {
+/**
+ * Reads `.failed-launcher` (JSON `{ failedVersion, fallbackVersion? }` or legacy plain version).
+ * Returns `undefined` when absent; rethrows unexpected I/O errors so callers fail closed.
+ */
+export async function readFailedLauncherRecord(
+  baseDir: string,
+): Promise<FailedLauncherRecord | undefined> {
+  let raw: string;
   try {
-    const raw = (await NodeFSP.readFile(failedLauncherPath(baseDir), "utf8")).trim();
-    return isExactServiceVersion(raw) ? raw : undefined;
+    raw = (await NodeFSP.readFile(failedLauncherPath(baseDir), "utf8")).trim();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? "";
     if (code === "ENOENT" || code === "ENOTDIR") return undefined;
     throw error;
   }
+  if (raw.length === 0) return undefined;
+  if (isExactServiceVersion(raw)) return { failedVersion: raw };
+  try {
+    const parsed = JSON.parse(raw) as {
+      readonly failedVersion?: unknown;
+      readonly fallbackVersion?: unknown;
+    };
+    if (typeof parsed?.failedVersion !== "string" || !isExactServiceVersion(parsed.failedVersion)) {
+      return undefined;
+    }
+    const fallbackVersion =
+      typeof parsed.fallbackVersion === "string" &&
+      isExactServiceVersion(parsed.fallbackVersion) &&
+      parsed.fallbackVersion !== parsed.failedVersion
+        ? parsed.fallbackVersion
+        : undefined;
+    return {
+      failedVersion: parsed.failedVersion,
+      ...(fallbackVersion === undefined ? {} : { fallbackVersion }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function recordFailedLauncher(
+  baseDir: string,
+  record: FailedLauncherRecord,
+): Promise<void> {
+  const markerPath = failedLauncherPath(baseDir);
+  await NodeFSP.mkdir(NodePath.dirname(markerPath), { recursive: true, mode: 0o700 });
+  const payload: FailedLauncherRecord = {
+    failedVersion: record.failedVersion,
+    ...(record.fallbackVersion !== undefined &&
+    isExactServiceVersion(record.fallbackVersion) &&
+    record.fallbackVersion !== record.failedVersion
+      ? { fallbackVersion: record.fallbackVersion }
+      : {}),
+  };
+  await replaceFileDurably(markerPath, `${JSON.stringify(payload)}\n`);
+}
+
+/** Picks a complete non-failed launcher version to repair an already-published failed `current`. */
+export async function findWorkingFallbackLauncherVersion(
+  baseDir: string,
+  failedRecord: FailedLauncherRecord,
+  runtimeExists: (baseDir: string, version: string) => Promise<boolean>,
+): Promise<string | undefined> {
+  if (
+    failedRecord.fallbackVersion !== undefined &&
+    failedRecord.fallbackVersion !== failedRecord.failedVersion &&
+    (await runtimeExists(baseDir, failedRecord.fallbackVersion))
+  ) {
+    return failedRecord.fallbackVersion;
+  }
+  const versionsDir = NodePath.join(baseDir, "runtime", "versions");
+  const entries = await NodeFSP.readdir(versionsDir).catch(() => [] as Array<string>);
+  const candidates = entries
+    .filter((entry) => isExactServiceVersion(entry) && entry !== failedRecord.failedVersion)
+    .toSorted((left, right) => compareExactServiceVersions(right, left));
+  for (const candidate of candidates) {
+    if (await runtimeExists(baseDir, candidate)) return candidate;
+  }
+  return undefined;
 }
 
 const currentUpdatePendingPath = (
@@ -623,6 +724,8 @@ export interface ReconcileServiceUnitInput {
   readonly allowCurrentDowngrade?: boolean;
   readonly allowLocked?: boolean;
   readonly targetPlatform?: NodeJS.Platform;
+  /** Configured Windows system root for validating `<SystemRoot>\System32\conhost.exe`. */
+  readonly windowsSystemRoot?: string;
   readonly runtimeExists: (baseDir: string, version: string) => Promise<boolean>;
   readonly log: (line: string) => void;
 }
@@ -653,7 +756,8 @@ export async function reconcileInstalledServiceUnit(
       return;
     }
 
-    const failedLauncher = await readFailedLauncherVersion(input.baseDir);
+    const failedRecord = await readFailedLauncherRecord(input.baseDir);
+    const failedLauncher = failedRecord?.failedVersion;
     const keepNewerExisting = async (candidate: string | undefined): Promise<boolean> =>
       input.allowCurrentDowngrade !== true &&
       candidate !== undefined &&
@@ -667,7 +771,41 @@ export async function reconcileInstalledServiceUnit(
       ...(input.targetPlatform === undefined ? {} : { targetPlatform: input.targetPlatform }),
     };
 
-    const publishCurrent = async (targetVersion: string, platform: NodeJS.Platform) => {
+    const repairPublishedFailedCurrent = async (
+      currentVersion: string | undefined,
+      platform: NodeJS.Platform,
+    ): Promise<boolean> => {
+      if (failedRecord === undefined || currentVersion !== failedRecord.failedVersion) {
+        return false;
+      }
+      const fallback = await findWorkingFallbackLauncherVersion(
+        input.baseDir,
+        failedRecord,
+        input.runtimeExists,
+      );
+      if (fallback === undefined) {
+        input.log(
+          `[service-launcher] runtime/current still points to failed launcher t3@${failedRecord.failedVersion} and no working fallback runtime is available.\n`,
+        );
+        return false;
+      }
+      const repaired = await pointServiceCurrentRuntime(input.baseDir, fallback, {
+        ...publishOptions,
+        targetPlatform: platform,
+      });
+      input.log(
+        repaired.locked
+          ? `[service-launcher] Deferred repair of failed launcher t3@${failedRecord.failedVersion} back to t3@${fallback} until restart.\n`
+          : `[service-launcher] Repaired runtime/current from failed launcher t3@${failedRecord.failedVersion} back to t3@${fallback}.\n`,
+      );
+      return true;
+    };
+
+    const publishCurrent = async (
+      targetVersion: string,
+      platform: NodeJS.Platform,
+      currentVersion?: string,
+    ) => {
       if (failedLauncher === targetVersion) {
         const pendingCurrent = await readCurrentUpdatePending(input.baseDir).catch(() => ({
           pending: false,
@@ -676,9 +814,13 @@ export async function reconcileInstalledServiceUnit(
         if (pendingCurrent.pending && pendingCurrent.version === failedLauncher) {
           await clearCurrentUpdatePending(input.baseDir).catch(() => undefined);
         }
-        input.log(
-          `[service-launcher] Skipping runtime/current update to t3@${targetVersion} because its launcher previously failed.\n`,
-        );
+        const effectiveCurrent =
+          currentVersion ?? (await readServiceCurrentVersion(input.baseDir).catch(() => undefined));
+        if (!(await repairPublishedFailedCurrent(effectiveCurrent, platform))) {
+          input.log(
+            `[service-launcher] Skipping runtime/current update to t3@${targetVersion} because its launcher previously failed.\n`,
+          );
+        }
         return { published: false, locked: false } as const;
       }
       const result = await pointServiceCurrentRuntime(input.baseDir, targetVersion, {
@@ -699,6 +841,7 @@ export async function reconcileInstalledServiceUnit(
       await publishCurrent(
         input.version,
         input.targetPlatform ?? (isWindowsFs() ? "win32" : "linux"),
+        currentVersion,
       );
       return;
     }
@@ -719,24 +862,33 @@ export async function reconcileInstalledServiceUnit(
     const migrated = migrateServiceUnitToCurrent(contents, {
       ownedBaseDirs,
       canonicalizeDir: canonicalizeSync,
+      ...(input.windowsSystemRoot === undefined
+        ? {}
+        : { windowsSystemRoot: input.windowsSystemRoot }),
     });
     if (migrated !== undefined) {
       let targetVersion: string | undefined;
       if (await keepNewerExisting(migrated.fromVersion)) {
         targetVersion = migrated.fromVersion;
-      } else if (failedLauncher === input.version) {
+      } else if (failedRecord !== undefined && failedRecord.failedVersion === input.version) {
         if (
-          migrated.fromVersion !== failedLauncher &&
+          migrated.fromVersion !== failedRecord.failedVersion &&
           (await input.runtimeExists(input.baseDir, migrated.fromVersion))
         ) {
           targetVersion = migrated.fromVersion;
+        } else {
+          targetVersion = await findWorkingFallbackLauncherVersion(
+            input.baseDir,
+            failedRecord,
+            input.runtimeExists,
+          );
         }
       } else {
         targetVersion = input.version;
       }
       if (targetVersion === undefined) {
         input.log(
-          `[service-launcher] Skipping unit migration for ${unit.path} because t3@${input.version} failed as a launcher and t3@${migrated.fromVersion} cannot replace it.\n`,
+          `[service-launcher] Skipping unit migration for ${unit.path} because t3@${input.version} failed as a launcher and no working fallback runtime is available.\n`,
         );
         return;
       }
@@ -762,10 +914,15 @@ export async function reconcileInstalledServiceUnit(
 
     const currentVersion = await readServiceCurrentVersion(input.baseDir).catch(() => undefined);
     if (!(await keepNewerExisting(currentVersion))) {
-      await publishCurrent(input.version, unitPlatform);
+      await publishCurrent(input.version, unitPlatform, currentVersion);
     }
 
-    const program = serviceUnitProgramOf(contents);
+    const program = serviceUnitProgramOf(
+      contents,
+      input.windowsSystemRoot === undefined
+        ? undefined
+        : { windowsSystemRoot: input.windowsSystemRoot },
+    );
     if (!isStableServiceUnitProgram(program, ownedBaseDirs, windowsTask, canonicalizeSync)) {
       const expected = serviceCurrentEntryPath(
         installedBaseDir,

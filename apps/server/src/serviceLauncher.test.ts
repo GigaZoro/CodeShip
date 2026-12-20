@@ -524,7 +524,7 @@ setInterval(() => {}, 1_000);
       const unit = renderBootServiceTask(unitPlan(root, "1.1.0"), {
         userId: "PC\\theo",
         homeDir: "C:\\Users\\theo",
-        conhostPath: "conhost.exe",
+        conhostPath: "C:\\Windows\\System32\\conhost.exe",
       });
       yield* fs.writeFileString(unitPath, unit);
       // Task Scheduler's copy: `t3 doctor` disabled it to keep the service stopped.
@@ -592,6 +592,42 @@ setInterval(() => {}, 1_000);
         programs: [path.join(root, "runtime", "versions", "1.0.0", "t3")],
         suspendPrune: false,
       });
+
+      // Verify real symlink invocation through `main()` uses `process.argv0` to clear `.unit-reload-pending`
+      // only once the manager boots `runtime/current/t3`, not while still starting `versions/1.0.0/t3`.
+      const legacyExec = path.join(root, "runtime", "versions", "1.0.0", "t3");
+      const currentExec = serviceCurrentEntryPath(root, "darwin", path);
+      yield* fs.makeDirectory(path.dirname(legacyExec), { recursive: true });
+      yield* fs.symlink(process.execPath, legacyExec);
+      const runnerModule = path.resolve(import.meta.dirname, "serviceLauncher.ts");
+      const invokeVia = (executable: string) =>
+        new Promise<void>((resolve) => {
+          NodeChildProcess.execFile(
+            executable,
+            [
+              "-e",
+              `import(${JSON.stringify(runnerModule)}).then((m) => m.main({ baseDir: ${JSON.stringify(root)}, serviceUnit: "t3code.plist" })).catch(() => process.exit(0));`,
+            ],
+            { env: { ...process.env, HOME: home, T3CODE_HOME: root } },
+            () => resolve(),
+          );
+        });
+      // Started from legacy `versions/1.0.0/t3`: `process.argv0` is NOT `runtime/current/t3`, so marker stays pending.
+      yield* Effect.promise(() => invokeVia(legacyExec));
+      assert.isTrue((yield* Effect.promise(() => readUnitReloadPending(root))).pending);
+
+      // Started through `runtime/current/t3`: `process.argv0` matches the stable path and clears the marker.
+      const v110Exec = path.join(root, "runtime", "versions", "1.1.0", "t3");
+      const v110Backup = `${v110Exec}.fake`;
+      yield* fs.rename(v110Exec, v110Backup);
+      yield* fs.symlink(process.execPath, v110Exec);
+      try {
+        yield* Effect.promise(() => invokeVia(currentExec));
+      } finally {
+        yield* fs.remove(v110Exec, { force: true });
+        yield* fs.rename(v110Backup, v110Exec);
+      }
+      assert.isFalse((yield* Effect.promise(() => readUnitReloadPending(root))).pending);
     }),
   );
 
@@ -2293,7 +2329,11 @@ if (context.update?.status === "pending") {
       render: (plan: Parameters<typeof renderBootServiceTask>[0]) =>
         renderBootServiceTask(
           { ...plan, program: [`${plan.program[0]}.exe`, "__service-launcher"] },
-          { userId: "PC\\theo", homeDir: "C:\\Users\\theo", conhostPath: "conhost.exe" },
+          {
+            userId: "PC\\theo",
+            homeDir: "C:\\Users\\theo",
+            conhostPath: "C:\\Windows\\System32\\conhost.exe",
+          },
         ),
     },
   ])(

@@ -29,6 +29,9 @@ export const SERVICE_UNIT_RELOAD_PENDING_FILE = ".unit-reload-pending";
 export const SERVICE_FAILED_LAUNCHER_FILE = ".failed-launcher";
 /** Marks a Windows stable launcher update deferred while the running executable held a file lock. */
 export const SERVICE_CURRENT_UPDATE_PENDING_FILE = ".current-update-pending";
+/** A launcher started with this set only proves it can load the service state, then exits. */
+export const SERVICE_LAUNCHER_PROBE_ENV = "T3_SERVICE_LAUNCHER_PROBE";
+export const SERVICE_LAUNCHER_PROBE_OK = "service-launcher-probe-ok";
 /** Held by a Windows launcher while it runs: Task Scheduler tracks only the task's console host. */
 export const SERVICE_LAUNCHER_LOCK_FILE = "service-launcher.lock";
 /** Held by a launcher while it has, or is about to start, a server: an SSH launch waits for that
@@ -36,8 +39,8 @@ export const SERVICE_LAUNCHER_LOCK_FILE = "service-launcher.lock";
 export const SERVICE_SERVING_LOCK_FILE = "service-serving.lock";
 
 const unquoteSystemdValue = (raw: string) =>
-  (raw.startsWith('"') && raw.endsWith('"')
-    ? raw.slice(1, -1).replaceAll('\\"', '"').replaceAll("\\\\", "\\")
+  ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))
+    ? raw.slice(1, -1).replaceAll('\\"', '"').replaceAll("\\'", "'").replaceAll("\\\\", "\\")
     : raw
   ).replaceAll("%%", "%");
 
@@ -59,6 +62,205 @@ export const normalizeComparablePath = (value: string, windows: boolean): string
   const normalized = stripped.replaceAll("\\", "/").replace(/\/+$/, "");
   return windows ? normalized.toLowerCase() : normalized;
 };
+
+const normalizeHaystack = (value: string, windows: boolean): string =>
+  windows
+    ? value.replaceAll("\\", "/").toLowerCase().replaceAll("//?/unc/", "//").replaceAll("//?/", "")
+    : value;
+
+const PATH_BOUNDARY_AFTER = new Set(["/", " ", "\t", "\r", "\n", '"', "'", ")", ";", ",", ":"]);
+const PATH_BOUNDARY_BEFORE = new Set([
+  " ",
+  "\t",
+  "\r",
+  "\n",
+  '"',
+  "'",
+  "(",
+  ";",
+  ",",
+  "=",
+  ":",
+  "-",
+  "@",
+  "+",
+  "!",
+]);
+
+const isPathBoundaryBefore = (haystack: string, index: number): boolean => {
+  if (index === 0) return true;
+  const before = haystack[index - 1] ?? "";
+  if (PATH_BOUNDARY_BEFORE.has(before)) return true;
+  // `lsof -F n` prefixes each path line with `n` (`n/path/to/t3`).
+  return (
+    before === "n" && (index === 1 || haystack[index - 2] === "\n" || haystack[index - 2] === "\r")
+  );
+};
+
+/** Whether `reference` names `targetDir` itself or any descendant path inside it at a boundary. */
+export function referencesPathOrDescendant(
+  reference: string,
+  targetDir: string,
+  windows: boolean,
+): boolean {
+  const needle = normalizeComparablePath(targetDir, windows);
+  if (needle.length === 0) return false;
+  const haystack = normalizeHaystack(reference, windows);
+  let from = 0;
+  while (from <= haystack.length - needle.length) {
+    const index = haystack.indexOf(needle, from);
+    if (index === -1) return false;
+    const after =
+      index + needle.length >= haystack.length ? undefined : haystack[index + needle.length];
+    if (
+      isPathBoundaryBefore(haystack, index) &&
+      (after === undefined || PATH_BOUNDARY_AFTER.has(after))
+    ) {
+      return true;
+    }
+    from = index + 1;
+  }
+  return false;
+}
+
+/** Exact version segments referenced directly under `versionsDir` (as directory or descendant). */
+export function extractExactVersionsUnder(
+  reference: string,
+  versionsDir: string,
+  windows: boolean,
+): ReadonlyArray<string> {
+  const base = normalizeComparablePath(versionsDir, windows);
+  if (base.length === 0) return [];
+  const prefix = `${base}/`;
+  const haystack = normalizeHaystack(reference, windows);
+  const versions = new Set<string>();
+  let from = 0;
+  while (from <= haystack.length - prefix.length) {
+    const index = haystack.indexOf(prefix, from);
+    if (index === -1) break;
+    if (isPathBoundaryBefore(haystack, index)) {
+      const start = index + prefix.length;
+      let end = start;
+      while (end < haystack.length && !PATH_BOUNDARY_AFTER.has(haystack[end] ?? "")) {
+        end += 1;
+      }
+      const segment = haystack.slice(start, end);
+      if (isExactServiceVersion(segment)) versions.add(segment);
+    }
+    from = index + 1;
+  }
+  return Array.from(versions);
+}
+
+interface SystemdDirective {
+  readonly section: string | undefined;
+  readonly key: string;
+  readonly rawValue: string;
+  readonly valueOffset: number;
+  readonly lineStart: number;
+  readonly lineEnd: number;
+  readonly hasContinuation: boolean;
+}
+
+const SYSTEMD_EXEC_DIRECTIVES = new Set([
+  "ExecStart",
+  "ExecStartPre",
+  "ExecStartPost",
+  "ExecCondition",
+  "ExecReload",
+  "ExecStop",
+  "ExecStopPost",
+]);
+
+/** Parses systemd INI directives, supporting whitespace around `=` and backslash continuations. */
+function parseSystemdDirectives(contents: string): ReadonlyArray<SystemdDirective> {
+  const directives: Array<SystemdDirective> = [];
+  let section: string | undefined;
+  let offset = 0;
+  while (offset < contents.length) {
+    const newline = contents.indexOf("\n", offset);
+    const lineEnd = newline === -1 ? contents.length : newline;
+    const rawLine = contents.slice(offset, lineEnd).replace(/\r$/, "");
+    const trimmed = rawLine.trim();
+    const nextOffset = newline === -1 ? contents.length : newline + 1;
+    if (trimmed === "" || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+      offset = nextOffset;
+      continue;
+    }
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      section = trimmed.slice(1, -1).trim();
+      offset = nextOffset;
+      continue;
+    }
+    const eq = rawLine.indexOf("=");
+    if (eq === -1) {
+      offset = nextOffset;
+      continue;
+    }
+    const key = rawLine.slice(0, eq).trim();
+    if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(key)) {
+      offset = nextOffset;
+      continue;
+    }
+    const lineStart = offset;
+    const valuePart = rawLine.slice(eq + 1);
+    const leadingSpaces = valuePart.length - valuePart.trimStart().length;
+    const valueOffset = offset + eq + 1 + leadingSpaces;
+    let combined = valuePart.trimStart();
+    let end = lineEnd;
+    let hasContinuation = false;
+    offset = nextOffset;
+    while (combined.endsWith("\\") && offset < contents.length) {
+      hasContinuation = true;
+      combined = combined.slice(0, -1);
+      while (offset < contents.length) {
+        const contNewline = contents.indexOf("\n", offset);
+        const contEnd = contNewline === -1 ? contents.length : contNewline;
+        const contLine = contents.slice(offset, contEnd).replace(/\r$/, "");
+        const contTrimmed = contLine.trim();
+        offset = contNewline === -1 ? contents.length : contNewline + 1;
+        end = contEnd;
+        // systemd.syntax(7): comments inside a continuation are ignored and do not end it.
+        if (contTrimmed.startsWith("#") || contTrimmed.startsWith(";")) continue;
+        combined = `${combined} ${contLine.trimStart()}`;
+        break;
+      }
+    }
+    directives.push({
+      section,
+      key,
+      rawValue: combined.trimEnd(),
+      valueOffset,
+      lineStart,
+      lineEnd: end,
+      hasContinuation,
+    });
+  }
+  return directives;
+}
+
+const SYSTEMD_TOKEN_PATTERN = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+/g;
+
+function tokenizeSystemdCommand(
+  rawValue: string,
+): ReadonlyArray<{ readonly raw: string; readonly value: string; readonly index: number }> {
+  const tokens: Array<{ readonly raw: string; readonly value: string; readonly index: number }> =
+    [];
+  for (const match of rawValue.matchAll(SYSTEMD_TOKEN_PATTERN)) {
+    const raw = match[0];
+    tokens.push({
+      raw,
+      value: unquoteSystemdValue(raw),
+      index: match.index ?? 0,
+    });
+  }
+  return tokens;
+}
+
+const stripSystemdExecPrefix = (token: string): string => token.replace(/^[-@+:!]+/, "");
+
+const isServiceSection = (section: string | undefined): boolean =>
+  section === undefined || section === "Service";
 
 /** Whether Task Scheduler's copy of a task is disabled as a whole, not one of its triggers. */
 export const serviceTaskIsDisabled = (taskXml: string): boolean =>
@@ -84,8 +286,18 @@ export function serviceUnitEnvironmentValueOf(
   contents: string,
   name: "T3CODE_HOME" | "T3CODE_INSTALL_BIN_DIR",
 ): string | undefined {
-  const systemd = new RegExp(`^Environment=${name}=(.*)$`, "m").exec(contents)?.[1];
-  if (systemd !== undefined) return unquoteSystemdValue(systemd.trim());
+  for (const directive of parseSystemdDirectives(contents)) {
+    if (!isServiceSection(directive.section) || directive.key !== "Environment") continue;
+    const prefix = `${name}=`;
+    if (directive.rawValue.startsWith(prefix)) {
+      return unquoteSystemdValue(directive.rawValue.slice(prefix.length).trim());
+    }
+    for (const token of tokenizeSystemdCommand(directive.rawValue)) {
+      if (token.value.startsWith(prefix)) {
+        return token.value.slice(prefix.length);
+      }
+    }
+  }
   const plist = new RegExp(`<key>${name}</key>\\s*<string>([^<]*)</string>`).exec(contents)?.[1];
   return plist === undefined ? undefined : unescapeXmlText(plist);
 }
@@ -113,72 +325,132 @@ export function systemdUnitDirectoryOf(unitPath: ReadonlyArray<string>): string 
 
 /** The file systemd or launchd appends the service's output to. */
 export function serviceUnitLogPathOf(contents: string): string | undefined {
-  const systemd = /^StandardOutput=append:(.*)$/m.exec(contents)?.[1];
-  if (systemd !== undefined) return unquoteSystemdValue(systemd.trim());
+  for (const directive of parseSystemdDirectives(contents)) {
+    if (
+      isServiceSection(directive.section) &&
+      directive.key === "StandardOutput" &&
+      directive.rawValue.startsWith("append:")
+    ) {
+      return unquoteSystemdValue(directive.rawValue.slice("append:".length).trim());
+    }
+  }
   const plist = /<key>StandardOutPath<\/key>\s*<string>([^<]*)<\/string>/.exec(contents)?.[1];
   return plist === undefined ? undefined : unescapeXmlText(plist);
 }
 
-const isConhostCommand = (command: string): boolean => {
-  const base = command.replaceAll("\\", "/").split("/").at(-1) ?? "";
-  return base.toLowerCase() === "conhost.exe";
+const expectedWindowsConhostPath = (systemRoot: string): string => {
+  const trimmed = systemRoot.trim().replace(/[\\/]+$/, "");
+  return `${trimmed || "C:\\Windows"}\\System32\\conhost.exe`;
+};
+
+const isSystemConhostCommand = (command: string, windowsSystemRoot?: string): boolean => {
+  if (windowsSystemRoot !== undefined) {
+    return (
+      normalizeComparablePath(command, true) ===
+      normalizeComparablePath(expectedWindowsConhostPath(windowsSystemRoot), true)
+    );
+  }
+  return /^[A-Za-z]:[\\/][^\\/]+[\\/]System32[\\/]conhost\.exe$/i.test(
+    stripWindowsExtendedPrefix(command.trim()),
+  );
 };
 
 /** The executable an installed unit, plist, or task starts: the launcher's runtime. */
-export function serviceUnitProgramOf(contents: string): string | undefined {
-  const systemd = /^ExecStart=("(?:\\.|[^"\\])*"|\S+)/m.exec(contents)?.[1];
-  if (systemd !== undefined) return unquoteSystemdValue(systemd);
+export function serviceUnitProgramOf(
+  contents: string,
+  options?: { readonly windowsSystemRoot?: string },
+): string | undefined {
+  for (const directive of parseSystemdDirectives(contents)) {
+    if (!isServiceSection(directive.section) || directive.key !== "ExecStart") continue;
+    const first = tokenizeSystemdCommand(directive.rawValue)[0];
+    if (first !== undefined) return first.value;
+  }
   const plistProgram = /<key>Program<\/key>\s*<string>([^<]*)<\/string>/.exec(contents)?.[1];
   if (plistProgram !== undefined) return unescapeXmlText(plistProgram);
   const plist = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(
     contents,
   )?.[1];
   if (plist !== undefined) return unescapeXmlText(plist);
-  const taskCommand = /<Command>([^<]*)<\/Command>/.exec(contents)?.[1];
-  if (taskCommand !== undefined) {
-    const command = unescapeXmlText(taskCommand.trim());
-    if (command !== "" && !isConhostCommand(command)) return command;
+  const taskCommands = Array.from(contents.matchAll(/<Command>([^<]*)<\/Command>/g)).map((m) =>
+    unescapeXmlText((m[1] ?? "").trim()),
+  );
+  if (taskCommands.length > 0) {
+    const command = taskCommands[0] ?? "";
+    if (
+      taskCommands.length !== 1 ||
+      (command !== "" && !isSystemConhostCommand(command, options?.windowsSystemRoot))
+    ) {
+      return command || undefined;
+    }
   }
   const task = /<Arguments>--headless "([^"]*)"/.exec(contents)?.[1];
   return task === undefined ? undefined : unquoteWindowsArgument(task);
 }
 
-/** All executable and argument tokens from a unit's manager invocation (including custom wrappers). */
-export function serviceUnitInvocationTokensOf(contents: string): ReadonlyArray<string> {
-  const tokens: Array<string> = [];
-  for (const match of contents.matchAll(/^ExecStart=(.*)$/gm)) {
-    const line = match[1]?.trim() ?? "";
-    for (const token of line.matchAll(/"(?:\\.|[^"\\])*"|\S+/g)) {
-      tokens.push(unquoteSystemdValue(token[0]));
+/**
+ * Every command invocation declared by a unit, plist, or scheduled task, as token lists.
+ * Shared by migration and pruning so manager-valid command variants never drift between them.
+ */
+export function serviceUnitInvocationsOf(contents: string): ReadonlyArray<ReadonlyArray<string>> {
+  const systemdInvocations: Array<ReadonlyArray<string>> = [];
+  for (const directive of parseSystemdDirectives(contents)) {
+    if (!isServiceSection(directive.section) || !SYSTEMD_EXEC_DIRECTIVES.has(directive.key)) {
+      continue;
     }
+    const parsed = tokenizeSystemdCommand(directive.rawValue);
+    if (parsed.length === 0) continue;
+    const tokens = parsed.map((entry) => entry.value);
+    const first = tokens[0] ?? "";
+    const stripped = stripSystemdExecPrefix(first);
+    if (stripped !== "" && stripped !== first) {
+      tokens.splice(1, 0, stripped);
+    }
+    systemdInvocations.push(tokens);
   }
-  if (tokens.length > 0) return tokens;
+  if (systemdInvocations.length > 0) return systemdInvocations;
 
+  const plistTokens: Array<string> = [];
   const plistProgram = /<key>Program<\/key>\s*<string>([^<]*)<\/string>/.exec(contents)?.[1];
-  if (plistProgram !== undefined) tokens.push(unescapeXmlText(plistProgram));
+  if (plistProgram !== undefined) plistTokens.push(unescapeXmlText(plistProgram));
   const plistArgs = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(contents)?.[1];
   if (plistArgs !== undefined) {
     for (const entry of plistArgs.matchAll(/<string>([^<]*)<\/string>/g)) {
-      tokens.push(unescapeXmlText(entry[1] ?? ""));
+      plistTokens.push(unescapeXmlText(entry[1] ?? ""));
     }
   }
-  if (tokens.length > 0) return tokens;
+  if (plistTokens.length > 0) return [plistTokens];
 
-  for (const match of contents.matchAll(/<Command>([^<]*)<\/Command>/g)) {
-    const command = unescapeXmlText((match[1] ?? "").trim());
-    if (command !== "") tokens.push(command);
-  }
-  for (const match of contents.matchAll(/<Arguments>([^<]*)<\/Arguments>/g)) {
-    const taskArgs = match[1] ?? "";
-    for (const token of taskArgs.matchAll(/"([^"]*)"|(\S+)/g)) {
-      const raw = token[1] ?? token[2] ?? "";
-      if (raw !== "") tokens.push(unquoteWindowsArgument(raw));
+  const extractTaskTokens = (block: string): ReadonlyArray<string> => {
+    const tokens: Array<string> = [];
+    for (const match of block.matchAll(/<Command>([^<]*)<\/Command>/g)) {
+      const command = unescapeXmlText((match[1] ?? "").trim());
+      if (command !== "") tokens.push(command);
     }
+    for (const match of block.matchAll(/<Arguments>([^<]*)<\/Arguments>/g)) {
+      const taskArgs = match[1] ?? "";
+      for (const token of taskArgs.matchAll(/"([^"]*)"|(\S+)/g)) {
+        const raw = token[1] ?? token[2] ?? "";
+        if (raw !== "") tokens.push(unquoteWindowsArgument(raw));
+      }
+    }
+    return tokens;
+  };
+
+  const execBlocks = Array.from(contents.matchAll(/<Exec\b[^>]*>([\s\S]*?)<\/Exec>/g));
+  if (execBlocks.length > 0) {
+    return execBlocks
+      .map((match) => extractTaskTokens(match[1] ?? ""))
+      .filter((tokens) => tokens.length > 0);
   }
-  return tokens;
+  const fallbackTaskTokens = extractTaskTokens(contents);
+  return fallbackTaskTokens.length > 0 ? [fallbackTaskTokens] : [];
 }
 
-const SYSTEMD_LEGACY_UNIT = /^(ExecStart=)("(?:\\.|[^"\\])*"|\S+)(\s+__service-launcher(?:\s|$))/m;
+/** All executable and argument tokens from a unit's manager invocation (including custom wrappers). */
+export function serviceUnitInvocationTokensOf(contents: string): ReadonlyArray<string> {
+  return serviceUnitInvocationsOf(contents).flat();
+}
+
 const LAUNCHD_LEGACY_UNIT =
   /(<key>ProgramArguments<\/key>\s*<array>\s*<string>)([^<]*)(<\/string>\s*<string>__service-launcher<\/string>\s*<\/array>)/;
 const SCHTASKS_LEGACY_UNIT = /(<Arguments>--headless ")([^"]*)(" "__service-launcher"(?:\s|<))/;
@@ -190,12 +462,14 @@ export interface MigrateServiceUnitOptions {
   readonly ownedBaseDirs: ReadonlyArray<string>;
   /** Canonicalizes a directory path (e.g. via `realpathSync`) to match symlinked T3 homes. */
   readonly canonicalizeDir?: (dir: string) => string;
+  /** Configured Windows system root for validating `<SystemRoot>\System32\conhost.exe`. */
+  readonly windowsSystemRoot?: string;
 }
 
 /**
  * Rewrites a legacy unit whose complete manager invocation strictly runs
  * `<ownedBaseDir>/runtime/versions/<exactVersion>/t3[.exe]` to `<ownedBaseDir>/runtime/current/t3[.exe]`.
- * Preserves custom wrappers (including launchd `<Program>` and non-`conhost.exe` Windows `<Command>`).
+ * Preserves custom wrappers, multi-command units, and non-system `<Command>` executables.
  */
 export function migrateServiceUnitToCurrent(
   contents: string,
@@ -207,43 +481,77 @@ export function migrateServiceUnitToCurrent(
       readonly previousProgram: string;
     }
   | undefined {
-  let match: RegExpExecArray | null = null;
   let windowsTask = false;
   let rawProgram = "";
   let program = "";
+  let replaceStart = -1;
+  let replaceEnd = -1;
   let kind: "systemd" | "launchd" | "schtasks";
 
-  if ((match = SYSTEMD_LEGACY_UNIT.exec(contents)) !== null) {
-    // Reject drop-in/multi-ExecStart units that chain or override the executable.
-    const execStartLines = Array.from(contents.matchAll(/^ExecStart=(.*)$/gm)).filter(
-      (entry) => (entry[1]?.trim() ?? "") !== "",
-    );
-    if (execStartLines.length !== 1) return undefined;
-    kind = "systemd";
-    rawProgram = match[2] ?? "";
-    program = unquoteSystemdValue(rawProgram);
-  } else if ((match = LAUNCHD_LEGACY_UNIT.exec(contents)) !== null) {
-    // `<key>Program</key>` overrides ProgramArguments[0] in launchd.
-    if (/<key>Program<\/key>/.test(contents)) return undefined;
-    kind = "launchd";
-    rawProgram = match[2] ?? "";
-    program = unescapeXmlText(rawProgram);
-  } else if ((match = SCHTASKS_LEGACY_UNIT.exec(contents)) !== null) {
-    const commands = Array.from(contents.matchAll(/<Command>([^<]*)<\/Command>/g));
-    const taskCommand = commands[0]?.[1];
+  const systemdDirectives = parseSystemdDirectives(contents);
+  const serviceExecDirectives = systemdDirectives.filter(
+    (directive) =>
+      isServiceSection(directive.section) && SYSTEMD_EXEC_DIRECTIVES.has(directive.key),
+  );
+  const execStartDirectives = serviceExecDirectives.filter(
+    (directive) => directive.key === "ExecStart",
+  );
+  if (serviceExecDirectives.length > 0) {
+    // Reject multi-command, drop-in reset, continuation, or ExecStartPre/Post/Reload units.
     if (
-      commands.length !== 1 ||
-      taskCommand === undefined ||
-      !isConhostCommand(unescapeXmlText(taskCommand.trim()))
+      serviceExecDirectives.length !== 1 ||
+      execStartDirectives.length !== 1 ||
+      execStartDirectives[0] === undefined ||
+      execStartDirectives[0].hasContinuation
     ) {
       return undefined;
     }
-    kind = "schtasks";
-    windowsTask = true;
-    rawProgram = match[2] ?? "";
-    program = unquoteWindowsArgument(rawProgram);
+    const directive = execStartDirectives[0];
+    const tokens = tokenizeSystemdCommand(directive.rawValue);
+    const first = tokens[0];
+    const second = tokens[1];
+    if (first === undefined || second === undefined || second.value !== "__service-launcher") {
+      return undefined;
+    }
+    kind = "systemd";
+    rawProgram = first.raw;
+    program = first.value;
+    replaceStart = directive.valueOffset + first.index;
+    replaceEnd = replaceStart + first.raw.length;
   } else {
-    return undefined;
+    let match: RegExpExecArray | null = null;
+    if ((match = LAUNCHD_LEGACY_UNIT.exec(contents)) !== null) {
+      // `<key>Program</key>` overrides ProgramArguments[0] in launchd.
+      if (/<key>Program<\/key>/.test(contents)) return undefined;
+      kind = "launchd";
+      rawProgram = match[2] ?? "";
+      program = unescapeXmlText(rawProgram);
+      replaceStart = match.index + (match[1]?.length ?? 0);
+      replaceEnd = replaceStart + rawProgram.length;
+    } else if ((match = SCHTASKS_LEGACY_UNIT.exec(contents)) !== null) {
+      const execCount = Array.from(contents.matchAll(/<Exec\b[^>]*>/g)).length;
+      const commands = Array.from(contents.matchAll(/<Command>([^<]*)<\/Command>/g));
+      const taskCommand = commands[0]?.[1];
+      if (
+        execCount > 1 ||
+        commands.length !== 1 ||
+        taskCommand === undefined ||
+        !isSystemConhostCommand(
+          unescapeXmlText(taskCommand.trim()),
+          options.windowsSystemRoot ?? "C:\\Windows",
+        )
+      ) {
+        return undefined;
+      }
+      kind = "schtasks";
+      windowsTask = true;
+      rawProgram = match[2] ?? "";
+      program = unquoteWindowsArgument(rawProgram);
+      replaceStart = match.index + (match[1]?.length ?? 0);
+      replaceEnd = replaceStart + rawProgram.length;
+    } else {
+      return undefined;
+    }
   }
 
   const parsedProgram = windowsTask
@@ -273,23 +581,21 @@ export function migrateServiceUnitToCurrent(
   }
 
   const versionTail = new RegExp(
-    `([\\\\/]runtime[\\\\/])versions([\\\\/])${escapeRegExp(fromVersion)}([\\\\/]${escapeRegExp(exeName)}"?)$`,
+    `([\\\\/]runtime[\\\\/])versions([\\\\/])${escapeRegExp(fromVersion)}([\\\\/]${escapeRegExp(exeName)}["']?)$`,
     windowsTask ? "i" : "",
   );
   const rewrittenProgram = rawProgram.replace(versionTail, "$1current$3");
   if (rewrittenProgram === rawProgram) return undefined;
 
-  const prefix = match[1] ?? "";
-  const suffix = match[3] ?? "";
-  const rewritten =
-    contents.slice(0, match.index) +
-    `${prefix}${rewrittenProgram}${suffix}` +
-    contents.slice(match.index + match[0].length);
+  const rewritten = contents.slice(0, replaceStart) + rewrittenProgram + contents.slice(replaceEnd);
   const expectedPrefix =
     kind === "schtasks"
       ? `${homeDir}${program.includes("\\") ? "\\" : "/"}runtime${program.includes("\\") ? "\\" : "/"}current${program.includes("\\") ? "\\" : "/"}${exeName}`
       : `${homeDir === "/" ? "" : homeDir}/runtime/current/${exeName}`;
-  const verified = serviceUnitProgramOf(rewritten);
+  const verified = serviceUnitProgramOf(
+    rewritten,
+    windowsTask ? { windowsSystemRoot: options.windowsSystemRoot ?? "C:\\Windows" } : undefined,
+  );
   if (
     verified === undefined ||
     normalizeComparablePath(verified, windowsTask) !==

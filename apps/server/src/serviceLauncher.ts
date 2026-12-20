@@ -13,9 +13,9 @@ import * as NodeUtil from "node:util";
 import packageJson from "../package.json" with { type: "json" };
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import {
-  failedLauncherPath,
-  readFailedLauncherVersion,
+  readFailedLauncherRecord,
   reconcileInstalledServiceUnit,
+  recordFailedLauncher,
   replaceFileDurably,
   serviceCurrentDir,
   serviceCurrentEntryPath,
@@ -59,6 +59,8 @@ import {
   SERVER_EXIT_FILE,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_LOCK_FILE,
+  SERVICE_LAUNCHER_PROBE_ENV,
+  SERVICE_LAUNCHER_PROBE_OK,
   SERVICE_SERVING_LOCK_FILE,
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
@@ -97,9 +99,6 @@ export const DELEGATE_EXTRA_GRACE_MS = 10_000;
 // Match contracts' SERVER_EXIT_CODE_STATE_DIR_OWNED without depending on Effect.
 const STATE_DIR_OWNED_EXIT_CODE = 78;
 const HANDOFF_PROBE_TIMEOUT_MS = 30_000;
-/** A launcher started with this set only proves it can load the service state, then exits. */
-const LAUNCHER_PROBE_ENV = "T3_SERVICE_LAUNCHER_PROBE";
-const LAUNCHER_PROBE_OK = "service-launcher-probe-ok";
 /**
  * Set on a launcher's delegate. To move the service to a newer launcher, the delegate exits with
  * HAND_BACK_EXIT_CODE and its parent starts that launcher, so a delegate never starts a launcher.
@@ -977,11 +976,11 @@ function probeLauncher(entryPath: string, environment: NodeJS.ProcessEnv): Promi
       entryPath,
       ["__service-launcher"],
       {
-        env: { ...environment, [LAUNCHER_PROBE_ENV]: "1" },
+        env: { ...environment, [SERVICE_LAUNCHER_PROBE_ENV]: "1" },
         timeout: HANDOFF_PROBE_TIMEOUT_MS,
         killSignal: "SIGKILL",
       },
-      (error, stdout) => resolve(error === null && stdout.includes(LAUNCHER_PROBE_OK)),
+      (error, stdout) => resolve(error === null && stdout.includes(SERVICE_LAUNCHER_PROBE_OK)),
     );
   });
 }
@@ -1109,7 +1108,10 @@ const stopMarkerPath = (baseDir: string) =>
 const restartPendingPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_RESTART_PENDING_FILE);
 const readFailedLauncher = (baseDir: string) =>
-  readFailedLauncherVersion(baseDir).catch(() => undefined);
+  readFailedLauncherRecord(baseDir).then(
+    (record) => record?.failedVersion,
+    () => undefined,
+  );
 
 export class Launcher {
   readonly #baseDir: string;
@@ -1758,11 +1760,13 @@ export class Launcher {
         process.stderr.write(
           `[service-launcher] t3@${target} launcher failed its probe; t3@${own} keeps the service.\n`,
         );
-        await replaceFileDurably(failedLauncherPath(this.#baseDir), `${target}\n`).catch(
-          (cause: unknown) =>
-            process.stderr.write(
-              `[service-launcher] could not record the failed t3@${target} launcher: ${String(cause)}\n`,
-            ),
+        await recordFailedLauncher(this.#baseDir, {
+          failedVersion: target,
+          fallbackVersion: own,
+        }).catch((cause: unknown) =>
+          process.stderr.write(
+            `[service-launcher] could not record the failed t3@${target} launcher: ${String(cause)}\n`,
+          ),
         );
         await this.#reconcileServiceUnit(own, { allowCurrentDowngrade: true });
         return false;
@@ -1791,11 +1795,13 @@ export class Launcher {
         process.stderr.write(
           `[service-launcher] t3@${target} launcher exited (${String(outcome)}); the service restarts.\n`,
         );
-        await replaceFileDurably(failedLauncherPath(this.#baseDir), `${target}\n`).catch(
-          (cause: unknown) =>
-            process.stderr.write(
-              `[service-launcher] could not record the failed t3@${target} launcher: ${String(cause)}\n`,
-            ),
+        await recordFailedLauncher(this.#baseDir, {
+          failedVersion: target,
+          fallbackVersion: own,
+        }).catch((cause: unknown) =>
+          process.stderr.write(
+            `[service-launcher] could not record the failed t3@${target} launcher: ${String(cause)}\n`,
+          ),
         );
         await this.#reconcileServiceUnit(own, { allowCurrentDowngrade: true });
       }
@@ -1838,6 +1844,7 @@ export class Launcher {
     try {
       // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
       const hostPlatform = process.platform;
+      const windowsSystemRoot = this.#environment.SystemRoot ?? this.#environment.windir;
       await reconcileInstalledServiceUnit({
         baseDir: this.#baseDir,
         version,
@@ -1855,6 +1862,7 @@ export class Launcher {
           : { allowCurrentDowngrade: options.allowCurrentDowngrade }),
         allowLocked: hostPlatform === "win32",
         targetPlatform: hostPlatform,
+        ...(windowsSystemRoot === undefined ? {} : { windowsSystemRoot }),
         runtimeExists,
         log: (line) => this.#log(line),
       });
@@ -2043,8 +2051,8 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
         throw new Error(`Selected t3@${state.activeVersion} runtime is missing or incomplete.`);
       }
     }
-    if (process.env[LAUNCHER_PROBE_ENV] === "1") {
-      process.stdout.write(`${LAUNCHER_PROBE_OK}\n`);
+    if (process.env[SERVICE_LAUNCHER_PROBE_ENV] === "1") {
+      process.stdout.write(`${SERVICE_LAUNCHER_PROBE_OK}\n`);
       return;
     }
     const isDelegate = process.env[LAUNCHER_DELEGATE_ENV] === "1";
@@ -2061,9 +2069,8 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     const launcher = new Launcher(baseDir, state, {
       environment,
       ...(serviceUnit === undefined ? {} : { serviceUnit }),
-      ...(!isDelegate && NodeSea.isSea() && process.argv[0] !== undefined
-        ? { startedProgram: process.argv[0] }
-        : {}),
+      // `process.argv0` preserves the pre-symlink path the service manager executed (`runtime/current/t3`).
+      ...(!isDelegate && process.argv0.length > 0 ? { startedProgram: process.argv0 } : {}),
       ...(output === undefined ? {} : { output }),
       ...(windows && !isDelegate ? { lockPath: serviceLauncherLockPath(baseDir) } : {}),
     });

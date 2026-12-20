@@ -1751,6 +1751,111 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
           Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: opaqueBase }),
         );
         assert.deepEqual(removedForeign, ["0.9.0", "1.0.0"]);
+
+        // Wrapper passing an exact version directory (no trailing separator) protects 1.0.0 without matching 1.0.0-rc.1.
+        const { baseDir: dirArgBase, versionsDir: dirArgVersions } = yield* setup([
+          "0.9.0",
+          "1.0.0",
+          "1.0.0-rc.1",
+          "1.1.0",
+        ]);
+        const dirArgUnit = path.join(dirArgBase, "t3code.service");
+        yield* fs.writeFileString(
+          dirArgUnit,
+          `[Service]\nEnvironment=T3CODE_HOME=${dirArgBase}\nExecStart=/usr/local/bin/wrapper ${path.join(dirArgVersions, "1.0.0")}\n`,
+        );
+        const removedDirArg = yield* prunePinnedRuntimes({
+          baseDir: dirArgBase,
+          keep: ["1.1.0"],
+          unitPath: dirArgUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: dirArgBase }),
+        );
+        assert.deepEqual(removedDirArg, ["0.9.0", "1.0.0-rc.1"]);
+        assert.isTrue(yield* fs.exists(path.join(dirArgVersions, "1.0.0")));
+
+        // Wrapper passing the bare `runtime/versions` parent directory is ambiguous and suspends pruning fail-closed.
+        yield* fs.writeFileString(
+          dirArgUnit,
+          `[Service]\nEnvironment=T3CODE_HOME=${dirArgBase}\nExecStart=/usr/local/bin/wrapper ${dirArgVersions}\n`,
+        );
+        const removedBareVersionsDir = yield* prunePinnedRuntimes({
+          baseDir: dirArgBase,
+          keep: ["1.1.0"],
+          unitPath: dirArgUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: dirArgBase }),
+        );
+        assert.deepEqual(removedBareVersionsDir, []);
+        assert.isTrue(yield* fs.exists(path.join(dirArgVersions, "1.0.0")));
+
+        // Two-command systemd unit with `ExecStart =` whitespace protects both referenced versions.
+        const { baseDir: multiBase, versionsDir: multiVersions } = yield* setup([
+          "0.9.0",
+          "1.0.0",
+          "1.1.0",
+        ]);
+        const multiUnit = path.join(multiBase, "t3code.service");
+        yield* fs.writeFileString(
+          multiUnit,
+          [
+            "[Service]",
+            "Type=oneshot",
+            `Environment=T3CODE_HOME=${multiBase}`,
+            `ExecStart=${path.join(multiVersions, "1.1.0", "t3")} __service-launcher`,
+            `ExecStart = ${path.join(multiVersions, "1.0.0", "t3")} __service-launcher`,
+          ].join("\n"),
+        );
+        const removedMulti = yield* prunePinnedRuntimes({
+          baseDir: multiBase,
+          keep: ["1.1.0"],
+          unitPath: multiUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: multiBase }),
+        );
+        assert.deepEqual(removedMulti, ["0.9.0"]);
+        assert.isTrue(yield* fs.exists(path.join(multiVersions, "1.0.0")));
+
+        // If any command in a multi-command unit is opaque, pruning suspends fail-closed.
+        yield* fs.writeFileString(
+          multiUnit,
+          [
+            "[Service]",
+            "Type=oneshot",
+            `Environment=T3CODE_HOME=${multiBase}`,
+            `ExecStart=${path.join(multiVersions, "1.1.0", "t3")} __service-launcher`,
+            "ExecStart = /opt/opaque-helper",
+          ].join("\n"),
+        );
+        const removedOpaqueSecond = yield* prunePinnedRuntimes({
+          baseDir: multiBase,
+          keep: ["1.1.0"],
+          unitPath: multiUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: multiBase }),
+        );
+        assert.deepEqual(removedOpaqueSecond, []);
+        assert.isTrue(yield* fs.exists(path.join(multiVersions, "1.0.0")));
       }),
   );
 

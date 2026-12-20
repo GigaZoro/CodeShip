@@ -9,6 +9,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as Clock from "effect/Clock";
+import * as TestClock from "effect/testing/TestClock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -26,12 +27,14 @@ import { serverTempRoot } from "../serverTemp.testkit.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { DELEGATE_EXTRA_GRACE_MS, SERVER_DRAIN_GRACE_MS } from "../serviceLauncher.ts";
-import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
+import { pinnedRuntimePaths, prunePinnedRuntimes } from "./pinnedRuntime.ts";
 import {
   failedLauncherPath,
   pointServiceCurrentRuntime,
   readCurrentUpdatePending,
   readServiceCurrentVersion,
+  readUnitReloadPending,
+  recordFailedLauncher,
   recordUnitReloadPending,
   serviceCurrentDir,
   serviceCurrentEntryPath,
@@ -45,6 +48,8 @@ import {
   serviceTaskIsDisabled,
   SERVICE_CURRENT_UPDATE_PENDING_FILE,
   SERVICE_ENV_FILE,
+  SERVICE_LAUNCHER_PROBE_ENV,
+  SERVICE_LAUNCHER_PROBE_OK,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
   serviceStateHasPendingUpdate,
@@ -265,6 +270,8 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     launcher?: { readonly close: () => void };
     /** Optional hook invoked after each manager command executes. */
     onCommand?: (command: string) => Effect.Effect<void>;
+    /** Controls `T3_SERVICE_LAUNCHER_PROBE=1` probe verification in `install()`. */
+    launcherProbeOk?: boolean;
     /** Task Scheduler's own copy of the task. */
     task?: { xml: string; enabled: boolean };
   } = {
@@ -331,7 +338,10 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
           control.task.enabled = input.args.includes("/ENABLE");
         }
         if (input.args[0] === "/Delete") delete control.task;
-        if (input.args[0] === "/End") control.launcher?.close();
+        if (input.args[0] === "/End") {
+          control.launcher?.close();
+          delete control.launcher;
+        }
       }
       if (
         !refusedStart &&
@@ -359,9 +369,13 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       ) {
         yield* fs.writeFileString(statePath, control.stateAfterStop);
       }
+      const isLauncherProbe = input.env?.[SERVICE_LAUNCHER_PROBE_ENV] === "1";
       return {
-        stdout:
-          input.command === "busctl"
+        stdout: isLauncherProbe
+          ? control.launcherProbeOk === false
+            ? ""
+            : `${SERVICE_LAUNCHER_PROBE_OK}\n`
+          : input.command === "busctl"
             ? JSON.stringify({
                 type: "as",
                 data: [
@@ -389,22 +403,27 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                       : "",
         stderr: "",
         code: ChildProcessSpawner.ExitCode(
-          taskMissing && input.args.includes("/HRESULT")
-            ? 0x80070002
-            : failed ||
-                taskMissing ||
-                unitOutsideManager ||
-                ((command === "systemctl --user show-environment" || input.command === "busctl") &&
-                  (!control.managerReachable ||
-                    (control.busNeedsRuntimeDir && input.env?.XDG_RUNTIME_DIR === undefined))) ||
-                (input.command === "loginctl" &&
-                  input.args[0] === "show-user" &&
-                  control.linger === undefined) ||
-                (input.args[1] === "is-active" && !control.active) ||
-                (input.command === "launchctl" && input.args[0] === "print" && !control.active) ||
-                (input.args[1] === "is-enabled" && !control.enabled)
+          isLauncherProbe
+            ? control.launcherProbeOk === false
               ? 1
-              : 0,
+              : 0
+            : taskMissing && input.args.includes("/HRESULT")
+              ? 0x80070002
+              : failed ||
+                  taskMissing ||
+                  unitOutsideManager ||
+                  ((command === "systemctl --user show-environment" ||
+                    input.command === "busctl") &&
+                    (!control.managerReachable ||
+                      (control.busNeedsRuntimeDir && input.env?.XDG_RUNTIME_DIR === undefined))) ||
+                  (input.command === "loginctl" &&
+                    input.args[0] === "show-user" &&
+                    control.linger === undefined) ||
+                  (input.args[1] === "is-active" && !control.active) ||
+                  (input.command === "launchctl" && input.args[0] === "print" && !control.active) ||
+                  (input.args[1] === "is-enabled" && !control.enabled)
+                ? 1
+                : 0,
         ),
         timedOut: false,
         stdoutTruncated: false,
@@ -1955,13 +1974,39 @@ it.layer(NodeServices.layer)("Task Scheduler boot service", (it) => {
         yield* Effect.promise(() =>
           pointServiceCurrentRuntime(baseDir, "1.2.3", { targetPlatform: "win32" }),
         );
-        yield* fs.writeFileString(failedLauncherPath(baseDir, path), "1.2.4\n");
+        yield* Effect.promise(() =>
+          recordFailedLauncher(baseDir, { failedVersion: "1.2.4", fallbackVersion: "1.2.3" }),
+        );
         yield* fs.writeFileString(pendingMarker, "1.2.4\n");
         expect(yield* updated.restart).toBe("restarted");
         expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
         expect(yield* Effect.promise(() => readCurrentUpdatePending(baseDir))).toEqual({
           pending: false,
         });
+
+        // Interrupted recovery: current still points at failed 1.2.4, so restart must repair it back to 1.2.3 before activation.
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, "1.2.4", { targetPlatform: "win32" }),
+        );
+        holdLauncherLock();
+        expect(yield* updated.restart).toBe("restarted");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+
+        // Deferred install of failed 1.2.4 must fail the launcher probe, leaving 1.2.3 current and .failed-launcher intact.
+        control.launcherProbeOk = false;
+        const installError = yield* updated.install({ start: false }).pipe(Effect.flip);
+        expect(installError).toMatchObject({
+          _tag: "BootServiceCommandError",
+          step: "verifying the service launcher",
+        });
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+        expect(yield* fs.exists(failedLauncherPath(baseDir, path))).toBe(true);
+
+        // Once 1.2.4 passes its launcher probe, install publishes 1.2.4 and clears .failed-launcher.
+        control.launcherProbeOk = true;
+        yield* updated.install({ start: false });
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.4");
+        expect(yield* fs.exists(failedLauncherPath(baseDir, path))).toBe(false);
       }),
   );
 });
@@ -2080,5 +2125,79 @@ it.layer(posixServiceFixtures)("launchd boot service environment", (it) => {
       expect(yield* fs.exists(markerPath)).toBe(false);
       expect((yield* service.status).current).toBe(true);
     }),
+  );
+
+  it.effect(
+    "preserves suspendPrune in .unit-reload-pending when deferred install overwrites an opaque launchd wrapper",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir } = yield* makeHarness("darwin");
+        const path = yield* Path.Path;
+        const plan = yield* service.install();
+        // Stage an older settled version 1.0.0 and replace the installed plist with an opaque wrapper.
+        const version100 = path.join(baseDir, "runtime", "versions", "1.0.0");
+        yield* fs.makeDirectory(version100, { recursive: true });
+        yield* fs.writeFileString(path.join(version100, "t3"), "v1.0.0");
+        const sentinel = path.join(version100, ".install-complete");
+        yield* fs.writeFileString(sentinel, "1.0.0\n");
+        yield* fs.utimes(sentinel, 0, 0);
+        yield* fs.writeFileString(
+          plan.unitPath,
+          [
+            "<plist><dict>",
+            "<key>ProgramArguments</key><array><string>/opt/opaque-wrapper</string><string>__service-launcher</string></array>",
+            `<key>EnvironmentVariables</key><dict><key>T3CODE_HOME</key><string>${baseDir}</string></dict>`,
+            "</dict></plist>",
+          ].join("\n"),
+        );
+
+        // Deferred install rewrites the plist on disk without reloading launchd, preserving suspendPrune: true.
+        yield* service.install({ start: false });
+        expect(yield* Effect.promise(() => readUnitReloadPending(baseDir))).toMatchObject({
+          pending: true,
+          suspendPrune: true,
+        });
+
+        // Pruning while launchd still holds the opaque wrapper must stay suspended and keep 1.0.0.
+        const lsofRunner = ProcessRunner.ProcessRunner.of({
+          run: () =>
+            Effect.succeed({
+              stdout: "p1\nftxt\nn/sbin/launchd\n",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            }),
+        });
+        yield* TestClock.setTime(24 * 60 * 60 * 1_000);
+        const removedBeforeReload = yield* prunePinnedRuntimes({
+          baseDir,
+          keep: ["1.2.3"],
+          unitPath: plan.unitPath,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: baseDir }),
+          Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner),
+        );
+        expect(removedBeforeReload).toEqual([]);
+        expect(yield* fs.exists(version100)).toBe(true);
+
+        // Restart reloads launchd, clears .unit-reload-pending, and allows pruning 1.0.0.
+        expect(yield* service.restart).toBe("restarted");
+        expect((yield* Effect.promise(() => readUnitReloadPending(baseDir))).pending).toBe(false);
+        const removedAfterReload = yield* prunePinnedRuntimes({
+          baseDir,
+          keep: ["1.2.3"],
+          unitPath: plan.unitPath,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: baseDir }),
+          Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner),
+        );
+        expect(removedAfterReload).toEqual(["1.0.0"]);
+      }),
   );
 });

@@ -39,11 +39,13 @@ import {
 import {
   compareExactServiceVersions,
   decodeServiceUnit,
+  extractExactVersionsUnder,
   isExactServiceVersion,
   normalizeComparablePath,
   parseServiceState,
+  referencesPathOrDescendant,
   serviceUnitBaseDirOf,
-  serviceUnitInvocationTokensOf,
+  serviceUnitInvocationsOf,
   serviceUnitProgramOf,
   SERVICE_STATE_FILE,
 } from "./serviceProtocol.ts";
@@ -1208,6 +1210,102 @@ const expandReferenceTargets = Effect.fn("cloud.pinned_runtime.expand_reference_
   },
 );
 
+const invocationEstablished = (input: {
+  readonly expanded: ReadonlyArray<string>;
+  readonly versionDirs: ReadonlyArray<string>;
+  readonly currentDirs: ReadonlyArray<string>;
+  readonly windows: boolean;
+}): boolean => {
+  // Reject bare `runtime/versions` references that do not identify a specific exact version.
+  const referencesAmbiguousVersionsDir = input.expanded.some((entry) =>
+    input.versionDirs.some(
+      (dir) =>
+        referencesPathOrDescendant(entry, dir, input.windows) &&
+        extractExactVersionsUnder(entry, dir, input.windows).length === 0,
+    ),
+  );
+  if (referencesAmbiguousVersionsDir) return false;
+  return input.expanded.some(
+    (entry) =>
+      input.versionDirs.some(
+        (dir) => extractExactVersionsUnder(entry, dir, input.windows).length > 0,
+      ) || input.currentDirs.some((dir) => referencesPathOrDescendant(entry, dir, input.windows)),
+  );
+};
+
+/**
+ * Shared conservative dependency analyzer for installed and pending service units.
+ * Expands every command invocation token and sets `suspendPrune: true` whenever any invocation
+ * serving this home has unestablished or ambiguous runtime dependencies.
+ */
+export const analyzeServiceUnitReferences = Effect.fn("cloud.pinned_runtime.analyze_unit")(
+  function* (input: { readonly baseDir: string; readonly unitText: string }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
+    const windows = platform === "win32";
+    const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
+    const [realVersionsDir, realBaseDir] = yield* Effect.all([
+      fs.realPath(versionsDir).pipe(Effect.orElseSucceed(() => versionsDir)),
+      fs.realPath(input.baseDir).pipe(Effect.orElseSucceed(() => path.resolve(input.baseDir))),
+    ]);
+    const versionDirs = [versionsDir, realVersionsDir];
+    const currentDirs = [
+      serviceCurrentDir(input.baseDir, path),
+      serviceCurrentDir(realBaseDir, path),
+    ];
+
+    const unitBaseDir = serviceUnitBaseDirOf(input.unitText);
+    const realUnitBaseDir =
+      unitBaseDir === undefined
+        ? undefined
+        : yield* fs
+            .realPath(unitBaseDir)
+            .pipe(Effect.orElseSucceed(() => path.resolve(unitBaseDir)));
+    const unitServesOtherHome =
+      realUnitBaseDir !== undefined &&
+      normalizeComparablePath(realUnitBaseDir, windows) !==
+        normalizeComparablePath(realBaseDir, windows);
+
+    const invocations = serviceUnitInvocationsOf(input.unitText);
+    const unitProgram = serviceUnitProgramOf(input.unitText);
+    const allTokens = new Set<string>();
+    const allExpanded: Array<string> = [];
+    let suspendPrune = !unitServesOtherHome && invocations.length === 0;
+
+    for (const invocation of invocations) {
+      const expandedForInvocation: Array<string> = [];
+      for (const token of invocation) {
+        allTokens.add(token);
+        expandedForInvocation.push(token);
+        expandedForInvocation.push(...(yield* expandReferenceTargets(token)));
+      }
+      allExpanded.push(...expandedForInvocation);
+      if (
+        !unitServesOtherHome &&
+        !invocationEstablished({
+          expanded: expandedForInvocation,
+          versionDirs,
+          currentDirs,
+          windows,
+        })
+      ) {
+        suspendPrune = true;
+      }
+    }
+    if (unitProgram !== undefined && !allTokens.has(unitProgram)) {
+      allTokens.add(unitProgram);
+      allExpanded.push(unitProgram);
+      allExpanded.push(...(yield* expandReferenceTargets(unitProgram)));
+    }
+    return {
+      tokens: Array.from(allTokens),
+      expanded: allExpanded,
+      suspendPrune,
+    };
+  },
+);
+
 const withPruneSelectionLock = <A, E, R>(
   lockTarget: string,
   effect: Effect.Effect<A, E, R>,
@@ -1279,9 +1377,7 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
   if (Option.isNone(executables)) return pruned;
   const launcherTargets = yield* shellLauncherTargets(input.baseDir);
   const platform = yield* HostProcess.Platform;
-  // Windows paths are case-insensitive, and shims and process lists need not agree on case or slash style.
-  const foldCase = (value: string) =>
-    platform === "win32" ? value.replaceAll("/", "\\").toLowerCase() : value;
+  const windows = platform === "win32";
   const initialExpanded: Array<string> = [];
   for (const reference of input.references) {
     initialExpanded.push(reference);
@@ -1329,13 +1425,33 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
     if (Option.isNone(reloadPending) || reloadPending.value.suspendPrune) return;
 
     // Process executables are resolved, so they name the real path of a symlinked T3 home.
-    const realVersionsDir = yield* fs
-      .realPath(versionsDir)
-      .pipe(Effect.orElseSucceed(() => versionsDir));
+    const [realVersionsDir, realBaseDir] = yield* Effect.all([
+      fs.realPath(versionsDir).pipe(Effect.orElseSucceed(() => versionsDir)),
+      fs.realPath(input.baseDir).pipe(Effect.orElseSucceed(() => path.resolve(input.baseDir))),
+    ]);
+    const versionDirs = [versionsDir, realVersionsDir];
+    const currentDirs = [
+      serviceCurrentDir(input.baseDir, path),
+      serviceCurrentDir(realBaseDir, path),
+    ];
     const lockedExpanded: Array<string> = [...initialExpanded];
-    for (const previousProgram of reloadPending.value.programs) {
-      lockedExpanded.push(previousProgram);
-      lockedExpanded.push(...(yield* expandReferenceTargets(previousProgram)));
+    if (reloadPending.value.pending) {
+      const pendingExpanded: Array<string> = [];
+      for (const previousProgram of reloadPending.value.programs) {
+        pendingExpanded.push(previousProgram);
+        pendingExpanded.push(...(yield* expandReferenceTargets(previousProgram)));
+      }
+      if (
+        !invocationEstablished({
+          expanded: pendingExpanded,
+          versionDirs,
+          currentDirs,
+          windows,
+        })
+      ) {
+        return;
+      }
+      lockedExpanded.push(...pendingExpanded);
     }
     if (input.unitPath !== undefined) {
       const unitBytes = yield* fs.readFile(input.unitPath).pipe(
@@ -1346,61 +1462,25 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
       );
       if (unitBytes === undefined) return;
       if (Option.isSome(unitBytes)) {
-        const unitText = decodeServiceUnit(unitBytes.value);
-        const unitProgram = serviceUnitProgramOf(unitText);
-        const candidateTokens = new Set<string>(serviceUnitInvocationTokensOf(unitText));
-        if (unitProgram !== undefined) candidateTokens.add(unitProgram);
-        const unitExpanded: Array<string> = [];
-        for (const token of candidateTokens) {
-          unitExpanded.push(token);
-          unitExpanded.push(...(yield* expandReferenceTargets(token)));
-        }
-        lockedExpanded.push(...unitExpanded);
-
-        const unitBaseDir = serviceUnitBaseDirOf(unitText);
-        const realBaseDir = yield* fs
-          .realPath(input.baseDir)
-          .pipe(Effect.orElseSucceed(() => path.resolve(input.baseDir)));
-        const realUnitBaseDir =
-          unitBaseDir === undefined
-            ? undefined
-            : yield* fs
-                .realPath(unitBaseDir)
-                .pipe(Effect.orElseSucceed(() => path.resolve(unitBaseDir)));
-        const windows = platform === "win32";
-        const unitServesOtherHome =
-          realUnitBaseDir !== undefined &&
-          normalizeComparablePath(realUnitBaseDir, windows) !==
-            normalizeComparablePath(realBaseDir, windows);
-        if (!unitServesOtherHome) {
-          const currentDir = serviceCurrentDir(input.baseDir, path);
-          const realCurrentDir = serviceCurrentDir(realBaseDir, path);
-          const knownRuntimePrefixes = [
-            versionsDir,
-            realVersionsDir,
-            currentDir,
-            realCurrentDir,
-          ].map((dir) => foldCase(dir + path.sep));
-          const established = unitExpanded.some((entry) => {
-            const folded = foldCase(entry);
-            return knownRuntimePrefixes.some((prefix) => folded.includes(prefix));
-          });
-          // Fail closed for an opaque custom wrapper whose target runtime cannot be established.
-          if (!established) return;
-        }
+        const analysis = yield* analyzeServiceUnitReferences({
+          baseDir: input.baseDir,
+          unitText: decodeServiceUnit(unitBytes.value),
+        });
+        if (analysis.suspendPrune) return;
+        lockedExpanded.push(...analysis.expanded);
       }
     }
 
-    const references = [executables.value, ...launcherTargets, ...lockedExpanded].map(foldCase);
+    const references = [executables.value, ...launcherTargets, ...lockedExpanded];
 
     for (const version of completed) {
       const versionDir = path.join(versionsDir, version);
-      const prefixes = [versionDir, path.join(realVersionsDir, version)].map((dir) =>
-        foldCase(dir + path.sep),
-      );
+      const candidateDirs = [versionDir, path.join(realVersionsDir, version)];
       if (
         keep.has(version) ||
-        references.some((reference) => prefixes.some((prefix) => reference.includes(prefix)))
+        references.some((reference) =>
+          candidateDirs.some((dir) => referencesPathOrDescendant(reference, dir, windows)),
+        )
       ) {
         continue;
       }

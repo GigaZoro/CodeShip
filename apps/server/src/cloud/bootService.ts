@@ -22,9 +22,10 @@ import {
   clearCurrentUpdatePending,
   clearUnitReloadPending,
   failedLauncherPath,
+  findWorkingFallbackLauncherVersion,
   pointServiceCurrentRuntime,
   readCurrentUpdatePending,
-  readFailedLauncherVersion,
+  readFailedLauncherRecord,
   readServiceCurrentVersion,
   readUnitReloadPending,
   recordUnitReloadPending,
@@ -40,6 +41,7 @@ import {
   waitForServiceLauncherExit,
 } from "../serviceLauncher.ts";
 import {
+  analyzeServiceUnitReferences,
   ensurePinnedRuntimeInstalled,
   readRuntimeSentinel,
   launcherOwnsVersionsDir,
@@ -49,6 +51,8 @@ import {
   PinnedRuntimeInstallError,
 } from "./pinnedRuntime.ts";
 import {
+  SERVICE_LAUNCHER_PROBE_ENV,
+  SERVICE_LAUNCHER_PROBE_OK,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
@@ -60,8 +64,6 @@ import {
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf as bootServiceBaseDirOf,
   serviceUnitEnvironmentValueOf,
-  serviceUnitInvocationTokensOf,
-  serviceUnitProgramOf as bootServiceProgramOf,
   parseServiceState,
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
@@ -1036,14 +1038,50 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       () => operation,
       (release) => Effect.sync(release),
     );
+  const runtimeIsComplete = Effect.fn("cloud.boot_service.runtime_is_complete")(function* (
+    version: string,
+  ) {
+    const versionPaths = pinnedRuntimePaths(path, input.baseDir, version, platform);
+    const [entryExists, sentinel] = yield* Effect.all([
+      fs.exists(versionPaths.entryPath).pipe(Effect.orElseSucceed(() => false)),
+      readRuntimeSentinel(versionPaths.sentinelPath),
+    ]);
+    return entryExists && Option.isSome(sentinel) && sentinel.value.trim() === version;
+  });
+
+  const probeServiceLauncher = Effect.fn("cloud.boot_service.probe_service_launcher")(function* (
+    entryPath: string,
+  ) {
+    const result = yield* runner
+      .run({
+        command: entryPath,
+        args: ["__service-launcher", "--base-dir", input.baseDir],
+        env: { T3CODE_HOME: input.baseDir, [SERVICE_LAUNCHER_PROBE_ENV]: "1" },
+        timeout: Duration.seconds(30),
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) => new BootServiceCommandError({ step: "verifying the service launcher", cause }),
+        ),
+      );
+    if (result.code !== 0 || !result.stdout.includes(SERVICE_LAUNCHER_PROBE_OK)) {
+      return yield* new BootServiceCommandError({
+        step: "verifying the service launcher",
+        exitCode: Number(result.code),
+        stdoutLength: result.stdout.length,
+        stderrLength: result.stderr.length,
+      });
+    }
+  });
+
   const refreshCurrentRuntime = (options: { readonly allowLocked: boolean }) =>
     withSelectionLock(
       statePath,
       Effect.gen(function* () {
-        const [stateText, failedLauncher, pendingCurrent] = yield* Effect.all([
+        const [stateText, failedRecord, pendingCurrent] = yield* Effect.all([
           fs.readFileString(statePath).pipe(Effect.option),
           Effect.tryPromise({
-            try: () => readFailedLauncherVersion(input.baseDir),
+            try: () => readFailedLauncherRecord(input.baseDir),
             catch: (cause) => new BootServiceInstallError({ cause }),
           }),
           Effect.tryPromise({
@@ -1056,12 +1094,49 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           : undefined;
         const targetVersion = activeVersion ?? pendingCurrent.version;
         if (targetVersion === undefined) return;
-        if (failedLauncher === targetVersion) {
-          if (pendingCurrent.pending && pendingCurrent.version === failedLauncher) {
+        if (failedRecord !== undefined && failedRecord.failedVersion === targetVersion) {
+          if (pendingCurrent.pending && pendingCurrent.version === failedRecord.failedVersion) {
             yield* Effect.tryPromise({
               try: () => clearCurrentUpdatePending(input.baseDir),
               catch: (cause) => new BootServiceInstallError({ cause }),
             }).pipe(Effect.ignore);
+          }
+          const currentVersion = yield* Effect.tryPromise({
+            try: () => readServiceCurrentVersion(input.baseDir),
+            catch: (cause) => new BootServiceInstallError({ cause }),
+          }).pipe(Effect.orElseSucceed(() => undefined));
+          if (currentVersion === failedRecord.failedVersion) {
+            const services = yield* Effect.context<never>();
+            const runPromise = Effect.runPromiseWith(services);
+            const fallback = yield* Effect.tryPromise({
+              try: () =>
+                findWorkingFallbackLauncherVersion(input.baseDir, failedRecord, (_dir, version) =>
+                  runPromise(runtimeIsComplete(version)),
+                ),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            });
+            if (fallback === undefined) {
+              return yield* new BootServiceInstallError({
+                cause: new Error(
+                  `Stable launcher still points to failed launcher t3@${failedRecord.failedVersion} and no working fallback runtime is installed.`,
+                ),
+              });
+            }
+            const repaired = yield* Effect.tryPromise({
+              try: () =>
+                pointServiceCurrentRuntime(input.baseDir, fallback, {
+                  targetPlatform: platform,
+                  allowLocked: options.allowLocked,
+                }),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            });
+            yield* Effect.logWarning(
+              repaired.locked
+                ? "Deferred repair of failed stable launcher until the running service stops."
+                : "Repaired stable launcher away from a failed launcher before restart.",
+              { failedVersion: failedRecord.failedVersion, fallbackVersion: fallback },
+            );
+            return;
           }
           yield* Effect.logWarning(
             "Skipping stable launcher refresh for a version whose launcher previously failed.",
@@ -1069,12 +1144,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           );
           return;
         }
-        const activePaths = pinnedRuntimePaths(path, input.baseDir, targetVersion, platform);
-        const [entryExists, sentinel] = yield* Effect.all([
-          fs.exists(activePaths.entryPath),
-          readRuntimeSentinel(activePaths.sentinelPath),
-        ]);
-        if (entryExists && Option.isSome(sentinel) && sentinel.value.trim() === targetVersion) {
+        if (yield* runtimeIsComplete(targetVersion)) {
           const published = yield* Effect.tryPromise({
             try: () =>
               pointServiceCurrentRuntime(input.baseDir, targetVersion, {
@@ -1091,10 +1161,6 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           }
         }
       }),
-    ).pipe(
-      Effect.mapError((cause) =>
-        cause._tag === "PlatformError" ? new BootServiceInstallError({ cause }) : cause,
-      ),
     );
   const refreshWindowsCurrentRuntimeInHandoff = refreshCurrentRuntime({
     allowLocked: true,
@@ -1475,6 +1541,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const installed = yield* fs
       .exists(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+    // If this version was recorded as a failed launcher, verify its launcher probe BEFORE
+    // stopping the running working service or mutating any selection files.
+    const preStopFailedRecord = yield* Effect.tryPromise({
+      try: () => readFailedLauncherRecord(input.baseDir),
+      catch: (cause) => new BootServiceInstallError({ cause }),
+    });
+    let probedFailedLauncher = false;
+    if (preStopFailedRecord?.failedVersion === input.cliVersion) {
+      yield* probeServiceLauncher(runtimePaths.entryPath);
+      probedFailedLauncher = true;
+    }
     // Stop outside the selection lock: the launcher may be waiting to acquire it.
     const start = options?.start !== false;
     if (installed && start && runningInsideService && manager.kind === "systemd") {
@@ -1566,6 +1643,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               cause: new Error(`Pinned runtime t3@${input.cliVersion} is missing or incomplete.`),
             });
           }
+          const failedRecord = yield* Effect.tryPromise({
+            try: () => readFailedLauncherRecord(input.baseDir),
+            catch: (cause) => new BootServiceInstallError({ cause }),
+          });
+          if (failedRecord?.failedVersion === input.cliVersion && !probedFailedLauncher) {
+            yield* probeServiceLauncher(runtimePaths.entryPath);
+          }
           yield* fs
             .makeDirectory(path.dirname(unitPath), { recursive: true })
             .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
@@ -1607,30 +1691,26 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               "Stable service launcher is locked by a running process; deferred update until restart.",
               { version: input.cliVersion },
             );
-          } else {
-            const failedLauncher = yield* Effect.tryPromise({
-              try: () => readFailedLauncherVersion(input.baseDir),
-              catch: (cause) => new BootServiceInstallError({ cause }),
-            }).pipe(Effect.orElseSucceed(() => undefined));
-            if (failedLauncher === input.cliVersion) {
-              yield* fs
-                .remove(failedLauncherPath(input.baseDir, path), { force: true })
-                .pipe(Effect.ignore);
-            }
+          }
+          if (failedRecord?.failedVersion === input.cliVersion) {
+            yield* fs
+              .remove(failedLauncherPath(input.baseDir, path), { force: true })
+              .pipe(Effect.ignore);
           }
           const unit = manager.render(plan);
           if (currentlyInstalled && previousUnit !== unit) {
-            const previousProgram = bootServiceProgramOf(previousUnit);
-            const previousTokens = Array.from(
-              new Set([
-                ...(previousProgram === undefined ? [] : [previousProgram]),
-                ...serviceUnitInvocationTokensOf(previousUnit),
-              ]),
+            const previousAnalysis = yield* analyzeServiceUnitReferences({
+              baseDir: input.baseDir,
+              unitText: previousUnit,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+              Effect.provideService(HostProcess.Platform, platform),
             );
             yield* Effect.tryPromise({
               try: () =>
-                recordUnitReloadPending(input.baseDir, previousTokens, {
-                  suspendPrune: previousTokens.length === 0,
+                recordUnitReloadPending(input.baseDir, previousAnalysis.tokens, {
+                  suspendPrune: previousAnalysis.suspendPrune,
                 }),
               catch: (cause) => new BootServiceInstallError({ cause }),
             });
@@ -1847,7 +1927,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           ? [...(yield* readSchtasksProblems(Option.some(unit)))]
           : [...(yield* readLaunchdProblems())];
     if (yield* fs.exists(restartPendingPath)) problems.push("restart-pending");
-    const [unitReloadPending, currentUpdatePending] = yield* Effect.all([
+    const [unitReloadPending, currentUpdatePending, failedLauncher] = yield* Effect.all([
       Effect.tryPromise({
         try: () => readUnitReloadPending(input.baseDir).then((marker) => marker.pending),
         catch: (cause) => new BootServiceInstallError({ cause }),
@@ -1856,8 +1936,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         try: () => readCurrentUpdatePending(input.baseDir).then((marker) => marker.pending),
         catch: (cause) => new BootServiceInstallError({ cause }),
       }).pipe(Effect.orElseSucceed(() => true)),
+      Effect.tryPromise({
+        try: () => readFailedLauncherRecord(input.baseDir),
+        catch: (cause) => new BootServiceInstallError({ cause }),
+      }).pipe(Effect.orElseSucceed(() => undefined)),
     ]);
-    if ((unitReloadPending || currentUpdatePending) && !problems.includes("restart-pending")) {
+    const currentPointsAtFailedLauncher =
+      failedLauncher !== undefined && currentVersion === failedLauncher.failedVersion;
+    if (
+      (unitReloadPending || currentUpdatePending || currentPointsAtFailedLauncher) &&
+      !problems.includes("restart-pending")
+    ) {
       problems.push("restart-pending");
     }
     return {
