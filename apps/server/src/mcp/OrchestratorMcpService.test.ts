@@ -5603,8 +5603,8 @@ describe("OrchestratorMcpService provider resolution", () => {
             .pipe(Effect.result);
         }).pipe(
           Effect.provide(
-            // Short memory too: the repo-cap queue starts the child, so it does not wait for both.
-            layerOrchestratorServiceWithGit({}, MemoryAdmission.layerTest(memoryShortage)).pipe(
+            // Memory is fine now, but the child starts when a slot frees, so memory is judged then.
+            layerOrchestratorServiceWithGit({}, MemoryAdmission.layerTest()).pipe(
               Layer.provide(
                 Layer.merge(
                   spawnDependencies({ tasks, dispatched, childRuns: [childRun] }),
@@ -5633,7 +5633,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.equal(command?.type, "delegated_task.request");
         if (command?.type !== "delegated_task.request") return;
         assert.equal(command.holdForRepoCap, true);
-        assert.isUndefined(command.waitForMemory);
+        assert.equal(command.waitForMemory, true);
         assert.isUndefined(command.repoCapBypass);
       }),
   );
@@ -15112,7 +15112,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const fifth = yield* runDelegate({ activeCount: 4 });
         assert.equal(fifth.localDispatches, 1);
         assert.deepEqual(fifth.dispatchedBypasses, [undefined]);
-        assert.deepEqual(fifth.dispatchedHolds, [{ holdForRepoCap: true }]);
+        assert.deepEqual(fifth.dispatchedHolds, [{ holdForRepoCap: true, waitForMemory: true }]);
         // Red checks on main do not clear when a slot frees, so that full cap still refuses.
         const mainRed = yield* runDelegate({ activeCount: 4, mainRed: true });
         assert.equal(mainRed.outcome._tag, "Failure");
@@ -15128,7 +15128,9 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.deepEqual(personRequested.dispatchedHolds, [{}]);
         const agentRequested = yield* runDelegate({ activeCount: 4, turnStartedBy: "agent" });
         assert.deepEqual(agentRequested.dispatchedBypasses, [undefined]);
-        assert.deepEqual(agentRequested.dispatchedHolds, [{ holdForRepoCap: true }]);
+        assert.deepEqual(agentRequested.dispatchedHolds, [
+          { holdForRepoCap: true, waitForMemory: true },
+        ]);
         const exempted = yield* runDelegate({ activeCount: 4, capExemption: "incident" });
         assert.deepEqual(exempted.dispatchedBypasses, ["incident"]);
         const underCap = yield* runDelegate({ activeCount: 3, turnStartedBy: "person" });
@@ -15309,8 +15311,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           "this machine's seat admission ran for a child on a named machine",
         );
         assert.equal(remoteOrdinary.localDispatches, 0);
-        // The same delegation without a named machine, or naming this one, waits here for a slot;
-        // the repo-cap queue that starts it does not also hold it for memory.
+        // The same delegation without a named machine, or naming this one, waits here for a slot,
+        // and then for memory, which is judged when its slot comes.
         for (const targetEnvironmentId of [undefined, localEnvId]) {
           const localOrdinary = yield* runDelegate({
             activeCount: 4,
@@ -15318,7 +15320,9 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             turnStartedBy: "agent",
             ...(targetEnvironmentId === undefined ? {} : { targetEnvironmentId }),
           });
-          assert.deepEqual(localOrdinary.dispatchedHolds, [{ holdForRepoCap: true }]);
+          assert.deepEqual(localOrdinary.dispatchedHolds, [
+            { holdForRepoCap: true, waitForMemory: true },
+          ]);
           assert.deepEqual(localOrdinary.remoteDelegations, []);
         }
 
@@ -15394,7 +15398,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly activeCount: number;
           readonly threads: ReadonlyArray<{
             readonly title: string;
-            readonly prompt: string;
+            readonly prompt?: string;
             readonly interactionMode?: "default" | "plan";
           }>;
           readonly existingReceiptIndices?: ReadonlyArray<number>;
@@ -15518,6 +15522,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         });
         assert.isTrue(overBatch.dispatched > 0);
         assert.isTrue(overBatch.heldCreates.every((held) => held));
+        // A thread without a prompt has no first run to hold, so a batch with one is refused.
+        const promptlessBatch = yield* runCreateThreads({
+          activeCount: 2,
+          threads: [
+            { title: "One", prompt: "First" },
+            { title: "Two", prompt: "Second" },
+            { title: "Idle" },
+          ],
+        });
+        assert.equal(promptlessBatch.dispatched, 0);
+        assert.equal(promptlessBatch.outcome._tag, "Failure");
+        if (promptlessBatch.outcome._tag === "Failure") {
+          assert.equal(promptlessBatch.outcome.failure.code, "repo_capacity_full");
+        }
 
         // 2/4 active + requesting 2 implementation threads -> allowed through to dispatch.
         const fitsBatch = yield* runCreateThreads({

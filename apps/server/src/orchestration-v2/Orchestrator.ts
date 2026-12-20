@@ -1772,14 +1772,15 @@ function releasedForFailure(
 }
 
 // Stop can replace a failure hold. A person's release acknowledges the latest
-// failure even then, but never a later failure of the same retried run.
+// failure even then, but never a later failure of the same retried run. It starts at once, so
+// it drops the memory wait an agent's held delegation carries.
 function releaseQueueByUser(
   run: OrchestrationV2Run,
   latest: OrchestrationV2Run | null | undefined,
   draining: boolean,
 ): OrchestrationV2Run {
   return {
-    ...withQueueHold(run, false),
+    ...withoutMemoryAdmission(withQueueHold(run, false)),
     ...(latest && (latest.status === "failed" || interruptedAtToolLimit(latest))
       ? {
           queueReleasedForFailure: {
@@ -4738,6 +4739,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             queueDelivery,
           ),
         };
+        const startRequest = needsWorkspacePreparation
+          ? ({ type: "workspace.prepare", runId: queuedRun.id } as const)
+          : ({ type: "provider-turn.start", runId: queuedRun.id } as const);
         const userTurnItem: OrchestrationV2TurnItem = {
           ...(legacyQueuedTurnItem ?? {
             id: idAllocator.derive.userTurnItem({ messageId: queuedMessage.id }),
@@ -5092,21 +5096,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 detail: detachReason,
               },
             })),
-            needsWorkspacePreparation
-              ? {
-                  // A restart can return this run to the queue after its previous start effect was cancelled.
-                  id: `effect:${commandId}:workspace.prepare:${queuedRun.id}:${yield* idAllocator.allocate.event()}`,
-                  commandId,
-                  threadId,
-                  request: { type: "workspace.prepare" as const, runId: queuedRun.id },
-                }
-              : {
-                  // A restart can return this run to the queue after its previous start effect was cancelled.
-                  id: `effect:${commandId}:provider-turn.start:${queuedRun.id}:${yield* idAllocator.allocate.event()}`,
-                  commandId,
-                  threadId,
-                  request: { type: "provider-turn.start" as const, runId: queuedRun.id },
-                },
+            // A run that waits for memory is started by the memory admission queue.
+            ...(orchestrationV2RunAwaitsMemory(startingRun)
+              ? []
+              : [
+                  {
+                    // A restart can return this run to the queue after its previous start effect was cancelled.
+                    id: `effect:${commandId}:${startRequest.type}:${queuedRun.id}:${yield* idAllocator.allocate.event()}`,
+                    commandId,
+                    threadId,
+                    request: startRequest,
+                  },
+                ]),
           ],
         );
         options?.onAdmitted?.();
@@ -11817,7 +11818,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : queueForProviderRecovery
             ? { queueHeld: true, queueHeldByFailure: latestRun.id }
             : joinsRepoCapQueue
-              ? { queueHeld: true, queueHeldByRepoCap: true }
+              ? {
+                  queueHeld: true,
+                  queueHeldByRepoCap: true,
+                  // Memory is judged when the queue admits it, not while it waits for a slot.
+                  ...(options?.waitsForMemory === true ? waitingForMemorySince(now) : {}),
+                }
               : worktreeMissingRun !== undefined ||
                   stoppedSteerRun !== undefined ||
                   steerFollowUpSource?.status === "cancelled" ||

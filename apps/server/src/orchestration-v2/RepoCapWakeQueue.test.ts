@@ -127,6 +127,53 @@ const runsOf = (threadId: ThreadId) =>
     return (yield* orchestrator.getThreadProjection(threadId)).runs;
   });
 
+const worktreeSetup = { type: "worktree", baseRef: "main" } as const;
+
+/** A task an agent delegates at the cap, as `delegate_task` asks for it, and its held first run. */
+const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
+  name: string,
+  options: { readonly memory: boolean; readonly workspace?: typeof worktreeSetup },
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const parentThreadId = yield* createIdleThread(name);
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(`command:msg:${name}`),
+    threadId: parentThreadId,
+    messageId: MessageId.make(`message:${name}`),
+    text: "Work",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+    modelSelection,
+  });
+  const parentRun = (yield* runsOf(parentThreadId))[0]!;
+  const task = `Fix it ${name}`;
+  yield* orchestrator.dispatch({
+    type: "delegated_task.request",
+    commandId: CommandId.make(`command:delegate:${name}`),
+    parentThreadId,
+    parentRunId: parentRun.id,
+    parentNodeId: parentRun.rootNodeId!,
+    task,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    completionWake: "always",
+    holdForRepoCap: true,
+    ...(options.memory ? { waitForMemory: true } : {}),
+    ...(options.workspace === undefined ? {} : { workspaceStrategy: options.workspace }),
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  const childThreadId = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+    (candidate) => candidate.prompt === task,
+  )!.childThreadId!;
+  const [held] = yield* runsOf(childThreadId);
+  return { childThreadId, held: held! };
+});
+
 it.effect("an agent's send to an idle thread at the cap waits held instead of starting", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -241,62 +288,44 @@ it.effect("run.repo-cap-admit lifts the hold and starts the run; a second one is
 );
 
 it.effect.each([
-  { start: "at once", effectType: "provider-turn.start", workspace: undefined },
+  { start: "at once", effectType: "provider-turn.start", workspace: undefined, memory: false },
   {
     start: "after its worktree setup",
     effectType: "workspace.prepare",
-    workspace: { type: "worktree", baseRef: "main" },
+    workspace: worktreeSetup,
+    memory: false,
+  },
+  {
+    start: "once memory admits it",
+    effectType: "provider-turn.start",
+    workspace: undefined,
+    memory: true,
+  },
+  {
+    start: "with its worktree setup once memory admits it",
+    effectType: "workspace.prepare",
+    workspace: worktreeSetup,
+    memory: true,
   },
 ] as const)(
   "a task an agent delegates at the cap, to start $start, waits held until the queue admits it",
-  ({ effectType, workspace }) =>
+  ({ effectType, workspace, memory }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const sql = yield* SqlClient.SqlClient;
-      const name = `delegate-held-${effectType}`;
-      const parentThreadId = yield* createIdleThread(name);
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make(`command:msg:${name}`),
-        threadId: parentThreadId,
-        messageId: MessageId.make(`message:${name}`),
-        text: "Work",
-        attachments: [],
-        dispatchMode: { type: "start_immediately" },
-        createdBy: "user",
-        creationSource: "web",
-        modelSelection,
+      const name = `delegate-held-${effectType}-${memory ? "memory" : "slot"}`;
+      const { childThreadId, held } = yield* delegateHeld(name, {
+        memory,
+        ...(workspace === undefined ? {} : { workspace }),
       });
-      const parentRun = (yield* runsOf(parentThreadId))[0]!;
-      const task = `Fix it ${effectType}`;
-      yield* orchestrator.dispatch({
-        type: "delegated_task.request",
-        commandId: CommandId.make(`command:delegate:${name}`),
-        parentThreadId,
-        parentRunId: parentRun.id,
-        parentNodeId: parentRun.rootNodeId!,
-        task,
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        completionWake: "always",
-        holdForRepoCap: true,
-        ...(workspace === undefined ? {} : { workspaceStrategy: workspace }),
-        createdBy: "agent",
-        creationSource: "mcp",
-      });
-      const childThreadId = (yield* orchestrator.getThreadProjection(
-        parentThreadId,
-      )).subagents.find((candidate) => candidate.prompt === task)!.childThreadId!;
-      const [held] = yield* runsOf(childThreadId);
       const starts = sql<{ readonly run_id: string }>`
         SELECT json_extract(payload_json, '$.runId') AS run_id
         FROM orchestration_v2_effect_outbox
         WHERE effect_type = ${effectType}
-      `.pipe(Effect.map((rows) => rows.filter((row) => row.run_id === held?.id).length));
+      `.pipe(Effect.map((rows) => rows.filter((row) => row.run_id === held.id).length));
       const whileHeld = {
-        status: held?.status,
-        queueHeldByRepoCap: held?.queueHeldByRepoCap,
+        status: held.status,
+        queueHeldByRepoCap: held.queueHeldByRepoCap,
         starts: yield* starts,
       };
 
@@ -304,15 +333,53 @@ it.effect.each([
         type: "run.repo-cap-admit",
         commandId: CommandId.make(`command:repo-cap-admit:${name}`),
         threadId: childThreadId,
-        runId: held!.id,
+        runId: held.id,
       });
-      const admitted = (yield* runsOf(childThreadId)).find((run) => run.id === held?.id);
+      const admitted = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+      const startsWhenAdmitted = yield* starts;
+      if (memory) {
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`command:memory-admit:${name}`),
+          threadId: childThreadId,
+          runId: held.id,
+        });
+      }
 
       assert.deepEqual(whileHeld, { status: "queued", queueHeldByRepoCap: true, starts: 0 });
       assert.notEqual(admitted?.status, "queued");
       assert.isUndefined(admitted?.queueHeldByRepoCap);
+      assert.deepEqual(
+        { awaitsMemory: orchestrationV2RunAwaitsMemory(admitted!), startsWhenAdmitted },
+        { awaitsMemory: memory, startsWhenAdmitted: memory ? 0 : 1 },
+      );
       assert.equal(yield* starts, 1);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a person's message starts a held delegation at once, without its memory wait", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const name = "delegate-held-person";
+    const { childThreadId, held } = yield* delegateHeld(name, { memory: true });
+
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(`command:person:${name}`),
+      threadId: childThreadId,
+      messageId: MessageId.make(`message:person:${name}`),
+      text: "Go ahead",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "user",
+      creationSource: "web",
+      modelSelection,
+    });
+    const started = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+
+    assert.notEqual(started?.status, "queued");
+    assert.isUndefined(started?.memoryAdmission);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 /** An admission that has room for `slots.free` more starts, as a repository near its cap does. */

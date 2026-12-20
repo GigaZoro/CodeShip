@@ -12763,6 +12763,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
           AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
           AND json_extract(t.payload_json, '$.settledAt') IS NULL
+          -- A thread held in the repo-cap queue for its first start has changed nothing, so it
+          -- holds no slot, even in a checkout another thread's changes fill; admission gives one.
+          AND NOT (
+            EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs r
+              WHERE r.thread_id = t.thread_id
+                AND r.status = 'queued'
+                AND json_extract(r.payload_json, '$.queueHeldByRepoCap') IS 1
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs r
+              WHERE r.thread_id = t.thread_id
+                AND r.status <> 'queued'
+                AND NOT (
+                  r.status = 'cancelled' AND json_extract(r.payload_json, '$.startedAt') IS NULL
+                )
+            )
+            AND NOT EXISTS (SELECT 1 FROM command_runs c WHERE c.thread_id = t.thread_id)
+          )
       `;
         return rows.map((row) => ({
           threadId: ThreadId.make(row.thread_id),

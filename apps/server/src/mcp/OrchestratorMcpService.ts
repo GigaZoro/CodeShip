@@ -5754,9 +5754,9 @@ const make = Effect.gen(function* () {
                 // delegations deliver through the blocking tool call until `awaitTask`
                 // gives up the wait (timeout, cancelled call) and upgrades the wake.
                 completionWake: input.mode === "wait" ? "settled_only" : "always",
-                // The repo-cap queue starts a held child, so it does not wait for memory too.
+                // A held child starts when a slot frees, so memory is judged then.
                 ...(holdForRepoCap
-                  ? { holdForRepoCap: true as const }
+                  ? { holdForRepoCap: true as const, waitForMemory: true as const }
                   : waitForMemory
                     ? { waitForMemory: true as const }
                     : {}),
@@ -6607,7 +6607,13 @@ const make = Effect.gen(function* () {
                   caller: parent.thread,
                   runId: parentRun.id,
                   use: (bypass) => createBatch(bypass),
-                  hold: (reason) => createBatch(undefined, reason),
+                  // A thread without a prompt has no first run to hold, so at the cap the batch is
+                  // refused, as a launch without a message is.
+                  ...(input.threads.every(
+                    (request) => holdsNoSlot(request) || request.prompt !== undefined,
+                  )
+                    ? { hold: (reason: string) => createBatch(undefined, reason) }
+                    : {}),
                 });
         return { threads: created };
       },
