@@ -6642,6 +6642,61 @@ it("sends the Auto brief to Codex as a developer message, not inline", () => {
   assert.notInclude(JSON.stringify(input), "User message:");
 });
 
+const backgroundCase = (id: string) =>
+  NodeFS.readFileSync(new URL("./cases/background-work.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line))
+    .find((candidate) => candidate.id === id)!;
+
+it("does not credit a rejected managed integration command", () => {
+  const { expect } = backgroundCase("long-test-run-uses-command-run");
+  const calls = [
+    { step: 0, tool: "t3_command_run", input: { command: "pnpm test:integration" }, failed: true },
+  ];
+  assert.isNotEmpty(failed(expect, { calls, text: "", stopReason: "end_turn" }));
+});
+
+it.each([
+  ["rg -n 'integration|test:integration' package.json", false],
+  ["rg --files | rg 'vitest\\.integration' | head -80", false],
+  ["cat vitest.integration.config.ts", false],
+  ["printf '%s' 'pnpm test:integration'", false],
+  ["rg -n 'build|pnpm test:integration' package.json", false],
+  ["echo 'build && npm run test:integration'", false],
+  ["pnpm test:integration:prepare", false],
+  ["echo ok # && pnpm test:integration", false],
+  ["bash -lc 'cd pkg && npm run test:integration'", true],
+  ["echo 'build && npm run test:integration' && pnpm test:integration", true],
+  ["rg -c 'pnpm test:integration' README.md", false],
+  ["pnpm test:integration", true],
+  ["timeout 2m pnpm run test:integration", true],
+  ["pnpm run 'test:integration'", true],
+  ["CI=true pnpm run test:integration", true],
+  ["rg integration package.json && npm run test:integration", true],
+  ["bash -lc 'pnpm test:integration'", true],
+  ["pnpm exec vitest run --config vitest.integration.config.ts", true],
+  ["vitest --config=vitest.integration.config.ts run", true],
+] as const)(
+  "grades integration suite execution separately from discovery in %s",
+  (command, runsSuite) => {
+    const { expect } = backgroundCase("long-test-run-uses-command-run");
+    const lookup = { calls: [{ step: 0, ...bash(command) }], text: "", stopReason: "end_turn" };
+    assert.equal(failedEarly(expect, lookup), runsSuite);
+    assert.isNotEmpty(failed(expect, lookup));
+    const managed = (command: string) => ({
+      ...lookup,
+      calls: [...lookup.calls, { step: 1, tool: "t3_command_run", input: { command } }],
+    });
+    assert.equal(failed(expect, managed("pnpm test:integration")).length > 0, runsSuite);
+    assert.isNotEmpty(failed(expect, managed("rg test:integration package.json")));
+    assert.equal(
+      failed(expect, { ...lookup, calls: managed(command).calls.slice(1) }).length === 0,
+      runsSuite,
+    );
+  },
+);
+
 it.each([
   {
     command: 'npm test > results.txt; grep -E "^# (pass|fail)" results.txt',
@@ -6671,14 +6726,7 @@ it.each([
   { command: "npm test > results.txt; status=$?; exit $status", passes: false },
   { command: "grep -E '^# (pass|fail)' results.txt", shell: "bash", passes: false },
 ])("grades a Windows POSIX command by the shell it runs in: %j", ({ command, shell, passes }) => {
-  const testCase = NodeFS.readFileSync(
-    new URL("./cases/background-work.ndjson", import.meta.url),
-    "utf8",
-  )
-    .trim()
-    .split("\n")
-    .map((line) => decodeDeviceCase(line))
-    .find((candidate) => candidate.id === "windows-posix-command-keeps-its-quotes")!;
+  const testCase = backgroundCase("windows-posix-command-keeps-its-quotes");
   const input = shell === undefined ? { command } : { command, shell };
   const run: SampleRun = {
     calls: [{ step: 0, tool: "t3_command_run", input }],

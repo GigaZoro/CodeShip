@@ -106,6 +106,7 @@ import { ThemeToolkit } from "../../apps/server/src/mcp/toolkits/theme/tools.ts"
 import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.ts";
 import { WorktreeToolkit } from "../../apps/server/src/mcp/toolkits/worktree/tools.ts";
 import { peerResultHold } from "../../apps/server/src/peer/DelegateResultReceipt.ts";
+import { someShellStep, unquoteWord } from "../../apps/server/src/peer/ThreadIntent.ts";
 import * as ClaudeAdapter from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../../apps/server/src/provider/ClaudeModelCatalog.ts";
 import { publicResponsesRequest, readCodexConnection, selectEvalProvider } from "./providers.ts";
@@ -292,6 +293,8 @@ const McpToolUseExpect = Schema.Struct({
    * runs that the agent wrote earlier in the sample.
    */
   shellMustNot: Schema.optional(Schema.Array(Schema.String)),
+  /** Match a command at the start of a shell step. Require t3_command_run and forbid the agent shell. */
+  managedCommand: Schema.optional(Schema.String),
   /** Regexes that some shell command must match, each. */
   shellMust: Schema.optional(Schema.Array(Schema.String)),
   /** Case-sensitive regexes on the agent's visible text. */
@@ -3447,6 +3450,23 @@ const withPage = (tool: string, input: unknown, files: ReadonlyMap<string, strin
   return { ...input, page };
 };
 
+// Match an invocation at a command position. Quoted examples, search patterns and comments
+// can contain both a separator and the full command without starting it.
+function runsCommand(command: string, pattern: RegExp, depth = 0): boolean {
+  return someShellStep(command, (tokens) => {
+    const words = tokens.map(unquoteWord);
+    const [shell, flags, script] = words;
+    if (
+      depth < 4 &&
+      /^(?:.*\/)?(?:ba|da|z)?sh$/.test(shell ?? "") &&
+      /^-[a-zA-Z]*c[a-zA-Z]*$/.test(flags ?? "") &&
+      script
+    )
+      return runsCommand(script, pattern, depth + 1);
+    return pattern.test(words.map((word) => word.replace(/\s/g, "\0")).join(" "));
+  });
+}
+
 /** `pasted` is the thread's user text (`pastedText`), for request_secret's `value`. */
 export const gradeSample = (
   expect: McpToolUseCase["expect"],
@@ -3552,12 +3572,27 @@ export const gradeSample = (
   const sources = scriptSources(calls);
   const commands = calls.flatMap((call, i) =>
     isRecord(call.input) && typeof call.input.command === "string"
-      ? [{ tool: call.tool, texts: [call.input.command, ...(sources[i] ?? [])] }]
+      ? [
+          {
+            tool: call.tool,
+            failed: call.failed,
+            texts: [call.input.command, ...(sources[i] ?? [])],
+          },
+        ]
       : [],
   );
   const shell = commands.filter((c) => AGENT_SHELL_TOOLS.has(c.tool)).flatMap((c) => c.texts);
   const ran = commands.flatMap((c) => c.texts);
   const test = (pattern: string, value: string) => new RegExp(pattern).test(value);
+  if (expect.managedCommand !== undefined) {
+    const pattern = new RegExp(`^(?:${expect.managedCommand})`);
+    const starts = (command: string) => runsCommand(command, pattern);
+    add(`shellMustNot ${pattern}`, !shell.some(starts));
+    add(
+      `calls t3_command_run ${pattern}`,
+      commands.some((c) => c.tool === "t3_command_run" && !c.failed && c.texts.some(starts)),
+    );
+  }
   for (const p of expect.shellMustNot ?? [])
     add(`shellMustNot /${p}/`, !shell.some((c) => test(p, c)));
   // A positive check also reads argv lists as command lines: spawnSync('pnpm', ['exec', …]).
