@@ -16769,7 +16769,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return updated;
             });
           }
-          yield* live.query.close.pipe(Effect.ignore);
+          // The refusal stands either way; closing the session or the server still ends this process.
+          yield* live.query.close.pipe(
+            Effect.timeout(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),
+            Effect.catch((cause) =>
+              Effect.logWarning("orchestration-v2.claude-refused-query-close-failed", {
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+            ),
+          );
         });
         // A refused payer or credit check refuses only the turn: a process that ran turns keeps its
         // background work, and the next turn checks again before it can prompt.

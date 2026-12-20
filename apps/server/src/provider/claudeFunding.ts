@@ -4,17 +4,39 @@ import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsage
 const CLAUDE_OVERAGE_ATTESTATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CLAUDE_OVERAGE_FUTURE_SKEW_MS = 2 * 60 * 1000;
 
+// claudeFunding.test.ts checks these against the selectors the installed Claude Agent SDK reads.
 const ALTERNATE_BACKEND_ENV_KEYS = new Set([
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
   "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+  "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+  "CLAUDE_CODE_USE_MANTLE",
+  "CLAUDE_CODE_USE_GATEWAY",
 ]);
 
+// Each one hands Claude a credential, a credential source, or a route other than the one checked.
 const FORBIDDEN_AUTH_ENV_KEYS = new Set([
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_UNIX_SOCKET",
+  "ANTHROPIC_PROFILE",
+  "ANTHROPIC_IDENTITY_TOKEN",
+  "ANTHROPIC_IDENTITY_TOKEN_FILE",
+  "ANTHROPIC_FEDERATION_RULE_ID",
+  "CLAUDE_CODE_API_BASE_URL",
+  "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+  "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+  "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+  "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+  "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+  "CLAUDE_CODE_HOST_CREDS_FILE",
   "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+  "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+  "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+  "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+  "CCR_AGENT_PROXY_TOKEN_FILE_DESCRIPTOR",
 ]);
 
 const OVERRIDE_SENSITIVE_ENV_KEYS = new Set([
@@ -77,7 +99,7 @@ const readEnvValue = (env: NodeJS.ProcessEnv, upperKey: string): string | undefi
   return undefined;
 };
 
-/** Rejects alternate cloud backends, custom gateways, API keys, and token file descriptors. */
+/** Rejects alternate backends, custom routes, and every credential source but the allowed API key. */
 export function hasUnsafeClaudeEnvironment(
   env: Readonly<Record<string, unknown>>,
   options?: { readonly allowedApiKey?: string },

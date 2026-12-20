@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Reads the installed Claude Agent SDK bundle synchronously.
+import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
+
 import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsageLimits";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
@@ -324,5 +328,54 @@ describe("claudeFunding", () => {
         allowed,
       ),
     ).toBe(true);
+  });
+
+  it.each([
+    { key: "CLAUDE_CODE_USE_ANTHROPIC_AWS", value: "1" },
+    { key: "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", value: "true" },
+    { key: "CLAUDE_CODE_USE_MANTLE", value: "1" },
+    { key: "claude_code_use_gateway", value: "1" },
+    { key: "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", value: "0" },
+    { key: "ANTHROPIC_UNIX_SOCKET", value: "/run/claude-proxy.sock" },
+    { key: "ANTHROPIC_PROFILE", value: "work" },
+    { key: "ANTHROPIC_IDENTITY_TOKEN", value: "federated-identity" },
+    { key: "ANTHROPIC_IDENTITY_TOKEN_FILE", value: "/run/identity-token" },
+    { key: "ANTHROPIC_FEDERATION_RULE_ID", value: "rule-1" },
+    { key: "CLAUDE_CODE_API_BASE_URL", value: "https://proxy.example" },
+    { key: "CLAUDE_CODE_CUSTOM_OAUTH_URL", value: "https://proxy.example" },
+    { key: "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", value: "refresh" },
+    { key: "CLAUDE_CODE_SESSION_ACCESS_TOKEN", value: "access" },
+    { key: "CLAUDE_CODE_HOST_AUTH_ENV_VAR", value: "HOST_TOKEN" },
+    { key: "CLAUDE_CODE_HOST_CREDS_FILE", value: "/run/host-creds" },
+    { key: "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", value: "3" },
+    { key: "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR", value: "3" },
+    { key: "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR", value: "3" },
+    { key: "CCR_AGENT_PROXY_TOKEN_FILE_DESCRIPTOR", value: "3" },
+  ])("refuses $key beside the allowed API key", ({ key, value }) => {
+    expect(
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed", [key]: value },
+        { allowedApiKey: "sk-ant-allowed" },
+      ),
+    ).toBe(true);
+  });
+
+  it("refuses every backend selector and credential descriptor the installed Claude Agent SDK reads", () => {
+    const bundle = NodeFS.readFileSync(
+      NodeModule.createRequire(import.meta.url).resolve("@anthropic-ai/claude-agent-sdk"),
+      "utf8",
+    );
+    const selectors = [...bundle.matchAll(/\["CLAUDE_CODE_USE_BEDROCK"(?:,"[A-Z0-9_]+")*\]/g)]
+      .flatMap((list) => [...list[0].matchAll(/"(CLAUDE_CODE_USE_[A-Z0-9_]+)"/g)])
+      .map((name) => name[1]!);
+    const descriptors = [...bundle.matchAll(/"([A-Z0-9_]+_FILE_DESCRIPTOR)"/g)].map(
+      (name) => name[1]!,
+    );
+    const names = new Set([...selectors, ...descriptors]);
+
+    // Lists the SDK no longer spells this way must fail here, not pass with nothing checked.
+    expect(names).toContain("CLAUDE_CODE_USE_GATEWAY");
+    expect(names).toContain("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR");
+    expect([...names].filter((name) => !hasUnsafeClaudeEnvironment({ [name]: "1" }))).toEqual([]);
   });
 });
