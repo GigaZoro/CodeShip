@@ -71,6 +71,19 @@ describe("implementation admission", () => {
     );
   });
 
+  it("reports red main before a full machine, since freed seats do not clear it", () => {
+    assert.equal(
+      implementationGateFailure({
+        ...redMain,
+        occupied: 4,
+        requestedSeats: 1,
+        requestedSlots: 1,
+        drainsBuffer: false,
+      }),
+      "main_red",
+    );
+  });
+
   it("still refuses a draining start the machine has no seat for", () => {
     assert.equal(
       implementationGateFailure({

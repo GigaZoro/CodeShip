@@ -978,6 +978,35 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
+  it.effect.each([4, 0])(
+    "reports red checks on main, not a full machine, for a start on red main with %s free seats",
+    (seats) =>
+      Effect.gen(function* () {
+        const idle = ThreadId.make("thread:no-change");
+        const person = ThreadId.make("thread:person");
+        const redMain = Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+          string: () => Effect.succeed("FAILURE"),
+        });
+        const layer = makeAdmissionLayer({ threads: new Map([[idle, gateThread]]) }).pipe(
+          Layer.provide(Layer.merge(gateSettings("enforce", seats), redMain)),
+        );
+
+        const decision = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          return yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: idle,
+            senderThreadIds: [person],
+          });
+        }).pipe(Effect.provide(layer));
+
+        assert.deepEqual(
+          { allowed: decision.allowed, gateFailure: decision.gateFailure },
+          { allowed: false, gateFailure: "main_red" },
+        );
+      }),
+  );
+
   it.effect("admits a linked environment's wake whether or not its sender drains", () =>
     Effect.gen(function* () {
       const finished = ThreadId.make("thread:finished-1");

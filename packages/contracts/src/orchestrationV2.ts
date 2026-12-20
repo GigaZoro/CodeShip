@@ -1245,6 +1245,12 @@ export const OrchestrationV2Run = Schema.Struct({
    * frees; a person's message or Send now still starts it at once.
    */
   queueHeldByRepoCap: Schema.optional(Schema.Boolean),
+  /**
+   * The cap held this message. Unlike the hold, it outlives Stop and the message's own
+   * cancellation: until its thread first starts, only the repo-cap queue or a person starts any
+   * of the thread's messages.
+   */
+  repoCapLaunch: Schema.optional(Schema.Literal(true)),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -5237,7 +5243,10 @@ type LaunchCommand =
       readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
     })
-  | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
+  | (Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }> & {
+      /** Server-only: the repository was at its cap, so the child's first run waits held for a slot. */
+      readonly holdForRepoCap?: true;
+    });
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
 type MetadataUpdateCommand = Extract<
   OrchestrationV2Command,
@@ -5320,6 +5329,8 @@ export type OrchestrationV2ServerCommand =
             readonly routingConstraints?: AutoRoutingConstraints;
             readonly autoRoute?: AutoRouteDecision;
             readonly degradedReason?: AutoRoutingDegradationReason;
+            /** The repository was at its cap, so the first run waits held for a slot. */
+            readonly holdForRepoCap?: true;
           })
         | undefined;
     })

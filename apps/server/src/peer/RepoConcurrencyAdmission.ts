@@ -429,6 +429,25 @@ export function formatRepoCapQueuedReason(decision: RepoConcurrencyDecision): st
   return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_QUEUED_ADVICE}`;
 }
 
+const REPO_CAP_HELD_START_ADVICE =
+  "It waits in the repository queue and starts by itself when a slot frees; do not cancel it and start it again.";
+
+/**
+ * Whether an agent's new task or thread refused at the cap waits for a slot instead. Red checks
+ * on main do not clear when a slot frees: refused, the agent learns that a fix of main passes with
+ * `capExemption: "broken_main"`.
+ */
+export const holdsAgentStartAtCap = (decision: RepoConcurrencyDecision): boolean =>
+  decision.gateFailure !== "main_red";
+
+/** Why an agent's new task or thread waits for a repository slot instead of starting. */
+export function formatRepoCapHeldStartReason(decision: RepoConcurrencyDecision): string {
+  return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_HELD_START_ADVICE}`;
+}
+
+/** The same reason for a reader that has the held run but not the decision that held it. */
+export const REPO_CAP_HELD_START_REASON = `Its repository is at its implementation limit. ${REPO_CAP_HELD_START_ADVICE}`;
+
 const fallbackOnNonInterrupt = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
   fallback: () => A,
@@ -518,11 +537,6 @@ export function wakesIdleImplementationThread(input: {
 }): boolean {
   return mayWakeImplementationThread(input) && input.target.runs?.some(isActiveRun) !== true;
 }
-
-const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
-
-export const isRepoCapacityFull = (error: unknown): error is OrchestratorMcpFailure =>
-  isOrchestratorMcpFailure(error) && error.code === "repo_capacity_full";
 
 export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;
@@ -1687,7 +1701,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     });
     if (judgesLocally(scheduledPurpose) && unitLocal) {
       const requested = unitLocal.needed.seats;
-      const gateFailure = yield* gateFailureOf(unitLocal, "unknown");
+      const seatFailure = yield* gateFailureOf(unitLocal, "unknown");
+      // Freed seats do not clear red checks on main, so a full machine still reports them.
+      const gateFailure =
+        seatFailure === "machine_full" && unitLocal.gatedSlots > 0
+          ? yield* gateFailureOf(unitLocal, yield* mainHealthFor(targetKeys[0] ?? ""))
+          : seatFailure;
       if (gateFailure || enforcesDrainAdmission(scheduledPurpose)) {
         yield* journalDecision(unitLocal, {
           gateFailure,
