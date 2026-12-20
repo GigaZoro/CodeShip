@@ -20,6 +20,7 @@ import {
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
+  OPEN_MODEL_ACCESS_RELEASE,
 } from "./AntigravityAcpSupport.ts";
 
 const modelConfig = {
@@ -73,36 +74,22 @@ describe("antigravityServesT3Code", () => {
 });
 
 describe("Antigravity run_workflow filter", () => {
-  it.each([
-    { version: "1.4.1", filter: false },
-    { version: "1.4.2", filter: true },
-    { version: "1.4.4", filter: true },
-    { version: "1.4.5", filter: true },
-    { version: "1.4.6", filter: true },
-    { version: "1.5.2", filter: true },
-    { version: "2.0.0", filter: true },
-    { version: "1.3.0", filter: false },
-    { version: undefined, filter: false },
-    { version: "unknown", filter: false },
-  ])("$version: workflow filter $filter", ({ version, filter }) => {
-    const initialize = {
-      protocolVersion: 1,
-      ...(version === undefined ? {} : { agentInfo: { name: "antigravity-acp", version } }),
-    };
-    expect(antigravitySessionMeta(initialize)).toEqual(
-      filter ? { antigravity: { disabledTools: ["run_workflow"] } } : undefined,
-    );
-    const withAppend = {
-      ...initialize,
-      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-    };
-    expect(antigravitySessionMeta(withAppend, "<pull_request_linking/>")).toEqual({
-      antigravity: {
-        ...(filter ? { disabledTools: ["run_workflow"] } : {}),
-        systemPrompt: { append: "<pull_request_linking/>" },
-      },
-    });
-  });
+  // The accepted floor row fails if a version gate ever starts above what T3 Code runs.
+  it.each([OPEN_MODEL_ACCESS_RELEASE.join("."), "1.5.23", "2.0.0", "custom", undefined])(
+    "runtime %s starts every session with run_workflow off",
+    (version) => {
+      const initialize = {
+        protocolVersion: 1,
+        ...(version === undefined
+          ? {}
+          : { agentInfo: { name: "Antigravity ACP Server", version } }),
+      };
+      expect(version === undefined || antigravityServesT3Code(version)).toBe(true);
+      expect(antigravitySessionMeta(initialize).antigravity).toMatchObject({
+        disabledTools: ["run_workflow"],
+      });
+    },
+  );
 });
 
 describe("Antigravity system prompt append", () => {
@@ -114,12 +101,11 @@ describe("Antigravity system prompt append", () => {
         : {}),
     };
     // Helpers send no append.
-    expect(antigravitySessionMeta(initialize)).toBeUndefined();
-    expect(antigravitySessionMeta(initialize, "<pull_request_linking/>")).toEqual(
-      advertisedAppend
-        ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
-        : undefined,
-    );
+    expect(antigravitySessionMeta(initialize).antigravity).not.toHaveProperty("systemPrompt");
+    expect(antigravitySessionMeta(initialize, "<pull_request_linking/>").antigravity).toEqual({
+      disabledTools: ["run_workflow"],
+      ...(advertisedAppend ? { systemPrompt: { append: "<pull_request_linking/>" } } : {}),
+    });
   });
 });
 
