@@ -123,10 +123,13 @@ function CaptureItem({ capture }: { capture: UiCapture }) {
         size="icon-sm"
         aria-label={t("Delete capture from {time}", { time })}
         onClick={() => {
-          deleteUiCapture(capture.id).then(refreshDesktopUiFeedbackExport, (cause: unknown) => {
-            console.error("Could not delete a UI feedback capture.", cause);
-            toastManager.add({ type: "error", title: t("Could not delete the capture") });
-          });
+          deleteUiCapture(capture.id).then(
+            () => refreshDesktopUiFeedbackExport(),
+            (cause: unknown) => {
+              console.error("Could not delete a UI feedback capture.", cause);
+              toastManager.add({ type: "error", title: t("Could not delete the capture") });
+            },
+          );
         }}
       >
         <Trash2Icon aria-hidden="true" />
@@ -258,10 +261,11 @@ export function UiFeedbackSettingsSection() {
     );
     if (confirmed !== true) return;
     try {
+      const now = new Date();
       await clearUiCaptures();
       clearUsageCounters();
-      clearBlockedMinutes();
-      refreshDesktopUiFeedbackExport();
+      clearBlockedMinutes(now);
+      refreshDesktopUiFeedbackExport(now);
     } catch (cause) {
       console.error("Could not clear UI feedback.", cause);
       toastManager.add({ type: "error", title: t("Could not clear UI feedback") });

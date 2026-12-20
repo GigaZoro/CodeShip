@@ -138,7 +138,7 @@ function useUiFeedbackListeners(readRoute: () => string) {
       },
     });
     const exportTimer = hasDesktopUiFeedbackBridge()
-      ? window.setInterval(refreshDesktopUiFeedbackExport, DESKTOP_EXPORT_INTERVAL_MS)
+      ? window.setInterval(() => refreshDesktopUiFeedbackExport(), DESKTOP_EXPORT_INTERVAL_MS)
       : null;
     return () => {
       window.removeEventListener("pointermove", onPointerMove, { capture: true });

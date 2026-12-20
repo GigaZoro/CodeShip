@@ -172,22 +172,18 @@ function adoptClearFromStorage(stored: BlockedMinutesLog): void {
         ? { clearedAtMs: clearCutoff, recordedSince: null, episodes: postClearEpisodes }
         : null;
   }
-  activeByKey = new Map();
+  // Keep `activeByKey` intact so waits still open across the Clear keep accumulating post-clear time.
   publish(stored);
 }
 
-function flush(
-  now = new Date(),
-  options: { readonly touchActive: boolean } = { touchActive: false },
-): void {
+function flushPending(now = new Date(), storedOverride?: BlockedMinutesLog | null): void {
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
   const nowMs = now.getTime();
-  const stored = readStored(now);
+  const stored = storedOverride === undefined ? readStored(now) : storedOverride;
   if (stored !== null) adoptClearFromStorage(stored);
-  if (options.touchActive) touchActiveEpisodes(nowMs);
   if (pending === null) return;
   const incoming: BlockedMinutesLog = {
     recordedSince: pending.recordedSince,
@@ -205,18 +201,29 @@ function flush(
   publish(merged);
 }
 
+function touchAndFlush(now = new Date()): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  const stored = readStored(now);
+  if (stored !== null) adoptClearFromStorage(stored);
+  touchActiveEpisodes(now.getTime());
+  flushPending(now, stored);
+}
+
 /** Records the current Needs you threads into the blocked-minutes log. */
 export function observeNeedsYouBlocked<
   T extends Pick<EnvironmentThreadShell, "environmentId" | "id">,
 >(needsYou: NeedsYouThreads<T>, now = new Date()): void {
   const nowMs = now.getTime();
   const current = load(now);
-  const previousActiveKeys = new Set(activeByKey.keys());
+  const previousActive = activeByKey;
   const activeEpisodes = needsYouBlockedEpisodes(needsYou, nowMs);
   const next = recordNeedsYouBlockedSnapshot({
     log: current,
     activeEpisodes,
-    previouslyActiveKeys: previousActiveKeys,
+    previouslyActive: previousActive,
     nowMs,
     timeZone: "local",
     retentionDays: BLOCKED_MINUTES_RETENTION_DAYS,
@@ -252,7 +259,7 @@ export function observeNeedsYouBlocked<
       recordPending(next.log.clearedAtMs, next.log.recordedSince, episode.key, updated);
     }
   }
-  for (const previousKey of previousActiveKeys) {
+  for (const previousKey of previousActive.keys()) {
     if (next.activeKeys.has(previousKey)) continue;
     const closed = next.log.episodes[previousKey];
     if (closed !== undefined) {
@@ -261,12 +268,12 @@ export function observeNeedsYouBlocked<
   }
 
   publish(next.log);
-  flushTimer ??= setTimeout(() => flush(new Date(), { touchActive: false }), FLUSH_DELAY_MS);
+  flushTimer ??= setTimeout(() => flushPending(), FLUSH_DELAY_MS);
 }
 
 /** Touches active waits and flushes pending updates now; call when hiding or leaving the page. */
 export function flushBlockedMinutes(now = new Date()): void {
-  flush(now, { touchActive: true });
+  touchAndFlush(now);
 }
 
 /**
@@ -303,7 +310,7 @@ export function reconcileBlockedMinutesFromStorage(now = new Date()): BlockedMin
  * Extends active waits to `now`, flushes pending changes, and returns the merged log for exports.
  */
 export function syncBlockedMinutesForExport(now = new Date()): BlockedMinutesLog {
-  flush(now, { touchActive: true });
+  touchAndFlush(now);
   const stored = readStored(now) ?? load(now);
   publish(stored);
   return stored;
@@ -314,7 +321,18 @@ export function readBlockedMinutesLog(): BlockedMinutesLog {
 }
 
 export function hasBlockedMinutesData(log: BlockedMinutesLog): boolean {
-  return Object.keys(log.episodes).length > 0 || Object.keys(log.archivedMs).length > 0;
+  let totalMs = 0;
+  for (const ep of Object.values(log.episodes)) {
+    if (ep.until > ep.since) totalMs += ep.until - ep.since;
+    if (totalMs >= 3_000) return true;
+  }
+  for (const day of Object.values(log.archivedMs)) {
+    for (const reasonClass of NEEDS_YOU_REASON_CLASSES) {
+      totalMs += day[reasonClass];
+      if (totalMs >= 3_000) return true;
+    }
+  }
+  return false;
 }
 
 export function clearBlockedMinutes(now = new Date()): void {
@@ -323,7 +341,7 @@ export function clearBlockedMinutes(now = new Date()): void {
     flushTimer = null;
   }
   pending = null;
-  activeByKey = new Map();
+  // Keep `activeByKey` so threads still waiting after Clear begin accumulating post-clear time.
   const cleared = emptyBlockedMinutesLog(now.getTime());
   save(cleared);
   publish(cleared);

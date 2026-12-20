@@ -383,7 +383,7 @@ function evictExcessEpisodes(
 export function recordNeedsYouBlockedSnapshot(input: {
   readonly log: BlockedMinutesLog;
   readonly activeEpisodes: ReadonlyArray<BlockedWaitEpisode>;
-  readonly previouslyActiveKeys: ReadonlySet<string>;
+  readonly previouslyActive: ReadonlyMap<string, Pick<BlockedWaitEpisode, "reasonClass" | "since">>;
   readonly nowMs: number;
   readonly timeZone?: CalendarTimeZone;
   readonly retentionDays?: number;
@@ -394,7 +394,7 @@ export function recordNeedsYouBlockedSnapshot(input: {
   readonly changed: boolean;
 } {
   if (!Number.isFinite(input.nowMs)) {
-    return { log: input.log, activeKeys: input.previouslyActiveKeys, changed: false };
+    return { log: input.log, activeKeys: new Set(input.previouslyActive.keys()), changed: false };
   }
   const timeZone = input.timeZone ?? "local";
   const retentionDays = positiveInt(input.retentionDays, BLOCKED_MINUTES_RETENTION_DAYS);
@@ -440,14 +440,25 @@ export function recordNeedsYouBlockedSnapshot(input: {
     }
   }
 
-  for (const previousKey of input.previouslyActiveKeys) {
+  for (const [previousKey, previous] of input.previouslyActive) {
     if (nextActiveKeys.has(previousKey)) continue;
-    const current = (episodes ?? pruned.episodes)[previousKey];
-    if (current === undefined) continue;
     if (clearedAtMs !== null && input.nowMs <= clearedAtMs) continue;
-    const nextUntil = Math.max(current.until, input.nowMs);
-    if (nextUntil !== current.until) {
-      ensureEpisodes()[previousKey] = { ...current, until: nextUntil };
+    if (!Number.isFinite(previous.since) || previous.since <= 0) continue;
+    const current = (episodes ?? pruned.episodes)[previousKey];
+    const effectiveSince = clampSince(current?.since ?? previous.since, clearedAtMs);
+    const nextUntil = Math.max(current?.until ?? effectiveSince, input.nowMs);
+    if (nextUntil <= effectiveSince) continue;
+    if (
+      current === undefined ||
+      current.until !== nextUntil ||
+      current.since !== effectiveSince ||
+      current.reasonClass !== previous.reasonClass
+    ) {
+      ensureEpisodes()[previousKey] = {
+        reasonClass: previous.reasonClass,
+        since: effectiveSince,
+        until: nextUntil,
+      };
       changed = true;
     }
   }

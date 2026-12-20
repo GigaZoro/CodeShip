@@ -33,6 +33,7 @@ function blockedTest(): Disposable {
   vi.setSystemTime(baseNow);
   return {
     [Symbol.dispose]() {
+      observeNeedsYouBlocked(collectNeedsYouThreads([], { now: baseNow.toISOString() }), baseNow);
       clearBlockedMinutes(baseNow);
       localStorage.removeItem(BLOCKED_MINUTES_STORAGE_KEY);
       reconcileBlockedMinutesFromStorage(baseNow);
@@ -167,12 +168,9 @@ describe("needsYouBlockedStore", () => {
     clearBlockedMinutes(baseNow);
     assert.strictEqual(hasBlockedMinutesData(readBlockedMinutesLog()), false);
 
-    // The thread is still waiting 5 minutes after Clear: only the 5 post-clear minutes count.
+    // The thread is still waiting 5 minutes after Clear with NO further observe call:
+    // export still records the 5 post-clear minutes and never revives yesterday.
     const fivePast = new Date(2026, 11, 20, 12, 5, 0);
-    observeNeedsYouBlocked(
-      collectNeedsYouThreads([oldThread], { now: fivePast.toISOString() }),
-      fivePast,
-    );
     const exported = syncBlockedMinutesForExport(fivePast);
     const summary = selectBlockedMinutesByDay({
       intervals: Object.values(exported.episodes),
@@ -196,6 +194,112 @@ describe("needsYouBlockedStore", () => {
     const markdown = await buildUiFeedbackMarkdown(fivePast);
     assert.include(markdown, "Recorded by local day since 2026-12-20;");
     assert.notInclude(markdown, "2026-12-19");
+  });
+
+  it("records post-clear minutes when an open wait resolves after Clear with no export in between", () => {
+    using _test = blockedTest();
+    const yesterday = new Date(2026, 11, 19, 9, 0, 0);
+    const oldThread = approvalThread("resolves-after-clear", yesterday);
+
+    observeNeedsYouBlocked(
+      collectNeedsYouThreads([oldThread], { now: baseNow.toISOString() }),
+      baseNow,
+    );
+    flushBlockedMinutes(baseNow);
+    clearBlockedMinutes(baseNow);
+
+    // 5 minutes after Clear, the thread leaves Needs you with no intermediate observe or export.
+    const fivePast = new Date(2026, 11, 20, 12, 5, 0);
+    observeNeedsYouBlocked(collectNeedsYouThreads([], { now: fivePast.toISOString() }), fivePast);
+    flushBlockedMinutes(fivePast);
+
+    const log = readBlockedMinutesLog();
+    const summary = selectBlockedMinutesByDay({
+      intervals: Object.values(log.episodes),
+      archivedMs: log.archivedMs,
+      now: fivePast.getTime(),
+      timeZone: "local",
+      recordedSince: log.recordedSince,
+      clearedAtMs: log.clearedAtMs,
+    });
+    assert.strictEqual(log.recordedSince, "2026-12-20");
+    assert.deepStrictEqual(summary.days, [
+      {
+        day: "2026-12-20",
+        total: 5,
+        byClass: { blocked: 5, failed: 0, stalled: 0, review: 0 },
+      },
+    ]);
+  });
+
+  it("keeps tracking open waits for export and resolution after another tab clears", () => {
+    using _test = blockedTest();
+    const yesterday = new Date(2026, 11, 19, 9, 0, 0);
+    const openThread = approvalThread("stays-open", yesterday);
+    const resolvingThread = approvalThread("resolves-later", yesterday);
+
+    observeNeedsYouBlocked(
+      collectNeedsYouThreads([openThread, resolvingThread], { now: baseNow.toISOString() }),
+      baseNow,
+    );
+    flushBlockedMinutes(baseNow);
+
+    // Another tab clears at 12:00 and this tab handles the storage event without writing.
+    localStorage.setItem(
+      BLOCKED_MINUTES_STORAGE_KEY,
+      JSON.stringify({
+        recordedSince: null,
+        clearedAtMs: baseNow.getTime(),
+        episodes: {},
+        archivedMs: {},
+      }),
+    );
+    reconcileBlockedMinutesFromStorage(baseNow);
+
+    // At 12:05 (no observe yet), export records 5 post-clear minutes for each open wait (10 min total).
+    const fivePast = new Date(2026, 11, 20, 12, 5, 0);
+    const midLog = syncBlockedMinutesForExport(fivePast);
+    const midSummary = selectBlockedMinutesByDay({
+      intervals: Object.values(midLog.episodes),
+      archivedMs: midLog.archivedMs,
+      now: fivePast.getTime(),
+      timeZone: "local",
+      recordedSince: midLog.recordedSince,
+      clearedAtMs: midLog.clearedAtMs,
+    });
+    assert.strictEqual(midLog.recordedSince, "2026-12-20");
+    assert.strictEqual(midSummary.today.byClass.blocked, 10);
+
+    // Another tab clears again at 12:05, then resolvingThread resolves at 12:10 with no export in between.
+    localStorage.setItem(
+      BLOCKED_MINUTES_STORAGE_KEY,
+      JSON.stringify({
+        recordedSince: null,
+        clearedAtMs: fivePast.getTime(),
+        episodes: {},
+        archivedMs: {},
+      }),
+    );
+    reconcileBlockedMinutesFromStorage(fivePast);
+
+    const tenPast = new Date(2026, 11, 20, 12, 10, 0);
+    observeNeedsYouBlocked(
+      collectNeedsYouThreads([openThread], { now: tenPast.toISOString() }),
+      tenPast,
+    );
+    flushBlockedMinutes(tenPast);
+
+    const endLog = readBlockedMinutesLog();
+    const endSummary = selectBlockedMinutesByDay({
+      intervals: Object.values(endLog.episodes),
+      archivedMs: endLog.archivedMs,
+      now: tenPast.getTime(),
+      timeZone: "local",
+      recordedSince: endLog.recordedSince,
+      clearedAtMs: endLog.clearedAtMs,
+    });
+    // Both openThread (still open) and resolvingThread (just closed) have 5 post-clear minutes each.
+    assert.strictEqual(endSummary.today.byClass.blocked, 10);
   });
 
   it("merges concurrent tabs and discards stale recordedSince when another tab clears", () => {
@@ -259,8 +363,8 @@ describe("needsYouBlockedStore", () => {
       recordedSince: afterClear.recordedSince,
       clearedAtMs: afterClear.clearedAtMs,
     });
-    // Both threads had `until = 12:02` clamped to `since = 12:01` -> 1 min each = 2 min total, none before 12:01.
-    assert.strictEqual(summary.today.total, 2);
+    // Both threads remain open from the 12:01 clear to the 12:03 flush -> 2 min each = 4 min total, none before 12:01.
+    assert.strictEqual(summary.today.total, 4);
     assert.strictEqual(summary.last7Days.direction, "insufficient-data");
   });
 });

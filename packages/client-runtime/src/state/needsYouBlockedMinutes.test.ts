@@ -269,21 +269,22 @@ describe("blocked minutes episode log", () => {
       },
     };
     const needsYou = collectNeedsYouThreads([approval], { now: "2026-12-20T10:05:00.000Z" });
+    const firstEpisodes = needsYouBlockedEpisodes(needsYou, utc("2026-12-20T10:05:00.000Z"));
     const first = recordNeedsYouBlockedSnapshot({
       log: emptyBlockedMinutesLog(),
-      activeEpisodes: needsYouBlockedEpisodes(needsYou, utc("2026-12-20T10:05:00.000Z")),
-      previouslyActiveKeys: new Set(),
+      activeEpisodes: firstEpisodes,
+      previouslyActive: new Map(),
       nowMs: utc("2026-12-20T10:05:00.000Z"),
       timeZone: "utc",
     });
     expect(first.changed).toBe(true);
     expect(first.log.recordedSince).toBe("2026-12-20");
 
-    // Thread resolves at 10:12: disappearing from activeKeys stamps its final `until`.
+    // Thread resolves at 10:12: disappearing from previouslyActive stamps its final `until`.
     const resolved = recordNeedsYouBlockedSnapshot({
       log: first.log,
       activeEpisodes: [],
-      previouslyActiveKeys: first.activeKeys,
+      previouslyActive: new Map(firstEpisodes.map((ep) => [ep.key, ep])),
       nowMs: utc("2026-12-20T10:12:00.000Z"),
       timeZone: "utc",
     });
@@ -292,7 +293,7 @@ describe("blocked minutes episode log", () => {
     const tab2 = recordNeedsYouBlockedSnapshot({
       log: emptyBlockedMinutesLog(),
       activeEpisodes: needsYouBlockedEpisodes(needsYou, utc("2026-12-20T10:10:00.000Z")),
-      previouslyActiveKeys: new Set(),
+      previouslyActive: new Map(),
       nowMs: utc("2026-12-20T10:10:00.000Z"),
       timeZone: "utc",
     });
@@ -336,13 +337,36 @@ describe("blocked minutes episode log", () => {
     const needsYou = collectNeedsYouThreads([oldApproval], {
       now: "2026-12-20T12:05:00.000Z",
     });
+    const activeEpisodes = needsYouBlockedEpisodes(needsYou, atFivePast);
     const afterClear = recordNeedsYouBlockedSnapshot({
       log: clearedLog,
-      activeEpisodes: needsYouBlockedEpisodes(needsYou, atFivePast),
-      previouslyActiveKeys: new Set(),
+      activeEpisodes,
+      previouslyActive: new Map(),
       nowMs: atFivePast,
       timeZone: "utc",
     });
+
+    // Closing a previously active wait directly against a cleared log (no stored episode yet)
+    // still records its post-clear slice [clearedAt, atFivePast].
+    const closedAfterClear = recordNeedsYouBlockedSnapshot({
+      log: clearedLog,
+      activeEpisodes: [],
+      previouslyActive: new Map(activeEpisodes.map((ep) => [ep.key, ep])),
+      nowMs: atFivePast,
+      timeZone: "utc",
+    });
+    expect(
+      selectBlockedMinutesByDay({
+        intervals: Object.values(closedAfterClear.log.episodes),
+        archivedMs: closedAfterClear.log.archivedMs,
+        now: atFivePast,
+        timeZone: "utc",
+        recordedSince: closedAfterClear.log.recordedSince,
+        clearedAtMs: closedAfterClear.log.clearedAtMs,
+      }).days,
+    ).toEqual([
+      { day: "2026-12-20", total: 5, byClass: { blocked: 5, failed: 0, stalled: 0, review: 0 } },
+    ]);
 
     // A second tab still on the pre-clear epoch had old recordedSince and an older archived day.
     const staleTabLog = {
@@ -402,7 +426,7 @@ describe("blocked minutes episode log", () => {
           until: start1 + 10 * 60_000,
         },
       ],
-      previouslyActiveKeys: new Set(),
+      previouslyActive: new Map(),
       nowMs: start1 + 10 * 60_000,
       timeZone: "utc",
       maxEpisodes: 1,
@@ -413,7 +437,7 @@ describe("blocked minutes episode log", () => {
       activeEpisodes: [
         { key: "e:2|failed|2", reasonClass: "failed", since: start2, until: start2 + 20 * 60_000 },
       ],
-      previouslyActiveKeys: new Set(),
+      previouslyActive: new Map(),
       nowMs: start2 + 20 * 60_000,
       timeZone: "utc",
       maxEpisodes: 1,
