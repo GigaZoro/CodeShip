@@ -108,7 +108,7 @@ export interface ReadLocalCapacityDeps extends SlotRepositoryDeps {
       Partial<
         Pick<
           ProjectionStore.ProjectionStoreV2["Service"],
-          "getThreadsAwaitingLanding" | "getTurnCommandCheckouts" | "getThreadShell"
+          "getThreadsAwaitingLanding" | "getTurnCommandCheckouts" | "isBlockedOnThreadWait"
         >
       >
   >;
@@ -946,29 +946,46 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             landingThreadIds.has(threadId) ||
             (threadId === deps.wakeThreadId && deps.wakeLeavesPassiveIntent === true),
         );
+        // A turn with no repository has no holder reason to report. Its wait only matters
+        // if a local child could borrow its seat, including a child about to wake.
+        const parentsWithRunningChildren = new Set<ThreadId>();
+        const candidates = implementationCandidates.map(({ threadId, thread }) => {
+          const worktree = worktreesByThread.get(threadId);
+          const usageLimited =
+            worktree?.wakeReason === "usage limit" && !commandThreadIds.has(threadId);
+          const activity =
+            (usageLimited && "usage limit") ||
+            (turningThreadIds.has(threadId) && "active turn") ||
+            (landingThreadIds.has(threadId) && "landing or check command") ||
+            (commandThreadIds.has(threadId) && "running command") ||
+            worktree?.wakeReason ||
+            null;
+          if (
+            thread.lineage?.relationshipToParent === "subagent" &&
+            thread.lineage.parentThreadId != null &&
+            (threadId === deps.wakeThreadId ||
+              commandWakeIds.has(threadId) ||
+              (activity !== null && isRunningReason(activity)))
+          )
+            parentsWithRunningChildren.add(thread.lineage.parentThreadId);
+          return { threadId, thread, worktree, activity };
+        });
         const { worktreeCapacity } = deps;
         const implementationThreads = yield* Effect.forEach(
-          implementationCandidates,
-          Effect.fnUntraced(function* ({ threadId, thread }) {
+          candidates,
+          Effect.fnUntraced(function* ({ threadId, thread, worktree, activity }) {
             const keys = yield* repositories.keysOf({ ...thread, id: threadId });
-            const worktree = worktreesByThread.get(threadId);
-            const usageLimited =
-              worktree?.wakeReason === "usage limit" && !commandThreadIds.has(threadId);
-            const turning = turningThreadIds.has(threadId) && !usageLimited;
             const waiting =
-              turning &&
-              !commandThreadIds.has(threadId) &&
-              store.getThreadShell !== undefined &&
-              (yield* fallbackOnNonInterrupt(store.getThreadShell(threadId), () => null))
-                ?.blockedOnThreadWait === true;
-            let reason: string | null =
-              (usageLimited && "usage limit") ||
-              (waiting && WAITING_ON_THREAD_REASON) ||
-              (turning && "active turn") ||
-              (landingThreadIds.has(threadId) && "landing or check command") ||
-              (commandThreadIds.has(threadId) && "running command") ||
-              worktree?.wakeReason ||
-              null;
+              activity === "active turn" &&
+              !commandWakeIds.has(threadId) &&
+              (keys.length > 0 || parentsWithRunningChildren.has(threadId)) &&
+              (yield* fallbackOnNonInterrupt(
+                Effect.suspend(
+                  () => store.isBlockedOnThreadWait?.(threadId) ?? Effect.succeed(false),
+                ),
+                () => false,
+              ));
+            let reason: string | null = waiting ? WAITING_ON_THREAD_REASON : activity;
             // A submitted thread that keeps its slot shows why it would without its pull request.
             const parkedReason = reason ?? RepoWorktreeCapacity.UNMERGED;
             const submittedTo = submittedHeadsOf(thread);
@@ -1064,7 +1081,12 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const running = (member: UnitMember) => member.running;
         for (const entry of implementationThreads) {
           if (entry === null || entry.threadId === deps.wakeThreadId) continue;
-          if (released.has(entry.threadId)) continue;
+          if (released.has(entry.threadId)) {
+            // Submission releases the checkout, but a command result can still resume its parent.
+            if (commandWakeIds.has(entry.threadId))
+              addToUnits({ ...entry, keys: [] }, "command delivery");
+            continue;
+          }
           const { threadId, thread, head, reason, parkedReason, keys } = entry;
           const holderReason =
             reason === RepoWorktreeCapacity.SUBMITTED ? parkedReason : (reason ?? "implementation");

@@ -219,7 +219,16 @@ Active turns and chats waiting for a command or delegate still count. A result c
 The seat stays with that chat through command completion, even after the process has released the checkout.
 A queued message to a chat that already holds a slot competes only with running work. The journal marks these decisions `continues: true`.
 
-A submitted chat keeps no slot or seat at all: one whose checkout is clean and whose HEAD is the head of a watched, open, non-draft pull request into the default branch that nobody sent back and that has no failing check, conflict or required rebase. Its pull request lands its change, so new work need not wait on it. It counts again once it starts a turn, gets uncommitted changes or moves its HEAD, or its pull request needs rework. A checkout whose remote names no default branch stays counted. Only the oldest submitted chats are released, up to the repository's cap; set `T3CODE_SUBMITTED_RELEASE_LIMIT` to a nonnegative integer to change that limit, or to zero to release none. The rest keep their slots as idle chats. Each journal line records `submittedReleased`, the number of chats released under the repository it judged. A submitted chat that is woken takes back its slot as an idle chat would, so its wake is judged only against the slots with something running.
+An idle chat releases its repository slot when its checkout is clean and HEAD matches a watched, open, non-draft pull request into the default branch.
+The pull request must have no request for changes, failing check, conflict or required rebase.
+A checkout whose remote names no default branch stays counted.
+A new turn, uncommitted changes, a different HEAD or a pull request that needs rework restores the repository slot.
+An idle checkout alone never occupies a machine seat. A command result awaiting delivery keeps its seat even if the checkout was released.
+
+The oldest submitted chats release their slots first, up to the repository's cap.
+Set `T3CODE_SUBMITTED_RELEASE_LIMIT` to a nonnegative integer to change that limit, or to zero to release none.
+The rest keep their slots as idle chats. Each journal line records `submittedReleased`, the number of chats released in that repository.
+A submitted chat that wakes takes back its slot as an idle chat would, so its wake competes only with running work.
 
 A run condition that finds no work records `no_work` even on a full machine. Live-run and memory checks still protect the check itself.
 A scheduled drain refused a seat gets priority for one local seat across repositories until it retries, including while it rechecks the queue.

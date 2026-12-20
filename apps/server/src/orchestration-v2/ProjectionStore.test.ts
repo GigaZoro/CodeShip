@@ -3411,6 +3411,7 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
         payload,
       });
     const assertBlocked = Effect.fnUntraced(function* (expected: boolean) {
+      assert.equal(yield* store.isBlockedOnThreadWait(threadId), expected);
       const listed = (yield* store.getShellSnapshot()).threads.find((row) => row.id === threadId);
       for (const shell of [yield* store.getThreadShell(threadId), listed]) {
         assert.equal(shell?.activeRunId, run.id);
@@ -3547,6 +3548,23 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
     yield* assertBlocked(true);
     yield* updateItem({ ...blockingDelegation, status: "completed", completedAt: at });
     yield* assertBlocked(false);
+
+    // Never lend on the strength of one waiting run while another turn is starting.
+    yield* updateItem(wait);
+    yield* assertBlocked(true);
+    yield* store.apply({
+      id: EventId.make("event:thread-wait:overlap"),
+      type: "run.created",
+      threadId,
+      occurredAt: at,
+      payload: {
+        ...run,
+        id: RunId.make("run:thread-wait:overlap"),
+        ordinal: 3,
+        status: "starting",
+      },
+    });
+    assert.equal(yield* store.isBlockedOnThreadWait(threadId), false);
   }).pipe(Effect.provide(layerTest)),
 );
 

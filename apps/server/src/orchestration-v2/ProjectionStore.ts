@@ -136,6 +136,7 @@ import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchest
 import {
   deriveBlockedOnThreadWait,
   derivePendingBackgroundWork,
+  executionTurnItemTypes,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -1143,6 +1144,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ActiveTurnWorkspace>,
     ProjectionStoreV2Error
   >;
+  /** Whether the only work executing in the active turn is waiting for other threads. */
+  readonly isBlockedOnThreadWait: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   /** Unsettled worktrees and any projected work that can wake their thread. */
   readonly getRepoCapacityWorktrees: () => Effect.Effect<
     ReadonlyArray<{
@@ -12641,6 +12646,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    // Admission needs only the running turn's live work. A full shell also reads provider
+    // sessions and message history. If the active run is ambiguous, keep the seat.
+    const isBlockedOnThreadWait: ProjectionStoreV2Shape["isBlockedOnThreadWait"] = (threadId) =>
+      sql<PayloadRow>`
+        SELECT ${sql.literal(turnItemPayloadSql("i"))} AS payload_json
+        FROM orchestration_v2_projection_turn_items i
+          INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+        WHERE i.thread_id = ${threadId}
+          AND i.run_id = (
+            SELECT MAX(r.run_id) FROM orchestration_v2_projection_runs r
+              INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+            WHERE r.thread_id = ${threadId}
+              AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+            HAVING COUNT(*) = 1 AND MAX(r.status) = 'running'
+          )
+          AND i.status IN ('running', 'waiting')
+          AND i.type IN ${sql.in(executionTurnItemTypes)}
+      `.pipe(
+        Effect.mapError(controlReadError(threadId)),
+        Effect.flatMap(decodeRows(decodeTurnItemPayload, threadId)),
+        Effect.map((turnItems) => {
+          const id = turnItems[0]?.runId;
+          return (
+            id != null &&
+            deriveBlockedOnThreadWait({ activeRun: { id, status: "running" }, turnItems })
+          );
+        }),
+      );
+
     const getCheckoutThreads: ProjectionStoreV2Shape["getCheckoutThreads"] = (worktreePath) =>
       sql<{ readonly thread_id: string; readonly turn_active: number }>`
         SELECT t.thread_id, EXISTS (
@@ -13822,6 +13856,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getCheckoutThreads: readOnReader(getCheckoutThreads),
       getActiveTurnWorkspaces: readOnReader(getActiveTurnWorkspaces),
+      isBlockedOnThreadWait: readOnReader(isBlockedOnThreadWait),
       getRepoCapacityWorktrees: readOnReader(getRepoCapacityWorktrees),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadsAwaitingLanding: getThreadsAwaitingLanding.pipe(NodeSqliteClient.readOnly),

@@ -3544,6 +3544,139 @@ it.effect.each([
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect.each(["shadow", "enforce"] as const)(
+  "starts a reviewer at repository capacity before another repository takes the freed seat (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const projectId = ProjectId.make("project-run-history");
+      const other = ProjectId.make("project-other");
+      const threadId = ThreadId.make("thread:parked");
+      const worktreePath = "/work/review";
+      const busy = yield* Ref.make(true);
+      const projects = [projectId, other].map((id) => ({
+        id,
+        title: id,
+        workspaceRoot: `/work/${id}`,
+        canonicalKey: `github.com/acme/${id}`,
+      }));
+      const repoAdmission = RepoConcurrencyAdmission.layerLive({ limit: 1 }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_IMPLEMENTATION_ADMISSION: mode,
+                  T3CODE_MACHINE_IMPLEMENTATION_SLOTS: "1",
+                },
+              }),
+            ),
+            Layer.succeed(HostProcess.Platform, "linux"),
+            MemoryAdmission.layerTest(),
+            Layer.mock(ProjectService.ProjectService)({
+              getWithRepositoryIdentity: (id) => {
+                const project = projects.find((candidate) => candidate.id === id);
+                return Effect.succeed(
+                  project === undefined
+                    ? Option.none()
+                    : Option.some<Project>({
+                        ...project,
+                        defaultModelSelection: null,
+                        scripts: [],
+                        createdAt: "2026-11-10T12:00:00.000Z",
+                        updatedAt: "2026-11-10T12:00:00.000Z",
+                        deletedAt: null,
+                        repositoryIdentity: {
+                          canonicalKey: project.canonicalKey,
+                          locator: {
+                            source: "git-remote",
+                            remoteName: "origin",
+                            remoteUrl: `https://${project.canonicalKey}.git`,
+                          },
+                        },
+                      }),
+                );
+              },
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getActiveTurnWorkspaces: () =>
+                Ref.get(busy).pipe(
+                  Effect.map((active) => (active ? [{ threadId, projectId, worktreePath }] : [])),
+                ),
+              getOpenCommandTasks: Effect.succeed([]),
+              getRepoCapacityWorktrees: () =>
+                Effect.succeed([
+                  { threadId, projectId, revision: "r1", wakeReason: "watched pull request" },
+                ]),
+              getThreadsAwaitingLanding: Effect.succeed([]),
+              getThread: () =>
+                Effect.succeed({
+                  id: threadId,
+                  projectId,
+                  worktreePath,
+                } as OrchestrationV2AppThread),
+              isBlockedOnThreadWait: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      );
+      const launched: string[] = [];
+      const layer = runHistoryLayer(
+        (input) =>
+          Effect.sync(() => {
+            launched.push(input.title);
+            return { threadId: ThreadId.make(`thread:${input.title}`), resumed: false } as never;
+          }),
+        Layer.empty,
+        MemoryAdmission.layerTest(),
+        layerSharedTaskDependencies(
+          projects,
+          undefined,
+          Layer.mock(RunConditionCheck.RunConditionCheck)({
+            run: () => Effect.succeed({ outcome: "run", failure: null, exitCode: 0, detail: null }),
+          }),
+        ),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        repoAdmission,
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task: reviewer } = yield* service.upsert(
+          yield* historyTask("Reviewer", {
+            schedule: { type: "interval", everyMs: 120_000 },
+            runCondition: { command: "node review.mjs needs-run" },
+            capExemption: "drain",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: writer } = yield* service.upsert(
+          yield* historyTask("Writer", {
+            projectId: other,
+            schedule: { type: "once", runAt: "2026-11-10T12:03:00.000Z" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* TestClock.adjust("125 seconds");
+        expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
+          { outcome: "skipped", skipReason: "machine_full", check: { outcome: "run" } },
+        ]);
+        // The checkout keeps the only repository slot after its turn frees the machine seat.
+        yield* Ref.set(busy, false);
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        expect((yield* admission.check({ projectId })).breakdown).toMatchObject([{ count: 1 }]);
+        yield* TestClock.adjust("60 seconds");
+        expect((yield* service.listRuns({ id: writer.id })).runs).toMatchObject([
+          { outcome: "skipped", skipReason: "drain_priority" },
+        ]);
+        expect(launched).toEqual([]);
+        yield* TestClock.adjust("65 seconds");
+        expect(launched).toEqual(["Reviewer"]);
+        yield* TestClock.adjust("65 seconds");
+        expect(launched).toEqual(["Reviewer", "Writer"]);
+      }).pipe(Effect.provide(Layer.merge(layer, repoAdmission)));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect(
   "defers in checkThenRun if repo hits cap during runCondition and reserves a repo slot across scheduled launches",
   () =>

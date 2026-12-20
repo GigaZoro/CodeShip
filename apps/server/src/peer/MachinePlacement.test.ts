@@ -4,10 +4,7 @@ import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/b
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
-import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import {
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpDelegateTaskInput,
@@ -786,6 +783,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
 
   const read = (input: {
     readonly threads: ReadonlyArray<FixtureThread>;
+    readonly onWaitRead?: (threadId: ThreadId) => void;
     readonly awaitingLanding?: ReadonlyArray<string>;
     readonly wake?: string;
     readonly wakeCheckout?: string;
@@ -867,11 +865,13 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
             ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
             : Effect.succeed(found);
         },
-        getThreadShell: (threadId) =>
-          Effect.succeed({
-            blockedOnThreadWait:
-              input.threads.find((fixture) => idOf(fixture.name) === threadId)?.blocked === true,
-          } as OrchestrationV2ThreadShell),
+        isBlockedOnThreadWait: (threadId) =>
+          Effect.sync(() => {
+            input.onWaitRead?.(threadId);
+            return (
+              input.threads.find((fixture) => idOf(fixture.name) === threadId)?.blocked === true
+            );
+          }),
       }),
       ...slotDeps,
       ...(input.wake === undefined ? {} : { wakeThreadId: idOf(input.wake) }),
@@ -899,6 +899,33 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     (capacity.implementationSlotHoldersByRepo?.[key] ?? [])
       .map((holder) => holder.title)
       .toSorted();
+
+  it.effect(
+    "counts local turns without a repository and lends only to their running children",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project:scratch");
+        const parent = { name: "parent", projectId, blocked: true };
+        const child = { name: "child", projectId, parent: "parent" };
+        const idle = { ...child, turning: false, wakeReason: "usage limit" } as const;
+        const unrelated = { name: "other", projectId };
+        for (const [threads, seats, reads] of [
+          [[parent], 1, []],
+          [[parent, idle], 1, []],
+          [[parent, child], 1, ["thread:parent"]],
+          [[parent, unrelated], 2, []],
+        ] as const) {
+          const inspected: ThreadId[] = [];
+          const { capacity } = yield* read({ threads, onWaitRead: (id) => inspected.push(id) });
+          assert.equal(capacity.occupiedImplementationSeats, seats);
+          assert.deepEqual(capacity.activeImplementationThreadsByRepo, {});
+          assert.deepEqual(
+            inspected,
+            reads.map((id) => ThreadId.make(id)),
+          );
+        }
+      }),
+  );
 
   it.effect(
     "counts a project-root chat landing another repository under that repository, not its project",

@@ -699,10 +699,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   // A null deadline lasts through a live scheduler check. A timed entry bridges retries.
   // Together they protect just one seat, even if several repositories are waiting.
   const waitingDrains = new Map<ScheduledTaskId | ProjectId, bigint | null>();
-  const beginDrainRetry = (taskId: ScheduledTaskId) =>
-    Effect.sync(() => {
-      if (waitingDrains.has(taskId)) waitingDrains.set(taskId, null);
-    });
   const finishDrainCheck = (taskId: ScheduledTaskId) =>
     Effect.sync(() => {
       if (waitingDrains.get(taskId) === null) waitingDrains.delete(taskId);
@@ -713,6 +709,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     }
     return waitingDrains.size > 0;
   };
+  const beginDrainRetry = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
+    if (!waitingDrains.has(taskId)) return;
+    // A late scheduler tick may be the first read after the retry window elapsed.
+    pruneDrains(yield* Clock.monotonicTimeNanos);
+    if (waitingDrains.has(taskId)) waitingDrains.set(taskId, null);
+  });
   let machineReservations = 0;
   let lastFleetSeats: number | undefined;
 

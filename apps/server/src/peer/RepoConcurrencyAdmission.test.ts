@@ -9,10 +9,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
-import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
@@ -256,10 +253,7 @@ function makeAdmissionDependencies(input: {
           ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
           : Effect.succeed(found);
       },
-      getThreadShell: (threadId) =>
-        Effect.succeed({
-          blockedOnThreadWait: input.blocked?.has(threadId) === true,
-        } as OrchestrationV2ThreadShell),
+      isBlockedOnThreadWait: (threadId) => Effect.succeed(input.blocked?.has(threadId) === true),
     }),
     Layer.mock(PeerLinks.PeerLinks)({
       enabled: Effect.sync(() => input.peerLinksEnabled?.() ?? true),
@@ -910,7 +904,10 @@ describe("RepoConcurrencyAdmission.check", () => {
         "reserved for a scheduled drain",
       );
       yield* TestClock.adjust("4 minutes");
+      // No other admission has pruned the expired entry when a late retry starts.
+      yield* admission.beginDrainRetry!(drain.drainTaskId);
       assert.isTrue((yield* admission.check(batch)).allowed);
+      yield* admission.finishDrainCheck!(drain.drainTaskId);
 
       // A retry that stops at an earlier gate releases its seat immediately.
       yield* admission.withReservation(batch, () => admission.check(drain));
@@ -5900,6 +5897,13 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
       wakeReason,
     }));
     const activeWorkspaces: Array<ActiveTurnWorkspace> = [];
+    const openCommands: Array<ProjectionOpenCommandTask> = [];
+    const startTurn = (threadId: ThreadId) =>
+      activeWorkspaces.push({
+        threadId,
+        projectId: TARGET_PROJECT_ID,
+        worktreePath: threads.get(threadId)!.worktreePath,
+      });
     // Every checkout has unmerged commits; a clean one at HEAD is the pull request's head.
     const git = { head: HEAD, dirty: false, defaultBranch: "main" as string | null, broken: false };
     const worktreeCapacity = RepoWorktreeCapacity.layer.pipe(
@@ -5919,10 +5923,10 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
       ),
     );
     const deps = Layer.merge(
-      makeAdmissionDependencies({ threads, worktrees, activeWorkspaces }),
+      makeAdmissionDependencies({ threads, worktrees, activeWorkspaces, openCommands }),
       worktreeCapacity,
     );
-    return { ids, threads, worktrees, activeWorkspaces, git, deps };
+    return { ids, threads, worktrees, activeWorkspaces, openCommands, startTurn, git, deps };
   };
 
   const provideFixture = (
@@ -5965,8 +5969,37 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
       ]),
     );
 
+  it.effect("releases the submitted checkout but holds the seat until command delivery", () =>
+    Effect.gen(function* () {
+      const fixture = makeFixture(["submitted"]);
+      fixture.openCommands.push({
+        parentThreadId: fixture.ids[0]!,
+        taskId: NodeId.make("node:finished"),
+        threadTitle: "Submitted change",
+        threadClosed: null,
+        label: null,
+        command: "vp test run",
+        cwd: "/wt/codeship-submitted",
+        processFinished: true,
+      });
+      yield* Effect.gen(function* () {
+        assert.deepEqual(yield* counted(), [0, 1]);
+        fixture.openCommands.pop();
+        assert.deepEqual(yield* counted(), [0, 0]);
+      }).pipe(provideFixture(fixture.deps));
+    }),
+  );
+
+  // Rework keeps the repository slot. It occupies the machine only while it runs.
+  const checkRework = Effect.fnUntraced(function* (fixture: ReturnType<typeof makeFixture>) {
+    assert.deepEqual(yield* counted(), [1, 0]);
+    fixture.startTurn(fixture.ids[0]!);
+    assert.deepEqual(yield* counted(), [1, 1]);
+    fixture.activeWorkspaces.pop();
+  });
+
   it.effect(
-    "a submitted thread holds no slot or seat until a turn, an uncommitted change or a HEAD move",
+    "a submitted thread regains its slot on a turn, an uncommitted change or a HEAD move",
     () =>
       Effect.gen(function* () {
         const fixture = makeFixture(["submitted"]);
@@ -5975,22 +6008,18 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
         yield* Effect.gen(function* () {
           assert.deepEqual(yield* counted(), [0, 0]);
 
-          fixture.activeWorkspaces.push({
-            threadId: threadId!,
-            projectId: TARGET_PROJECT_ID,
-            worktreePath: "/wt/codeship-submitted",
-          });
+          fixture.startTurn(threadId!);
           assert.deepEqual(yield* counted(), [1, 1]);
           fixture.activeWorkspaces.length = 0;
 
           fixture.worktrees[0] = { ...worktree, revision: "uncommitted" };
           fixture.git.dirty = true;
-          assert.deepEqual(yield* counted(), [1, 1]);
+          yield* checkRework(fixture);
 
           fixture.worktrees[0] = { ...worktree, revision: "moved" };
           fixture.git.dirty = false;
           fixture.git.head = "c".repeat(40);
-          assert.deepEqual(yield* counted(), [1, 1]);
+          yield* checkRework(fixture);
 
           fixture.worktrees[0] = { ...worktree, revision: "back at the head" };
           fixture.git.head = HEAD;
@@ -6010,9 +6039,7 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
   ] as const)("a pull request %s keeps its slot", ([, snapshot]) =>
     Effect.gen(function* () {
       const fixture = makeFixture(["kept"], pullRequest(snapshot));
-      yield* Effect.gen(function* () {
-        assert.deepEqual(yield* counted(), [1, 1]);
-      }).pipe(provideFixture(fixture.deps));
+      yield* checkRework(fixture).pipe(provideFixture(fixture.deps));
     }),
   );
 
@@ -6023,9 +6050,7 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
     Effect.gen(function* () {
       const fixture = makeFixture(["unchecked"]);
       Object.assign(fixture.git, git);
-      yield* Effect.gen(function* () {
-        assert.deepEqual(yield* counted(), [1, 1]);
-      }).pipe(provideFixture(fixture.deps));
+      yield* checkRework(fixture).pipe(provideFixture(fixture.deps));
     }),
   );
 
@@ -6045,6 +6070,8 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
           assert.deepEqual(yield* holders(), []);
         }).pipe(provideFixture(fixture.deps));
         yield* Effect.gen(function* () {
+          assert.deepEqual(yield* counted(), [3, 0]);
+          for (const threadId of fixture.ids) fixture.startTurn(threadId);
           assert.deepEqual(yield* counted(), [3, 3]);
         }).pipe(provideFixture(fixture.deps, { T3CODE_SUBMITTED_RELEASE_LIMIT: "0" }));
       }),
@@ -6081,15 +6108,14 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
       Layer.provide(gateSettings(mode, limit)),
     );
 
-  // Shadow mode judges the repository cap, enforce mode the machine's seats: both are full of
-  // idle holders here, which a woken holder is not judged against.
+  // The repository is full of idle holders. A woken holder needs just a machine seat.
   it.effect.each(["shadow", "enforce"] as const)(
     "a submitted thread woken for rework in %s mode continues in its slot, not behind the work its release let in",
     (mode) =>
       Effect.gen(function* () {
         const fixture = makeFixture(["rework", "parked-1", "parked-2"]);
         const [rework, ...parked] = fixture.ids;
-        // Pull requests into another branch keep their slots and seats.
+        // Pull requests into another branch keep their repository slots.
         for (const id of parked) {
           fixture.threads.set(id!, {
             ...fixture.threads.get(id!)!,
