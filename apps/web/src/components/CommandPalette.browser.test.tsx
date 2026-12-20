@@ -1,10 +1,11 @@
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { flushSync } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-import { act, render } from "../../test/render";
+import { act, fakeTimers, render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
 import { dispatchCommandPalette, useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
@@ -413,6 +414,42 @@ describe("CommandPalette open intents", () => {
 
     await userEvent.keyboard("{Escape}");
     await expect.element(palette).not.toBeInTheDocument();
+  });
+
+  it("keeps focus in the search input when Escape leaves an empty file search within a frame", async () => {
+    using _cleanup = setup();
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    openCommandPalette({});
+    const palette = page.getByTestId("command-palette");
+    await expect.element(palette).toHaveAttribute("data-palette-mode", "command");
+    // Base UI refocuses the dialog on a frame it requests; fake frames run only when advanced, so
+    // both swaps happen before that frame, as with a quick press.
+    using _timers = fakeTimers();
+
+    await act(async () => {
+      // With no project open the file search input is disabled, so nothing in it can take focus.
+      flushSync(() => {
+        dispatchCommandPalette({
+          _tag: "OpenChildSearch",
+          mode: "files",
+          context: { query: "", linkedThreadSearch: null },
+        });
+      });
+      await Promise.resolve();
+      expect(palette.element().getAttribute("data-palette-mode")).toBe("files");
+      flushSync(() => {
+        document.activeElement?.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+        );
+      });
+    });
+    expect(palette.element().getAttribute("data-palette-mode")).toBe("command");
+    vi.advanceTimersToNextFrame();
+    vi.advanceTimersToNextFrame();
+
+    expect(document.activeElement).toBe(
+      page.getByPlaceholder("Search commands, projects, and threads...").element(),
+    );
   });
 
   it("applies the Calm preset from the command palette and offers undo with what changed", async () => {

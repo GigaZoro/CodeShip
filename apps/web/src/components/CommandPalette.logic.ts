@@ -234,8 +234,11 @@ export interface CommandPaletteItem {
   readonly titleLeadingContent?: ReactNode;
   readonly titleTrailingContent?: ReactNode;
   readonly shortcutCommand?: KeybindingCommand;
-  /** Set on every choice a command lists (a snooze time, a color): picking one runs that command. */
-  readonly choiceOf?: KeybindingCommand;
+  /**
+   * The counted id of the command this row is a choice of (a snooze time, a color, a theme):
+   * a key or row that lists the choices has counted that run already.
+   */
+  readonly choiceOf?: string;
   readonly secondary?: boolean;
 }
 
@@ -410,6 +413,23 @@ export function paletteItemCommandId(item: CommandPaletteItem): string | null {
   }
   const [prefix = "", kind] = item.value.split(":");
   return COUNTED_ROW_PREFIXES.has(prefix) && kind ? `${prefix}:${kind}` : null;
+}
+
+/**
+ * The id usage counters count for a pick, or null when the pick finishes a run already counted:
+ * a row of the open submenu (`submenuGroups`), counted by the row or key that opened it, or a
+ * choice of the command whose key listed the choices (`listedBy`).
+ */
+export function palettePickCommandId(
+  item: CommandPaletteItem,
+  submenuGroups: ReadonlyArray<CommandPaletteGroup> | null,
+  listedBy: string | null,
+): string | null {
+  if (submenuGroups?.some((group) => group.items.some((row) => row.value === item.value))) {
+    return null;
+  }
+  const commandId = paletteItemCommandId(item);
+  return commandId === listedBy ? null : commandId;
 }
 
 export function enumerateCommandPaletteItems(
@@ -786,6 +806,7 @@ export function buildNestedSearchItems(
     // A query that only names the submenu ("new thread in") wants the submenu row itself.
     if (foldSearchQuery(stem).startsWith(foldedQuery)) return [];
     const prefix = stem === parent.title ? `${stem}: ` : `${stem.trimEnd()} `;
+    const parentCommand = paletteItemCommandId(parent);
     return parent.groups.flatMap((group) =>
       group.items.flatMap((child) => {
         const name = nameOf(child);
@@ -794,7 +815,14 @@ export function buildNestedSearchItems(
         if (topLevelNames.has(title)) return [];
         const { searchTitle: _searchTitle, ...rest } = child;
         // Only the combined title: child keywords like "theme" would list every theme.
-        return [{ ...rest, title, searchTerms: [title] }];
+        const choice = { ...rest, title, searchTerms: [title] };
+        return [
+          child.choiceOf === undefined &&
+          child.shortcutCommand === undefined &&
+          parentCommand !== null
+            ? { ...choice, choiceOf: parentCommand }
+            : choice,
+        ];
       }),
     );
   });

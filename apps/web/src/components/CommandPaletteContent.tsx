@@ -12,13 +12,12 @@ import { Kbd, KbdGroup } from "./ui/kbd";
  * behind the modal. On first open the dialog's own initial focus handles it.
  */
 function claimFocusInOpenDialog(input: HTMLInputElement) {
+  const dialog = input.closest<HTMLElement>('[role="dialog"]');
   const active = input.ownerDocument.activeElement;
-  if (
-    active === null ||
-    active === input.ownerDocument.body ||
-    input.closest('[role="dialog"]')?.contains(active)
-  ) {
-    input.focus();
+  if (active === null || active === input.ownerDocument.body || dialog?.contains(active)) {
+    // A disabled input cannot take focus. Left on the body, focus makes Base UI refocus the
+    // dialog a frame later, over the input of any view swapped in by then.
+    (input.disabled && dialog ? dialog : input).focus();
   }
 }
 

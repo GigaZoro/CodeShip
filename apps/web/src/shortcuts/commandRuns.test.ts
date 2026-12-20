@@ -27,7 +27,6 @@ const NOT_COUNTED: Readonly<Record<string, string>> = {
   "composer-logic.ts": "picks how Enter sends a typed message; sends are not commands",
   "components/usage/usageShortcuts.ts": "resolver only; UsagePage reports what it runs",
   "components/diffs/diffPanelShortcuts.ts": "resolver only; DiffPanel reports what it runs",
-  "components/ProjectPinButton.tsx": "matches the pin key for a highlighted list row",
   "components/settings/AddEnvironmentDialog.tsx": "a jump key picks a listed SSH host",
   "components/ThreadTerminalDrawer.tsx": "lets app chords pass the terminal to their handlers",
   "components/ComposerPromptEditorTiptap.tsx": "lets thread navigation chords pass the editor",

@@ -362,7 +362,7 @@ import { titleRegenerationToast } from "./threadTitleRegenerationToast";
 import { copyThreadReference } from "../lib/copyThreadReference";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { Button } from "./ui/button";
-import { isProjectPinShortcut, ProjectPinButton } from "./ProjectPinButton";
+import { ProjectPinButton, takeProjectPinShortcut } from "./ProjectPinButton";
 import {
   Combobox,
   ComboboxEmpty,
@@ -5001,10 +5001,8 @@ export default function Sidebar({
                         if (
                           project &&
                           canPinProject(project) &&
-                          isProjectPinShortcut(event, keybindings)
+                          takeProjectPinShortcut(event, keybindings)
                         ) {
-                          event.preventDefault();
-                          event.stopPropagation();
                           toggleProjectGroupPin(project);
                           return;
                         }

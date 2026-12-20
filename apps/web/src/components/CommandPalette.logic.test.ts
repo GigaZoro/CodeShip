@@ -17,7 +17,10 @@ import {
   createCommandPaletteSearchState,
   reduceCommandPaletteSearchState,
   paletteItemCommandId,
+  palettePickCommandId,
+  type CommandPaletteActionItem,
   type CommandPaletteItem,
+  type CommandPaletteSubmenuItem,
   type CommandPaletteUiState,
 } from "./CommandPalette.logic";
 
@@ -1073,6 +1076,116 @@ describe("paletteItemCommandId", () => {
       "workspace.focusPrevious",
       "thread-action:tag",
       "thread.pin",
+    ]);
+  });
+});
+
+describe("palettePickCommandId", () => {
+  const action = (value: string, fields: Partial<CommandPaletteActionItem> = {}) =>
+    ({
+      kind: "action",
+      value,
+      searchTerms: [],
+      title: value,
+      icon: null,
+      run: async () => undefined,
+      ...fields,
+    }) satisfies CommandPaletteActionItem;
+  const snoozeChoices = [
+    action("thread-action:snooze:1h", { choiceOf: "thread.snooze" }),
+    action("thread-action:snooze:tomorrow", { choiceOf: "thread.snooze" }),
+  ];
+  const snoozeMenu = {
+    kind: "submenu" as const,
+    value: "thread-action:snooze",
+    searchTerms: [],
+    title: "Snooze",
+    icon: null,
+    addonIcon: null,
+    choiceOf: "thread.snooze",
+    groups: [{ value: "thread-action:snooze", label: "Snooze", items: snoozeChoices }],
+  } satisfies CommandPaletteSubmenuItem;
+
+  it("counts a first-view pick as the command it runs or is a choice of", () => {
+    expect([
+      palettePickCommandId(snoozeMenu, null, null),
+      palettePickCommandId(
+        action("action:sidebar", { shortcutCommand: "sidebar.toggle" }),
+        null,
+        null,
+      ),
+    ]).toEqual(["thread.snooze", "sidebar.toggle"]);
+  });
+
+  it("does not count a row of the open submenu: the row or key that opened it did", () => {
+    expect(palettePickCommandId(snoozeChoices[0]!, snoozeMenu.groups, null)).toBeNull();
+  });
+
+  it("counts a first-view row listed in a submenu because the submenu matched nothing", () => {
+    expect(
+      palettePickCommandId(
+        action("action:sidebar", { shortcutCommand: "sidebar.toggle" }),
+        snoozeMenu.groups,
+        null,
+      ),
+    ).toBe("sidebar.toggle");
+  });
+
+  it("does not count a choice of the command whose key listed the choices", () => {
+    expect([
+      palettePickCommandId(snoozeMenu, null, "thread.snooze"),
+      palettePickCommandId(snoozeChoices[1]!, null, "thread.snooze"),
+      palettePickCommandId(
+        action("action:sidebar", { shortcutCommand: "sidebar.toggle" }),
+        null,
+        "thread.snooze",
+      ),
+    ]).toEqual([null, null, "sidebar.toggle"]);
+  });
+
+  it("counts a submenu choice found from the first view as its submenu's command", () => {
+    const themes = {
+      kind: "submenu" as const,
+      value: "action:change-theme",
+      searchTerms: [],
+      title: "Change theme",
+      icon: null,
+      addonIcon: null,
+      shortcutCommand: "theme.select",
+      groups: [
+        {
+          value: "themes",
+          label: "Themes",
+          items: [action("theme:palette:dawn", { title: "Dawn" })],
+        },
+      ],
+    } satisfies CommandPaletteSubmenuItem;
+    const forwards = {
+      kind: "submenu" as const,
+      value: "action:port-forwards",
+      searchTerms: [],
+      title: "Port forwards",
+      icon: null,
+      addonIcon: null,
+      groups: [
+        {
+          value: "port-forward:1",
+          label: "Ports",
+          items: [action("port-forward:3000", { title: "3000" })],
+        },
+      ],
+    } satisfies CommandPaletteSubmenuItem;
+    const nested = [
+      ...buildNestedSearchItems([themes], "change theme dawn"),
+      ...buildNestedSearchItems([forwards], "port forwards 3000"),
+      ...buildNestedSearchItems([snoozeMenu], "snooze 1h"),
+    ];
+
+    expect(nested.map((item) => palettePickCommandId(item, null, null))).toEqual([
+      "theme.select",
+      "action:port-forwards",
+      "thread.snooze",
+      "thread.snooze",
     ]);
   });
 });

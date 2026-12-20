@@ -274,7 +274,7 @@ import {
   errorMessage,
   getEnvironmentBrowsePlatform,
   remoteProjectInputPlaceholder,
-  paletteItemCommandId,
+  palettePickCommandId,
   reduceCommandPaletteSearchState,
   type SearchOverlayMode,
 } from "./CommandPalette.logic";
@@ -3406,11 +3406,14 @@ function OpenCommandPaletteDialog(props: {
     if (item.disabled) {
       return;
     }
-    // A pick in a submenu, or a choice its command's key listed, finishes a run already counted:
-    // by its first-view row, or by the key or control that opened the palette there.
-    const commandId = currentView === null ? paletteItemCommandId(item) : null;
-    if (commandId !== null && commandId !== countedChoicesOf)
-      reportCommandRun(commandId, "palette");
+    const commandId = palettePickCommandId(
+      item,
+      currentView === null ? null : activeGroups,
+      countedChoicesOf,
+    );
+    if (commandId !== null) reportCommandRun(commandId, "palette");
+    // A key lists its choices for one pick; any later pick is a run of its own.
+    setCountedChoicesOf(null);
     runItem(item);
   }
 
