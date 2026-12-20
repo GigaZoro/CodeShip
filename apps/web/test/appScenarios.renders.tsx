@@ -1,29 +1,26 @@
-// Render scenarios that mount the whole app (AppRoot with the app's router) on a thread,
-// against the in-process environment in fakeEnvironment.ts. Counts cover ChatView, the
-// chat and settings routes, the sidebar and the right panel, through the same stores and
-// atoms the app reads. See renderScenarios.renders.tsx for the counting rules.
-import { createMemoryHistory } from "@tanstack/react-router";
+// Render scenarios that mount the whole app (AppRoot with the app's router) against
+// fakeEnvironment.ts and shared fixtures in uiFixtureStates.tsx. Counts cover ChatView,
+// the chat and settings routes, the sidebar and the right panel. See
+// renderScenarios.renders.tsx for the counting rules.
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { ThreadId } from "@t3tools/contracts";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import * as DateTime from "effect/DateTime";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
 import { commands, page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
-import { AppRoot } from "~/AppRoot";
-import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { isMacPlatform } from "~/lib/utils";
 import { useRightPanelStore } from "~/rightPanelStore";
-import { getRouter, type AppRouter } from "~/router";
+import type { AppRouter } from "~/router";
 import {
   ENVIRONMENT_ID,
   assistantItem,
+  emitShellThreadUpdated,
   emitTerminalMetadata,
   emitThreadEvent,
   emitVcsStatus,
-  installFakeEnvironment,
   isThreadSubscribed,
   runningRun,
   threadWithHistory,
@@ -31,7 +28,14 @@ import {
   type FakeDriver,
 } from "./fakeEnvironment";
 import { commitsSoFar, startCounting, stopCounting, type RenderReport } from "./renderCounter";
-import { act, fakeTimers, render } from "./render";
+import { act } from "./render";
+import {
+  UI_FIXTURE_BASE_SETTINGS,
+  UI_FIXTURE_CLOCK_NOW,
+  createSidebarThreadsFixture,
+  mountUiFixtureApp,
+  mountUiFixtureState,
+} from "./uiFixtureStates";
 
 // The socket is the only fake layer: client-runtime's driver hands every connection the
 // in-process session. A string path, since a typed import pulls client-runtime's sources
@@ -57,6 +61,7 @@ const HISTORY_TURNS = 20;
 const STREAM_DELTAS = 30;
 const TYPED_TEXT = "fix the flaky tests!";
 const TERMINAL_UPDATES = 20;
+const SIDEBAR_ROW_COUNT = 300;
 // The stream scenario leaves a turn on its thread, so it streams into one no other scenario opens.
 const THREADS = ["thread-warm", "thread-a", "thread-b", "thread-live"].map((name) =>
   threadWithHistory(name, HISTORY_TURNS),
@@ -69,15 +74,7 @@ const [WARM, A, B, LIVE] = THREADS.map((thread) => thread.id) as [
 ];
 
 const SIDE_CHAT = { ...threadWithHistory("thread-side", HISTORY_TURNS), sideChatOf: WARM };
-
-installFakeEnvironment([...THREADS, SIDE_CHAT]);
-// Desktop-sized, so the sidebar, composer and right panel lay out as they do in the app.
-await page.viewport(1400, 900);
-// A returning user: the first-run gate would otherwise wait on onboarding evidence.
-__setClientSettingsForTests({
-  ...DEFAULT_CLIENT_SETTINGS,
-  onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-});
+const DEFAULT_APP_THREADS = [...THREADS, SIDE_CHAT];
 
 async function quiet() {
   let seen = -1;
@@ -92,28 +89,16 @@ async function quiet() {
   );
 }
 
-// Relative times and durations re-render on minute and second ticks of the wall clock, so a
-// window that spans a tick counts extra renders. Only Date is frozen; timers run for real.
-const frozenClock = () =>
-  fakeTimers({ toFake: ["Date"], now: new Date("2026-03-18T09:00:30.000Z") });
-
 const threadPath = (threadId: ThreadId) => `/${ENVIRONMENT_ID}/${threadId}`;
 const lastAnswer = (threadId: ThreadId) =>
   page.getByText(`Answer ${HISTORY_TURNS - 1} for ${threadId}.`);
 
-// The app owns its router, as main.tsx does, so render() adds none.
-async function mountApp(path: string) {
-  const router = getRouter(createMemoryHistory({ initialEntries: [path] }));
-  await router.load();
-  const container = document.createElement("div");
-  container.style.cssText = "height: 900px; width: 1400px;";
-  const screen = await render(<AppRoot router={router} />, { container, router: false });
-  return { screen, router };
-}
-
 async function openThread(threadId: ThreadId) {
-  const app = await mountApp(threadPath(threadId));
-  await expect.element(lastAnswer(threadId)).toBeVisible();
+  const app = await mountUiFixtureApp({
+    path: threadPath(threadId),
+    threads: DEFAULT_APP_THREADS,
+    readyText: `Answer ${HISTORY_TURNS - 1} for ${threadId}.`,
+  });
   await quiet();
   return app;
 }
@@ -152,32 +137,27 @@ async function report(
 // preview's renderer), which can land after a window has gone quiet, so the warm-up opens
 // each once and lets it settle.
 it("warm up", async () => {
-  using _clock = frozenClock();
-  const { screen, router } = await openThread(WARM);
-  await using _app = screen;
+  await using app = await openThread(WARM);
   await document.fonts.ready;
   await quiet();
   await toggleDiff("open")();
   await quiet();
   await toggleDiff("close")();
   await quiet();
-  await openSettings(router, "/settings/general")();
-  await openSettings(router, "/settings/appearance")();
+  await openSettings(app.router, "/settings/general")();
+  await openSettings(app.router, "/settings/appearance")();
   await quiet();
 });
 
 it("app-mount-thread", async () => {
-  using _clock = frozenClock();
   startCounting();
-  await using _app = (await mountApp(threadPath(A))).screen;
-  await expect.element(lastAnswer(A)).toBeVisible();
+  await using _app = await mountUiFixtureState("idle", { historyTurns: HISTORY_TURNS });
   await quiet();
   await report("app-mount-thread", [stopCounting()]);
 });
 
 it("app-stream-assistant-turn", async () => {
-  using _clock = frozenClock();
-  await using _app = (await openThread(LIVE)).screen;
+  await using _app = await openThread(LIVE);
   expect(isThreadSubscribed(LIVE)).toBe(true);
   const live = runningRun(LIVE, "live-run", HISTORY_TURNS + 1, "live-user");
   await act(async () => {
@@ -222,8 +202,7 @@ it("app-stream-assistant-turn", async () => {
 });
 
 it("app-terminal-updates-in-other-thread", async () => {
-  using _clock = frozenClock();
-  await using _app = (await openThread(A)).screen;
+  await using _app = await openThread(A);
   const counted = await measure(async () => {
     for (let update = 0; update < TERMINAL_UPDATES; update++) {
       await act(() =>
@@ -253,8 +232,7 @@ it("app-terminal-updates-in-other-thread", async () => {
 });
 
 it("app-type-in-composer", async () => {
-  using _clock = frozenClock();
-  await using _app = (await openThread(A)).screen;
+  await using _app = await openThread(A);
   const editor = page.getByTestId("composer-editor");
   await userEvent.click(editor);
   const counted = await measure(async () => {
@@ -265,12 +243,10 @@ it("app-type-in-composer", async () => {
 });
 
 it("app-switch-thread", async () => {
-  using _clock = frozenClock();
-  const { screen, router } = await openThread(A);
-  await using _app = screen;
+  await using app = await openThread(A);
   const go = (threadId: ThreadId) => async () => {
     await act(() =>
-      router.navigate({
+      app.router.navigate({
         to: "/$environmentId/$threadId",
         params: { environmentId: ENVIRONMENT_ID, threadId },
       }),
@@ -290,8 +266,14 @@ const toggleDiff = (to: "open" | "close") => async () => {
 };
 
 it("app-toggle-diff-panel", async () => {
-  using _clock = frozenClock();
-  await using _app = (await openThread(A)).screen;
+  // Panel width transitions fire ResizeObserver once per paint frame, which varies with frame rate.
+  await using _app = await mountUiFixtureApp({
+    path: threadPath(A),
+    threads: DEFAULT_APP_THREADS,
+    settings: { ...UI_FIXTURE_BASE_SETTINGS, motionLevel: "off" },
+    readyText: `Answer ${HISTORY_TURNS - 1} for ${A}.`,
+  });
+  await quiet();
   const open = await measure(toggleDiff("open"));
   const close = await measure(toggleDiff("close"));
   await report("app-toggle-diff-panel", [open, close]);
@@ -314,27 +296,22 @@ const openSettings =
   };
 
 it("app-open-settings", async () => {
-  using _clock = frozenClock();
-  const { screen, router } = await openThread(A);
-  await using _app = screen;
-  await report("app-open-settings", [await measure(openSettings(router, "/settings/general"))]);
+  await using app = await openThread(A);
+  await report("app-open-settings", [await measure(openSettings(app.router, "/settings/general"))]);
 });
 
 it("app-switch-settings-section", async () => {
-  using _clock = frozenClock();
-  const { screen, router } = await openThread(A);
-  await using _app = screen;
-  await openSettings(router, "/settings/general")();
+  await using app = await openThread(A);
+  await openSettings(app.router, "/settings/general")();
   await report("app-switch-settings-section", [
-    await measure(openSettings(router, "/settings/appearance")),
+    await measure(openSettings(app.router, "/settings/appearance")),
   ]);
 });
 
 // ChatView re-renders when the tree goes dirty or clean; the composer and side chat timeline should not.
 it("app-git-status-updates-with-side-chat", async () => {
-  using _clock = frozenClock();
   useRightPanelStore.getState().openThread(scopeThreadRef(ENVIRONMENT_ID, WARM), SIDE_CHAT.id);
-  await using _app = (await openThread(WARM)).screen;
+  await using _app = await openThread(WARM);
   await expect.element(lastAnswer(SIDE_CHAT.id)).toBeVisible();
   const local = (insertions: number) => ({
     isRepo: true,
@@ -358,4 +335,50 @@ it("app-git-status-updates-with-side-chat", async () => {
   expect(counted.components.ChatComposer).toBeUndefined();
   expect(counted.components.ConversationTimeline).toBeUndefined();
   await report("app-git-status-updates-with-side-chat", [counted]);
+});
+
+// 300 active sidebar rows: one thread's streaming shell update must re-render only that row,
+// not Sidebar or the other 299 rows.
+it("app-sidebar-300-row-update", async () => {
+  const {
+    threads,
+    openThread: open,
+    targetThread,
+  } = createSidebarThreadsFixture(SIDEBAR_ROW_COUNT);
+  await using _app = await mountUiFixtureApp({
+    path: threadPath(open.id),
+    threads,
+    expandWorkingShelf: true,
+    readyText: `Answer 0 for ${open.id}.`,
+  });
+  await expect
+    .element(page.getByText(`Sidebar thread ${String(SIDEBAR_ROW_COUNT - 1).padStart(3, "0")}`))
+    .toBeInTheDocument();
+  expect(document.querySelectorAll("[data-sidebar-row]").length).toBeGreaterThanOrEqual(
+    SIDEBAR_ROW_COUNT,
+  );
+  const liveRun = targetThread.runs.at(-1)!;
+  const counted = await measure(async () => {
+    await act(() =>
+      emitShellThreadUpdated({
+        ...targetThread,
+        updatedAt: DateTime.makeUnsafe(UI_FIXTURE_CLOCK_NOW.getTime() - 10_000),
+        items: [
+          ...targetThread.items,
+          assistantItem(
+            targetThread.id,
+            liveRun.id,
+            `${targetThread.id}-assistant-delta`,
+            targetThread.items.length,
+            "Streaming update for sidebar row",
+            true,
+          ),
+        ],
+      }),
+    );
+  });
+  expect(counted.components.Sidebar).toBeUndefined();
+  expect(counted.components.ChatView).toBeUndefined();
+  expect(counted.components.SidebarThreadRow).toBe(1);
+  await report("app-sidebar-300-row-update", [counted]);
 });

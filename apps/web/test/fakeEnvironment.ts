@@ -13,7 +13,9 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   RunId,
   RuntimeRequestId,
   ServerConfig,
@@ -22,11 +24,14 @@ import {
   TurnItemId,
   WS_METHODS,
   WsRpcGroup,
+  type VcsBranchStatus,
   type VcsStatusStreamEvent,
   type ModelSelection,
   type OrchestrationProjectShell,
   type OrchestrationV2Command,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2ProviderCapabilities,
+  type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2ShellStreamItem,
@@ -72,6 +77,7 @@ const descriptor = {
     repositoryIdentity: true,
     sideChats: true,
     freshContext: true,
+    vcsBranchStatus: true,
     fileAttachments: { maxUploadBytes: 10_000_000 },
   },
 };
@@ -244,15 +250,133 @@ export interface FakeThread {
   readonly olderSettled?: true;
   readonly id: ThreadId;
   readonly title: string;
+  /** Defaults to `"main"`. */
+  readonly branch?: string | null;
   /** Defaults to GPT-5.4 on Codex. */
   readonly modelSelection?: ModelSelection;
   /** The first is the thread's active provider thread. */
   readonly providerThreads?: ReadonlyArray<OrchestrationV2ProviderThread>;
+  readonly providerSessions?: ReadonlyArray<OrchestrationV2ProviderSession>;
   readonly issues?: OrchestrationV2ThreadShell["issues"];
   readonly pullRequests?: OrchestrationV2ThreadShell["pullRequests"];
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly runtimeRequests?: OrchestrationV2ThreadProjection["runtimeRequests"];
+  readonly updatedAt?: DateTime.Utc;
+}
+
+const DEFAULT_FAKE_PROVIDER_CAPABILITIES: OrchestrationV2ProviderCapabilities = {
+  sessions: {
+    supportsMultipleProviderThreadsPerSession: false,
+    supportsModelSwitchInSession: true,
+    supportsProviderSwitchingViaHandoff: false,
+    supportsRuntimeModeSwitchInSession: true,
+    pendingRequestsSurviveRestart: false,
+  },
+  threads: {
+    canCreateEmptyThread: true,
+    canReadThreadSnapshot: true,
+    canRollbackThread: false,
+    canForkThread: true,
+    canForkFromTurn: false,
+    canForkFromSubagentThread: false,
+    exposesNativeThreadId: false,
+  },
+  turns: {
+    exposesNativeTurnId: false,
+    emitsTurnStarted: true,
+    emitsTurnCompleted: true,
+    supportsInterrupt: true,
+    supportsActiveSteering: false,
+    supportsSteeringByInterruptRestart: false,
+    supportsQueuedMessages: true,
+    terminalStatusQuality: "strong",
+  },
+  streaming: {
+    streamsAssistantText: true,
+    streamsReasoning: false,
+    streamsToolOutput: false,
+    streamsPlanText: false,
+    emitsMessageCompleted: true,
+  },
+  tools: {
+    exposesToolItemIds: true,
+    emitsToolStarted: true,
+    emitsToolCompleted: true,
+    emitsToolOutput: false,
+    supportsMcpTools: false,
+    supportsDynamicToolCallbacks: false,
+  },
+  approvals: {
+    supportsCommandApproval: false,
+    supportsFileReadApproval: false,
+    supportsFileChangeApproval: false,
+    supportsApplyPatchApproval: false,
+    approvalsHaveNativeRequestIds: false,
+    approvalCallbacksAreLiveOnly: true,
+    approvalsCanOriginateFromSubagents: false,
+  },
+  planning: {
+    emitsPlanUpdated: false,
+    emitsTodoList: false,
+    emitsProposedPlan: false,
+    supportsStructuredQuestions: true,
+    planDeltasHaveItemIds: false,
+  },
+  subagents: {
+    supportsSubagents: false,
+    exposesSubagentThreadIds: false,
+    emitsSubagentLifecycle: false,
+    canWaitForSubagents: false,
+    canCloseSubagents: false,
+    canForkSubagentThread: false,
+  },
+  context: {
+    acceptsSystemContext: false,
+    acceptsDeveloperContext: false,
+    acceptsSyntheticUserContext: false,
+    canGenerateSummaries: false,
+    canConsumeHandoffSummaries: false,
+    supportsDeltaHandoff: false,
+    supportsFullThreadHandoff: false,
+    maxRecommendedHandoffChars: null,
+  },
+  checkpointing: {
+    appCanCheckpointFilesystem: false,
+    supportsNestedCheckpointScopes: false,
+    providerCanRollbackConversation: false,
+    providerRollbackReturnsSnapshot: false,
+    providerCanReadConversationSnapshot: false,
+  },
+  identity: {
+    nativeThreadIds: "none",
+    nativeTurnIds: "none",
+    nativeItemIds: "none",
+    nativeRequestIds: "none",
+  },
+  runtimePolicy: {
+    enforcement: "client-boundary",
+    readOnlySandbox: false,
+  },
+};
+
+export function providerSessionWithExtensions(
+  id: string,
+  extensionStatuses: ReadonlyArray<{ readonly key: string; readonly text: string }>,
+): OrchestrationV2ProviderSession {
+  return {
+    id: ProviderSessionId.make(id),
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: MODEL.instanceId,
+    status: "ready",
+    cwd: project.workspaceRoot,
+    model: MODEL.model,
+    capabilities: DEFAULT_FAKE_PROVIDER_CAPABILITIES,
+    extensionStatuses: [...extensionStatuses],
+    createdAt: AT,
+    updatedAt: AT,
+    lastError: null,
+  };
 }
 
 /** A thread of `turns` user prompts, each answered in markdown with a list and inline code. */
@@ -323,11 +447,94 @@ export function threadWithQuestion(name: string, question: string): FakeThread {
   };
 }
 
+/** A thread with an actively running turn in progress. */
+export function threadWorking(
+  name: string,
+  turns = 1,
+  options?: { readonly updatedAt?: DateTime.Utc },
+): FakeThread {
+  const updatedAt = options?.updatedAt ?? AT;
+  const history = threadWithHistory(name, turns);
+  const runId = RunId.make(`${name}-run-live`);
+  const activeRun: OrchestrationV2Run = {
+    ...run(history.id, runId, turns + 1, `${name}-user-live`),
+    status: "running",
+    startedAt: updatedAt,
+    completedAt: null,
+  };
+  return {
+    ...history,
+    updatedAt,
+    runs: [...history.runs, activeRun],
+    items: [
+      ...history.items,
+      userItem(history.id, runId, `${name}-user-live`, turns * 2, `Continue work on ${name}`),
+      assistantItem(
+        history.id,
+        runId,
+        `${name}-assistant-live`,
+        turns * 2 + 1,
+        `Working on ${name}…`,
+        true,
+      ),
+    ],
+  };
+}
+
+/** A thread whose latest run failed with a visible error. */
+export function threadFailed(name: string, errorMessage: string, turns = 1): FakeThread {
+  const history = threadWithHistory(name, turns);
+  const runId = RunId.make(`${name}-run-failed`);
+  const failedRun: OrchestrationV2Run = {
+    ...run(history.id, runId, turns + 1, `${name}-user-failed`),
+    status: "failed",
+  };
+  return {
+    ...history,
+    runs: [...history.runs, failedRun],
+    items: [
+      ...history.items,
+      userItem(history.id, runId, `${name}-user-failed`, turns * 2, `Run checks for ${name}`),
+      {
+        ...base(history.id, runId, `${name}-error`, turns * 2 + 1),
+        status: "failed",
+        type: "error",
+        failure: {
+          class: "provider_error",
+          message: errorMessage,
+          code: null,
+          retryable: true,
+        },
+      },
+    ],
+  };
+}
+
 const parentOf = (thread: FakeThread) => thread.sideChatOf ?? thread.providerSubagentOf;
 
 function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
   const latest = thread.runs.at(-1);
   const modelSelection = thread.modelSelection ?? MODEL;
+  const updatedAt = thread.updatedAt ?? AT;
+  const isLiveStatus =
+    latest !== undefined &&
+    (latest.status === "preparing" ||
+      latest.status === "starting" ||
+      latest.status === "running" ||
+      latest.status === "waiting");
+  const isFailed = latest?.status === "failed";
+  const failureItem = isFailed
+    ? thread.items.findLast(
+        (item): item is Extract<OrchestrationV2TurnItem, { type: "error" }> =>
+          item.type === "error" && item.status === "failed" && item.runId === latest.id,
+      )
+    : undefined;
+  const pendingRequest =
+    thread.runtimeRequests?.find((request) => request.status === "pending") ?? null;
+  const lastAssistant = thread.items.findLast(
+    (item): item is Extract<OrchestrationV2TurnItem, { type: "assistant_message" }> =>
+      item.type === "assistant_message",
+  );
   return {
     id: thread.id,
     projectId: PROJECT_ID,
@@ -336,7 +543,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     modelSelection,
     runtimeMode: "full-access",
     interactionMode: "default",
-    branch: "main",
+    branch: thread.branch === undefined ? "main" : thread.branch,
     worktreePath: null,
     activeProviderThreadId: thread.providerThreads?.[0]?.id ?? null,
     ...(thread.issues === undefined ? {} : { issues: thread.issues }),
@@ -351,17 +558,42 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     createdBy: thread.providerSubagentOf ? "agent" : "user",
     creationSource: thread.providerSubagentOf ? "provider" : "web",
     latestRunId: latest?.id ?? null,
-    activeRunId: null,
+    activeRunId: isLiveStatus ? latest.id : null,
+    ...(isLiveStatus
+      ? {
+          activityRunStatus: latest.status,
+          activityRunStartedAt: latest.startedAt,
+        }
+      : {}),
     // Idle reads as waiting on the user, which shows a per-second duration in the sidebar.
-    status: latest ? "completed" : "idle",
-    pendingRuntimeRequest: null,
-    latestVisibleMessage: null,
+    status: latest ? latest.status : "idle",
+    ...(isFailed
+      ? {
+          lastError: failureItem?.failure.message ?? "Run failed",
+          lastErrorClass: failureItem?.failure.class ?? "provider_error",
+        }
+      : {}),
+    pendingRuntimeRequest: pendingRequest
+      ? {
+          id: pendingRequest.id,
+          kind: pendingRequest.kind,
+          createdAt: pendingRequest.createdAt,
+        }
+      : null,
+    latestVisibleMessage: lastAssistant
+      ? {
+          id: lastAssistant.messageId,
+          role: "assistant",
+          text: lastAssistant.text,
+          updatedAt,
+        }
+      : null,
     latestUserMessageAt: AT,
     hasActionableProposedPlan: false,
     itemCount: thread.items.length,
     visibleItemCount: thread.items.length,
     createdAt: AT,
-    updatedAt: AT,
+    updatedAt,
     archivedAt: null,
     settledOverride: thread.olderSettled ? "settled" : null,
     settledAt: thread.olderSettled ? AT : null,
@@ -398,7 +630,7 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
       createdBy: shell.createdBy,
       creationSource: shell.creationSource,
       createdAt: AT,
-      updatedAt: AT,
+      updatedAt: shell.updatedAt,
       archivedAt: null,
       settledOverride: shell.settledOverride,
       settledAt: shell.settledAt,
@@ -409,7 +641,7 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
     attempts: [],
     nodes: [],
     subagents: [],
-    providerSessions: [],
+    providerSessions: [...(thread.providerSessions ?? [])],
     providerThreads: [...(thread.providerThreads ?? [])],
     providerTurns: [],
     runtimeRequests: [...(thread.runtimeRequests ?? [])],
@@ -421,7 +653,7 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
     contextHandoffs: [],
     contextTransfers: [],
     visibleTurnItems,
-    updatedAt: AT,
+    updatedAt: shell.updatedAt,
   };
 }
 
@@ -443,7 +675,34 @@ let pendingDispatches: Array<{
 }> = [];
 let pendingAssetUrls: Array<Deferred.Deferred<AssetCreateUrlResult>> = [];
 let sequence = 1;
-let vcsStatusSubscriber: Queue.Queue<VcsStatusStreamEvent> | null = null;
+const vcsStatusSubscribers = new Set<Queue.Queue<VcsStatusStreamEvent>>();
+const vcsBranchSubscribers = new Set<Queue.Queue<VcsBranchStatus>>();
+let initialVcsSnapshot: VcsStatusStreamEvent | null = null;
+let vcsStatusPushed = false;
+let lastVcsBranch: VcsBranchStatus | null = null;
+const EMPTY_VCS_SNAPSHOT: VcsStatusStreamEvent = {
+  _tag: "snapshot",
+  local: {
+    isRepo: false,
+    hasPrimaryRemote: false,
+    isDefaultRef: false,
+    refName: null,
+    hasWorkingTreeChanges: false,
+    workingTree: { files: [], insertions: 0, deletions: 0 },
+  },
+  remote: null,
+};
+const branchFromVcsEvent = (event: VcsStatusStreamEvent): VcsBranchStatus | null =>
+  event._tag === "remoteUpdated"
+    ? null
+    : { refName: event.local.refName, isRepo: event.local.isRepo };
+const pushVcsBranch = (event: VcsStatusStreamEvent) => {
+  const next = branchFromVcsEvent(event);
+  if (next === null) return;
+  if (lastVcsBranch?.refName === next.refName && lastVcsBranch.isRepo === next.isRepo) return;
+  lastVcsBranch = next;
+  for (const queue of vcsBranchSubscribers) Queue.offerUnsafe(queue, next);
+};
 const serverConfigSubscribers = new Set<Queue.Queue<ServerConfigStreamEvent>>();
 
 const subscribeServerConfigStream = () =>
@@ -574,13 +833,31 @@ const handlers: Record<string, (input: never) => unknown> = {
         : [],
     });
   },
-  [WS_METHODS.subscribeVcsStatus]: () =>
-    subscribe<VcsStatusStreamEvent>([], (queue) => {
-      vcsStatusSubscriber = queue;
+  [WS_METHODS.subscribeVcsStatus]: () => {
+    if (initialVcsSnapshot !== null) vcsStatusPushed = true;
+    return subscribe<VcsStatusStreamEvent>(
+      initialVcsSnapshot ? [initialVcsSnapshot] : [],
+      (queue) => {
+        vcsStatusSubscribers.add(queue);
+        return () => {
+          vcsStatusSubscribers.delete(queue);
+        };
+      },
+    );
+  },
+  [WS_METHODS.subscribeVcsBranch]: () => {
+    const initialBranch = initialVcsSnapshot ? branchFromVcsEvent(initialVcsSnapshot) : null;
+    if (initialBranch !== null) {
+      vcsStatusPushed = true;
+      lastVcsBranch = initialBranch;
+    }
+    return subscribe<VcsBranchStatus>(initialBranch ? [initialBranch] : [], (queue) => {
+      vcsBranchSubscribers.add(queue);
       return () => {
-        if (vcsStatusSubscriber === queue) vcsStatusSubscriber = null;
+        vcsBranchSubscribers.delete(queue);
       };
-    }),
+    });
+  },
   [WS_METHODS.subscribeServerConfig]: subscribeServerConfigStream,
 };
 
@@ -645,9 +922,12 @@ export function installFakeEnvironment(
     readonly providers?: ReadonlyArray<unknown>;
     /** Advertises Monitoring; a test answers its RPCs with `answerRpc`. */
     readonly monitoring?: boolean;
+    /** Delivered immediately when the app subscribes to VCS status. */
+    readonly vcsSnapshot?: VcsStatusStreamEvent;
   },
 ): Disposable {
   threads = fixtures;
+  initialVcsSnapshot = options?.vcsSnapshot ?? null;
   baseServerConfig = {
     ...makeServerConfig(options?.providers ?? [CODEX_PROVIDER], {
       issues: fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
@@ -669,6 +949,32 @@ export function installFakeEnvironment(
     })),
   ];
   holdCommand = options?.holdCommand ?? (() => false);
+  if (shellSubscriber !== null) {
+    sequence += 1;
+    Queue.offerUnsafe(shellSubscriber, {
+      kind: "snapshot",
+      snapshot: {
+        schemaVersion: 1,
+        snapshotSequence: sequence,
+        projects,
+        threads: threads.filter((thread) => !thread.olderSettled).map(shellOf),
+        archivedThreads: [],
+      },
+    });
+    Queue.offerUnsafe(shellSubscriber, { kind: "synchronized" });
+  }
+  if (vcsStatusSubscribers.size > 0 || vcsBranchSubscribers.size > 0) {
+    if (initialVcsSnapshot !== null) {
+      vcsStatusPushed = true;
+      for (const queue of vcsStatusSubscribers) Queue.offerUnsafe(queue, initialVcsSnapshot);
+      pushVcsBranch(initialVcsSnapshot);
+    } else if (vcsStatusPushed) {
+      vcsStatusPushed = false;
+      for (const queue of vcsStatusSubscribers) Queue.offerUnsafe(queue, EMPTY_VCS_SNAPSHOT);
+      pushVcsBranch(EMPTY_VCS_SNAPSHOT);
+      lastVcsBranch = null;
+    }
+  }
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
     if (url.origin !== window.location.origin) return realFetch(input, init);
@@ -690,6 +996,13 @@ export function installFakeEnvironment(
     [Symbol.dispose]: () => {
       globalThis.fetch = realFetch;
       threads = [];
+      initialVcsSnapshot = null;
+      if (vcsStatusPushed && (vcsStatusSubscribers.size > 0 || vcsBranchSubscribers.size > 0)) {
+        vcsStatusPushed = false;
+        for (const queue of vcsStatusSubscribers) Queue.offerUnsafe(queue, EMPTY_VCS_SNAPSHOT);
+        pushVcsBranch(EMPTY_VCS_SNAPSHOT);
+      }
+      lastVcsBranch = null;
       baseServerConfig = makeServerConfig([CODEX_PROVIDER]);
       pushServerConfigSnapshot();
       dispatched = [];
@@ -790,6 +1103,29 @@ export function runningRun(threadId: ThreadId, id: string, ordinal: number, user
 export { userItem };
 
 export async function emitVcsStatus(event: VcsStatusStreamEvent): Promise<void> {
-  if (vcsStatusSubscriber === null) throw new Error("No VCS status subscription");
-  await Effect.runPromise(Queue.offer(vcsStatusSubscriber, event));
+  if (vcsStatusSubscribers.size === 0) throw new Error("No VCS status subscription");
+  vcsStatusPushed = true;
+  pushVcsBranch(event);
+  await Effect.runPromise(
+    Effect.forEach(vcsStatusSubscribers, (queue) => Queue.offer(queue, event), { discard: true }),
+  );
+}
+
+/** Updates one active thread in the fake shell and delivers a `thread.updated` delta. */
+export async function emitShellThreadUpdated(thread: FakeThread): Promise<void> {
+  if (shellSubscriber === null) throw new Error("No shell subscription");
+  const index = threads.findIndex((existing) => existing.id === thread.id);
+  threads =
+    index === -1
+      ? [...threads, thread]
+      : threads.map((existing, existingIndex) => (existingIndex === index ? thread : existing));
+  sequence += 1;
+  await Effect.runPromise(
+    Queue.offer(shellSubscriber, {
+      kind: "thread.updated",
+      sequence,
+      location: "active",
+      thread: shellOf(thread),
+    }),
+  );
 }

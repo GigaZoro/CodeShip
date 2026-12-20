@@ -340,7 +340,9 @@ it("a machine chip stashed in one thread restores with its machine in another", 
 
   // An answer carries no machines, so an open question refuses the restore and keeps the entry.
   await router.navigate({ to: `/${ENVIRONMENT_ID}/${asking.id}` });
-  await expect.element(page.getByText("Which file should change?")).toBeVisible();
+  await expect
+    .element(page.getByLabelText("Message input").getByText("Which file should change?"))
+    .toBeVisible();
   await userEvent.click(page.getByRole("button", { name: /^Stashed prompts/ }));
   await userEvent.click(page.getByRole("button", { name: /^Restore stashed prompt/ }));
   await vi.waitFor(() =>

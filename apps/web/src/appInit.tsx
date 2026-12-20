@@ -73,79 +73,86 @@ import { registerOpenFavoriteEditorCommand } from "./components/chat/OpenInPicke
 import { environmentThreadShells, threadEnvironment } from "./state/threads";
 import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "./threadRoutes";
 
+/** Writes appearance settings onto `root`, touching only the groups that changed. */
+export function applyClientAppearanceToRoot(
+  root: HTMLElement,
+  settings: ClientSettings,
+  separateFonts: boolean,
+  previous?: { readonly settings: ClientSettings; readonly separateFonts: boolean } | null,
+): void {
+  const prevSettings = previous?.settings;
+  if (prevSettings?.diffColorScheme !== settings.diffColorScheme) {
+    root.dataset.diffColorScheme = settings.diffColorScheme;
+  }
+  if (prevSettings?.chatWidth !== settings.chatWidth) {
+    root.dataset.chatWidth = settings.chatWidth;
+  }
+  if (prevSettings?.interfaceDensity !== settings.interfaceDensity) {
+    root.dataset.interfaceDensity = settings.interfaceDensity;
+  }
+  if (prevSettings?.statusColors !== settings.statusColors) {
+    root.dataset.statusColors = settings.statusColors;
+  }
+  if (prevSettings?.motionLevel !== settings.motionLevel) {
+    root.dataset.motion = settings.motionLevel;
+  }
+  if (prevSettings?.pauseContinuousIndicators !== settings.pauseContinuousIndicators) {
+    if (settings.pauseContinuousIndicators) root.dataset.indicators = "paused";
+    else delete root.dataset.indicators;
+  }
+  if (prevSettings?.accentColor !== settings.accentColor) {
+    applyAccentColor(root, settings.accentColor);
+  }
+  if (prevSettings?.htmlPreviewWidth !== settings.htmlPreviewWidth) {
+    root.dataset.htmlPreviewWidth = settings.htmlPreviewWidth;
+  }
+  if (prevSettings?.appearanceContrast !== settings.appearanceContrast) {
+    applyAppearanceContrast(root, settings.appearanceContrast);
+  }
+  if (prevSettings?.glassOpacity !== settings.glassOpacity) {
+    root.style.setProperty("--glass-opacity", `${settings.glassOpacity}%`);
+    if (settings.glassOpacity === 100) {
+      root.style.setProperty("--glass-blur", "0px");
+    } else {
+      root.style.removeProperty("--glass-blur");
+    }
+  }
+  if (
+    prevSettings?.fontFamilySans !== settings.fontFamilySans ||
+    prevSettings.fontFamilyCode !== settings.fontFamilyCode ||
+    prevSettings.fontFamilyComposer !== settings.fontFamilyComposer ||
+    prevSettings.fontSizeInterface !== settings.fontSizeInterface ||
+    prevSettings.fontSizePrompt !== settings.fontSizePrompt ||
+    prevSettings.fontSizeCode !== settings.fontSizeCode ||
+    prevSettings.fontSmoothing !== settings.fontSmoothing ||
+    previous?.separateFonts !== separateFonts
+  ) {
+    applyAppearanceFontVariables(root, {
+      sans: settings.fontFamilySans,
+      code: settings.fontFamilyCode,
+      composer: settings.fontFamilyComposer,
+      sizeInterface: settings.fontSizeInterface,
+      sizePrompt: settings.fontSizePrompt,
+      sizeCode: settings.fontSizeCode,
+      smoothing: settings.fontSmoothing,
+      separate: separateFonts,
+    });
+  }
+}
+
 /** Writes appearance settings onto the document, touching only the groups that changed. */
 function startClientAppearance(): void {
   const root = document.documentElement;
-  let applied: ClientSettings | null = null;
-  let appliedSeparateFonts: boolean | null = null;
+  let applied: { readonly settings: ClientSettings; readonly separateFonts: boolean } | null = null;
   const apply = () => {
     const settings = getClientSettings();
-    const previous = applied;
-    applied = settings;
     const separateFonts = readLocalStorageValue(
       TYPOGRAPHY_ADVANCED_STORAGE_KEY,
       false,
       Schema.Boolean,
     );
-    const previousSeparateFonts = appliedSeparateFonts;
-    appliedSeparateFonts = separateFonts;
-    if (previous?.diffColorScheme !== settings.diffColorScheme) {
-      root.dataset.diffColorScheme = settings.diffColorScheme;
-    }
-    if (previous?.chatWidth !== settings.chatWidth) {
-      root.dataset.chatWidth = settings.chatWidth;
-    }
-    if (previous?.interfaceDensity !== settings.interfaceDensity) {
-      root.dataset.interfaceDensity = settings.interfaceDensity;
-    }
-    if (previous?.statusColors !== settings.statusColors) {
-      root.dataset.statusColors = settings.statusColors;
-    }
-    if (previous?.motionLevel !== settings.motionLevel) {
-      root.dataset.motion = settings.motionLevel;
-    }
-    if (previous?.pauseContinuousIndicators !== settings.pauseContinuousIndicators) {
-      if (settings.pauseContinuousIndicators) root.dataset.indicators = "paused";
-      else delete root.dataset.indicators;
-    }
-    if (previous?.accentColor !== settings.accentColor) {
-      applyAccentColor(root, settings.accentColor);
-    }
-    if (previous?.htmlPreviewWidth !== settings.htmlPreviewWidth) {
-      root.dataset.htmlPreviewWidth = settings.htmlPreviewWidth;
-    }
-    if (previous?.appearanceContrast !== settings.appearanceContrast) {
-      applyAppearanceContrast(root, settings.appearanceContrast);
-    }
-    if (previous?.glassOpacity !== settings.glassOpacity) {
-      root.style.setProperty("--glass-opacity", `${settings.glassOpacity}%`);
-      if (settings.glassOpacity === 100) {
-        root.style.setProperty("--glass-blur", "0px");
-      } else {
-        root.style.removeProperty("--glass-blur");
-      }
-    }
-    if (
-      previous?.fontFamilySans !== settings.fontFamilySans ||
-      previous.fontFamilyCode !== settings.fontFamilyCode ||
-      previous.fontFamilyComposer !== settings.fontFamilyComposer ||
-      previous.fontSizeInterface !== settings.fontSizeInterface ||
-      previous.fontSizePrompt !== settings.fontSizePrompt ||
-      previous.fontSizeCode !== settings.fontSizeCode ||
-      previous.fontSmoothing !== settings.fontSmoothing ||
-      previousSeparateFonts !== separateFonts
-    ) {
-      applyAppearanceFontVariables(root, {
-        sans: settings.fontFamilySans,
-        code: settings.fontFamilyCode,
-        composer: settings.fontFamilyComposer,
-        sizeInterface: settings.fontSizeInterface,
-        sizePrompt: settings.fontSizePrompt,
-        sizeCode: settings.fontSizeCode,
-        smoothing: settings.fontSmoothing,
-        separate: separateFonts,
-      });
-    }
+    applyClientAppearanceToRoot(root, settings, separateFonts, applied);
+    applied = { settings, separateFonts };
   };
   subscribeClientSettings(apply);
   subscribeLocalStorageKey(TYPOGRAPHY_ADVANCED_STORAGE_KEY, apply);

@@ -7,8 +7,9 @@ import { nonBlankPath, parseCommandLine, positiveInteger } from "./lib/command-l
 
 const BASELINE = "apps/web/test/render-baseline.json";
 const TOLERANCE_PERCENT = 15;
-// A small scenario's commits move by one when a follow-up render splits across frames.
+// A small scenario's counts move slightly when a follow-up render splits across frames.
 const MIN_SLACK_COMMITS = 2;
+const MIN_SLACK_RENDERS = 2;
 const LONG_TASK_NOISE_MS = 100;
 const RUN_TIMEOUT_MS = 15 * 60_000;
 
@@ -17,17 +18,18 @@ const HELP = `Usage:
   node scripts/render-metrics.ts compare <before.json> <after.json> [--top <n>]
   node scripts/render-metrics.ts check [--baseline <file>]
 
-run      Runs the web render scenarios (apps/web/test/renderScenarios.renders.tsx,
+run      Runs the web render scenarios (apps/web/test/*.renders.tsx,
          vitest project "renders") on this checkout and writes one JSON object of
          { scenario: { commits, renders, components } } from the first run. With --runs
-         above 1 (default 3) it lists scenarios whose counts differ between runs, and
-         fails when a later run's commits leave the first run's check budget. A scenario
-         whose commits are null is not compared, since frame timing moves its renders too.
+         above 1 (default 3) it lists scenarios whose counts differ between runs (including
+         renders/components for scenarios whose commits are null), and fails when a later
+         run's commits or renders leave the first run's check budget.
 compare  Prints a markdown table of commit and render deltas per scenario, plus the
          components whose counts changed most (default top 10).
-check    Runs the scenarios once and fails when a scenario's commits exceed its
-         baseline (default ${BASELINE}) by more than ${TOLERANCE_PERCENT}% and by more
-         than ${MIN_SLACK_COMMITS} commits.
+check    Runs the scenarios once and fails when a scenario's commits or component
+         renders exceed its baseline (default ${BASELINE}) by more than
+         ${TOLERANCE_PERCENT}% and by more than ${MIN_SLACK_COMMITS} commits /
+         ${MIN_SLACK_RENDERS} renders.
          Long tasks only warn, and only when they grow by ${TOLERANCE_PERCENT}% and at least
          ${LONG_TASK_NOISE_MS}ms (so from a zero baseline, at ${LONG_TASK_NOISE_MS}ms): they
          depend on the machine's load. The app scenarios do not record them.
@@ -92,14 +94,12 @@ export function runOnce(): RenderMetrics {
 const counts = (report: ScenarioReport | undefined) =>
   report && JSON.stringify([report.commits, report.renders, report.components]);
 
-/** Scenarios whose counts differ between runs, by name. Frame timings are expected to differ. */
+/** Scenarios whose commits, renders, or component counts differ between runs, by name. */
 export function nondeterministic(runs: ReadonlyArray<RenderMetrics>): string[] {
   const [first, ...rest] = runs;
   if (!first) return [];
-  return Object.keys(first).filter(
-    (scenario) =>
-      first[scenario]?.commits !== null &&
-      rest.some((run) => counts(run[scenario]) !== counts(first[scenario])),
+  return Object.keys(first).filter((scenario) =>
+    rest.some((run) => counts(run[scenario]) !== counts(first[scenario])),
   );
 }
 
@@ -122,6 +122,15 @@ export function checkBudget(baseline: RenderMetrics, current: RenderMetrics) {
           `${scenario}: ${after.commits} commits, over the budget of ${budget} (baseline ${before.commits}, plus ${TOLERANCE_PERCENT}% or ${MIN_SLACK_COMMITS}, whichever is more)`,
         );
       }
+    }
+    const renderBudget = Math.max(
+      Math.floor((before.renders * (100 + TOLERANCE_PERCENT)) / 100),
+      before.renders + MIN_SLACK_RENDERS,
+    );
+    if (after.renders > renderBudget) {
+      failures.push(
+        `${scenario}: ${after.renders} renders, over the budget of ${renderBudget} (baseline ${before.renders}, plus ${TOLERANCE_PERCENT}% or ${MIN_SLACK_RENDERS}, whichever is more)`,
+      );
     }
     const frames = before.longTasks?.totalMs;
     const now = after.longTasks?.totalMs;
