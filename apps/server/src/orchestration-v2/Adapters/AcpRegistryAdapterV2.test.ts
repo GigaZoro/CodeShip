@@ -1664,7 +1664,10 @@ describe("AcpRegistryAdapterV2", () => {
       const mockAgentPath = yield* (yield* Path.Path).fromFileUrl(
         new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
       );
-      const sessionMeta = Effect.fn("sessionMeta")(function* (config: Record<string, unknown>) {
+      const sessionMeta = Effect.fn("sessionMeta")(function* (
+        config: Record<string, unknown>,
+        agentName?: string,
+      ) {
         const requests: Array<AcpSessionRuntime.AcpSessionRequestLogEvent> = [];
         const instanceId = ProviderInstanceId.make("acp-registry-antigravity-meta");
         const threadId = ThreadId.make("thread-acp-registry-antigravity-meta");
@@ -1688,7 +1691,10 @@ describe("AcpRegistryAdapterV2", () => {
                   spawn: {
                     command: process.execPath,
                     args: [mockAgentPath],
-                    env: { T3_ACP_SESSION_LIFECYCLE: "1" },
+                    env: {
+                      T3_ACP_SESSION_LIFECYCLE: "1",
+                      ...(agentName === undefined ? {} : { T3_ACP_AGENT_NAME: agentName }),
+                    },
                   },
                 }),
             }),
@@ -1723,24 +1729,25 @@ describe("AcpRegistryAdapterV2", () => {
         });
         const sent = (method: string) => {
           const payload = requests.find((event) => event.method === method)?.payload;
-          return typeof payload === "object" && payload !== null
-            ? Reflect.get(payload, "_meta")
-            : undefined;
+          if (typeof payload !== "object" || payload === null) {
+            throw new Error(`${method} was not sent`);
+          }
+          return Reflect.get(payload, "_meta");
         };
         return { new: sent("session/new"), load: sent("session/load") };
       });
       // agy writes skills/system/run-workflow/SKILL.md into the project unless the tool is off.
       const filter = { antigravity: { disabledTools: ["run_workflow"] } };
 
+      // A wrapper script is known by the agent's initialize reply, not its command name.
       assert.deepEqual(
-        yield* sessionMeta({
-          source: "local",
-          commandPath: "/root/.local/bin/agy",
-          commandArgs: ["acp"],
-        }),
+        yield* sessionMeta(
+          { source: "local", commandPath: "/opt/bin/agy-wrapper.sh" },
+          "Antigravity ACP Server",
+        ),
         { new: filter, load: filter },
       );
-      assert.deepEqual(yield* sessionMeta({ agentId: "antigravity-acp" }), {
+      assert.deepEqual(yield* sessionMeta({ agentId: "antigravity-acp" }, "antigravity-acp"), {
         new: filter,
         load: filter,
       });

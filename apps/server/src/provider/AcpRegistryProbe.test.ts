@@ -481,6 +481,58 @@ describe("ACP Registry probe", () => {
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  // A probe opens its session in the project folder, where agy would write its workflow skill.
+  it.live.each([
+    {
+      agentName: "Antigravity ACP Server",
+      meta: { antigravity: { disabledTools: ["run_workflow"] } },
+    },
+    { agentName: "t3-acp-mock-agent", meta: undefined },
+  ])("probes $agentName with session meta $meta", ({ agentName, meta }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "acp-probe-meta-" });
+      const requestLogPath = NodePath.join(directory, "requests.ndjson");
+      const catalog = AcpRegistrySupport.AcpRegistryCatalog.of({
+        search: () => Effect.die("unused search"),
+        prepare: () => Effect.die("unused prepare"),
+        refreshIndex: () => Effect.succeed(false),
+        invalidateIndex: () => Effect.void,
+        inspect: () => Effect.die("unused inspect"),
+        uninstallManagedBinary: () => Effect.die("unused uninstall"),
+        resolve: () =>
+          Effect.succeed({
+            distribution: "local" as const,
+            spawn: {
+              command: "node",
+              args: [mockAgentPath],
+              env: {
+                ...process.env,
+                T3_ACP_AGENT_NAME: agentName,
+                T3_ACP_REQUEST_LOG_PATH: requestLogPath,
+              },
+            },
+          }),
+      });
+
+      const result = yield* probeAcpRegistryConfiguration({
+        instanceId,
+        settings: decodeSettings({ source: "local", commandPath: "/opt/bin/agent" }),
+        cwd: process.cwd(),
+        environment: process.env,
+      }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog));
+      expect(result.probe.ready).toBe(true);
+
+      const sessionNew = (yield* fs.readFileString(requestLogPath))
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line))
+        .find((request) => request.method === "session/new");
+      expect(sessionNew).toBeDefined();
+      expect(sessionNew.params._meta).toEqual(meta);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.live("keeps DeepSeek Harness probe history in a temporary directory", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
