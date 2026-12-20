@@ -12763,7 +12763,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         SET payload_json = json_set(
           payload_json, '$.autoRoute.routingConstraints.capabilityTier', 'a-newer-tier')
         WHERE run_id = ${later.id}`;
+      // Admission cannot treat undecodable task requirements as an unconstrained route.
+      assert.equal(
+        (yield* store.getAutoRoutingConstraints(threadId, later.id).pipe(Effect.exit))._tag,
+        "Failure",
+      );
       assert.isUndefined((yield* limited)?.routingConstraints);
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_set(json_remove(payload_json, '$.autoRoute'),
+          '$.queueRoutingConstraints', json('{"minTier":"deep"}'))
+        WHERE run_id = ${later.id}`;
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId, later.id), {
+        minTier: "deep",
+      });
       yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
     }),
   );

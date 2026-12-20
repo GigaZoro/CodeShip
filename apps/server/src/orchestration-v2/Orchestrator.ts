@@ -20,7 +20,11 @@ import {
 import { isReadOnlyGuestShare, pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
-import { hasVendorExclusions, ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  AutoRoutingConstraints,
+  hasVendorExclusions,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
 import {
   DELEGATED_REVIEW_ROUND_LIMIT,
   idleCompactionOf,
@@ -986,6 +990,27 @@ function dispatchKeepsAuto(
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
 // Resume must match the whole selection that Auto checked, including the linked allowance.
 const queuedSelectionsEqual = Schema.toEquivalence(ModelSelection);
+const routingConstraintsEqual = Schema.toEquivalence(AutoRoutingConstraints);
+
+function pendingAutoRoute(run: OrchestrationV2Run) {
+  const constraints = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
+  return {
+    queueNeedsAutoRoute: true as const,
+    ...(constraints === undefined ? {} : { queueRoutingConstraints: constraints }),
+  };
+}
+
+function matchesQueuedConstraints(
+  run: OrchestrationV2Run,
+  decision: NonNullable<OrchestrationV2Run["autoRoute"]>,
+) {
+  const asked = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
+  return (
+    asked === undefined ||
+    (decision.routingConstraints !== undefined &&
+      routingConstraintsEqual(asked, decision.routingConstraints))
+  );
+}
 
 /** Unfinished runs (including queued) or open requests block moving a thread to another project. */
 export function threadHasUnfinishedWork(records: {
@@ -4116,6 +4141,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const { autoRoute: _superseded, ...run } = originalRun;
             nextRun = {
               ...run,
+              ...(originalAuto ? pendingAutoRoute(originalRun) : {}),
               ...(route.failover.crossProviderFrom === undefined
                 ? {}
                 : { crossProviderFailoverFrom: route.failover.crossProviderFrom }),
@@ -4152,11 +4178,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // the message intact. No registry lookup or provider call belongs in this lock.
         if (
           queuedKeepAuto &&
-          matchingAutoRoute(
-            projection.thread.autoRouteOwnerRunId,
-            { ...queuedRun, ordinal },
-            projection.runs,
-          ) === null
+          (queuedRun.queueNeedsAutoRoute ||
+            matchingAutoRoute(
+              projection.thread.autoRouteOwnerRunId,
+              { ...queuedRun, ordinal },
+              projection.runs,
+            ) === null)
         ) {
           yield* Effect.logWarning("orchestration-v2.queued-auto-needs-route", {
             threadId,
@@ -4169,7 +4196,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               runId: queuedRun.id,
               providerInstanceId: queuedRun.providerInstanceId,
               occurredAt: yield* DateTime.now,
-              payload: { ...withQueueHold(queuedRun, true), queueNeedsAutoRoute: true },
+              payload: { ...withQueueHold(queuedRun, true), ...pendingAutoRoute(queuedRun) },
             },
           ]);
           options?.onAdmitted?.();
@@ -4686,6 +4713,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queueWaitingForQuota: _quota,
           queueHeldByUpdateDrain: _byDrain,
           queueNeedsAutoRoute: _needsRoute,
+          queueRoutingConstraints: _requirements,
           ...queuedRunBase
         } = queuedRun.queueHeldByRepoCap === true ? withQueueHold(queuedRun, false) : queuedRun;
         const startingRun: OrchestrationV2Run = {
@@ -17068,7 +17096,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       editedSelection === undefined
         ? queuedRun
         : (() => {
-            const { autoRoute, queueNeedsAutoRoute: _needsRoute, ...baseRun } = queuedRun;
+            const {
+              autoRoute,
+              queueNeedsAutoRoute: _needsRoute,
+              queueRoutingConstraints: _requirements,
+              ...baseRun
+            } = queuedRun;
             const wantsAuto = command.modelSelection?.quotaAwareAuto === true;
             const decision = wantsAuto
               ? matchingAutoRoute(
@@ -17086,10 +17119,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : null;
             return {
               ...baseRun,
-              ...(decision
+              ...(decision && matchesQueuedConstraints(queuedRun, decision)
                 ? { autoRoute: decision }
                 : wantsAuto
-                  ? { queueNeedsAutoRoute: true as const }
+                  ? pendingAutoRoute(queuedRun)
                   : {}),
               modelSelection: editedSelection,
               providerInstanceId: editedSelection.instanceId,
@@ -21737,6 +21770,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             !nextRun?.queueNeedsAutoRoute ||
             proof.runId !== nextRun.id ||
             !queuedSelectionsEqual(proof.requested, nextRun.modelSelection) ||
+            !matchesQueuedConstraints(nextRun, proof.decision) ||
             proof.projectId !== projection.thread.projectId ||
             proof.runtimeMode !== projection.thread.runtimeMode ||
             proof.worktreePath !== projection.thread.worktreePath ||
@@ -21747,7 +21781,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               detail:
                 "Auto needs a fresh account check. Resume again or edit the queued message to choose an account.",
             });
-          const { queueNeedsAutoRoute: _needsRoute, ...run } = nextRun;
+          const {
+            queueNeedsAutoRoute: _needsRoute,
+            queueRoutingConstraints: _requirements,
+            ...run
+          } = nextRun;
           routedRun = {
             ...run,
             autoRoute: proof.decision,

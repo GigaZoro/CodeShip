@@ -113,9 +113,31 @@ import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { admitForkWorkspace } from "./ThreadForkService.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+import { forkParked } from "../serverActivation.ts";
 
 const isQuotaRouteUnavailable = Schema.is(AutoQuotaRouting.QuotaRouteUnavailable);
-import { forkParked } from "../serverActivation.ts";
+
+function autoProfileRequirements(
+  requested: ModelSelection,
+  runtimeMode: OrchestrationV2ThreadShell["runtimeMode"],
+  restrictedReview = false,
+): Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "linkedSeat" | "role"> {
+  const binding = requested.quotaBinding;
+  return {
+    ...(binding
+      ? {
+          linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, requested),
+          ...(binding.role ? { role: binding.role } : {}),
+        }
+      : {}),
+    accepts: (provider, profile) =>
+      (!binding ||
+        (provider.driver === binding.driver && modelSelectionsEqual(requested, profile))) &&
+      (!restrictedReview || RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
+      (!provider.supportedRuntimeModes?.length ||
+        provider.supportedRuntimeModes.includes(runtimeMode)),
+  };
+}
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
 
@@ -1172,6 +1194,30 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const routingUnavailable = (commandId: CommandId) =>
+    new Orchestrator.OrchestratorAutoRouteUnavailableError({
+      commandId,
+      detail: "Auto could not verify this task's routing requirements. Try again.",
+    });
+
+  // Only a subagent can have a review assignment. Its private handle never travels in the shell.
+  const isRestrictedReview = Effect.fn("ThreadManagementService.isRestrictedReview")(function* (
+    thread: OrchestrationV2ThreadShell,
+  ) {
+    if (thread.lineage?.relationshipToParent !== "subagent") return false;
+    const records = yield* orchestrator.getThreadRecords(thread.id, []);
+    return records.thread.reviewAssignment !== undefined;
+  });
+
+  const readRoutingConstraints = Effect.fn("ThreadManagementService.readRoutingConstraints")(
+    function* (commandId: CommandId, threadId: ThreadId, runId?: RunId) {
+      if (Option.isNone(accountRouting)) return yield* routingUnavailable(commandId);
+      return yield* accountRouting.value
+        .getAutoRoutingConstraints(threadId, runId)
+        .pipe(Effect.mapError(() => routingUnavailable(commandId)));
+    },
+  );
+
   const selectAutoRoute = Effect.fn("ThreadManagementService.selectAutoRoute")(function* (
     destination: AutoQuotaRouting.QuotaDestinationRequest,
     threadId: ThreadId,
@@ -1243,22 +1289,12 @@ const make = Effect.gen(function* () {
           ? {}
           : { routingConstraints: message.routingConstraints }),
         ...(command.worktreePath === null ? {} : { cwd: command.worktreePath }),
-        ...(binding
-          ? {
-              linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, selection),
-              ...(binding.role ? { role: binding.role } : {}),
-            }
-          : {}),
         workClass: scheduled
           ? "scheduled"
           : binding || command.delegatedFrom !== undefined
             ? "delegated"
             : "interactive",
-        accepts: (provider, profile) =>
-          (!binding ||
-            (provider.driver === binding.driver && modelSelectionsEqual(selection, profile))) &&
-          (!provider.supportedRuntimeModes?.length ||
-            provider.supportedRuntimeModes.includes(command.runtimeMode)),
+        ...autoProfileRequirements(selection, command.runtimeMode),
       };
       const autoRoute = yield* selectAutoRoute(destination, command.threadId, selection);
       return {
@@ -1335,37 +1371,33 @@ const make = Effect.gen(function* () {
           (!thread.modelSelection.quotaAwareAuto && thread.autoRouteOwnerRunId === undefined)
         )
           return command;
-        if (!quotaRouting)
-          return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
-            commandId: command.commandId,
-            detail: "Auto cannot verify funding for the new workspace.",
-          });
         const cwd = command.worktreePath === undefined ? thread.worktreePath : command.worktreePath;
-        const route = yield* quotaRouting
-          .select({
+        const selection = thread.modelSelection;
+        const binding = selection.quotaBinding;
+        const route = yield* selectAutoRoute(
+          {
             requestId: command.commandId,
             requestedAtMs,
             projectId: thread.projectId,
             requesterThreadId: thread.id,
             runtimeMode: thread.runtimeMode,
             background: true,
-            workClass: thread.delegatedFrom === undefined ? "interactive" : "delegated",
-            ...(cwd ? { cwd } : {}),
-            accepts: (provider) =>
-              !provider.supportedRuntimeModes?.length ||
-              provider.supportedRuntimeModes.includes(thread.runtimeMode),
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new Orchestrator.OrchestratorAutoRouteUnavailableError({
-                  commandId: command.commandId,
-                  detail: isQuotaRouteUnavailable(cause)
-                    ? cause.message
-                    : "Auto could not verify the new workspace.",
-                }),
+            routingConstraints: yield* readRoutingConstraints(
+              command.commandId,
+              thread.id,
+              thread.latestRunId ?? undefined,
             ),
-          );
+            workClass: binding || thread.delegatedFrom ? "delegated" : "interactive",
+            ...(cwd ? { cwd } : {}),
+            ...autoProfileRequirements(
+              selection,
+              thread.runtimeMode,
+              yield* isRestrictedReview(thread),
+            ),
+          },
+          thread.id,
+          selection,
+        );
         return {
           ...command,
           continuationAutoRoute: route,
@@ -1454,25 +1486,18 @@ const make = Effect.gen(function* () {
                       derive.delegatedTaskNode({ commandId: command.commandId }),
                   }),
             }),
-        ...(binding
-          ? {
-              linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, selection),
-              ...(binding.role ? { role: binding.role } : {}),
-            }
-          : {}),
         workClass: input.scheduled
           ? "scheduled"
           : binding || input.newThread
             ? "delegated"
             : "interactive",
-        accepts: (provider, profile) =>
-          (!binding ||
-            (provider.driver === binding.driver && modelSelectionsEqual(selection, profile))) &&
-          (command.type !== "delegated_task.request" ||
-            command.reviewAssignment === undefined ||
-            RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
-          (!provider.supportedRuntimeModes?.length ||
-            provider.supportedRuntimeModes.includes(runtimeMode)),
+        ...autoProfileRequirements(
+          selection,
+          runtimeMode,
+          command.type === "delegated_task.request"
+            ? command.reviewAssignment !== undefined
+            : selection.quotaAwareAuto === true && (yield* isRestrictedReview(thread)),
+        ),
       };
       if (selection.quotaAwareAuto === true) {
         if (yield* hasReceipt(command.commandId)) return command;
@@ -1501,6 +1526,7 @@ const make = Effect.gen(function* () {
                   requesterThreadId: input.threadId,
                 })
               : ({ kind: "reroute" } as const);
+          if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
           if (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined) {
             return {
               ...command,
@@ -1516,7 +1542,15 @@ const make = Effect.gen(function* () {
             // A later turn of the same work names no constraints of its own.
             const routingConstraints =
               input.routingConstraints ??
-              (checked.kind === "reroute" ? checked.routingConstraints : undefined);
+              (recoveryTarget && command.type === "message.dispatch"
+                ? yield* readRoutingConstraints(
+                    command.commandId,
+                    input.threadId,
+                    command.automaticContinuationOfRunId,
+                  )
+                : checked.kind === "reroute"
+                  ? checked.routingConstraints
+                  : undefined);
             const rerouteOptions =
               command.requestedModelSelection !== undefined
                 ? command.requestedModelSelection.options
@@ -1808,6 +1842,11 @@ const make = Effect.gen(function* () {
       const binding = requested.quotaBinding;
       return yield* quotaRouting.withAdmission(
         Effect.gen(function* () {
+          const routingConstraints = yield* readRoutingConstraints(
+            sent.commandId,
+            thread.id,
+            queued.id,
+          );
           const decision = yield* selectAutoRoute(
             {
               requestId: sent.commandId,
@@ -1816,26 +1855,20 @@ const make = Effect.gen(function* () {
               requesterThreadId: thread.id,
               runtimeMode: thread.runtimeMode,
               background,
+              routingConstraints,
               ...(thread.worktreePath ? { cwd: thread.worktreePath } : {}),
               ...(requested.options ? { requiredOptions: requested.options } : {}),
-              ...(binding
-                ? {
-                    linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, requested),
-                    ...(binding.role ? { role: binding.role } : {}),
-                  }
-                : {}),
               workClass:
                 binding || thread.delegatedFrom || queued.delegatedTaskId
                   ? "delegated"
                   : message?.scheduledTaskId
                     ? "scheduled"
                     : "interactive",
-              accepts: (provider, profile) =>
-                (!binding ||
-                  (provider.driver === binding.driver &&
-                    modelSelectionsEqual(requested, profile))) &&
-                (!provider.supportedRuntimeModes?.length ||
-                  provider.supportedRuntimeModes.includes(thread.runtimeMode)),
+              ...autoProfileRequirements(
+                requested,
+                thread.runtimeMode,
+                thread.reviewAssignment !== undefined,
+              ),
             },
             thread.id,
             requested,

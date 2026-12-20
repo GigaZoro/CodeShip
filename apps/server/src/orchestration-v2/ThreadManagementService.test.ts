@@ -150,6 +150,7 @@ const layerDispatchChokepointTest =
     options: {
       /** The thread already ran, so Auto keeps it on the account it last ran on. */
       readonly started?: boolean;
+      readonly restrictedReview?: boolean;
       readonly autoRouteOwnerRunId?: RunId;
       readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
       readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
@@ -178,6 +179,7 @@ const layerDispatchChokepointTest =
           ? RunId.make("last-auto-run")
           : null,
       latestRunModelSelection: options.latestRunModelSelection,
+      ...(options.restrictedReview ? { lineage: { relationshipToParent: "subagent" } } : {}),
       ...(options.autoRouteOwnerRunId ? { autoRouteOwnerRunId: options.autoRouteOwnerRunId } : {}),
       deletedAt: null,
       modelSelection,
@@ -188,7 +190,9 @@ const layerDispatchChokepointTest =
         Layer.mock(Orchestrator.OrchestratorV2)({
           getThreadRecords: (threadId) =>
             Effect.succeed({
-              thread,
+              thread: options.restrictedReview
+                ? { ...thread, reviewAssignment: { handle: "restricted" } }
+                : thread,
               runs: options.runs?.(threadId) ?? [],
               providerThreads: options.providerThreads ?? [],
               providerTurns: [],
@@ -1055,6 +1059,99 @@ it.effect.each([
   }).pipe(Effect.provide(layerTest));
 });
 
+it.effect.each([
+  "queue.resume",
+  "queued-run.start",
+  "thread.metadata.update",
+  "message.dispatch",
+] as const)("%s retains the Auto task's routing limits and restricted reviewer", (type) => {
+  const queuedId = RunId.make("held-review");
+  const queued = type === "queue.resume" || type === "queued-run.start";
+  const threadId = ThreadId.make("thread:thread-management:chokepoint");
+  const requested = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "test" };
+  const constraints = { minTier: "deep", excludeVendorFamily: "openai" } as const;
+  const attempts: AutoQuotaRouting.QuotaDestinationRequest[] = [];
+  const dispatched: OrchestrationV2ServerCommand[] = [];
+  let readable = true;
+  const layerTest = layerDispatchChokepointTest(ServerSettings.layerTest(), {
+    started: true,
+    restrictedReview: true,
+    modelSelection: { ...requested, quotaAwareAuto: true },
+    runs: () =>
+      queued
+        ? [
+            {
+              id: queuedId,
+              status: "queued",
+              queueHeld: true,
+              queueNeedsAutoRoute: true,
+              modelSelection: requested,
+            },
+          ]
+        : [],
+    accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+      routeStartedAuto: () =>
+        Effect.succeed(
+          readable ? { kind: "reroute", routingConstraints: constraints } : { kind: "unavailable" },
+        ),
+      getAutoRoutingConstraints: (thread, run) => {
+        expect([thread, run]).toEqual([
+          threadId,
+          queued ? queuedId : "run:thread-management:started",
+        ]);
+        return readable
+          ? Effect.succeed(constraints)
+          : Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }));
+      },
+    }),
+    quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+      withAdmission: (effect) => effect,
+      select: (input) => {
+        attempts.push(input);
+        return Effect.fail(
+          new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No eligible account" }),
+        );
+      },
+    }),
+  })(dispatched);
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const command = (key: string): OrchestrationV2ServerCommand => {
+      const request = { threadId, commandId: CommandId.make(key) };
+      const message = { messageId: MessageId.make(key), text: "Continue" };
+      switch (type) {
+        case "queue.resume":
+          return { type, ...request };
+        case "queued-run.start":
+          return { type, ...request, runId: queuedId };
+        case "thread.metadata.update":
+          return { type, ...request, worktreePath: "/next", continuation: message };
+        case "message.dispatch":
+          return {
+            type,
+            ...request,
+            ...message,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          };
+      }
+    };
+    const dispatch = (key: string) => threads.dispatch(command(key)).pipe(Effect.flip);
+    expect((yield* dispatch("readable"))._tag).toBe("OrchestratorAutoRouteUnavailableError");
+    const [request] = attempts;
+    expect(request?.routingConstraints).toEqual(constraints);
+    const accepts = (driver: string) =>
+      request!.accepts({ driver: ProviderDriverKind.make(driver) } as ServerProvider, requested);
+    expect([accepts("codex"), accepts("claudeAgent")]).toEqual([false, true]);
+    readable = false;
+    expect((yield* dispatch("unreadable"))._tag).toBe("OrchestratorAutoRouteUnavailableError");
+    expect(attempts).toHaveLength(1);
+    expect(dispatched).toEqual([]);
+  }).pipe(Effect.provide(layerTest));
+});
+
 it.effect(
   "a started Auto thread keeps its verified owner and rechecks an account switch and worktree handoff",
   () => {
@@ -1065,6 +1162,8 @@ it.effect(
     const requested = { instanceId: codexSpare, model: "edited" };
     let funded = true;
     const destinations: Array<string | undefined> = [];
+    const limits: Array<AutoRoutingConstraints | undefined> = [];
+    const asked = { minTier: "deep" } as const;
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     const layerTest = layerDispatchChokepointTest(
       ServerSettings.layerTest({
@@ -1091,6 +1190,7 @@ it.effect(
           withAdmission: (effect) => effect,
           select: (input) => {
             destinations.push(input.cwd);
+            limits.push(input.routingConstraints);
             if (!funded)
               return Effect.fail(
                 new AutoQuotaRouting.QuotaRouteUnavailable({
@@ -1113,6 +1213,7 @@ it.effect(
           },
         }),
         accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          getAutoRoutingConstraints: () => Effect.succeed(asked),
           routeStartedAuto: () =>
             Effect.succeed({ kind: "stay", selection: { instanceId: codexSpare, model: "test" } }),
           accountsWithRoom: () => Effect.succeed([]),
@@ -1173,6 +1274,7 @@ it.effect(
         autoRoute: { selection: { instanceId: codexWork, model: "test" } },
       });
       expect(destinations).toHaveLength(1);
+      expect(limits).toEqual([asked]);
       yield* threads.dispatch({
         type: "thread.metadata.update",
         commandId: CommandId.make("command:thread-management:reroute-handoff"),
@@ -1184,6 +1286,7 @@ it.effect(
         },
       });
       expect(destinations.at(-1)).toBe("/handoff-workspace");
+      expect(limits.at(-1)).toEqual(asked);
       expect(dispatched[2]).toMatchObject({
         continuationAutoRoute: { selection: { instanceId: codexWork } },
       });
@@ -1205,6 +1308,7 @@ it.effect(
         });
       }
       expect(destinations).toHaveLength(4);
+      expect(limits).toEqual([asked, asked, asked, asked]);
       funded = false;
       const rejected = yield* threads
         .dispatch({
@@ -1296,6 +1400,7 @@ it.effect(
 );
 
 it.effect("a started Auto thread re-routes at the tier its first task asked for", () => {
+  let unreadable = false;
   const instanceId = ProviderInstanceId.make("claudeAgent");
   const selection = { instanceId, model: "claude-opus-5-5", quotaAwareAuto: true };
   const requested: Array<AutoRoutingConstraints | undefined> = [];
@@ -1318,7 +1423,11 @@ it.effect("a started Auto thread re-routes at the tier its first task asked for"
       }),
       accountRouting: Layer.mock(AccountRouting.AccountRouting)({
         routeStartedAuto: () =>
-          Effect.succeed({ kind: "reroute", routingConstraints: { capabilityTier: "standard" } }),
+          Effect.succeed(
+            unreadable
+              ? { kind: "unavailable" }
+              : { kind: "reroute", routingConstraints: { capabilityTier: "standard" } },
+          ),
       }),
     },
   )([]);
@@ -1343,6 +1452,11 @@ it.effect("a started Auto thread re-routes at the tier its first task asked for"
   return Effect.gen(function* () {
     yield* followUp("later-turn");
     yield* followUp("later-turn-with-own-tier", { capabilityTier: "deep" });
+    unreadable = true;
+    const blocked = yield* followUp("later-turn-unreadable");
+    expect(blocked._tag === "Failure" ? blocked.failure : undefined).toMatchObject({
+      _tag: "OrchestratorAutoRouteUnavailableError",
+    });
     expect(requested).toEqual([{ capabilityTier: "standard" }, { capabilityTier: "deep" }]);
   }).pipe(Effect.provide(layerTest));
 });

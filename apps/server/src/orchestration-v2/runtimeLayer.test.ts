@@ -13263,6 +13263,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           "edit-manual-pin-same-model",
         ] as const) {
           const threadId = ThreadId.make(`runtime-layer-queued-edit-${mode}`);
+          const retryWithLimits =
+            mode === "resume-unverified-auto" || mode === "send-unverified-auto";
+          const constrained = { ...autoDecision, routingConstraints: { minTier: "deep" as const } };
           yield* orchestrator.dispatch({
             type: "thread.create",
             commandId: CommandId.make(`${threadId}:create`),
@@ -13304,7 +13307,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
             ...(mode === "edit-manual-pin-same-model"
               ? { autoRoute, autoRoutePreviousRunId: active.id }
-              : {}),
+              : retryWithLimits
+                ? { autoRoute: constrained, autoRoutePreviousRunId: active.id }
+                : {}),
             dispatchMode: { type: "queue_after_active" },
             createdBy: "user",
             creationSource: "web",
@@ -13351,8 +13356,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           yield* orchestrator.resumeQueuedRuns;
           const after = yield* orchestrator.getThreadProjection(threadId);
           const started = after.runs.find((run) => run.id === queued.id)!;
-          if (mode === "resume-unverified-auto" || mode === "send-unverified-auto") {
+          if (retryWithLimits) {
             assert.isTrue(started.queueNeedsAutoRoute);
+            assert.deepEqual(started.queueRoutingConstraints, constrained.routingConstraints);
             const retry = {
               ...(mode === "resume-unverified-auto"
                 ? { type: "queue.resume" as const }
@@ -13365,7 +13371,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 projectId: after.thread.projectId,
                 runtimeMode: after.thread.runtimeMode,
                 worktreePath: process.cwd(),
-                decision: autoDecision,
+                decision: constrained,
               },
             };
             for (const [index, change] of [
@@ -13378,6 +13384,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               },
               { requested: modelSelection },
               { runId: active.id },
+              { decision: autoDecision },
               { worktreePath: "/another/workspace" },
             ].entries()) {
               const stale = yield* orchestrator
@@ -13403,7 +13410,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               (run) => run.id === queued.id,
             )!;
             assert.equal(resumed.status, "starting");
-            assert.deepEqual(resumed.autoRoute, autoDecision);
+            assert.deepEqual(resumed.autoRoute, constrained);
+            assert.isUndefined(resumed.queueRoutingConstraints);
             assert.deepEqual(resumed.modelSelection, modelSelection);
             assert.isUndefined(resumed.queueNeedsAutoRoute);
             continue;

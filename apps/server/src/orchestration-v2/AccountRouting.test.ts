@@ -7080,6 +7080,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         yield* TestClock.setTime(nowMs);
         const asked = { capabilityTier: "standard" } as const;
         const threadId = ThreadId.make("thread:asked-for-a-tier");
+        let unreadable = false;
         const runId = RunId.make("run:queued");
         const reads: Array<ReadonlyArray<string | undefined>> = [];
         const input = chat([limitedCodex, claudeAccount], "gpt-6.2-astra");
@@ -7096,10 +7097,12 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
                 getAutoRoutingConstraints: (...read) =>
-                  Effect.sync(() => {
-                    reads.push(read);
-                    return asked;
-                  }),
+                  unreadable
+                    ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+                    : Effect.sync(() => {
+                        reads.push(read);
+                        return asked;
+                      }),
               }),
               Layer.mock(ProviderMcp.ProviderMcp)({
                 listLoaded: () => Effect.succeedNone,
@@ -7135,6 +7138,8 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           // A pinned chat's queued turn asked Auto for nothing.
           yield* routing.failoverLaunch({ ...launch, queue: { ...queue, auto: false } });
           assert.lengthOf(reads, 2);
+          unreadable = true;
+          assert.equal((yield* routing.routeStartedAuto!(launch)).kind, "unavailable");
         }).pipe(Effect.provide(layer));
       }),
     );

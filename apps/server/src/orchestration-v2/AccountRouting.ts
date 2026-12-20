@@ -1922,6 +1922,7 @@ export function nextScheduledFallbackFailoverRoomAt(
 }
 
 export type StartedAutoRoute =
+  | { readonly kind: "unavailable" }
   | { readonly kind: "stay"; readonly selection: ModelSelection }
   | { readonly kind: "same_provider"; readonly selection: ModelSelection }
   | {
@@ -2387,6 +2388,8 @@ export class AccountRouting extends Context.Service<
         readonly scheduledContinuation?: ScheduledContinuation;
       } & CreditRequest,
     ) => Effect.Effect<ModelSelection>;
+    /** A held task keeps the routing requirements it was created with. */
+    readonly getAutoRoutingConstraints: ProjectionStore.ProjectionStoreV2Shape["getAutoRoutingConstraints"];
     /** Accounts and observations available for a fresh quota-aware selection at its destination. */
     readonly quotaCandidateContext: (
       input: AutoQuotaCandidateRequest,
@@ -3015,6 +3018,7 @@ export const layer = Layer.effect(
             ),
           ),
       ),
+      getAutoRoutingConstraints: projections.getAutoRoutingConstraints,
       quotaCandidateContext: Effect.fn("AccountRouting.quotaCandidateContext")(function* (input) {
         const settings = yield* serverSettings.getSettings;
         const targets = input.seats.flatMap((seat) => {
@@ -3709,7 +3713,7 @@ export const layer = Layer.effect(
                 ? Effect.interrupt
                 : Effect.logWarning("orchestration-v2.account-routing.started-auto-failed", {
                     reason: "account_read_failed",
-                  }).pipe(Effect.as({ kind: "reroute" } satisfies StartedAutoRoute)),
+                  }).pipe(Effect.as({ kind: "unavailable" } satisfies StartedAutoRoute)),
             ),
           ),
       ),

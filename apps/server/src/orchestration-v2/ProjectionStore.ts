@@ -6289,9 +6289,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       loadOriginScheduledTask(threadId, runId).pipe(Effect.map((origin) => origin.fallbacks));
 
     const getAutoRoutingConstraints = Effect.fn("ProjectionStore.getAutoRoutingConstraints")(
-      function* (threadId: ThreadId, runId?: RunId) {
+      function* (threadId: ThreadId, runId?: RunId, unreadable: "reject" | "skip" = "reject") {
         const [row] = yield* sql<{ readonly routing_constraints_json: string }>`
-          SELECT json_extract(payload_json, '$.autoRoute.routingConstraints')
+          SELECT COALESCE(json_extract(payload_json, '$.queueRoutingConstraints'),
+            json_extract(payload_json, '$.autoRoute.routingConstraints'))
             AS routing_constraints_json
           FROM orchestration_v2_projection_runs
           WHERE thread_id = ${threadId}
@@ -6299,17 +6300,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND routing_constraints_json IS NOT NULL
           ORDER BY ordinal DESC
           LIMIT 1
-        `;
+        `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
         if (row === undefined) return undefined;
         const decoded = decodeAutoRoutingConstraintsOption(row.routing_constraints_json);
         if (Option.isNone(decoded)) {
           yield* Effect.logWarning("orchestration-v2.projection.routing-constraints-unreadable", {
             threadId,
           });
+          if (unreadable === "reject") return yield* new ProjectionStoreReadError({ threadId });
         }
         return Option.getOrUndefined(decoded);
       },
-      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
     const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates")(
@@ -6545,7 +6546,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         });
         const autoConstraints = (thread: OrchestrationV2AppThread, runId: string) =>
           thread.modelSelection.quotaAwareAuto || thread.autoRouteOwnerRunId
-            ? getAutoRoutingConstraints(thread.id, RunId.make(runId)).pipe(
+            ? getAutoRoutingConstraints(thread.id, RunId.make(runId), "skip").pipe(
                 Effect.map((routingConstraints) => routingConstraints && { routingConstraints }),
               )
             : Effect.undefined;
