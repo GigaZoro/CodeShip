@@ -422,10 +422,7 @@ export interface EventSinkV2Shape {
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
-    readonly cancelUnsettledEffects?: {
-      readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
-      readonly reason: string;
-    };
+    readonly cancelUnsettledEffects?: EffectOutbox.UnsettledEffectsCancellation;
     /** Rechecked inside the commit transaction so concurrent writes cannot invalidate an auto-settle. */
     readonly autoSettleGuard?: ProjectionStore.AutoSettleParentExpectation & {
       readonly snapshotAt: DateTime.Utc;

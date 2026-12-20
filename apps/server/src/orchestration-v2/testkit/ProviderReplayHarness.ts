@@ -301,6 +301,10 @@ export function layerWithRegistry<Error>(
     readonly wrapEffectOutbox?: (
       outbox: EffectOutbox.EffectOutboxV2Shape,
     ) => EffectOutbox.EffectOutboxV2Shape;
+    /** Lets a test fail the project reads of the workspace folders alone, not the orchestrator's. */
+    readonly wrapWorkspaceFoldersProjectStore?: (
+      store: ProjectStore.ProjectStoreV2["Service"],
+    ) => ProjectStore.ProjectStoreV2["Service"];
     readonly managedPolicy?: ManagedPolicyDocument;
     /** The instances the ingestor reads snapshots from, such as an endpoint behind a hub. */
     readonly providerInstances?: Partial<
@@ -450,7 +454,16 @@ export function layerWithRegistry<Error>(
           Layer.provide(layerVcsDriverRegistry),
           Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         );
+  const wrapWorkspaceFoldersProjectStore = options.wrapWorkspaceFoldersProjectStore;
   const layerWorkspaceFolders = WorkspaceFolders.layer.pipe(
+    Layer.provide(
+      wrapWorkspaceFoldersProjectStore === undefined
+        ? Layer.empty
+        : Layer.effect(
+            ProjectStore.ProjectStoreV2,
+            Effect.map(ProjectStore.ProjectStoreV2, wrapWorkspaceFoldersProjectStore),
+          ).pipe(Layer.provide(layerStores)),
+    ),
     Layer.provide(layerStores),
     Layer.provide(TaskFolderStore.layer.pipe(Layer.provide(layerDatabase))),
   );

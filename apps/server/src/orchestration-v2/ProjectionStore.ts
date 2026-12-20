@@ -7222,9 +7222,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(t.payload_json, '$.settledAt') IS NULL
+            -- The resume gate's rule: only a snooze set at or after the stop holds a lost connection.
             AND (
               json_extract(t.payload_json, '$.snoozedUntil') IS NULL
               OR julianday(json_extract(t.payload_json, '$.snoozedUntil')) <= julianday(${nowIso})
+              OR (
+                json_extract(item.payload_json, '$.failure.class') = 'transport_error'
+                AND (
+                  json_extract(t.payload_json, '$.snoozedAt') IS NULL
+                  OR julianday(json_extract(t.payload_json, '$.snoozedAt')) < julianday(r.completed_at)
+                )
+              )
             )
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runtime_requests request

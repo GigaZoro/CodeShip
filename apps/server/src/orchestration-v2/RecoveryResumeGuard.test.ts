@@ -81,6 +81,9 @@ import {
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
+import { NetworkProbe } from "./NetworkProbe.ts";
+import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
@@ -275,6 +278,10 @@ function makeMultiProviderHarness(
     readonly wrapEffectOutbox?: (
       outbox: EffectOutbox.EffectOutboxV2Shape,
     ) => EffectOutbox.EffectOutboxV2Shape;
+    readonly wrapWorkspaceFoldersProjectStore?: (
+      store: ProjectStore.ProjectStoreV2["Service"],
+    ) => ProjectStore.ProjectStoreV2["Service"];
+    readonly continueThreadsAfterServerUpdate?: boolean;
   },
 ) {
   return Effect.gen(function* () {
@@ -371,6 +378,12 @@ function makeMultiProviderHarness(
       ...(options?.wrapEffectOutbox === undefined
         ? {}
         : { wrapEffectOutbox: options.wrapEffectOutbox }),
+      ...(options?.wrapWorkspaceFoldersProjectStore === undefined
+        ? {}
+        : { wrapWorkspaceFoldersProjectStore: options.wrapWorkspaceFoldersProjectStore }),
+      ...(options?.continueThreadsAfterServerUpdate === undefined
+        ? {}
+        : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
     });
     // The gate's tests make their own repositories; the harness keeps its Git to itself.
     const layerGit = GitVcsDriver.layer.pipe(
@@ -3841,6 +3854,63 @@ describe("Orchestrator recovery guards end-to-end", () => {
     );
 
     it.effect(
+      "defers a task folder thread's resume while its project cannot be read, then resumes it",
+      () =>
+        Effect.gen(function* () {
+          const unreadable = yield* Ref.make(false);
+          const harness = yield* gateHarness("resume-gate-task-folder-project-unreadable", {
+            wrapWorkspaceFoldersProjectStore: (store) => ({
+              ...store,
+              get: (id) =>
+                Effect.flatMap(Ref.get(unreadable), (failing) =>
+                  failing
+                    ? Effect.fail(
+                        new ProjectStore.ProjectStoreV2Error({ operation: "get", cause: "locked" }),
+                      )
+                    : store.get(id),
+                ),
+            }),
+          });
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const fixture = yield* gitWorktree();
+            const { folderRoot } = yield* laterTaskFolderCheckout(fixture);
+            const threadId = ThreadId.make("thread:task-folder-project-unreadable");
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: folderRoot,
+              branch: "feature/repo-a",
+            });
+            const resume = resumeCommand(
+              "network recovery",
+              threadId,
+              run.id,
+              "project-unreadable",
+            );
+            yield* Ref.set(unreadable, true);
+            const held = yield* orchestrator.dispatch(resume).pipe(Effect.flip);
+            const heldStarts = yield* cliStartsFor(harness.turns, threadId);
+            yield* Ref.set(unreadable, false);
+            const again = yield* orchestrator.dispatch(resume).pipe(Effect.result);
+            assert.deepEqual(
+              {
+                held: held._tag,
+                heldStarts,
+                again: Result.isSuccess(again),
+                cliStarts: yield* cliStartsFor(harness.turns, threadId),
+              },
+              {
+                held: "OrchestratorRecoveryDeferredError",
+                heldStarts: 0,
+                again: true,
+                cliStarts: 1,
+              },
+            );
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+    );
+
+    it.effect(
       "refuses a resume once a repository checked out into its task folder later moved its branch",
       () =>
         Effect.gen(function* () {
@@ -4378,6 +4448,16 @@ describe("Orchestrator recovery guards end-to-end", () => {
         }),
     );
 
+    /** A scheduler that keeps each worker's sweep under its name, for the test to run tick by tick. */
+    const capturingScheduler = (sweeps: Map<string, Effect.Effect<void>>) =>
+      Layer.succeed(Scheduler.Scheduler, {
+        register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+          Effect.gen(function* () {
+            const context = yield* Effect.context<R>();
+            sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+          }),
+      });
+
     /**
      * The usage-limit recovery worker over the harness, failing over to a second Claude account
      * with room. Each run of `sweep` is one tick; `dispatched` lists the continuations it sent.
@@ -4385,6 +4465,20 @@ describe("Orchestrator recovery guards end-to-end", () => {
     const limitSweeper = Effect.fnUntraced(function* () {
       const sweeps = new Map<string, Effect.Effect<void>>();
       const dispatched: Array<string> = [];
+      /** The recoveries the worker armed, as `threadId:runId@resetAt`. */
+      const armed: Array<string> = [];
+      const layerArmSpy = Layer.effect(
+        Orchestrator.OrchestratorV2,
+        Effect.map(Orchestrator.OrchestratorV2, (orchestrator) => ({
+          ...orchestrator,
+          autoArmLimitRecovery: (input) =>
+            Effect.suspend(() => {
+              const { runId, resetAt } = input.limitRecovery;
+              armed.push(`${input.threadId}:${runId}@${resetAt}`);
+              return orchestrator.autoArmLimitRecovery(input);
+            }),
+        })),
+      );
       const settings = ServerSettings.layerTest({
         autoResumeLimitedThreads: true,
         failoverLimitedThreads: true,
@@ -4413,14 +4507,9 @@ describe("Orchestrator recovery guards end-to-end", () => {
           Layer.provide(
             Layer.mergeAll(
               layerThreads,
+              layerArmSpy,
               settings,
-              Layer.succeed(Scheduler.Scheduler, {
-                register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
-                  Effect.gen(function* () {
-                    const context = yield* Effect.context<R>();
-                    sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
-                  }),
-              }),
+              capturingScheduler(sweeps),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([
                   makeProvider({
@@ -4448,7 +4537,34 @@ describe("Orchestrator recovery guards end-to-end", () => {
           ),
         ),
       );
-      return { sweep: Effect.suspend(() => sweeps.get("usage-limit-recovery")!), dispatched };
+      return {
+        sweep: Effect.suspend(() => sweeps.get("usage-limit-recovery")!),
+        dispatched,
+        armed,
+      };
+    });
+
+    /** The network recovery worker's sweep, online, over the harness's own store and orchestrator. */
+    const networkSweeper = Effect.fnUntraced(function* () {
+      const sweeps = new Map<string, Effect.Effect<void>>();
+      const settings = ServerSettings.layerTest({ retryThreadsAfterNetworkErrors: true });
+      yield* Layer.build(
+        NetworkRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ThreadManagementService.layer.pipe(
+                Layer.provide(settings),
+                Layer.provide(CommandReceiptStore.layer),
+              ),
+              settings,
+              Layer.succeed(NetworkProbe, Effect.succeed(true)),
+              Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+              capturingScheduler(sweeps),
+            ),
+          ),
+        ),
+      );
+      return Effect.suspend(() => sweeps.get("network-recovery")!);
     });
 
     it.effect.each([
@@ -4485,6 +4601,8 @@ describe("Orchestrator recovery guards end-to-end", () => {
               });
             let run = first;
             if (recordOf === "earlier") {
+              // The refused run's reset differs from the earlier record's, so a re-arm would show.
+              yield* TestClock.adjust("10 minutes");
               yield* orchestrator.dispatch({
                 type: "message.dispatch",
                 commandId: CommandId.make("failover-decline:later"),
@@ -4510,7 +4628,11 @@ describe("Orchestrator recovery guards end-to-end", () => {
               type: "thread.limit-recovery.arm",
               commandId: CommandId.make("failover-bystander-arm"),
               threadId: bystanderId,
-              limitRecovery: { runId: bystanderRun.id, resetAt, autoResume: true },
+              limitRecovery: {
+                runId: bystanderRun.id,
+                resetAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
+                autoResume: true,
+              },
             });
             yield* TestClock.adjust("1 minute");
             yield* createThread({
@@ -4518,7 +4640,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
               worktreePath: harness.cwd,
               scopeKey,
             });
-            const { sweep, dispatched } = yield* limitSweeper();
+            const { sweep, dispatched, armed } = yield* limitSweeper();
             yield* sweep;
             yield* TestClock.adjust("1 minute");
             yield* sweep;
@@ -4534,7 +4656,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
                 declined: limitRecoveryDeclined(recovery, run.id),
                 bystander: (yield* recoveryOf(bystanderId))?.autoResume,
                 cliStarts: yield* cliStartsFor(harness.turns, threadId),
-                arms: dispatched.filter((id) => id.startsWith(`limit-arm:${threadId}:${run.id}:`)),
+                arms: armed.filter((arm) => arm.startsWith(`${threadId}:${run.id}@`)),
               },
               { failovers: 1, declined: true, bystander: true, cliStarts: 0, arms: [] },
             );
@@ -4594,6 +4716,95 @@ describe("Orchestrator recovery guards end-to-end", () => {
               sender === "network recovery"
                 ? { deferred: true, again: true, cliStarts: 1 }
                 : { deferred: false, again: false, cliStarts: 0 },
+            );
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+    );
+
+    it.effect(
+      "lets network recovery continue a delegate again after its delegator's read failed",
+      () =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make("thread:delegate-parent-read-failed");
+          const parentId = ThreadId.make("thread:delegator-read-failed");
+          const failures = yield* Ref.make(0);
+          const harness = yield* gateHarness("resume-gate-parent-read-failed", {
+            wrapProjectionStore: (store) => ({
+              ...store,
+              getThreadRecords: (id, fields, filter) =>
+                Ref.modify(failures, (left) => {
+                  const failing =
+                    left > 0 && id === parentId && fields.some((field) => field === "subagents");
+                  return [failing, failing ? left - 1 : left];
+                }).pipe(
+                  Effect.flatMap((failing) =>
+                    failing
+                      ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId: id }))
+                      : store.getThreadRecords(id, fields, filter),
+                  ),
+                ),
+            }),
+          });
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            yield* createThread({ threadId: parentId, worktreePath: harness.cwd });
+            const run = yield* stoppedRun({ threadId, worktreePath: harness.cwd });
+            yield* delegateOf(threadId, parentId);
+            const send = resumeCommand("network recovery", threadId, run.id, "parent-read-failed");
+            yield* Ref.set(failures, 1);
+            const first = yield* orchestrator.dispatch(send).pipe(Effect.flip);
+            const again = yield* orchestrator.dispatch(send).pipe(Effect.result);
+            assert.deepEqual(
+              {
+                deferred: first._tag,
+                again: Result.isSuccess(again),
+                cliStarts: yield* cliStartsFor(harness.turns, threadId),
+              },
+              { deferred: "OrchestratorRecoveryDeferredError", again: true, cliStarts: 1 },
+            );
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+    );
+
+    it.effect.each(["after the run stopped", "while the run worked"] as const)(
+      "has the network sweep resume a dropped run before the wake of a snooze set %s only if set while it worked",
+      (when) =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("resume-gate-network-sweep-snooze");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const sink = yield* EventSink.EventSinkV2;
+            const threadId = ThreadId.make("thread:network-sweep-snoozed");
+            yield* stoppedRun({ threadId, worktreePath: harness.cwd });
+            const now = yield* DateTime.now;
+            const { thread } = yield* orchestrator.getThreadProjection(threadId);
+            yield* sink.write({
+              commandId: CommandId.make("network-sweep-snooze"),
+              events: [
+                {
+                  id: EventId.make("network-sweep-snooze"),
+                  type: "thread.metadata-updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: {
+                    ...thread,
+                    snoozedUntil: DateTime.add(now, { hours: 1 }),
+                    snoozedAt: DateTime.add(now, {
+                      minutes: when === "while the run worked" ? -5 : 1,
+                    }),
+                  },
+                },
+              ],
+            });
+            const sweep = yield* networkSweeper();
+            // Five passes over five minutes, well before the snooze's wake an hour out.
+            for (let pass = 0; pass < 5; pass++) {
+              yield* sweep;
+              yield* TestClock.adjust("1 minute");
+            }
+            assert.equal(
+              yield* cliStartsFor(harness.turns, threadId),
+              when === "while the run worked" ? 1 : 0,
             );
           }).pipe(Effect.provide(harness.layer), Effect.scoped);
         }),
@@ -5293,6 +5504,106 @@ describe("Orchestrator recovery guards end-to-end", () => {
                 {
                   cutBefore: "cancelled",
                   statuses: ["cancelled", "running"],
+                  settled: null,
+                  skipped: true,
+                  cliStarts: 1,
+                },
+              );
+            }).pipe(Effect.provide(harness.layer), Effect.scoped);
+          }),
+      );
+
+      it.effect(
+        "keeps the newer run's restart delivery when the stale skip cancels its obsolete run's",
+        () =>
+          Effect.gen(function* () {
+            const harness = yield* gateHarness("stale-skip-keeps-newer-delivery", {
+              continueThreadsAfterServerUpdate: true,
+            });
+            yield* Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+              const outbox = yield* EffectOutbox.EffectOutboxV2;
+              const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+              const sink = yield* EventSink.EventSinkV2;
+              const { worktree } = yield* gitWorktree();
+              const run = yield* stoppedRun({
+                threadId,
+                worktreePath: worktree,
+                branch: "feature/gate",
+                scheduledTaskId: taskId,
+              });
+              const preparation = (yield* orchestrator.getThreadProjection(
+                threadId,
+              )).turnItems.find(
+                (item) => item.runId === run.id && item.type === "command_execution",
+              )!;
+              yield* sink.write({
+                commandId: CommandId.make("prepared:obsolete"),
+                events: [
+                  {
+                    id: EventId.make("prepared:obsolete"),
+                    type: "turn-item.updated",
+                    threadId,
+                    runId: run.id,
+                    occurredAt: yield* DateTime.now,
+                    payload: {
+                      ...preparation,
+                      status: "completed",
+                      completedAt: yield* DateTime.now,
+                    },
+                  },
+                ],
+              });
+              yield* overtake();
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("start:kept-delivery"),
+                messageId: MessageId.make("start:kept-delivery"),
+                threadId,
+                scheduledTaskId: taskId,
+                text: "Do the work.",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "agent",
+                creationSource: "mcp",
+              });
+              yield* recovery.reconcile("startup");
+              const newer = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (candidate) => candidate.id !== run.id,
+              )!;
+              const obsoleteDelivery = CommandId.make("restart-prepare:obsolete");
+              yield* sink.writeWithEffects({
+                commandId: obsoleteDelivery,
+                events: [],
+                effects: [
+                  EffectOutbox.restartContinuationEffect({
+                    commandId: obsoleteDelivery,
+                    threadId,
+                    sourceRunId: run.id,
+                  }),
+                ],
+              });
+              yield* TestClock.adjust("1 second");
+              yield* orchestrator.dispatch(
+                resumeCommand("network recovery", threadId, run.id, "kept-delivery"),
+              );
+              yield* worker.drain();
+              const status = (sourceRunId: RunId) =>
+                outbox
+                  .get(EffectOutbox.restartContinuationEffectId(sourceRunId))
+                  .pipe(
+                    Effect.map((effect) => (effect._tag === "Some" ? effect.value.status : null)),
+                  );
+              assert.deepEqual(
+                {
+                  obsolete: yield* status(run.id),
+                  newer: yield* status(newer.id),
+                  ...(yield* outcome(yield* cliStartsFor(harness.turns, threadId))),
+                },
+                {
+                  obsolete: "cancelled",
+                  newer: "succeeded",
                   settled: null,
                   skipped: true,
                   cliStarts: 1,

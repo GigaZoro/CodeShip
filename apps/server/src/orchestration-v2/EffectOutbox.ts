@@ -238,6 +238,14 @@ export interface PendingOrchestrationEffectV2 {
   readonly availableAt?: DateTime.Utc;
 }
 
+/** A command's cancellation of its thread's pending or running effects of these types. */
+export interface UnsettledEffectsCancellation {
+  readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
+  readonly reason: string;
+  /** Effects of those types that belong to work the command leaves running. */
+  readonly keptEffectIds?: ReadonlyArray<string>;
+}
+
 /** One per source run, so queueing it again re-arms the same effect instead of adding a second. */
 export const restartContinuationEffectId = (sourceRunId: RunId) =>
   `effect:restart-continuation:${sourceRunId}`;
@@ -300,11 +308,9 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     messageId: MessageId,
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
-  readonly cancelUnsettled: (input: {
-    readonly threadId: ThreadId;
-    readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-    readonly reason: string;
-  }) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
+  readonly cancelUnsettled: (
+    input: UnsettledEffectsCancellation & { readonly threadId: ThreadId },
+  ) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
   readonly signalCancellations: (effectIds: ReadonlyArray<string>) => Effect.Effect<void>;
   readonly awaitCancellation: (effectId: string) => Effect.Effect<void>;
   readonly clearCancellation: (effectId: string) => Effect.Effect<void>;
@@ -626,7 +632,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
         ),
       cancelUnsettled: Effect.fn("EffectOutbox.cancelUnsettled")(
-        function* ({ threadId, effectTypes, reason }) {
+        function* ({ threadId, effectTypes, reason, keptEffectIds = [] }) {
           if (effectTypes.length === 0) return [];
           const now = DateTime.formatIso(yield* DateTime.now);
           const rows = yield* sql<{ readonly effect_id: string }>`
@@ -640,6 +646,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE thread_id = ${threadId}
               AND status IN ('pending', 'running')
               AND effect_type IN ${sql.in(effectTypes)}
+              ${keptEffectIds.length === 0 ? sql`` : sql`AND effect_id NOT IN ${sql.in(keptEffectIds)}`}
             RETURNING effect_id
           `;
           return rows.map(({ effect_id }) => effect_id);

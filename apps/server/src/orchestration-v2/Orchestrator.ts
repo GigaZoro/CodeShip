@@ -96,6 +96,7 @@ import {
   usageLimitRecoveryChoice,
 } from "@t3tools/contracts/settings";
 import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
+import { WorkspaceFoldersError } from "@t3tools/contracts/workspaceFolders";
 import {
   isPullRequestReadyToLand,
   type PullRequestWatchUntil,
@@ -283,7 +284,7 @@ import {
   toSafeThreadAttachmentSegment,
 } from "../attachmentStore.ts";
 import { increment, unrecordedReviewsTotal, withCommandMetrics } from "../observability/Metrics.ts";
-import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
+import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
@@ -609,13 +610,17 @@ const isProjectionStoreV2Error = Schema.is(ProjectionStoreV2Error);
 
 const isEffectOutboxError = Schema.is(EffectOutbox.EffectOutboxError);
 
-/** A store read that failed, whichever way the command wrapped it. */
-const isStoreReadFailure = (
+/** A store read that failed, under however many dispatch errors wrapped it. */
+function isStoreReadFailure(
   error: unknown,
-): error is OrchestratorProjectionError | OrchestratorDispatchError =>
-  isOrchestratorProjectionError(error) ||
-  (isOrchestratorDispatchError(error) &&
-    (isProjectionStoreV2Error(error.cause) || isEffectOutboxError(error.cause)));
+): error is OrchestratorProjectionError | OrchestratorDispatchError {
+  let current = error;
+  while (isOrchestratorDispatchError(current)) current = current.cause;
+  return (
+    isOrchestratorProjectionError(current) ||
+    (current !== error && (isProjectionStoreV2Error(current) || isEffectOutboxError(current)))
+  );
+}
 
 /** A continuation a recovery worker or a restart sends, which retries under the same command id. */
 const isAutomaticContinuation = (command: OrchestrationV2ServerCommand) =>
@@ -9938,7 +9943,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   /**
    * The repositories a thread works in: its worktree, or each repository of its task folder,
-   * those its agent checked out there later included.
+   * those its agent checked out there later included. Fails when those later ones went unread.
    */
   const threadRepositories = Effect.fnUntraced(function* (
     projectId: ProjectId,
@@ -9946,7 +9951,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ) {
     const folder = yield* taskFolderStore.findContaining(worktreePath);
     if (folder === null || folder.projectPath !== worktreePath) return [worktreePath];
-    const { folders } = yield* workspaceFolders.forThread({ projectId, worktreePath });
+    const { folders, laterCheckoutsUnread } = yield* workspaceFolders.forThread({
+      projectId,
+      worktreePath,
+    });
+    if (laterCheckoutsUnread === true)
+      return yield* new WorkspaceFoldersError({
+        operation: "list",
+        detail: "Failed to read project.",
+      });
     return [
       ...(folder.projectIsWorktree ? [folder.projectPath] : []),
       ...folders.map((repository) => repository.path),
@@ -19287,8 +19300,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly thread: OrchestrationV2AppThread;
     readonly run: OrchestrationV2Run | undefined;
     readonly now: DateTime.Utc;
+    /** Runs the stale skip leaves to their own restart delivery. */
+    readonly sparedRunIds: ReadonlyArray<RunId>;
   }) {
-    const { command, events, thread, run, now } = input;
+    const { command, events, thread, run, now, sparedRunIds } = input;
     if (
       run === undefined ||
       !(yield* awaitsRestartContinuation(run).pipe(mapDispatchError(command)))
@@ -19331,10 +19346,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return {
       effectTypes: ["provider-runtime.continue"],
       reason: "Restart continuation stopped.",
-    } satisfies {
-      readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-      readonly reason: string;
-    };
+      keptEffectIds: sparedRunIds.map(EffectOutbox.restartContinuationEffectId),
+    } satisfies EffectOutbox.UnsettledEffectsCancellation;
   });
 
   const holdStoppedThread = Effect.fn("Orchestrator.holdStoppedThread")(function* (input: {
@@ -19865,6 +19878,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             thread: projection.thread,
             run,
             now,
+            sparedRunIds,
           })
         : undefined;
     if (providerTurn === undefined && continuationCancellation !== undefined && run !== undefined) {
@@ -20151,10 +20165,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return {
         effectTypes: ["provider-turn.start", "provider-turn.restart"],
         reason: `Run ${run.id} was interrupted before its provider turn started.`,
-      } satisfies {
-        readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-        readonly reason: string;
-      };
+      } satisfies EffectOutbox.UnsettledEffectsCancellation;
     }
 
     if (providerTurn === undefined) {
@@ -20570,6 +20581,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       thread: projection.thread,
       run: executed ?? undefined,
       now,
+      sparedRunIds,
     });
   });
 
@@ -21844,10 +21856,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly effects: ReadonlyArray<PendingOrchestrationEffectV2>;
-      readonly cancelUnsettledEffects?: {
-        readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-        readonly reason: string;
-      };
+      readonly cancelUnsettledEffects?: EffectOutbox.UnsettledEffectsCancellation;
       readonly repoCapAdmitOutcome?: "admit" | "draining" | "busy";
     },
     OrchestratorV2Error
@@ -21860,12 +21869,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
     const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
-    let cancelUnsettledEffects:
-      | {
-          readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-          readonly reason: string;
-        }
-      | undefined;
+    let cancelUnsettledEffects: EffectOutbox.UnsettledEffectsCancellation | undefined;
     let repoCapAdmitOutcome: "admit" | "draining" | "busy" | undefined;
     switch (command.type) {
       case "thread.create": {

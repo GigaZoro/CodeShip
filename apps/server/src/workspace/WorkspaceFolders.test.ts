@@ -523,9 +523,9 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
     }),
   );
   it.effect.each([
-    { state: "cannot be read", outcome: "fails" },
+    { state: "cannot be read", outcome: "its recorded worktrees, saying later ones went unread" },
     { state: "was deleted", outcome: "its recorded worktrees" },
-  ] as const)("gives a task folder thread whose project $state: $outcome", ({ outcome }) =>
+  ] as const)("gives a task folder thread whose project $state: $outcome", ({ state }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -559,12 +559,14 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
           .pipe(Effect.result);
         assert.deepEqual(
           Result.isFailure(result) ? result.failure._tag : result.success,
-          outcome === "fails" ? "WorkspaceFoldersError" : { folders: [recorded], extraRoots: [] },
+          state === "cannot be read"
+            ? { folders: [recorded], extraRoots: [], laterCheckoutsUnread: true }
+            : { folders: [recorded], extraRoots: [] },
         );
       }).pipe(
         Effect.provide(
           layerWith(() =>
-            outcome === "fails"
+            state === "cannot be read"
               ? Effect.fail(
                   new ProjectStore.ProjectStoreV2Error({ operation: "get", cause: "locked" }),
                 )

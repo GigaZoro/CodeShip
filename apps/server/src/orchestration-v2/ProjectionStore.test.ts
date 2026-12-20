@@ -12152,6 +12152,70 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("lists a dropped run through a snooze set while it worked, but not an overload", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const snoozed = Effect.fnUntraced(function* (
+        suffix: string,
+        failureClass: "transport_error" | "provider_error",
+        snoozedAt: DateTime.Utc | null,
+      ) {
+        const failed = yield* failCandidateRun(
+          `snoozed-${suffix}`,
+          failureClass,
+          failureClass === "provider_error" ? "api_error_529" : undefined,
+        );
+        const { thread } = yield* store.getThreadProjection(failed.threadId);
+        yield* store.apply({
+          id: EventId.make(`event:snoozed-${suffix}:snooze`),
+          type: "thread.metadata-updated",
+          threadId: failed.threadId,
+          occurredAt: now,
+          payload: { ...thread, snoozedUntil: DateTime.add(now, { hours: 1 }), snoozedAt },
+        });
+        return { ...failed, thread };
+      });
+      const whileWorking = yield* snoozed(
+        "network-working",
+        "transport_error",
+        DateTime.add(now, { minutes: -5 }),
+      );
+      const unstamped = yield* snoozed("network-unstamped", "transport_error", null);
+      const atStop = yield* snoozed("network-at-stop", "transport_error", now);
+      const afterStop = yield* snoozed(
+        "network-after-stop",
+        "transport_error",
+        DateTime.add(now, { minutes: 5 }),
+      );
+      const overload = yield* snoozed(
+        "overload-working",
+        "provider_error",
+        DateTime.add(now, { minutes: -5 }),
+      );
+
+      const listed = yield* store.getNetworkRecoveryCandidates({
+        now,
+        since: DateTime.add(now, { hours: -24 }),
+      });
+      assert.deepEqual(
+        listed
+          .filter((row) => row.threadId.startsWith("thread:snoozed-"))
+          .map((row) => row.threadId),
+        [unstamped.threadId, whileWorking.threadId],
+      );
+      // The tests share one store, and others read its earliest snooze end.
+      for (const { threadId, thread } of [whileWorking, unstamped, atStop, afterStop, overload])
+        yield* store.apply({
+          id: EventId.make(`event:${threadId}:awake`),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: thread,
+        });
+    }),
+  );
+
   it.effect("lists threads a rejected login stopped, and whether the agent did any work", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;

@@ -259,13 +259,14 @@ after it stopped, snoozed or not. It reads the move from the reflog, so `main` m
 does not count, and neither does a move that left HEAD where it was or one made while a chat that
 settled later still shared the worktree. A run held for its usage limit stopped when the hold
 began. A snooze holds an automatic resume until it wakes; a network resume waits only for a snooze
-set at or after the run stopped, since one set while the run worked only hid the busy chat. A
-refusal is recorded on the run and is final, so a usage-limit recovery, its failover included,
-stops re-arming, even when the chat still holds an earlier run's recovery record; a newer run's
-record is left alone. A check that cannot run, such as a worktree Git cannot read or a stale
-check's unreadable state, defers the resume instead of admitting it, and so does a failed store
-read anywhere in an automatic continuation's command: a rejection would end its retries under the
-same command id.
+set at or after the run stopped, since one set while the run worked only hid the busy chat, and
+network recovery picks the runs it retries by the same rule. A refusal is recorded on the run and
+is final, so a usage-limit recovery, its failover included, stops re-arming, even when the chat
+still holds an earlier run's recovery record; a newer run's record is left alone. A check that
+cannot run, such as a worktree Git cannot read, a task folder whose project cannot be read for its
+later checkouts, or a stale check's unreadable state, defers the resume instead of admitting it,
+and so does a failed store read anywhere in an automatic continuation's command, however deeply
+the dispatch wrapped it: a rejection would end its retries under the same command id.
 
 Recovery of a scheduled occurrence that a newer occurrence overtook, or whose task or run window
 ended, is skipped, unless a repository of the chat or of a delegate under it, in any project, holds
@@ -275,7 +276,8 @@ read, or one with no remote default branch to compare with, counts as holding wo
 the run to the gate instead, because only that run can land the work and release the claim it took
 for it, and an agent's queue resume is refused until it does. A clean skip settles the chat, or,
 when a newer occurrence is already queued in it or a restart still owes a newer message its start,
-cancels only the obsolete run and leaves the chat open for that newer one.
+cancels only the obsolete run and its pending restart delivery and leaves the chat open for that
+newer one, whose own restart delivery still runs.
 
 Restart continuation is an environment-owned preference, on by default. A
 `settings.json` that fails to decode keeps the default unless its raw text still shows
