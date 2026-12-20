@@ -41,6 +41,7 @@ import {
   compareExactServiceVersions,
   decodeServiceUnit,
   isExactServiceVersion,
+  serviceUnitInvocationTokensOf,
   SERVICE_LAUNCHER_PROTOCOL,
 } from "../cloud/serviceProtocol.ts";
 import { runStagedServicePreflight } from "../cloud/servicePreflight.ts";
@@ -541,7 +542,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
       baseDir: input.baseDir,
       keep: [currentVersion, targetVersion],
       ...(status.unitPath === "" ? {} : { unitPath: status.unitPath }),
-      references: Option.toArray(Option.flatMapNullishOr(unit, BootService.bootServiceProgramOf)),
+      references: Option.isSome(unit) ? serviceUnitInvocationTokensOf(unit.value) : [],
     });
   }
   if (servicePlan !== undefined && servicePlan.handedOff !== true && restartService) {

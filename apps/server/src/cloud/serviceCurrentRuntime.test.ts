@@ -10,17 +10,26 @@ import * as NodeFSP from "node:fs/promises";
 
 import {
   clearUnitReloadPending,
+  failedLauncherPath,
   pointServiceCurrentRuntime,
+  readCurrentUpdatePending,
   readServiceCurrentLinkVersion,
   readServiceCurrentVersion,
   readUnitReloadPending,
+  reconcileInstalledServiceUnit,
   recordUnitReloadPending,
   serviceCurrentDir,
   serviceCurrentEntryPath,
   serviceCurrentTargetVersion,
   unitReloadPendingPath,
 } from "./serviceCurrentRuntime.ts";
-import { migrateServiceUnitToCurrent } from "./serviceProtocol.ts";
+import {
+  SERVICE_LAUNCHER_PROTOCOL,
+  SERVICE_STATE_FILE,
+  migrateServiceUnitToCurrent,
+  serviceUnitInvocationTokensOf,
+  serviceUnitProgramOf,
+} from "./serviceProtocol.ts";
 
 it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
   it.effect("creates, switches, and reads the stable runtime/current entry idempotently", () =>
@@ -225,8 +234,12 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
           ),
         ).toEqual({ changed: false, locked: true });
         expect(yield* fs.readFileString(currentExe)).toBe("exe-1.0.0");
+        expect(yield* Effect.promise(() => readCurrentUpdatePending(baseDir))).toEqual({
+          pending: true,
+          version: "1.1.0",
+        });
 
-        // Copy fallback succeeds when hardlinks are unsupported (EXDEV), and survives removing versions/1.1.0.
+        // Copy fallback succeeds when hardlinks are unsupported (EXDEV), clears pending marker, and survives removing versions/1.1.0.
         expect(
           yield* Effect.promise(() =>
             pointServiceCurrentRuntime(baseDir, "1.1.0", {
@@ -241,6 +254,9 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
             }),
           ),
         ).toEqual({ changed: true, locked: false });
+        expect(yield* Effect.promise(() => readCurrentUpdatePending(baseDir))).toEqual({
+          pending: false,
+        });
         yield* fs.remove(path.join(baseDir, "runtime", "versions", "1.1.0"), { recursive: true });
         expect(yield* fs.readFileString(currentExe)).toBe("exe-1.1.0");
         expect(operations.length).toBeGreaterThan(0);
@@ -384,16 +400,185 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
       previousProgram: "/home/me/alias/runtime/versions/1.2.3/t3",
     });
 
-    // Windows Task Scheduler XML with & preserves entity escaping.
+    // Windows Task Scheduler XML with conhost.exe and & preserves entity escaping.
     const task = migrateServiceUnitToCurrent(
-      '<Task><Actions><Exec><Arguments>--headless "C:\\Users\\theo\\T3 a&amp;b\\runtime\\versions\\1.2.3\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\T3 a&amp;b"</Arguments></Exec></Actions></Task>',
+      '<Task><Actions><Exec><Command>C:\\Windows\\System32\\conhost.exe</Command><Arguments>--headless "C:\\Users\\theo\\T3 a&amp;b\\runtime\\versions\\1.2.3\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\T3 a&amp;b"</Arguments></Exec></Actions></Task>',
       { ownedBaseDirs: ["C:\\Users\\theo\\T3 a&b"] },
     );
     expect(task).toEqual({
       contents:
-        '<Task><Actions><Exec><Arguments>--headless "C:\\Users\\theo\\T3 a&amp;b\\runtime\\current\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\T3 a&amp;b"</Arguments></Exec></Actions></Task>',
+        '<Task><Actions><Exec><Command>C:\\Windows\\System32\\conhost.exe</Command><Arguments>--headless "C:\\Users\\theo\\T3 a&amp;b\\runtime\\current\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\T3 a&amp;b"</Arguments></Exec></Actions></Task>',
       fromVersion: "1.2.3",
       previousProgram: "C:\\Users\\theo\\T3 a&b\\runtime\\versions\\1.2.3\\t3.exe",
     });
+
+    // Custom Task Scheduler <Command> wrapper must NOT be migrated; program & tokens reflect the wrapper.
+    const customTask =
+      '<Task><Actions><Exec><Command>C:\\custom\\wrapper.exe</Command><Arguments>--headless "C:\\Users\\theo\\.t3\\runtime\\versions\\1.2.3\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\.t3"</Arguments></Exec></Actions></Task>';
+    expect(
+      migrateServiceUnitToCurrent(customTask, { ownedBaseDirs: ["C:\\Users\\theo\\.t3"] }),
+    ).toBeUndefined();
+    expect(serviceUnitProgramOf(customTask)).toBe("C:\\custom\\wrapper.exe");
+    expect(serviceUnitInvocationTokensOf(customTask)).toContain(
+      "C:\\Users\\theo\\.t3\\runtime\\versions\\1.2.3\\t3.exe",
+    );
+
+    // Launchd plist with <key>Program</key> override must NOT be migrated; program & tokens reflect both.
+    const customPlist = [
+      "<plist><dict>",
+      "<key>Program</key><string>/custom/wrapper</string>",
+      "<key>ProgramArguments</key><array>",
+      "<string>/home/me/.t3/runtime/versions/1.2.3/t3</string>",
+      "<string>__service-launcher</string>",
+      "</array>",
+      "</dict></plist>",
+    ].join("\n");
+    expect(migrateServiceUnitToCurrent(customPlist, owned)).toBeUndefined();
+    expect(serviceUnitProgramOf(customPlist)).toBe("/custom/wrapper");
+    expect(serviceUnitInvocationTokensOf(customPlist)).toEqual([
+      "/custom/wrapper",
+      "/home/me/.t3/runtime/versions/1.2.3/t3",
+      "__service-launcher",
+    ]);
+
+    // Multi-ExecStart systemd unit must NOT be migrated.
+    const multiExecStart = [
+      "[Service]",
+      "Environment=T3CODE_HOME=/home/me/.t3",
+      "ExecStart=/home/me/.t3/runtime/versions/1.2.3/t3 __service-launcher",
+      "ExecStart=/usr/bin/true",
+    ].join("\n");
+    expect(migrateServiceUnitToCurrent(multiExecStart, owned)).toBeUndefined();
   });
+
+  it.effect("preserves failed-launcher fallback during reconciliation", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-failed-" });
+      const entryName = isWindowsHost ? "t3.exe" : "t3";
+      for (const version of ["1.0.0", "1.1.0"]) {
+        const versionDir = path.join(baseDir, "runtime", "versions", version);
+        yield* fs.makeDirectory(versionDir, { recursive: true });
+        yield* fs.writeFileString(path.join(versionDir, entryName), version);
+      }
+      yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"));
+      yield* fs.writeFileString(
+        path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+        JSON.stringify({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.1.0",
+          update: {
+            id: "u1",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            status: "committed",
+          },
+        }),
+      );
+      yield* fs.writeFileString(failedLauncherPath(baseDir, path), "1.1.0\n");
+
+      const logs: Array<string> = [];
+      yield* Effect.promise(() =>
+        reconcileInstalledServiceUnit({
+          baseDir,
+          version: "1.1.0",
+          lockStateFirst: true,
+          runtimeExists: async () => true,
+          log: (line) => {
+            logs.push(line);
+          },
+        }),
+      );
+      expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.0.0");
+      expect(logs.some((line) => line.includes("previously failed"))).toBe(true);
+    }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "retains launchd .unit-reload-pending until the manager starts from runtime/current",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-launchd-" });
+        for (const version of ["1.0.0", "1.1.0"]) {
+          const versionDir = path.join(baseDir, "runtime", "versions", version);
+          yield* fs.makeDirectory(versionDir, { recursive: true });
+          yield* fs.writeFileString(path.join(versionDir, "t3"), version);
+        }
+        yield* fs.writeFileString(
+          path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.1.0",
+            update: {
+              id: "u1",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              status: "committed",
+            },
+          }),
+        );
+        const plistPath = path.join(baseDir, "com.t3tools.t3code.service.plist");
+        const legacyProgram = path.join(baseDir, "runtime", "versions", "1.0.0", "t3");
+        const stableProgram = serviceCurrentEntryPath(baseDir, "darwin", path);
+        yield* fs.writeFileString(
+          plistPath,
+          [
+            "<plist><dict>",
+            `<key>ProgramArguments</key><array><string>${legacyProgram}</string><string>__service-launcher</string></array>`,
+            `<key>EnvironmentVariables</key><dict><key>T3CODE_HOME</key><string>${baseDir}</string></dict>`,
+            "</dict></plist>",
+          ].join("\n"),
+        );
+
+        yield* Effect.promise(() =>
+          reconcileInstalledServiceUnit({
+            baseDir,
+            version: "1.1.0",
+            unit: { path: plistPath, reload: async () => false },
+            lockStateFirst: true,
+            targetPlatform: "darwin",
+            runtimeExists: async () => true,
+            log: () => undefined,
+          }),
+        );
+        expect(yield* Effect.promise(() => readUnitReloadPending(baseDir))).toEqual({
+          pending: true,
+          programs: [legacyProgram],
+          suspendPrune: false,
+        });
+
+        // A start still launched from the legacy version keeps .unit-reload-pending intact.
+        yield* Effect.promise(() =>
+          reconcileInstalledServiceUnit({
+            baseDir,
+            version: "1.1.0",
+            unit: { path: plistPath, reload: async () => false },
+            startedProgram: legacyProgram,
+            lockStateFirst: true,
+            targetPlatform: "darwin",
+            runtimeExists: async () => true,
+            log: () => undefined,
+          }),
+        );
+        expect((yield* Effect.promise(() => readUnitReloadPending(baseDir))).pending).toBe(true);
+
+        // Once launchd actually starts the outer launcher from runtime/current/t3, adoption clears the marker.
+        yield* Effect.promise(() =>
+          reconcileInstalledServiceUnit({
+            baseDir,
+            version: "1.1.0",
+            unit: { path: plistPath, reload: async () => false },
+            startedProgram: stableProgram,
+            lockStateFirst: true,
+            targetPlatform: "darwin",
+            runtimeExists: async () => true,
+            log: () => undefined,
+          }),
+        );
+        expect((yield* Effect.promise(() => readUnitReloadPending(baseDir))).pending).toBe(false);
+      }),
+  );
 });

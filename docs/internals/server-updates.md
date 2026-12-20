@@ -7,18 +7,21 @@ See [07 · server-updates](07_server-updates.md) for the shared architecture and
 Service units name the version-independent stable launcher under `<T3 home>/runtime/current/t3`
 (`t3.exe` on Windows): an atomic relative symlink (`versions/<version>`) on POSIX, or a real
 directory holding an atomically replaced hardlink (copy fallback) to `versions/<version>/t3.exe` on
-Windows so the launcher path is never removed during replacement. On startup, after an update
-commits or rolls back, and when a newly committed server activates (reaching existing Windows
-installations whose older launcher cannot delegate), reconciliation ensures `runtime/current` is
-current, migrates validated legacy units whose executable names this home's
-`runtime/versions/<version>/t3[.exe]` to `runtime/current/t3[.exe]` (preserving any strictly newer
-existing runtime through `runtime/current`), and warns without overwriting custom, wrapped, or
-foreign unit paths. Before rewriting a unit file, callers durably record the previously loaded
-executable in `.unit-reload-pending` (cleared only after manager reload/activation succeeds), which
-keeps the service marked `restart-pending` and prevents pruning from removing a version the manager
-still holds. Runtime pruning validates `service-state.json`, `runtime/current`,
-`.unit-reload-pending`, and the unit file under the cross-process selection leases before renaming
-unused versions.
+Windows so the launcher path is never removed during replacement. When Windows keeps the running
+`t3.exe` locked, callers record `.current-update-pending`, report `restart-pending`, and complete
+the refresh during the next unlocked restart or handoff. On startup, after an update commits or
+rolls back, and when a newly committed server activates (reaching existing Windows installations
+whose older launcher cannot delegate), reconciliation ensures `runtime/current` is current while
+honoring `.failed-launcher` fallbacks, migrates validated legacy units whose complete manager
+invocation names this home's `runtime/versions/<version>/t3[.exe]` to `runtime/current/t3[.exe]`
+(preserving any strictly newer existing runtime through `runtime/current`), and warns without
+overwriting custom, wrapped, or foreign unit paths. Before rewriting a unit file, callers durably
+record the previously loaded invocation in `.unit-reload-pending` and clear it only after a real
+manager reload, activation, or verified start from `runtime/current` (keeping launchd's previous
+launcher protected until bootout/bootstrap or restart). Runtime pruning validates
+`service-state.json`, `runtime/current`, `.unit-reload-pending`, and every invocation token of the
+unit file under the cross-process selection leases before renaming unused versions, and suspends
+pruning fail-closed for opaque custom wrappers serving the same home.
 
 Within one protocol, launcher fixes arrive with updates: at start and after a
 commit, the launcher the service manager started probes the active release's

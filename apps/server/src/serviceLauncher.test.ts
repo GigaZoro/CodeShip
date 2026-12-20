@@ -11,7 +11,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import type * as Scope from "effect/Scope";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -32,7 +32,9 @@ import {
 } from "./cloud/bootService.ts";
 import { prunePinnedRuntimes } from "./cloud/pinnedRuntime.ts";
 import {
+  readCurrentUpdatePending,
   readServiceCurrentVersion,
+  readUnitReloadPending,
   reconcileInstalledServiceUnit,
   serviceCurrentEntryPath,
   unitReloadPendingPath,
@@ -585,6 +587,11 @@ setInterval(() => {}, 1_000);
         renderBootServicePlist(stableUnitPlan(root), { homeDir: home, environmentPath: "" }),
       );
       assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(root)), "1.1.0");
+      assert.deepEqual(yield* Effect.promise(() => readUnitReloadPending(root)), {
+        pending: true,
+        programs: [path.join(root, "runtime", "versions", "1.0.0", "t3")],
+        suspendPrune: false,
+      });
     }),
   );
 
@@ -1334,26 +1341,81 @@ process.exit(0);
       }),
   );
 
-  fakeRuntimeEach([
-    { name: "systemd", platform: "linux" as const },
-    { name: "launchd", platform: "darwin" as const },
-  ])(
-    "installs $name at version A via BootService, updates in-app to B with launcher handoff, prunes A, and restarts cleanly from the unit program",
-    ({ platform }) =>
+  fakeRuntimeIt(
+    "rejects a remote update if a concurrent prune removes the target runtime before selection",
+    () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-e2e-stable-" });
-        const home = path.join(tempRoot, "home");
-        const baseDir = path.join(home, ".t3");
-        const statePath = path.join(baseDir, "runtime", "service-state.json");
-        const databasePath = path.join(baseDir, "userdata", "state.sqlite");
-        const delegateRanPath = path.join(tempRoot, "delegate-ran");
-        const startedAfterPrunePath = path.join(tempRoot, "started-after-prune");
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-remote-select-race-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const rejectedReasonPath = path.join(root, "rejected-reason");
         yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
-        yield* fs.writeFileString(databasePath, "before trial");
+        yield* fs.writeFileString(databasePath, "db-content");
 
-        const childSource = (version: string) => `
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.0.0"),
+          `
+import { writeFileSync } from "node:fs";
+process.on("message", (message) => {
+  if (message.type === "update-rejected") {
+    writeFileSync(${JSON.stringify(rejectedReasonPath)}, message.reason);
+    process.exit(0);
+  }
+});
+process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
+setInterval(() => {}, 1_000);
+`,
+        );
+        const targetDir = path.join(root, "runtime", "versions", "1.1.0");
+        yield* writeFakeRuntime(fs, path, targetDir, "process.exit(0);\n");
+
+        const initialState = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+        } as const;
+        yield* Effect.promise(() => writeServiceState(statePath, initialState));
+
+        const launcher = new Launcher(root, initialState, {
+          launcherVersion: undefined,
+          backupSpaceProbe: {
+            readFreeBytes: async () => {
+              // Simulate a concurrent prune removing an aged staged target while backup capacity is checked.
+              await NodeFSP.rm(targetDir, { recursive: true, force: true });
+              return 1024 * 1024 * 1024;
+            },
+          },
+        });
+        yield* Effect.promise(() =>
+          expect(launcher.run()).rejects.toThrow("Active child exited unexpectedly (0)."),
+        );
+
+        assert.equal(
+          yield* fs.readFileString(rejectedReasonPath),
+          "The requested target runtime is missing or incomplete.",
+        );
+        assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), initialState);
+      }),
+  );
+
+  const runPosixStableAcceptance = (platform: "linux" | "darwin") =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-e2e-stable-" });
+      const home = path.join(tempRoot, "home");
+      const baseDir = path.join(home, ".t3");
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      const databasePath = path.join(baseDir, "userdata", "state.sqlite");
+      const delegateRanPath = path.join(tempRoot, "delegate-ran");
+      const startedAfterPrunePath = path.join(tempRoot, "started-after-prune");
+      yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+      yield* fs.writeFileString(databasePath, "before trial");
+
+      const childSource = (version: string) => `
 import { writeFileSync } from "node:fs";
 if (process.argv[2] === "__service-launcher") {
   if (process.env.T3_SERVICE_LAUNCHER_PROBE === "1") {
@@ -1379,123 +1441,134 @@ if (context.update?.status === "pending") {
   process.exit(0);
 }
 `;
-        for (const version of ["1.0.0", "1.1.0"]) {
-          const versionDir = path.join(baseDir, "runtime", "versions", version);
-          yield* writeFakeRuntime(fs, path, versionDir, childSource(version));
-          yield* fs.utimes(path.join(versionDir, ".install-complete"), 0, 0);
-        }
+      for (const version of ["1.0.0", "1.1.0"]) {
+        const versionDir = path.join(baseDir, "runtime", "versions", version);
+        yield* writeFakeRuntime(fs, path, versionDir, childSource(version));
+        yield* fs.utimes(path.join(versionDir, ".install-complete"), 0, 0);
+      }
 
-        // Install at version A (1.0.0) using the real BootService installer.
-        const managerRunner = ProcessRunner.ProcessRunner.of({
-          run: (input) =>
-            Effect.succeed({
-              stdout: input.args.includes("--version")
-                ? "t3 v1.0.0\n"
-                : input.command === "loginctl"
-                  ? "yes\n"
-                  : input.command === "systemctl" && input.args.includes("is-enabled")
-                    ? "enabled\n"
-                    : input.command === "systemctl" && input.args.includes("is-active")
-                      ? "active\n"
-                      : input.command === "lsof"
-                        ? "p1\nftxt\nn/bin/sh\n"
-                        : "",
-              stderr: "",
-              code: ChildProcessSpawner.ExitCode(input.command === "busctl" ? 1 : 0),
-              timedOut: false,
-              stdoutTruncated: false,
-              stderrTruncated: false,
-              stdoutInvalidUtf8: false,
-              stderrInvalidUtf8: false,
-            }),
-        });
-        const bootService = yield* BootService.make({
-          baseDir,
-          logsDir: path.join(baseDir, "userdata", "logs"),
-          cliVersion: "1.0.0",
-          host: { execPath: "/usr/bin/t3" },
-        }).pipe(
-          Effect.provideService(ProcessRunner.ProcessRunner, managerRunner),
-          Effect.provide(
-            Layer.mergeAll(
-              Layer.succeed(HostProcess.Platform, platform),
-              Layer.succeed(HostProcess.UserId, 501),
-              Layer.succeed(HostProcess.ExecutablePath, "/usr/bin/t3"),
-              Layer.succeed(
-                HttpClient.HttpClient,
-                HttpClient.make(() => Effect.die("no release download expected")),
-              ),
-              ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: home } })),
+      // Install at version A (1.0.0) using the real BootService installer.
+      const managerRunner = ProcessRunner.ProcessRunner.of({
+        run: (input) =>
+          Effect.succeed({
+            stdout: input.args.includes("--version")
+              ? "t3 v1.0.0\n"
+              : input.command === "loginctl"
+                ? "yes\n"
+                : input.command === "systemctl" && input.args.includes("is-enabled")
+                  ? "enabled\n"
+                  : input.command === "systemctl" && input.args.includes("is-active")
+                    ? "active\n"
+                    : input.command === "lsof"
+                      ? "p1\nftxt\nn/bin/sh\n"
+                      : "",
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(input.command === "busctl" ? 1 : 0),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          }),
+      });
+      const bootService = yield* BootService.make({
+        baseDir,
+        logsDir: path.join(baseDir, "userdata", "logs"),
+        cliVersion: "1.0.0",
+        host: { execPath: "/usr/bin/t3" },
+      }).pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, managerRunner),
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(HostProcess.Platform, platform),
+            Layer.succeed(HostProcess.UserId, 501),
+            Layer.succeed(HostProcess.ExecutablePath, "/usr/bin/t3"),
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make(() => Effect.die("no release download expected")),
             ),
+            ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: home } })),
           ),
-        );
-        const plan = yield* bootService.install();
-        const initialUnit = yield* fs.readFileString(plan.unitPath);
-        const expectedProgram = serviceCurrentEntryPath(baseDir, platform, path);
-        assert.equal(bootServiceProgramOf(initialUnit), expectedProgram);
-        assert.notInclude(initialUnit, "runtime/versions/");
-        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(baseDir)), "1.0.0");
-        assert.equal(runningLauncherVersion(baseDir, expectedProgram), "1.0.0");
+        ),
+      );
+      const plan = yield* bootService.install();
+      const initialUnit = yield* fs.readFileString(plan.unitPath);
+      const expectedProgram = serviceCurrentEntryPath(baseDir, platform, path);
+      assert.equal(bootServiceProgramOf(initialUnit), expectedProgram);
+      assert.notInclude(initialUnit, "runtime/versions/");
+      assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(baseDir)), "1.0.0");
+      assert.equal(runningLauncherVersion(baseDir, expectedProgram), "1.0.0");
 
-        // In-app update A (1.0.0) -> B (1.1.0) with installed launcherVersion exercising probe + handoff.
-        const unit = {
-          path: plan.unitPath,
-          reloads: 0,
-          reload: async () => {
-            unit.reloads += 1;
-          },
-        };
-        const launcher = new Launcher(
-          baseDir,
-          yield* Effect.promise(() => readServiceState(statePath)),
-          {
-            serviceUnit: unit,
-            launcherVersion: "1.0.0",
-          },
-        );
-        const outcome = yield* Effect.promise(() => launcher.run());
-        assert.equal(outcome, "stopped");
-        assert.equal(yield* fs.readFileString(delegateRanPath), "1.1.0");
+      // In-app update A (1.0.0) -> B (1.1.0) with installed launcherVersion exercising probe + handoff.
+      const unit = {
+        path: plan.unitPath,
+        reloads: 0,
+        reload: async () => {
+          unit.reloads += 1;
+          return platform !== "darwin";
+        },
+      };
+      const launcher = new Launcher(
+        baseDir,
+        yield* Effect.promise(() => readServiceState(statePath)),
+        {
+          serviceUnit: unit,
+          launcherVersion: "1.0.0",
+        },
+      );
+      const outcome = yield* Effect.promise(() => launcher.run());
+      assert.equal(outcome, "stopped");
+      assert.equal(yield* fs.readFileString(delegateRanPath), "1.1.0");
 
-        const unitAfterUpdate = yield* fs.readFileString(plan.unitPath);
-        assert.equal(unitAfterUpdate, initialUnit);
-        assert.notInclude(unitAfterUpdate, "runtime/versions/");
-        assert.equal(unit.reloads, 0);
-        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(baseDir)), "1.1.0");
-        assert.equal(runningLauncherVersion(baseDir, expectedProgram), "1.1.0");
+      const unitAfterUpdate = yield* fs.readFileString(plan.unitPath);
+      assert.equal(unitAfterUpdate, initialUnit);
+      assert.notInclude(unitAfterUpdate, "runtime/versions/");
+      assert.equal(unit.reloads, 0);
+      assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(baseDir)), "1.1.0");
+      assert.equal(runningLauncherVersion(baseDir, expectedProgram), "1.1.0");
 
-        // Prune A (1.0.0) on this platform with the installed unit path and program reference.
-        yield* TestClock.setTime(24 * 60 * 60 * 1_000);
-        const program = bootServiceProgramOf(unitAfterUpdate);
-        assert.equal(program, expectedProgram);
-        const removed = yield* prunePinnedRuntimes({
-          baseDir,
-          keep: ["1.1.0"],
-          unitPath: plan.unitPath,
-          references: program === undefined ? [] : [program],
-        }).pipe(
-          Effect.provideService(HostProcess.Platform, platform),
-          Effect.provideService(HostProcess.Environment, {}),
-          Effect.provideService(ProcessRunner.ProcessRunner, managerRunner),
-        );
-        assert.deepEqual(removed, ["1.0.0"]);
-        assert.isFalse(yield* fs.exists(path.join(baseDir, "runtime", "versions", "1.0.0")));
+      // Prune A (1.0.0) on this platform with the installed unit path and program reference.
+      yield* TestClock.setTime(24 * 60 * 60 * 1_000);
+      const program = bootServiceProgramOf(unitAfterUpdate);
+      assert.equal(program, expectedProgram);
+      const removed = yield* prunePinnedRuntimes({
+        baseDir,
+        keep: ["1.1.0"],
+        unitPath: plan.unitPath,
+        references: program === undefined ? [] : [program],
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, platform),
+        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provideService(ProcessRunner.ProcessRunner, managerRunner),
+      );
+      assert.deepEqual(removed, ["1.0.0"]);
+      assert.isFalse(yield* fs.exists(path.join(baseDir, "runtime", "versions", "1.0.0")));
 
-        // Starting the service directly through the unit's registered executable still runs B.
-        yield* Effect.promise(
-          () =>
-            new Promise<void>((resolve, reject) => {
-              NodeChildProcess.execFile(program!, ["__service-launcher"], (error) =>
-                error === null ? resolve() : reject(error),
-              );
-            }),
-        );
-        assert.equal(yield* fs.readFileString(startedAfterPrunePath), "1.1.0");
-      }),
+      // Starting the service directly through the unit's registered executable still runs B.
+      yield* Effect.promise(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            NodeChildProcess.execFile(program!, ["__service-launcher"], (error) =>
+              error === null ? resolve() : reject(error),
+            );
+          }),
+      );
+      assert.equal(yield* fs.readFileString(startedAfterPrunePath), "1.1.0");
+    });
+
+  // Linux pruning inspects real `/proc`, so gate the systemd row to Linux hosts.
+  it.effect.runIf(isLinuxHost)(
+    "installs systemd at version A via BootService, updates in-app to B with launcher handoff, prunes A, and restarts cleanly from the unit program",
+    () => runPosixStableAcceptance("linux"),
+  );
+
+  fakeRuntimeIt(
+    "installs launchd at version A via BootService, updates in-app to B with launcher handoff, prunes A, and restarts cleanly from the unit program",
+    () => runPosixStableAcceptance("darwin"),
   );
 
   it.effect.runIf(isWindowsHost)(
-    "installs Windows Task Scheduler at version A, updates to B, prunes A, and executes the registered stable launcher",
+    "installs Windows Task Scheduler at version A, defers locked update to B until restart, prunes A, and executes the registered B launcher",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1513,8 +1586,26 @@ if (context.update?.status === "pending") {
           yield* fs.writeFileString(sentinel, `${version}\n`);
           yield* fs.utimes(sentinel, 0, 0);
         }
+        const ino100 = NodeFS.statSync(
+          path.join(baseDir, "runtime", "versions", "1.0.0", "t3.exe"),
+        ).ino;
+        const ino110 = NodeFS.statSync(
+          path.join(baseDir, "runtime", "versions", "1.1.0", "t3.exe"),
+        ).ino;
+        assert.notEqual(ino100, ino110);
 
         let registeredXml = "";
+        let holdingProcess: NodeChildProcess.ChildProcess | undefined;
+        const stopHolder = async () => {
+          const holder = holdingProcess;
+          holdingProcess = undefined;
+          if (holder === undefined || holder.exitCode !== null) return;
+          const exited = new Promise<void>((resolve) => holder.once("exit", () => resolve()));
+          holder.kill();
+          await exited;
+        };
+        yield* Effect.addFinalizer(() => Effect.promise(stopHolder));
+
         const managerRunner = ProcessRunner.ProcessRunner.of({
           run: (input) =>
             Effect.gen(function* () {
@@ -1523,6 +1614,9 @@ if (context.update?.status === "pending") {
                 if (xmlFile !== undefined) {
                   registeredXml = decodeServiceUnit(yield* fs.readFile(xmlFile));
                 }
+              }
+              if (input.args[0] === "/End") {
+                yield* Effect.promise(stopHolder);
               }
               return {
                 stdout: input.args.includes("--version")
@@ -1545,44 +1639,60 @@ if (context.update?.status === "pending") {
             }).pipe(Effect.orDie),
         });
 
-        const bootService = yield* BootService.make({
-          baseDir,
-          logsDir: path.join(baseDir, "userdata", "logs"),
-          cliVersion: "1.0.0",
-          host: { execPath: process.execPath },
-        }).pipe(
-          Effect.provideService(ProcessRunner.ProcessRunner, managerRunner),
-          Effect.provide(
-            Layer.mergeAll(
-              Layer.succeed(HostProcess.Platform, "win32"),
-              Layer.succeed(HostProcess.ExecutablePath, process.execPath),
-              Layer.succeed(
-                HttpClient.HttpClient,
-                HttpClient.make(() => Effect.die("no release download expected")),
-              ),
-              ConfigProvider.layer(
-                ConfigProvider.fromEnv({
-                  env: {
-                    HOME: home,
-                    USERPROFILE: home,
-                    LOCALAPPDATA: localAppData,
-                    USERDOMAIN: "PC",
-                    USERNAME: "theo",
-                    windir: "C:\\Windows",
-                  },
-                }),
+        const makeWinBootService = (cliVersion: string) =>
+          BootService.make({
+            baseDir,
+            logsDir: path.join(baseDir, "userdata", "logs"),
+            cliVersion,
+            host: { execPath: process.execPath },
+          }).pipe(
+            Effect.provideService(ProcessRunner.ProcessRunner, managerRunner),
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.succeed(HostProcess.Platform, "win32"),
+                Layer.succeed(HostProcess.ExecutablePath, process.execPath),
+                Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make(() => Effect.die("no release download expected")),
+                ),
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({
+                    env: {
+                      HOME: home,
+                      USERPROFILE: home,
+                      LOCALAPPDATA: localAppData,
+                      USERDOMAIN: "PC",
+                      USERNAME: "theo",
+                      windir: "C:\\Windows",
+                    },
+                  }),
+                ),
               ),
             ),
-          ),
-        );
+          );
 
-        const plan = yield* bootService.install();
+        const bootService100 = yield* makeWinBootService("1.0.0");
+        const plan = yield* bootService100.install();
         const expectedProgram = serviceCurrentEntryPath(baseDir, "win32", path);
         assert.equal(bootServiceProgramOf(registeredXml), expectedProgram);
         assert.notInclude(registeredXml, "versions");
         assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(baseDir)), "1.0.0");
+        assert.equal(NodeFS.statSync(expectedProgram).ino, ino100);
 
-        // Commit 1.1.0 and reconcile the stable launcher executable.
+        // Hold a real Windows OS image lock on runtime/current/t3.exe while committing 1.1.0.
+        holdingProcess = NodeChildProcess.spawn(
+          expectedProgram,
+          ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 1000);"],
+          { stdio: ["ignore", "pipe", "ignore"] },
+        );
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              holdingProcess!.once("error", reject);
+              holdingProcess!.stdout!.once("data", () => resolve());
+            }),
+        );
+
         yield* Effect.promise(() =>
           writeServiceState(statePath, {
             protocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -1595,22 +1705,47 @@ if (context.update?.status === "pending") {
             },
           }),
         );
+        const reconcileLogs: Array<string> = [];
         yield* Effect.promise(() =>
           reconcileInstalledServiceUnit({
             baseDir,
             version: "1.1.0",
-            unit: { path: plan.unitPath, reload: async () => undefined },
+            unit: { path: plan.unitPath, reload: async () => true },
             lockStateFirst: true,
+            allowLocked: true,
             targetPlatform: "win32",
             runtimeExists: async (_dir, v) =>
               NodeFS.existsSync(path.join(baseDir, "runtime", "versions", v, "t3.exe")),
-            log: () => undefined,
+            log: (line) => {
+              reconcileLogs.push(line);
+            },
           }),
         );
+
+        // Under real Windows image lock, current stays on 1.0.0 and persists .current-update-pending.
+        assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(baseDir)), "1.0.0");
+        assert.equal(NodeFS.statSync(expectedProgram).ino, ino100);
+        assert.deepEqual(yield* Effect.promise(() => readCurrentUpdatePending(baseDir)), {
+          pending: true,
+          version: "1.1.0",
+        });
+        assert.isTrue(reconcileLogs.some((line) => line.includes("deferred update")));
+
+        const bootService110 = yield* makeWinBootService("1.1.0");
+        const pendingStatus = yield* bootService110.status;
+        assert.isFalse(pendingStatus.current);
+        assert.include(pendingStatus.problems ?? [], "restart-pending");
+
+        // Restart ends the locked launcher, atomically replaces runtime/current/t3.exe with 1.1.0, and clears pending state.
+        assert.equal(yield* bootService110.restart, "restarted");
         assert.equal(yield* Effect.promise(() => readServiceCurrentVersion(baseDir)), "1.1.0");
+        assert.equal(NodeFS.statSync(expectedProgram).ino, ino110);
+        assert.deepEqual(yield* Effect.promise(() => readCurrentUpdatePending(baseDir)), {
+          pending: false,
+        });
         assert.equal(runningLauncherVersion(baseDir, expectedProgram), "1.1.0");
 
-        // Prune 1.0.0 and execute the registered Task Scheduler program directly.
+        // Prune 1.0.0 and verify the registered Task Scheduler program still matches 1.1.0 and executes.
         yield* TestClock.setTime(24 * 60 * 60 * 1_000);
         const program = bootServiceProgramOf(registeredXml);
         assert.equal(program, expectedProgram);
@@ -1626,6 +1761,7 @@ if (context.update?.status === "pending") {
         );
         assert.deepEqual(removed, ["1.0.0"]);
         assert.isFalse(yield* fs.exists(path.join(baseDir, "runtime", "versions", "1.0.0")));
+        assert.equal(NodeFS.statSync(program!).ino, ino110);
 
         const stdout = yield* Effect.promise(
           () =>

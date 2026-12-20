@@ -28,7 +28,9 @@ import * as BootService from "./bootService.ts";
 import { DELEGATE_EXTRA_GRACE_MS, SERVER_DRAIN_GRACE_MS } from "../serviceLauncher.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import {
+  failedLauncherPath,
   pointServiceCurrentRuntime,
+  readCurrentUpdatePending,
   readServiceCurrentVersion,
   recordUnitReloadPending,
   serviceCurrentDir,
@@ -41,6 +43,7 @@ import {
   disabledServiceTask,
   parseServiceState,
   serviceTaskIsDisabled,
+  SERVICE_CURRENT_UPDATE_PENDING_FILE,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
@@ -1887,6 +1890,79 @@ it.layer(NodeServices.layer)("Task Scheduler boot service", (it) => {
       expect(markersAtPreparation.at(-1)).toBe(false);
       expect(markersAtStop).toEqual([true, true]);
     }),
+  );
+
+  it.effect(
+    "surfaces .current-update-pending in status, completes deferred publication on restart and Windows handoff, and respects .failed-launcher",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, statePath, control, makeService } =
+          yield* makeHarness("win32");
+        const path = yield* Path.Path;
+        yield* service.install();
+        const holdLauncherLock = () => {
+          const lock = new NodeSqlite.DatabaseSync(serviceLauncherLockPath(baseDir));
+          lock.exec("BEGIN EXCLUSIVE");
+          control.launcher = lock;
+          return lock;
+        };
+        holdLauncherLock();
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            try {
+              control.launcher?.close();
+            } catch {}
+          }),
+        );
+        const updated = yield* makeService(undefined, "1.2.4");
+        // Stage 1.2.4 runtime, commit service-state.json to 1.2.4, and simulate a deferred Windows lock.
+        const version124 = path.join(baseDir, "runtime", "versions", "1.2.4");
+        yield* fs.makeDirectory(version124, { recursive: true });
+        yield* fs.writeFileString(path.join(version124, "t3.exe"), "exe-1.2.4");
+        yield* fs.writeFileString(path.join(version124, ".install-complete"), "1.2.4\n");
+        yield* fs.writeFileString(
+          statePath,
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.4",
+            update: {
+              id: "win-lock-defer",
+              fromVersion: "1.2.3",
+              targetVersion: "1.2.4",
+              status: "committed",
+            },
+          }),
+        );
+        const pendingMarker = path.join(baseDir, "runtime", SERVICE_CURRENT_UPDATE_PENDING_FILE);
+        yield* fs.writeFileString(pendingMarker, "1.2.4\n");
+
+        expect(yield* updated.status).toMatchObject({
+          current: false,
+          problems: ["restart-pending"],
+        });
+
+        // Windows in-service handoff completes deferred publication between /End and /Run when unlocked.
+        const inside = yield* makeService(undefined, "1.2.4", undefined, true);
+        expect(yield* inside.restart).toBe("queued");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.4");
+        expect(yield* Effect.promise(() => readCurrentUpdatePending(baseDir))).toEqual({
+          pending: false,
+        });
+        holdLauncherLock();
+        expect(yield* updated.status).toMatchObject({ current: true, problems: [] });
+
+        // Normal restart must NOT republish a version recorded in .failed-launcher.
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, "1.2.3", { targetPlatform: "win32" }),
+        );
+        yield* fs.writeFileString(failedLauncherPath(baseDir, path), "1.2.4\n");
+        yield* fs.writeFileString(pendingMarker, "1.2.4\n");
+        expect(yield* updated.restart).toBe("restarted");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+        expect(yield* Effect.promise(() => readCurrentUpdatePending(baseDir))).toEqual({
+          pending: false,
+        });
+      }),
   );
 });
 

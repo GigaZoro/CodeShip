@@ -1618,6 +1618,142 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
     }),
   );
 
+  it.effect(
+    "protects runtimes passed as arguments to preserved wrapper units and suspends pruning for opaque wrappers",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { baseDir, versionsDir } = yield* setup(["0.9.0", "1.0.0", "1.1.0"]);
+        const versionA = path.join(versionsDir, "1.0.0", "t3");
+
+        // Systemd `/usr/bin/env <version>/t3 __service-launcher` protects 1.0.0 while pruning 0.9.0.
+        const systemdUnit = path.join(baseDir, "t3code.service");
+        yield* fs.writeFileString(
+          systemdUnit,
+          `[Service]\nEnvironment=T3CODE_HOME=${baseDir}\nExecStart=/usr/bin/env ${versionA} __service-launcher\n`,
+        );
+        const removedSystemd = yield* prunePinnedRuntimes({
+          baseDir,
+          keep: ["1.1.0"],
+          unitPath: systemdUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: baseDir }),
+        );
+        assert.deepEqual(removedSystemd, ["0.9.0"]);
+        assert.isTrue(yield* fs.exists(path.join(versionsDir, "1.0.0")));
+
+        // Launchd `<key>Program</key>` wrapper protects 1.0.0 while pruning an older version.
+        const { baseDir: darwinBase, versionsDir: darwinVersions } = yield* setup([
+          "0.9.0",
+          "1.0.0",
+          "1.1.0",
+        ]);
+        const plistUnit = path.join(darwinBase, "com.t3tools.t3code.service.plist");
+        yield* fs.writeFileString(
+          plistUnit,
+          [
+            "<plist><dict>",
+            "<key>Program</key><string>/usr/bin/env</string>",
+            `<key>ProgramArguments</key><array><string>/usr/bin/env</string><string>${path.join(darwinVersions, "1.0.0", "t3")}</string><string>__service-launcher</string></array>`,
+            `<key>EnvironmentVariables</key><dict><key>T3CODE_HOME</key><string>${darwinBase}</string></dict>`,
+            "</dict></plist>",
+          ].join("\n"),
+        );
+        const removedLaunchd = yield* prunePinnedRuntimes({
+          baseDir: darwinBase,
+          keep: ["1.1.0"],
+          unitPath: plistUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: darwinBase }),
+        );
+        assert.deepEqual(removedLaunchd, ["0.9.0"]);
+        assert.isTrue(yield* fs.exists(path.join(darwinVersions, "1.0.0")));
+
+        // Windows Task Scheduler custom `<Command>` wrapper protects 1.0.0 while pruning 0.9.0.
+        const { baseDir: winBase, versionsDir: winVersions } = yield* setup([
+          "0.9.0",
+          "1.0.0",
+          "1.1.0",
+        ]);
+        const taskUnit = path.join(winBase, "t3code-task.xml");
+        yield* fs.writeFileString(
+          taskUnit,
+          `<Task><Actions><Exec><Command>C:\\custom\\wrapper.exe</Command><Arguments>--headless "${path.join(winVersions, "1.0.0", "t3.exe")}" "__service-launcher" "--base-dir" "${winBase}"</Arguments></Exec></Actions></Task>`,
+        );
+        const removedWin = yield* prunePinnedRuntimes({
+          baseDir: winBase,
+          keep: ["1.1.0"],
+          unitPath: taskUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("C:\\Windows\\explorer.exe\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: winBase }),
+        );
+        assert.deepEqual(removedWin, ["0.9.0"]);
+        assert.isTrue(yield* fs.exists(path.join(winVersions, "1.0.0")));
+
+        // Opaque custom wrapper serving this home suspends pruning fail-closed.
+        const { baseDir: opaqueBase, versionsDir: opaqueVersions } = yield* setup([
+          "0.9.0",
+          "1.0.0",
+          "1.1.0",
+        ]);
+        const opaqueUnit = path.join(opaqueBase, "t3code.service");
+        yield* fs.writeFileString(
+          opaqueUnit,
+          `[Service]\nEnvironment=T3CODE_HOME=${opaqueBase}\nExecStart=/opt/opaque-wrapper __service-launcher\n`,
+        );
+        const removedOpaque = yield* prunePinnedRuntimes({
+          baseDir: opaqueBase,
+          keep: ["1.1.0"],
+          unitPath: opaqueUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: opaqueBase }),
+        );
+        assert.deepEqual(removedOpaque, []);
+        assert.isTrue(yield* fs.exists(path.join(opaqueVersions, "0.9.0")));
+        assert.isTrue(yield* fs.exists(path.join(opaqueVersions, "1.0.0")));
+
+        // An opaque wrapper serving a DIFFERENT T3 home does not suspend pruning for this home.
+        yield* fs.writeFileString(
+          opaqueUnit,
+          `[Service]\nEnvironment=T3CODE_HOME=${path.join(opaqueBase, "other-home")}\nExecStart=/opt/opaque-wrapper __service-launcher\n`,
+        );
+        const removedForeign = yield* prunePinnedRuntimes({
+          baseDir: opaqueBase,
+          keep: ["1.1.0"],
+          unitPath: opaqueUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: opaqueBase }),
+        );
+        assert.deepEqual(removedForeign, ["0.9.0", "1.0.0"]);
+      }),
+  );
+
   it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
     "keeps a runtime a process runs through a symlink",
     () =>

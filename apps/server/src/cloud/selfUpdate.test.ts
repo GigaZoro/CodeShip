@@ -28,11 +28,17 @@ import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerActivation from "../serverActivation.ts";
-import { bootServiceProgramOf, renderBootServiceTask } from "./bootService.ts";
+import {
+  bootServiceProgramOf,
+  renderBootServicePlist,
+  renderBootServiceTask,
+} from "./bootService.ts";
 import { posixLauncherScript, readPosixLauncherTarget } from "./pinnedRuntime.ts";
 import {
+  failedLauncherPath,
   pointServiceCurrentRuntime,
   readServiceCurrentVersion,
+  readUnitReloadPending,
   serviceCurrentEntryPath,
   unitReloadPendingPath,
 } from "./serviceCurrentRuntime.ts";
@@ -1198,6 +1204,172 @@ it.layer(NodeServices.layer)("reconciling legacy service units after commit", (i
           committedVersion,
         );
         expect(yield* fs.exists(unitReloadPendingPath(baseDir, path))).toBe(false);
+      }),
+  );
+
+  it.effect("preserves a failed-launcher fallback when the committed server activates", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-failed-" });
+      const baseDir = path.join(tempDir, "home");
+      const userHome = path.join(tempDir, "user");
+      const committedVersion = packageJson.version;
+      const fallbackVersion = "0.0.1";
+      const entryName = isWindowsHost ? "t3.exe" : "t3";
+      for (const version of [fallbackVersion, committedVersion]) {
+        const versionDir = path.join(baseDir, "runtime", "versions", version);
+        yield* fs.makeDirectory(versionDir, { recursive: true });
+        yield* fs.writeFileString(path.join(versionDir, entryName), version);
+        yield* fs.writeFileString(path.join(versionDir, ".install-complete"), `${version}\n`);
+      }
+      yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, fallbackVersion));
+      yield* fs.writeFileString(
+        path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+        JSON.stringify({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: committedVersion,
+          update: {
+            id: "u-failed-launcher",
+            fromVersion: fallbackVersion,
+            targetVersion: committedVersion,
+            status: "committed",
+          },
+        }),
+      );
+      yield* fs.writeFileString(failedLauncherPath(baseDir, path), `${committedVersion}\n`);
+
+      const agentsDir = path.join(userHome, "Library", "LaunchAgents");
+      yield* fs.makeDirectory(agentsDir, { recursive: true });
+      const unitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
+      yield* fs.writeFileString(
+        unitPath,
+        renderBootServicePlist(
+          {
+            program: [serviceCurrentEntryPath(baseDir, "darwin", path), "__service-launcher"],
+            baseDir,
+            logPath: path.join(baseDir, "userdata", "logs", "boot-service.log"),
+            unitPath,
+          },
+          { homeDir: userHome, environmentPath: "" },
+        ),
+      );
+
+      yield* ServerSelfUpdate.reconcileBootServiceUnitOnStart({
+        baseDir,
+        version: committedVersion,
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.HomeDirectory, userHome),
+        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: () => Effect.die("no subprocess expected"),
+          }),
+        ),
+      );
+
+      expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe(fallbackVersion);
+    }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "retains .unit-reload-pending on macOS launchd so pruning protects the manager-loaded launcher until restart",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-darwin-" });
+        const baseDir = path.join(tempDir, "home");
+        const userHome = path.join(tempDir, "user");
+        const committedVersion = packageJson.version;
+        const oldVersion = "0.0.1";
+        yield* TestClock.setTime(24 * 60 * 60 * 1_000);
+        for (const version of [oldVersion, committedVersion]) {
+          const versionDir = path.join(baseDir, "runtime", "versions", version);
+          yield* fs.makeDirectory(versionDir, { recursive: true });
+          yield* fs.writeFileString(path.join(versionDir, "t3"), version);
+          const sentinel = path.join(versionDir, ".install-complete");
+          yield* fs.writeFileString(sentinel, `${version}\n`);
+          yield* fs.utimes(sentinel, 0, 0);
+        }
+        yield* fs.writeFileString(
+          path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: committedVersion,
+            update: {
+              id: "u-darwin",
+              fromVersion: oldVersion,
+              targetVersion: committedVersion,
+              status: "committed",
+            },
+          }),
+        );
+        const agentsDir = path.join(userHome, "Library", "LaunchAgents");
+        yield* fs.makeDirectory(agentsDir, { recursive: true });
+        const unitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
+        const legacyProgram = path.join(baseDir, "runtime", "versions", oldVersion, "t3");
+        yield* fs.writeFileString(
+          unitPath,
+          renderBootServicePlist(
+            {
+              program: [legacyProgram, "__service-launcher"],
+              baseDir,
+              logPath: path.join(baseDir, "userdata", "logs", "boot-service.log"),
+              unitPath,
+            },
+            { homeDir: userHome, environmentPath: "" },
+          ),
+        );
+
+        const darwinRunner = ProcessRunner.ProcessRunner.of({
+          run: () =>
+            Effect.succeed({
+              stdout: "p1\nftxt\nn/sbin/launchd\n",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            }),
+        });
+
+        yield* ServerSelfUpdate.reconcileBootServiceUnitOnStart({
+          baseDir,
+          version: committedVersion,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.HomeDirectory, userHome),
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(ProcessRunner.ProcessRunner, darwinRunner),
+        );
+
+        expect(bootServiceProgramOf(yield* fs.readFileString(unitPath))).toBe(
+          serviceCurrentEntryPath(baseDir, "darwin", path),
+        );
+        expect(yield* Effect.promise(() => readUnitReloadPending(baseDir))).toEqual({
+          pending: true,
+          programs: [legacyProgram],
+          suspendPrune: false,
+        });
+
+        // Pruning immediately after migration must keep 0.0.1 while launchd still holds it loaded.
+        const removed = yield* ServerSelfUpdate.pruneRuntimesOnStart({
+          baseDir,
+          managed: true,
+        }).pipe(
+          Effect.provideService(HostProcess.ExecutablePath, "/usr/local/bin/node"),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(HostProcess.HomeDirectory, userHome),
+          Effect.provideService(ProcessRunner.ProcessRunner, darwinRunner),
+        );
+        expect(removed).toEqual([]);
+        expect(yield* fs.exists(path.join(baseDir, "runtime", "versions", oldVersion))).toBe(true);
       }),
   );
 });

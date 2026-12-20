@@ -13,6 +13,8 @@ import * as NodeUtil from "node:util";
 import packageJson from "../package.json" with { type: "json" };
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import {
+  failedLauncherPath,
+  readFailedLauncherVersion,
   reconcileInstalledServiceUnit,
   replaceFileDurably,
   serviceCurrentDir,
@@ -104,8 +106,6 @@ const LAUNCHER_PROBE_OK = "service-launcher-probe-ok";
  */
 const LAUNCHER_DELEGATE_ENV = "T3_SERVICE_LAUNCHER_DELEGATE";
 const HAND_BACK_EXIT_CODE = 75;
-/** Names a release whose launcher failed after taking over, for launchers to skip. */
-const FAILED_LAUNCHER_FILE = ".failed-launcher";
 const STATE_DIR_OWNER_POLL_MS = 30_000;
 
 type TerminalStatus = "committed" | "rolled-back" | "failed";
@@ -227,8 +227,8 @@ function appendOutput(source: NodeJS.ReadableStream, fd: number): void {
  */
 export interface ServiceUnit {
   readonly path: string;
-  /** systemd and Task Scheduler keep a loaded copy; launchd re-reads the plist at bootstrap. */
-  readonly reload: () => Promise<void>;
+  /** Returns `false` when the manager cannot live-reload the unit in-place (launchd). */
+  readonly reload: () => Promise<boolean | void>;
 }
 
 const SCHTASKS = () => windowsSystem32Path(process.env, "schtasks.exe");
@@ -299,14 +299,21 @@ async function serviceUnitFromEnvironment(
     if (!localAppData) return undefined;
     const path = NodePath.win32.join(localAppData, "t3code", unitName);
     const taskName = serviceTaskName(env.USERDOMAIN ?? "", env.USERNAME ?? "");
-    return { path, reload: () => registerServiceTask(path, taskName) };
+    return {
+      path,
+      reload: async () => {
+        await registerServiceTask(path, taskName);
+        return true;
+      },
+    };
   }
   const home = env.HOME?.trim();
   if (!home) return undefined;
   if (unitName.endsWith(".plist")) {
     return {
       path: NodePath.join(home, "Library", "LaunchAgents", unitName),
-      reload: () => Promise.resolve(),
+      // launchd keeps its loaded job in memory until bootout/bootstrap or restart.
+      reload: async () => false,
     };
   }
   const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
@@ -342,6 +349,7 @@ async function serviceUnitFromEnvironment(
           .once("error", () => resolve())
           .once("exit", () => resolve());
       });
+      return true;
     },
   };
 }
@@ -1100,13 +1108,8 @@ const stopMarkerPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_STOP_MARKER_FILE);
 const restartPendingPath = (baseDir: string) =>
   NodePath.join(baseDir, "runtime", SERVICE_RESTART_PENDING_FILE);
-const failedLauncherPath = (baseDir: string) =>
-  NodePath.join(baseDir, "runtime", FAILED_LAUNCHER_FILE);
 const readFailedLauncher = (baseDir: string) =>
-  NodeFSP.readFile(failedLauncherPath(baseDir), "utf8").then(
-    (version) => version.trim(),
-    () => undefined,
-  );
+  readFailedLauncherVersion(baseDir).catch(() => undefined);
 
 export class Launcher {
   readonly #baseDir: string;
@@ -1134,6 +1137,7 @@ export class Launcher {
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
   readonly #walPinWaitMs: number;
+  readonly #startedProgram: string | undefined;
 
   constructor(
     baseDir: string,
@@ -1143,6 +1147,7 @@ export class Launcher {
       readonly serviceUnit?: ServiceUnit;
       readonly environment?: Readonly<NodeJS.ProcessEnv>;
       readonly launcherVersion?: string | undefined;
+      readonly startedProgram?: string;
       readonly stateDirOwnerPollMs?: number;
       /** Launcher and server output, for managers that cannot redirect it. */
       readonly output?: number;
@@ -1164,6 +1169,7 @@ export class Launcher {
       options.environment ?? process.env;
     this.#handsBack = delegateMarker === "1";
     this.#serviceUnit = options.serviceUnit;
+    this.#startedProgram = options.startedProgram;
     this.#environment = environment;
     this.#output = options.output;
     this.#lockPath = options.lockPath;
@@ -1350,7 +1356,10 @@ export class Launcher {
     return true;
   }
 
-  async #selectState(next: ServiceState): Promise<void> {
+  async #selectState(
+    next: ServiceState,
+    options?: { readonly requireRuntime?: string },
+  ): Promise<void> {
     const release = await acquireServiceSelectionLock(this.#statePath);
     try {
       const selected = await readServiceState(this.#statePath);
@@ -1362,6 +1371,12 @@ export class Launcher {
         selected.update?.status !== this.#state.update?.status
       ) {
         throw new Error("Service selection changed. Restart the service before updating.");
+      }
+      if (
+        options?.requireRuntime !== undefined &&
+        !(await runtimeExists(this.#baseDir, options.requireRuntime))
+      ) {
+        throw new Error("The requested target runtime is missing or incomplete.");
       }
       await writeServiceState(this.#statePath, next);
       this.#state = next;
@@ -1636,7 +1651,7 @@ export class Launcher {
     };
     const next: ServiceState = { ...this.#state, update: pending };
     try {
-      await this.#selectState(next);
+      await this.#selectState(next, { requireRuntime: message.targetVersion });
     } catch (error) {
       await reject(error instanceof Error ? error.message : String(error));
       return;
@@ -1743,6 +1758,12 @@ export class Launcher {
         process.stderr.write(
           `[service-launcher] t3@${target} launcher failed its probe; t3@${own} keeps the service.\n`,
         );
+        await replaceFileDurably(failedLauncherPath(this.#baseDir), `${target}\n`).catch(
+          (cause: unknown) =>
+            process.stderr.write(
+              `[service-launcher] could not record the failed t3@${target} launcher: ${String(cause)}\n`,
+            ),
+        );
         await this.#reconcileServiceUnit(own, { allowCurrentDowngrade: true });
         return false;
       }
@@ -1770,7 +1791,7 @@ export class Launcher {
         process.stderr.write(
           `[service-launcher] t3@${target} launcher exited (${String(outcome)}); the service restarts.\n`,
         );
-        await NodeFSP.writeFile(failedLauncherPath(this.#baseDir), target, { mode: 0o600 }).catch(
+        await replaceFileDurably(failedLauncherPath(this.#baseDir), `${target}\n`).catch(
           (cause: unknown) =>
             process.stderr.write(
               `[service-launcher] could not record the failed t3@${target} launcher: ${String(cause)}\n`,
@@ -1821,6 +1842,9 @@ export class Launcher {
         baseDir: this.#baseDir,
         version,
         ...(unit === undefined ? {} : { unit }),
+        ...(!this.#handsBack && this.#startedProgram !== undefined
+          ? { startedProgram: this.#startedProgram }
+          : {}),
         expectedState: {
           activeVersion: this.#state.activeVersion,
           updateId: this.#state.update?.id,
@@ -2037,6 +2061,9 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     const launcher = new Launcher(baseDir, state, {
       environment,
       ...(serviceUnit === undefined ? {} : { serviceUnit }),
+      ...(!isDelegate && NodeSea.isSea() && process.argv[0] !== undefined
+        ? { startedProgram: process.argv[0] }
+        : {}),
       ...(output === undefined ? {} : { output }),
       ...(windows && !isDelegate ? { lockPath: serviceLauncherLockPath(baseDir) } : {}),
     });

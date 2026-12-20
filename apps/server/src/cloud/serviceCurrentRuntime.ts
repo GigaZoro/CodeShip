@@ -7,6 +7,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
+  SERVICE_CURRENT_UPDATE_PENDING_FILE,
+  SERVICE_FAILED_LAUNCHER_FILE,
   SERVICE_STATE_FILE,
   SERVICE_UNIT_RELOAD_PENDING_FILE,
   compareExactServiceVersions,
@@ -14,6 +16,7 @@ import {
   encodeServiceTask,
   isExactServiceVersion,
   migrateServiceUnitToCurrent,
+  normalizeComparablePath,
   parseServiceState,
   serviceUnitBaseDirOf,
   serviceUnitProgramOf,
@@ -303,7 +306,10 @@ export async function pointServiceCurrentRuntime(
         );
       }
       const linkTarget = await fs.readlink(currentPath).catch(() => undefined);
-      if (linkTarget === posixRelativeTarget) return { changed: false, locked: false };
+      if (linkTarget === posixRelativeTarget) {
+        await fs.unlink(currentUpdatePendingPath(baseDir)).catch(() => undefined);
+        return { changed: false, locked: false };
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -317,6 +323,7 @@ export async function pointServiceCurrentRuntime(
     } finally {
       await fs.unlink(tempPath).catch(() => undefined);
     }
+    await fs.unlink(currentUpdatePendingPath(baseDir)).catch(() => undefined);
     return { changed: true, locked: false };
   }
 
@@ -367,6 +374,7 @@ export async function pointServiceCurrentRuntime(
     existingEntryStats.ino === sourceStats.ino &&
     existingEntryStats.ino !== 0
   ) {
+    await fs.unlink(currentUpdatePendingPath(baseDir)).catch(() => undefined);
     return { changed: false, locked: false };
   }
 
@@ -402,11 +410,13 @@ export async function pointServiceCurrentRuntime(
         existingEntryStats !== undefined &&
         isWindowsTransientLock(code)
       ) {
+        await fs.replaceFile(currentUpdatePendingPath(baseDir), `${version}\n`);
         return { changed: false, locked: true };
       }
       throw error;
     }
     await fs.replaceFile(versionFile, `${version}\n`);
+    await fs.unlink(currentUpdatePendingPath(baseDir)).catch(() => undefined);
     return { changed: true, locked: false };
   } finally {
     await fs.unlink(tempEntry).catch(() => undefined);
@@ -500,18 +510,54 @@ export async function clearUnitReloadPending(baseDir: string): Promise<void> {
   await NodeFSP.rm(unitReloadPendingPath(baseDir), { force: true });
 }
 
+export function failedLauncherPath(
+  baseDir: string,
+  pathModule: Pick<typeof NodePath, "join"> = NodePath,
+): string {
+  return pathModule.join(baseDir, "runtime", SERVICE_FAILED_LAUNCHER_FILE);
+}
+
+/** Exact version recorded in `.failed-launcher`, or `undefined` when absent. Rethrows I/O errors. */
+export async function readFailedLauncherVersion(baseDir: string): Promise<string | undefined> {
+  try {
+    const raw = (await NodeFSP.readFile(failedLauncherPath(baseDir), "utf8")).trim();
+    return isExactServiceVersion(raw) ? raw : undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
+const currentUpdatePendingPath = (
+  baseDir: string,
+  pathModule: Pick<typeof NodePath, "join"> = NodePath,
+): string => pathModule.join(baseDir, "runtime", SERVICE_CURRENT_UPDATE_PENDING_FILE);
+
+/** Reads `.current-update-pending`; empty or corrupt markers fail closed (`pending: true`). */
+export async function readCurrentUpdatePending(
+  baseDir: string,
+): Promise<{ readonly pending: boolean; readonly version?: string }> {
+  try {
+    const raw = (await NodeFSP.readFile(currentUpdatePendingPath(baseDir), "utf8")).trim();
+    return isExactServiceVersion(raw) ? { pending: true, version: raw } : { pending: true };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (code === "ENOENT" || code === "ENOTDIR") return { pending: false };
+    throw error;
+  }
+}
+
+export async function clearCurrentUpdatePending(baseDir: string): Promise<void> {
+  await NodeFSP.rm(currentUpdatePendingPath(baseDir), { force: true });
+}
+
 const canonicalizeSync = (dir: string): string => {
   try {
     return NodeFS.realpathSync(dir);
   } catch {
     return NodePath.resolve(dir);
   }
-};
-
-const normalizeComparableProgram = (value: string, windows: boolean): string => {
-  const stripped = windows ? stripWindowsExtendedPrefix(value) : value;
-  const normalized = stripped.replaceAll("\\", "/").replace(/\/+$/, "");
-  return windows ? normalized.toLowerCase() : normalized;
 };
 
 function isStableServiceUnitProgram(
@@ -521,30 +567,40 @@ function isStableServiceUnitProgram(
   canonicalizeDir: (dir: string) => string = canonicalizeSync,
 ): boolean {
   if (program === undefined) return false;
-  const actual = normalizeComparableProgram(program, windowsTask);
+  const actual = normalizeComparablePath(program, windowsTask);
   const pathModule = windowsTask ? NodePath.win32 : NodePath.posix;
   const platform: NodeJS.Platform = windowsTask ? "win32" : "linux";
   const candidates = new Set<string>();
   for (const dir of ownedBaseDirs) {
     if (dir === "") continue;
     candidates.add(
-      normalizeComparableProgram(serviceCurrentEntryPath(dir, platform, pathModule), windowsTask),
+      normalizeComparablePath(serviceCurrentEntryPath(dir, platform, pathModule), windowsTask),
     );
     const canonical = canonicalizeDir(dir);
     candidates.add(
-      normalizeComparableProgram(
+      normalizeComparablePath(
         serviceCurrentEntryPath(canonical, platform, pathModule),
         windowsTask,
       ),
     );
   }
   if (candidates.has(actual)) return true;
-  const programDir = pathModule.dirname(normalizePath(program, windowsTask));
-  const canonicalProgram = pathModule.join(
-    canonicalizeDir(programDir),
-    pathModule.basename(normalizePath(program, windowsTask)),
-  );
-  return candidates.has(normalizeComparableProgram(canonicalProgram, windowsTask));
+  const cleaned = normalizePath(program, windowsTask);
+  const programDir = pathModule.dirname(cleaned);
+  const entryName = pathModule.basename(cleaned);
+  const dirBase = windowsTask
+    ? pathModule.basename(programDir).toLowerCase()
+    : pathModule.basename(programDir);
+  // Canonicalize the parent `runtime` dir without following the `current` symlink into `versions/<v>`.
+  const canonicalProgram =
+    dirBase === SERVICE_CURRENT_DIR
+      ? pathModule.join(
+          canonicalizeDir(pathModule.dirname(programDir)),
+          SERVICE_CURRENT_DIR,
+          entryName,
+        )
+      : pathModule.join(canonicalizeDir(programDir), entryName);
+  return candidates.has(normalizeComparablePath(canonicalProgram, windowsTask));
 }
 
 export interface ReconcileServiceUnitInput {
@@ -552,8 +608,11 @@ export interface ReconcileServiceUnitInput {
   readonly version: string;
   readonly unit?: {
     readonly path: string;
-    readonly reload: () => Promise<void>;
+    /** Returns `false` when the manager cannot live-reload the unit in-place (launchd). */
+    readonly reload: () => Promise<boolean | void>;
   };
+  /** Executable path the service manager used to start this outer launcher, for reload adoption. */
+  readonly startedProgram?: string;
   readonly expectedState?: {
     readonly activeVersion: string;
     readonly updateId: string | undefined;
@@ -570,9 +629,8 @@ export interface ReconcileServiceUnitInput {
 
 /**
  * Reconciles `<baseDir>/runtime/current` and any installed service unit under the cross-process
- * selection lease(s). Migrates validated legacy versioned units (preserving a strictly newer
- * existing runtime through `runtime/current`), persists `.unit-reload-pending` before unit writes,
- * retries failed reloads, and warns without clobbering custom or foreign unit paths.
+ * selection lease(s). Preserves failed-launcher fallbacks, defers locked Windows executable
+ * updates, keeps `.unit-reload-pending` until reload or manager adoption, and warns on custom paths.
  */
 export async function reconcileInstalledServiceUnit(
   input: ReconcileServiceUnitInput,
@@ -595,9 +653,11 @@ export async function reconcileInstalledServiceUnit(
       return;
     }
 
+    const failedLauncher = await readFailedLauncherVersion(input.baseDir);
     const keepNewerExisting = async (candidate: string | undefined): Promise<boolean> =>
       input.allowCurrentDowngrade !== true &&
       candidate !== undefined &&
+      candidate !== failedLauncher &&
       isExactServiceVersion(candidate) &&
       compareExactServiceVersions(candidate, input.version) > 0 &&
       (await input.runtimeExists(input.baseDir, candidate));
@@ -607,10 +667,39 @@ export async function reconcileInstalledServiceUnit(
       ...(input.targetPlatform === undefined ? {} : { targetPlatform: input.targetPlatform }),
     };
 
+    const publishCurrent = async (targetVersion: string, platform: NodeJS.Platform) => {
+      if (failedLauncher === targetVersion) {
+        const pendingCurrent = await readCurrentUpdatePending(input.baseDir).catch(() => ({
+          pending: false,
+          version: undefined,
+        }));
+        if (pendingCurrent.pending && pendingCurrent.version === failedLauncher) {
+          await clearCurrentUpdatePending(input.baseDir).catch(() => undefined);
+        }
+        input.log(
+          `[service-launcher] Skipping runtime/current update to t3@${targetVersion} because its launcher previously failed.\n`,
+        );
+        return { published: false, locked: false } as const;
+      }
+      const result = await pointServiceCurrentRuntime(input.baseDir, targetVersion, {
+        ...publishOptions,
+        targetPlatform: platform,
+      });
+      if (result.locked) {
+        input.log(
+          `[service-launcher] Stable launcher ${serviceCurrentEntryPath(input.baseDir, platform)} is locked; deferred update to t3@${targetVersion} until the next restart.\n`,
+        );
+      }
+      return { published: true, locked: result.locked } as const;
+    };
+
     if (unit === undefined) {
       const currentVersion = await readServiceCurrentVersion(input.baseDir).catch(() => undefined);
       if (await keepNewerExisting(currentVersion)) return;
-      await pointServiceCurrentRuntime(input.baseDir, input.version, publishOptions);
+      await publishCurrent(
+        input.version,
+        input.targetPlatform ?? (isWindowsFs() ? "win32" : "linux"),
+      );
       return;
     }
 
@@ -632,13 +721,26 @@ export async function reconcileInstalledServiceUnit(
       canonicalizeDir: canonicalizeSync,
     });
     if (migrated !== undefined) {
-      const targetVersion = (await keepNewerExisting(migrated.fromVersion))
-        ? migrated.fromVersion
-        : input.version;
-      await pointServiceCurrentRuntime(input.baseDir, targetVersion, {
-        ...publishOptions,
-        targetPlatform: unitPlatform,
-      });
+      let targetVersion: string | undefined;
+      if (await keepNewerExisting(migrated.fromVersion)) {
+        targetVersion = migrated.fromVersion;
+      } else if (failedLauncher === input.version) {
+        if (
+          migrated.fromVersion !== failedLauncher &&
+          (await input.runtimeExists(input.baseDir, migrated.fromVersion))
+        ) {
+          targetVersion = migrated.fromVersion;
+        }
+      } else {
+        targetVersion = input.version;
+      }
+      if (targetVersion === undefined) {
+        input.log(
+          `[service-launcher] Skipping unit migration for ${unit.path} because t3@${input.version} failed as a launcher and t3@${migrated.fromVersion} cannot replace it.\n`,
+        );
+        return;
+      }
+      await publishCurrent(targetVersion, unitPlatform);
       await recordUnitReloadPending(input.baseDir, [migrated.previousProgram]);
       await replaceFileDurably(
         unit.path,
@@ -647,17 +749,20 @@ export async function reconcileInstalledServiceUnit(
       input.log(
         `[service-launcher] Migrated ${unit.path} from t3@${migrated.fromVersion} to the stable launcher (t3@${targetVersion}).\n`,
       );
-      await unit.reload();
-      await clearUnitReloadPending(input.baseDir).catch(() => undefined);
+      const reloaded = (await unit.reload()) !== false;
+      if (reloaded) {
+        await clearUnitReloadPending(input.baseDir).catch(() => undefined);
+      } else {
+        input.log(
+          `[service-launcher] Service manager reload for ${unit.path} is deferred until restart; keeping t3@${migrated.fromVersion} protected from pruning.\n`,
+        );
+      }
       return;
     }
 
     const currentVersion = await readServiceCurrentVersion(input.baseDir).catch(() => undefined);
     if (!(await keepNewerExisting(currentVersion))) {
-      await pointServiceCurrentRuntime(input.baseDir, input.version, {
-        ...publishOptions,
-        targetPlatform: unitPlatform,
-      });
+      await publishCurrent(input.version, unitPlatform);
     }
 
     const program = serviceUnitProgramOf(contents);
@@ -678,8 +783,17 @@ export async function reconcileInstalledServiceUnit(
       suspendPrune: true,
     }));
     if (reloadState.pending) {
-      await unit.reload();
-      await clearUnitReloadPending(input.baseDir).catch(() => undefined);
+      const adoptedStableLauncher =
+        input.startedProgram !== undefined &&
+        isStableServiceUnitProgram(
+          input.startedProgram,
+          ownedBaseDirs,
+          windowsTask,
+          canonicalizeSync,
+        );
+      if (adoptedStableLauncher || (await unit.reload()) !== false) {
+        await clearUnitReloadPending(input.baseDir).catch(() => undefined);
+      }
     }
   };
 

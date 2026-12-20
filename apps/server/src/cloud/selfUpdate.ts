@@ -46,12 +46,16 @@ import {
   readRuntimeSentinel,
   repointPinnedRuntimeLaunchers,
 } from "./pinnedRuntime.ts";
-import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
+import { bootServiceUnitPath } from "./bootService.ts";
 import { reconcileInstalledServiceUnit } from "./serviceCurrentRuntime.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import type { SupportedLauncherProtocol } from "./serviceProtocol.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
+import {
+  decodeServiceUnit,
+  isExactServiceVersion,
+  serviceUnitInvocationTokensOf,
+} from "./serviceProtocol.ts";
 import { registerServiceTask, serviceTaskName } from "../serviceLauncher.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as UpdateDrain from "./updateDrain.ts";
@@ -152,12 +156,11 @@ export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on
       unitPath === undefined
         ? Option.none<string>()
         : yield* fs.readFile(unitPath).pipe(Effect.map(decodeServiceUnit), Effect.option);
-    const program = Option.flatMapNullishOr(unit, bootServiceProgramOf);
     const removed = yield* prunePinnedRuntimes({
       baseDir: input.baseDir,
       keep: [packageJson.version],
       ...(unitPath === undefined ? {} : { unitPath }),
-      references: Option.toArray(program),
+      references: Option.isSome(unit) ? serviceUnitInvocationTokensOf(unit.value) : [],
     });
     if (removed.length > 0) {
       yield* Effect.logInfo("Removed unused t3 runtimes.", { versions: removed });
@@ -199,10 +202,10 @@ export const reconcileBootServiceUnitOnStart = Effect.fn(
         ),
       ),
     );
-  const reload = async (): Promise<void> => {
+  const reload = async (): Promise<boolean> => {
     if (platform === "linux") {
       await runManaged("systemctl", ["--user", "daemon-reload"]);
-      return;
+      return true;
     }
     if (platform === "win32") {
       const taskName = serviceTaskName(
@@ -211,7 +214,10 @@ export const reconcileBootServiceUnitOnStart = Effect.fn(
       );
       const schtasks = windowsSystem32Path(environment, "schtasks.exe");
       await registerServiceTask(unitPath, taskName, (...args) => runManaged(schtasks, args));
+      return true;
     }
+    // launchd retains its loaded job until bootout/bootstrap or restart.
+    return false;
   };
   const runtimeExists = async (baseDir: string, version: string): Promise<boolean> => {
     const paths = pinnedRuntimePaths(path, baseDir, version, platform);

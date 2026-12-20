@@ -40,7 +40,10 @@ import {
   compareExactServiceVersions,
   decodeServiceUnit,
   isExactServiceVersion,
+  normalizeComparablePath,
   parseServiceState,
+  serviceUnitBaseDirOf,
+  serviceUnitInvocationTokensOf,
   serviceUnitProgramOf,
   SERVICE_STATE_FILE,
 } from "./serviceProtocol.ts";
@@ -1276,8 +1279,9 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
   if (Option.isNone(executables)) return pruned;
   const launcherTargets = yield* shellLauncherTargets(input.baseDir);
   const platform = yield* HostProcess.Platform;
-  // Windows paths are case-insensitive, and shims and process lists need not agree on case.
-  const foldCase = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
+  // Windows paths are case-insensitive, and shims and process lists need not agree on case or slash style.
+  const foldCase = (value: string) =>
+    platform === "win32" ? value.replaceAll("/", "\\").toLowerCase() : value;
   const initialExpanded: Array<string> = [];
   for (const reference of input.references) {
     initialExpanded.push(reference);
@@ -1324,6 +1328,10 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
     }).pipe(Effect.option);
     if (Option.isNone(reloadPending) || reloadPending.value.suspendPrune) return;
 
+    // Process executables are resolved, so they name the real path of a symlinked T3 home.
+    const realVersionsDir = yield* fs
+      .realPath(versionsDir)
+      .pipe(Effect.orElseSucceed(() => versionsDir));
     const lockedExpanded: Array<string> = [...initialExpanded];
     for (const previousProgram of reloadPending.value.programs) {
       lockedExpanded.push(previousProgram);
@@ -1338,19 +1346,52 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
       );
       if (unitBytes === undefined) return;
       if (Option.isSome(unitBytes)) {
-        const program = serviceUnitProgramOf(decodeServiceUnit(unitBytes.value));
-        if (program !== undefined) {
-          lockedExpanded.push(program);
-          lockedExpanded.push(...(yield* expandReferenceTargets(program)));
+        const unitText = decodeServiceUnit(unitBytes.value);
+        const unitProgram = serviceUnitProgramOf(unitText);
+        const candidateTokens = new Set<string>(serviceUnitInvocationTokensOf(unitText));
+        if (unitProgram !== undefined) candidateTokens.add(unitProgram);
+        const unitExpanded: Array<string> = [];
+        for (const token of candidateTokens) {
+          unitExpanded.push(token);
+          unitExpanded.push(...(yield* expandReferenceTargets(token)));
+        }
+        lockedExpanded.push(...unitExpanded);
+
+        const unitBaseDir = serviceUnitBaseDirOf(unitText);
+        const realBaseDir = yield* fs
+          .realPath(input.baseDir)
+          .pipe(Effect.orElseSucceed(() => path.resolve(input.baseDir)));
+        const realUnitBaseDir =
+          unitBaseDir === undefined
+            ? undefined
+            : yield* fs
+                .realPath(unitBaseDir)
+                .pipe(Effect.orElseSucceed(() => path.resolve(unitBaseDir)));
+        const windows = platform === "win32";
+        const unitServesOtherHome =
+          realUnitBaseDir !== undefined &&
+          normalizeComparablePath(realUnitBaseDir, windows) !==
+            normalizeComparablePath(realBaseDir, windows);
+        if (!unitServesOtherHome) {
+          const currentDir = serviceCurrentDir(input.baseDir, path);
+          const realCurrentDir = serviceCurrentDir(realBaseDir, path);
+          const knownRuntimePrefixes = [
+            versionsDir,
+            realVersionsDir,
+            currentDir,
+            realCurrentDir,
+          ].map((dir) => foldCase(dir + path.sep));
+          const established = unitExpanded.some((entry) => {
+            const folded = foldCase(entry);
+            return knownRuntimePrefixes.some((prefix) => folded.includes(prefix));
+          });
+          // Fail closed for an opaque custom wrapper whose target runtime cannot be established.
+          if (!established) return;
         }
       }
     }
 
     const references = [executables.value, ...launcherTargets, ...lockedExpanded].map(foldCase);
-    // Process executables are resolved, so they name the real path of a symlinked T3 home.
-    const realVersionsDir = yield* fs
-      .realPath(versionsDir)
-      .pipe(Effect.orElseSucceed(() => versionsDir));
 
     for (const version of completed) {
       const versionDir = path.join(versionsDir, version);
