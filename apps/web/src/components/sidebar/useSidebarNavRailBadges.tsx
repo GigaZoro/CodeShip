@@ -14,11 +14,11 @@ export function useThreadsRailBadge() {
   );
   if (count === 0) return { label: t("Threads"), badge: null };
   const parts = [
+    breakdown.approval > 0 && tn(breakdown.approval, "{count} approval", "{count} approvals"),
+    breakdown.input > 0 && tn(breakdown.input, "{count} question", "{count} questions"),
     breakdown.failed > 0 && tn(breakdown.failed, "{count} failed", "{count} failed"),
     breakdown.limited > 0 && tn(breakdown.limited, "{count} usage limit", "{count} usage limits"),
     breakdown.stalled > 0 && tn(breakdown.stalled, "{count} stalled", "{count} stalled"),
-    breakdown.approval > 0 && tn(breakdown.approval, "{count} approval", "{count} approvals"),
-    breakdown.input > 0 && tn(breakdown.input, "{count} question", "{count} questions"),
     breakdown.request > 0 && tn(breakdown.request, "{count} request", "{count} requests"),
     moneyDecisions > 0 && tn(moneyDecisions, "{count} money decision", "{count} money decisions"),
   ].filter((part) => part !== false);

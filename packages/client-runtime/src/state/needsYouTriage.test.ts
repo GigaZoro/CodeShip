@@ -88,6 +88,40 @@ describe("countNeedsYouBadge", () => {
       "finished-unseen",
     ]);
   });
+
+  it("stays consistent with reason-class ordering and excludes later threads", () => {
+    const review = {
+      ...shell("old-review", { completedAt: "2026-06-01T07:00:00.000Z" }),
+      pendingGuestMessageCount: 1,
+    };
+    const failed = shell("failed", { run: "failed", completedAt: "2026-06-01T09:00:00.000Z" });
+    const approval = {
+      ...shell("approval", { completedAt: "2026-06-01T11:00:00.000Z" }),
+      hasPendingApprovals: true,
+    };
+    const putOff = {
+      ...shell("put-off", { run: "failed", completedAt: "2026-06-01T08:00:00.000Z" }),
+      laterAt: "2026-06-01T08:30:00.000Z",
+    };
+    const needsYou = collectNeedsYouThreads([review, failed, approval, putOff], { now });
+    expect(needsYou.threads.map((thread) => thread.id)).toEqual([
+      "approval",
+      "failed",
+      "old-review",
+    ]);
+    expect(countNeedsYouBadge(needsYou.threads)).toBe(3);
+    expect(
+      summarizeWhileAway({
+        threads: [review, failed, approval, putOff],
+        needsYou: needsYou.threads,
+        finishedNotSeen: [],
+        away: {
+          since: Date.parse("2026-06-01T06:00:00.000Z"),
+          until: Date.parse(now),
+        },
+      }).blocked,
+    ).toBe(3);
+  });
 });
 
 describe("collectFinishedNotSeen", () => {

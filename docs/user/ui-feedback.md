@@ -38,8 +38,9 @@ Open **Settings** > **Diagnostics** > **UI feedback**. The page lists your captu
 and has these actions:
 
 - **Export as Markdown** downloads a summary. It names this device with a random id, so exports
-  from several devices can be added up.
-- **Clear** deletes every capture and resets the counters.
+  from several devices can be added up, and includes daily Needs you blocked agent-minutes split by
+  reason class with a 7-day trend.
+- **Clear** deletes every capture and resets the counters and blocked-minutes history.
 
 The desktop app also keeps an up-to-date copy of the summary at
 `~/.t3/userdata/ui-feedback/ui-feedback.md`. A weekly task can read that file and turn repeated

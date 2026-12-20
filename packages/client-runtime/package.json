@@ -447,6 +447,10 @@
       "types": "./src/state/needsYouTriage.ts",
       "default": "./src/state/needsYouTriage.ts"
     },
+    "./state/needs-you-blocked-minutes": {
+      "types": "./src/state/needsYouBlockedMinutes.ts",
+      "default": "./src/state/needsYouBlockedMinutes.ts"
+    },
     "./state/operator-blockers": {
       "types": "./src/state/operatorBlockers.ts",
       "default": "./src/state/operatorBlockers.ts"

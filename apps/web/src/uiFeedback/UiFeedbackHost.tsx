@@ -16,9 +16,11 @@ import {
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { toastManager } from "../components/ui/toast";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { randomUUID } from "../lib/utils";
 import { subscribeCommandRuns } from "../shortcuts/commandRuns";
 import { registerCommands } from "../shortcuts/dispatcher";
+import { environmentThreadShells } from "../state/threads";
 import { t } from "~/i18n";
 import { collectCaptureContext, type UiCaptureContext } from "./captureContext";
 import {
@@ -27,6 +29,12 @@ import {
   MAX_UI_CAPTURE_NOTE_LENGTH,
   type UiCapture,
 } from "./captureStore";
+import {
+  BLOCKED_MINUTES_STORAGE_KEY,
+  flushBlockedMinutes,
+  observeNeedsYouBlocked,
+  reconcileBlockedMinutesFromStorage,
+} from "./needsYouBlockedStore";
 import { REMINDER_HOUR, claimEveningReminder, msUntilNextReminderCheck } from "./reminder";
 import { hasDesktopUiFeedbackBridge, refreshDesktopUiFeedbackExport } from "./uiFeedbackExport";
 import {
@@ -96,16 +104,28 @@ function useUiFeedbackListeners(readRoute: () => string) {
     };
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key === USAGE_COUNTERS_STORAGE_KEY) syncUsageCounters();
+      if (event.key === null || event.key === BLOCKED_MINUTES_STORAGE_KEY) {
+        reconcileBlockedMinutesFromStorage();
+      }
+    };
+    const flushAll = () => {
+      flushUsageCounters();
+      flushBlockedMinutes();
     };
     const onHidden = () => {
-      if (document.visibilityState === "hidden") flushUsageCounters();
+      if (document.visibilityState === "hidden") flushAll();
     };
     window.addEventListener("pointermove", onPointerMove, { passive: true, capture: true });
     document.addEventListener("focusin", onFocusIn, { passive: true, capture: true });
     document.addEventListener("click", onClick, { passive: true, capture: true });
     document.addEventListener("visibilitychange", onHidden);
-    window.addEventListener("pagehide", flushUsageCounters);
+    window.addEventListener("pagehide", flushAll);
     window.addEventListener("storage", onStorage);
+    const disposeNeedsYou = appAtomRegistry.subscribe(
+      environmentThreadShells.needsYouThreadsAtom,
+      (needsYou) => observeNeedsYouBlocked(needsYou),
+      { immediate: true },
+    );
     const disposeCommandRuns = subscribeCommandRuns((command, source) =>
       recordUsage(commandUsageKey(command, source)),
     );
@@ -118,19 +138,20 @@ function useUiFeedbackListeners(readRoute: () => string) {
       },
     });
     const exportTimer = hasDesktopUiFeedbackBridge()
-      ? window.setInterval(refreshDesktopUiFeedbackExport, DESKTOP_EXPORT_INTERVAL_MS)
+      ? window.setInterval(() => refreshDesktopUiFeedbackExport(), DESKTOP_EXPORT_INTERVAL_MS)
       : null;
     return () => {
       window.removeEventListener("pointermove", onPointerMove, { capture: true });
       document.removeEventListener("focusin", onFocusIn, { capture: true });
       document.removeEventListener("click", onClick, { capture: true });
       document.removeEventListener("visibilitychange", onHidden);
-      window.removeEventListener("pagehide", flushUsageCounters);
+      window.removeEventListener("pagehide", flushAll);
       window.removeEventListener("storage", onStorage);
+      disposeNeedsYou();
       disposeCommands();
       disposeCommandRuns();
       if (exportTimer !== null) window.clearInterval(exportTimer);
-      flushUsageCounters();
+      flushAll();
     };
   }, [readRoute]);
 }

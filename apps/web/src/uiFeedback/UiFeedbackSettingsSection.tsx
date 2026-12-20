@@ -30,6 +30,12 @@ import {
   subscribeUiCaptures,
   type UiCapture,
 } from "./captureStore";
+import {
+  clearBlockedMinutes,
+  hasBlockedMinutesData,
+  readBlockedMinutesLog,
+  subscribeBlockedMinutes,
+} from "./needsYouBlockedStore";
 import { readReminderState, UiFeedbackReminderMode, writeReminderState } from "./reminder";
 import {
   buildUiFeedbackMarkdown,
@@ -117,10 +123,13 @@ function CaptureItem({ capture }: { capture: UiCapture }) {
         size="icon-sm"
         aria-label={t("Delete capture from {time}", { time })}
         onClick={() => {
-          deleteUiCapture(capture.id).then(refreshDesktopUiFeedbackExport, (cause: unknown) => {
-            console.error("Could not delete a UI feedback capture.", cause);
-            toastManager.add({ type: "error", title: t("Could not delete the capture") });
-          });
+          deleteUiCapture(capture.id).then(
+            () => refreshDesktopUiFeedbackExport(),
+            (cause: unknown) => {
+              console.error("Could not delete a UI feedback capture.", cause);
+              toastManager.add({ type: "error", title: t("Could not delete the capture") });
+            },
+          );
         }}
       >
         <Trash2Icon aria-hidden="true" />
@@ -212,6 +221,7 @@ export function UiFeedbackSettingsSection() {
   const shortcut = shortcutLabelForCommand(keybindings, "uiFeedback.capture");
   const captures = useSyncExternalStore(subscribeUiCaptures, readUiCapturesSnapshot);
   const counters = useSyncExternalStore(subscribeUsageCounters, readUsageCounters);
+  const blockedMinutes = useSyncExternalStore(subscribeBlockedMinutes, readBlockedMinutesLog);
   const [reminder, setReminder] = useState(() => readReminderState());
   const [loadError, setLoadError] = useState(false);
 
@@ -251,9 +261,11 @@ export function UiFeedbackSettingsSection() {
     );
     if (confirmed !== true) return;
     try {
+      const now = new Date();
       await clearUiCaptures();
       clearUsageCounters();
-      refreshDesktopUiFeedbackExport();
+      clearBlockedMinutes(now);
+      refreshDesktopUiFeedbackExport(now);
     } catch (cause) {
       console.error("Could not clear UI feedback.", cause);
       toastManager.add({ type: "error", title: t("Could not clear UI feedback") });
@@ -261,7 +273,10 @@ export function UiFeedbackSettingsSection() {
   };
 
   const countedSince = usageStart(counters);
-  const isEmpty = (captures?.length ?? 0) === 0 && countedSince === null;
+  const isEmpty =
+    (captures?.length ?? 0) === 0 &&
+    countedSince === null &&
+    !hasBlockedMinutesData(blockedMinutes);
 
   return (
     <SettingsSection
