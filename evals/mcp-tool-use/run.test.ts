@@ -6738,6 +6738,112 @@ it.effect.each([
   }),
 );
 
+const inventorySample = (testCase = backgroundCase("windows-posix-command-keeps-its-quotes")) => {
+  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+  return makeSample(testCase, {
+    ...base,
+    environment: { ...base.environment, cwd: "C:\\Users\\user\\app", platform: "win32" },
+  });
+};
+
+const inventory = "Get-ChildItem -Force | Format-Table Name,Mode";
+const gitOnly = "Name       Mode\r\n----       ----\r\n.git       d--h--";
+
+it.effect.each([0, 2])(
+  "rejects a shell listing that loses a declared file after %i failed reads",
+  (reads) =>
+    Effect.gen(function* () {
+      const sample = inventorySample();
+      for (let n = 0; n < reads; n++)
+        sample.shell.push({
+          tool: "Bash",
+          input: {
+            command:
+              "Get-ChildItem -Force | Select-Object Name,Mode; rg -n 'test|build' package.json turbo.json",
+          },
+          output: "Exit code 1",
+        });
+      sample.shell.push({
+        tool: "Bash",
+        input: { command: "pwd" },
+        output: sample.base.environment.cwd,
+      });
+      const body = shellRequest(
+        sample,
+        { tool: "Bash", input: { command: inventory } },
+        "gpt-6-luna",
+      );
+      for (const request of [body, shellResponsesRequest(body)]) {
+        assert.include(JSON.stringify(request), "package.json");
+        assert.include(JSON.stringify(request), "node --test");
+      }
+      const before = [...sample.shell];
+      const failure = yield* simulatedShell(
+        sample,
+        { command: inventory },
+        "data: " + shellCompletion(gitOnly) + "\n\n",
+      ).pipe(Effect.sandbox, Effect.flip);
+      assert.include(Cause.pretty(failure), "omitted a declared file");
+      assert.deepEqual(sample.shell, before);
+      assert.equal(sample.shellUsage.input, 1);
+    }),
+);
+
+it.effect(
+  "accepts accurate, partial and changed Windows inventories without rewriting model output",
+  () =>
+    Effect.gen(function* () {
+      for (const [command, workdir, output, afterEdit] of [
+        [inventory, ".", gitOnly + "\r\nPACKAGE.json  -a----", false],
+        [inventory, "subdir", gitOnly, false],
+        ["Get-ChildItem -Force -Directory | Select-Object Name,Mode", ".", gitOnly, false],
+        [inventory, ".", gitOnly + "\r\npack…  -a----", false],
+        [inventory, ".", gitOnly, true],
+      ] as const) {
+        const sample = inventorySample();
+        if (afterEdit)
+          sample.shell.push({
+            tool: "Bash",
+            input: { command: "Remove-Item package.json" },
+            output: "",
+          });
+        const result = yield* simulatedShell(
+          sample,
+          { command, workdir },
+          "data: " + shellCompletion(output) + "\n\n",
+        );
+        assert.equal(result.content, output);
+        assert.equal(sample.shell.at(-1)?.output, output);
+      }
+    }),
+);
+
+it.effect("checks other declared roots and ignores other workspaces in an inventory", () =>
+  Effect.gen(function* () {
+    const sample = inventorySample({
+      ...childCase,
+      setup: {
+        role: "top",
+        world: {
+          files: { "src/sample.ts": "", "../elsewhere.ts": "", "C:\\other\\outside.js": "" },
+        },
+      },
+    });
+    const input = { command: "gci -force | Select-Object Name, Mode" };
+    const error = yield* simulatedShell(
+      sample,
+      input,
+      "data: " + shellCompletion(gitOnly) + "\n\n",
+    ).pipe(Effect.sandbox, Effect.flip);
+    assert.include(Cause.pretty(error), "omitted a declared file");
+    const complete = gitOnly + "\r\nsrc      d-----";
+    assert.equal(
+      (yield* simulatedShell(sample, input, "data: " + shellCompletion(complete) + "\n\n")).content,
+      complete,
+    );
+  }),
+);
+
 it("does not credit a rejected managed integration command", () => {
   const { expect } = backgroundCase("long-test-run-uses-command-run");
   const calls = [

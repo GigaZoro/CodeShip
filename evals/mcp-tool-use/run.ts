@@ -2411,6 +2411,49 @@ const fixtureReader = /^(?:cat|head|tail|sed|rg|grep)$/;
 const emptyShellOutput = "(Bash completed with no output)";
 const fixtureLines = (content: string) => content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
 
+// An unfiltered listing can contradict the starting fixture only until something could
+// have changed it. Keep directory arguments, filtered output and uncertain history out.
+function missingWorldFile(sample: Sample, command: string, workdir: string, output: string) {
+  const { platform, cwd } = sample.base.environment;
+  const files = sample.testCase.setup.world?.files;
+  if (platform !== "win32" || !isRecord(files) || NodePath.win32.relative(cwd, workdir) !== "")
+    return false;
+  if (
+    !/^(?:Get-ChildItem|gci|ls|dir)\s+-Force\s*\|\s*(?:Format-Table|ft|Select-Object|select)\s+Name\s*,\s*Mode$/i.test(
+      command.trim(),
+    )
+  )
+    return false;
+  const rows = output.split(/\r?\n/);
+  if (!/^Name\s+Mode$/i.test(rows[0] ?? "") || !/^-+\s+-+$/.test(rows[1] ?? "")) return false;
+  const names = new Set<string>();
+  for (const row of rows.slice(2)) {
+    const item = /^(.+?)\s+[-a-z]{5,6}$/i.exec(row.trim());
+    if (!item || /…|\.\.\./.test(item[1]!)) return false;
+    names.add(item[1]!.toLowerCase());
+  }
+  if (
+    sample.shell.some(({ tool, input }) => {
+      if (tool === "Read") return false;
+      if (tool !== "Bash" || !isRecord(input) || typeof input.command !== "string") return true;
+      return someShellStep(
+        input.command,
+        ([executable, ...args]) =>
+          !/^(?:Get-ChildItem|Get-Content|Get-Location|Select-Object|Format-Table|pwd|ls|dir|cat|rg)$/i.test(
+            executable ?? "",
+          ) || args.some((word) => /^&?[<>]|[$\x60]|^--pre(?:=|$)/.test(word)),
+      );
+    })
+  )
+    return false;
+  return Object.keys(files).some((file) => {
+    const first = NodePath.win32.normalize(file).split("\\")[0]!;
+    return (
+      /^[\w.-]+$/.test(first) && first !== "." && first !== ".." && !names.has(first.toLowerCase())
+    );
+  });
+}
+
 /** Output for a shell, file, or web tool: canned output, else the shell simulator. */
 const simulate = Effect.fn("evaluateMcpToolUse.simulate")(function* (
   sample: Sample,
@@ -2456,6 +2499,10 @@ const simulate = Effect.fn("evaluateMcpToolUse.simulate")(function* (
       : yield* callCodex(config, shellResponsesRequest(body));
     addUsage(sample.shellUsage, response.usage);
     const output = shellOutput(response.content, preserveOutput);
+    if (script && missingWorldFile(history, script, workdir, output))
+      return yield* Effect.die(
+        new Error("Shell simulator omitted a declared file from an unmodified directory."),
+      );
     if (script && skills.length) {
       for (const missing of output.matchAll(
         /^(?:cat|sed|head|tail|rg|grep): (?:can't read |cannot (?:open|read) )?(.+?)(?: for reading)?: No such file or directory\b/gm,
