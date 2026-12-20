@@ -49,6 +49,8 @@ const shellsOf = (lang: string | null | undefined) =>
 interface Word {
   readonly text: string;
   readonly redirect: boolean;
+  /** The word, inside its quotes if it has them, is one variable, substitution or `${...}`. */
+  readonly expansion: boolean;
 }
 
 const BLANK = /\s/u;
@@ -57,28 +59,42 @@ const OPERATOR = /&&|\|\||;;|\|&|[;&|()]/y;
 // A descriptor number or PowerShell's `*` right before the operator belongs to it, as `&` does to `&>`.
 const REDIRECT = /(?:\d+|\*)?(?:<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)|&>>?/y;
 // Instructions write `<name>` for a value to fill in, which a shell would read as two redirects; a name
-// glued to a word after it, as in `<in>out`, is two redirects.
-const PLACEHOLDER = /<[A-Za-z][^\s<>]*>(?!\w)/y;
+// glued to a word after it, as in `<in>out` or `<in>"$out"`, is two redirects.
+const PLACEHOLDER = /<[A-Za-z][^\s<>]*>(?![\w"'$])/y;
+const VARIABLE = /^\$(?:(?:env:)?[A-Za-z_]\w*|[\d@*#?$!-])$/u;
 const PROCESS_SUBSTITUTION = /[<>]\(/y;
 // A bracket standing alone ends a command too, as in `[ cmd - ]` or a PowerShell `{ ... }` block.
 const BRACKETS = new Set(["{", "}", "[", "]", "[[", "]]"]);
 
 interface CommandFrame {
   readonly kind: "command";
-  /** What ends a substitution's commands: `)` for `$(`, `<(` and `>(`, a backtick for a POSIX one. */
+  /** What ends a substitution's commands: `)` for `$(`, `<(`, `>(` and PowerShell's `(` and `@(`, a backtick for a POSIX one. */
   readonly stop: ")" | "`" | undefined;
+  /**
+   * Where the substitution whose output stands in its word opens; -1 for the line's own commands and for a
+   * process substitution, which passes a path.
+   */
+  readonly opened: number;
   /** Subshell parentheses open in these commands, which a `)` closes before it can end a substitution. */
   groups: number;
+  /** POSIX `case` commands open in these commands, whose patterns end in a `)` that ends no substitution. */
+  cases: number;
   words: Array<Word>;
   word: { readonly start: number; readonly redirect: boolean } | undefined;
 }
-type Frame = CommandFrame | { readonly kind: "double-quote" } | { readonly kind: "parameter" };
+interface ParameterFrame {
+  readonly kind: "parameter";
+  readonly opened: number;
+  /** In a double-quoted string, where a single quote is a plain character. */
+  readonly quoted: boolean;
+}
+type Frame = CommandFrame | { readonly kind: "double-quote" } | ParameterFrame;
 
 /**
- * The simple commands of a line as `shell` reads it, redirect targets marked, and each substitution's
- * commands as commands of their own. A single quote nothing closes is a plain character; any other open
- * construct runs to the end of the line. One pass with a stack: each search for a closing quote is memoized,
- * so the reader stays linear.
+ * The simple commands of a line as `shell` reads it, redirect targets and whole expansions marked, and each
+ * substitution's commands as commands of their own. A single quote nothing closes is a plain character; any
+ * other open construct runs to the end of the line. One pass with a stack: each search for a closing quote is
+ * memoized, so the reader stays linear.
  */
 function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<Word>> {
   const posix = shell === "posix";
@@ -94,10 +110,14 @@ function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<
     return pattern.test(line);
   };
   const commands: Array<ReadonlyArray<Word>> = [];
-  const command = (stop: CommandFrame["stop"]): CommandFrame => ({
+  // Where each substitution and `${...}` that closed ends, by where it opens.
+  const closedAt = new Map<number, number>();
+  const command = (stop: CommandFrame["stop"], opened: number): CommandFrame => ({
     kind: "command",
     stop,
+    opened,
     groups: 0,
+    cases: 0,
     words: [],
     word: undefined,
   });
@@ -109,22 +129,44 @@ function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<
     const { start, redirect } = frame.word!;
     frame.word = undefined;
     const text = line.slice(start, at);
-    if (!redirect && BRACKETS.has(text)) endCommand(frame);
-    else if (text) frame.words.push({ text, redirect });
+    if (!redirect && BRACKETS.has(text)) return endCommand(frame);
+    if (!text) return;
+    if (posix && !redirect && frame.words.length === 0) {
+      if (text === "case") frame.cases++;
+      else if (text === "esac" && frame.cases > 0) frame.cases--;
+    }
+    // A backtick substitution in a double-quoted string escapes the quotes of its own words.
+    const quote = /^\\?"/u.exec(text)?.[0] ?? "";
+    const cut = text.length >= 2 * quote.length && text.endsWith(quote) ? quote.length : 0;
+    const expansion =
+      VARIABLE.test(text.slice(cut, text.length - cut)) || closedAt.get(start + cut) === at - cut;
+    frame.words.push({ text, redirect, expansion });
   };
-  const stack: Array<Frame> = [command(undefined)];
+  const stack: Array<Frame> = [command(undefined, -1)];
   let i = 0;
-  // A substitution, and in POSIX sh a `${...}` too, opens in a word, a double-quoted string or a `${...}`.
-  const opensNested = () => {
+  const close = () => {
+    const frame = stack.pop()!;
+    if (frame.kind !== "double-quote" && frame.opened >= 0) closedAt.set(frame.opened, i + 1);
+    i++;
+  };
+  // A substitution, a POSIX `${...}` and a PowerShell `${name}` start in a word, a double-quoted string or
+  // a `${...}`.
+  const startsExpansion = () => {
+    const top = stack[stack.length - 1]!;
     if (line[i] === "$" && line[i + 1] === "(") {
-      stack.push(command(")"));
+      stack.push(command(")", i));
       i += 2;
     } else if (posix && line[i] === "`") {
-      stack.push(command("`"));
+      stack.push(command("`", i));
       i += 1;
     } else if (posix && line[i] === "$" && line[i + 1] === "{") {
-      stack.push({ kind: "parameter" });
+      const quoted = top.kind === "double-quote" || (top.kind === "parameter" && top.quoted);
+      stack.push({ kind: "parameter", opened: i, quoted });
       i += 2;
+    } else if (!posix && line[i] === "$" && line[i + 1] === "{") {
+      const end = after("}", i + 1);
+      if (end > i + 2) closedAt.set(i, end);
+      i = end;
     } else return false;
     return true;
   };
@@ -133,46 +175,47 @@ function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<
     const char = line[i]!;
     if (frame.kind === "double-quote") {
       if (char === escape || (!posix && char === '"' && line[i + 1] === '"')) i += 2;
-      else if (char === '"') {
-        stack.pop();
-        i++;
-      } else if (!opensNested()) i++;
+      else if (char === '"') close();
+      else if (!startsExpansion()) i++;
     } else if (frame.kind === "parameter") {
       if (char === "\\") i += 2;
-      else if (char === "}") {
-        stack.pop();
+      else if (char === "}") close();
+      else if (char === "'" && !frame.quoted) i = after("'", i);
+      else if (char === '"') {
+        stack.push({ kind: "double-quote" });
         i++;
+      } else if (!startsExpansion()) i++;
+    } else if (frame.word) {
+      if (char === escape) i += 2;
+      else if (posix && char === "`" && frame.stop === "`") endWord(frame, i);
+      else if (!posix && (char === "(" || (char === "@" && line[i + 1] === "("))) {
+        stack.push(command(")", i));
+        i += char === "(" ? 1 : 2;
       } else if (char === "'") i = after("'", i);
       else if (char === '"') {
         stack.push({ kind: "double-quote" });
         i++;
-      } else if (!opensNested()) i++;
-    } else if (frame.word) {
-      if (char === escape) i += 2;
-      else if (posix && char === "`" && frame.stop === "`") endWord(frame, i);
-      else if (char === "'") i = after("'", i);
-      else if (char === '"') {
-        stack.push({ kind: "double-quote" });
-        i++;
-      } else if (!posix && char === "$" && line[i + 1] === "{") i = after("}", i + 1);
-      else if (char === "<" && matchesAt(PLACEHOLDER, i)) i = PLACEHOLDER.lastIndex;
+      } else if (char === "<" && matchesAt(PLACEHOLDER, i)) i = PLACEHOLDER.lastIndex;
       else if (ENDS_WORD.test(char)) endWord(frame, i);
-      else if (!opensNested()) i++;
+      else if (!startsExpansion()) i++;
     } else if (BLANK.test(char)) i++;
     else if (char === "#") break;
-    else if (frame.stop === "`" ? char === "`" : char === frame.stop && frame.groups === 0) {
+    else if (
+      frame.stop === "`"
+        ? char === "`"
+        : char === frame.stop && frame.groups === 0 && frame.cases === 0
+    ) {
       endCommand(frame);
-      stack.pop();
-      i++;
+      close();
     } else if (posix && matchesAt(PROCESS_SUBSTITUTION, i)) {
       frame.word = { start: i, redirect: false };
-      stack.push(command(")"));
+      stack.push(command(")", -1));
       i += 2;
     } else if (!matchesAt(PLACEHOLDER, i) && matchesAt(REDIRECT, i)) {
       i = REDIRECT.lastIndex;
       while (i < line.length && BLANK.test(line[i]!)) i++;
       frame.word = { start: i, redirect: true };
-    } else if (matchesAt(OPERATOR, i)) {
+    } else if ((posix || char !== "(") && matchesAt(OPERATOR, i)) {
       const operator = line.slice(i, OPERATOR.lastIndex);
       i = OPERATOR.lastIndex;
       if (operator === "(") frame.groups++;
@@ -188,8 +231,7 @@ function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<
   return commands;
 }
 
-const argumentsOf = (command: ReadonlyArray<Word>) =>
-  command.filter((word) => !word.redirect).map((word) => word.text);
+const argumentsOf = (command: ReadonlyArray<Word>) => command.filter((word) => !word.redirect);
 
 interface Interpreter {
   /** Short options that take the code or module, the rest of their word or else the next word, and end the options, as python's `-c` and `-m`. */
@@ -288,18 +330,17 @@ function interpreterArgv(interpreter: Interpreter, words: ReadonlyArray<string>)
   return words.slice(i + script);
 }
 
-const EXPANSION = /^"?(?:\$\{[^}]*\}|\$\(.*\)|\$(?:env:)?[A-Za-z_]\w*|\$[\d@*#?$!-]|`[^`]*`)"?$/su;
-
 function endsInExpansion(command: ReadonlyArray<Word>) {
-  const words = argumentsOf(command);
+  const args = argumentsOf(command);
+  const words = args.map((word) => word.text);
   const at = words.findIndex((word) => INTERPRETERS.has(word));
   const interpreter = INTERPRETERS.get(words[at] ?? "");
   if (!interpreter) return false;
+  // The argv is a suffix of the words, so its last word is the command's.
   const argv = interpreterArgv(interpreter, words.slice(at + 1));
-  const last = argv[argv.length - 1];
   return (
-    last !== undefined &&
-    EXPANSION.test(last) &&
+    argv.length > 0 &&
+    args[args.length - 1]!.expansion &&
     !/^--[\w-]+-file$/u.test(argv[argv.length - 2] ?? "")
   );
 }
@@ -309,7 +350,7 @@ const ACP_MCP_CALL = /(?:\bacp-mcp-call(?:\.cmd)?|^\$\{?(?:env:)?T3_ACP_MCP_CALL
 
 /** acp-mcp-call reads its arguments only from stdin, so any word after the tool but a lone `-`, `@file` too, is inline. */
 function passesAcpArguments(command: ReadonlyArray<Word>) {
-  const words = argumentsOf(command);
+  const words = argumentsOf(command).map((word) => word.text);
   const at = words.findIndex((word) => ACP_MCP_CALL.test(word.replace(/["']/gu, "")));
   return at >= 0 && words.slice(at + 2).some((word) => word !== "-");
 }
@@ -403,11 +444,6 @@ interface Span extends TextLine {
   readonly htmlCode?: boolean;
 }
 
-/** A line and the shells whose continuation mark joins it to the next one. */
-interface CodeLine extends Span {
-  readonly joins: ReadonlyArray<Shell>;
-}
-
 interface CodeSpan {
   readonly start: number;
   readonly end: number;
@@ -471,15 +507,20 @@ function continued(text: string, joins: ReadonlyArray<Shell>): string | undefine
   return posix || powershell ? text.slice(0, -1) : undefined;
 }
 
-function shellLines(lines: ReadonlyArray<CodeLine>): ReadonlyArray<Span> {
+/** Lines that run in `shells`, each continued one joined to the next by the marks of `joins`. */
+function shellLines(
+  lines: ReadonlyArray<TextLine>,
+  shells: ReadonlyArray<Shell>,
+  joins = shells,
+): ReadonlyArray<Span> {
   const joined: Array<Span> = [];
   let open: Span | undefined;
   for (const span of lines) {
-    const rest = continued(span.text, span.joins);
+    const rest = continued(span.text, joins);
     const current = {
       line: open?.line ?? span.line,
       text: (open?.text ?? "") + (rest ?? span.text),
-      shells: span.shells,
+      shells,
     };
     if (rest === undefined) joined.push(current);
     open = rest === undefined ? undefined : current;
@@ -516,14 +557,8 @@ function commandSpans(text: string): ReadonlyArray<Span> {
       const at = start?.offset ?? 0;
       // A fenced block's code starts on the line after its opening fence; an indented block's on its own.
       const first = /^ {0,3}(?:`{3}|~{3})/u.test(text.slice(at, at + 6)) ? line + 1 : line;
-      const shells = shellsOf(node.lang);
-      spans.push(
-        ...shellLines(
-          node.value
-            .split(/\r?\n/u)
-            .map((code, i) => ({ line: first + i, text: code, shells, joins: shells })),
-        ),
-      );
+      const lines = node.value.split(/\r?\n/u).map((code, i) => ({ line: first + i, text: code }));
+      spans.push(...shellLines(lines, shellsOf(node.lang)));
     } else if (node.type === "html") {
       if (HTML_CODE_TAG.test(node.value))
         spans.push({ line, text: node.value, shells: [], htmlCode: true });
@@ -579,8 +614,8 @@ type Fill = (hole: ts.Node) => Lines;
 /**
  * Every way each string expression of a TypeScript source renders, each line with the source line it starts
  * on: `+` joins operands, array elements are lines, and a hole (an interpolation or a non-string operand)
- * renders as X, then as each text it holds. Every line counts as a command (promptCommands), since a prompt
- * can build its fences in ways no reading of the source follows.
+ * renders as X, then as each text it holds. Every line counts as a command, prose too (renderedSpans), since
+ * a prompt can build its fences in ways no reading of the source follows.
  */
 function renderedLines(source: string): ReadonlyArray<ReadonlyArray<TextLine>> {
   const file = ts.createSourceFile("instructions.ts", source, ts.ScriptTarget.Latest, true);
@@ -686,16 +721,22 @@ function renderedLines(source: string): ReadonlyArray<ReadonlyArray<TextLine>> {
 }
 
 // CommonMark's info string holds no backtick, so a line that goes on after one is prose with a code span.
-const FENCE = /^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`]*)(?:\s[^`]*)?$/u;
+const FENCE = /^[ \t]*(`{3,}|~{3,})[ \t]*(?:([^\s`]+)(?:\s[^`]*)?)?$/u;
+
+interface Fence {
+  readonly marker: string;
+  readonly shells: ReadonlyArray<Shell>;
+}
 
 /**
- * A rendered prompt's lines: a fence's code runs in its language's shell and joins by that shell's marks;
- * prose may run in either and joins only by a POSIX `\`, since a backtick that ends a prose line closes a
- * code span.
+ * A rendered prompt's lines as spans: a fence's code runs in its language's shell and joins by that shell's
+ * marks; prose may run in either, joins only by a POSIX `\`, since a backtick that ends a prose line closes a
+ * code span, and splits at its code spans (promptCommands).
  */
-function promptLines(lines: ReadonlyArray<TextLine>): ReadonlyArray<CodeLine> {
-  let fence: { readonly marker: string; readonly shells: ReadonlyArray<Shell> } | undefined;
-  return lines.map(({ line, text }) => {
+function renderedSpans(lines: ReadonlyArray<TextLine>): ReadonlyArray<Span> {
+  const blocks: Array<{ readonly fence: Fence | undefined; readonly lines: Array<TextLine> }> = [];
+  let fence: Fence | undefined;
+  for (const { line, text } of lines) {
     const mark = FENCE.exec(text);
     const marker = mark?.[1] ?? "";
     const closes =
@@ -703,15 +744,21 @@ function promptLines(lines: ReadonlyArray<TextLine>): ReadonlyArray<CodeLine> {
       !mark?.[2] &&
       marker[0] === fence.marker[0] &&
       marker.length >= fence.marker.length;
-    const code = closes ? undefined : fence?.shells;
+    const code = closes ? undefined : fence;
     if (closes) fence = undefined;
     else if (!fence && mark) fence = { marker, shells: shellsOf(mark[2]) };
-    return { line, text, shells: code ?? EITHER_SHELL, joins: code ?? ["posix"] };
-  });
+    const block = blocks[blocks.length - 1];
+    if (block && block.fence === code) block.lines.push({ line, text });
+    else blocks.push({ fence: code, lines: [{ line, text }] });
+  }
+  return blocks.flatMap((block) =>
+    block.fence
+      ? shellLines(block.lines, block.fence.shells)
+      : shellLines(block.lines, EITHER_SHELL, ["posix"]).flatMap(promptCommands),
+  );
 }
 
-const promptSpans = (source: string) =>
-  renderedLines(source).map((lines) => shellLines(promptLines(lines)).flatMap(promptCommands));
+const promptSpans = (source: string) => renderedLines(source).map(renderedSpans);
 
 /** Each hit once, however many of a file's renderings show it. */
 function renderingHits(renderings: ReadonlyArray<ReadonlyArray<Span>>) {
@@ -805,6 +852,7 @@ describe("free text on the command line", () => {
       `res=$(acp-mcp-call delegate_task '{"task":"x"}')`,
       `res="$(acp-mcp-call delegate_task '{"task":"x"}')"`,
       `echo $(acp-mcp-call delegate_task '{"task":"x"}')`,
+      `out="$(case "$x" in a) acp-mcp-call delegate_task "$json";; esac)"`,
     ])
       expect(flagged(inline), inline).toEqual(["inline-acp-arguments"]);
   });
@@ -831,6 +879,13 @@ describe("free text on the command line", () => {
     `python3 -c'import sys; print(sys.argv)' -X "$brief"`,
     `python3 -mmytool -W "$brief"`,
     `node s "$brief" <in>out`,
+    `node s "\${foo:-\${bar}}"`,
+    `node s "\${foo:-"a}b"}"`,
+    `node s "\${foo:-$(echo '}')}"`,
+    `node s \${foo:-\${bar}}`,
+    `out="$(case "$x" in a) node tools/rca.mjs decide "$brief";; esac)"`,
+    `node s $(case "$x" in a) echo 1;; esac) "$brief"`,
+    `node s "$brief" <in>"$out"`,
   ])("flags %s, whose last argument is an expansion", (span) => {
     expect(flagged(span)).toEqual(["trailing-expansion"]);
   });
@@ -870,6 +925,9 @@ describe("free text on the command line", () => {
     `node --disable-warning ExperimentalWarning -e "$code"`,
     `node --redirect-warnings log -e "$code"`,
     `acp-mcp-call delegate_task - <in>out`,
+    `node s "\${dir}/\${file}"`,
+    `acp-mcp-call delegate_task - <in>"$out"`,
+    `node s <(cat brief.md)`,
   ])("passes %s, which carries no inline free text", (span) => {
     expect(flagged(span)).toEqual([]);
   });
@@ -894,6 +952,8 @@ describe("free text on the command line", () => {
     ["unclosed quotes in parameter expansions", `node s ${'"${'.repeat(3000)} "$x" word`],
     ["unclosed single quotes", `node s "$x" ${"'a ".repeat(8000)}word`],
     ["PowerShell braced variables nothing closes", `node s "$x" ${"${a ".repeat(8000)}word`],
+    ["PowerShell parentheses nothing closes", `node s ${"(a ".repeat(8000)}"$x" word`],
+    ["case patterns in a substitution", `echo $(${"case a in b) ".repeat(4000)}"$x" word`],
   ])("checks a span with %s in linear time", (_, span) => {
     const cpuBefore = process.cpuUsage();
 
@@ -912,6 +972,17 @@ describe("free text on the command line", () => {
 
     const cpu = process.cpuUsage(cpuBefore);
     expect(hits.map((hit) => hit.rule)).toEqual(["html-code-element"]);
+    expect((cpu.user + cpu.system) / 1000).toBeLessThan(250);
+  });
+
+  it("reads a TypeScript fence marker followed by a long run of blanks in linear time", () => {
+    const source = `export const P = "\`\`\`${" ".repeat(40_000)}\`";`;
+    const cpuBefore = process.cpuUsage();
+
+    const hits = renderedHits(source);
+
+    const cpu = process.cpuUsage(cpuBefore);
+    expect(hits).toEqual([]);
     expect((cpu.user + cpu.system) / 1000).toBeLessThan(250);
   });
 
@@ -1062,10 +1133,30 @@ describe("free text on the command line", () => {
       'res=`acp-mcp-call delegate_task \'{"task":"x"}\'`',
       [[2, "inline-acp-arguments"]],
     ],
+    [
+      "in a double-quoted string, with its quotes escaped",
+      'out="`node tools/rca.mjs decide \\"$brief\\"`"',
+      [[2, "trailing-expansion"]],
+    ],
   ])("reads a backtick command substitution in a fenced command %s", (_, command, hits) => {
     const fence = ["```sh", command, "```"].join("\n");
     expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
   });
+
+  it.each([
+    [
+      "before acp-mcp-call's arguments",
+      `echo "\${x:-don't}"; acp-mcp-call delegate_task '{"task":"x"}'`,
+      [[2, "inline-acp-arguments"]],
+    ],
+    ["before the last argument", `node s "\${x:-don't}" 'a' "$brief"`, [[2, "trailing-expansion"]]],
+  ])(
+    "reads a single quote in a double-quoted parameter expansion as a character %s",
+    (_, command, hits) => {
+      const fence = ["```sh", command, "```"].join("\n");
+      expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+    },
+  );
 
   it.each([
     [
@@ -1142,6 +1233,57 @@ describe("free text on the command line", () => {
     ],
   ])("reads PowerShell's backtick escapes in a string %s", (_, markdown, hits) => {
     expect(freeTextArgvHits(markdown).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+  });
+
+  it.each([
+    [
+      "holding acp-mcp-call's arguments",
+      "& $env:T3_ACP_MCP_CALL delegate_task (ConvertTo-Json @{task='x'})",
+      [[2, "inline-acp-arguments"]],
+    ],
+    [
+      "before the last argument",
+      'node tools/rca.mjs decide (Get-Item f).Name "$brief"',
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "as an array before the last argument",
+      `node tools/rca.mjs decide @('a') "$brief"`,
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "as the last argument",
+      "node tools/rca.mjs decide (Get-Content -Raw brief.md)",
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "piped to a call that reads stdin",
+      "(Get-Content -Raw args.json) | & $env:T3_ACP_MCP_CALL delegate_task -",
+      [],
+    ],
+  ])("reads a parenthesized PowerShell expression %s", (_, command, hits) => {
+    const fence = ["```powershell", command, "```"].join("\n");
+    expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+  });
+
+  it.each([
+    [
+      "a backtick command substitution",
+      'export const P = ["```sh", "node tools/rca.mjs decide `cat brief.txt`", "```"].join("\\n");',
+      ["trailing-expansion"],
+    ],
+    [
+      "PowerShell escapes before the last argument",
+      'export const P = ["```powershell", \'node tools/rca.mjs decide --a "1`t2" "$brief"; echo "3`n4"\', "```"].join("\\n");',
+      ["trailing-expansion"],
+    ],
+    [
+      "PowerShell escapes around acp-mcp-call arguments",
+      'export const P = ["```powershell", "Write-Host \\"a`tb\\"; acp-mcp-call delegate_task \'{}\'; Write-Host \\"c`nd\\"", "```"].join("\\n");',
+      ["inline-acp-arguments"],
+    ],
+  ])("reads a TypeScript fence's lines as code, without code spans: %s", (_, source, rules) => {
+    expect(renderedHits(source).map((hit) => hit.rule)).toEqual(rules);
   });
 
   it.each([
