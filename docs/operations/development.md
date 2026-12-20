@@ -158,9 +158,11 @@ unstaged. Once a task's edit touches one such part, lint-staged puts them all ba
 apply, which would stage them: `patches/vite-plus@1.8.0.patch` runs that apply on a copy of the index
 and carries back only its conflicts. The patch also makes lint-staged's git commands read file names
 literally, since Git reads them as patterns: `file[1].txt` would also name `file1.txt` and take its
-unstaged edits into the commit. When a task's edit conflicts with a file's unstaged part, the commit
-fails and that file is left conflicted, with conflict markers to resolve, and the unstaged parts
-stay in `lint-staged/<run>/unstaged.patch` under the worktree's git dir. The warning it prints on
+unstaged edits into the commit; outside Windows a backslash stays part of a name. A git step that
+fails, or that a signal ends, stops the hook before it hides or stages anything more. When a task's
+edit conflicts with a file's unstaged part, the commit fails and that file is left conflicted, with
+conflict markers to resolve. Whenever the commit fails after hiding the unstaged parts, they stay in
+`lint-staged/<run>/unstaged.patch` under the worktree's git dir, and the hook prints that path. The warning it prints on
 every commit, that it skips its backup, is expected.
 
 Run `vp run check:changed` on the committed head before any review round, so a review starts on a
