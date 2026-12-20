@@ -35,6 +35,17 @@ const NOT_INSTRUCTIONS = ["docs/release-notes.md", "docs/release-notes.d/*.md"];
 const INLINE_FREE_TEXT_FLAG =
   /--(?:comment|body|criteria|text|input|reason|description|done|error)(?:=|[ \t]+)(?!-(?![\w-])|@)\S/u;
 
+type Shell = "posix" | "powershell";
+
+// Code that names no shell, as a code span, an unlabelled fence or a prompt's text, may run in either.
+const EITHER_SHELL: ReadonlyArray<Shell> = ["posix", "powershell"];
+const FENCE_SHELLS = new Map<string, ReadonlyArray<Shell>>([
+  ...["sh", "bash", "zsh", "shell", "console"].map((lang) => [lang, ["posix"]] as const),
+  ...["powershell", "pwsh", "ps1"].map((lang) => [lang, ["powershell"]] as const),
+]);
+const shellsOf = (lang: string | null | undefined) =>
+  FENCE_SHELLS.get(lang?.toLowerCase() ?? "") ?? EITHER_SHELL;
+
 interface Word {
   readonly text: string;
   readonly redirect: boolean;
@@ -45,96 +56,144 @@ const ENDS_WORD = /[\s;&|()<>]/u;
 const OPERATOR = /&&|\|\||;;|\|&|[;&|()]/y;
 // A descriptor number or PowerShell's `*` right before the operator belongs to it, as `&` does to `&>`.
 const REDIRECT = /(?:\d+|\*)?(?:<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)|&>>?/y;
-// Instructions write `<name>` for a value to fill in, which a shell would read as two redirects.
-const PLACEHOLDER = /<[A-Za-z][^\s<>]*>/y;
+// Instructions write `<name>` for a value to fill in, which a shell would read as two redirects; a name
+// glued to a word after it, as in `<in>out`, is two redirects.
+const PLACEHOLDER = /<[A-Za-z][^\s<>]*>(?!\w)/y;
+const PROCESS_SUBSTITUTION = /[<>]\(/y;
 // A bracket standing alone ends a command too, as in `[ cmd - ]` or a PowerShell `{ ... }` block.
 const BRACKETS = new Set(["{", "}", "[", "]", "[[", "]]"]);
 
+interface CommandFrame {
+  readonly kind: "command";
+  /** What ends a substitution's commands: `)` for `$(`, `<(` and `>(`, a backtick for a POSIX one. */
+  readonly stop: ")" | "`" | undefined;
+  /** Subshell parentheses open in these commands, which a `)` closes before it can end a substitution. */
+  groups: number;
+  words: Array<Word>;
+  word: { readonly start: number; readonly redirect: boolean } | undefined;
+}
+type Frame = CommandFrame | { readonly kind: "double-quote" } | { readonly kind: "parameter" };
+
 /**
- * The simple commands of a shell line, each word marked when it is a redirect's target. Quotes, `$(...)`,
- * `${...}` and backticks keep blanks and operators inside one word, and a quote nothing closes is a plain
- * character. Each search for a closing character starts past the last one found, so the read is linear.
+ * The simple commands of a line as `shell` reads it, redirect targets marked, and each substitution's
+ * commands as commands of their own. A single quote nothing closes is a plain character; any other open
+ * construct runs to the end of the line. One pass with a stack: each search for a closing quote is memoized,
+ * so the reader stays linear.
  */
-function shellCommands(line: string): ReadonlyArray<ReadonlyArray<Word>> {
-  const closingParen = new Int32Array(line.length).fill(-1);
-  const opens: Array<number> = [];
-  for (let k = 0; k < line.length; k++) {
-    if (line[k] === "(") opens.push(k);
-    else if (line[k] === ")" && opens.length > 0) closingParen[opens.pop()!] = k;
-  }
+function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<Word>> {
+  const posix = shell === "posix";
+  const escape = posix ? "\\" : "`";
   const absent = new Set<string>();
-  const next = (char: string, from: number) => {
-    const at = absent.has(char) ? -1 : line.indexOf(char, from);
+  const after = (char: string, open: number) => {
+    const at = absent.has(char) ? -1 : line.indexOf(char, open + 1);
     if (at < 0) absent.add(char);
-    return at;
+    return at < 0 ? open + 1 : at + 1;
   };
   const matchesAt = (pattern: RegExp, at: number) => {
     pattern.lastIndex = at;
     return pattern.test(line);
   };
-  const afterDoubleQuote = (open: number) => {
-    if (!absent.has('"')) {
-      for (let k = open + 1; k < line.length; k++) {
-        const char = line[k];
-        if (char === "\\") k++;
-        else if (char === '"') return k + 1;
-        else if (char === "`") k = Math.max(k, next("`", k + 1));
-        else if (char === "$" && line[k + 1] === "(") k = Math.max(k, closingParen[k + 1]!);
-      }
-      absent.add('"');
-    }
-    return open + 1;
+  const commands: Array<ReadonlyArray<Word>> = [];
+  const command = (stop: CommandFrame["stop"]): CommandFrame => ({
+    kind: "command",
+    stop,
+    groups: 0,
+    words: [],
+    word: undefined,
+  });
+  const endCommand = (frame: CommandFrame) => {
+    if (frame.words.length > 0) commands.push(frame.words);
+    frame.words = [];
   };
-  const wordEnd = (from: number) => {
-    let j = from;
-    while (j < line.length) {
-      const char = line[j]!;
-      if (char === "\\") j += 2;
-      else if (char === "'" || char === "`") j = Math.max(j, next(char, j + 1)) + 1;
-      else if (char === '"') j = afterDoubleQuote(j);
-      else if (char === "$" && line[j + 1] === "(") j = Math.max(j, closingParen[j + 1]!) + 1;
-      else if (char === "$" && line[j + 1] === "{") j = Math.max(j, next("}", j + 2)) + 1;
-      else if (char === "<" && matchesAt(PLACEHOLDER, j)) j = PLACEHOLDER.lastIndex;
-      else if (ENDS_WORD.test(char)) break;
-      else j++;
-    }
-    return Math.min(j, line.length);
+  const endWord = (frame: CommandFrame, at: number) => {
+    const { start, redirect } = frame.word!;
+    frame.word = undefined;
+    const text = line.slice(start, at);
+    if (!redirect && BRACKETS.has(text)) endCommand(frame);
+    else if (text) frame.words.push({ text, redirect });
   };
-  const commands: Array<Array<Word>> = [[]];
-  const push = (text: string, redirect: boolean) =>
-    commands[commands.length - 1]!.push({ text, redirect });
-  const endCommand = () => {
-    if (commands[commands.length - 1]!.length > 0) commands.push([]);
+  const stack: Array<Frame> = [command(undefined)];
+  let i = 0;
+  // A substitution, and in POSIX sh a `${...}` too, opens in a word, a double-quoted string or a `${...}`.
+  const opensNested = () => {
+    if (line[i] === "$" && line[i + 1] === "(") {
+      stack.push(command(")"));
+      i += 2;
+    } else if (posix && line[i] === "`") {
+      stack.push(command("`"));
+      i += 1;
+    } else if (posix && line[i] === "$" && line[i + 1] === "{") {
+      stack.push({ kind: "parameter" });
+      i += 2;
+    } else return false;
+    return true;
   };
-  for (let i = 0; i < line.length;) {
-    if (BLANK.test(line[i]!)) i++;
-    else if (line[i] === "#") break;
-    else if (!matchesAt(PLACEHOLDER, i) && matchesAt(REDIRECT, i)) {
+  while (i < line.length) {
+    const frame = stack[stack.length - 1]!;
+    const char = line[i]!;
+    if (frame.kind === "double-quote") {
+      if (char === escape || (!posix && char === '"' && line[i + 1] === '"')) i += 2;
+      else if (char === '"') {
+        stack.pop();
+        i++;
+      } else if (!opensNested()) i++;
+    } else if (frame.kind === "parameter") {
+      if (char === "\\") i += 2;
+      else if (char === "}") {
+        stack.pop();
+        i++;
+      } else if (char === "'") i = after("'", i);
+      else if (char === '"') {
+        stack.push({ kind: "double-quote" });
+        i++;
+      } else if (!opensNested()) i++;
+    } else if (frame.word) {
+      if (char === escape) i += 2;
+      else if (posix && char === "`" && frame.stop === "`") endWord(frame, i);
+      else if (char === "'") i = after("'", i);
+      else if (char === '"') {
+        stack.push({ kind: "double-quote" });
+        i++;
+      } else if (!posix && char === "$" && line[i + 1] === "{") i = after("}", i + 1);
+      else if (char === "<" && matchesAt(PLACEHOLDER, i)) i = PLACEHOLDER.lastIndex;
+      else if (ENDS_WORD.test(char)) endWord(frame, i);
+      else if (!opensNested()) i++;
+    } else if (BLANK.test(char)) i++;
+    else if (char === "#") break;
+    else if (frame.stop === "`" ? char === "`" : char === frame.stop && frame.groups === 0) {
+      endCommand(frame);
+      stack.pop();
+      i++;
+    } else if (posix && matchesAt(PROCESS_SUBSTITUTION, i)) {
+      frame.word = { start: i, redirect: false };
+      stack.push(command(")"));
+      i += 2;
+    } else if (!matchesAt(PLACEHOLDER, i) && matchesAt(REDIRECT, i)) {
       i = REDIRECT.lastIndex;
       while (i < line.length && BLANK.test(line[i]!)) i++;
-      const end = wordEnd(i);
-      if (end > i) push(line.slice(i, end), true);
-      i = end;
+      frame.word = { start: i, redirect: true };
     } else if (matchesAt(OPERATOR, i)) {
+      const operator = line.slice(i, OPERATOR.lastIndex);
       i = OPERATOR.lastIndex;
-      endCommand();
-    } else {
-      const end = Math.max(wordEnd(i), i + 1);
-      const text = line.slice(i, end);
-      if (BRACKETS.has(text)) endCommand();
-      else push(text, false);
-      i = end;
-    }
+      if (operator === "(") frame.groups++;
+      else if (operator === ")" && frame.groups > 0) frame.groups--;
+      endCommand(frame);
+    } else frame.word = { start: i, redirect: false };
   }
-  return commands.filter((command) => command.length > 0);
+  for (const frame of stack.reverse()) {
+    if (frame.kind !== "command") continue;
+    if (frame.word) endWord(frame, line.length);
+    endCommand(frame);
+  }
+  return commands;
 }
 
 const argumentsOf = (command: ReadonlyArray<Word>) =>
   command.filter((word) => !word.redirect).map((word) => word.text);
 
 interface Interpreter {
-  /** Short options whose value in the same word is the code, as in python's `-c'code'`. */
-  readonly attachedCode: string;
+  /** Short options that take the code or module, the rest of their word or else the next word, and end the options, as python's `-c` and `-m`. */
+  readonly codeOptions: string;
   /** Short options that take a value: the rest of their word, or else the next word. */
   readonly valued: string;
   /** Short options that read the script from stdin, so every operand is argv. */
@@ -147,7 +206,7 @@ interface Interpreter {
 }
 
 const SHELL: Interpreter = {
-  attachedCode: "",
+  codeOptions: "",
   valued: "oO",
   stdinScript: "s",
   longCode: [],
@@ -155,7 +214,7 @@ const SHELL: Interpreter = {
   plus: true,
 };
 const PYTHON: Interpreter = {
-  attachedCode: "cm",
+  codeOptions: "cm",
   valued: "WX",
   stdinScript: "",
   longCode: [],
@@ -166,7 +225,7 @@ const INTERPRETERS = new Map<string, Interpreter>([
   [
     "node",
     {
-      attachedCode: "",
+      codeOptions: "",
       valued: "rC",
       stdinScript: "",
       longCode: ["--eval", "--print"],
@@ -178,6 +237,9 @@ const INTERPRETERS = new Map<string, Interpreter>([
         "--input-type",
         "--conditions",
         "--env-file",
+        "--env-file-if-exists",
+        "--disable-warning",
+        "--redirect-warnings",
         "--title",
       ],
       plus: false,
@@ -192,7 +254,8 @@ const INTERPRETERS = new Map<string, Interpreter>([
 
 /**
  * The words an interpreter passes its script as argv. Options come first; the first word after them is the
- * script, or the code of `-c` or `-e`, unless an option already holds the code or reads the script from stdin.
+ * script, or the code of `-c` or `-e`, unless an option already holds the code or reads the script from stdin;
+ * python's `-c` and `-m` end the options, so every word after their value is argv.
  */
 function interpreterArgv(interpreter: Interpreter, words: ReadonlyArray<string>) {
   let script = 1;
@@ -215,10 +278,7 @@ function interpreterArgv(interpreter: Interpreter, words: ReadonlyArray<string>)
       const option = word[k]!;
       const rest = k < word.length - 1;
       if (interpreter.stdinScript.includes(option)) script = 0;
-      if (interpreter.attachedCode.includes(option) && rest) {
-        script = 0;
-        break;
-      }
+      if (interpreter.codeOptions.includes(option)) return words.slice(i + (rest ? 1 : 2));
       if (interpreter.valued.includes(option)) {
         if (!rest) i++;
         break;
@@ -254,25 +314,32 @@ function passesAcpArguments(command: ReadonlyArray<Word>) {
   return at >= 0 && words.slice(at + 2).some((word) => word !== "-");
 }
 
+const commandsOf = (span: Span) => span.shells.flatMap((shell) => shellCommands(span.text, shell));
+
 const FREE_TEXT_ARGV_RULES: ReadonlyArray<{
   readonly id: string;
   readonly fix: string;
-  readonly hits: (text: string) => boolean;
+  readonly hits: (span: Span) => boolean;
 }> = [
   {
     id: "inline-free-text-flag",
     fix: "pass the text with --<flag>-file F, or --<flag> - and the text on stdin",
-    hits: (text) => INLINE_FREE_TEXT_FLAG.test(text),
+    hits: (span) => INLINE_FREE_TEXT_FLAG.test(span.text),
   },
   {
     id: "trailing-expansion",
     fix: "pipe the expansion through stdin instead of passing it last to an interpreter script",
-    hits: (text) => shellCommands(text).some(endsInExpansion),
+    hits: (span) => commandsOf(span).some(endsInExpansion),
   },
   {
     id: "inline-acp-arguments",
     fix: "end the acp-mcp-call with - and feed the tool's JSON arguments on stdin",
-    hits: (text) => shellCommands(text).some(passesAcpArguments),
+    hits: (span) => commandsOf(span).some(passesAcpArguments),
+  },
+  {
+    id: "html-code-element",
+    fix: "write the command as Markdown code, which this guard reads",
+    hits: (span) => span.htmlCode === true,
   },
 ];
 
@@ -312,7 +379,7 @@ const EXEMPT: ReadonlyArray<Exemption> = [
 ];
 
 /** The exemption that covers a hit: the hit holds its span, and the rest of the hit breaks no rule. */
-function exemptionFor(file: string, hit: { readonly rule: string; readonly text: string }) {
+function exemptionFor(file: string, hit: Span & { readonly rule: string }) {
   const rule = FREE_TEXT_ARGV_RULES.find((candidate) => candidate.id === hit.rule);
   return EXEMPT.find(
     (entry) =>
@@ -320,13 +387,25 @@ function exemptionFor(file: string, hit: { readonly rule: string; readonly text:
       entry.rule === hit.rule &&
       hit.text.includes(entry.span) &&
       // A word, not a blank, stands in for the span, so a flag whose value it is still breaks the rule.
-      !rule?.hits(hit.text.replace(entry.span, "X")),
+      !rule?.hits({ ...hit, text: hit.text.replace(entry.span, "X") }),
   );
 }
 
-interface Span {
+interface TextLine {
   readonly line: number;
   readonly text: string;
+}
+
+interface Span extends TextLine {
+  /** The shells the text runs in; none for an HTML tag. */
+  readonly shells: ReadonlyArray<Shell>;
+  /** An HTML `<pre>` or `<code>` tag, whose element the guard refuses instead of reading. */
+  readonly htmlCode?: boolean;
+}
+
+/** A line and the shells whose continuation mark joins it to the next one. */
+interface CodeLine extends Span {
+  readonly joins: ReadonlyArray<Shell>;
 }
 
 interface CodeSpan {
@@ -381,30 +460,26 @@ function codeSpans(text: string): ReadonlyArray<CodeSpan> {
 }
 
 /**
- * The line without its mark when it goes on on the next one: a POSIX `\` no backslash escapes, which the shell
- * drops with the newline, or a PowerShell backtick after a blank, which keeps the blank.
+ * The line without its mark when it goes on on the next one in one of `joins`: a POSIX `\` no backslash
+ * escapes, which the shell drops with the newline, or a PowerShell backtick after a blank, which keeps the blank.
  */
-function continued(text: string): string | undefined {
+function continued(text: string, joins: ReadonlyArray<Shell>): string | undefined {
   let backslashes = 0;
   while (text[text.length - 1 - backslashes] === "\\") backslashes++;
-  return backslashes % 2 === 1 || /[ \t]`$/u.test(text) ? text.slice(0, -1) : undefined;
+  const posix = joins.includes("posix") && backslashes % 2 === 1;
+  const powershell = joins.includes("powershell") && /[ \t]`$/u.test(text);
+  return posix || powershell ? text.slice(0, -1) : undefined;
 }
 
-/** In a prompt's Markdown a backtick that closes a code span ends the line; a code block has no code spans. */
-const proseContinued = (text: string) =>
-  text.endsWith("`") && codeSpans(text).at(-1)?.end === text.length ? undefined : continued(text);
-
-function shellLines(
-  lines: ReadonlyArray<Span>,
-  continues: (text: string) => string | undefined,
-): ReadonlyArray<Span> {
+function shellLines(lines: ReadonlyArray<CodeLine>): ReadonlyArray<Span> {
   const joined: Array<Span> = [];
   let open: Span | undefined;
   for (const span of lines) {
-    const rest = continues(span.text);
+    const rest = continued(span.text, span.joins);
     const current = {
       line: open?.line ?? span.line,
       text: (open?.text ?? "") + (rest ?? span.text),
+      shells: span.shells,
     };
     if (rest === undefined) joined.push(current);
     open = rest === undefined ? undefined : current;
@@ -422,56 +497,37 @@ const markdown = unified()
 type MarkdownNode =
   | ReturnType<typeof markdown.parse>
   | ReturnType<typeof markdown.parse>["children"][number];
-type Point = NonNullable<MarkdownNode["position"]>["start"];
-const HTML_CODE_TAG_SOURCE = String.raw`<(\/?)(?:pre|code)(?=[\s/>])[^>]*>`;
-const HTML_CODE_TAG = new RegExp(`^${HTML_CODE_TAG_SOURCE}$`, "iu");
-const HTML_CODE_TAGS = new RegExp(HTML_CODE_TAG_SOURCE, "giu");
+const HTML_CODE_TAG = /^<(?:pre|code)(?=[\s/>])/iu;
 
 /**
- * Inline code, every line of a code block and the text of an HTML `<pre>` or `<code>` element, as CommonMark
- * reads them. A heredoc body counts too: telling stdin from argv takes more of the shell's grammar than a lint
+ * Inline code and every line of a code block, as CommonMark reads them, and each HTML `<pre>` or `<code>`
+ * tag. The guard refuses those elements instead of reading them: their text spans Markdown blocks and holds
+ * entities. A heredoc body counts too: telling stdin from argv takes more of the shell's grammar than a lint
  * can read without misreading, and a false hit is only reworded.
  */
 function commandSpans(text: string): ReadonlyArray<Span> {
   const spans: Array<Span> = [];
-  const codeLines = (code: string, first: number) =>
-    spans.push(
-      ...shellLines(
-        code.split(/\r?\n/u).map((line, i) => ({ line: first + i, text: line })),
-        continued,
-      ),
-    );
   const visit = (node: MarkdownNode) => {
     const start = node.position?.start;
     const line = start?.line ?? 1;
-    if (node.type === "inlineCode") spans.push({ line, text: node.value.replace(/\r?\n/gu, " ") });
+    if (node.type === "inlineCode")
+      spans.push({ line, text: node.value.replace(/\r?\n/gu, " "), shells: EITHER_SHELL });
     else if (node.type === "code") {
       const at = start?.offset ?? 0;
       // A fenced block's code starts on the line after its opening fence; an indented block's on its own.
-      const fenced = /^ {0,3}(?:`{3}|~{3})/u.test(text.slice(at, at + 6));
-      codeLines(node.value, fenced ? line + 1 : line);
-    } else if ("children" in node) visitChildren(node.children, node.position?.end);
-  };
-  // A nested tag, as `<code>` in `<pre>`, goes but its line breaks stay, so each line keeps its number.
-  const elementLines = (open: Point, end: Point | undefined) =>
-    codeLines(
-      text
-        .slice(open.offset, end?.offset)
-        .replace(HTML_CODE_TAGS, (tag) => tag.replace(/[^\n]/gu, "")),
-      open.line,
-    );
-  const visitChildren = (children: ReadonlyArray<MarkdownNode>, end: Point | undefined) => {
-    let depth = 0;
-    let open: Point | undefined;
-    for (const child of children) {
-      const tag = child.type === "html" ? HTML_CODE_TAG.exec(child.value) : null;
-      if (!tag) {
-        if (depth === 0) visit(child);
-      } else if (!tag[1]) {
-        if (depth++ === 0) open = child.position?.end;
-      } else if (depth > 0 && --depth === 0 && open) elementLines(open, child.position?.start);
-    }
-    if (depth > 0 && open) elementLines(open, end);
+      const first = /^ {0,3}(?:`{3}|~{3})/u.test(text.slice(at, at + 6)) ? line + 1 : line;
+      const shells = shellsOf(node.lang);
+      spans.push(
+        ...shellLines(
+          node.value
+            .split(/\r?\n/u)
+            .map((code, i) => ({ line: first + i, text: code, shells, joins: shells })),
+        ),
+      );
+    } else if (node.type === "html") {
+      if (HTML_CODE_TAG.test(node.value))
+        spans.push({ line, text: node.value, shells: [], htmlCode: true });
+    } else if ("children" in node) node.children.forEach(visit);
   };
   visit(markdown.parse(text));
   return spans;
@@ -482,7 +538,7 @@ function commandSpans(text: string): ReadonlyArray<Span> {
  * a command in a span ends where the span does and a span inside a command still stands as its argument. A
  * stdin dash or an `@file` span stays itself, so the flag before it still reads as taking a file form.
  */
-function promptCommands({ line, text }: Span): ReadonlyArray<Span> {
+function promptCommands({ line, text, shells }: Span): ReadonlyArray<Span> {
   const spans = codeSpans(text);
   let around = "";
   let from = 0;
@@ -491,14 +547,14 @@ function promptCommands({ line, text }: Span): ReadonlyArray<Span> {
     from = span.end;
   }
   return [
-    ...spans.map((span) => ({ line, text: span.code })),
-    { line, text: around + text.slice(from) },
+    ...spans.map((span) => ({ line, text: span.code, shells })),
+    { line, text: around + text.slice(from), shells },
   ];
 }
 
 const ruleHits = (spans: ReadonlyArray<Span>) =>
   spans.flatMap((span) =>
-    FREE_TEXT_ARGV_RULES.filter((rule) => rule.hits(span.text)).map((rule) => ({
+    FREE_TEXT_ARGV_RULES.filter((rule) => rule.hits(span)).map((rule) => ({
       ...span,
       rule: rule.id,
     })),
@@ -526,7 +582,7 @@ type Fill = (hole: ts.Node) => Lines;
  * renders as X, then as each text it holds. Every line counts as a command (promptCommands), since a prompt
  * can build its fences in ways no reading of the source follows.
  */
-function renderedLines(source: string): ReadonlyArray<ReadonlyArray<Span>> {
+function renderedLines(source: string): ReadonlyArray<ReadonlyArray<TextLine>> {
   const file = ts.createSourceFile("instructions.ts", source, ts.ScriptTarget.Latest, true);
   const lineAt = (position: number) => file.getLineAndCharacterOfPosition(position).line + 1;
   const isString = (node: ts.Node): boolean =>
@@ -629,8 +685,33 @@ function renderedLines(source: string): ReadonlyArray<ReadonlyArray<Span>> {
   );
 }
 
+// CommonMark's info string holds no backtick, so a line that goes on after one is prose with a code span.
+const FENCE = /^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`]*)(?:\s[^`]*)?$/u;
+
+/**
+ * A rendered prompt's lines: a fence's code runs in its language's shell and joins by that shell's marks;
+ * prose may run in either and joins only by a POSIX `\`, since a backtick that ends a prose line closes a
+ * code span.
+ */
+function promptLines(lines: ReadonlyArray<TextLine>): ReadonlyArray<CodeLine> {
+  let fence: { readonly marker: string; readonly shells: ReadonlyArray<Shell> } | undefined;
+  return lines.map(({ line, text }) => {
+    const mark = FENCE.exec(text);
+    const marker = mark?.[1] ?? "";
+    const closes =
+      fence !== undefined &&
+      !mark?.[2] &&
+      marker[0] === fence.marker[0] &&
+      marker.length >= fence.marker.length;
+    const code = closes ? undefined : fence?.shells;
+    if (closes) fence = undefined;
+    else if (!fence && mark) fence = { marker, shells: shellsOf(mark[2]) };
+    return { line, text, shells: code ?? EITHER_SHELL, joins: code ?? ["posix"] };
+  });
+}
+
 const promptSpans = (source: string) =>
-  renderedLines(source).map((lines) => shellLines(lines, proseContinued).flatMap(promptCommands));
+  renderedLines(source).map((lines) => shellLines(promptLines(lines)).flatMap(promptCommands));
 
 /** Each hit once, however many of a file's renderings show it. */
 function renderingHits(renderings: ReadonlyArray<ReadonlyArray<Span>>) {
@@ -721,6 +802,9 @@ describe("free text on the command line", () => {
       `acp-mcp-call "$tool" '{"task":"x"}'`,
       `acp-mcp-call \${tool} "$json"`,
       `& $env:T3_ACP_MCP_CALL $tool '{"task":"x"}'`,
+      `res=$(acp-mcp-call delegate_task '{"task":"x"}')`,
+      `res="$(acp-mcp-call delegate_task '{"task":"x"}')"`,
+      `echo $(acp-mcp-call delegate_task '{"task":"x"}')`,
     ])
       expect(flagged(inline), inline).toEqual(["inline-acp-arguments"]);
   });
@@ -733,6 +817,20 @@ describe("free text on the command line", () => {
     `node s foo</dev/null "$brief"`,
     `node s "arg">/tmp/out "$brief"`,
     `echo don't; node tools/rca.mjs decide "$brief"`,
+    `out=$(node tools/rca.mjs decide "$brief")`,
+    `out="$(node tools/rca.mjs decide "$brief")"`,
+    `node s "$(node tools/rca.mjs decide "$brief")" other`,
+    `node s "$(echo "(")" "$brief"`,
+    `node s $(echo '(') "$brief"`,
+    `node s "$(echo "a)b")" "$brief"`,
+    `node s "$(echo "a)b")"`,
+    `node s "\${foo:-"bar baz"}"`,
+    `node s <(cat foo) "$brief"`,
+    `node s >(tee log) "$brief"`,
+    `python3 -c'import sys; print(sys.argv)' -W "$brief"`,
+    `python3 -c'import sys; print(sys.argv)' -X "$brief"`,
+    `python3 -mmytool -W "$brief"`,
+    `node s "$brief" <in>out`,
   ])("flags %s, whose last argument is an expansion", (span) => {
     expect(flagged(span)).toEqual(["trailing-expansion"]);
   });
@@ -768,6 +866,10 @@ describe("free text on the command line", () => {
     `bash -o pipefail -c "$cmd"`,
     `bash -ec "$cmd"`,
     `node s "$x" &>/tmp/out other`,
+    `node --env-file-if-exists vars -e "$code"`,
+    `node --disable-warning ExperimentalWarning -e "$code"`,
+    `node --redirect-warnings log -e "$code"`,
+    `acp-mcp-call delegate_task - <in>out`,
   ])("passes %s, which carries no inline free text", (span) => {
     expect(flagged(span)).toEqual([]);
   });
@@ -788,13 +890,28 @@ describe("free text on the command line", () => {
     ["options before the script", `node${" -a".repeat(4000)} s "$x" word`],
     ["redirects between arguments", `node s${" 2>a".repeat(4000)} "$x" word`],
     ["backticks between arguments", `node s${" `a".repeat(4001)} "$x" word`],
+    ["nested substitutions", `node s ${"$(".repeat(4000)}x "$x" word`],
+    ["unclosed quotes in parameter expansions", `node s ${'"${'.repeat(3000)} "$x" word`],
+    ["unclosed single quotes", `node s "$x" ${"'a ".repeat(8000)}word`],
+    ["PowerShell braced variables nothing closes", `node s "$x" ${"${a ".repeat(8000)}word`],
   ])("checks a span with %s in linear time", (_, span) => {
     const cpuBefore = process.cpuUsage();
 
-    const hits = ruleHits([{ line: 1, text: span }]);
+    const hits = ruleHits([{ line: 1, text: span, shells: EITHER_SHELL }]);
 
     const cpu = process.cpuUsage(cpuBefore);
     expect(hits).toEqual([]);
+    expect((cpu.user + cpu.system) / 1000).toBeLessThan(250);
+  });
+
+  it("reads a long run of unfinished HTML tags in linear time", () => {
+    const markdown = `<pre>${"<code ".repeat(10_000)}</pre>`;
+    const cpuBefore = process.cpuUsage();
+
+    const hits = freeTextArgvHits(markdown);
+
+    const cpu = process.cpuUsage(cpuBefore);
+    expect(hits.map((hit) => hit.rule)).toEqual(["html-code-element"]);
     expect((cpu.user + cpu.system) / 1000).toBeLessThan(250);
   });
 
@@ -802,7 +919,7 @@ describe("free text on the command line", () => {
     const line = Array.from({ length: 1500 }, (_, i) => "`".repeat(i + 1)).join(" x ");
     const cpuBefore = process.cpuUsage();
 
-    const commands = promptCommands({ line: 1, text: line });
+    const commands = promptCommands({ line: 1, text: line, shells: EITHER_SHELL });
 
     const cpu = process.cpuUsage(cpuBefore);
     expect(commands).toHaveLength(1);
@@ -859,15 +976,34 @@ describe("free text on the command line", () => {
       [[1, "trailing-expansion"]],
     ],
     [
-      "an HTML code element",
+      "an HTML code element, which it refuses to read",
       "<pre><code>echo start\nacp-mcp-call delegate_task '{}'\n</code></pre>",
-      [[2, "inline-acp-arguments"]],
+      [
+        [1, "html-code-element"],
+        [1, "html-code-element"],
+      ],
     ],
     [
-      "a command right after an HTML code tag",
-      '<pre><code>node tools/rca.mjs decide "$brief"</code></pre>',
-      [[1, "trailing-expansion"]],
+      "an HTML code element holding a blank line",
+      "<pre>\necho start\n\nacp-mcp-call delegate_task '{}'\n</pre>",
+      [[1, "html-code-element"]],
     ],
+    [
+      "an HTML code element holding a shell comment",
+      "Run:\n<code>\n# send\nacp-mcp-call delegate_task '{}'\n</code>",
+      [[2, "html-code-element"]],
+    ],
+    [
+      "a self-closing HTML code tag",
+      "<code/> (never pass --comment inline)",
+      [[1, "html-code-element"]],
+    ],
+    [
+      "an HTML code element with entities",
+      "<code>node tools/rca.mjs decide &quot;$brief&quot;</code>",
+      [[1, "html-code-element"]],
+    ],
+    ["an HTML tag inside a code span", "Write `<code>` or `<pre>` for a value.", []],
     [
       "a code span in an HTML details element",
       "<details>\n`acp-mcp-call delegate_task '{}'`\n</details>",
@@ -920,6 +1056,12 @@ describe("free text on the command line", () => {
       [[2, "trailing-expansion"]],
     ],
     ["as the code of -e", "node -e `cat code.js`", []],
+    ["in an assignment", 'out=`node tools/rca.mjs decide "$brief"`', [[2, "trailing-expansion"]]],
+    [
+      "holding acp-mcp-call",
+      'res=`acp-mcp-call delegate_task \'{"task":"x"}\'`',
+      [[2, "inline-acp-arguments"]],
+    ],
   ])("reads a backtick command substitution in a fenced command %s", (_, command, hits) => {
     const fence = ["```sh", command, "```"].join("\n");
     expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
@@ -980,6 +1122,39 @@ describe("free text on the command line", () => {
     ],
   ])("reads a command continued with %s as one line", (_, fence, hits) => {
     expect(freeTextArgvHits(fence.join("\n")).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+  });
+
+  it.each([
+    [
+      "in a PowerShell fence",
+      '```powershell\nnode tools/rca.mjs decide --a "1`t2" "$brief"; echo "3`n4"\n```',
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "before an escaped quote in a PowerShell fence",
+      '```powershell\nnode tools/rca.mjs decide "x`"y" "$brief"\n```',
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "in a code span, which either shell may run",
+      'Run ``node tools/rca.mjs decide "x`"y" "$brief"`` now.',
+      [[1, "trailing-expansion"]],
+    ],
+  ])("reads PowerShell's backtick escapes in a string %s", (_, markdown, hits) => {
+    expect(freeTextArgvHits(markdown).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+  });
+
+  it.each([
+    [
+      "an escaped character in a PowerShell fence",
+      'export const P = ["```powershell", \'node tools/rca.mjs decide --title "x`ty" `\', \'  "$brief"\', "```"].join("\\n");',
+    ],
+    [
+      "a code span continued with a backslash",
+      "export const P = ['Run `node s \\\\', '\"$brief\" `', 'when finished.'].join(\"\\n\");",
+    ],
+  ])("reads a TypeScript command continued after %s as one line", (_, source) => {
+    expect(renderedHits(source).map((hit) => hit.rule)).toEqual(["trailing-expansion"]);
   });
 
   it("reads a TypeScript command continued onto the next line as one line", () => {
@@ -1175,9 +1350,10 @@ describe("free text on the command line", () => {
 
   it("exempts a listed span only when nothing else on its line breaks a rule", () => {
     const span = "t3 workflow cancel <run> [--reason '<why>']";
-    const hit = { rule: "inline-free-text-flag", text: span };
-    const extra = { rule: "inline-free-text-flag", text: `${span} --comment "x"` };
-    const valueOf = { rule: "inline-free-text-flag", text: `cmd --comment=${span}` };
+    const at = { line: 1, shells: EITHER_SHELL, rule: "inline-free-text-flag" };
+    const hit = { ...at, text: span };
+    const extra = { ...at, text: `${span} --comment "x"` };
+    const valueOf = { ...at, text: `cmd --comment=${span}` };
     expect([
       exemptionFor("docs/user/workflows.md", hit)?.span,
       exemptionFor("docs/user/workflows.md", extra),
