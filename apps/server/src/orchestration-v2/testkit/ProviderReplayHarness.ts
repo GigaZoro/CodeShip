@@ -439,17 +439,12 @@ export function layerWithRegistry<Error>(
           Layer.provide(layerVcsDriverRegistry),
           Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         );
+  const layerWorkspaceFolders = WorkspaceFolders.layer.pipe(
+    Layer.provide(layerStores),
+    Layer.provide(TaskFolderStore.layer.pipe(Layer.provide(layerDatabase))),
+  );
   const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        layerCheckpointStore,
-        IdAllocator.layer,
-        WorkspaceFolders.layer.pipe(
-          Layer.provide(layerStores),
-          Layer.provide(TaskFolderStore.layer.pipe(Layer.provide(layerDatabase))),
-        ),
-      ),
-    ),
+    Layer.provide(Layer.mergeAll(layerCheckpointStore, IdAllocator.layer, layerWorkspaceFolders)),
   );
   const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
     Layer.provide(IdAllocator.layer),
@@ -597,6 +592,7 @@ export function layerWithRegistry<Error>(
         layerRunExecutionServiceProvided,
         layerServerSettings,
         TaskFolderStore.layer.pipe(Layer.provide(layerDatabase)),
+        layerWorkspaceFolders,
         ThreadForkService.layer,
         layerGitVcsDriver,
       ),

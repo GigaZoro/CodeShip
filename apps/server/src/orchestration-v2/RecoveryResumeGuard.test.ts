@@ -29,6 +29,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { limitRecoveryDeclined } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -42,21 +43,30 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { deliverContextHandoffs } from "./ContextHandoffDelivery.ts";
+import * as AccountRouting from "./AccountRouting.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import { backgroundWorkStoppedNoticeId } from "./RestartBackgroundNote.ts";
 import { abortDisposition, abortNotification, storedGuardRequest } from "./RunAbort.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
+import { continueRestartedRun } from "./RestartContinuation.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
   classifyRecoverySend,
@@ -69,6 +79,7 @@ import {
   SCARCITY_REMAINING_PERCENT_THRESHOLD,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
+import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
@@ -79,6 +90,7 @@ const CLAUDE_A = ProviderInstanceId.make("claudeAgent");
 const CODEX_A = ProviderInstanceId.make("codex");
 const ANTIGRAVITY_A = ProviderInstanceId.make("antigravity");
 const ANTIGRAVITY_B = ProviderInstanceId.make("antigravity_b");
+const CLAUDE_B = ProviderInstanceId.make("claude_b");
 
 const T0 = DateTime.makeUnsafe("2026-12-08T10:00:00.000Z");
 const T0_MS = DateTime.toEpochMillis(T0);
@@ -254,7 +266,12 @@ function makeFakeAdapter(input: {
 function makeMultiProviderHarness(
   name: string,
   initialProviders: ReadonlyArray<ServerProvider>,
-  options?: { readonly supportsSteeringByInterruptRestart?: boolean },
+  options?: {
+    readonly supportsSteeringByInterruptRestart?: boolean;
+    readonly wrapProjectionStore?: (
+      store: ProjectionStore.ProjectionStoreV2Shape,
+    ) => ProjectionStore.ProjectionStoreV2Shape;
+  },
 ) {
   return Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace(name);
@@ -344,6 +361,9 @@ function makeMultiProviderHarness(
       providerRegistry: layerProviderRegistry,
       runEffectWorker: false,
       inMemoryCheckpoints: true,
+      ...(options?.wrapProjectionStore === undefined
+        ? {}
+        : { wrapProjectionStore: options.wrapProjectionStore }),
     });
     // The gate's tests make their own repositories; the harness keeps its Git to itself.
     const layerGit = GitVcsDriver.layer.pipe(
@@ -1029,15 +1049,19 @@ describe("RecoveryResumeGuard pure policy", () => {
 });
 
 describe("Orchestrator recovery guards end-to-end", () => {
-  const guardHarness = (name: string) =>
-    makeMultiProviderHarness(name, [
-      makeProvider({
-        instanceId: CLAUDE_A,
-        driver: CLAUDE_DRIVER,
-        model: "claude-opus-4-6",
-        remainingPercent: 80,
-      }),
-    ]);
+  const guardHarness = (name: string, options?: Parameters<typeof makeMultiProviderHarness>[2]) =>
+    makeMultiProviderHarness(
+      name,
+      [
+        makeProvider({
+          instanceId: CLAUDE_A,
+          driver: CLAUDE_DRIVER,
+          model: "claude-opus-4-6",
+          remainingPercent: 80,
+        }),
+      ],
+      options,
+    );
 
   const guardFixture = (cwd: string, siblings: ReadonlyArray<ThreadId> = []) =>
     Effect.gen(function* () {
@@ -3302,6 +3326,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
       readonly branch?: string;
       readonly scopeKey?: SpawnScopeKey;
       readonly stoppedBy?: "person" | "usage-limit" | "usage-hold";
+      readonly modelSelection?: { readonly instanceId: ProviderInstanceId; readonly model: string };
       readonly scheduledTaskId?: ScheduledTaskId;
       /** An agent's messages queued behind the run before it stopped. */
       readonly queuedBehind?: ReadonlyArray<string>;
@@ -3315,7 +3340,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
         projectId,
         threadId,
         title: threadId,
-        modelSelection: { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
+        modelSelection: input.modelSelection ?? { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: input.branch ?? null,
@@ -3535,6 +3560,64 @@ describe("Orchestrator recovery guards end-to-end", () => {
       return { root, checkout, worktree, commit, git };
     });
 
+    /**
+     * A task folder laid out with no repository, in which its agent later checked out the project's
+     * repository on `feature/repo-a`. The thread works in the folder itself.
+     */
+    const laterTaskFolderCheckout = Effect.fnUntraced(function* (
+      fixture: Effect.Success<ReturnType<typeof gitWorktree>>,
+    ) {
+      const path = yield* Path.Path;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const projects = yield* ProjectStore.ProjectStoreV2.pipe(Effect.provide(ProjectStore.layer));
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      yield* projects.apply({
+        sequence: 0,
+        eventId: EventId.make(`created:${projectId}`),
+        aggregateKind: "project",
+        aggregateId: projectId,
+        occurredAt: createdAt,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "project.created",
+        payload: {
+          projectId,
+          title: "Resume gate",
+          workspaceRoot: fixture.root,
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt,
+          updatedAt: createdAt,
+        },
+      });
+      const taskFolders = yield* TaskFolderStore.TaskFolderStore.pipe(
+        Effect.provide(TaskFolderStore.layer),
+      );
+      const folderRoot = path.join(fixture.root, "task");
+      yield* fileSystem.makeDirectory(folderRoot, { recursive: true });
+      yield* taskFolders.put({
+        root: folderRoot,
+        projectId,
+        projectRoot: fixture.root,
+        anchor: fixture.root,
+        projectPath: folderRoot,
+        projectIsWorktree: false,
+        repositories: [],
+      });
+      const repository = path.join(folderRoot, "project");
+      yield* fixture.git(fixture.checkout, [
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feature/repo-a",
+        repository,
+      ]);
+      return { folderRoot, repository };
+    });
+
     /** Makes `childId` a delegate of `parentId` as delegation records it, or its fork. */
     const delegateOf = Effect.fnUntraced(function* (
       childId: ThreadId,
@@ -3596,10 +3679,10 @@ describe("Orchestrator recovery guards end-to-end", () => {
       reason: "reason" in error ? error.reason : undefined,
     });
 
-    const gateHarness = (name: string) =>
+    const gateHarness = (name: string, options?: Parameters<typeof guardHarness>[1]) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(T0_MS);
-        return yield* guardHarness(name);
+        return yield* guardHarness(name, options);
       });
 
     it.effect.each(resumers)(
@@ -3733,6 +3816,36 @@ describe("Orchestrator recovery guards end-to-end", () => {
               {
                 tag: refusal._tag,
                 reason: "reason" in refusal ? refusal.reason : undefined,
+                cliStarts: yield* cliStartsFor(harness.turns, threadId),
+              },
+              { tag: "OrchestratorResumeRefusedError", reason: "branch_moved", cliStarts: 0 },
+            );
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+    );
+
+    it.effect(
+      "refuses a resume once a repository checked out into its task folder later moved its branch",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("resume-gate-later-task-folder-checkout");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const fixture = yield* gitWorktree();
+            const { folderRoot, repository } = yield* laterTaskFolderCheckout(fixture);
+            const threadId = ThreadId.make("thread:later-checkout-moved");
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: folderRoot,
+              branch: "feature/repo-a",
+            });
+            yield* fixture.commit(repository, "someone-else.txt", T0_S + 60);
+            const refusal = yield* orchestrator
+              .dispatch(resumeCommand("network recovery", threadId, run.id, "later-checkout"))
+              .pipe(Effect.flip);
+            assert.deepEqual(
+              {
+                ...refusalOf(refusal),
                 cliStarts: yield* cliStartsFor(harness.turns, threadId),
               },
               { tag: "OrchestratorResumeRefusedError", reason: "branch_moved", cliStarts: 0 },
@@ -4249,6 +4362,148 @@ describe("Orchestrator recovery guards end-to-end", () => {
         }),
     );
 
+    /**
+     * The usage-limit recovery worker over the harness, failing over to a second Claude account
+     * with room. Each run of `sweep` is one tick; `dispatched` lists the continuations it sent.
+     */
+    const limitSweeper = Effect.fnUntraced(function* () {
+      const sweeps = new Map<string, Effect.Effect<void>>();
+      const dispatched: Array<string> = [];
+      const settings = ServerSettings.layerTest({
+        autoResumeLimitedThreads: true,
+        failoverLimitedThreads: true,
+        redeemUsageResets: false,
+        providerInstances: { [CLAUDE_B]: { driver: CLAUDE_DRIVER } },
+      });
+      const layerThreads = Layer.effect(
+        ThreadManagementService.ThreadManagementService,
+        Effect.map(ThreadManagementService.ThreadManagementService, (threads) => ({
+          ...threads,
+          dispatch: ((command, recorder) =>
+            Effect.suspend(() => {
+              dispatched.push(command.commandId);
+              return recorder === undefined
+                ? threads.dispatch(command)
+                : threads.dispatch(command, recorder);
+            })) as typeof threads.dispatch,
+        })),
+      ).pipe(
+        Layer.provide(ThreadManagementService.layer),
+        Layer.provide(settings),
+        Layer.provide(CommandReceiptStore.layer),
+      );
+      yield* Layer.build(
+        UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerThreads,
+              settings,
+              Layer.succeed(Scheduler.Scheduler, {
+                register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                  Effect.gen(function* () {
+                    const context = yield* Effect.context<R>();
+                    sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+                  }),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([
+                  makeProvider({
+                    instanceId: CLAUDE_A,
+                    driver: CLAUDE_DRIVER,
+                    model: "claude-opus-4-6",
+                    remainingPercent: 0,
+                  }),
+                  makeProvider({
+                    instanceId: CLAUDE_B,
+                    driver: CLAUDE_DRIVER,
+                    model: "claude-opus-4-6",
+                    remainingPercent: 80,
+                  }),
+                  makeProvider({ instanceId: CODEX_A, driver: CODEX_DRIVER, model: "gpt-5.4" }),
+                ]),
+                streamChanges: Stream.never,
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              Layer.mock(AccountRouting.AccountRouting)({
+                releaseAllowedHolds: Effect.succeed(false),
+                creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
+              }),
+            ),
+          ),
+        ),
+      );
+      return { sweep: Effect.suspend(() => sweeps.get("usage-limit-recovery")!), dispatched };
+    });
+
+    it.effect.each([
+      { state: "no recovery record", arm: null },
+      { state: "an arm that left auto-resume unset", arm: { snooze: false } },
+      { state: "an armed auto-resume", arm: { autoResume: true } },
+    ] as const)(
+      "declines a usage-limit recovery the gate refuses its failover, with $state",
+      ({ arm }) =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("resume-gate-failover-decline");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const scopeKey = SpawnScopeKey.make("ado:10774:failover");
+            const threadId = ThreadId.make("thread:failover-scope-taken");
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: harness.cwd,
+              scopeKey,
+              stoppedBy: "usage-limit",
+            });
+            const resetAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+            if (arm !== null)
+              yield* orchestrator.dispatch({
+                type: "thread.limit-recovery.arm",
+                commandId: CommandId.make("failover-decline-arm"),
+                threadId,
+                limitRecovery: { runId: run.id, resetAt, ...arm },
+              });
+            const bystanderId = ThreadId.make("thread:failover-bystander");
+            const bystanderRun = yield* stoppedRun({
+              threadId: bystanderId,
+              worktreePath: harness.cwd,
+              stoppedBy: "usage-limit",
+              modelSelection: { instanceId: CODEX_A, model: "gpt-5.4" },
+            });
+            yield* orchestrator.dispatch({
+              type: "thread.limit-recovery.arm",
+              commandId: CommandId.make("failover-bystander-arm"),
+              threadId: bystanderId,
+              limitRecovery: { runId: bystanderRun.id, resetAt, autoResume: true },
+            });
+            yield* TestClock.adjust("1 minute");
+            yield* createThread({
+              threadId: ThreadId.make("thread:failover-scope-holder"),
+              worktreePath: harness.cwd,
+              scopeKey,
+            });
+            const { sweep, dispatched } = yield* limitSweeper();
+            yield* sweep;
+            yield* TestClock.adjust("1 minute");
+            yield* sweep;
+            const recoveryOf = Effect.fnUntraced(function* (id: ThreadId) {
+              const { thread } = yield* orchestrator.getThreadProjection(id);
+              return thread.limitRecovery;
+            });
+            // A reset-time arm would turn the recovery back on, so a declined one shows none ran.
+            const recovery = yield* recoveryOf(threadId);
+            assert.deepEqual(
+              {
+                failovers: dispatched.filter((id) => id.startsWith("limit-failover:")).length,
+                declined: limitRecoveryDeclined(recovery, run.id),
+                bystander: (yield* recoveryOf(bystanderId))?.autoResume,
+                cliStarts: yield* cliStartsFor(harness.turns, threadId),
+              },
+              { failovers: 1, declined: true, bystander: true, cliStarts: 0 },
+            );
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+    );
+
     describe("a scheduled run a newer run overtook", () => {
       const taskId = ScheduledTaskId.make("task:governance");
       const threadId = ThreadId.make("thread:overtaken");
@@ -4571,6 +4826,35 @@ describe("Orchestrator recovery guards end-to-end", () => {
         }),
       );
 
+      it.effect(
+        "resumes it while a repository checked out into its task folder later holds commits main lacks",
+        () =>
+          Effect.gen(function* () {
+            const harness = yield* gateHarness("stale-held-later-task-folder-checkout");
+            yield* Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const fixture = yield* gitWorktree();
+              const { folderRoot, repository } = yield* laterTaskFolderCheckout(fixture);
+              yield* fixture.commit(repository, "repo-a-fix.txt", T0_S - 60);
+              const run = yield* stoppedRun({
+                threadId,
+                worktreePath: folderRoot,
+                branch: "feature/repo-a",
+                scheduledTaskId: taskId,
+              });
+              yield* overtake();
+              yield* orchestrator.dispatch(
+                resumeCommand("network recovery", threadId, run.id, "held-later-checkout"),
+              );
+              assert.deepEqual(yield* outcome(yield* cliStartsFor(harness.turns, threadId)), {
+                settled: null,
+                skipped: false,
+                cliStarts: 1,
+              });
+            }).pipe(Effect.provide(harness.layer), Effect.scoped);
+          }),
+      );
+
       it.effect("refuses an agent's queue resume while the run holds work, settling nothing", () =>
         Effect.gen(function* () {
           const harness = yield* gateHarness("stale-held-queue-resume");
@@ -4667,6 +4951,144 @@ describe("Orchestrator recovery guards end-to-end", () => {
                   settled: "agent_started_complete",
                   skipped: true,
                   cliStarts: 0,
+                },
+              );
+            }).pipe(Effect.provide(harness.layer), Effect.scoped);
+          }),
+      );
+
+      it.effect(
+        "defers while its Stop markers cannot be read, then skips it on the same command",
+        () =>
+          Effect.gen(function* () {
+            const unreadable = yield* Ref.make(false);
+            const harness = yield* gateHarness("stale-unreadable-stop-markers", {
+              wrapProjectionStore: (store) => ({
+                ...store,
+                getThreadRecords: (threadId, fields, filter) =>
+                  Effect.flatMap(Ref.get(unreadable), (failing) =>
+                    failing && filter?.turnItemTypes?.includes("run_interrupt_request") === true
+                      ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+                      : store.getThreadRecords(threadId, fields, filter),
+                  ),
+              }),
+            });
+            yield* Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const { worktree } = yield* gitWorktree();
+              const run = yield* stoppedRun({
+                threadId,
+                worktreePath: worktree,
+                branch: "feature/gate",
+                scheduledTaskId: taskId,
+              });
+              yield* overtake();
+              const resume = resumeCommand("network recovery", threadId, run.id, "unreadable-stop");
+              yield* Ref.set(unreadable, true);
+              const deferral = yield* orchestrator.dispatch(resume).pipe(Effect.flip);
+              yield* Ref.set(unreadable, false);
+              yield* orchestrator.dispatch(resume);
+              assert.deepEqual(
+                {
+                  deferred: deferral._tag,
+                  ...(yield* outcome(yield* cliStartsFor(harness.turns, threadId))),
+                },
+                {
+                  deferred: "OrchestratorRecoveryDeferredError",
+                  settled: "agent_started_complete",
+                  skipped: true,
+                  cliStarts: 0,
+                },
+              );
+            }).pipe(Effect.provide(harness.layer), Effect.scoped);
+          }),
+      );
+
+      it.effect(
+        "skips it without settling the chat while a restart still owes its newer run a start",
+        () =>
+          Effect.gen(function* () {
+            const harness = yield* gateHarness("stale-skip-before-restart-retry");
+            yield* Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+              const { worktree } = yield* gitWorktree();
+              const run = yield* stoppedRun({
+                threadId,
+                worktreePath: worktree,
+                branch: "feature/gate",
+                scheduledTaskId: taskId,
+              });
+              // The stopped run's workspace preparation had ended, so the restart stops none of its work.
+              const sink = yield* EventSink.EventSinkV2;
+              const preparation = (yield* orchestrator.getThreadProjection(
+                threadId,
+              )).turnItems.find(
+                (item) => item.runId === run.id && item.type === "command_execution",
+              )!;
+              yield* sink.write({
+                commandId: CommandId.make("prepared:older"),
+                events: [
+                  {
+                    id: EventId.make("prepared:older"),
+                    type: "turn-item.updated",
+                    threadId,
+                    runId: run.id,
+                    occurredAt: yield* DateTime.now,
+                    payload: {
+                      ...preparation,
+                      status: "completed",
+                      completedAt: yield* DateTime.now,
+                    },
+                  },
+                ],
+              });
+              yield* overtake();
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("start:next-occurrence"),
+                messageId: MessageId.make("start:next-occurrence"),
+                threadId,
+                scheduledTaskId: taskId,
+                text: "Do the work.",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "agent",
+                creationSource: "mcp",
+              });
+              yield* recovery.reconcile("startup");
+              const newer = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (candidate) => candidate.id !== run.id,
+              )!;
+              yield* orchestrator.dispatch(
+                resumeCommand("network recovery", threadId, run.id, "before-restart-retry"),
+              );
+              yield* continueRestartedRun({ threadId, sourceRunId: newer.id }).pipe(
+                Effect.provide(
+                  Layer.merge(
+                    Layer.mock(ThreadManagementService.ThreadManagementService)({
+                      dispatch: orchestrator.dispatch,
+                      getThreadRecords: orchestrator.getThreadRecords,
+                      recoverDelegatedTask: orchestrator.recoverDelegatedTask,
+                    }),
+                    ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+                  ),
+                ),
+              );
+              const cliStarts = yield* cliStartsFor(harness.turns, threadId);
+              const { runs } = yield* orchestrator.getThreadProjection(threadId);
+              assert.deepEqual(
+                {
+                  cutBefore: newer.status,
+                  statuses: runs.map((candidate) => candidate.status),
+                  ...(yield* outcome(cliStarts)),
+                },
+                {
+                  cutBefore: "cancelled",
+                  statuses: ["cancelled", "running"],
+                  settled: null,
+                  skipped: true,
+                  cliStarts: 1,
                 },
               );
             }).pipe(Effect.provide(harness.layer), Effect.scoped);
@@ -4883,17 +5305,32 @@ describe("Orchestrator recovery guards end-to-end", () => {
                   senderThreadId: delegator,
                 })
                 .pipe(Effect.result);
+              const { turnItems: markers } =
+                yield* (yield* ProjectionStore.ProjectionStoreV2).getThreadRecords(
+                  threadId,
+                  ["turnItems"],
+                  {
+                    turnItemTypes: ["run_interrupt_request"],
+                    turnItemRunIds: [run.id],
+                  },
+                );
               const actual = {
                 skipped,
                 refusal: Result.isFailure(delegatorResume)
                   ? refusalOf(delegatorResume.failure)
                   : null,
                 cliStarts: yield* cliStartsFor(harness.turns, threadId),
+                // The skip leaves the person's Stop as they made it.
+                markers: markers.map((marker) => ({
+                  message: marker.type === "run_interrupt_request" ? marker.message : null,
+                  updatedAt: DateTime.formatIso(marker.updatedAt),
+                })),
               };
               assert.deepEqual<typeof actual>(actual, {
                 skipped: { settled: "agent_started_complete", skipped: true, cliStarts: 0 },
                 refusal: { tag: "OrchestratorResumeRefusedError", reason: "stopped" },
                 cliStarts: 0,
+                markers: [{ message: "Stopped by its person", updatedAt: DateTime.formatIso(now) }],
               });
             }).pipe(Effect.provide(harness.layer), Effect.scoped);
           }),

@@ -251,14 +251,14 @@ function waitingRunId(
   return thread.latestRunId;
 }
 
-const LIMIT_RESET_RESUME = "limit-reset-resume";
+const LIMIT_RESET_RESUME: ProjectionStore.LimitContinuationKind = "limit-reset-resume";
 
 /**
  * Continues a limited thread's run, restarting it when its provider holds it, optionally on another
  * account.
  */
 function continueLimitedRun(
-  kind: "limit-failover" | typeof LIMIT_RESET_RESUME,
+  kind: ProjectionStore.LimitContinuationKind,
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   runId: RunId,
   target?: ModelSelection,

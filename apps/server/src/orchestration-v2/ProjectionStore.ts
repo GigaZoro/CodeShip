@@ -239,6 +239,12 @@ export type ProjectionStoreV2Error = typeof ProjectionStoreV2Error.Type;
 /** Starts the message id of a run sent to another account after an OAuth refresh failure. */
 export const AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX = "auth-refresh-failover:";
 
+/** The usage-limit worker's continuations of a limited run on another account or a reset credit. */
+const LIMIT_CONTINUATION_KINDS = ["limit-failover", "limit-reset-resume"] as const;
+export type LimitContinuationKind = (typeof LIMIT_CONTINUATION_KINDS)[number];
+export const isLimitContinuationMessage = (messageId: string) =>
+  LIMIT_CONTINUATION_KINDS.some((kind) => messageId.startsWith(`${kind}:`));
+
 /** A thread whose latest run a rejected login stopped. */
 export type ProjectionSignedOutCandidate = Pick<
   OrchestrationV2ThreadShell,

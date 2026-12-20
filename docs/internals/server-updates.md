@@ -252,9 +252,10 @@ continuation of the run instead of checking eligibility itself; only a send from
 bypasses it. The chat's own delegator, its subagent parent or the machine that delegated it, passes
 it too, but may reopen a chat that was settled, since it owns the chat's work; a fork's source chat
 is no delegator. The gate refuses a closed chat, a run that a person's or an agent's Stop reached
-(neither a run guard's own abort nor the Stop of a stale-occurrence skip counts), a scope key that a
-later chat took over, and a run whose worktree branch, or a branch of a repository in its task
-folder, moved after it stopped, snoozed or not. It reads the move from the reflog, so `main` moving
+(neither a run guard's own abort nor the Stop of a stale-occurrence skip counts, and a skip leaves a
+person's earlier Stop as it was), a scope key that a later chat took over, and a run whose worktree
+branch, or a branch of a repository in its task folder, even one checked out there later, moved
+after it stopped, snoozed or not. It reads the move from the reflog, so `main` moving
 does not count, and neither does a move that left HEAD where it was or one made while a chat that
 settled later still shared the worktree. A run held for its usage limit stopped when the hold
 began. A refusal is recorded on the run and is final, so a usage-limit recovery, its failover
@@ -268,8 +269,8 @@ each repository; a project checkout and a fork's worktree do not count. A reposi
 read, or one with no remote default branch to compare with, counts as holding work. Held work sends
 the run to the gate instead, because only that run can land the work and release the claim it took
 for it, and an agent's queue resume is refused until it does. A clean skip settles the chat, or,
-when a newer occurrence is already queued in it, cancels only the obsolete run and leaves the chat
-open for that occurrence.
+when a newer occurrence is already queued in it or a restart still owes a newer message its start,
+cancels only the obsolete run and leaves the chat open for that newer one.
 
 Restart continuation is an environment-owned preference, on by default. A
 `settings.json` that fails to decode keeps the default unless its raw text still shows

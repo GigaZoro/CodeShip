@@ -40,6 +40,7 @@ import {
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2AppThread,
+  type OrchestrationV2LimitRecovery,
   OrchestrationV2Command,
   type ThreadAutoSettledReason,
   type OrchestrationV2OrganizeAfterRun,
@@ -158,6 +159,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
@@ -185,6 +187,7 @@ import {
 import { nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
 
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import {
@@ -239,6 +242,7 @@ import { commonSource, notificationTurnItem } from "@t3tools/provider-core/serve
 import {
   backgroundWorkStoppedNoticeId,
   continuationFailedBeforePrompt,
+  cancelledBeforeStart,
   continuationSource,
   continuationStartRetryDelayMs,
   delegatedWorkSource,
@@ -296,6 +300,7 @@ import {
   emptyProjection,
   threadShellFromProjection,
   ProjectionStoreV2,
+  ProjectionStoreV2Error,
   type ProjectionStoreV2Shape,
   type ProjectionRecordField,
   type ProjectionTimelinePage,
@@ -309,6 +314,7 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
   type ActiveReviewTask,
+  isLimitContinuationMessage,
 } from "./ProjectionStore.ts";
 import {
   openingTurnOf,
@@ -599,6 +605,14 @@ export class OrchestratorRepoCapQueueHeldError extends Schema.TaggedError<Orches
 }
 
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
+const isProjectionStoreV2Error = Schema.is(ProjectionStoreV2Error);
+
+/** A projection read that failed, whichever way the command wrapped it. */
+const isProjectionReadFailure = (
+  error: unknown,
+): error is OrchestratorProjectionError | OrchestratorDispatchError =>
+  isOrchestratorProjectionError(error) ||
+  (isOrchestratorDispatchError(error) && isProjectionStoreV2Error(error.cause));
 
 export function isStaleDispatchError(error: unknown): boolean {
   let current = error;
@@ -1991,13 +2005,41 @@ function usageHoldItem(
   turnItems: OrchestrationV2ThreadProjection["turnItems"],
 ) {
   return turnItems.find(
-    (item) =>
+    (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
       item.type === "error" &&
       item.runId === run.id &&
       item.nodeId === run.rootNodeId &&
       item.status === "running" &&
       item.failure.class === "usage_limit",
   );
+}
+
+/** The reset a usage limit named when it failed or holds `run`, if any. */
+function usageLimitResetOf(
+  run: OrchestrationV2Run,
+  turnItems: OrchestrationV2ThreadProjection["turnItems"],
+): string | null {
+  const failure =
+    latestRootProviderFailure(run, turnItems) ?? usageHoldItem(run, turnItems)?.failure;
+  return failure?.class === "usage_limit" &&
+    failure.resetAt != null &&
+    Number.isFinite(Date.parse(failure.resetAt))
+    ? failure.resetAt
+    : null;
+}
+
+/** A run's usage-limit recovery with auto-resume declined, as a Stop or a refused resume leaves it. */
+function declinedLimitRecovery(
+  recovery: Pick<OrchestrationV2LimitRecovery, "runId" | "resetAt" | "snooze">,
+  requestId: CommandId,
+): OrchestrationV2LimitRecovery {
+  return {
+    runId: recovery.runId,
+    resetAt: recovery.resetAt,
+    autoResume: false,
+    ...(recovery.snooze === undefined ? {} : { snooze: recovery.snooze }),
+    requestId,
+  };
 }
 
 /** What the resume gate needs of the command it answers. */
@@ -2633,6 +2675,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
+  const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -5505,17 +5548,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null)),
       projection.thread.projectId,
     );
-    const cutCandidates = continues
-      ? projection.runs.filter((run) => run.status === "cancelled")
-      : [];
-    const { turnItems: cutNotices } =
-      cutCandidates.length === 0
-        ? { turnItems: [] }
-        : yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
-            turnItemTypes: ["system_notice"],
-            turnItemRunIds: cutCandidates.map((run) => run.id),
-          });
-    const cutRuns = cutCandidates.filter((run) => cutByRestart(run, cutNotices));
+    const cutRuns = yield* restartCutRuns(
+      threadId,
+      continues ? projection.runs.filter((run) => run.status === "cancelled") : [],
+    );
     const released = held.filter(
       (run) =>
         run.queueHeldByRestart === true ||
@@ -9889,13 +9925,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : "Not resumed: the chat that delegated this work has its result.";
   });
 
-  /** The repositories a thread works in: its worktree, or each repository of its task folder. */
-  const threadRepositories = Effect.fnUntraced(function* (worktreePath: string) {
+  /**
+   * The repositories a thread works in: its worktree, or each repository of its task folder,
+   * those its agent checked out there later included.
+   */
+  const threadRepositories = Effect.fnUntraced(function* (
+    projectId: ProjectId,
+    worktreePath: string,
+  ) {
     const folder = yield* taskFolderStore.findContaining(worktreePath);
     if (folder === null || folder.projectPath !== worktreePath) return [worktreePath];
+    const { folders } = yield* workspaceFolders.forThread({ projectId, worktreePath });
     return [
       ...(folder.projectIsWorktree ? [folder.projectPath] : []),
-      ...folder.repositories.map((repository) => repository.worktreePath),
+      ...folders.map((repository) => repository.path),
     ];
   });
 
@@ -9956,11 +9999,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const project = yield* projects.get(projectId).pipe(Effect.mapError(projectionError));
       projectRoots.set(projectId, Option.isSome(project) ? project.value.workspaceRoot : null);
     }
-    const worktrees = new Set(
+    const worktrees = new Map(
       members.flatMap((member) =>
         member.worktreePath === null || member.worktreePath === projectRoots.get(member.projectId)
           ? []
-          : [member.worktreePath],
+          : [[member.worktreePath, member.projectId] as const],
       ),
     );
     const unreadable = (cause: unknown) =>
@@ -9968,8 +10011,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId,
         cause,
       }).pipe(Effect.as(true));
-    for (const worktree of worktrees) {
-      const repositories = yield* threadRepositories(worktree).pipe(
+    for (const [worktree, projectId] of worktrees) {
+      const repositories = yield* threadRepositories(projectId, worktree).pipe(
         Effect.catch((cause) => unreadable(cause).pipe(Effect.as(null))),
       );
       if (repositories === null) return worktree;
@@ -10135,6 +10178,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (skip.held) return { held: true as const, heldWorkIn: skip.heldWorkIn };
       const { notice, settledReason } = skip;
       const now = yield* DateTime.now;
+      // A newer run a restart cut before its start is owed its retry, which needs the chat open.
+      const owedRestart = yield* restartCutRuns(
+        command.threadId,
+        projection.runs.filter((run) => cancelledBeforeStart(run) && runRanAfter(run, candidate)),
+      ).pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+        ),
+      );
       const cancelUnsettledEffects = yield* dispatchThreadStop(
         {
           type: "thread.stop",
@@ -10145,9 +10197,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
         events,
         effects,
+        owedRestart.map((run) => run.id),
       );
       const queued = projection.runs.filter((run) => run.status === "queued");
-      if (queued.length > 0) {
+      const settles = queued.length === 0 && owedRestart.length === 0;
+      if (!settles) {
         // A bound task's next occurrence shares this chat; retire only the obsolete run.
         if (candidate.status === "failed" || candidate.status === "interrupted") {
           yield* emit(
@@ -10218,9 +10272,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: {
           ...updated.thread,
-          settledOverride: queued.length === 0 ? "settled" : null,
-          settledAt: queued.length === 0 ? now : null,
-          settledReason: queued.length === 0 ? settledReason : null,
+          settledOverride: settles ? "settled" : null,
+          settledAt: settles ? now : null,
+          settledReason: settles ? settledReason : null,
           unsettledAt: null,
           pinnedAt: null,
           pinOrderKey: null,
@@ -10233,12 +10287,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return { cancelUnsettledEffects };
     },
-    (effect, command) =>
-      effect.pipe(
+    (effect, command) => {
+      const defer = deferUnreadable(command, "its stale-recovery state");
+      return effect.pipe(
         Effect.catchTags({
-          OrchestratorProjectionError: deferUnreadable(command, "its stale-recovery state"),
+          OrchestratorProjectionError: defer,
+          OrchestratorDispatchError: (error) =>
+            isProjectionReadFailure(error) ? defer(error) : Effect.fail(error),
         }),
-      ),
+      );
+    },
   );
 
   /** The gate's own reads: one that fails holds the resume for a later pass instead of failing it. */
@@ -10309,7 +10367,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return null;
     const stoppedSeconds = Math.floor(DateTime.toEpochMillis(stoppedAt) / 1000);
     // A task folder's project link is no repository: its branches live in the repositories under it.
-    for (const cwd of yield* threadRepositories(worktreePath).pipe(Effect.catch(unreadable))) {
+    for (const cwd of yield* threadRepositories(thread.projectId, worktreePath).pipe(
+      Effect.catch(unreadable),
+    )) {
       const gitEntry = path.join(cwd, ".git");
       if (!(yield* fileSystem.exists(gitEntry).pipe(Effect.catch(unreadable)))) continue;
       const moves = yield* git.readHeadMoves(cwd).pipe(Effect.catch(unreadable));
@@ -10421,14 +10481,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* recordResumeHeld({ threadId: command.threadId, origin, source, verdict });
     const { limitRecovery } = thread;
     // Usage-limit failover and reset-credit resumes arrive as automatic continuations of the run.
-    const refusesLimitRecovery =
-      origin === "automatic" && verdict.kind === "refuse" && limitRecovery?.runId === sourceRunId;
-    if (origin === "restart" || origin === "usage_limit" || refusesLimitRecovery) {
-      // A refusal is final, so the recovery stops re-arming until the person turns it on again.
-      const autoResumeEnds =
+    const limitContinuation =
+      origin === "automatic" &&
+      (limitRecovery?.runId === sourceRunId ||
+        (command.type === "message.dispatch" && isLimitContinuationMessage(command.messageId)));
+    if (
+      origin === "restart" ||
+      origin === "usage_limit" ||
+      (limitContinuation && verdict.kind === "refuse")
+    ) {
+      // A refusal is final, so the recovery stops until the person turns it on again. A recovery
+      // of another run is not this refusal's to end.
+      const declines =
         verdict.kind === "refuse" &&
-        limitRecovery?.runId === sourceRunId &&
-        limitRecovery.autoResume;
+        (limitRecovery == null
+          ? limitContinuation
+          : limitRecovery.runId === sourceRunId && (limitRecovery.autoResume || limitContinuation));
+      const resetAt = declines
+        ? (limitRecovery?.resetAt ?? usageLimitResetOf(source, projection.turnItems))
+        : null;
       yield* emit(
         events,
         command,
@@ -10436,15 +10507,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         type: "thread.metadata-updated",
         threadId: command.threadId,
         occurredAt: yield* DateTime.now,
-        payload: autoResumeEnds
-          ? {
-              ...thread,
-              limitRecovery: (({ autoResumeUnset: _unset, ...rest }) => ({
-                ...rest,
-                autoResume: false,
-              }))(limitRecovery),
-            }
-          : thread,
+        payload:
+          resetAt === null
+            ? thread
+            : {
+                ...thread,
+                limitRecovery: declinedLimitRecovery(
+                  { runId: sourceRunId, resetAt, snooze: limitRecovery?.snooze ?? false },
+                  command.commandId,
+                ),
+              },
       });
       return { cancelUnsettledEffects: undefined };
     }
@@ -18015,6 +18087,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return turnItems.some((item) => item.id === noticeId);
   };
 
+  /** The runs a restart cancelled before they started, unlike a removed queued message. */
+  const restartCutRuns = (threadId: ThreadId, runs: ReadonlyArray<OrchestrationV2Run>) =>
+    runs.length === 0
+      ? Effect.succeed([])
+      : projectionStore
+          .getThreadRecords(threadId, ["turnItems"], {
+            turnItemTypes: ["system_notice"],
+            turnItemRunIds: runs.map((run) => run.id),
+          })
+          .pipe(Effect.map(({ turnItems }) => runs.filter((run) => cutByRestart(run, turnItems))));
+
   /** Starts a run from where it stands: its workspace preparation, or its provider turn. */
   const addRunStartEffect = (
     command: { readonly commandId: CommandId; readonly threadId: ThreadId },
@@ -19244,6 +19327,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "subagents">;
     readonly cohortRunIds: ReadonlyArray<RunId>;
     readonly now: DateTime.Utc;
+    /** Runs a restart cut that the stale skip leaves to their retry. */
+    readonly sparedRunIds?: ReadonlyArray<RunId>;
   }) {
     const emitEvent = emit(input.events, input.command);
     const { runs, subagents } = input.projection;
@@ -19257,19 +19342,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           turnItemRunIds: [latest.id],
         })
         .pipe(mapDispatchError(input.command));
-      const failure = latestRootProviderFailure(latest, turnItems);
-      if (
-        failure?.class === "usage_limit" &&
-        failure.resetAt != null &&
-        Number.isFinite(Date.parse(failure.resetAt)) &&
-        (recovery?.runId !== latest.id || recovery.resetAt !== failure.resetAt)
-      ) {
-        recovery = {
-          runId: latest.id,
-          resetAt: failure.resetAt,
-          autoResume: false,
-          snooze: false,
-        };
+      const resetAt = usageLimitResetOf(latest, turnItems);
+      if (resetAt !== null && (recovery?.runId !== latest.id || recovery.resetAt !== resetAt)) {
+        recovery = { runId: latest.id, resetAt, autoResume: false, snooze: false };
       }
     }
     // A Stop declines auto-resume even when an automatic arm already left it off.
@@ -19279,13 +19354,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       thread = {
         ...thread,
-        limitRecovery: {
-          runId: recovery.runId,
-          resetAt: recovery.resetAt,
-          autoResume: false,
-          ...(recovery.snooze === undefined ? {} : { snooze: recovery.snooze }),
-          requestId: input.command.commandId,
-        },
+        limitRecovery: declinedLimitRecovery(recovery, input.command.commandId),
         updatedAt: input.now,
       };
       yield* emitEvent({
@@ -19317,6 +19386,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         (run.status === "cancelled" ||
           (run.status === "failed" && run.restartContinuationOfRunId !== undefined)) &&
+        input.sparedRunIds?.includes(run.id) !== true &&
         (yield* awaitsRestartContinuation(run).pipe(mapDispatchError(input.command)))
       ) {
         yield* markStoppedRun({ ...input, thread, run });
@@ -19706,6 +19776,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "run.interrupt" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    sparedRunIds: ReadonlyArray<RunId> = [],
   ) {
     const projection = yield* loadProjectionForCommand(
       command,
@@ -19780,7 +19851,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (providerTurn === undefined && continuationCancellation !== undefined && run !== undefined) {
       yield* markStoppedRun({ command, events, thread: projection.thread, run, now });
       if (command.holdQueue === true)
-        yield* holdStoppedThread({ command, events, projection, cohortRunIds: [run.id], now });
+        yield* holdStoppedThread({
+          command,
+          events,
+          projection,
+          cohortRunIds: [run.id],
+          now,
+          sparedRunIds,
+        });
       return continuationCancellation;
     }
     if (run === undefined || rootNode === undefined || providerThread === undefined) {
@@ -19802,6 +19880,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             projection,
             cohortRunIds: [completionCohortRunId],
             now,
+            sparedRunIds,
           })
         : Effect.gen(function* () {
             for (const parentRunId of new Set([completionCohortRunId, run.id])) {
@@ -19820,13 +19899,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
 
     const emitEvent = emit(events, command);
-    // The marker's id is the one a person's Stop wrote, so the skip must not turn theirs into its own.
-    const skipMarker =
+    // The marker's id is the one a person's Stop wrote, so the skip leaves theirs as they made it.
+    const keepsRecordedStop =
       command.staleRecoverySkip === true &&
       stopRequestOf(
         yield* storedStopRequests(command.threadId, run.id).pipe(mapDispatchError(command)),
         run.id,
-      ) !== "stop";
+      ) === "stop";
     const interruptRequestItem: OrchestrationV2TurnItem = {
       id: idAllocator.derive.runSignalTurnItem({
         runId: run.id,
@@ -19847,8 +19926,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       updatedAt: now,
       type: "run_interrupt_request",
       message: command.reason ?? UNATTRIBUTED_STOP_REASON,
-      ...(skipMarker ? { staleRecoverySkip: true } : {}),
+      ...(command.staleRecoverySkip === true ? { staleRecoverySkip: true } : {}),
     };
+    const emitInterruptRequest = keepsRecordedStop
+      ? Effect.void
+      : emitEvent({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          runId: run.id,
+          nodeId: rootNode.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: interruptRequestItem,
+        });
 
     const otherProviderInterrupts: Array<PendingOrchestrationEffectV2> = [];
     if (hasBackgroundWork || command.holdQueue === true) {
@@ -19934,15 +20024,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         type: "run_interrupt_result",
         message: "Run interrupted before provider start",
       };
-      yield* emitEvent({
-        type: "turn-item.updated",
-        threadId: command.threadId,
-        runId: run.id,
-        nodeId: rootNode.id,
-        providerInstanceId: run.providerInstanceId,
-        occurredAt: now,
-        payload: interruptRequestItem,
-      });
+      yield* emitInterruptRequest;
       yield* emitEvent({
         type: "turn-item.updated",
         threadId: command.threadId,
@@ -20077,15 +20159,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     if (Option.isNone(sessionOption)) {
-      yield* emitEvent({
-        type: "turn-item.updated",
-        threadId: command.threadId,
-        runId: run.id,
-        nodeId: rootNode.id,
-        providerInstanceId: run.providerInstanceId,
-        occurredAt: now,
-        payload: interruptRequestItem,
-      });
+      yield* emitInterruptRequest;
       yield* stopRemainingWork();
       yield* settleInterruptedRun({ command, projection, providerTurn, events, effects, now });
       yield* settleBackgroundWork({
@@ -20116,15 +20190,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }),
     );
 
-    yield* emitEvent({
-      type: "turn-item.updated",
-      threadId: command.threadId,
-      runId: run.id,
-      nodeId: rootNode.id,
-      providerInstanceId: run.providerInstanceId,
-      occurredAt: now,
-      payload: interruptRequestItem,
-    });
+    yield* emitInterruptRequest;
     yield* stopRemainingWork();
     yield* Ref.update(effects, (existing) => [
       ...existing,
@@ -20353,6 +20419,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.stop" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    sparedRunIds: ReadonlyArray<RunId> = [],
   ) {
     const projection = yield* projectionStore
       .getThreadRecords(command.threadId, ["runs", "providerThreads", "turnItems", "subagents"], {
@@ -20401,6 +20468,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           interruptEvents,
           interruptEffects,
+          sparedRunIds,
         ),
       );
       // A failed interrupt may have written part of its events, so they are kept apart.
@@ -20412,6 +20480,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* cancelIdleOrphans({ command, events, projection });
         yield* stopDelegatedTasks;
         return interrupted.value;
+      }
+      // The stale skip must not settle a run it could not interrupt: a later pass retries it.
+      const unreadable = Option.filter(
+        Cause.findErrorOption(interrupted.cause),
+        isProjectionReadFailure,
+      );
+      if (command.staleRecoverySkip === true && Option.isSome(unreadable)) {
+        return yield* unreadable.value;
       }
       yield* Effect.logWarning("thread.stop could not interrupt the running turn", {
         threadId: command.threadId,
@@ -20459,7 +20535,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now,
       });
     }
-    yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
+    yield* holdStoppedThread({
+      command,
+      events,
+      projection,
+      cohortRunIds: [],
+      now,
+      sparedRunIds,
+    });
     yield* cancelIdleOrphans({ command, events, projection });
     yield* stopDelegatedTasks;
     return yield* stopPendingRestartContinuation({
@@ -24041,6 +24124,7 @@ export const layer: Layer.Layer<
   | TaskFolderStore.TaskFolderStore
   | ThreadForkServiceV2
   | GitVcsDriver.GitVcsDriver
+  | WorkspaceFolders.WorkspaceFolders
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   // Layers memoize by reference, so this is the tracker ThreadLaunchService holds workspaces in.
   Layer.provide(Layer.merge(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer)),
