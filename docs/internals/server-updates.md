@@ -258,9 +258,14 @@ branch, or a branch of a repository in its task folder, even one checked out the
 after it stopped, snoozed or not. It reads the move from the reflog, so `main` moving
 does not count, and neither does a move that left HEAD where it was or one made while a chat that
 settled later still shared the worktree. A run held for its usage limit stopped when the hold
-began. A refusal is recorded on the run and is final, so a usage-limit recovery, its failover
-included, stops re-arming. A check that cannot run, such as a worktree Git cannot read or a stale
-check's unreadable state, defers the resume instead of admitting it.
+began. A snooze holds an automatic resume until it wakes; a network resume waits only for a snooze
+set at or after the run stopped, since one set while the run worked only hid the busy chat. A
+refusal is recorded on the run and is final, so a usage-limit recovery, its failover included,
+stops re-arming, even when the chat still holds an earlier run's recovery record; a newer run's
+record is left alone. A check that cannot run, such as a worktree Git cannot read or a stale
+check's unreadable state, defers the resume instead of admitting it, and so does a failed store
+read anywhere in an automatic continuation's command: a rejection would end its retries under the
+same command id.
 
 Recovery of a scheduled occurrence that a newer occurrence overtook, or whose task or run window
 ended, is skipped, unless a repository of the chat or of a delegate under it, in any project, holds

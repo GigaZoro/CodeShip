@@ -607,12 +607,23 @@ export class OrchestratorRepoCapQueueHeldError extends Schema.TaggedError<Orches
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 const isProjectionStoreV2Error = Schema.is(ProjectionStoreV2Error);
 
-/** A projection read that failed, whichever way the command wrapped it. */
-const isProjectionReadFailure = (
+const isEffectOutboxError = Schema.is(EffectOutbox.EffectOutboxError);
+
+/** A store read that failed, whichever way the command wrapped it. */
+const isStoreReadFailure = (
   error: unknown,
 ): error is OrchestratorProjectionError | OrchestratorDispatchError =>
   isOrchestratorProjectionError(error) ||
-  (isOrchestratorDispatchError(error) && isProjectionStoreV2Error(error.cause));
+  (isOrchestratorDispatchError(error) &&
+    (isProjectionStoreV2Error(error.cause) || isEffectOutboxError(error.cause)));
+
+/** A continuation a recovery worker or a restart sends, which retries under the same command id. */
+const isAutomaticContinuation = (command: OrchestrationV2ServerCommand) =>
+  command.type === "message.dispatch"
+    ? command.automaticContinuationOfRunId !== undefined ||
+      command.usageLimitContinuationOfRunId !== undefined ||
+      command.restartContinuationOfRunId !== undefined
+    : command.type === "prepared-run.retry" && command.automatic === true;
 
 export function isStaleDispatchError(error: unknown): boolean {
   let current = error;
@@ -10212,7 +10223,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             threadId: command.threadId,
             runId: candidate.id,
             occurredAt: now,
-            payload: { ...candidate, status: "cancelled", completedAt: now },
+            payload: {
+              ...candidate,
+              status: "cancelled",
+              completedAt: candidate.completedAt ?? now,
+            },
           });
         }
         for (const run of queued) {
@@ -10293,7 +10308,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.catchTags({
           OrchestratorProjectionError: defer,
           OrchestratorDispatchError: (error) =>
-            isProjectionReadFailure(error) ? defer(error) : Effect.fail(error),
+            isStoreReadFailure(error) ? defer(error) : Effect.fail(error),
         }),
       );
     },
@@ -10399,6 +10414,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       runId: source.id,
       thread,
       nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+      stoppedAt: source.completedAt,
       stopRequest: stopRequestOf(stopRequests, source.id),
       failureClass: latestRootProviderFailure(source, projection.turnItems)?.class,
       scopeTakenBy: yield* scopeTakenBy(command, thread),
@@ -10491,14 +10507,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (limitContinuation && verdict.kind === "refuse")
     ) {
       // A refusal is final, so the recovery stops until the person turns it on again. A recovery
-      // of another run is not this refusal's to end.
+      // of a newer run is not this refusal's to end; an earlier run's record is replaced.
+      const ownRecovery = limitRecovery?.runId === sourceRunId ? limitRecovery : null;
+      const recordRun = projection.runs.find((run) => run.id === limitRecovery?.runId);
       const declines =
         verdict.kind === "refuse" &&
-        (limitRecovery == null
-          ? limitContinuation
-          : limitRecovery.runId === sourceRunId && (limitRecovery.autoResume || limitContinuation));
+        (ownRecovery === null
+          ? limitContinuation &&
+            (limitRecovery == null || recordRun === undefined || runRanAfter(source, recordRun))
+          : ownRecovery.autoResume || limitContinuation);
       const resetAt = declines
-        ? (limitRecovery?.resetAt ?? usageLimitResetOf(source, projection.turnItems))
+        ? (ownRecovery?.resetAt ?? usageLimitResetOf(source, projection.turnItems))
         : null;
       yield* emit(
         events,
@@ -10513,7 +10532,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : {
                 ...thread,
                 limitRecovery: declinedLimitRecovery(
-                  { runId: sourceRunId, resetAt, snooze: limitRecovery?.snooze ?? false },
+                  { runId: sourceRunId, resetAt, snooze: ownRecovery?.snooze ?? false },
                   command.commandId,
                 ),
               },
@@ -20484,7 +20503,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // The stale skip must not settle a run it could not interrupt: a later pass retries it.
       const unreadable = Option.filter(
         Cause.findErrorOption(interrupted.cause),
-        isProjectionReadFailure,
+        isStoreReadFailure,
       );
       if (command.staleRecoverySkip === true && Option.isSome(unreadable)) {
         return yield* unreadable.value;
@@ -22753,6 +22772,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               isStaleDispatchError(cause))
           ) {
             return yield* cause;
+          }
+          // A rejection would end the worker's retries under this command id for good.
+          if (isAutomaticContinuation(command) && isStoreReadFailure(cause)) {
+            yield* Effect.logWarning("orchestration-v2.automatic-continuation.store-read-failed", {
+              threadId: commandThreadId(command),
+              commandType: command.type,
+              cause,
+            });
+            return yield* new OrchestratorRecoveryDeferredError({
+              commandId: command.commandId,
+              threadId: commandThreadId(command),
+              reason: "a store read failed",
+            });
           }
           // Resolving a turn's policy refuses the same way, from inside the decision.
           const ceiling = runtimePolicyCeilingCause(cause);

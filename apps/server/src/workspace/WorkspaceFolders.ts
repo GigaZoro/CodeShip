@@ -368,14 +368,17 @@ const make = Effect.gen(function* () {
 
   const { exists, realPath, classify } = yield* folderProbes;
 
-  const readProject = Effect.fn("WorkspaceFolders.readProject")(function* (projectId: ProjectId) {
-    const row = yield* projects
+  const findProject = (projectId: ProjectId) =>
+    projects
       .get(projectId)
       .pipe(
         Effect.mapError(
           () => new WorkspaceFoldersError({ operation: "list", detail: "Failed to read project." }),
         ),
       );
+
+  const readProject = Effect.fn("WorkspaceFolders.readProject")(function* (projectId: ProjectId) {
+    const row = yield* findProject(projectId);
     if (Option.isNone(row)) {
       return yield* new WorkspaceFoldersError({
         operation: "list",
@@ -457,7 +460,7 @@ const make = Effect.gen(function* () {
   // A tracked repository an agent checked out where the task folder would have put it, after the
   // folder was laid out. Only those inside the thread's own folder count: they need no grant.
   const checkedOutSince = Effect.fnUntraced(function* (cwd: string, taskFolder: TaskFolder) {
-    const project = yield* readProject(taskFolder.projectId).pipe(Effect.option);
+    const project = yield* findProject(taskFolder.projectId);
     if (Option.isNone(project)) return [];
     const recorded = new Set(
       taskFolder.repositories.flatMap((repository) => [

@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -14,38 +15,38 @@ import * as WorkspaceFolders from "./WorkspaceFolders.ts";
 
 const projectId = ProjectId.make("project:workspace-folders");
 
+const layerWith = (get: ProjectStore.ProjectStoreV2["Service"]["get"]) =>
+  WorkspaceFolders.layer.pipe(
+    Layer.provide(Layer.mock(ProjectStore.ProjectStoreV2)({ get })),
+    Layer.provideMerge(TaskFolderStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+  );
+
 const layerFor = (project?: {
   readonly workspaceRoot: string;
   readonly trackedFolders: ReadonlyArray<ProjectTrackedFolder>;
 }) =>
-  WorkspaceFolders.layer.pipe(
-    Layer.provide(
-      Layer.mock(ProjectStore.ProjectStoreV2)({
-        get: () =>
-          project === undefined
-            ? Effect.succeedNone
-            : Effect.succeedSome({
-                projectId,
-                title: "Project",
-                hasCustomTitle: false,
-                defaultModelSelection: null,
-                defaultThreadEnvMode: null,
-                autoPull: false,
-                faviconPath: null,
-                projectIcon: null,
-                scripts: [],
-                pinnedAt: null,
-                orderKey: null,
-                orderedAt: null,
-                archivedAt: null,
-                createdAt: "2026-06-21T00:00:00.000Z",
-                updatedAt: "2026-06-21T00:00:00.000Z",
-                deletedAt: null,
-                ...project,
-              }),
-      }),
-    ),
-    Layer.provideMerge(TaskFolderStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+  layerWith(() =>
+    project === undefined
+      ? Effect.succeedNone
+      : Effect.succeedSome({
+          projectId,
+          title: "Project",
+          hasCustomTitle: false,
+          defaultModelSelection: null,
+          defaultThreadEnvMode: null,
+          autoPull: false,
+          faviconPath: null,
+          projectIcon: null,
+          scripts: [],
+          pinnedAt: null,
+          orderKey: null,
+          orderedAt: null,
+          archivedAt: null,
+          createdAt: "2026-06-21T00:00:00.000Z",
+          updatedAt: "2026-06-21T00:00:00.000Z",
+          deletedAt: null,
+          ...project,
+        }),
   );
 
 // Resolved, so a symlinked temp directory does not show up as a second spelling of each path.
@@ -519,6 +520,58 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
           extraRoots: [],
         });
       }).pipe(Effect.provide(layerFor({ workspaceRoot: project, trackedFolders: [] })));
+    }),
+  );
+  it.effect.each([
+    { state: "cannot be read", outcome: "fails" },
+    { state: "was deleted", outcome: "its recorded worktrees" },
+  ] as const)("gives a task folder thread whose project $state: $outcome", ({ outcome }) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tmp = yield* makeTempDir;
+      const project = path.join(tmp, "project");
+      const taskRoot = path.join(tmp, "worktrees", "feature");
+      yield* fileSystem.makeDirectory(path.join(taskRoot, "web"), { recursive: true });
+      const recorded = {
+        name: "web",
+        path: path.join(taskRoot, "web"),
+        isGitRepository: true,
+        repositoryPath: path.join(project, "web"),
+      };
+
+      yield* Effect.gen(function* () {
+        const taskFolders = yield* TaskFolderStore.TaskFolderStore;
+        const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+        yield* taskFolders.put({
+          root: taskRoot,
+          projectId,
+          projectRoot: project,
+          anchor: project,
+          projectPath: taskRoot,
+          projectIsWorktree: true,
+          repositories: [
+            { repositoryPath: recorded.repositoryPath, worktreePath: recorded.path, name: "web" },
+          ],
+        });
+        const result = yield* workspaceFolders
+          .forThread({ projectId, worktreePath: taskRoot })
+          .pipe(Effect.result);
+        assert.deepEqual(
+          Result.isFailure(result) ? result.failure._tag : result.success,
+          outcome === "fails" ? "WorkspaceFoldersError" : { folders: [recorded], extraRoots: [] },
+        );
+      }).pipe(
+        Effect.provide(
+          layerWith(() =>
+            outcome === "fails"
+              ? Effect.fail(
+                  new ProjectStore.ProjectStoreV2Error({ operation: "get", cause: "locked" }),
+                )
+              : Effect.succeedNone,
+          ),
+        ),
+      );
     }),
   );
 });

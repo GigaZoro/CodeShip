@@ -20,9 +20,11 @@ export interface ResumeFacts {
   readonly runId: RunId;
   readonly thread: Pick<
     OrchestrationV2AppThread,
-    "archivedAt" | "deletedAt" | "settledOverride" | "snoozedUntil" | "limitRecovery"
+    "archivedAt" | "deletedAt" | "settledOverride" | "snoozedUntil" | "snoozedAt" | "limitRecovery"
   >;
   readonly nowMs: number;
+  /** When the run ended, if it has. */
+  readonly stoppedAt: DateTime.Utc | null;
   /** A Stop that reached the run: a person's or an agent's, or only a run guard's own. */
   readonly stopRequest: "stop" | "guard" | null;
   readonly failureClass: string | undefined;
@@ -37,6 +39,14 @@ export type ResumeVerdict =
   | { readonly kind: "snoozed" }
   | { readonly kind: "refuse"; readonly reason: ResumeRefusalReason; readonly detail: string };
 
+function snoozedSinceStop({ thread, stoppedAt }: ResumeFacts): boolean {
+  return (
+    thread.snoozedAt != null &&
+    stoppedAt !== null &&
+    !DateTime.isLessThan(thread.snoozedAt, stoppedAt)
+  );
+}
+
 function snoozeHolds(facts: ResumeFacts): boolean {
   const { thread, runId, nowMs } = facts;
   switch (facts.origin) {
@@ -45,9 +55,13 @@ function snoozeHolds(facts: ResumeFacts): boolean {
     // Its delivery checks the snooze itself, since a held delivery re-arms the recovery for the wake.
     case "usage_limit":
       return false;
-    // Resuming after a lost connection never waited for a snooze.
+    // A snooze that hid the busy chat does not hold a resume after a lost connection; one the
+    // person set once the run had stopped does.
     case "automatic":
-      return facts.failureClass !== "transport_error" && snoozeHoldsStop(thread, runId, nowMs);
+      return (
+        snoozeHoldsStop(thread, runId, nowMs) &&
+        (facts.failureClass !== "transport_error" || snoozedSinceStop(facts))
+      );
     case "external_agent":
     case "delegator":
       return snoozeHoldsStop(thread, runId, nowMs);
