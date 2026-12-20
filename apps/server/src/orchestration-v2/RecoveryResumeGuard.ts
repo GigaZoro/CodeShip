@@ -102,6 +102,7 @@ export function abortRecoveryAdmission(
   } as const;
 }
 
+/** The chat's delegator: its subagent parent, or the machine that delegated it. A fork's source is not. */
 export function isSentByThreadDelegator(
   thread: Pick<OrchestrationV2ThreadProjection["thread"], "lineage" | "delegatedFrom">,
   sender: {
@@ -112,7 +113,8 @@ export function isSentByThreadDelegator(
   },
 ): boolean {
   return (
-    (thread.lineage.parentThreadId !== null &&
+    (thread.lineage.relationshipToParent === "subagent" &&
+      thread.lineage.parentThreadId !== null &&
       sender.senderThreadId === thread.lineage.parentThreadId) ||
     (thread.delegatedFrom != null &&
       sender.linkedSender?.environmentId === thread.delegatedFrom.environmentId &&

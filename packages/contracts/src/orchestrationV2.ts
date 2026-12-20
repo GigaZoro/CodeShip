@@ -2759,6 +2759,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     type: Schema.Literal("run_interrupt_request"),
     guardAbort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
     message: Schema.String,
+    /** Set when the server skipped a stale recovery: no person or agent asked for this Stop. */
+    staleRecoverySkip: Schema.optionalKey(Schema.Literal(true)),
     /** Set when the provider did not confirm the stop in time; clients then offer Force stop. */
     unresponsiveAt: Schema.optionalKey(Schema.DateTimeUtc),
   }),
@@ -3763,6 +3765,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     type: Schema.Literal("run_interrupt_request"),
     guardAbort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
     message: Schema.String,
+    staleRecoverySkip: Schema.optionalKey(Schema.Literal(true)),
     unresponsiveAt: Schema.optionalKey(Schema.DateTimeUtcFromString),
   }),
   Schema.Struct({
@@ -5252,6 +5255,10 @@ type RuntimeRequestRespondCommand = Extract<
   OrchestrationV2Command,
   { readonly type: "runtime-request.respond" }
 >;
+type StopCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "thread.stop" | "run.interrupt" }
+>;
 export type OrchestrationV2ServerCommand =
   | Exclude<
       OrchestrationV2Command,
@@ -5261,11 +5268,16 @@ export type OrchestrationV2ServerCommand =
       | QueuedRunEditCommand
       | QueueResumeCommand
       | RuntimeRequestRespondCommand
+      | StopCommand
     >
   | (MetadataUpdateCommand & {
       /** Only server admission can supply funding evidence for a worktree handoff. */
       readonly continuationAutoRoute?: AutoRouteDecision;
       readonly continuationPreviousRunId?: RunId;
+    })
+  | (StopCommand & {
+      /** Server-only: the stale-recovery skip's own Stop, which no client may claim. */
+      readonly staleRecoverySkip?: true;
     })
   | (QueuedRunEditCommand & {
       /** Server-only: who wrote the new words, which the message then records as its own. */

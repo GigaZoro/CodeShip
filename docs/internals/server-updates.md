@@ -249,15 +249,17 @@ Doctor's) passes one gate,
 [`resumeVerdict`](../../apps/server/src/orchestration-v2/ResumeEligibility.ts), which the
 orchestrator applies when the continuation is dispatched. A new resumer marks its command as a
 continuation of the run instead of checking eligibility itself; only a send from the person
-bypasses it. The chat's own delegator passes it too, but may reopen a chat that was settled, since
-it owns the chat's work. The gate refuses a closed chat, a run that a person's or an
-agent's Stop reached (a run guard's own abort does not count), a scope key that a later chat took
-over, and a run whose own worktree branch moved after it stopped. It reads the move from the
-reflog, so `main` moving does not count, and neither does a move that left HEAD where it was or one
-made while a chat that settled later still shared the worktree. A run held for its usage limit
-stopped when the hold began. A refusal is recorded on the run and is final, so a usage-limit
-recovery stops re-arming. A check that cannot run, such as a worktree Git cannot read, defers the
-resume instead of admitting it.
+bypasses it. The chat's own delegator, its subagent parent or the machine that delegated it, passes
+it too, but may reopen a chat that was settled, since it owns the chat's work; a fork's source chat
+is no delegator. The gate refuses a closed chat, a run that a person's or an agent's Stop reached
+(neither a run guard's own abort nor the Stop of a stale-occurrence skip counts), a scope key that a
+later chat took over, and a run whose worktree branch, or a branch of a repository in its task
+folder, moved after it stopped, snoozed or not. It reads the move from the reflog, so `main` moving
+does not count, and neither does a move that left HEAD where it was or one made while a chat that
+settled later still shared the worktree. A run held for its usage limit stopped when the hold
+began. A refusal is recorded on the run and is final, so a usage-limit recovery, its failover
+included, stops re-arming. A check that cannot run, such as a worktree Git cannot read or a stale
+check's unreadable state, defers the resume instead of admitting it.
 
 Recovery of a scheduled occurrence that a newer occurrence overtook, or whose task or run window
 ended, is skipped, unless a repository of the chat or of a delegate under it, in any project, holds

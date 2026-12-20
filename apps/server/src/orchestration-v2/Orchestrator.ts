@@ -2003,13 +2003,19 @@ function usageHoldItem(
 /** What the resume gate needs of the command it answers. */
 type ResumeGateCommand = { readonly commandId: CommandId; readonly threadId: ThreadId };
 
-/** The Stop recorded on a run: a person's or an agent's, or only a run guard's own interrupt. */
+/**
+ * The Stop recorded on a run: a person's or an agent's, or only a run guard's own interrupt. A stale
+ * skip's Stop is neither; a later Stop of theirs takes over its marker.
+ */
 function stopRequestOf(
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
   runId: RunId,
 ): ResumeFacts["stopRequest"] {
   const requests = turnItems.filter(
-    (item) => item.type === "run_interrupt_request" && item.runId === runId,
+    (item) =>
+      item.type === "run_interrupt_request" &&
+      item.runId === runId &&
+      item.staleRecoverySkip !== true,
   );
   if (requests.length === 0) return null;
   return requests.some((item) => item.type === "run_interrupt_request" && !item.guardAbort)
@@ -9894,10 +9900,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   /**
-   * Whether a repository holds work the remote default branch lacks: changed files, or commits
-   * (one that reached it under another SHA counts as landed). An unknown counts as held: a .git Git
-   * rejects, as in a pruned worktree, or no remote default branch to compare with. No fetch here, so
-   * a stale remote ref can only over-report held work.
+   * Changed files, or commits the remote default branch lacks under any SHA; an unreadable .git or no
+   * remote default counts as held. No fetch on this path: a stale ref over-reports held work, while
+   * a force-push that rewinds the default branch can hide some.
    */
   const repositoryHoldsWork = Effect.fnUntraced(function* (cwd: string) {
     if (!(yield* fileSystem.exists(cwd))) return false;
@@ -10066,40 +10071,143 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return { held: false as const, notice, settledReason: "agent_started_complete" as const };
   });
 
-  const skipStaleRecovery = Effect.fn("Orchestrator.skipStaleRecovery")(function* (
-    command: Extract<
-      OrchestrationV2Command,
-      {
-        readonly type:
-          | "message.dispatch"
-          | "prepared-run.retry"
-          | "queue.resume"
-          | "queued-run.start";
-      }
-    >,
-    sourceRunId: RunId,
-    projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages" | "turnItems">,
-    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
-  ) {
-    const candidate = projection.runs.find((run) => run.id === sourceRunId);
-    if (
-      candidate === undefined ||
-      projection.runs.some(
-        (run) => run.id !== sourceRunId && run.status !== "queued" && runRanAfter(run, candidate),
-      )
-    )
-      return null;
-    if (
-      projection.thread.archivedAt !== null ||
-      projection.thread.deletedAt !== null ||
-      projection.thread.settledOverride === "settled"
+  const skipStaleRecovery = Effect.fn("Orchestrator.skipStaleRecovery")(
+    function* (
+      command: Extract<
+        OrchestrationV2Command,
+        {
+          readonly type:
+            | "message.dispatch"
+            | "prepared-run.retry"
+            | "queue.resume"
+            | "queued-run.start";
+        }
+      >,
+      sourceRunId: RunId,
+      projection: Pick<
+        OrchestrationV2ThreadProjection,
+        "thread" | "runs" | "messages" | "turnItems"
+      >,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+      effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     ) {
-      yield* recordRecoveryDecision({
+      const candidate = projection.runs.find((run) => run.id === sourceRunId);
+      if (candidate === undefined || supersededRun(candidate, projection.runs)) return null;
+      if (
+        projection.thread.archivedAt !== null ||
+        projection.thread.deletedAt !== null ||
+        projection.thread.settledOverride === "settled"
+      ) {
+        yield* recordRecoveryDecision({
+          threadId: command.threadId,
+          runId: candidate.id,
+          demandId: candidate.demandId ?? null,
+          detail: { action: "refused_closed" },
+        });
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          occurredAt: yield* DateTime.now,
+          payload: projection.thread,
+        });
+        return { cancelUnsettledEffects: undefined };
+      }
+      const delegateNotice = yield* abandonedDelegateNotice(
+        command.threadId,
+        candidate,
+        projection,
+        events,
+      );
+      const skip =
+        delegateNotice === null
+          ? yield* staleScheduledNotice(
+              command,
+              candidate,
+              projection,
+              yield* continuationOrigin(command.threadId, candidate, projection, events),
+            )
+          : // A child whose parent moved on settles as one that handed its work back.
+            { held: false as const, notice: delegateNotice, settledReason: "delivered" as const };
+      if (skip === null) return null;
+      if (skip.held) return { held: true as const, heldWorkIn: skip.heldWorkIn };
+      const { notice, settledReason } = skip;
+      const now = yield* DateTime.now;
+      const cancelUnsettledEffects = yield* dispatchThreadStop(
+        {
+          type: "thread.stop",
+          commandId: command.commandId,
+          threadId: command.threadId,
+          reason: notice,
+          staleRecoverySkip: true,
+        },
+        events,
+        effects,
+      );
+      const queued = projection.runs.filter((run) => run.status === "queued");
+      if (queued.length > 0) {
+        // A bound task's next occurrence shares this chat; retire only the obsolete run.
+        if (candidate.status === "failed" || candidate.status === "interrupted") {
+          yield* emit(
+            events,
+            command,
+          )({
+            type: "run.updated",
+            threadId: command.threadId,
+            runId: candidate.id,
+            occurredAt: now,
+            payload: { ...candidate, status: "cancelled", completedAt: now },
+          });
+        }
+        for (const run of queued) {
+          const unattended = projection.messages.some(
+            (item) =>
+              item.id === run.userMessageId &&
+              (item.scheduledTaskId !== undefined || item.createdBy !== "user"),
+          );
+          yield* emit(
+            events,
+            command,
+          )({
+            type: "run.updated",
+            threadId: command.threadId,
+            runId: run.id,
+            occurredAt: now,
+            // The skip's Stop is not the user's: their messages keep the hold they had.
+            payload:
+              unattended && run.queueHeldByRepoCap !== true ? withQueueHold(run, false) : run,
+          });
+        }
+      }
+      const updated = yield* getProjectionWithPendingEvents(command.threadId, events);
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "turn-item.updated",
         threadId: command.threadId,
-        runId: candidate.id,
-        demandId: candidate.demandId ?? null,
-        detail: { action: "refused_closed" },
+        runId: sourceRunId,
+        occurredAt: now,
+        payload: {
+          id: skippedRecoveryItemId(sourceRunId),
+          type: "system_notice",
+          threadId: command.threadId,
+          runId: sourceRunId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: yield* nextTurnItemOrdinal(updated),
+          status: "completed",
+          title: notice,
+          message: notice,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
       });
       yield* emit(
         events,
@@ -10107,127 +10215,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       )({
         type: "thread.metadata-updated",
         threadId: command.threadId,
-        occurredAt: yield* DateTime.now,
-        payload: projection.thread,
+        occurredAt: now,
+        payload: {
+          ...updated.thread,
+          settledOverride: queued.length === 0 ? "settled" : null,
+          settledAt: queued.length === 0 ? now : null,
+          settledReason: queued.length === 0 ? settledReason : null,
+          unsettledAt: null,
+          pinnedAt: null,
+          pinOrderKey: null,
+          activeOrderKey: null,
+          snoozedUntil: null,
+          snoozedAt: null,
+          limitRecovery: null,
+          updatedAt: now,
+        },
       });
-      return { cancelUnsettledEffects: undefined };
-    }
-    const delegateNotice = yield* abandonedDelegateNotice(
-      command.threadId,
-      candidate,
-      projection,
-      events,
-    );
-    const skip =
-      delegateNotice === null
-        ? yield* staleScheduledNotice(
-            command,
-            candidate,
-            projection,
-            yield* continuationOrigin(command.threadId, candidate, projection, events),
-          )
-        : // A child whose parent moved on settles as one that handed its work back.
-          { held: false as const, notice: delegateNotice, settledReason: "delivered" as const };
-    if (skip === null) return null;
-    if (skip.held) return { held: true as const, heldWorkIn: skip.heldWorkIn };
-    const { notice, settledReason } = skip;
-    const now = yield* DateTime.now;
-    const cancelUnsettledEffects = yield* dispatchThreadStop(
-      {
-        type: "thread.stop",
-        commandId: command.commandId,
-        threadId: command.threadId,
-        reason: notice,
-      },
-      events,
-      effects,
-    );
-    const queued = projection.runs.filter((run) => run.status === "queued");
-    if (queued.length > 0) {
-      // A bound task's next occurrence shares this chat; retire only the obsolete run.
-      if (candidate.status === "failed" || candidate.status === "interrupted") {
-        yield* emit(
-          events,
-          command,
-        )({
-          type: "run.updated",
-          threadId: command.threadId,
-          runId: candidate.id,
-          occurredAt: now,
-          payload: { ...candidate, status: "cancelled", completedAt: now },
-        });
-      }
-      for (const run of queued) {
-        const unattended = projection.messages.some(
-          (item) =>
-            item.id === run.userMessageId &&
-            (item.scheduledTaskId !== undefined || item.createdBy !== "user"),
-        );
-        yield* emit(
-          events,
-          command,
-        )({
-          type: "run.updated",
-          threadId: command.threadId,
-          runId: run.id,
-          occurredAt: now,
-          // The skip's Stop is not the user's: their messages keep the hold they had.
-          payload: unattended && run.queueHeldByRepoCap !== true ? withQueueHold(run, false) : run,
-        });
-      }
-    }
-    const updated = yield* getProjectionWithPendingEvents(command.threadId, events);
-    yield* emit(
-      events,
-      command,
-    )({
-      type: "turn-item.updated",
-      threadId: command.threadId,
-      runId: sourceRunId,
-      occurredAt: now,
-      payload: {
-        id: skippedRecoveryItemId(sourceRunId),
-        type: "system_notice",
-        threadId: command.threadId,
-        runId: sourceRunId,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: yield* nextTurnItemOrdinal(updated),
-        status: "completed",
-        title: notice,
-        message: notice,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-      },
-    });
-    yield* emit(
-      events,
-      command,
-    )({
-      type: "thread.metadata-updated",
-      threadId: command.threadId,
-      occurredAt: now,
-      payload: {
-        ...updated.thread,
-        settledOverride: queued.length === 0 ? "settled" : null,
-        settledAt: queued.length === 0 ? now : null,
-        settledReason: queued.length === 0 ? settledReason : null,
-        unsettledAt: null,
-        pinnedAt: null,
-        pinOrderKey: null,
-        activeOrderKey: null,
-        snoozedUntil: null,
-        snoozedAt: null,
-        limitRecovery: null,
-        updatedAt: now,
-      },
-    });
-    return { cancelUnsettledEffects };
-  });
+      return { cancelUnsettledEffects };
+    },
+    (effect, command) =>
+      effect.pipe(
+        Effect.catchTags({
+          OrchestratorProjectionError: deferUnreadable(command, "its stale-recovery state"),
+        }),
+      ),
+  );
 
   /** The gate's own reads: one that fails holds the resume for a later pass instead of failing it. */
   const deferUnreadable = (command: ResumeGateCommand, what: string) => (cause: unknown) =>
@@ -10295,16 +10307,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !DateTime.isGreaterThan(other.settledAt, stoppedAt);
     if (sharing.threads.some((other) => other.id !== thread.id && !settledBeforeStop(other)))
       return null;
-    // A task folder's project link is no repository: its branch lives in the repositories under it.
-    const gitEntry = path.join(worktreePath, ".git");
-    if (!(yield* fileSystem.exists(gitEntry).pipe(Effect.catch(unreadable)))) return null;
-    const moves = yield* git.readHeadMoves(worktreePath).pipe(Effect.catch(unreadable));
     const stoppedSeconds = Math.floor(DateTime.toEpochMillis(stoppedAt) / 1000);
-    const head = moves[0];
-    if (head === undefined || Number(head.at) <= stoppedSeconds) return null;
-    // With no entry from before the stop, nothing says where HEAD was then.
-    const atStop = moves.find((move) => Number(move.at) <= stoppedSeconds);
-    return atStop?.to === head.to ? null : { branch, head: head.to };
+    // A task folder's project link is no repository: its branches live in the repositories under it.
+    for (const cwd of yield* threadRepositories(worktreePath).pipe(Effect.catch(unreadable))) {
+      const gitEntry = path.join(cwd, ".git");
+      if (!(yield* fileSystem.exists(gitEntry).pipe(Effect.catch(unreadable)))) continue;
+      const moves = yield* git.readHeadMoves(cwd).pipe(Effect.catch(unreadable));
+      const head = moves[0];
+      if (head === undefined || Number(head.at) <= stoppedSeconds) continue;
+      // With no entry from before the stop, nothing says where HEAD was then.
+      const atStop = moves.find((move) => Number(move.at) <= stoppedSeconds);
+      if (atStop?.to !== head.to) return { branch, head: head.to };
+    }
+    return null;
   });
 
   /** What the one gate says about continuing `source` without the person, without acting on it. */
@@ -10316,24 +10331,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   }) {
     const { command, origin, source, projection } = input;
     const { thread } = projection;
-    const stopRequests = yield* projectionStore
-      .getThreadRecords(command.threadId, ["turnItems"], {
-        turnItemTypes: ["run_interrupt_request"],
-        turnItemRunIds: [source.id],
-      })
-      .pipe(Effect.catch(deferUnreadable(command, "its Stop requests")));
+    const stopRequests = yield* storedStopRequests(command.threadId, source.id).pipe(
+      Effect.catch(deferUnreadable(command, "its Stop requests")),
+    );
     const facts = {
       origin,
       runId: source.id,
       thread,
       nowMs: DateTime.toEpochMillis(yield* DateTime.now),
-      stopRequest: stopRequestOf(stopRequests.turnItems, source.id),
+      stopRequest: stopRequestOf(stopRequests, source.id),
       failureClass: latestRootProviderFailure(source, projection.turnItems)?.class,
       scopeTakenBy: yield* scopeTakenBy(command, thread),
       branchMove: null,
     };
     const verdict = resumeVerdict(facts);
-    if (verdict.kind !== "admit") return verdict;
+    if (verdict.kind === "refuse") return verdict;
     const stopItems = yield* runStopItems(command.threadId, source, projection.turnItems).pipe(
       Effect.catch(deferUnreadable(command, "its stop time")),
     );
@@ -10407,8 +10419,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const verdict = yield* resumeVerdictFor({ command, origin, source, projection });
     if (verdict.kind === "admit") return null;
     yield* recordResumeHeld({ threadId: command.threadId, origin, source, verdict });
-    if (origin === "restart" || origin === "usage_limit") {
-      const { limitRecovery } = thread;
+    const { limitRecovery } = thread;
+    // Usage-limit failover and reset-credit resumes arrive as automatic continuations of the run.
+    const refusesLimitRecovery =
+      origin === "automatic" && verdict.kind === "refuse" && limitRecovery?.runId === sourceRunId;
+    if (origin === "restart" || origin === "usage_limit" || refusesLimitRecovery) {
       // A refusal is final, so the recovery stops re-arming until the person turns it on again.
       const autoResumeEnds =
         verdict.kind === "refuse" &&
@@ -19097,6 +19112,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     runId: RunId,
   ) => projectionStore.hasRunInterruptRequest(threadId, runId).pipe(mapDispatchError(command));
 
+  /** The Stop markers stored for a run, which `stopRequestOf` reads. */
+  const storedStopRequests = (threadId: ThreadId, runId: RunId) =>
+    projectionStore
+      .getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["run_interrupt_request"],
+        turnItemRunIds: [runId],
+      })
+      .pipe(Effect.map(({ turnItems }) => turnItems));
+
   const markStoppedRun = Effect.fnUntraced(function* (input: {
     readonly command: Extract<
       OrchestrationV2ServerCommand,
@@ -19112,13 +19136,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const pendingItems = (yield* Ref.get(events)).flatMap((event) =>
       event.type === "turn-item.updated" ? [event.payload] : [],
     );
-    const stored = yield* projectionStore
-      .getThreadRecords(thread.id, ["turnItems"], {
-        turnItemTypes: ["run_interrupt_request"],
-        turnItemRunIds: [run.id],
-      })
-      .pipe(mapDispatchError(command));
-    const recorded = stopRequestOf([...pendingItems, ...stored.turnItems], run.id);
+    const stored = yield* storedStopRequests(thread.id, run.id).pipe(mapDispatchError(command));
+    const recorded = stopRequestOf([...pendingItems, ...stored], run.id);
     if (recorded === "stop") return;
     // A guard's own interrupt keeps its marker, which its abort recovery reads; this Stop is the
     // person's or an agent's, which no automatic resume may pass, so it gets a marker of its own.
@@ -19152,6 +19171,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
         type: "run_interrupt_request",
         message: command.reason ?? UNATTRIBUTED_STOP_REASON,
+        ...(command.staleRecoverySkip === true ? { staleRecoverySkip: true } : {}),
       },
     });
   });
@@ -19683,7 +19703,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchRunInterrupt = Effect.fn("Orchestrator.dispatchRunInterrupt")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "run.interrupt" }>,
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "run.interrupt" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
@@ -19800,6 +19820,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
 
     const emitEvent = emit(events, command);
+    // The marker's id is the one a person's Stop wrote, so the skip must not turn theirs into its own.
+    const skipMarker =
+      command.staleRecoverySkip === true &&
+      stopRequestOf(
+        yield* storedStopRequests(command.threadId, run.id).pipe(mapDispatchError(command)),
+        run.id,
+      ) !== "stop";
     const interruptRequestItem: OrchestrationV2TurnItem = {
       id: idAllocator.derive.runSignalTurnItem({
         runId: run.id,
@@ -19820,6 +19847,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       updatedAt: now,
       type: "run_interrupt_request",
       message: command.reason ?? UNATTRIBUTED_STOP_REASON,
+      ...(skipMarker ? { staleRecoverySkip: true } : {}),
     };
 
     const otherProviderInterrupts: Array<PendingOrchestrationEffectV2> = [];
@@ -20369,6 +20397,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: target.id,
             holdQueue: true,
             ...(command.reason === undefined ? {} : { reason: command.reason }),
+            ...(command.staleRecoverySkip === true ? { staleRecoverySkip: true } : {}),
           },
           interruptEvents,
           interruptEffects,

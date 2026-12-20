@@ -15165,6 +15165,94 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect(
+    "an agent's message leaves a snoozed restart-cut run cut once its branch moved after the cut",
+    () =>
+      Effect.gen(function* () {
+        // The repository's first commit predates the cut, so its reflog shows where HEAD was then.
+        yield* TestClock.adjust("2 hours");
+        const cutAtSeconds = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000);
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const driver = yield* GitVcsDriver.GitVcsDriver.pipe(
+          Effect.provide(
+            GitVcsDriver.layer.pipe(
+              Layer.provide(layerServerConfig),
+              Layer.provide(NodeCrypto.layer),
+            ),
+          ),
+        );
+        const repository = yield* fileSystem.realPath(
+          yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-restart-cut-branch-" }),
+        );
+        const commit = Effect.fnUntraced(function* (file: string, at: number) {
+          const env = {
+            ...process.env,
+            GIT_AUTHOR_DATE: `@${at} +0000`,
+            GIT_COMMITTER_DATE: `@${at} +0000`,
+          };
+          yield* fileSystem.writeFileString(path.join(repository, file), `${file}\n`);
+          for (const args of [
+            ["add", "."],
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", file],
+          ])
+            yield* driver.execute({ operation: "test.restartCut", cwd: repository, args, env });
+        });
+        yield* driver.execute({
+          operation: "test.restartCut",
+          cwd: repository,
+          args: ["init", "-q", "-b", "feature/cut"],
+        });
+        yield* commit("README.md", cutAtSeconds - 3600);
+        const threadId = ThreadId.make("restart-cut-snoozed-branch-moved");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Cut, snoozed, then moved",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feature/cut",
+          worktreePath: repository,
+        });
+        const send = (key: string) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${threadId}:message:${key}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:${key}`),
+            text: key,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+          });
+        const work = () =>
+          Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+            runs.find((run) => run.userMessageId === MessageId.make(`${threadId}:work`)),
+          );
+        yield* send("work");
+        yield* recovery.reconcile("startup");
+        assert.equal((yield* work())?.status, "cancelled");
+        yield* orchestrator.dispatch({
+          type: "thread.snooze",
+          commandId: CommandId.make(`${threadId}:snooze`),
+          threadId,
+          snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
+        });
+        yield* commit("someone-else.txt", cutAtSeconds + 60);
+        yield* send("later");
+        assert.equal((yield* work())?.status, "cancelled");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("a Stop after a restart turns its hold into the user's own", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
