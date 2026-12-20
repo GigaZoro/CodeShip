@@ -74,12 +74,12 @@ export default defineRule({
         if (command) check(node, command, property(node, "args"), node);
       },
       TemplateLiteral(node) {
+        const start = node.quasis.findIndex((part) =>
+          /\bcmd(?:\.exe)?\s+(?:\/\S+\s+)*\/c\b/i.test(part.value.raw),
+        );
         if (
-          node.quasis.some(
-            (part, index) =>
-              index < node.expressions.length &&
-              /\bcmd(?:\.exe)?\s+(?:\/\S+\s+)*\/c\b/i.test(part.value.raw),
-          )
+          start >= 0 &&
+          node.expressions.slice(start).some((part) => literal(part) === undefined)
         ) {
           context.report({ node, message });
         }

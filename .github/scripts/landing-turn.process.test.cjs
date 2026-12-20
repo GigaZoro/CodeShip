@@ -543,7 +543,7 @@ test("a renewal origin does not answer keeps the turn, is reported once and is t
 });
 
 test("a signal whose waiting process is ended mid-wait resets its connection, as Windows does, and the signals go on", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-signals-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-signals-%USERNAME%-"));
   const heard = [];
   const { promise: stalled, resolve: onStalled } = Promise.withResolvers();
   const signals = await signalServer(root, (name, answer) => {
@@ -556,7 +556,7 @@ test("a signal whose waiting process is ended mid-wait resets its connection, as
     await stalled;
     waiter.resetAndDestroy();
     await signals.idle();
-    const next = spawn(signals.command("next"), { shell: true, stdio: "ignore" });
+    const next = spawn(process.execPath, signals.args("next"), { stdio: "ignore" });
     const [code] = await new Promise((resolve) => next.once("exit", (...exit) => resolve(exit)));
     assert.equal(code, 0, "the next signal was not answered");
     assert.deepEqual(heard, ["stalled", "next"]);
@@ -581,7 +581,7 @@ test("a lander gives up on a fetch of main that stops answering, and stops its t
       `const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-spawn(${JSON.stringify(signals.command("stalled"))}, { shell: true, stdio: "ignore" });
+spawn(process.execPath, ${JSON.stringify(signals.args("stalled"))}, { stdio: "ignore" });
 setTimeout(() => {}, 60_000);
 `,
     );

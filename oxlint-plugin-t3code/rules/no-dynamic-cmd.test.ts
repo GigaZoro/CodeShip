@@ -29,6 +29,8 @@ describe("t3code/no-dynamic-cmd", () => {
       spawn(comspec, ["/d", "/v:off", "/c", "%BATCH%"], { env: { BATCH: file } });
       spawn(file, [arg], { shell: false });
       spawn("git", ["diff", "/c", directory]);
+      const landing = "node .github/scripts/landing-turn.cjs land";
+      const fixture = \`cmd /c \${landing}\`;
       const paths = ["/a", "/b", "/c", directory];
       const data = { shell: true, snapshot: value };
     `,
