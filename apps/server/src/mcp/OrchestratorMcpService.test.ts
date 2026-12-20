@@ -1268,7 +1268,7 @@ describe("OrchestratorMcpService", () => {
           reason: "legacy_unknown",
           cause: "unknown",
         });
-        assert.include(completed.reviewRound, "delegate_task");
+        assert.include(completed.reviewRound, "Start a fresh review with delegate_task");
         const waited = yield* service.waitForThread(scope, { threadId: childThreadId });
         assert.equal(waited.status, "completed");
         assert.notProperty(waited, "next");

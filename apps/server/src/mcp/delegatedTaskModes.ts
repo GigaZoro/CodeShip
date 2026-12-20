@@ -10,6 +10,7 @@ import {
   DELEGATED_REVIEW_ROUND_LIMIT,
   type OrchestrationV2DelegatedReviewRequest,
   type OrchestrationV2SubagentReview,
+  type OrchestrationV2UnrecordedReview,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpFailure,
@@ -27,6 +28,8 @@ import {
 } from "@t3tools/shared/model";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as Effect from "effect/Effect";
+
+import { reviewRetryHint } from "../orchestration-v2/reviewRecord.ts";
 
 /** How much a runtime mode allows, narrowest first. */
 export function runtimeModeRank(mode: RuntimeMode): number {
@@ -328,8 +331,8 @@ export function reviewRoundLimitFailure(refused: {
     code: "review_round_limit",
     message: [
       `Review round ${refused.rounds + 1} refused: this chat already ran ${refused.rounds} review rounds of ${part}.`,
-      `Review rule 8 (~/.agents/rules/review.md): "When round 3 still finds a Critical or Major finding, the approach is wrong: stop, start no round 4, re-plan or split the change, and report why."`,
-      "Once the change is re-planned or split, call again with `newReviewPart`: one line saying how. That review starts round 1 of a new part.",
+      "If the change was re-planned or split since its last review, retry in this turn, before you reply: call `delegate_task` again with `newReviewPart`, one line saying how. That review starts round 1 of a new part.",
+      `If not, review rule 8 (~/.agents/rules/review.md) applies: "When round 3 still finds a Critical or Major finding, the approach is wrong: stop, start no round 4, re-plan or split the change, and report why."`,
     ].join("\n"),
   });
 }
@@ -340,11 +343,24 @@ export function reviewRoundText(
 ): string | undefined {
   if (review === undefined) return undefined;
   const part = review.part === 1 ? "" : ` (part ${review.part})`;
-  const last =
+  const next =
     review.round < DELEGATED_REVIEW_ROUND_LIMIT
-      ? ""
+      ? " A next round is a new `delegate_task`; its reviewer does not see this round, so restate the findings in its task."
       : " The last one: if it still finds a blocking defect, re-plan or split the change instead of starting another.";
-  return `Review round ${review.round} of ${DELEGATED_REVIEW_ROUND_LIMIT} in this chat${part}.${last}`;
+  return `Review round ${review.round} of ${DELEGATED_REVIEW_ROUND_LIMIT} in this chat${part}.${next}`;
+}
+
+/** What a review task's results say about its round: an unrecorded verdict says how to retry. */
+export function reviewRoundFields(
+  review: OrchestrationV2SubagentReview | undefined,
+  unrecorded: OrchestrationV2UnrecordedReview | undefined,
+  head: string | undefined,
+) {
+  const round = reviewRoundText(review);
+  if (!round) return {};
+  return unrecorded && head
+    ? { reviewUnrecorded: unrecorded, reviewRound: `${round} ${reviewRetryHint(unrecorded, head)}` }
+    : { reviewRound: round };
 }
 
 /** Efforts a role may run at, best first; the first one the model offers wins. */

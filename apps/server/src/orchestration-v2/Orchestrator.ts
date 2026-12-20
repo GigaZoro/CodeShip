@@ -26,7 +26,6 @@ import {
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
 import {
-  DELEGATED_REVIEW_ROUND_LIMIT,
   idleCompactionOf,
   isAppOwnedTaskWork,
   isCompactionCommandMessage,
@@ -322,6 +321,7 @@ import {
 } from "./ProjectionStore.ts";
 import {
   openingTurnOf,
+  placeReviewRound,
   reviewRetryHint,
   unrecordedReview,
   withReviewEvidence,
@@ -17805,11 +17805,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .getSubagentCount(threadId)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
 
-  /**
-   * A review task's round in its parent thread. Reviewers started before the latest round has a
-   * completed review join it; a new part (the change re-planned or split) starts at round 1, and
-   * reviewers of that part named with the same reason before it is answered join it.
-   */
+  /** A review task's round in its parent thread, placed by `placeReviewRound`. */
   const reviewRound = Effect.fn("orchestrationV2.reviewRound")(function* (command: {
     readonly commandId: CommandId;
     readonly parentThreadId: ThreadId;
@@ -17821,28 +17817,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .getLatestReviewRound(threadId)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     const reason = command.review.newPartReason;
-    const joins =
-      latest !== null &&
-      !latest.answered &&
-      (reason === undefined || (latest.round === 1 && latest.newPartReason === reason));
-    const place =
-      latest === null
-        ? { part: 1, round: 1 }
-        : joins
-          ? { part: latest.part, round: latest.round }
-          : reason === undefined
-            ? { part: latest.part, round: latest.round + 1 }
-            : { part: latest.part + 1, round: 1 };
-    if (latest !== null && place.round > DELEGATED_REVIEW_ROUND_LIMIT) {
+    const place = placeReviewRound(latest, reason);
+    if ("refused" in place) {
       return yield* new OrchestratorReviewRoundLimitError({
         commandId: command.commandId,
         threadId,
-        part: latest.part,
-        rounds: latest.round,
+        part: place.refused.part,
+        rounds: place.refused.round,
       });
     }
     return {
-      ...place,
+      part: place.part,
+      round: place.round,
       ...(reason === undefined ? {} : { newPartReason: reason }),
       ...(command.review.head === undefined ? {} : { head: command.review.head }),
       ...(command.review.worktree === undefined ? {} : { worktree: command.review.worktree }),

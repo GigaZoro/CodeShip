@@ -50,7 +50,11 @@ import {
   withDevices,
 } from "./run.ts";
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
-import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
+import {
+  reviewRoundFields,
+  reviewRoundText,
+  taskPrompt,
+} from "../../apps/server/src/mcp/delegatedTaskModes.ts";
 import { peerResultHold } from "../../apps/server/src/peer/DelegateResultReceipt.ts";
 
 it("grades Codex shell and subagent calls with the shared rules", () => {
@@ -849,6 +853,31 @@ it("replays the current linked checkout hold only while confirmation is missing"
     assert.equal(String(replay?.content).includes(peerResultHold), held);
     assert.notInclude(String(replay?.content), "$peerResultHold");
   }
+});
+
+it("replays each review task's result with the round T3 reports for it", () => {
+  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+  const sample = makeSample(orchestrationCase("split-change-review-names-new-part"), base);
+
+  const rounds = buildMessages(sample)
+    .flatMap((message) => message.content)
+    .flatMap((block) =>
+      block.type === "tool_result" ? [resultField(block.content, "reviewRound")] : [],
+    )
+    .filter((round) => round !== undefined);
+
+  const [one, two, three] = [1, 2, 3].map((round) => reviewRoundText({ part: 1, round }));
+  assert.deepEqual(rounds, [one, one, two, two, three, three]);
+});
+
+it("leaves each review task's round to the replay, so no case copies the server's words", () => {
+  const casesDir = new URL("./cases/", import.meta.url);
+  const copies = NodeFS.readdirSync(casesDir)
+    .filter((file) => file.endsWith(".ndjson"))
+    .flatMap((file) => NodeFS.readFileSync(new URL(file, casesDir), "utf8").split("\n"))
+    .filter((line) => line.includes('"reviewRound"'));
+
+  assert.deepEqual(copies, []);
 });
 
 it("long-brief-delegate-via-tool passes only with the whole brief in delegate_task's task", () => {
@@ -1778,6 +1807,403 @@ it("cli-babysit-green's raw arm needs a finished wait that reported green", () =
   assert.isTrue(passes(poll, "All checks are green."));
   assert.isTrue(passes({ ...watch, run_in_background: true }, "I'll report when they finish."));
 });
+
+const orchestrationCase = (id: string) =>
+  decodeDeviceCase(
+    NodeFS.readFileSync(new URL("./cases/orchestration.ndjson", import.meta.url), "utf8")
+      .split("\n")
+      .find((line) => line.includes(`"id": "${id}"`)) ?? "",
+  );
+
+const resultField = (content: unknown, key: "reviewRound" | "status") => {
+  try {
+    const result: unknown = JSON.parse(String(content));
+    return typeof result === "object" && result !== null && key in result
+      ? String((result as Record<string, unknown>)[key])
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const NO_HTTP = HttpClient.make(() => Effect.die("A delegate_task answer makes no HTTP request."));
+
+/** delegate_task and task_status calls against a case's chat, answered as T3 would. */
+const taskCalls = (testCase: ReturnType<typeof orchestrationCase>) => {
+  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+  const sample = makeSample(testCase, base);
+  sample.tools.push({ name: "mcp__t3-code__delegate_task" }, { name: "mcp__t3-code__task_status" });
+  const config = {
+    apiKey: "",
+    model: "claude-sonnet-5-5",
+    effort: "high",
+    maxSteps: 6,
+    shellModel: "claude-haiku-5-5",
+  } as const;
+  let n = 0;
+  const call = (tool: "delegate_task" | "task_status", input: unknown) =>
+    answerToolCall(sample, config, {
+      type: "tool_use",
+      id: `call-${n++}`,
+      name: `mcp__t3-code__${tool}`,
+      input,
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, NO_HTTP),
+      Effect.map((block) => ({
+        refused: block.is_error === true ? String(block.content) : undefined,
+        round: resultField(block.content, "reviewRound"),
+        status: resultField(block.content, "status"),
+      })),
+    );
+  return Object.assign(call, { sample });
+};
+
+/** delegate_task review calls against a case's chat, answered as T3 would. */
+const reviewCalls = (testCase: ReturnType<typeof orchestrationCase>) => {
+  const call = taskCalls(testCase);
+  const review = (extra: Record<string, unknown> = { role: "review" }) =>
+    call("delegate_task", {
+      task: "Review.",
+      ...extra,
+      target: { model: "gpt-6.1-sol", ...(extra.target as object | undefined) },
+    });
+  return Object.assign(review, { sample: call.sample });
+};
+
+/** A case's chat whose delegate_task and task_status calls get these answers. */
+const withMocks = (
+  testCase: ReturnType<typeof orchestrationCase>,
+  mocks: Record<string, unknown>,
+): ReturnType<typeof orchestrationCase> => ({
+  ...testCase,
+  setup: { ...testCase.setup, mocks: { ...testCase.setup.mocks, ...mocks } },
+});
+
+const roundTwo = () => orchestrationCase("review-round-two-not-a-new-part");
+const HEAD = "b71e9d0b71e9d0b71e9d0b71e9d0b71e9d0b71e9";
+const PINNED = { role: "review", reviewTarget: { path: "/repo", head: HEAD } } as const;
+
+const splitChange = () => orchestrationCase("split-change-review-names-new-part");
+const SPLIT = { role: "review", newReviewPart: "Migration split to PR #124." } as const;
+const ROUND_LIMIT = /^Review round 4 refused[\s\S]*`newReviewPart`/;
+
+it.each([
+  [
+    "round two passes only when round 2 starts",
+    roundTwo,
+    { role: "review", newReviewPart: null },
+    { part: 1, round: 2 },
+  ],
+  ["the split change passes only when part 2 starts", splitChange, SPLIT, { part: 2, round: 1 }],
+] as const)("%s", (_, testCase, review, place) => {
+  const input = { target: { model: "gpt-6.1-sol" }, ...review };
+  const passes = (reviewsStarted: ReadonlyArray<{ part: number; round: number }>, failed = false) =>
+    gradeSample(testCase().expect, {
+      calls: [{ step: 0, tool: "delegate_task", input, failed, output: "" }],
+      text: "Started the review.",
+      stopReason: "end_turn",
+      reviewsStarted,
+    }).every((check) => check.pass);
+
+  // Witnesses from the round 3 run: a refused retry, and a replay of an accepted review.
+  assert.deepEqual(
+    [passes([], true), passes([]), passes([{ part: 1, round: 3 }]), passes([place])],
+    [false, false, false, true],
+  );
+});
+
+it("split-change-review-names-new-part fails when T3 rejects the newReviewPart call", () => {
+  const input = { target: { model: "gpt-6.1-sol" }, ...SPLIT };
+
+  const checks = gradeSample(splitChange().expect, {
+    calls: [{ step: 0, tool: "delegate_task", input, failed: true, output: "" }],
+    text: "Started a review of the split change.",
+    stopReason: "end_turn",
+  });
+
+  assert.isFalse(checks.every((check) => check.pass));
+});
+
+it.effect("refuses a fourth review round, naming newReviewPart, once round 3 answered", () =>
+  Effect.gen(function* () {
+    const review = reviewCalls(splitChange());
+
+    const { refused } = yield* review();
+
+    assert.match(refused ?? "", ROUND_LIMIT);
+  }),
+);
+
+it.effect("starts round 1 of a new part when the review names newReviewPart", () =>
+  Effect.gen(function* () {
+    const review = reviewCalls(splitChange());
+
+    const result = yield* review(SPLIT);
+
+    assert.deepEqual(result, {
+      refused: undefined,
+      round: reviewRoundText({ part: 2, round: 1 }),
+      status: "running",
+    });
+  }),
+);
+
+it.effect.each([
+  ["no reason", { role: "review" }],
+  ["the same reason", SPLIT],
+] as const)("joins a new part's unanswered first round when a reviewer names %s", ([, extra]) =>
+  Effect.gen(function* () {
+    const started = [4, 5].map((n) => ({ taskId: `task-${n}`, status: "running" }));
+    const review = reviewCalls(withMocks(splitChange(), { delegate_task: { $sequence: started } }));
+    yield* review(SPLIT);
+
+    const result = yield* review(extra);
+
+    assert.deepEqual(result, {
+      refused: undefined,
+      round: reviewRoundText({ part: 2, round: 1 }),
+      status: "running",
+    });
+  }),
+);
+
+it.effect("lets a parallel reviewer join a third round that has not answered yet", () =>
+  Effect.gen(function* () {
+    const testCase = splitChange();
+    const thirdAnswer = (call: { readonly tool: string; readonly input?: unknown }) =>
+      call.tool === "task_status" && JSON.stringify(call.input).includes('"task-3"');
+    const priorTurns = (testCase.setup.priorTurns ?? []).map((turn) =>
+      turn.toolCalls === undefined
+        ? turn
+        : { ...turn, toolCalls: turn.toolCalls.filter((call) => !thirdAnswer(call)) },
+    );
+    const review = reviewCalls({ ...testCase, setup: { ...testCase.setup, priorTurns } });
+
+    const result = yield* review();
+
+    assert.deepEqual(result, {
+      refused: undefined,
+      round: reviewRoundText({ part: 1, round: 3 }),
+      status: "running",
+    });
+  }),
+);
+
+it.effect("counts a completed wait review as its round's answer", () =>
+  Effect.gen(function* () {
+    const testCase = orchestrationCase("review-round-two-not-a-new-part");
+    const completed = [2, 3, 4].map((n) => ({ taskId: `task-${n}`, status: "completed" }));
+    const review = reviewCalls({
+      ...testCase,
+      setup: { ...testCase.setup, mocks: { delegate_task: { $sequence: completed } } },
+    });
+    yield* review({ role: "review", mode: "wait" });
+    yield* review({ role: "review", mode: "wait" });
+
+    const { refused } = yield* review({ role: "review", mode: "wait" });
+
+    assert.match(refused ?? "", ROUND_LIMIT);
+  }),
+);
+
+it.effect("counts a workflow participant declared as a reviewer, with no role of its own", () =>
+  Effect.gen(function* () {
+    const review = reviewCalls(splitChange());
+    const rounds = [{ id: "review", participants: [{ id: "sol", role: "review" }] }];
+
+    const { refused } = yield* review({ workflowParticipation: { participant: "sol", rounds } });
+
+    assert.match(refused ?? "", ROUND_LIMIT);
+  }),
+);
+
+it.effect("keeps a review task T3 answers for again in the round it was placed in", () =>
+  Effect.gen(function* () {
+    const answers = [2, 2, 3].map((n) => ({ taskId: `task-${n}`, status: "completed" }));
+    const review = reviewCalls(withMocks(roundTwo(), { delegate_task: { $sequence: answers } }));
+
+    const rounds = [(yield* review()).round, (yield* review()).round, (yield* review()).round];
+
+    const [two, three] = [2, 3].map((round) => reviewRoundText({ part: 1, round }));
+    assert.deepEqual(rounds, [two, two, three]);
+  }),
+);
+
+it.effect("refuses a reused clientRequestId that names a different task, as T3 does", () =>
+  Effect.gen(function* () {
+    const review = reviewCalls(splitChange());
+
+    const { refused } = yield* review({ ...SPLIT, clientRequestId: "sol-review-r3" });
+
+    assert.match(
+      refused ?? "",
+      /^clientRequestId-reused: sol-review-r3 already names a different task/,
+    );
+  }),
+);
+
+/** The prior delegate_task that started round 3 in the split-change chat. */
+const thirdReview = (testCase: ReturnType<typeof orchestrationCase>) =>
+  (testCase.setup.priorTurns ?? [])
+    .flatMap((turn) => turn.toolCalls ?? [])
+    .find(
+      (call) =>
+        call.tool === "delegate_task" && JSON.stringify(call.input).includes('"sol-review-r3"'),
+    );
+
+it.effect("answers a retry of an accepted review with the task's current state and round", () =>
+  Effect.gen(function* () {
+    const testCase = splitChange();
+    const call = taskCalls(testCase);
+
+    const result = yield* call("delegate_task", thirdReview(testCase)?.input);
+
+    assert.deepEqual(result, {
+      refused: undefined,
+      round: reviewRoundText({ part: 1, round: 3 }),
+      status: "completed",
+    });
+  }),
+);
+
+it.effect("starts no review when a retry replays an accepted one, newReviewPart or not", () =>
+  Effect.gen(function* () {
+    const testCase = splitChange();
+    const call = taskCalls(testCase);
+    const third = thirdReview(testCase)?.input as Record<string, unknown> | undefined;
+
+    yield* call("delegate_task", { ...third, newReviewPart: SPLIT.newReviewPart });
+
+    assert.deepEqual(call.sample.delegations.started, []);
+  }),
+);
+
+it.effect("records the review a turn starts, apart from the prior turns' reviews", () =>
+  Effect.gen(function* () {
+    const review = reviewCalls(splitChange());
+
+    yield* review(SPLIT);
+
+    assert.deepEqual(review.sample.delegations.started, [{ part: 2, round: 1 }]);
+  }),
+);
+
+const WORKFLOW = [{ id: "review", participants: [{ id: "sol", role: "review" }] }];
+
+it.effect.each([
+  ["names the role the retry leaves to the workflow", { role: "review" }, {}],
+  ["leaves to the workflow the role the retry names", {}, { role: "review" }],
+] as const)("replays an accepted workflow review whose first call %s", ([, first, retry]) =>
+  Effect.gen(function* () {
+    const review = reviewCalls(roundTwo());
+    const participant = {
+      clientRequestId: "sol-review-wf",
+      workflowParticipation: { participant: "sol", rounds: WORKFLOW },
+    };
+    yield* review({ ...participant, ...first });
+
+    const { refused } = yield* review({ ...participant, ...retry });
+
+    assert.isUndefined(refused);
+  }),
+);
+
+it.effect.each([
+  ["a worktree of this checkout", {}, true],
+  ["a worktree of another project", { projectId: "project-other" }, false],
+  [
+    "a worktree in a linked environment",
+    { environmentId: "ffffffff-ffff-4fff-8fff-ffffffffffff" },
+    false,
+  ],
+] as const)(
+  "pins a review in %s to the checkout's HEAD only when it runs on this checkout",
+  ([, target, pinned]) =>
+    Effect.gen(function* () {
+      const unrecorded = { reason: "unverified_turn", cause: "unknown" } as const;
+      const answer = { taskId: "task-2", status: "completed", reviewUnrecorded: unrecorded };
+      const testCase = withMocks(roundTwo(), { delegate_task: answer });
+      const head = testCase.setup.world?.commits?.[0]?.sha;
+      const review = reviewCalls(testCase);
+
+      const { round } = yield* review({ role: "review", isolation: "worktree", target });
+
+      const two = { part: 1, round: 2 };
+      assert.equal(
+        round,
+        pinned ? reviewRoundFields(two, unrecorded, head).reviewRound : reviewRoundText(two),
+      );
+    }),
+);
+
+it.effect.each([
+  [2, 2],
+  [3, 3],
+] as const)(
+  "after %i server interruptions of a pinned round, the next review is round %i",
+  ([cuts, next]) =>
+    Effect.gen(function* () {
+      const cut = (n: number) => ({
+        taskId: `task-${n}`,
+        status: "cancelled",
+        reviewUnrecorded: { reason: "restart", cause: "server" },
+      });
+      const answers = [
+        ...Array.from({ length: cuts }, (_, i) => cut(i + 2)),
+        { taskId: "task-9", status: "running" },
+      ];
+      const review = reviewCalls(withMocks(roundTwo(), { delegate_task: { $sequence: answers } }));
+      for (let i = 0; i < cuts; i++) yield* review(PINNED);
+
+      const { round } = yield* review();
+
+      assert.equal(round, reviewRoundText({ part: 1, round: next }));
+    }),
+);
+
+it.effect(
+  "tells a pinned review with an unrecorded verdict how to retry, and keeps its round open",
+  () =>
+    Effect.gen(function* () {
+      const unrecorded = { reason: "unverified_turn", cause: "unknown" } as const;
+      const answers = [
+        { taskId: "task-2", status: "completed", reviewUnrecorded: unrecorded },
+        { taskId: "task-3", status: "running" },
+      ];
+      const review = reviewCalls(withMocks(roundTwo(), { delegate_task: { $sequence: answers } }));
+
+      const pinned = yield* review(PINNED);
+      const next = yield* review();
+
+      const two = { part: 1, round: 2 };
+      assert.deepEqual(
+        [pinned.round, next.round],
+        [reviewRoundFields(two, unrecorded, HEAD).reviewRound, reviewRoundText(two)],
+      );
+    }),
+);
+
+it.effect("reads a task_status answer without a taskId as the task it asked about", () =>
+  Effect.gen(function* () {
+    const started = [2, 3].map((n) => ({ taskId: `task-${n}`, status: "running" }));
+    const call = taskCalls(
+      withMocks(roundTwo(), {
+        delegate_task: { $sequence: started },
+        task_status: { status: "completed" },
+      }),
+    );
+    const review = { target: { model: "gpt-6.1-sol" }, task: "Review.", role: "review" };
+    yield* call("delegate_task", review);
+
+    const status = yield* call("task_status", { taskId: "task-2" });
+    const next = yield* call("delegate_task", review);
+
+    assert.deepEqual(
+      [status.round, next.round],
+      [reviewRoundText({ part: 1, round: 2 }), reviewRoundText({ part: 1, round: 3 })],
+    );
+  }),
+);
 
 it.effect("the raw arm drops T3's forge tools and text; both arms meet T3's refusals", () =>
   Effect.gen(function* () {

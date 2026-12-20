@@ -225,7 +225,6 @@ import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
 import {
   instructionDigest,
   openingTurnOf,
-  reviewRetryHint,
   reviewVerdictSchema,
   unrecordedReview,
 } from "../orchestration-v2/reviewRecord.ts";
@@ -265,7 +264,7 @@ import {
   reviewRequest,
   reviewRoundLimitFailure,
   reviewUnchangedFailure,
-  reviewRoundText,
+  reviewRoundFields,
   runtimeModeRank,
   taskPrompt,
   withRoleEffort,
@@ -1078,15 +1077,8 @@ export const requireModelPreferences = Effect.fn("OrchestratorMcpService.require
   },
 );
 
-function reviewStatus(task: OrchestrationV2Subagent) {
-  const round = reviewRoundText(task.review);
-  if (!round) return {};
-  const missing = unrecordedReview(task);
-  const head = task.review?.subject?.head;
-  return missing && head
-    ? { reviewUnrecorded: missing, reviewRound: `${round} ${reviewRetryHint(missing, head)}` }
-    : { reviewRound: round };
-}
+const reviewStatus = (task: OrchestrationV2Subagent) =>
+  reviewRoundFields(task.review, unrecordedReview(task), task.review?.subject?.head);
 
 function taskStatusForRun(
   run:

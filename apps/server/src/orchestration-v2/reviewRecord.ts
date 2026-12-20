@@ -10,6 +10,7 @@ import type {
   OrchestrationV2SubagentReview,
   OrchestrationV2UnrecordedReview,
 } from "@t3tools/contracts/orchestrationV2";
+import { DELEGATED_REVIEW_ROUND_LIMIT } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpReviewRecord } from "@t3tools/contracts/orchestratorMcp";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Digest is effectful; these review helpers stay plain functions.
 import * as NodeCrypto from "node:crypto";
@@ -17,6 +18,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import type { ProjectionReviewRound } from "./ProjectionStore.ts";
 import { outputRequestProblem } from "./runOutput.ts";
 
 const SUBMITTED_VERDICTS = ["approved", "changes_required", "blocked"] as const;
@@ -178,8 +180,33 @@ export function unrecordedReview(task: {
   );
 }
 
+/** Restart retries a pinned review round allows; one more server interruption spends it. */
+export const FREE_REVIEW_INTERRUPTIONS = 2;
+
 export function reviewRetryHint(unrecorded: OrchestrationV2UnrecordedReview, head: string) {
   return `Review verdict unrecorded (${unrecorded.reason}). Start a fresh review with delegate_task on ${head} using a new clientRequestId.`;
+}
+
+/**
+ * A review task's round in its parent thread. Reviewers started before the latest round has a
+ * completed review join it; a new part (the change re-planned or split) starts at round 1, and
+ * reviewers of that part named with the same reason before it is answered join it. Past the
+ * round limit it is refused with the latest round.
+ */
+export function placeReviewRound(
+  latest: ProjectionReviewRound | null,
+  newPartReason: string | undefined,
+): { readonly part: number; readonly round: number } | { readonly refused: ProjectionReviewRound } {
+  if (latest === null) return { part: 1, round: 1 };
+  const joins =
+    !latest.answered &&
+    (newPartReason === undefined || (latest.round === 1 && latest.newPartReason === newPartReason));
+  const place = joins
+    ? { part: latest.part, round: latest.round }
+    : newPartReason === undefined
+      ? { part: latest.part, round: latest.round + 1 }
+      : { part: latest.part + 1, round: 1 };
+  return place.round > DELEGATED_REVIEW_ROUND_LIMIT ? { refused: latest } : place;
 }
 
 /** Only a task with a verified subject can appear in `t3_review_records`. */

@@ -97,6 +97,7 @@ import {
 } from "@t3tools/contracts/threadPullRequest";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { provenTaskResultReadsSql } from "./taskResultReadEvidence.ts";
+import { FREE_REVIEW_INTERRUPTIONS } from "./reviewRecord.ts";
 import {
   applyThreadPullRequestLinkUpdate,
   threadPullRequestKeyOf,
@@ -9297,7 +9298,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       );
     // A pinned review can only answer through its parent's verified record. For reviews without
     // a verdict schema, the child run and the parent's copy still cover either side of a rollback.
-    const freeReviewInterruptions = 2;
     const getLatestReviewRound: ProjectionStoreV2Shape["getLatestReviewRound"] = (threadId) =>
       sql<{ part: number; round: number; newPartReason: string | null; answered: number }>`
         SELECT
@@ -9319,7 +9319,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )
           END) OR COUNT(*) FILTER (WHERE
             json_extract(reviewer.payload_json, '$.review.unrecorded.cause') = 'server'
-          ) > ${freeReviewInterruptions} AS answered
+          ) > ${FREE_REVIEW_INTERRUPTIONS} AS answered
         FROM orchestration_v2_projection_subagents AS reviewer
         WHERE reviewer.thread_id = ${threadId}
           AND json_type(reviewer.payload_json, '$.review') IS NOT NULL

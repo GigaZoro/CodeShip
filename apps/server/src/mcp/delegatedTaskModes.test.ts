@@ -2,7 +2,13 @@ import { describe, expect, it } from "@effect/vitest";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import * as Effect from "effect/Effect";
 
-import { requireOfferedOptions, reviewRecordNote, withRoleEffort } from "./delegatedTaskModes.ts";
+import {
+  requireOfferedOptions,
+  reviewRecordNote,
+  reviewRoundLimitFailure,
+  reviewRoundText,
+  withRoleEffort,
+} from "./delegatedTaskModes.ts";
 
 const effort = (...ids: ReadonlyArray<string>): ProviderOptionDescriptor => ({
   id: "reasoningEffort",
@@ -178,5 +184,36 @@ describe("reviewRecordNote", () => {
     const note = reviewRecordNote({ head, path, pinnedWorktree: true });
     expect(note).toContain(`requested HEAD of \`${path}\``);
     expect(note).not.toContain("C:\\\\work");
+  });
+});
+
+describe("reviewRoundText", () => {
+  // A next round starts a new child thread, and briefs that only said "the findings are fixed"
+  // left the new reviewer unable to check them.
+  it("tells the parent to restate the findings in the next round's delegate_task", () => {
+    const text = reviewRoundText({ part: 1, round: 2 });
+    expect(text).toMatch(
+      /^Review round 2 of 3 in this chat\. A next round is a new `delegate_task`/,
+    );
+    expect(text).toContain("restate the findings in its task");
+  });
+
+  it("leaves no next round after the last one", () => {
+    const text = reviewRoundText({ part: 2, round: 3 });
+    expect(text).toMatch(/^Review round 3 of 3 in this chat \(part 2\)\. The last one:/);
+    expect(text).not.toContain("next round");
+  });
+});
+
+describe("reviewRoundLimitFailure", () => {
+  // Quoting rule 8's "stop ... and report why" first made agents whose change was already split
+  // announce a retry and end the turn instead of retrying.
+  it("tells an already split change to retry in this turn before quoting the stop rule", () => {
+    const { message } = reviewRoundLimitFailure({ part: 1, rounds: 3 });
+    const retry = message.indexOf(
+      "retry in this turn, before you reply: call `delegate_task` again with `newReviewPart`",
+    );
+    expect(retry).toBeGreaterThan(0);
+    expect(retry).toBeLessThan(message.indexOf("review rule 8"));
   });
 });

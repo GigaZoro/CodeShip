@@ -13,6 +13,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import {
+  DELEGATED_REVIEW_ROUND_LIMIT,
   OrchestrationV2Command,
   type OrchestrationV2DelegatedReviewRequest,
   type OrchestrationV2ReviewSubject,
@@ -36,7 +37,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import { REVIEW_VERDICT_SCHEMA, reviewRecordOf } from "./reviewRecord.ts";
+import { placeReviewRound, REVIEW_VERDICT_SCHEMA, reviewRecordOf } from "./reviewRecord.ts";
 import { checkOutput, rejectionText } from "./runOutput.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -1205,4 +1206,15 @@ it("drops a client's claim to have pinned a reviewer's checkout", () => {
   assert.deepEqual(decoded.type === "delegated_task.request" ? decoded.review : null, {
     head: HEAD,
   });
+});
+
+it("refuses a reviewer who would join a stored round past the limit", () => {
+  const latest = {
+    part: 1,
+    round: DELEGATED_REVIEW_ROUND_LIMIT + 1,
+    newPartReason: null,
+    answered: false,
+  };
+
+  assert.deepEqual(placeReviewRound(latest, undefined), { refused: latest });
 });
