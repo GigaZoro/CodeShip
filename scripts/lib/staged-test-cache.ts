@@ -595,7 +595,7 @@ const PUBLISH_BUSY_MILLIS = 1000;
 const LAST_PUBLISH_BUSY_MILLIS = 60_000;
 
 export interface TestCacheOutcome {
-  /** What changed among the test inputs while the tests ran; any change discards their results. */
+  /** What still differed among the test inputs once the tests ended; any difference discards them. */
   readonly changed: ReadonlyArray<string>;
   /** Why a version's results could not reach the shared cache, so later runs rerun them. */
   readonly publishFailures: ReadonlyArray<string>;
@@ -606,7 +606,7 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 
 /**
  * Seeds `cache` from `shared`, then every `PUBLISH_INTERVAL` sends the rows Vite+ committed since
- * the last publish once `changes` finds none. Answers the effect that publishes the rest and the
+ * the last publish when `changes` finds none. Answers the effect that publishes the rest and the
  * outcome.
  */
 const publishWhileTestsRun = Effect.fnUntraced(function* <E, R>(
@@ -618,7 +618,7 @@ const publishWhileTestsRun = Effect.fnUntraced(function* <E, R>(
   yield* seedCache(shared, cache);
   // Per version, the last logged change already in the shared cache.
   const published = new Map<string, number>();
-  let changed: ReadonlyArray<string> | undefined;
+  let changed: ReadonlyArray<string> = [];
   let publishMillis = 0;
   type Failed = (where: string, error: unknown) => void;
 
@@ -672,13 +672,17 @@ const publishWhileTestsRun = Effect.fnUntraced(function* <E, R>(
       const failures: Array<string> = [];
       const failed: Failed = (where, error) => failures.push(`${where}: ${errorText(error)}`);
       const due = dueVersions(busyMillis, failed);
-      if (changed === undefined && (last || due.length > 0)) {
+      if (last || due.length > 0) {
         // A check that fails partway leaves the rows for the next publish, which checks again.
         const found = last ? Option.some(yield* compared) : yield* Effect.option(changes);
         if (Option.isNone(found)) return failures;
-        if (found.value.length > 0) changed = found.value;
+        // A test's own scratch files exist only while it runs, so a difference then holds back
+        // only this publish; the one left after the tests is the outcome.
+        if (found.value.length > 0) {
+          if (last) changed = found.value;
+          return [];
+        }
       }
-      if (changed !== undefined) return [];
       publishDue(due, busyMillis, failed);
       return failures;
     },
@@ -692,13 +696,13 @@ const publishWhileTestsRun = Effect.fnUntraced(function* <E, R>(
   const publisher = yield* Effect.forkScoped(
     Effect.sleep(PUBLISH_INTERVAL).pipe(
       Effect.andThen(() => publish(false)),
-      Effect.repeat({ until: () => changed !== undefined }),
+      Effect.forever,
     ),
   );
   return Fiber.interrupt(publisher).pipe(
     Effect.andThen(publish(true)),
     Effect.map((publishFailures): TestCacheOutcome => ({
-      changed: changed ?? [],
+      changed,
       publishFailures,
       publishMillis,
     })),
@@ -706,10 +710,10 @@ const publishWhileTestsRun = Effect.fnUntraced(function* <E, R>(
 });
 
 /**
- * `changes` names what changed among the test step's inputs since it started; any change keeps the
- * run's results out of the shared cache from then on. While the tests run, the groups that passed
- * go to the shared cache, so a run killed partway keeps them. `finish` publishes the rest and
- * answers with the outcome.
+ * `changes` names what differs among the test step's inputs from when it started. While the tests
+ * run, the groups that passed go to the shared cache at each check that finds no difference, so a
+ * run killed partway keeps them. `finish` publishes the rest unless the inputs still differ once the
+ * tests end, which discards the run, and answers with the outcome.
  */
 export const stageTestCache = Effect.fn("checkChanged.stageTestCache")(function* <E, R>(
   shared: string | undefined,
