@@ -398,6 +398,9 @@ export function findHighlightedCommandPaletteItem(
 
 const COUNTED_ROW_PREFIXES: ReadonlySet<string> = new Set(["action", "thread-action"]);
 
+const isThreadJumpCommand = (command: string) =>
+  (THREAD_JUMP_KEYBINDING_COMMANDS as ReadonlyArray<string>).includes(command);
+
 /**
  * The id usage counters count when `item` runs: the command it is a choice of or runs, else its
  * kind without the ids after it, so no key names a project, machine, folder or tag. Null for rows
@@ -406,11 +409,7 @@ const COUNTED_ROW_PREFIXES: ReadonlySet<string> = new Set(["action", "thread-act
 export function paletteItemCommandId(item: CommandPaletteItem): string | null {
   if (item.threadRef !== undefined || item.threadSearch !== undefined) return null;
   const command = item.choiceOf ?? item.shortcutCommand;
-  if (command !== undefined) {
-    return (THREAD_JUMP_KEYBINDING_COMMANDS as ReadonlyArray<string>).includes(command)
-      ? null
-      : command;
-  }
+  if (command !== undefined) return isThreadJumpCommand(command) ? null : command;
   const [prefix = "", kind] = item.value.split(":");
   return COUNTED_ROW_PREFIXES.has(prefix) && kind ? `${prefix}:${kind}` : null;
 }
@@ -816,12 +815,14 @@ export function buildNestedSearchItems(
         const { searchTitle: _searchTitle, ...rest } = child;
         // Only the combined title: child keywords like "theme" would list every theme.
         const choice = { ...rest, title, searchTerms: [title] };
+        // A jump key only numbers the row, so the row still counts as its submenu's command.
+        const runsOwnCommand =
+          child.choiceOf !== undefined ||
+          (child.shortcutCommand !== undefined && !isThreadJumpCommand(child.shortcutCommand));
         return [
-          child.choiceOf === undefined &&
-          child.shortcutCommand === undefined &&
-          parentCommand !== null
-            ? { ...choice, choiceOf: parentCommand }
-            : choice,
+          runsOwnCommand || parentCommand === null
+            ? choice
+            : { ...choice, choiceOf: parentCommand },
         ];
       }),
     );

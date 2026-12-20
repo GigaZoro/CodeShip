@@ -3234,6 +3234,7 @@ function OpenCommandPaletteDialog(props: {
         event.preventDefault();
         event.stopPropagation();
         reportShortcutRun(event, command);
+        setCountedChoicesOf(null);
         highlightedItem.pin.toggle();
         return;
       }
@@ -3412,12 +3413,12 @@ function OpenCommandPaletteDialog(props: {
       countedChoicesOf,
     );
     if (commandId !== null) reportCommandRun(commandId, "palette");
-    // A key lists its choices for one pick; any later pick is a run of its own.
-    setCountedChoicesOf(null);
     runItem(item);
   }
 
   function runItem(item: CommandPaletteActionItem | CommandPaletteSubmenuItem): void {
+    // A key lists its choices for one pick; any later run in the palette is a run of its own.
+    setCountedChoicesOf(null);
     if (item.kind === "submenu") {
       pushPaletteView(item);
       return;

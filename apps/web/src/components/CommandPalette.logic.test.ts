@@ -1175,10 +1175,33 @@ describe("palettePickCommandId", () => {
         },
       ],
     } satisfies CommandPaletteSubmenuItem;
+    // Project rows carry jump keys, which are not runs of a command.
+    const newThreadIn = {
+      kind: "submenu" as const,
+      value: "action:new-thread-in",
+      searchTerms: [],
+      title: "New thread in...",
+      icon: null,
+      addonIcon: null,
+      groups: [
+        {
+          value: "projects",
+          label: "Projects",
+          items: [
+            action("new-thread-in:local:beta", { title: "Beta", shortcutCommand: "thread.jump.1" }),
+            action("new-thread-in:no-project", {
+              title: "No project",
+              shortcutCommand: "chat.newWithoutProject",
+            }),
+          ],
+        },
+      ],
+    } satisfies CommandPaletteSubmenuItem;
     const nested = [
       ...buildNestedSearchItems([themes], "change theme dawn"),
       ...buildNestedSearchItems([forwards], "port forwards 3000"),
       ...buildNestedSearchItems([snoozeMenu], "snooze 1h"),
+      ...buildNestedSearchItems([newThreadIn], "new thread in beta"),
     ];
 
     expect(nested.map((item) => palettePickCommandId(item, null, null))).toEqual([
@@ -1186,6 +1209,8 @@ describe("palettePickCommandId", () => {
       "action:port-forwards",
       "thread.snooze",
       "thread.snooze",
+      "action:new-thread-in",
+      "chat.newWithoutProject",
     ]);
   });
 });

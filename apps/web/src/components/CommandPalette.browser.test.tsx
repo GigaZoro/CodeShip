@@ -531,4 +531,28 @@ describe("CommandPalette usage counts", () => {
       unsubscribe();
     }
   });
+
+  it("counts a listed command's pick once another pick ran in the same palette", async () => {
+    using _cleanup = setup({ projects: [makeProject("Beta")] });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    const runs: Array<[string, string]> = [];
+    const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
+    try {
+      openCommandPalette({ query: "new thread in", choicesOf: "filePicker.toggle" });
+      await userEvent.click(page.getByRole("option", { name: /^New thread in\.\.\./ }));
+      await expect.element(page.getByPlaceholder("Search...")).toHaveFocus();
+      await userEvent.keyboard("{Backspace}");
+      const search = page.getByPlaceholder("Search commands, projects, and threads...");
+      await expect.element(search).toHaveFocus();
+      await userEvent.fill(search, "> go to file");
+      await userEvent.click(page.getByText("Go to file", { exact: true }));
+
+      expect(runs).toEqual([
+        ["action:new-thread-in", "palette"],
+        ["filePicker.toggle", "palette"],
+      ]);
+    } finally {
+      unsubscribe();
+    }
+  });
 });
