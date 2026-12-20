@@ -8,7 +8,6 @@ import { userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { render } from "../../../test/render";
 import { SidebarNeedsYouPanel } from "./SidebarNeedsYouPanel";
-import { SidebarNeedsYouSystemGroup } from "./SidebarNeedsYouSystemGroup";
 import { needsYouFocusTargetProps, useNeedsYouFocusFallback } from "./useNeedsYouFocusFallback";
 
 const environmentId = "environment-mac" as EnvironmentId;
@@ -69,8 +68,10 @@ function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
         <SidebarNeedsYouPanel
           rows={[]}
           laterRows={[]}
-          system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
-          systemCount={selection.blockers.length}
+          blockers={selection}
+          onSignIn={() => {}}
+          repairs={[]}
+          onOpenRepair={() => {}}
           finishedRows={[]}
           onSettleAllFinished={() => {}}
           whileAway={null}
@@ -82,6 +83,14 @@ function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
   );
 }
 
+const noBlockers = selectOperatorBlockers({
+  threads: [],
+  manualSteps: null,
+  memoryStarvations: [],
+  usageHolds: [],
+  canRetryHold: () => true,
+});
+
 /** The box under the chat while the Details column offers a slot, at the sidebar foot after. */
 function SidebarWithMovingBox() {
   const [slot, setSlot] = useState<HTMLElement | null>(null);
@@ -90,14 +99,18 @@ function SidebarWithMovingBox() {
   const focusProps = useNeedsYouFocusFallback(slot ?? "sidebar", fallbackRef);
   const box = (
     <SidebarNeedsYouPanel
-      rows={[]}
+      rows={[
+        <li key="hide" role="none">
+          <button type="button" onClick={() => setSlotOffered(false)}>
+            Hide details
+          </button>
+        </li>,
+      ]}
       laterRows={[]}
-      system={
-        <button type="button" onClick={() => setSlotOffered(false)}>
-          Hide details
-        </button>
-      }
-      systemCount={1}
+      blockers={noBlockers}
+      onSignIn={() => {}}
+      repairs={[]}
+      onOpenRepair={() => {}}
       finishedRows={[]}
       onSettleAllFinished={() => {}}
       whileAway={null}

@@ -110,17 +110,6 @@ describe("countNeedsYouBadge", () => {
       "old-review",
     ]);
     expect(countNeedsYouBadge(needsYou.threads)).toBe(3);
-    expect(
-      summarizeWhileAway({
-        threads: [review, failed, approval, putOff],
-        needsYou: needsYou.threads,
-        finishedNotSeen: [],
-        away: {
-          since: Date.parse("2026-06-01T06:00:00.000Z"),
-          until: Date.parse(now),
-        },
-      }).blocked,
-    ).toBe(3);
   });
 });
 
@@ -153,7 +142,7 @@ describe("collectFinishedNotSeen", () => {
 });
 
 describe("summarizeWhileAway", () => {
-  it("counts what is blocked, and what finished or recovered by itself while the user was away", () => {
+  it("counts what finished or recovered by itself while the user was away, not what waits on the user", () => {
     const away = {
       since: Date.parse("2026-06-01T09:30:00.000Z"),
       until: Date.parse("2026-06-01T11:45:00.000Z"),
@@ -226,15 +215,13 @@ describe("summarizeWhileAway", () => {
       oldLimit,
       manual,
     ];
-    const needsYou = collectNeedsYouThreads(threads, { now });
     expect(
       summarizeWhileAway({
         threads,
-        needsYou: needsYou.threads,
         finishedNotSeen: collectFinishedNotSeen(threads, { now }),
         away,
       }),
-    ).toEqual({ blocked: 1, finished: 2, recovered: 1 });
+    ).toEqual({ finished: 2, recovered: 1 });
   });
 });
 

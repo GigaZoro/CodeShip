@@ -139,8 +139,8 @@ set to resume on its own is not listed.
 
 Triage the box from the keyboard: once a row has focus, `J` and `K` (or the arrow keys) move, `A`
 approves, `D` declines, `L` puts the thread off until later, `E` settles a failed run, `Enter`
-opens the thread and `Esc` returns to the chat. A hint row lists the keys while the box has focus,
-and **Settings → Keybindings** lists them too. Settling shows **Undo** for 8 seconds.
+opens the thread and `Esc` returns to the chat. Press `?` in the box to show or hide these keys;
+**Settings → Keybindings** lists them too. Settling shows **Undo** for 8 seconds.
 
 Below the threads that need you, **Finished, not seen** lists threads you started that finished
 since you last opened them. They don't count toward the Needs you badges. Open one, settle it with
@@ -148,8 +148,9 @@ since you last opened them. They don't count toward the Needs you badges. Open o
 same section with **Settle all** at the top of the thread list.
 
 When you come back after at least 15 minutes away and threads finished, or recovered on their own
-after a usage limit reset, **While you were away** at the top of the box says how many, and how
-many need you now. **Caught up** clears it until the next time you are away.
+after a usage limit reset, **While you were away** at the top of the box says how many; the
+**Needs you** count below it says what waits on you now. **Caught up** clears it until the next
+time you are away.
 
 Press `Mod+Shift+U`, or choose **Next thread that needs you** in the command palette, to open each
 waiting thread in turn. On mobile, the **N more need you** button above the composer does the same.

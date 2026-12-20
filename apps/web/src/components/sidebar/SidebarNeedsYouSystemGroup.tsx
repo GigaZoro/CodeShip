@@ -37,9 +37,29 @@ import { t, tn } from "~/i18n";
 
 /** The heading of a collapsible group in the box, so System items and repairs read alike. */
 const GROUP_TOGGLE_CLASS =
-  "flex h-7 w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+  "flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
 type UsageHoldBlocker = Extract<OperatorBlocker, { kind: "usage-hold" }>;
+
+export type SystemBlockerSelection = Pick<
+  OperatorBlockerSelection<unknown>,
+  "blockers" | "visible" | "hidden" | "batches"
+>;
+
+export type AutomationRepairGroup = {
+  readonly key: string;
+  readonly reason: AutomationRepair["reason"];
+  readonly detail: string | undefined;
+  readonly threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "environmentId" | "title">>;
+};
+
+/**
+ * The least height of the scroller that holds this group in the box: its heading and, while it is
+ * open, its first action, the batch row or else the first blocker (a heading and a row are 28px
+ * and 44px). Past that the scroller scrolls rather than the box.
+ */
+export const SYSTEM_GROUP_FLOOR_CLASS =
+  "min-h-7 has-[[data-system-floor=batch]]:min-h-14 has-[[data-system-floor=row]]:min-h-18";
 
 /** Releases an account's hold, so its next turn tries it again. */
 function useRetryUsageHold() {
@@ -182,9 +202,9 @@ function BlockerRow(props: {
     <li
       data-system-row={props.index}
       data-ui-usage={`system-blocker:${blocker.kind}`}
-      // The list scrolls its rows rather than squeezing them. A row can wrap past the list's
-      // one-row floor, so its icon and button sit by the title, in view in a short list.
-      className="flex min-h-11 shrink-0 list-none items-start gap-1.5 rounded-md px-2 py-1"
+      // A row can wrap past the one row a short box keeps in view, so its icon and button sit by
+      // the title.
+      className="flex min-h-11 list-none items-start gap-1.5 rounded-md px-2 py-1"
     >
       {/* Centres the icon on the 20px title line. */}
       <span className="mt-[3px] flex shrink-0">{icon}</span>
@@ -209,7 +229,8 @@ function BlockerRow(props: {
         )}
         <span className="line-clamp-3 text-xs wrap-anywhere text-muted-foreground">{detail}</span>
       </span>
-      <span className="shrink-0">{action}</span>
+      {/* The size of the Sign in and Retry buttons that share this column. */}
+      <span className="shrink-0 text-xs">{action}</span>
     </li>
   );
 }
@@ -247,10 +268,7 @@ const BATCH_LABELS: Record<
  * with its own action.
  */
 export function SidebarNeedsYouSystemGroup(props: {
-  readonly selection: Pick<
-    OperatorBlockerSelection<unknown>,
-    "blockers" | "visible" | "hidden" | "batches"
-  >;
+  readonly selection: SystemBlockerSelection;
   /** Starts the guided sign-in walk, which the sidebar owns so it outlives this group. */
   readonly onSignIn: (entries: ReadonlyArray<DetectedManualStepEntry>) => void;
 }) {
@@ -356,8 +374,7 @@ export function SidebarNeedsYouSystemGroup(props: {
       aria-label={t("System items")}
       data-testid="sidebar-needs-you-system"
       data-sidebar-tree-exempt=""
-      // Its parts size as the box's own rows: the heading and batch actions keep their height and
-      // only the blocker list gives way, down to one whole row, when the box runs short.
+      data-system-floor={open ? (batches.length > 0 ? "batch" : "row") : undefined}
       className="contents"
       onFocus={(event) => {
         const row = (event.target as HTMLElement).closest<HTMLElement>("[data-system-row]");
@@ -379,7 +396,6 @@ export function SidebarNeedsYouSystemGroup(props: {
         });
       }}
     >
-      <div aria-hidden className="mt-1 shrink-0 border-t border-border/60 pt-1" />
       <button
         type="button"
         data-system-toggle=""
@@ -394,14 +410,9 @@ export function SidebarNeedsYouSystemGroup(props: {
       </button>
       <div id={listId} hidden={!open} className="contents">
         {batches.length > 0 ? (
-          <div className="flex shrink-0 flex-wrap gap-1.5 px-2 pb-1">
-            {batches.map(batchAction)}
-          </div>
+          <div className="flex flex-wrap gap-1.5 px-2 pb-1">{batches.map(batchAction)}</div>
         ) : null}
-        <ul
-          aria-label={t("Blocked by the system")}
-          className="flex max-h-72 min-h-11 shrink-[10000] flex-col gap-px overflow-y-auto overscroll-contain"
-        >
+        <ul aria-label={t("Blocked by the system")} className="flex flex-col gap-px">
           {shown.map((blocker, index) => (
             <BlockerRow
               key={blocker.key}
@@ -410,9 +421,8 @@ export function SidebarNeedsYouSystemGroup(props: {
               onSignIn={props.onSignIn}
             />
           ))}
-          {/* Scrolls with the rows, so a short box spends its height on the thread above. */}
           {hidden > 0 ? (
-            <li className="shrink-0 list-none px-2 pt-0.5">
+            <li className="list-none px-2 pt-0.5 text-xs">
               <InlineButton
                 tone="muted"
                 aria-expanded={showAll}
@@ -430,12 +440,7 @@ export function SidebarNeedsYouSystemGroup(props: {
 
 /** Repairs are informational. Keep these out of the system count and the retry-all actions. */
 export function AutomationRepairRows(props: {
-  groups: ReadonlyArray<{
-    key: string;
-    reason: AutomationRepair["reason"];
-    detail: string | undefined;
-    threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "environmentId" | "title">>;
-  }>;
+  groups: ReadonlyArray<AutomationRepairGroup>;
   onOpen: (ref: ScopedThreadRef) => void;
 }) {
   const [open, setOpen] = useState(true);
@@ -444,7 +449,6 @@ export function AutomationRepairRows(props: {
   const label = t("Automation could not fix these problems");
   const chatCount = props.groups.reduce((sum, group) => sum + group.threads.length, 0);
   return (
-    // Its parts size as the box's own rows: the heading keeps its height and the list gives way.
     <section aria-label={label} className="contents">
       <button
         type="button"
@@ -457,13 +461,7 @@ export function AutomationRepairRows(props: {
         <span className="min-w-0 flex-1 truncate text-left">{label}</span>
         <span className="tabular-nums">{chatCount}</span>
       </button>
-      <ul
-        id={listId}
-        hidden={!open}
-        aria-label={label}
-        // Capped so a pile of failures scrolls instead of pushing the chats out of the list.
-        className="max-h-72 min-h-12 shrink-[10000] overflow-y-auto overscroll-contain px-2 pb-1"
-      >
+      <ul id={listId} hidden={!open} aria-label={label} className="px-2 pb-1">
         {props.groups.map((group) => {
           const cause =
             group.reason === "unlanded"

@@ -1714,7 +1714,7 @@ function OtherShortcutsSection() {
       <SettingsRow
         title={t("Needs you box")}
         description={t(
-          "While a row in the box has focus: J and K move, A approves, D declines, L puts off until later, E settles, Enter opens, Escape returns to the chat. Settling offers Undo for 8 seconds.",
+          "While a row in the box has focus: J and K move, A approves, D declines, L puts off until later, E settles, Enter opens, Escape returns to the chat, and ? shows or hides these keys. Settling offers Undo for 8 seconds.",
         )}
       />
       {isElectron ? (

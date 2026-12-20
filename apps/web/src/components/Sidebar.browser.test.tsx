@@ -35,7 +35,12 @@ import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
+import {
+  resolveThreadSidebarMinimumWidth,
+  THREAD_SIDEBAR_NAV_RAIL_WIDTH,
+} from "./threadSidebarWidth";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+import { useAway } from "./sidebar/whileAwayPresence";
 import { SidebarProvider } from "./ui/sidebar";
 
 vi.mock(import("../state/olderSettledShelf"), async (original) => {
@@ -49,6 +54,7 @@ vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("./sidebar/SidebarThreadRow", { spy: true });
+vi.mock("./sidebar/whileAwayPresence", { spy: true });
 vi.mock("../state/session", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
 vi.mock("../localApi", { spy: true });
@@ -764,6 +770,198 @@ it("keeps system items reachable without a details column", async () => {
     .toBeVisible();
 });
 
+/** The thread list's widths in the app's sidebar, without its nav rail: the 16rem default and the floor. */
+const THREAD_LIST_WIDTH = {
+  default: 16 * 16,
+  narrowest: resolveThreadSidebarMinimumWidth(0) - THREAD_SIDEBAR_NAV_RAIL_WIDTH,
+};
+
+/**
+ * The sidebar as AppSidebarLayout hosts it: a thread list column of `width` in a desktop window as
+ * wide as the one in the report, restored after.
+ */
+async function renderSidebarColumn(props: { width: number; height: number }) {
+  const before = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(1000, props.height);
+  const screen = await render(
+    <SidebarProvider style={{ height: props.height, minHeight: props.height }}>
+      <div className="flex min-w-0 flex-col" style={{ width: props.width }}>
+        <Sidebar
+          routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+          needsYouPanelTarget={null}
+        />
+      </div>
+    </SidebarProvider>,
+    { router: "/" },
+  );
+  const unmount = screen[Symbol.asyncDispose].bind(screen);
+  return Object.assign(screen, {
+    [Symbol.asyncDispose]: async () => {
+      await unmount();
+      await page.viewport(before.width, before.height);
+    },
+  });
+}
+
+// regression: AB#14028 in a small window the box scrolled inside itself and its actions outgrew
+// their rows. Every part the box can hold is filled, at the sidebar foot's real width and height.
+it.each([
+  { size: "small", height: 528, width: THREAD_LIST_WIDTH.default },
+  { size: "laptop", height: 772, width: THREAD_LIST_WIDTH.default },
+  { size: "small", height: 528, width: THREAD_LIST_WIDTH.narrowest },
+])(
+  "fits a full Needs you box in a $size window at a $width px list without nested scrolling",
+  async ({ height, width }) => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    stack.defer(() => vi.mocked(useManualSteps).mockReset());
+    stack.defer(() => vi.mocked(useServerConfigs).mockReset());
+    stack.defer(() => vi.mocked(useAway).mockReset());
+    const activeProject = project("active");
+    const environmentId = activeProject.environmentId;
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            shellThreadFamilies: false,
+            environment: { capabilities: { threadFolders: false } },
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    const updatedAt = "2024-01-01T04:05:00.000Z";
+    const failedRuntime = (lastError: string) => ({
+      status: "failed" as const,
+      activeRunId: null,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerName: "Codex",
+      lastError,
+      updatedAt,
+    });
+    const waiting = Array.from({ length: 7 }, (_, index) => ({
+      ...threadShell(activeProject.id, index),
+      hasPendingApprovals: true,
+    }));
+    const failedByUser = {
+      ...threadShell(activeProject.id, 10),
+      title: "Failed run",
+      updatedAt,
+      runtime: failedRuntime("The provider stopped"),
+    };
+    const repairs = Array.from({ length: 10 }, (_, index) => ({
+      ...threadShell(activeProject.id, 20 + index),
+      createdBy: "agent" as const,
+      updatedAt,
+      runtime: failedRuntime(`Background job ${index} failed`),
+    }));
+    const finished = {
+      ...threadShell(activeProject.id, 40),
+      title: "Finished run",
+      latestRun: {
+        runId: "run-finished" as never,
+        status: "completed" as const,
+        assistantMessageId: null,
+        requestedAt: "2024-01-01T03:50:00.000Z",
+        startedAt: "2024-01-01T03:50:00.000Z",
+        completedAt: "2024-01-01T04:00:00.000Z",
+      },
+      lastVisitedAt: "2024-01-01T03:00:00.000Z",
+    };
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      ...waiting,
+      failedByUser,
+      ...repairs,
+      finished,
+    ]);
+    vi.mocked(useAway).mockReturnValue({
+      since: Date.parse("2024-01-01T03:30:00.000Z"),
+      until: Date.parse("2024-01-01T05:00:00.000Z"),
+    });
+    const signIn = (account: string) => ({
+      environmentId,
+      step: {
+        id: `login-expired:${account}`,
+        kind: "login-expired",
+        machine: "Mac",
+        instanceId: account,
+        driver: "claudeAgent",
+        accountName: account,
+      },
+    });
+    const steps = Array.from({ length: 10 }, (_, index) => ({
+      threadId: `step-${index}`,
+      title: `Link machine ${index}`,
+      step: `Link machine ${index}`,
+      kind: "hands-on",
+      machine: "Mac",
+      updatedAt,
+      url: "https://thread.page",
+    }));
+    vi.mocked(useManualSteps).mockReturnValue({
+      state: {
+        view: {
+          status: "listed",
+          groups: [{ machine: "Mac", steps, detected: [signIn("work"), signIn("home")] }],
+          classes: [],
+          count: steps.length + 2,
+          reviewEnvironmentId: null,
+          chatHosts: [],
+          readFailures: [],
+          coverage: { read: 0, total: 0, oldestReadAt: null },
+        },
+        refreshing: false,
+        memoryStarvations: [],
+      },
+      refresh: () => {},
+    } as unknown as ReturnType<typeof useManualSteps>);
+    await using screen = await renderSidebarColumn({ width, height });
+    const region = screen.getByRole("region", { name: "Needs you" });
+    const box = region.element();
+    await expect.element(region.getByRole("button", { name: "Caught up" })).toBeInTheDocument();
+    await expect.element(region.getByText("Finished run", { exact: true })).toBeInTheDocument();
+    expect(box.getBoundingClientRect().width).toBeLessThan(width);
+    expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(height * 0.4);
+
+    expect(box.scrollHeight).toBeLessThanOrEqual(box.clientHeight + 0.5);
+    const scrolls = (element: Element) =>
+      ["auto", "scroll"].includes(getComputedStyle(element).overflowY) &&
+      element.scrollHeight > element.clientHeight + 0.5;
+    const nested = [...box.querySelectorAll("*")].filter(
+      (element) =>
+        scrolls(element) &&
+        [...box.querySelectorAll("*")].some(
+          (outer) => outer !== element && outer.contains(element) && scrolls(outer),
+        ),
+    );
+    expect(nested).toEqual([]);
+    const inView = (element: Element) => {
+      const { top, bottom } = element.getBoundingClientRect();
+      const frame = box.getBoundingClientRect();
+      return top >= frame.top - 0.5 && bottom <= frame.bottom + 0.5;
+    };
+    expect(inView(region.getByRole("button", { name: /^Thread 0,/ }).element())).toBe(true);
+    expect(inView(region.getByRole("button", { name: /^Sign in to all/ }).element())).toBe(true);
+
+    const titleSize = Number.parseFloat(
+      getComputedStyle(region.getByText("Thread 0", { exact: true }).element()).fontSize,
+    );
+    const actions = [...box.querySelectorAll<HTMLElement>('[data-slot="inline-button"]')];
+    expect(actions.map((action) => action.textContent)).toEqual(
+      expect.arrayContaining(["Settle", "Caught up", "Settle all", "Open"]),
+    );
+    for (const action of actions) {
+      expect(Number.parseFloat(getComputedStyle(action).fontSize)).toBeLessThanOrEqual(titleSize);
+    }
+  },
+);
+
+// regression: AB#13543 a long answer to a question ran past the box's right edge, cut off mid-word.
 describe("sidebar filter menu", () => {
   it("opens the archived threads page without the command palette", async () => {
     const activeProject = project("active");

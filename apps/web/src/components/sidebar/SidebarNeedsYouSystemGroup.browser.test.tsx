@@ -7,6 +7,7 @@ import {
   selectOperatorBlockers,
   type OperatorUsageHold,
 } from "@t3tools/client-runtime/state/operator-blockers";
+import type { WhileAwaySummary } from "@t3tools/client-runtime/state/needs-you-triage";
 import type {
   DetectedManualStep,
   EnvironmentId,
@@ -139,7 +140,11 @@ function Harness(props: {
   readonly holds?: ReadonlyArray<OperatorUsageHold>;
   readonly starvations?: ReadonlyArray<MemoryStarvationEntry>;
   /** Shows the group inside a Needs you box as short as a small window makes it. */
-  readonly box?: { readonly waiting: readonly string[]; readonly finished?: readonly string[] };
+  readonly box?: {
+    readonly waiting: readonly string[];
+    readonly finished?: readonly string[];
+    readonly maxHeight?: number;
+  };
 }) {
   const [holds, setHolds] = useState(props.holds ?? []);
   const [signIns, setSignIns] = useState(props.detected ?? []);
@@ -163,16 +168,20 @@ function Harness(props: {
   }, []);
   // The sidebar owns the walk, so it outlives the group when the last blocker leaves.
   const walk = useSignInWalk();
-  const group = <SidebarNeedsYouSystemGroup selection={selection} onSignIn={walk.start} />;
   return (
     <>
       {props.box ? (
-        <div className="flex flex-col" style={{ width: 280, maxHeight: 240 }}>
+        <div
+          className="flex flex-col"
+          style={{ width: 280, maxHeight: props.box.maxHeight ?? 240 }}
+        >
           <SidebarNeedsYouPanel
             rows={props.box.waiting.map(threadRow)}
             laterRows={[]}
-            system={group}
-            systemCount={selection.blockers.length}
+            blockers={selection}
+            onSignIn={walk.start}
+            repairs={[]}
+            onOpenRepair={() => {}}
             finishedRows={(props.box.finished ?? []).map(threadRow)}
             onSettleAllFinished={() => {}}
             whileAway={null}
@@ -180,7 +189,7 @@ function Harness(props: {
           />
         </div>
       ) : (
-        group
+        <SidebarNeedsYouSystemGroup selection={selection} onSignIn={walk.start} />
       )}
       {walk.dialog}
     </>
@@ -474,7 +483,8 @@ it("a blocker that arrives after a retry that did not help leaves focus where th
 it("Tab reaches the finished threads when no thread waits", async () => {
   await using screen = await render(
     <Harness
-      box={{ waiting: [], finished: numbered("Finished", 2) }}
+      // Every row in view: axe cannot judge the contrast of a row its list scrolled partly away.
+      box={{ waiting: [], finished: numbered("Finished", 2), maxHeight: 480 }}
       holds={[hold("api", true), hold("codex")]}
     />,
     { router: "/" },
@@ -496,6 +506,50 @@ it("Tab reaches the finished threads when no thread waits", async () => {
   await expect.element(screen.getByRole("treeitem", { name: "Finished 1" })).toHaveFocus();
 });
 
+it.each(["light", "dark"] as const)(
+  "? lists the box's keys in the %s theme and hides them again while the row keeps focus",
+  async (theme) => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    using _theme = { [Symbol.dispose]: () => document.documentElement.classList.remove("dark") };
+    await using screen = await render(
+      <Harness box={{ waiting: numbered("Waiting", 2), maxHeight: 480 }} />,
+      { router: "/" },
+    );
+    const row = screen.getByRole("treeitem", { name: "Waiting 1" });
+    (row.element() as HTMLElement).focus();
+    await userEvent.keyboard("?");
+    const keyList = screen.getByRole("paragraph");
+    await expect.element(keyList).toBeVisible();
+    await expect.element(keyList).toMatchTextContent(/A approve/);
+    await expect.element(row).toHaveFocus();
+    const violations = (await axeViolations(screen.container)).flatMap(({ id, nodes }) =>
+      nodes.map((node) => `${id}: ${node}`),
+    );
+    expect(violations).toEqual([]);
+    await userEvent.keyboard("?");
+    await expect.element(keyList).not.toBeInTheDocument();
+    await expect.element(row).toHaveFocus();
+  },
+);
+
+it("closes the key list once focus moves out of the box", async () => {
+  await using screen = await render(
+    <>
+      <Harness box={{ waiting: numbered("Waiting", 2), maxHeight: 480 }} />
+      <button type="button">Chat input</button>
+    </>,
+    { router: "/" },
+  );
+  const row = screen.getByRole("treeitem", { name: "Waiting 1" });
+  (row.element() as HTMLElement).focus();
+  await userEvent.keyboard("?");
+  const keyList = screen.getByRole("paragraph");
+  await expect.element(keyList).toBeVisible();
+  await screen.getByRole("button", { name: "Chat input" }).click();
+  (row.element() as HTMLElement).focus();
+  await expect.element(keyList).not.toBeInTheDocument();
+});
+
 const fakeRows = (names: ReadonlyArray<string>, height: number) =>
   names.map((name) => (
     <li key={name} role="none">
@@ -505,19 +559,55 @@ const fakeRows = (names: ReadonlyArray<string>, height: number) =>
     </li>
   ));
 
-/** The box in the chat's details column, which caps it at 40% of the chat's height. */
+const repairGroups = (count: number) =>
+  Array.from({ length: count }, (_, index) => ({
+    key: `failure-${index}`,
+    reason: "failed" as const,
+    detail:
+      "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider settings.",
+    threads: [{ id: `repair-${index}` as ThreadId, title: `Repair ${index}`, environmentId }],
+  }));
+
+const manualStep = (title: string): ManualStep => ({
+  threadId: title,
+  title,
+  step: title,
+  kind: "hands-on",
+  machine: "Mac",
+  updatedAt: "2026-12-20T09:00:00.000Z",
+  url: "https://thread.page",
+});
+
+/**
+ * The box in the chat's details column, which caps it at 40% of the chat's height, or at the
+ * sidebar foot's 240px.
+ */
 async function renderShortBox(props: {
   readonly height: number;
+  readonly width?: 240 | undefined;
   readonly answers?: ReadonlyArray<string>;
   readonly answerHeight?: number;
   readonly finished?: ReadonlyArray<string>;
   readonly holds: number;
   /** Puts an account that checks API credit first, so its row carries the cost note. */
   readonly apiCreditAccount?: string;
+  readonly steps?: ReadonlyArray<ManualStep>;
+  readonly whileAway?: WhileAwaySummary;
+  /** Failures automation gave up on, each its own cause with one chat. */
+  readonly repairs?: number;
+  readonly signIns?: number;
 }) {
   const selection = selectOperatorBlockers({
     threads: [],
-    manualSteps: null,
+    manualSteps:
+      props.steps === undefined && props.signIns === undefined
+        ? null
+        : view(
+            numbered("account", props.signIns ?? 0).map((account) =>
+              detected("login-expired", account),
+            ),
+            props.steps ?? [],
+          ),
     memoryStarvations: [],
     usageHolds: Array.from({ length: props.holds }, (_, index) =>
       index === 0 && props.apiCreditAccount !== undefined
@@ -532,25 +622,29 @@ async function renderShortBox(props: {
         display: "flex",
         flexDirection: "column",
         maxHeight: props.height,
-        width: "var(--thread-details-panel-width)",
+        width: props.width ?? "var(--thread-details-panel-width)",
       }}
     >
       <SidebarNeedsYouPanel
         // An approval row: title line, request line and its buttons.
         rows={fakeRows(props.answers ?? [], props.answerHeight ?? 56)}
         laterRows={[]}
-        system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
-        systemCount={selection.blockers.length}
+        blockers={selection}
+        onSignIn={() => {}}
+        repairs={repairGroups(props.repairs ?? 0)}
+        onOpenRepair={() => {}}
         finishedRows={fakeRows(props.finished ?? [], 29)}
         onSettleAllFinished={() => {}}
-        whileAway={null}
+        whileAway={props.whileAway ?? null}
         onCaughtUp={() => {}}
       />
     </div>,
     { router: "/" },
   );
   // The panel's real width; without index.css the variable falls back to the page's width.
-  expect(screen.container.querySelector("section")!.getBoundingClientRect().width).toBe(280);
+  expect(screen.container.querySelector("section")!.getBoundingClientRect().width).toBe(
+    props.width ?? 280,
+  );
   return screen;
 }
 
@@ -560,10 +654,28 @@ const whollyInside = (element: Element, container: Element) =>
   rect(element).bottom <= rect(container).bottom + 0.5;
 const box = () => document.querySelector("section")!;
 const systemRows = () => [...document.querySelectorAll("[data-system-row]")];
-const systemList = () => document.querySelector('[aria-label="Blocked by the system"]')!;
-/** The list scrolls its rows; it never squeezes one shorter than its text. */
+/** Below the threads that wait, the one scroller for System items, repairs and finished threads. */
+const restScroller = () =>
+  [...box().querySelectorAll("div")].find(
+    (element) => getComputedStyle(element).overflowY === "auto",
+  )!;
+/** The scroller scrolls rows; it never squeezes one shorter than its text. */
 const expectWholeSystemRows = () => {
   for (const row of systemRows()) expect(row.clientHeight).toBeGreaterThanOrEqual(row.scrollHeight);
+};
+const scrolls = (element: Element) =>
+  ["auto", "scroll"].includes(getComputedStyle(element).overflowY) &&
+  element.scrollHeight > element.clientHeight + 0.5;
+/** Two scrollers side by side and never one in another, so no scrollbar stands inside another. */
+const expectNoNestedScrolling = () => {
+  const all = [box(), ...box().querySelectorAll("*")];
+  const nested = all.filter(
+    (inner) =>
+      scrolls(inner) &&
+      all.some((outer) => outer !== inner && outer.contains(inner) && scrolls(outer)),
+  );
+  expect(nested).toEqual([]);
+  expect(scrolls(box())).toBe(false);
 };
 
 it("keeps the threads waiting on an answer readable above many System items", async () => {
@@ -576,22 +688,22 @@ it("keeps the threads waiting on an answer readable above many System items", as
   expect(whollyInside(screen.getByText("First").element(), tree)).toBe(true);
   // The next one starts in view, so the list reads as one to scroll.
   expect(rect(screen.getByText("Second").element()).top).toBeLessThan(rect(tree).bottom);
-  // System items keeps its heading, batch action and one whole row, and nothing spills out.
+  // System items keeps its heading and its first action, here the batch one, in view.
   const toggle = screen.getByRole("button", { name: /^System items/ }).element();
   expect(rect(toggle).top).toBeGreaterThanOrEqual(rect(tree).bottom);
+  expect(whollyInside(toggle, restScroller())).toBe(true);
   expect(
     whollyInside(
       screen.getByRole("button", { name: "Retry all 27 held accounts" }).element(),
-      box(),
+      restScroller(),
     ),
   ).toBe(true);
-  expect(whollyInside(systemRows()[0]!, systemList())).toBe(true);
   expectWholeSystemRows();
-  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+  expectNoNestedScrolling();
   // Collapsed, the group still shows its heading in full.
   await screen.getByRole("button", { name: /^System items/ }).click();
   expect(whollyInside(toggle, box())).toBe(true);
-  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+  expectNoNestedScrolling();
 });
 
 it("at laptop height shows a whole approval with every other group present", async () => {
@@ -605,8 +717,8 @@ it("at laptop height shows a whole approval with every other group present", asy
   });
   const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
   expect(whollyInside(screen.getByText("First").element(), tree)).toBe(true);
-  expect(whollyInside(systemRows()[0]!, systemList())).toBe(true);
-  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+  expect(whollyInside(systemRows()[0]!, restScroller())).toBe(true);
+  expectNoNestedScrolling();
 });
 
 it("threads waiting on an answer keep their full height while System items can still give way", async () => {
@@ -617,14 +729,16 @@ it("threads waiting on an answer keep their full height while System items can s
   });
   const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
   expect(tree.scrollHeight).toBeLessThanOrEqual(tree.clientHeight);
-  expect(rect(systemList()).height).toBeGreaterThan(44);
+  expect(scrolls(restScroller())).toBe(true);
+  expectNoNestedScrolling();
 });
 
 it("in a very short box keeps a thread's title and one whole system row, scrolling the rest", async () => {
   await using screen = await renderShortBox({
     height: 250,
     answers: ["First", "Second"],
-    holds: 3,
+    // One account of each kind, so no batch action stands before the first row.
+    holds: 2,
     apiCreditAccount: "A company account that pays for API credits",
   });
   const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
@@ -633,22 +747,22 @@ it("in a very short box keeps a thread's title and one whole system row, scrolli
   expect(rect(screen.getByText("First").element()).top).toBeGreaterThanOrEqual(
     rect(tree).top - 0.5,
   );
-  // A row with the API-credit cost note runs taller than the list's floor, but its icon, Check
-  // and the note that the click can bill sit in the part that shows.
+  // A row with the API-credit cost note runs taller than the scroller's floor, but its icon,
+  // Check and the note that the click can bill sit in the part that shows.
   const [first] = systemRows();
-  expect(whollyInside(first!.querySelector("svg")!, systemList())).toBe(true);
-  expect(whollyInside(first!.querySelector("button")!, systemList())).toBe(true);
-  expect(whollyInside(screen.getByText("The check may be billed").element(), systemList())).toBe(
+  expect(whollyInside(first!.querySelector("svg")!, restScroller())).toBe(true);
+  expect(whollyInside(first!.querySelector("button")!, restScroller())).toBe(true);
+  expect(whollyInside(screen.getByText("The check may be billed").element(), restScroller())).toBe(
     true,
   );
   expectWholeSystemRows();
-  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+  expectNoNestedScrolling();
 });
 
 it.each([
   { answers: [], height: 330 },
   { answers: ["First"], height: 420 },
-])("finished threads give way to System items with answers $answers", async (short) => {
+])("finished threads scroll below System items with answers $answers", async (short) => {
   await using screen = await renderShortBox({
     ...short,
     finished: Array.from({ length: 30 }, (_, index) => `Finished ${index}`),
@@ -656,9 +770,75 @@ it.each([
   });
   await expect.element(screen.getByText("Finished 0")).toBeInTheDocument();
   expect(systemRows()).toHaveLength(3);
-  for (const row of systemRows()) expect(whollyInside(row, systemList())).toBe(true);
+  for (const row of systemRows()) expect(whollyInside(row, restScroller())).toBe(true);
   expectWholeSystemRows();
-  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+  expectNoNestedScrolling();
+});
+
+it("an inline action in the box is never larger than the text of its row", async () => {
+  await using screen = await renderShortBox({
+    height: 600,
+    holds: 0,
+    steps: ["First", "Second", "Third", "Fourth"].map((title) =>
+      manualStep(`Link the ${title} machine`),
+    ),
+    whileAway: { finished: 1, recovered: 2 },
+    finished: ["Done"],
+  });
+  const rowText = Number.parseFloat(
+    getComputedStyle(screen.getByText("Link the First machine").element()).fontSize,
+  );
+  const actions = [...box().querySelectorAll<HTMLElement>('[data-slot="inline-button"]')];
+  expect(actions.map((action) => action.textContent)).toEqual(
+    expect.arrayContaining(["Open", "and 1 more", "Caught up", "Settle all"]),
+  );
+  for (const action of actions) {
+    expect(Number.parseFloat(getComputedStyle(action).fontSize)).toBeLessThanOrEqual(rowText);
+  }
+});
+
+it("at laptop height fits the while-away strip, repairs and every group without scrolling the box", async () => {
+  // 40% of an 850px window with what the box held when the user came back to it.
+  await using screen = await renderShortBox({
+    height: 317,
+    answers: numbered("Waiting", 7),
+    answerHeight: 29,
+    steps: numbered("Link a machine", 10).map(manualStep),
+    holds: 0,
+    repairs: 10,
+    finished: ["Done"],
+    whileAway: { finished: 1, recovered: 0 },
+  });
+  const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
+  expect(whollyInside(screen.getByText("Waiting 1").element(), tree)).toBe(true);
+  expect(whollyInside(systemRows()[0]!.querySelector("a")!, restScroller())).toBe(true);
+  expectNoNestedScrolling();
+});
+
+it.each([
+  { host: "the sidebar foot of a small window", width: 240 as const, height: 211 },
+  { host: "the details column of a laptop window", width: undefined, height: 315 },
+])("fits batch actions and every group at $host without nested scrolling", async (host) => {
+  await using screen = await renderShortBox({
+    ...host,
+    answers: numbered("Waiting", 7),
+    answerHeight: 29,
+    steps: numbered("Link a machine", 4).map(manualStep),
+    signIns: 2,
+    holds: 3,
+    repairs: 10,
+    finished: ["Done"],
+    whileAway: { finished: 1, recovered: 2 },
+  });
+  const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
+  expect(whollyInside(screen.getByText("Waiting 1").element(), tree)).toBe(true);
+  // The first batch action is the group's first action; the rest scroll with the rows.
+  const [firstBatch] = screen
+    .getByRole("button", { name: /^(Sign in to all|Retry all)/ })
+    .elements();
+  expect(whollyInside(firstBatch!, restScroller())).toBe(true);
+  expectWholeSystemRows();
+  expectNoNestedScrolling();
 });
 
 it("opens the right chat from a single collapsed repair cause", async () => {
@@ -683,18 +863,19 @@ it("opens the right chat from a single collapsed repair cause", async () => {
   expect(await axeViolations(screen.container)).toEqual([]);
 });
 
-it("keeps many repair causes to a scrolling list under their heading", async () => {
-  const longError = "failed to load configuration: ".concat("C:\\Users\\Admin\\.t3\\".repeat(20));
-  const groups = Array.from({ length: 30 }, (_, index) => ({
-    key: `failure-${index}`,
-    reason: "failed" as const,
-    detail: `${index}: ${longError}`,
-    threads: [{ id: `thread-${index}` as ThreadId, title: `Chat ${index}`, environmentId }],
-  }));
-  await using screen = await render(<AutomationRepairRows groups={groups} onOpen={() => {}} />);
-  const list = screen.getByRole("list", { name: "Automation could not fix these problems" });
-  await expect.element(list).toBeVisible();
-  expect(list.element().getBoundingClientRect().height).toBeLessThanOrEqual(288);
+it("scrolls many repair causes below the threads that wait, never pushing them out", async () => {
+  await using screen = await renderShortBox({
+    height: 317,
+    answers: ["First", "Second"],
+    holds: 0,
+    repairs: 30,
+  });
+  const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
+  expect(tree.scrollHeight).toBeLessThanOrEqual(tree.clientHeight);
+  const heading = screen.getByRole("button", { name: /^Automation could not fix these problems/ });
+  expect(whollyInside(heading.element(), box())).toBe(true);
+  expect(scrolls(restScroller())).toBe(true);
+  expectNoNestedScrolling();
 });
 
 it("collapses its causes to the heading and shows them again", async () => {

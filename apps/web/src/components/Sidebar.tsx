@@ -30,10 +30,6 @@ import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 import { type EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { SidebarNeedsYouPanel } from "./sidebar/SidebarNeedsYouPanel";
-import {
-  AutomationRepairRows,
-  SidebarNeedsYouSystemGroup,
-} from "./sidebar/SidebarNeedsYouSystemGroup";
 import { useOperatorBlockers } from "./sidebar/useOperatorBlockers";
 import {
   needsYouFocusTargetProps,
@@ -2097,7 +2093,6 @@ export default function Sidebar({
     workingShelfEnabled,
     operatorBlockers,
     needsYouThreads,
-    needsYouNowThreads,
     needsYouLaterThreads,
     needsYouSinceOf,
     finishedNotSeenThreads,
@@ -2206,12 +2201,10 @@ export default function Sidebar({
       ? null
       : summarizeWhileAway({
           threads: boxCandidateThreads,
-          needsYou: needsYouNowThreads,
           finishedNotSeen: finishedNotSeenThreads,
           away,
         });
-  // Only what happened while away decides it, so the strip never appears mid-session; its
-  // blocked line counts the box's rows now.
+  // Only what happened while away decides it, so the strip never appears mid-session.
   const whileAway =
     awaySummary !== null && awaySummary.finished + awaySummary.recovered > 0 ? awaySummary : null;
   const repairGroups = collectAutomationRepairs(threads, operatorBlockers.repairs, nowMs);
@@ -4616,13 +4609,10 @@ export default function Sidebar({
         entry.type === "thread" ? [renderBoxRow(entry.thread, "box")] : [],
       )}
       laterRows={needsYouLaterThreads.map((thread) => renderBoxRow(thread, "later"))}
-      system={
-        <>
-          <SidebarNeedsYouSystemGroup selection={operatorBlockers} onSignIn={signInWalk.start} />
-          <AutomationRepairRows groups={repairGroups} onOpen={navigateToThread} />
-        </>
-      }
-      systemCount={operatorBlockers.blockers.length}
+      blockers={operatorBlockers}
+      onSignIn={signInWalk.start}
+      repairs={repairGroups}
+      onOpenRepair={navigateToThread}
       finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
       onSettleAllFinished={settleAllFinished}
       whileAway={whileAway}

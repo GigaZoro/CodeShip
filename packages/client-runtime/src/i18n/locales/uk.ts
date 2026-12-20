@@ -19,6 +19,7 @@ const catalog: MessageCatalog = {
   ", runs on every machine": ", запускається на кожному комп’ютері",
   ", runs on one machine": ", запускається на одному комп’ютері",
   ", runs the default model here": ", тут використовує модель за замовчуванням",
+  "? for keys": "? – клавіші",
   "… {count} characters in the middle are not shown. The text ends with:": {
     one: "… Посередині пропущено {count} символ. Текст закінчується так:",
     few: "… Посередині пропущено {count} символи. Текст закінчується так:",
@@ -771,12 +772,6 @@ const catalog: MessageCatalog = {
     many: "{count} потребують вас",
     other: "{count} потребують вас",
   },
-  "{count} need you now": {
-    one: "{count} чекає на вас",
-    few: "{count} чекають на вас",
-    many: "{count} чекають на вас",
-    other: "{count} чекає на вас",
-  },
   "{count} notes": {
     one: "{count} нотатка",
     few: "{count} нотатки",
@@ -924,6 +919,12 @@ const catalog: MessageCatalog = {
     few: "{count} останні ходи",
     many: "{count} останніх ходів",
     other: "{count} останнього ходу",
+  },
+  "{count} recovered": {
+    one: "{count} відновився",
+    few: "{count} відновилися",
+    many: "{count} відновилися",
+    other: "{count} відновилося",
   },
   "{count} regions": {
     one: "{count} область",
@@ -8806,6 +8807,7 @@ const catalog: MessageCatalog = {
   "Hide file navigator": "Сховати навігатор файлів",
   "Hide file tree": "Сховати дерево файлів",
   "Hide fleet status strip": "Сховати смужку стану чатів",
+  "hide keys": "сховати клавіші",
   "Hide limited threads until the limit resets":
     "Приховувати чати з вичерпаним лімітом до його скидання",
   "Hide location of {name}": "Приховати розташування {name}",
@@ -13277,7 +13279,6 @@ const catalog: MessageCatalog = {
   "Recording time": "Тривалість запису",
   Recordings: "Записи",
   Recovered: "Відновлено",
-  "Recovered ({count})": "Відновилися ({count})",
   Recovery: "Відновлення",
   recurring: "повторювані",
   "Recurring network errors point at the connection or the provider; others at the setup.":
@@ -20814,8 +20815,8 @@ const catalog: MessageCatalog = {
   "Which app?": "Який застосунок?",
   "Which machines run this task": "Які комп’ютери запускають це завдання",
   "Which runs": "Які запуски показати",
-  "While a row in the box has focus: J and K move, A approves, D declines, L puts off until later, E settles, Enter opens, Escape returns to the chat. Settling offers Undo for 8 seconds.":
-    "Коли фокус на рядку блоку: J і K переміщують, A схвалює, D відхиляє, L відкладає на пізніше, E завершує, Enter відкриває, Escape повертає до чату. Після завершення 8 секунд можна натиснути «Скасувати».",
+  "While a row in the box has focus: J and K move, A approves, D declines, L puts off until later, E settles, Enter opens, Escape returns to the chat, and ? shows or hides these keys. Settling offers Undo for 8 seconds.":
+    "Коли фокус на рядку блоку: J і K переміщують, A схвалює, D відхиляє, L відкладає на пізніше, E завершує, Enter відкриває, Escape повертає до чату, а ? показує або ховає ці клавіші. Після завершення 8 секунд можна натиснути «Скасувати».",
   "while the agent is running": "поки агент працює",
   "While the agent is running": "Поки агент працює",
   "While you were away": "Поки вас не було",

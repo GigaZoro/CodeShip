@@ -1,10 +1,7 @@
+import type { DetectedManualStepEntry } from "@t3tools/client-runtime/state/manualSteps";
 import type { WhileAwaySummary } from "@t3tools/client-runtime/state/needs-you-triage";
-import {
-  ShieldQuestionMarkIcon,
-  CircleCheckIcon,
-  ChevronRightIcon,
-  RotateCcwIcon,
-} from "lucide-react";
+import type { ScopedThreadRef } from "@t3tools/contracts";
+import { CircleCheckIcon, ChevronRightIcon, RotateCcwIcon } from "lucide-react";
 import { useState, type HTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
 
 import { attachTriageTree } from "../../lib/sidebarTree";
@@ -20,18 +17,30 @@ import {
   NEEDS_YOU_LATER_ROW_ID,
 } from "./NeedsYouBoxRow";
 import { SidebarNeedsYouHeader } from "./SidebarListMarkers";
+import {
+  AutomationRepairRows,
+  SidebarNeedsYouSystemGroup,
+  SYSTEM_GROUP_FLOOR_CLASS,
+  type AutomationRepairGroup,
+  type SystemBlockerSelection,
+} from "./SidebarNeedsYouSystemGroup";
+
+const GROUP_DIVIDER_CLASS = "mt-1 border-t border-border/60 pt-1";
 
 /**
  * The Needs you box, under the chat or at the sidebar foot: what changed while the user was away,
- * what needs them, what they put off, and what finished that they have not seen. Only the Needs
- * you rows count for the badge.
+ * what needs them, what they put off, what the system and automation are stuck on, and what
+ * finished that they have not seen. Only the Needs you rows and System items count for the badge.
  */
 export function SidebarNeedsYouPanel(props: {
   rows: readonly ReactNode[];
   laterRows: readonly ReactNode[];
   /** Blockers that are not threads: below the threads that wait, above the finished ones. */
-  system: ReactNode;
-  systemCount: number;
+  blockers: SystemBlockerSelection;
+  /** Starts the guided sign-in walk, which the sidebar owns so it outlives the box. */
+  onSignIn: (entries: ReadonlyArray<DetectedManualStepEntry>) => void;
+  repairs: ReadonlyArray<AutomationRepairGroup>;
+  onOpenRepair: (ref: ScopedThreadRef) => void;
   finishedRows: readonly ReactNode[];
   onSettleAllFinished: () => void;
   whileAway: WhileAwaySummary | null;
@@ -41,100 +50,147 @@ export function SidebarNeedsYouPanel(props: {
 }) {
   const [laterOpen, setLaterOpen] = useState(false);
   const [finishedOpen, setFinishedOpen] = useState(true);
+  const [keysShown, setKeysShown] = useState(false);
+  const systemCount = props.blockers.blockers.length;
   const waitingCount = props.rows.length + props.laterRows.length;
-  const needsYou = waitingCount + props.systemCount > 0;
+  const needsYou = waitingCount + systemCount > 0;
   const hasRows = waitingCount + props.finishedRows.length > 0;
+  const restShown = systemCount + props.repairs.length + props.finishedRows.length > 0;
   return (
-    <section
-      // Its lists give way first; past their floors, on a very short chat, the whole box scrolls.
-      {...workspaceAreaProps("needs-you", 6, t("Needs you"))}
-      {...{ [OWNS_LETTER_KEYS_ATTRIBUTE]: "" }}
-      {...props.focusProps}
-      className={cn(
-        "group/needs-you flex min-h-0 flex-col overflow-y-auto overscroll-contain rounded-2xl border bg-sidebar p-1.5 text-sidebar-foreground shadow-sm",
-        needsYou ? "border-warning/40" : "border-border",
-      )}
+    <div
+      className="group/needs-you relative flex min-h-0 flex-col"
+      onBlur={(event) => {
+        const next = event.relatedTarget;
+        if (next instanceof Node && !event.currentTarget.contains(next)) setKeysShown(false);
+      }}
     >
-      {props.whileAway ? (
-        <WhileAwayStrip summary={props.whileAway} onCaughtUp={props.onCaughtUp} />
-      ) : null}
-      {needsYou ? (
-        <ul role="none" className="shrink-0">
-          <SidebarNeedsYouHeader count={props.rows.length + props.systemCount} />
-        </ul>
-      ) : null}
-      {/* Takes no space of its own: the keyboard covers both trees, and lets go when no thread is
-          left to return to. */}
-      <div ref={hasRows ? attachTriageTree : undefined} className="contents">
-        {waitingCount > 0 ? (
-          <ul
-            role="tree"
-            aria-label={t("Threads needing you")}
-            // Finished threads (shrink 1e8, as this list with only put-off ones) give way first, then
-            // System items (1e4). Shrink is shared by factor times height, so steps of 1e4 leave the
-            // higher list whole to the pixel. Keep factors >= 1: a sum below 1 shrinks only that
-            // share of the overflow.
+      <section
+        {...workspaceAreaProps("needs-you", 6, t("Needs you"))}
+        {...{ [OWNS_LETTER_KEYS_ATTRIBUTE]: "" }}
+        {...props.focusProps}
+        onKeyDown={(event) => {
+          if (event.key !== "?" || event.repeat || event.altKey || event.ctrlKey || event.metaKey)
+            return;
+          event.preventDefault();
+          setKeysShown((shown) => !shown);
+        }}
+        className={cn(
+          // Two scrollers side by side, never one in another: the threads that wait, and below
+          // them the rest. The box itself scrolls only when it is shorter than both their floors.
+          // Its own text size, so inline actions read alike under the chat and at the sidebar foot.
+          "flex min-h-0 flex-col overflow-y-auto overscroll-contain rounded-2xl border bg-sidebar p-1.5 text-sm text-sidebar-foreground shadow-sm",
+          needsYou ? "border-warning/40" : "border-border",
+        )}
+      >
+        {props.whileAway ? (
+          <WhileAwayStrip summary={props.whileAway} onCaughtUp={props.onCaughtUp} />
+        ) : null}
+        {needsYou ? (
+          <ul role="none" className="shrink-0">
+            <SidebarNeedsYouHeader count={props.rows.length + systemCount} />
+          </ul>
+        ) : null}
+        {/* Takes no space of its own: the keyboard covers both trees, and lets go when no thread is
+            left to return to. */}
+        <div ref={hasRows ? attachTriageTree : undefined} className="contents">
+          {waitingCount > 0 ? (
+            <ul
+              role="tree"
+              aria-label={t("Threads needing you")}
+              // With only put-off threads (shrink 1e8) this list gives way first, then the rest
+              // (1e4). Shrink is shared by factor times height, so steps of 1e4 leave the higher
+              // scroller whole to the pixel. Keep factors >= 1: a sum below 1 shrinks only that
+              // share of the overflow.
+              className={cn(
+                "flex flex-col gap-px overflow-y-auto overscroll-contain",
+                props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[100000000]",
+              )}
+            >
+              {props.rows}
+              {props.laterRows.length > 0 ? (
+                <>
+                  <GroupRow
+                    id={NEEDS_YOU_LATER_ROW_ID}
+                    divided={props.rows.length > 0}
+                    open={laterOpen}
+                    onToggle={() => setLaterOpen((open) => !open)}
+                    label={t("Later")}
+                    count={props.laterRows.length}
+                  />
+                  {laterOpen ? props.laterRows : null}
+                </>
+              ) : null}
+            </ul>
+          ) : null}
+          {restShown && needsYou ? (
+            <div aria-hidden className={cn("shrink-0", GROUP_DIVIDER_CLASS)} />
+          ) : null}
+          {/* Stays mounted while empty, so the System group can still move focus off its last row. */}
+          <div
+            hidden={!restShown}
             className={cn(
-              "flex flex-col gap-px overflow-y-auto overscroll-contain",
-              props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[100000000]",
+              "shrink-[10000] overflow-y-auto overscroll-contain",
+              SYSTEM_GROUP_FLOOR_CLASS,
             )}
           >
-            {props.rows}
-            {props.laterRows.length > 0 ? (
-              <>
-                <GroupRow
-                  id={NEEDS_YOU_LATER_ROW_ID}
-                  divided={props.rows.length > 0}
-                  open={laterOpen}
-                  onToggle={() => setLaterOpen((open) => !open)}
-                  label={t("Later")}
-                  count={props.laterRows.length}
-                />
-                {laterOpen ? props.laterRows : null}
-              </>
+            <SidebarNeedsYouSystemGroup selection={props.blockers} onSignIn={props.onSignIn} />
+            <AutomationRepairRows groups={props.repairs} onOpen={props.onOpenRepair} />
+            {props.finishedRows.length > 0 ? (
+              <FinishedTree
+                divided={systemCount + props.repairs.length > 0}
+                open={finishedOpen}
+                onToggle={() => setFinishedOpen((open) => !open)}
+                onSettleAll={props.onSettleAllFinished}
+                rows={props.finishedRows}
+              />
             ) : null}
-          </ul>
-        ) : null}
-        {props.system}
-        {props.finishedRows.length > 0 && needsYou ? (
-          <div aria-hidden className="mt-1 shrink-0 border-t border-border/60" />
-        ) : null}
-        {props.finishedRows.length > 0 ? (
-          <ul
-            role="tree"
-            aria-label={t("Finished, not seen")}
-            className="flex min-h-7 shrink-[100000000] flex-col gap-px overflow-y-auto overscroll-contain"
+          </div>
+        </div>
+      </section>
+      <TriageKeys shown={keysShown} />
+    </div>
+  );
+}
+
+function FinishedTree(props: {
+  divided: boolean;
+  open: boolean;
+  onToggle: () => void;
+  onSettleAll: () => void;
+  rows: readonly ReactNode[];
+}) {
+  return (
+    <ul
+      role="tree"
+      aria-label={t("Finished, not seen")}
+      className={cn("flex flex-col gap-px", props.divided && GROUP_DIVIDER_CLASS)}
+    >
+      <GroupRow
+        id={FINISHED_NOT_SEEN_ROW_ID}
+        open={props.open}
+        onToggle={props.onToggle}
+        onSettle={props.onSettleAll}
+        label={t("Finished, not seen")}
+        count={props.rows.length}
+        action={
+          <InlineButton
+            tone="muted"
+            aria-label={tn(
+              props.rows.length,
+              "Settle all, {count} finished thread",
+              "Settle all, {count} finished threads",
+            )}
+            onClick={(event) => {
+              event.stopPropagation();
+              props.onSettleAll();
+            }}
           >
-            <GroupRow
-              id={FINISHED_NOT_SEEN_ROW_ID}
-              open={finishedOpen}
-              onToggle={() => setFinishedOpen((open) => !open)}
-              onSettle={props.onSettleAllFinished}
-              label={t("Finished, not seen")}
-              count={props.finishedRows.length}
-              action={
-                <InlineButton
-                  tone="muted"
-                  aria-label={tn(
-                    props.finishedRows.length,
-                    "Settle all, {count} finished thread",
-                    "Settle all, {count} finished threads",
-                  )}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    props.onSettleAllFinished();
-                  }}
-                >
-                  {t("Settle all")}
-                </InlineButton>
-              }
-            />
-            {finishedOpen ? props.finishedRows : null}
-          </ul>
-        ) : null}
-      </div>
-      <TriageHint />
-    </section>
+            {t("Settle all")}
+          </InlineButton>
+        }
+      />
+      {props.open ? props.rows : null}
+    </ul>
   );
 }
 
@@ -152,10 +208,7 @@ function GroupRow(props: {
   const handleKeyDown = (event: KeyboardEvent) =>
     handleTriageKeyDown(event, { open: props.onToggle, settle: props.onSettle });
   return (
-    <li
-      role="none"
-      className={cn("list-none", props.divided && "mt-1 border-t border-border/60 pt-1")}
-    >
+    <li role="none" className={cn("list-none", props.divided && GROUP_DIVIDER_CLASS)}>
       <div
         role="treeitem"
         tabIndex={0}
@@ -178,36 +231,39 @@ function GroupRow(props: {
   );
 }
 
-/** What changed while the user was away, until they say they have caught up. */
+/**
+ * What finished or recovered while the user was away, until they say they have caught up. What
+ * needs them now is the Needs you heading's count, so the strip does not repeat it.
+ */
 function WhileAwayStrip(props: { summary: WhileAwaySummary; onCaughtUp: () => void }) {
-  const { blocked, finished, recovered } = props.summary;
+  const { finished, recovered } = props.summary;
   return (
-    <div className="mb-1 flex shrink-0 items-start gap-2 rounded-xl bg-sidebar-row-hover/60 px-2 py-1.5 text-xs">
-      <div className="min-w-0 flex-1">
-        <p className="font-medium">{t("While you were away")}</p>
-        <ul className="text-muted-foreground">
-          <li className="flex items-center gap-1.5">
-            <ShieldQuestionMarkIcon aria-hidden className="size-3.5 shrink-0" />
-            {tn(blocked, "{count} needs you now", "{count} need you now")}
-          </li>
+    <div className="mb-1 shrink-0 rounded-xl bg-sidebar-row-hover/60 px-2 py-1.5 text-xs">
+      <div className="flex items-center gap-2">
+        <p className="min-w-0 flex-1 truncate font-medium">{t("While you were away")}</p>
+        <InlineButton tone="muted" onClick={props.onCaughtUp}>
+          {t("Caught up")}
+        </InlineButton>
+      </div>
+      <ul className="flex flex-wrap gap-x-3 text-muted-foreground">
+        {finished > 0 ? (
           <li className="flex items-center gap-1.5">
             <CircleCheckIcon aria-hidden className="size-3.5 shrink-0" />
             {tn(finished, "{count} finished", "{count} finished")}
           </li>
+        ) : null}
+        {recovered > 0 ? (
           <li className="flex items-center gap-1.5">
             <RotateCcwIcon aria-hidden className="size-3.5 shrink-0" />
-            {t("Recovered ({count})", { count: recovered })}
+            {tn(recovered, "{count} recovered", "{count} recovered")}
           </li>
-        </ul>
-      </div>
-      <InlineButton tone="muted" onClick={props.onCaughtUp}>
-        {t("Caught up")}
-      </InlineButton>
+        ) : null}
+      </ul>
     </div>
   );
 }
 
-const HINT_KEYS = [
+const TRIAGE_KEY_LIST = [
   ["J K", "move"],
   ["A", "approve"],
   ["D", "decline"],
@@ -215,10 +271,15 @@ const HINT_KEYS = [
   ["E", "settle"],
   ["↵", "open"],
   ["Esc", "leave"],
+  ["?", "hideKeys"],
 ] as const;
 
-/** Shown while focus is in the box; it keeps its line otherwise, so the rows never move. */
-function TriageHint() {
+/**
+ * The box's keys. While the keyboard is in the box a label on its lower edge offers them, sitting
+ * in the box's padding and inset so it covers nothing; `?` lists them above the box until pressed
+ * again or the keyboard leaves.
+ */
+function TriageKeys(props: { shown: boolean }) {
   const labels = {
     move: t("move"),
     approve: t("approve"),
@@ -227,15 +288,28 @@ function TriageHint() {
     settle: t("settle"),
     open: t("open"),
     leave: t("leave"),
+    hideKeys: t("hide keys"),
   };
   return (
-    <p className="invisible flex shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 px-2 pt-1 text-2xs text-muted-foreground group-focus-within/needs-you:visible">
-      {HINT_KEYS.map(([key, action]) => (
-        <span key={action} className="inline-flex items-center gap-1">
-          <Kbd>{key}</Kbd>
-          {labels[action]}
-        </span>
-      ))}
-    </p>
+    <>
+      <span
+        aria-hidden
+        hidden={props.shown}
+        className="pointer-events-none invisible absolute bottom-0 left-1/2 z-10 -translate-x-1/2 translate-y-1/2 rounded-full border bg-sidebar px-1.5 text-2xs leading-3.5 text-muted-foreground group-has-[:focus-visible]/needs-you:visible"
+      >
+        {t("? for keys")}
+      </span>
+      <div aria-live="polite" className="absolute inset-x-0 bottom-full z-10 mb-1">
+        {props.shown ? (
+          <p className="invisible flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border bg-popover px-2 py-1 text-2xs text-muted-foreground shadow-md group-focus-within/needs-you:visible">
+            {TRIAGE_KEY_LIST.map(([key, action]) => (
+              <span key={action} className="inline-flex items-center gap-1">
+                <Kbd variant="outline">{key}</Kbd> {labels[action]}
+              </span>
+            ))}
+          </p>
+        ) : null}
+      </div>
+    </>
   );
 }
