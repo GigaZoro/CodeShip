@@ -29,6 +29,7 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   orchestrationV2RunAwaitsMemory,
@@ -144,6 +145,7 @@ import {
   restartRetryNoticeId,
 } from "./RestartBackgroundNote.ts";
 import { CONTINUE_PROMPT, continueRestartedRun } from "./RestartContinuation.ts";
+import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -1702,7 +1704,11 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provide(layerPlatformTest),
 );
 
-const attachRunningTurn = (threadId: ThreadId, run: OrchestrationV2Run) =>
+const attachRunningTurn = (
+  threadId: ThreadId,
+  run: OrchestrationV2Run,
+  capabilities: OrchestrationV2ProviderCapabilities = CodexProviderCapabilitiesV2,
+) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projection = yield* orchestrator.getThreadProjection(threadId);
@@ -1719,7 +1725,7 @@ const attachRunningTurn = (threadId: ThreadId, run: OrchestrationV2Run) =>
       status: "running" as const,
       cwd: process.cwd(),
       model: modelSelection.model,
-      capabilities: CodexProviderCapabilitiesV2,
+      capabilities,
       createdAt: now,
       updatedAt: now,
       lastError: null,
@@ -2943,6 +2949,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     "verified-promotion",
     "unverified-promotion",
     "stale-restart",
+    "stale-queued-restart",
+    "verified-queued-restart",
+    "stale-goal",
+    "stale-parked-steer",
     "next-turn-steer",
   ] as const)("checks Auto funding before changing a live turn (%s)", (mode) =>
     Effect.gen(function* () {
@@ -2980,8 +2990,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       });
       const [active] = (yield* orchestrator.getThreadProjection(threadId)).runs;
       assert.isDefined(active);
-      yield* attachRunningTurn(threadId, active);
-      const steer = mode === "unverified-steer" || mode === "next-turn-steer";
+      if (mode === "stale-parked-steer") {
+        assert.equal(active.status, "starting");
+      } else {
+        yield* attachRunningTurn(
+          threadId,
+          active,
+          mode.endsWith("queued-restart")
+            ? ClaudeProviderCapabilitiesV2
+            : CodexProviderCapabilitiesV2,
+        );
+      }
+      const steer = mode.endsWith("-steer");
       const destination = steer
         ? { ...modelSelection, model: "gpt-5.5" }
         : { ...modelSelection, instanceId: alternateInstanceId };
@@ -3023,13 +3043,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         }
         return {
           ...message("change"),
+          ...(mode === "stale-goal" ? { text: "/goal finish the task" } : {}),
           modelSelection: destination,
           ...(manual ? {} : { requestedModelSelection }),
-          ...(mode === "verified-restart" || mode === "next-turn-steer"
+          ...(mode.startsWith("verified-") || mode === "next-turn-steer"
             ? approved
             : mode === "mismatched-restart"
               ? { ...approved, autoRoute: autoDecision }
-              : mode === "stale-restart"
+              : mode.startsWith("stale-")
                 ? { ...approved, autoRoutePreviousRunId: RunId.make("earlier") }
                 : {}),
           dispatchMode: { type: steer ? "steer_active" : "restart_active", targetRunId: active.id },
@@ -3039,7 +3060,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       if (
         mode.startsWith("unverified") ||
         mode === "mismatched-restart" ||
-        mode === "stale-restart"
+        mode.startsWith("stale-")
       ) {
         const denied = yield* orchestrator.dispatch(command).pipe(Effect.flip);
         assert.equal(denied._tag, "OrchestratorAutoRouteUnavailableError");
@@ -3053,6 +3074,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       yield* orchestrator.dispatch(command);
       const after = yield* orchestrator.getThreadProjection(threadId);
       const replacement = after.runs.find((run) => run.id === active.id)!;
+      if (mode === "verified-queued-restart") {
+        const queued = after.runs[1]!;
+        assert.equal(queued.status, "queued");
+        assert.equal(queued.queuePosition, 1);
+        assert.deepEqual(queued.autoRoute, decision);
+        assert.deepEqual(queued.modelSelection, destination);
+        return;
+      }
       if (mode === "next-turn-steer") {
         // The adapter applies this model on the next turn. The running turn keeps its own proof.
         assert.equal(replacement.status, "running");

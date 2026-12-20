@@ -11360,9 +11360,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     }
+    // A queued goal or restart still stops a live turn, and a parked steer reaches it later.
+    // None may reuse a funding decision made before a different run took over.
+    const liveTargetRunId =
+      queuedRunStop?.runId ??
+      steerWhenReadyRunId ??
+      ("targetRunId" in dispatchMode ? dispatchMode.targetRunId : undefined);
+    if (boundRun !== undefined && liveTargetRunId !== undefined) {
+      return yield* routeUnavailable(command.commandId);
+    }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
-      // The admission was for a different previous run. Never redirect a live interruption.
-      if (boundRun !== undefined) return yield* routeUnavailable(command.commandId);
       const target = projection.runs.find((run) => run.id === dispatchMode.targetRunId);
       const steerSelection =
         delegatedCompletion === undefined && notification === undefined
