@@ -237,6 +237,7 @@ export const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const launches = yield* makeClaudeLaunchJournal.pipe(Effect.orDie);
   const changes = yield* Effect.acquireRelease(PubSub.unbounded<void>(), PubSub.shutdown);
+  const meterLock = yield* Semaphore.make(1);
   // A reservation survives a crash. Only the process that owns the exact receipt can
   // distinguish a running request from one that ended without reporting its usage.
   const active = new Map<
@@ -261,6 +262,7 @@ export const make = Effect.gen(function* () {
     const now = DateTime.formatIso(yield* DateTime.now);
     const cycle = apiCreditCycle(row.cycle_anchor, Date.parse(now));
     if (Date.parse(cycle.cycleStart) >= Date.parse(row.cycle_end)) {
+      reviews.delete(instanceId);
       yield* sql`UPDATE api_credit_balances SET cycle_start = ${cycle.cycleStart}, cycle_end = ${cycle.cycleEnd},
         balance_state = 'available', checked_at = ${now}, exhausted_at = NULL, reason = NULL,
         check_spend_usd = 0, unpriced_checks = 0, grant_stopped_at = NULL,
@@ -374,8 +376,14 @@ export const make = Effect.gen(function* () {
               MAX(charge_lifted_at) AS charge_lifted_at, MIN(metering_started_at) AS metering_started_at
             FROM api_credit_balances WHERE linked_plan_instance_id = ${instanceId} OR instance_id = ${instanceId}`;
               if (!totals) return yield* Effect.die("Missing companion billing totals");
-              yield* sql`UPDATE api_credit_check_usage SET instance_id = ${instanceId}
-            WHERE instance_id IN (SELECT instance_id FROM api_credit_balances WHERE linked_plan_instance_id = ${instanceId})`;
+              // Count only receipts from the same balances and cycles as the totals above.
+              for (const entry of related) {
+                reviews.delete(ProviderInstanceId.make(entry.instance_id));
+                yield* sql`UPDATE api_credit_check_usage
+                  SET instance_id = ${instanceId}, cycle_end = ${target.cycle_end}
+                  WHERE instance_id = ${entry.instance_id} AND cycle_end = ${entry.cycle_end}`;
+              }
+              reviews.delete(instanceId);
               yield* sql`DELETE FROM api_credit_balances
             WHERE linked_plan_instance_id = ${instanceId} AND instance_id <> ${target.instance_id}`;
               yield* sql`UPDATE api_credit_balances SET instance_id = ${instanceId},
@@ -405,6 +413,7 @@ export const make = Effect.gen(function* () {
       row.cycle_anchor === config.cycleEnd
     )
       return;
+    reviews.delete(instanceId);
     const now = DateTime.formatIso(yield* DateTime.now);
     const cycle = apiCreditCycle(config.cycleEnd, Date.parse(now));
     if (row === undefined) {
@@ -413,10 +422,12 @@ export const make = Effect.gen(function* () {
         VALUES (${instanceId}, ${config.linkedPlanInstanceId}, ${config.grantUsd}, ${config.cycleEnd}, ${cycle.cycleStart}, ${cycle.cycleEnd}, 'available', ${now}, ${now})
         ON CONFLICT(instance_id) DO NOTHING`.pipe(Effect.orDie);
     } else {
-      const advanced = Date.parse(cycle.cycleStart) >= Date.parse(row.cycle_end);
+      const previousEnd = row.cycle_end;
+      const advanced = Date.parse(cycle.cycleStart) >= Date.parse(previousEnd);
       const uncertain =
         !advanced && cycle.cycleStart !== row.cycle_start && row.check_spend_usd > 0;
-      yield* sql`UPDATE api_credit_balances SET linked_plan_instance_id = ${config.linkedPlanInstanceId},
+      const updated =
+        yield* sql`UPDATE api_credit_balances SET linked_plan_instance_id = ${config.linkedPlanInstanceId},
         grant_usd = ${config.grantUsd}, cycle_anchor = ${config.cycleEnd}, cycle_start = ${cycle.cycleStart}, cycle_end = ${cycle.cycleEnd},
         balance_state = ${advanced ? "available" : row.balance_state},
         exhausted_at = ${advanced ? null : row.exhausted_at}, reason = ${advanced ? null : row.reason},
@@ -426,9 +437,27 @@ export const make = Effect.gen(function* () {
         probe_spend_usd = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE probe_spend_usd END,
         check_spend_usd = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE check_spend_usd END,
         unpriced_checks = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE unpriced_checks + ${uncertain ? 1 : 0} END
-        WHERE instance_id = ${instanceId} AND cycle_end = ${row.cycle_end}`.pipe(Effect.orDie);
+        WHERE instance_id = ${instanceId} AND cycle_end = ${previousEnd}
+        RETURNING instance_id`.pipe(
+          Effect.flatMap((changed) => {
+            if (!changed.length || previousEnd === cycle.cycleEnd) return Effect.succeed(false);
+            // An overlapping correction keeps the same spend and outstanding attempts.
+            // A new cycle must never inherit those attempts or accept a late settlement.
+            const receipts = advanced
+              ? sql`DELETE FROM api_credit_check_usage
+                  WHERE instance_id = ${instanceId} AND cycle_end <= ${cycle.cycleStart}`
+              : sql`UPDATE api_credit_check_usage SET cycle_end = ${cycle.cycleEnd}
+                  WHERE instance_id = ${instanceId} AND cycle_end = ${previousEnd}`;
+            return receipts.pipe(Effect.as(!advanced));
+          }),
+          sql.withTransaction,
+          Effect.orDie,
+        );
+      const pending = active.get(instanceId);
+      if (updated && pending?.cycleEnd === previousEnd)
+        active.set(instanceId, { ...pending, cycleEnd: cycle.cycleEnd });
     }
-  });
+  }, meterLock.withPermit);
   const record = Effect.fn("ApiCreditBalance.record")(function* (
     instanceId: ProviderInstanceId,
     state: "available" | "exhausted",
@@ -442,7 +471,6 @@ export const make = Effect.gen(function* () {
     );
     yield* PubSub.publish(changes, undefined);
   });
-  const meterLock = yield* Semaphore.make(1);
   const billingConfirmed = Effect.fn("ApiCreditBalance.billingConfirmed")(function* (
     instanceId: ProviderInstanceId,
     apiKey: string,
@@ -766,7 +794,7 @@ export const make = Effect.gen(function* () {
           };
           active.set(instanceId, slot);
           const release = Effect.gen(function* () {
-            if (active.get(instanceId) === slot) active.delete(instanceId);
+            if (active.get(instanceId)?.id === slot.id) active.delete(instanceId);
             if (yield* Deferred.succeed(slot.done, undefined))
               yield* PubSub.publish(changes, undefined);
           });
@@ -778,7 +806,7 @@ export const make = Effect.gen(function* () {
         meterLock
           .withPermit(
             Effect.gen(function* () {
-              if (active.get(instanceId) !== slot) return;
+              if (active.get(instanceId)?.id !== slot.id) return;
               yield* reservation.finish(usage);
               if (usage === "not_sent") return;
               // A failed call can still report billable tokens. Settle them before readers

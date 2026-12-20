@@ -234,7 +234,7 @@ export const layer = Layer.effect(
                 yield* balances.recordFailure(instanceId, provider.driver, error);
                 // An explicit request rejection produced no message. A timeout, invalid response
                 // or 2xx without usage could have spent money, so keep its receipt open.
-                if (isCreditCheckError(error) && [400, 401, 403, 429].includes(error.status)) {
+                if (isCreditCheckError(error) && [400, 401, 402, 403, 429].includes(error.status)) {
                   yield* finish("not_sent");
                 }
               }),

@@ -255,6 +255,73 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect.each(["correction", "merge"] as const)(
+  "keeps a failed request repriceable after a cycle %s",
+  (mode) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+      const price = yield* Ref.make<number | null>(null);
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(
+          layerWithSpend(Effect.succeed(0), undefined, () =>
+            Ref.get(price).pipe(Effect.map((p) => [p])),
+          ),
+        ),
+      );
+      yield* balance.configure(grantInstance, grantConfig);
+      yield* confirmTestBilling(balance, grantInstance, "receipt-key", grantConfig.cycleEnd);
+      const finish = yield* balance.beginCheck(grantInstance, "text_generation", "receipt-key");
+      const waiting = yield* balance
+        .assertAvailable(grantInstance)
+        .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+      yield* balance.meter;
+      assert.isUndefined(waiting.pollUnsafe());
+      yield* finish(checkTokens, "failure");
+      assert.equal((yield* Fiber.join(waiting))._tag, "Failure");
+      assert.equal((yield* balance.snapshot(grantInstance))?.stopKind, "pricing_unavailable");
+      const corrected = { ...grantConfig, cycleEnd: "2026-12-02T00:00:00.000Z" };
+      const account = mode === "merge" ? grantConfig.linkedPlanInstanceId : grantInstance;
+      if (mode === "merge") {
+        yield* TestClock.adjust("1 minute");
+        yield* balance.configure(ProviderInstanceId.make("more_recent"), corrected);
+      }
+      yield* balance.configure(account, corrected);
+      assert.equal((yield* balance.snapshot(account))?.stopKind, "pricing_unavailable");
+      yield* Ref.set(price, 0.125);
+      const settled = (yield* balance.meter).get(account);
+      assert.equal(settled?.spendUsd, 0.125);
+      assert.isFalse(settled?.unpricedUsage);
+      assert.isTrue(settled?.unattested);
+      assert.equal((yield* balance.meter).get(account)?.spendUsd, 0.125);
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("waits for a live receipt across an overlapping cycle correction", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+    const balance = yield* ApiCreditBalance.make.pipe(
+      Effect.provide(layerWithSpend(Effect.succeed(0), undefined, () => Effect.succeed([9]))),
+    );
+    yield* balance.configure(grantInstance, grantConfig);
+    yield* confirmTestBilling(balance, grantInstance, "receipt-key", grantConfig.cycleEnd);
+    const finish = yield* balance.beginCheck(grantInstance, "text_generation", "receipt-key");
+    yield* balance.configure(grantInstance, {
+      ...grantConfig,
+      cycleEnd: "2026-12-02T00:00:00.000Z",
+    });
+    const waiting = yield* balance
+      .assertAvailable(grantInstance)
+      .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+    yield* balance.meter;
+    assert.isUndefined(waiting.pollUnsafe());
+    yield* finish(checkTokens);
+    assert.equal((yield* Fiber.join(waiting))._tag, "Failure");
+    const settled = yield* balance.snapshot(grantInstance);
+    assert.equal(settled?.stopKind, "grant_reached");
+    assert.equal(settled?.spendUsd, 9);
+  }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("rechecks an interrupted receipt when it is abandoned during the spend read", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
@@ -360,6 +427,13 @@ it.effect("binds local billing confirmation to this key, grant, and earlier expi
     };
     const prepare = () => meter.prepareBilling(review, "fixture-one");
     const submit = (id: string) => meter.confirmBilling(grantInstance, "fixture-one", expires, id);
+    const unchanged = yield* prepare();
+    yield* meter.configure(grantInstance, grantConfig);
+    yield* submit(unchanged);
+    const stale = yield* prepare();
+    yield* meter.configure(grantInstance, { ...grantConfig, grantUsd: 11 });
+    yield* meter.configure(grantInstance, grantConfig);
+    yield* submit(stale).pipe(Effect.flip);
     const replaced = yield* prepare();
     const pending = yield* prepare();
     yield* submit(replaced).pipe(Effect.flip);

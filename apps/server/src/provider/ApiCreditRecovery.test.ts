@@ -170,6 +170,33 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
       assert.isTrue((yield* balances.snapshot(instanceId))?.chargeStopped);
       assert.equal(yield* Ref.get(requests), 3);
       assert.equal((yield* balances.snapshot(instanceId))?.balanceState, "exhausted");
+      const reviewed = yield* recovery.prepareBilling({ ...review, chargeStoppedAt });
+      yield* recovery.confirmBilling({ ...form, reviewId: reviewed }, chargeStoppedAt);
+      yield* balances.recordFailure(instanceId, "claudeAgent", {
+        message: "Credit balance is too low",
+      });
+      yield* Ref.set(response, { status: 402, code: "payment_required" });
+      yield* recovery.check(instanceId).pipe(Effect.flip);
+      const rejected = (yield* balances.snapshot(instanceId))!;
+      assert.equal(rejected.stopKind, "charge_reported");
+      assert.isTrue(rejected.chargeStopped);
+      yield* recovery.check(instanceId).pipe(Effect.flip);
+      assert.equal(yield* Ref.get(requests), 4);
+      const lift = yield* recovery.prepareBilling({
+        ...review,
+        chargeStoppedAt: rejected.exhaustedAt!,
+      });
+      yield* recovery.confirmBilling({ ...form, reviewId: lift }, rejected.exhaustedAt!);
+      const after = (yield* balances.snapshot(instanceId))!;
+      assert.equal(after.stopKind, "provider_refused");
+      assert.isFalse(after.unpricedUsage);
+      assert.equal(after.spendUsd, 0.00001);
+      assert.equal(yield* Ref.get(requests), 4);
+      yield* Ref.set(response, { status: 500, code: "api_error" });
+      yield* recovery.check(instanceId).pipe(Effect.flip);
+      assert.equal((yield* balances.snapshot(instanceId))?.stopKind, "missing_usage");
+      yield* recovery.check(instanceId).pipe(Effect.flip);
+      assert.equal(yield* Ref.get(requests), 5);
     }).pipe(
       Effect.provide(
         ApiCreditRecovery.layer.pipe(
