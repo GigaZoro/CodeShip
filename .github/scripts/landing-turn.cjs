@@ -1621,11 +1621,19 @@ function landedOnMain(cwd, base, tip) {
   }
   // A lander and the mover it raced can commit under one name in the same second.
   const replays = (copy) => {
-    const replayed = git(
-      cwd,
-      ["merge-tree", "--write-tree", "--no-messages", `--merge-base=${tip}^`, `${copy}^`, tip],
-      { allowFailure: true, config: BUDGET_MERGE_CONFIG },
-    );
+    const merge = (args) =>
+      git(cwd, ["merge-tree", "--write-tree", "--no-messages", ...args, `${copy}^`, tip], {
+        allowFailure: true,
+        config: BUDGET_MERGE_CONFIG,
+      });
+    let replayed = merge([`--merge-base=${tip}^`]);
+    // Older Git can replay this merge only when its unique merge base is exactly the requested parent.
+    if (replayed.status === 129) {
+      const bases = git(cwd, ["merge-base", "--all", `${copy}^`, tip], { allowFailure: true });
+      const parent = git(cwd, ["rev-parse", "--verify", `${tip}^`], { allowFailure: true });
+      if (!bases.ok || !parent.ok || bases.stdout !== parent.stdout) return false;
+      replayed = merge([]);
+    }
     return replayed.ok && replayed.stdout.split("\n")[0] === treeOf(copy);
   };
   return copies.find(replays) ?? null;
@@ -6763,7 +6771,13 @@ async function landRemote({
           { allowFailure: true },
         );
         if (localBase) {
-          const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase, report }));
+          const overlap = formatOverlaps(
+            overlappingWorktrees({
+              cwd,
+              base: localBase,
+              report: (text) => process.stderr.write(`${text}\n`),
+            }),
+          );
           if (overlap) process.stderr.write(`${overlap}\n`);
         }
       } catch (error) {

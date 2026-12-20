@@ -1749,6 +1749,8 @@ const make = Effect.gen(function* () {
     runId: RunId | null,
   ) {
     const preparation = Effect.gen(function* () {
+      // Take the disk reservation immediately, then let launch return its original projection.
+      yield* Effect.yieldNow;
       const prepare = Effect.acquireUseRelease(
         input.workspaceStrategy.type === "worktree"
           ? setupTracker.holdWorkspace(threadId)

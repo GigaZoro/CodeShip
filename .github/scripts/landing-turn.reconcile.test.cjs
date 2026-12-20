@@ -7,6 +7,7 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
+  LEASE_TTL_MS,
   STAGING_REF_PREFIX,
   testing: {
     buildRemoteAttachCommand,
@@ -241,9 +242,20 @@ test(
         checks += 1;
         return true;
       };
-      const rebased = await land({ cwd: lander, remote: "origin", check });
+      // Without /proc the dead holder can only be recognized by expiry. Restart after its lease.
+      const holder = JSON.parse(
+        git(origin, "show", "-s", "--format=%B", "refs/heads/landing-lease/main").split("\n")[0],
+      );
+      const restart = {
+        cwd: lander,
+        remote: "origin",
+        check,
+        machine: "restart-host",
+        now: () => Date.parse(holder.renewed_at) + 2 * LEASE_TTL_MS,
+      };
+      const rebased = await land(restart);
       assert.equal(rebased.status, "rebased");
-      const result = await land({ cwd: lander, remote: "origin", rebased, check });
+      const result = await land({ ...restart, rebased });
       const landed = git(lander, "rev-parse", "HEAD");
       assert.deepEqual(result, { status: "landed", commit: landed });
       assert.equal(checks, 1);
