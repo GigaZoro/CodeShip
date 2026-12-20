@@ -431,6 +431,9 @@ export type ProjectionSettlementCandidate = Pick<
     readonly hasExecutedRun: boolean;
     /** Whether any turn item exists for this thread (EXISTS, not COUNT). */
     readonly hasTurnItems: boolean;
+    /** Latest executed run (excluding queued and never-started cancelled runs), matching limit recovery. */
+    readonly latestExecutedRunId?: RunId | null;
+    readonly latestExecutedRunStatus?: OrchestrationV2ShellThreadStatus | null;
     /** When the newest finished task result still on its way to the agent landed. */
     readonly pendingTaskResultAt?: DateTime.Utc | null;
     /** The parent's worktree, which a subagent or side chat working in it leaves to the parent. */
@@ -2086,6 +2089,8 @@ type SettlementThreadRow = Pick<
   | "latest_user_authored_message_at"
 > & {
   readonly latest_resuming_message_at: string | null;
+  readonly latest_executed_run_id: string | null;
+  readonly latest_executed_run_status: string | null;
   readonly started_by_scheduled_task: number | null;
   readonly has_person_written_message: number;
   readonly has_pending_scheduled_work: number;
@@ -3330,6 +3335,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     // nodes through one of them and fetches every node of the thread to check its status. The
     // query must filter on the same status list as the index of migration 060.
     const LIVE_NODES_INDEX = sql.literal("INDEXED BY orchestration_v2_projection_nodes_live_idx");
+
+    // Mirrors latestExecutedRun: excludes queued and never-started cancelled runs.
+    const latestExecutedRunIdSql = (threadIdExpr: string) => {
+      const thread = sql.literal(threadIdExpr);
+      return sql`SELECT latest.run_id FROM orchestration_v2_projection_runs latest
+        WHERE latest.thread_id = ${thread}
+          AND latest.status <> 'queued'
+          AND NOT (
+            latest.status = 'cancelled'
+            AND json_extract(latest.payload_json, '$.startedAt') IS NULL
+          )
+        ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC,
+          latest.ordinal DESC, latest.run_id DESC
+        LIMIT 1`;
+    };
 
     // An ended task whose completion was acknowledged, delivered or disposed, outside an active run.
     const settledSubagent = (row: Statement.Fragment) => sql`(
@@ -6459,17 +6479,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ) AS last_error
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
-            SELECT latest.run_id FROM orchestration_v2_projection_runs latest
-            WHERE latest.thread_id = t.thread_id
-              AND latest.status <> 'queued'
-              AND NOT (
-                latest.status = 'cancelled'
-                AND json_extract(latest.payload_json, '$.startedAt') IS NULL
-              )
-            -- latestExecutedRun: the run that ended last (runRanAfter).
-            ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC,
-              latest.ordinal DESC, latest.run_id DESC
-            LIMIT 1
+            ${latestExecutedRunIdSql("t.thread_id")}
           ) AND r.status = 'failed'
           INNER JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = (
             SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error
@@ -7180,17 +7190,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ) AS last_work_at
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
-            SELECT latest.run_id FROM orchestration_v2_projection_runs latest
-            WHERE latest.thread_id = t.thread_id
-              AND latest.status <> 'queued'
-              AND NOT (
-                latest.status = 'cancelled'
-                AND json_extract(latest.payload_json, '$.startedAt') IS NULL
-              )
-            -- latestExecutedRun: the run that ended last (runRanAfter).
-            ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC,
-              latest.ordinal DESC, latest.run_id DESC
-            LIMIT 1
+            ${latestExecutedRunIdSql("t.thread_id")}
           ) AND r.status = 'failed'
           INNER JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = (
             SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error
@@ -11558,6 +11558,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               r.requested_at AS latest_run_requested_at,
               json_extract(r.payload_json, '$.startedAt') AS latest_run_started_at,
               r.completed_at AS latest_run_completed_at,
+              latest_exec.run_id AS latest_executed_run_id,
+              latest_exec.status AS latest_executed_run_status,
               (
                 SELECT message.updated_at
                 FROM orchestration_v2_projection_messages message
@@ -11647,6 +11649,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND NOT ${isSilentShellRun("latest")}
               ORDER BY latest.ordinal DESC, latest.run_id DESC
               LIMIT 1
+            )
+            LEFT JOIN orchestration_v2_projection_runs latest_exec ON latest_exec.run_id = (
+              ${latestExecutedRunIdSql("t.thread_id")}
             )
             -- The parent's latest task on this child. Started time, not updated: acknowledging an
             -- older task's delivery bumps its row.
@@ -11746,6 +11751,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   snoozedAt: thread.snoozedAt ?? null,
                   status,
                   latestRunId,
+                  latestExecutedRunId:
+                    row.latest_executed_run_id === null
+                      ? null
+                      : RunId.make(row.latest_executed_run_id),
+                  latestExecutedRunStatus:
+                    row.latest_executed_run_status === null
+                      ? null
+                      : shellStatusFromStoredRunStatus(row.latest_executed_run_status),
                   latestRunRequestedAt:
                     row.latest_run_requested_at === null
                       ? null

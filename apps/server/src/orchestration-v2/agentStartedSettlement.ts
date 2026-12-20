@@ -92,15 +92,19 @@ export function isParkableThreadState(thread: ParkableThreadState): boolean {
 
 type ArmedLimitRecoveryThread = Pick<
   ProjectionSettlementCandidate,
-  "status" | "latestRunId" | "limitRecovery"
+  "status" | "latestRunId" | "latestExecutedRunId" | "latestExecutedRunStatus" | "limitRecovery"
 >;
 
-/** Whether a failed run has an armed usage-limit auto-resume that settling would cancel. */
+/** Whether the latest executed run is a failed run with armed usage-limit auto-resume. */
 export function hasArmedLimitRecovery(thread: ArmedLimitRecoveryThread): boolean {
+  const runId =
+    thread.latestExecutedRunId !== undefined ? thread.latestExecutedRunId : thread.latestRunId;
+  const status =
+    thread.latestExecutedRunStatus !== undefined ? thread.latestExecutedRunStatus : thread.status;
   return (
-    thread.status === "failed" &&
-    thread.latestRunId !== null &&
+    status === "failed" &&
+    runId !== null &&
     thread.limitRecovery?.autoResume === true &&
-    thread.limitRecovery.runId === thread.latestRunId
+    thread.limitRecovery.runId === runId
   );
 }

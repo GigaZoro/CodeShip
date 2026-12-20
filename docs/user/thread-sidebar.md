@@ -223,9 +223,11 @@ disk with its uncommitted, untracked and ignored files and staged changes: stora
 and the project's settle script does not run. Un-settle a parked chat to continue where it stopped.
 Storage cleanup also keeps the worktree of an un-settled chat until the chat runs again.
 
-Chats with a running, queued, failed, interrupted, cancelled, or rolled-back turn, a failed
-rollback, queued or scheduled work, an open command, a pending result or a launched chat that is
-still active are never parked. An open command counts even in a terminal set
+Chats with an existing worktree whose latest turn is running, queued, failed, interrupted,
+cancelled, or rolled back, or with a failed rollback, queued or scheduled work, an open command, a
+pending result or a launched chat that is still active are never parked (a chat whose worktree
+folder was already removed still follows the other settlement rules). An open command counts even
+in a terminal set
 to stop when the chat settles. Neither are chats that share a worktree with another active chat, or
 with a side chat or subagent that is still working or running a command there. A chat stays active
 when the pointer cannot be saved or the handoff command fails, or when something else uses the
