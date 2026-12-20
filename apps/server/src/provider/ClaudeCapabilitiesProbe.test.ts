@@ -382,6 +382,65 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "refuses setup-token funding for an inherited backend the settings switch off or another Keychain item",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const homePath = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(path.join(cwd, ".claude"));
+      yield* fs.writeFileString(
+        path.join(cwd, ".claude", "settings.local.json"),
+        JSON.stringify({ env: { CLAUDE_CODE_USE_GATEWAY: "0" } }),
+      );
+      const settings = yield* decodeClaudeSettings({ enabled: true, homePath });
+      const env = {
+        HOME: homePath,
+        CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-masked-backend-fixture",
+      };
+      const observedAt = "1970-01-01T00:00:00.000Z";
+      const provider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("masked_backend"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        status: "ready",
+        version: "1",
+        checkedAt: observedAt,
+        auth: {
+          status: "authenticated",
+          profileId: claudeOAuthTokenProfileId(env)!,
+          type: "oauthToken",
+          fundingScope: "workspace",
+        },
+        usageLimits: {
+          checkedAt: observedAt,
+          windows: [],
+          overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+          overageObservedAt: observedAt,
+        },
+        models: [],
+        slashCommands: [],
+        skills: [],
+      };
+      const check = (inherited: NodeJS.ProcessEnv) =>
+        claudeWorkspaceFunding(settings, inherited, { provider, cwd }, () =>
+          Effect.fail(new Error("setup tokens must not spawn probeClaudeCapabilities") as never),
+        );
+
+      assert.deepEqual(
+        [
+          yield* check(env),
+          yield* check({ ...env, CLAUDE_CODE_USE_GATEWAY: "1" }),
+          yield* check({ ...env, CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-b" }),
+        ],
+        ["included", "unknown", "unknown"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("admits a regular Claude login with a $0 monthly spend cap when spend is off", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

@@ -6741,7 +6741,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       "refuses the turn, logs it and retries on a fresh process when the refused process's close $name",
       ({ hangs }) => {
         const { fixtures, balance, readWorkspaceFunding } = creditSpentByPayerCheck();
-        const warnings: Array<string> = [];
+        const warnings: Array<{ readonly name: string; readonly fields: Record<string, unknown> }> =
+          [];
         return Effect.gen(function* () {
           yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
           const outcome = yield* Effect.scoped(
@@ -6794,9 +6795,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 refusal: refusal._tag,
                 processes: harness.processQueues.length,
                 prompts: harness.offeredMessages.length,
-                closeWarnings: warnings.filter(
-                  (name) => name === "orchestration-v2.claude-refused-query-close-failed",
-                ).length,
+                // The SDK error carries whatever the SDK threw, so only its tag is logged.
+                closeWarnings: warnings
+                  .filter(
+                    ({ name }) => name === "orchestration-v2.claude-refused-query-close-failed",
+                  )
+                  .map(({ fields }) => ({
+                    keys: Object.keys(fields).sort(),
+                    causeTag: fields.causeTag,
+                  })),
               };
             }),
           );
@@ -6804,7 +6811,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             refusal: "ProviderAdapterTurnStartError",
             processes: 2,
             prompts: 1,
-            closeWarnings: 1,
+            closeWarnings: [
+              {
+                keys: ["causeTag", "providerSessionId"],
+                causeTag: hangs ? "TimeoutError" : "ClaudeAgentSdkQueryRunnerError",
+              },
+            ],
           });
         }).pipe(
           Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
@@ -6813,8 +6825,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               layers,
               Logger.layer([
                 Logger.make(({ message, logLevel }) => {
-                  if (logLevel === "Warn") {
-                    warnings.push(String(Array.isArray(message) ? message[0] : message));
+                  if (logLevel === "Warn" && Array.isArray(message)) {
+                    const [name, fields] = message;
+                    warnings.push({
+                      name: String(name),
+                      fields: Object.fromEntries(Object.entries(fields ?? {})),
+                    });
                   }
                 }),
               ]),
@@ -12290,6 +12306,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           { key: "ANTHROPIC_UNIX_SOCKET", value: "/run/claude-proxy.sock" },
           { key: "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", value: "3" },
           { key: "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR", value: "3" },
+          { key: "CLAUDE_CODE_USE_COWORK_PLUGINS", value: "1" },
         ].flatMap(({ key, value }) => [
           { path, key, value, source: "launch env" },
           { path, key, value, source: "settings env" },
@@ -12302,6 +12319,46 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           : await readFunding(path, { effective: { env: { [key]: value } } });
       expect(verified).toBe(false);
     });
+
+    it.each(["included API credits", "a setup token"] as const)(
+      "refuses %s when the settings env switches off a launch backend selector",
+      async (path) => {
+        expect(
+          await readFunding(
+            path,
+            { effective: { env: { CLAUDE_CODE_USE_GATEWAY: "0" } } },
+            { ...paths[path].env, CLAUDE_CODE_USE_GATEWAY: "1" },
+          ),
+        ).toBe(false);
+      },
+    );
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) => [
+        { path, store: "/claude-b", source: "launch env", verified: false },
+        { path, store: "", source: "launch env", verified: false },
+        { path, store: "", source: "settings env", verified: false },
+        { path, store: "/claude-a", source: "launch env", verified: true },
+      ]),
+    )(
+      "verifies $path beside config folder /claude-a when the $source names Keychain folder '$store': $verified",
+      async ({ path, store, source, verified }) => {
+        const launchEnv = { ...paths[path].env, CLAUDE_CONFIG_DIR: "/claude-a" };
+        expect(
+          source === "launch env"
+            ? await readFunding(
+                path,
+                { effective: {} },
+                { ...launchEnv, CLAUDE_SECURESTORAGE_CONFIG_DIR: store },
+              )
+            : await readFunding(
+                path,
+                { effective: { env: { CLAUDE_SECURESTORAGE_CONFIG_DIR: store } } },
+                launchEnv,
+              ),
+        ).toBe(verified);
+      },
+    );
   });
 
   it.effect("stops an Auto-funded Claude turn when mid-turn telemetry reports paid overage", () =>

@@ -351,6 +351,7 @@ describe("claudeFunding", () => {
     { key: "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR", value: "3" },
     { key: "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR", value: "3" },
     { key: "CCR_AGENT_PROXY_TOKEN_FILE_DESCRIPTOR", value: "3" },
+    { key: "CLAUDE_CODE_USE_COWORK_PLUGINS", value: "1" },
   ])("refuses $key beside the allowed API key", ({ key, value }) => {
     expect(
       hasUnsafeClaudeEnvironment(
@@ -360,22 +361,47 @@ describe("claudeFunding", () => {
     ).toBe(true);
   });
 
-  it("refuses every backend selector and credential descriptor the installed Claude Agent SDK reads", () => {
+  it.each([
+    { store: "/claude-b", configDir: "/claude-a", unsafe: true },
+    { store: "", configDir: "/claude-a", unsafe: true },
+    { store: "/claude-b", configDir: undefined, unsafe: true },
+    { store: "/claude-a", configDir: "/claude-a", unsafe: false },
+    { store: "", configDir: undefined, unsafe: false },
+  ])(
+    "refuses Keychain folder '$store' beside config folder $configDir: $unsafe",
+    ({ store, configDir, unsafe }) => {
+      expect(
+        hasUnsafeClaudeEnvironment({
+          CLAUDE_SECURESTORAGE_CONFIG_DIR: store,
+          ...(configDir === undefined ? {} : { CLAUDE_CONFIG_DIR: configDir }),
+        }),
+      ).toBe(unsafe);
+    },
+  );
+
+  it("refuses every backend, settings-file and credential selector the installed Claude Agent SDK reads", () => {
     const bundle = NodeFS.readFileSync(
       NodeModule.createRequire(import.meta.url).resolve("@anthropic-ai/claude-agent-sdk"),
       "utf8",
     );
-    const selectors = [...bundle.matchAll(/\["CLAUDE_CODE_USE_BEDROCK"(?:,"[A-Z0-9_]+")*\]/g)]
-      .flatMap((list) => [...list[0].matchAll(/"(CLAUDE_CODE_USE_[A-Z0-9_]+)"/g)])
-      .map((name) => name[1]!);
-    const descriptors = [...bundle.matchAll(/"([A-Z0-9_]+_FILE_DESCRIPTOR)"/g)].map(
-      (name) => name[1]!,
+    // Checked in the bundle: each only switches a tool on.
+    const toolSwitches = new Set([
+      "CLAUDE_CODE_USE_NATIVE_FILE_SEARCH",
+      "CLAUDE_CODE_USE_POWERSHELL_TOOL",
+    ]);
+    const names = new Set(
+      [...bundle.matchAll(/\b(?:CLAUDE_CODE_USE_[A-Z0-9_]+|[A-Z0-9_]+_FILE_DESCRIPTOR)\b/g)].map(
+        ([name]) => name,
+      ),
     );
-    const names = new Set([...selectors, ...descriptors]);
 
-    // Lists the SDK no longer spells this way must fail here, not pass with nothing checked.
+    // A bundle that no longer names these must fail here, not pass with nothing checked.
     expect(names).toContain("CLAUDE_CODE_USE_GATEWAY");
     expect(names).toContain("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR");
-    expect([...names].filter((name) => !hasUnsafeClaudeEnvironment({ [name]: "1" }))).toEqual([]);
+    expect(
+      [...names].filter(
+        (name) => !toolSwitches.has(name) && !hasUnsafeClaudeEnvironment({ [name]: "1" }),
+      ),
+    ).toEqual([]);
   });
 });

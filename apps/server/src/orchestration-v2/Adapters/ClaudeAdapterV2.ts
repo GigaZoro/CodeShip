@@ -16775,7 +16775,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             Effect.catch((cause) =>
               Effect.logWarning("orchestration-v2.claude-refused-query-close-failed", {
                 providerSessionId: input.providerSessionId,
-                cause,
+                causeTag: cause._tag,
               }),
             ),
           );

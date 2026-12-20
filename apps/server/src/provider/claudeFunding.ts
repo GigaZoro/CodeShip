@@ -15,7 +15,8 @@ const ALTERNATE_BACKEND_ENV_KEYS = new Set([
   "CLAUDE_CODE_USE_GATEWAY",
 ]);
 
-// Each one hands Claude a credential, a credential source, or a route other than the one checked.
+// Each one hands Claude a credential, a credential source, a settings file, or a route other than
+// the one checked.
 const FORBIDDEN_AUTH_ENV_KEYS = new Set([
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
@@ -37,6 +38,8 @@ const FORBIDDEN_AUTH_ENV_KEYS = new Set([
   "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
   "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
   "CCR_AGENT_PROXY_TOKEN_FILE_DESCRIPTOR",
+  // Reads cowork_settings.json in place of the settings.json CodeShip checks.
+  "CLAUDE_CODE_USE_COWORK_PLUGINS",
 ]);
 
 const OVERRIDE_SENSITIVE_ENV_KEYS = new Set([
@@ -91,7 +94,7 @@ export function hasNonEmptyClaudeEnvEntry(
   return false;
 }
 
-const readEnvValue = (env: NodeJS.ProcessEnv, upperKey: string): string | undefined => {
+const readEnvValue = (env: Readonly<Record<string, unknown>>, upperKey: string): unknown => {
   if (env[upperKey] !== undefined) return env[upperKey];
   for (const [key, value] of Object.entries(env)) {
     if (key.toUpperCase() === upperKey) return value;
@@ -99,7 +102,10 @@ const readEnvValue = (env: NodeJS.ProcessEnv, upperKey: string): string | undefi
   return undefined;
 };
 
-/** Rejects alternate backends, custom routes, and every credential source but the allowed API key. */
+/**
+ * Rejects alternate backends, custom routes, other settings files or Keychain items, and every
+ * credential source but the allowed API key.
+ */
 export function hasUnsafeClaudeEnvironment(
   env: Readonly<Record<string, unknown>>,
   options?: { readonly allowedApiKey?: string },
@@ -124,6 +130,13 @@ export function hasUnsafeClaudeEnvironment(
       if (typeof raw !== "string") return true;
       const trimmed = raw.trim();
       if (trimmed && URL.parse(trimmed)?.href !== "https://api.anthropic.com/") return true;
+      continue;
+    }
+    if (upper === "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+      // Set, even empty, it names the Keychain item Claude logs in from; the payer is read from
+      // the item CLAUDE_CONFIG_DIR names.
+      if (raw === undefined || raw === null) continue;
+      if (raw !== (readEnvValue(env, "CLAUDE_CONFIG_DIR") ?? "")) return true;
       continue;
     }
     if (upper === "ANTHROPIC_API_KEY" && allowedApiKey !== undefined) {

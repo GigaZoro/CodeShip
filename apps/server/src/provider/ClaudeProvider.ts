@@ -1255,6 +1255,8 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     const settingsEnv = claudeSettingsEnvironment(tiers.value);
     const effective = { ...environment, ...settingsEnv };
     if (
+      // Settings that switch an inherited selector off do not clear it, as on the live payer paths.
+      hasUnsafeClaudeEnvironment(environment) ||
       hasUnsafeClaudeEnvironment(effective) ||
       hasConflictingClaudeEnvOverride(environment, settingsEnv) ||
       tiers.value.some(({ settings: tier }) => hasUnsafeClaudeSettingsTier(tier, workspaceId))
