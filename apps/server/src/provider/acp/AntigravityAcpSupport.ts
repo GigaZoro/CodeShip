@@ -24,6 +24,7 @@ import {
   makeAntigravityStdoutTransform,
 } from "../antigravityAuthSupport.ts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { makeAntigravitySessionMeta } from "@t3tools/provider-acp/server/antigravitySessionMeta";
 import {
   acpPermissionDisposition,
   unknownRecord,
@@ -102,26 +103,13 @@ export const antigravityAppendsSystemPrompt = (
   );
 };
 
-/**
- * Runtimes from 1.4.2 on create or overwrite skills/system/run-workflow/SKILL.md in the workspace
- * unless `run_workflow` is disabled. T3 Code accepts nothing older, so every session turns the
- * tool off, a custom build with an unreadable version included.
- */
-export function antigravitySessionMeta(
+export const antigravitySessionMeta = (
   initializeResult: EffectAcpSchema.InitializeResponse,
   systemPromptAppend?: string,
-) {
-  const systemPrompt =
-    systemPromptAppend !== undefined && antigravityAppendsSystemPrompt(initializeResult)
-      ? { append: systemPromptAppend }
-      : undefined;
-  return {
-    antigravity: {
-      disabledTools: ["run_workflow"],
-      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
-    },
-  } satisfies EffectAcpSchema.NewSessionRequest["_meta"];
-}
+) =>
+  makeAntigravitySessionMeta(
+    antigravityAppendsSystemPrompt(initializeResult) ? systemPromptAppend : undefined,
+  );
 
 export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(function* (
   input: AntigravityAcpRuntimeInput,
