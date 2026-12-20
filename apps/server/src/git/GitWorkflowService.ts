@@ -55,6 +55,25 @@ import {
   withWorkspaceProcessStart,
 } from "../workspace/workspaceLease.ts";
 
+/**
+ * The primary remote and its default branch: the remote HEAD, else its main or master. Repositories
+ * that were not cloned have no remote HEAD to name the default. Null when the remote has neither.
+ */
+export const resolveRemoteDefaultBranch = Effect.fnUntraced(function* (
+  git: GitVcsDriver.GitVcsDriver["Service"],
+  cwd: string,
+) {
+  const remoteName = yield* git.resolvePrimaryRemoteName(cwd);
+  const named = yield* git.resolveDefaultBranchName(cwd, remoteName);
+  if (named !== null) return { remoteName, branch: named };
+  for (const refName of ["main", "master"]) {
+    if (yield* git.remoteBranchExists({ cwd, remoteName, refName })) {
+      return { remoteName, branch: refName };
+    }
+  }
+  return null;
+});
+
 export interface ReleasedBranch {
   readonly previousHead: string;
   readonly recordedBase?: NonNullable<ReleaseRequest["branchBase"]> & {
@@ -572,24 +591,16 @@ export const make = Effect.gen(function* () {
       if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.unmergedWork", input.cwd))) {
         return yield* notRepository();
       }
-      const remoteDefaultBranch = Effect.fnUntraced(function* (remoteName: string) {
-        const named = yield* git.resolveDefaultBranchName(input.cwd, remoteName);
-        if (named !== null) return named;
-        // Repositories that were not cloned have no remote HEAD to name the default.
-        for (const refName of ["main", "master"]) {
-          if (yield* git.remoteBranchExists({ cwd: input.cwd, remoteName, refName })) {
-            return refName;
-          }
-        }
-        return null;
-      });
       // A merge, push or rewind elsewhere reaches the local default ref only after a fetch, and a stale
       // ref that over-reports the default branch makes the count 0, so the fetch comes before it.
       const fetchDefaultBranch = Effect.fnUntraced(function* () {
-        const remoteName = yield* git.resolvePrimaryRemoteName(input.cwd);
-        const remoteBranch = yield* remoteDefaultBranch(remoteName);
-        if (remoteBranch === null) return;
-        yield* git.fetchRemoteTrackingBranch({ cwd: input.cwd, remoteName, remoteBranch });
+        const remoteDefault = yield* resolveRemoteDefaultBranch(git, input.cwd);
+        if (remoteDefault === null) return;
+        yield* git.fetchRemoteTrackingBranch({
+          cwd: input.cwd,
+          remoteName: remoteDefault.remoteName,
+          remoteBranch: remoteDefault.branch,
+        });
       });
       if (input.remoteDefault === undefined) {
         yield* fetchDefaultBranch().pipe(
@@ -612,16 +623,18 @@ export const make = Effect.gen(function* () {
         return { refName, changedFileCount, unmergedCommitCount: 0 };
       }
       const resolveRemoteBase = Effect.fnUntraced(function* () {
-        const remoteName = yield* git.resolvePrimaryRemoteName(input.cwd);
-        const branch = yield* remoteDefaultBranch(remoteName);
-        if (branch === null) {
+        const resolved = yield* resolveRemoteDefaultBranch(git, input.cwd);
+        if (resolved === null) {
           return yield* new GitManagerError({
             operation: "GitWorkflowService.unmergedWork",
             cwd: input.cwd,
             detail: "No remote default branch to compare this checkout with.",
           });
         }
-        return { branch, ref: `refs/remotes/${remoteName}/${branch}` };
+        return {
+          branch: resolved.branch,
+          ref: `refs/remotes/${resolved.remoteName}/${resolved.branch}`,
+        };
       });
       const base = remoteDefault === undefined ? undefined : yield* resolveRemoteBase();
       const unmergedCommitCount =
@@ -639,8 +652,8 @@ export const make = Effect.gen(function* () {
         if (base !== undefined) return base.branch;
         const recorded = yield* git.readBranchBase(input.cwd, refName);
         if (recorded !== null) return recorded;
-        return yield* git.resolvePrimaryRemoteName(input.cwd).pipe(
-          Effect.flatMap(remoteDefaultBranch),
+        return yield* resolveRemoteDefaultBranch(git, input.cwd).pipe(
+          Effect.map((resolved) => resolved?.branch ?? null),
           Effect.orElseSucceed(() => null),
         );
       });

@@ -35,6 +35,7 @@ import {
   orchestrationV2RunAwaitsMemory,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ShellSnapshot,
+  SpawnScopeKey,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -212,6 +213,7 @@ const autoDecision = {
   inventory: "measured",
 } as const;
 const alternateInstanceId = ProviderInstanceId.make("codex_alternate");
+const OWED_SCOPE_KEY = SpawnScopeKey.make("ado:10774:owed");
 
 const layerVcsDriverRegistryTest = VcsDriverRegistry.layer.pipe(
   Layer.provide(VcsProcess.layer),
@@ -14974,7 +14976,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect.each(["stopped", "skipped", "server", "removed", "send-now", "snoozed"] as const)(
+  it.effect.each([
+    "stopped",
+    "skipped",
+    "server",
+    "removed",
+    "send-now",
+    "snoozed",
+    "scope-taken",
+  ] as const)(
     "brings back a message a restart kept from the agent only while it is still owed: %s",
     (scenario) =>
       Effect.gen(function* () {
@@ -14996,6 +15006,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           interactionMode: "default",
           branch: null,
           worktreePath: process.cwd(),
+          ...(scenario === "scope-taken" ? { scopeKey: OWED_SCOPE_KEY } : {}),
         });
         const send = (
           key: string,
@@ -15070,12 +15081,31 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               },
             ],
           });
-        } else if (scenario === "removed") {
+        } else if (scenario === "removed" || scenario === "scope-taken") {
           yield* orchestrator.dispatch({
             type: "queued-run.cancel",
             commandId: CommandId.make(`${threadId}:remove`),
             threadId,
             runId: (yield* runFor("second")).id,
+          });
+        }
+        if (scenario === "scope-taken") {
+          // A later thread took the scope's claim while the restart held this one's message.
+          yield* TestClock.adjust("1 minute");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${threadId}:holder:create`),
+            threadId: ThreadId.make(`${threadId}:holder`),
+            projectId: ProjectId.make(`${threadId}:project`),
+            title: "Holds the scope now",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+            scopeKey: OWED_SCOPE_KEY,
           });
         }
 
@@ -15123,7 +15153,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.equal(
           (yield* runFor("work")).status,
           revived ? "starting" : "cancelled",
-          "a message is owed after a Stop, a skip, or a server's own message only if revived",
+          "a message is owed after a Stop, a skip, a taken scope, or a server's own message only if revived",
         );
         if (scenario === "send-now") {
           // The message Send now picked still goes right after the revived one.

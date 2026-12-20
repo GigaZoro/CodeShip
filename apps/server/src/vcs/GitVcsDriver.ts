@@ -609,8 +609,8 @@ export class GitVcsDriver extends Context.Service<
       readonly baseRef?: string;
     }) => Effect.Effect<number, GitCommandError>;
     /**
-     * Newest first: each HEAD move in `cwd`'s reflog. Empty when Git keeps no reflog there or `cwd`
-     * is no repository; fails only when Git cannot run.
+     * Newest first: each HEAD move in `cwd`'s reflog. Empty when Git keeps no reflog there; fails
+     * when Git cannot read `cwd` as a repository with a commit, so no caller mistakes that for no move.
      */
     readonly readHeadMoves: (cwd: string) => Effect.Effect<GitHeadMove[], GitCommandError>;
     readonly refreshCheckedOutBranch: (

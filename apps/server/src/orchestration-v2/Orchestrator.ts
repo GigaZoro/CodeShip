@@ -186,11 +186,13 @@ import { nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
 
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import {
   RESUME_REFUSAL_REASONS,
   resumeVerdict,
   type ResumeFacts,
   type ResumeOrigin,
+  type ResumeVerdict,
 } from "./ResumeEligibility.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -228,6 +230,7 @@ import {
   evaluateRecoveryResumeGuard,
   evaluateRecoveryScarcity,
   isRecoveryRun,
+  isSentByThreadDelegator,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
 import { ABORT_WAKE_WINDOW_MS, ABORT_WAKE_MAX_CHARS } from "./RunAbort.ts";
@@ -1978,7 +1981,16 @@ function runStoppedAt(
       ? workStoppedAt
       : run.completedAt;
   }
-  const hold = turnItems.find(
+  const hold = usageHoldItem(run, turnItems);
+  return hold?.startedAt ?? hold?.updatedAt ?? orchestrationV2RunWorkStartedAt(run);
+}
+
+/** The usage-limit error that holds a run still marked running until its limit resets. */
+function usageHoldItem(
+  run: OrchestrationV2Run,
+  turnItems: OrchestrationV2ThreadProjection["turnItems"],
+) {
+  return turnItems.find(
     (item) =>
       item.type === "error" &&
       item.runId === run.id &&
@@ -1986,7 +1998,23 @@ function runStoppedAt(
       item.status === "running" &&
       item.failure.class === "usage_limit",
   );
-  return hold?.startedAt ?? hold?.updatedAt ?? orchestrationV2RunWorkStartedAt(run);
+}
+
+/** What the resume gate needs of the command it answers. */
+type ResumeGateCommand = { readonly commandId: CommandId; readonly threadId: ThreadId };
+
+/** The Stop recorded on a run: a person's or an agent's, or only a run guard's own interrupt. */
+function stopRequestOf(
+  turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+  runId: RunId,
+): ResumeFacts["stopRequest"] {
+  const requests = turnItems.filter(
+    (item) => item.type === "run_interrupt_request" && item.runId === runId,
+  );
+  if (requests.length === 0) return null;
+  return requests.some((item) => item.type === "run_interrupt_request" && !item.guardAbort)
+    ? "stop"
+    : "guard";
 }
 
 /** The last queued run that chooses a selection for messages behind it. */
@@ -9855,61 +9883,113 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : "Not resumed: the chat that delegated this work has its result.";
   });
 
+  /** The repositories a thread works in: its worktree, or each repository of its task folder. */
+  const threadRepositories = Effect.fnUntraced(function* (worktreePath: string) {
+    const folder = yield* taskFolderStore.findContaining(worktreePath);
+    if (folder === null || folder.projectPath !== worktreePath) return [worktreePath];
+    return [
+      ...(folder.projectIsWorktree ? [folder.projectPath] : []),
+      ...folder.repositories.map((repository) => repository.worktreePath),
+    ];
+  });
+
   /**
-   * How many worktrees of this chat and of the delegates under it hold work no default branch has:
-   * changed files, or commits the default branch lacks (a squash that landed them counts as landed).
-   * A worktree Git cannot read counts as holding work, so an unknown never lets the chat settle.
-   * The project checkout is left out: its changes may be any chat's.
+   * Whether a repository holds work the remote default branch lacks: changed files, or commits
+   * (one that reached it under another SHA counts as landed). An unknown counts as held: a .git Git
+   * rejects, as in a pruned worktree, or no remote default branch to compare with. No fetch here, so
+   * a stale remote ref can only over-report held work.
    */
-  const worktreesHoldingWork = Effect.fnUntraced(function* (
+  const repositoryHoldsWork = Effect.fnUntraced(function* (cwd: string) {
+    if (!(yield* fileSystem.exists(cwd))) return false;
+    const status = yield* git.statusDetailsLocal(cwd, {
+      includeDivergence: false,
+      listAllChanges: true,
+    });
+    if (!status.isRepo) return yield* fileSystem.exists(path.join(cwd, ".git"));
+    if (status.workingTree.files.length > 0) return true;
+    const remoteDefault = yield* GitWorkflowService.resolveRemoteDefaultBranch(git, cwd);
+    if (remoteDefault === null) return true;
+    const baseRef = `refs/remotes/${remoteDefault.remoteName}/${remoteDefault.branch}`;
+    return (yield* git.countUnmergedCommits({ cwd, baseRef })) > 0;
+  });
+
+  /**
+   * The first repository of this chat, or of a delegate under it in any project, that holds work.
+   * A project checkout is left out: its changes may be any chat's. Null when none holds any.
+   */
+  const repositoryHoldingWork = Effect.fnUntraced(function* (
     threadId: ThreadId,
     thread: OrchestrationV2AppThread,
   ) {
-    const project = yield* projects
-      .get(thread.projectId)
-      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
-    const projectRoot = Option.isSome(project) ? project.value.workspaceRoot : null;
+    const projectionError = (cause: unknown) =>
+      new OrchestratorProjectionError({ threadId, cause });
     const family = yield* projectionStore
-      .getShellSnapshot({ projectId: thread.projectId, location: "active", familyOf: threadId })
-      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      .getShellSnapshot({ location: "active", familyOf: threadId })
+      .pipe(Effect.mapError(projectionError));
     const under = new Set<ThreadId>([threadId]);
     for (let grew = true; grew;) {
       grew = false;
       for (const other of family.threads) {
-        const parent = other.lineage.parentThreadId;
-        if (parent !== null && under.has(parent) && !under.has(other.id)) {
+        const { parentThreadId, relationshipToParent } = other.lineage;
+        if (
+          relationshipToParent === "subagent" &&
+          parentThreadId !== null &&
+          under.has(parentThreadId) &&
+          !under.has(other.id)
+        ) {
           under.add(other.id);
           grew = true;
         }
       }
     }
+    const members = [
+      thread,
+      ...family.threads.filter((other) => other.id !== threadId && under.has(other.id)),
+    ];
+    const projectRoots = new Map<ProjectId, string | null>();
+    for (const projectId of new Set(members.map((member) => member.projectId))) {
+      const project = yield* projects.get(projectId).pipe(Effect.mapError(projectionError));
+      projectRoots.set(projectId, Option.isSome(project) ? project.value.workspaceRoot : null);
+    }
     const worktrees = new Set(
-      [thread, ...family.threads.filter((other) => under.has(other.id))].flatMap((other) =>
-        other.worktreePath === null || other.worktreePath === projectRoot
+      members.flatMap((member) =>
+        member.worktreePath === null || member.worktreePath === projectRoots.get(member.projectId)
           ? []
-          : [other.worktreePath],
+          : [member.worktreePath],
       ),
     );
-    let holding = 0;
-    for (const cwd of worktrees) {
-      const holds = yield* Effect.gen(function* () {
-        if (!(yield* fileSystem.exists(cwd))) return false;
-        const status = yield* git.statusDetailsLocal(cwd, { includeDivergence: false });
-        // A .git that Git rejects, as in a pruned worktree, may still hold work.
-        if (!status.isRepo) return yield* fileSystem.exists(path.join(cwd, ".git"));
-        return status.hasWorkingTreeChanges || (yield* git.countUnmergedCommits({ cwd })) > 0;
-      }).pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("orchestration-v2.stale-skip.worktree-unreadable", {
-            threadId,
-            cause,
-          }).pipe(Effect.as(true)),
-        ),
+    const unreadable = (cause: unknown) =>
+      Effect.logWarning("orchestration-v2.stale-skip.worktree-unreadable", {
+        threadId,
+        cause,
+      }).pipe(Effect.as(true));
+    for (const worktree of worktrees) {
+      const repositories = yield* threadRepositories(worktree).pipe(
+        Effect.catch((cause) => unreadable(cause).pipe(Effect.as(null))),
       );
-      if (holds) holding++;
+      if (repositories === null) return worktree;
+      for (const cwd of repositories) {
+        if (yield* repositoryHoldsWork(cwd).pipe(Effect.catch(unreadable))) return cwd;
+      }
     }
-    return holding;
+    return null;
   });
+
+  /**
+   * The run's items that time its stop, with those a command projection already holds. Command
+   * projections omit system notices, where the background-work-stopped one is.
+   */
+  const runStopItems = (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+    loaded: OrchestrationV2ThreadProjection["turnItems"],
+  ) =>
+    projectionStore
+      .getThreadRecords(threadId, ["turnItems"], {
+        turnItemRunIds: [run.id],
+        turnItemTypes: ["system_notice", "error"],
+      })
+      .pipe(Effect.map((records) => [...loaded, ...records.turnItems]));
 
   /** Why a scheduled chat's recovery is stale: its task is gone, replaced, or past its window. */
   const staleScheduledNotice = Effect.fnUntraced(function* (
@@ -9938,23 +10018,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     const now = yield* DateTime.now;
     // Runs of one task overlap, so only what happened while this one was stopped makes it stale.
-    // Command projections omit system notices; the background-work-stopped one is on the run.
-    const stopNotices =
-      candidate.completedAt !== null && candidate.restartCancelledBackgroundWork?.length
-        ? yield* projectionStore
-            .getThreadRecords(command.threadId, ["turnItems"], {
-              turnItemRunIds: [candidate.id],
-              turnItemTypes: ["system_notice"],
-            })
-            .pipe(
-              Effect.map((records) => records.turnItems),
-              Effect.mapError(
-                (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
-              ),
-            )
-        : [];
     const stoppedMs = DateTime.toEpochMillis(
-      runStoppedAt(candidate, [...projection.turnItems, ...stopNotices]),
+      runStoppedAt(
+        candidate,
+        yield* runStopItems(command.threadId, candidate, projection.turnItems).pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+        ),
+      ),
     );
     let notice: string | undefined;
     if (task === null) notice = "Skipped: the scheduled task no longer exists.";
@@ -9974,24 +10046,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (notice === undefined) return null;
     // Skipping settles the chat, which would strand work only its run can land, and the claim it
-    // took for that work, so such a run goes on to the resume gate instead.
-    const holding = yield* worktreesHoldingWork(command.threadId, projection.thread);
-    if (holding > 0) {
+    // took for that work, so such a run is held for its own resume instead.
+    const heldWorkIn = yield* repositoryHoldingWork(command.threadId, projection.thread);
+    if (heldWorkIn !== null) {
       yield* recordRecoveryDecision({
         threadId: command.threadId,
         runId: candidate.id,
         demandId: candidate.demandId ?? null,
-        detail: { action: "stale_skip_declined_held_work", notice, worktrees: holding },
+        detail: { action: "stale_skip_declined_held_work", notice, repository: heldWorkIn },
       });
       yield* Effect.logInfo("orchestration-v2.stale-skip.held-work", {
         threadId: command.threadId,
         runId: candidate.id,
-        worktrees: holding,
+        repository: heldWorkIn,
       });
-      return null;
+      return { held: true as const, heldWorkIn };
     }
     // Only a scheduled chat's recovery is skipped here, so it settles as a finished agent-started chat.
-    return { notice, settledReason: "agent_started_complete" as const };
+    return { held: false as const, notice, settledReason: "agent_started_complete" as const };
   });
 
   const skipStaleRecovery = Effect.fn("Orchestrator.skipStaleRecovery")(function* (
@@ -10023,6 +10095,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.deletedAt !== null ||
       projection.thread.settledOverride === "settled"
     ) {
+      yield* recordRecoveryDecision({
+        threadId: command.threadId,
+        runId: candidate.id,
+        demandId: candidate.demandId ?? null,
+        detail: { action: "refused_closed" },
+      });
       yield* emit(
         events,
         command,
@@ -10049,8 +10127,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             yield* continuationOrigin(command.threadId, candidate, projection, events),
           )
         : // A child whose parent moved on settles as one that handed its work back.
-          { notice: delegateNotice, settledReason: "delivered" as const };
+          { held: false as const, notice: delegateNotice, settledReason: "delivered" as const };
     if (skip === null) return null;
+    if (skip.held) return { held: true as const, heldWorkIn: skip.heldWorkIn };
     const { notice, settledReason } = skip;
     const now = yield* DateTime.now;
     const cancelUnsettledEffects = yield* dispatchThreadStop(
@@ -10150,28 +10229,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return { cancelUnsettledEffects };
   });
 
-  /** A Stop that reached the run: a person's or an agent's, or only a run guard's own interrupt. */
-  const runStopRequest = Effect.fnUntraced(function* (
-    command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
-    threadId: ThreadId,
-    runId: RunId,
-  ): Effect.fn.Return<ResumeFacts["stopRequest"], OrchestratorDispatchError> {
-    const { turnItems } = yield* projectionStore
-      .getThreadRecords(threadId, ["turnItems"], {
-        turnItemTypes: ["run_interrupt_request"],
-        turnItemRunIds: [runId],
-      })
-      .pipe(mapDispatchError(command));
-    const requests = turnItems.flatMap((item) =>
-      item.type === "run_interrupt_request" && item.runId === runId ? [item] : [],
+  /** The gate's own reads: one that fails holds the resume for a later pass instead of failing it. */
+  const deferUnreadable = (command: ResumeGateCommand, what: string) => (cause: unknown) =>
+    Effect.logWarning("orchestration-v2.resume-gate.unreadable", {
+      threadId: command.threadId,
+      what,
+      cause,
+    }).pipe(
+      Effect.andThen(
+        Effect.fail(
+          new OrchestratorRecoveryDeferredError({
+            commandId: command.commandId,
+            threadId: command.threadId,
+            reason: `${what} could not be read`,
+          }),
+        ),
+      ),
     );
-    if (requests.length === 0) return null;
-    return requests.some((item) => item.guardAbort === undefined) ? "stop" : "guard";
-  });
 
   /** A thread launched later under this thread's scopeKey, other than its own child. */
   const scopeTakenBy = Effect.fnUntraced(function* (
-    command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
+    command: ResumeGateCommand,
     thread: OrchestrationV2AppThread,
   ) {
     if (thread.scopeKey === undefined) return null;
@@ -10181,7 +10259,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         location: "active",
         scopeKey: thread.scopeKey,
       })
-      .pipe(mapDispatchError(command));
+      .pipe(Effect.catch(deferUnreadable(command, "its scope key's threads")));
     return (
       threads.find(
         (other) =>
@@ -10195,46 +10273,102 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   /**
    * Where the thread's own worktree branch went after its run stopped. Reflog times have second
    * precision, so a move in the stop's own second counts as the run's. In the project root or a
-   * worktree another thread shares, the reflog cannot tell whose move it was, so it reads as unmoved.
+   * worktree another working thread shares, the reflog cannot tell whose move it was, so it reads as
+   * unmoved. A move back onto the commit HEAD had at the stop changed nothing.
    */
   const worktreeBranchMove = Effect.fnUntraced(function* (
-    command: Pick<OrchestrationV2ServerCommand, "commandId" | "type"> & {
-      readonly threadId: ThreadId;
-    },
+    command: ResumeGateCommand,
     thread: OrchestrationV2AppThread,
     stoppedAt: DateTime.Utc,
   ) {
     const { worktreePath, branch } = thread;
     if (worktreePath === null || branch === null) return null;
-    const project = yield* projects.get(thread.projectId).pipe(mapDispatchError(command));
+    const unreadable = deferUnreadable(command, "its worktree");
+    const project = yield* projects.get(thread.projectId).pipe(Effect.catch(unreadable));
     if (Option.isSome(project) && project.value.workspaceRoot === worktreePath) return null;
     const sharing = yield* projectionStore
       .getShellSnapshot({ projectId: thread.projectId, location: "active", worktreePath })
-      .pipe(mapDispatchError(command));
-    if (sharing.threads.some((other) => other.id !== thread.id)) return null;
-    // A check that cannot run holds the resume for the worker's next pass instead of admitting it.
-    const unreadable = (cause: unknown) =>
-      Effect.logWarning("orchestration-v2.resume-gate.worktree-unreadable", {
-        threadId: command.threadId,
-        cause,
-      }).pipe(
-        Effect.andThen(
-          Effect.fail(
-            new OrchestratorRecoveryDeferredError({
-              commandId: command.commandId,
-              threadId: command.threadId,
-              reason: "its worktree could not be read",
-            }),
-          ),
-        ),
-      );
-    if (!(yield* fileSystem.exists(worktreePath).pipe(Effect.catch(unreadable)))) return null;
+      .pipe(Effect.catch(unreadable));
+    const settledBeforeStop = (other: (typeof sharing.threads)[number]) =>
+      other.settledOverride === "settled" &&
+      other.settledAt !== null &&
+      !DateTime.isGreaterThan(other.settledAt, stoppedAt);
+    if (sharing.threads.some((other) => other.id !== thread.id && !settledBeforeStop(other)))
+      return null;
+    // A task folder's project link is no repository: its branch lives in the repositories under it.
+    const gitEntry = path.join(worktreePath, ".git");
+    if (!(yield* fileSystem.exists(gitEntry).pipe(Effect.catch(unreadable)))) return null;
     const moves = yield* git.readHeadMoves(worktreePath).pipe(Effect.catch(unreadable));
     const stoppedSeconds = Math.floor(DateTime.toEpochMillis(stoppedAt) / 1000);
     const head = moves[0];
-    return head !== undefined && moves.some((move) => Number(move.at) > stoppedSeconds)
-      ? { branch, head: head.to }
-      : null;
+    if (head === undefined || Number(head.at) <= stoppedSeconds) return null;
+    // With no entry from before the stop, nothing says where HEAD was then.
+    const atStop = moves.find((move) => Number(move.at) <= stoppedSeconds);
+    return atStop?.to === head.to ? null : { branch, head: head.to };
+  });
+
+  /** What the one gate says about continuing `source` without the person, without acting on it. */
+  const resumeVerdictFor = Effect.fnUntraced(function* (input: {
+    readonly command: ResumeGateCommand;
+    readonly origin: ResumeOrigin;
+    readonly source: OrchestrationV2Run;
+    readonly projection: Pick<OrchestrationV2ThreadProjection, "thread" | "turnItems">;
+  }) {
+    const { command, origin, source, projection } = input;
+    const { thread } = projection;
+    const stopRequests = yield* projectionStore
+      .getThreadRecords(command.threadId, ["turnItems"], {
+        turnItemTypes: ["run_interrupt_request"],
+        turnItemRunIds: [source.id],
+      })
+      .pipe(Effect.catch(deferUnreadable(command, "its Stop requests")));
+    const facts = {
+      origin,
+      runId: source.id,
+      thread,
+      nowMs: DateTime.toEpochMillis(yield* DateTime.now),
+      stopRequest: stopRequestOf(stopRequests.turnItems, source.id),
+      failureClass: latestRootProviderFailure(source, projection.turnItems)?.class,
+      scopeTakenBy: yield* scopeTakenBy(command, thread),
+      branchMove: null,
+    };
+    const verdict = resumeVerdict(facts);
+    if (verdict.kind !== "admit") return verdict;
+    const stopItems = yield* runStopItems(command.threadId, source, projection.turnItems).pipe(
+      Effect.catch(deferUnreadable(command, "its stop time")),
+    );
+    // A run still at work has no stop to compare with; its own moves are not someone else's. A
+    // run held for its usage limit stopped working when the hold began.
+    if (source.completedAt === null && usageHoldItem(source, stopItems) === undefined)
+      return verdict;
+    return resumeVerdict({
+      ...facts,
+      branchMove: yield* worktreeBranchMove(command, thread, runStoppedAt(source, stopItems)),
+    });
+  });
+
+  const recordResumeHeld = Effect.fnUntraced(function* (input: {
+    readonly threadId: ThreadId;
+    readonly origin: ResumeOrigin;
+    readonly source: OrchestrationV2Run;
+    readonly verdict: Exclude<ResumeVerdict, { readonly kind: "admit" }>;
+  }) {
+    const { threadId, origin, source, verdict } = input;
+    yield* recordRecoveryDecision({
+      threadId,
+      runId: source.id,
+      demandId: source.demandId ?? null,
+      detail:
+        verdict.kind === "snoozed"
+          ? { action: "deferred_snoozed", origin }
+          : { action: `refused_${verdict.reason}`, origin, detail: verdict.detail },
+    });
+    yield* Effect.logInfo("orchestration-v2.resume-gate.held", {
+      threadId,
+      runId: source.id,
+      origin,
+      verdict: verdict.kind === "snoozed" ? "snoozed" : verdict.reason,
+    });
   });
 
   /**
@@ -10257,50 +10391,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>;
   }) {
     const { command, origin, sourceRunId, projection, events, effects } = input;
-    // An agent naming a run the thread has moved past is refused below, without being skipped.
-    if (origin !== "external_agent" || latestExecutedRun(projection.runs)?.id === sourceRunId) {
+    const { thread } = projection;
+    // An agent naming a run the thread has moved past is refused below, without being skipped, and
+    // the chat's delegator asked for this run itself, so its ask is not skipped as stale.
+    if (
+      origin !== "external_agent" ||
+      (latestExecutedRun(projection.runs)?.id === sourceRunId &&
+        !(command.type === "message.dispatch" && isSentByThreadDelegator(thread, command)))
+    ) {
       const skipped = yield* skipStaleRecovery(command, sourceRunId, projection, events, effects);
-      if (skipped !== null) return skipped;
+      // Held work goes on to the gate, which resumes the run that can land it.
+      if (skipped !== null && skipped.held !== true) return skipped;
     }
     const source = projection.runs.find((run) => run.id === sourceRunId);
     if (source === undefined) return null;
-    const { thread } = projection;
-    const facts = {
-      origin,
-      runId: sourceRunId,
-      thread,
-      nowMs: DateTime.toEpochMillis(yield* DateTime.now),
-      stopRequest: yield* runStopRequest(command, command.threadId, sourceRunId),
-      failureClass: latestRootProviderFailure(source, projection.turnItems)?.class,
-      scopeTakenBy: yield* scopeTakenBy(command, thread),
-      branchMove: null,
-    };
-    let verdict = resumeVerdict(facts);
-    // A run still at work has no stop to compare with; its own moves are not someone else's.
-    if (verdict.kind === "admit" && source.completedAt !== null) {
-      const stoppedAt = runStoppedAt(source, projection.turnItems);
-      verdict = resumeVerdict({
-        ...facts,
-        branchMove: yield* worktreeBranchMove(command, thread, stoppedAt),
-      });
-    }
+    const verdict = yield* resumeVerdictFor({ command, origin, source, projection });
     if (verdict.kind === "admit") return null;
-    yield* recordRecoveryDecision({
-      threadId: command.threadId,
-      runId: sourceRunId,
-      demandId: source.demandId ?? null,
-      detail:
-        verdict.kind === "snoozed"
-          ? { action: "deferred_snoozed", origin }
-          : { action: `refused_${verdict.reason}`, origin, detail: verdict.detail },
-    });
-    yield* Effect.logInfo("orchestration-v2.resume-gate.held", {
-      threadId: command.threadId,
-      runId: sourceRunId,
-      origin,
-      verdict: verdict.kind === "snoozed" ? "snoozed" : verdict.reason,
-    });
+    yield* recordResumeHeld({ threadId: command.threadId, origin, source, verdict });
     if (origin === "restart" || origin === "usage_limit") {
+      const { limitRecovery } = thread;
+      // A refusal is final, so the recovery stops re-arming until the person turns it on again.
+      const autoResumeEnds =
+        verdict.kind === "refuse" &&
+        limitRecovery?.runId === sourceRunId &&
+        limitRecovery.autoResume;
       yield* emit(
         events,
         command,
@@ -10308,7 +10422,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         type: "thread.metadata-updated",
         threadId: command.threadId,
         occurredAt: yield* DateTime.now,
-        payload: thread,
+        payload: autoResumeEnds
+          ? {
+              ...thread,
+              limitRecovery: (({ autoResumeUnset: _unset, ...rest }) => ({
+                ...rest,
+                autoResume: false,
+              }))(limitRecovery),
+            }
+          : thread,
       });
       return { cancelUnsettledEffects: undefined };
     }
@@ -10624,7 +10746,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? { origin: "automatic", sourceRunId: command.automaticContinuationOfRunId }
             : recoveryOrigin?.kind === "external_agent" && recoveryOrigin.targetRunId !== undefined
               ? { origin: "external_agent", sourceRunId: recoveryOrigin.targetRunId }
-              : null;
+              : // The chat's delegator sends no recovery, yet its continuation still resumes a stopped run.
+                command.manualContinuationOfRunId !== undefined && command.createdBy !== "user"
+                ? { origin: "external_agent", sourceRunId: command.manualContinuationOfRunId }
+                : null;
     if (resume !== null) {
       const held = yield* admitResume({ command, ...resume, projection, events, effects });
       if (held !== null) return held.cancelUnsettledEffects;
@@ -11698,7 +11823,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !holdsForRepoCapWithoutActiveRun &&
       (yield* reviveLatestRestartCutRun(
         command,
-        { runs: projection.runs, waitsForMemory: !sentByUserFromClient || updateDraining },
+        {
+          runs: projection.runs,
+          waitsForMemory: !sentByUserFromClient || updateDraining,
+          askedByPerson: sentByUserFromClient,
+        },
         events,
         effects,
       ))
@@ -17992,7 +18121,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       yield* reviveLatestRestartCutRun(
         command,
-        { runs: projection.runs, waitsForMemory: true },
+        { runs: projection.runs, waitsForMemory: true, askedByPerson: false },
         events,
         effects,
       )
@@ -18238,11 +18367,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   /** Before later work starts, the latest run goes again if a restart kept its message back. */
   const reviveLatestRestartCutRun = Effect.fn("Orchestrator.reviveLatestRestartCutRun")(function* (
     command: RevivingCommand,
-    latest: { readonly runs: ReadonlyArray<OrchestrationV2Run>; readonly waitsForMemory: boolean },
+    latest: {
+      readonly runs: ReadonlyArray<OrchestrationV2Run>;
+      readonly waitsForMemory: boolean;
+      /** A person's own start revives the run they see; any other passes the resume gate first. */
+      readonly askedByPerson: boolean;
+    },
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
-    const { runs, waitsForMemory } = latest;
+    const { runs, waitsForMemory, askedByPerson } = latest;
     // Cancelled runs nothing has run after since; a removed queued message is one too.
     const candidates = runs.filter(
       (run) => run.status === "cancelled" && !supersededRun(run, runs),
@@ -18262,8 +18396,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (found, run) => (found === undefined || runRanAfter(run, found) ? run : found),
         undefined,
       );
+    if (cut === undefined) return false;
+    if (!askedByPerson) {
+      const verdict = yield* resumeVerdictFor({
+        command,
+        origin: "restart",
+        source: cut,
+        projection,
+      });
+      // The later work starts now in any case, so a snooze has nothing left to hold back.
+      if (verdict.kind === "refuse") {
+        yield* recordResumeHeld({
+          threadId: command.threadId,
+          origin: "restart",
+          source: cut,
+          verdict,
+        });
+        return false;
+      }
+    }
     return (
-      cut !== undefined &&
       (yield* reviveRestartCutRun(
         command,
         projection,
@@ -18952,12 +19104,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const pendingItems = (yield* Ref.get(events)).flatMap((event) =>
       event.type === "turn-item.updated" ? [event.payload] : [],
     );
-    if (
-      pendingItems.some((item) => item.runId === run.id && item.type === "run_interrupt_request") ||
-      (yield* stopReachedRun(command, thread.id, run.id))
-    ) {
-      return;
-    }
+    const stored = yield* projectionStore
+      .getThreadRecords(thread.id, ["turnItems"], {
+        turnItemTypes: ["run_interrupt_request"],
+        turnItemRunIds: [run.id],
+      })
+      .pipe(mapDispatchError(command));
+    const recorded = stopRequestOf([...pendingItems, ...stored.turnItems], run.id);
+    if (recorded === "stop") return;
+    // A guard's own interrupt keeps its marker, which its abort recovery reads; this Stop is the
+    // person's or an agent's, which no automatic resume may pass, so it gets a marker of its own.
     yield* emit(
       events,
       command,
@@ -18969,7 +19125,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
       payload: {
-        id: idAllocator.derive.runSignalTurnItem({ runId: run.id, signal: "interrupt-request" }),
+        id: idAllocator.derive.runSignalTurnItem({
+          runId: run.id,
+          signal: recorded === "guard" ? "stop-request" : "interrupt-request",
+        }),
         threadId: thread.id,
         runId: run.id,
         nodeId: run.rootNodeId,
@@ -21986,6 +22145,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               events,
               effects,
             );
+            if (skipped?.held === true) {
+              // Starting the newer run would leave this one's work to no one.
+              return yield* new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: `Run ${latest.id} stopped with work no default branch has in ${skipped.heldWorkIn}. Continue it with continuationOfRunId to land that work before its queue starts.`,
+              });
+            }
             if (skipped !== null) {
               cancelUnsettledEffects = skipped.cancelUnsettledEffects;
               break;
@@ -22089,7 +22256,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? false
           : yield* reviveLatestRestartCutRun(
               command,
-              { runs: projection.runs, waitsForMemory: false },
+              {
+                runs: projection.runs,
+                waitsForMemory: false,
+                // An agent resumes the queue through MCP; the person through the client.
+                askedByPerson: command.respectRepoCapHold !== true,
+              },
               events,
               effects,
             );

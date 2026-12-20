@@ -7960,15 +7960,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const readHeadMoves: GitVcsDriver.GitVcsDriver["Service"]["readHeadMoves"] = Effect.fn(
     "GitVcsDriver.readHeadMoves",
   )(function* (cwd) {
-    const result = yield* executeGit(
-      "GitVcsDriver.readHeadMoves",
-      cwd,
-      GitVcsDriver.HEAD_MOVES_ARGS,
-      {
-        allowNonZeroExit: true,
-      },
+    return GitVcsDriver.parseHeadMoves(
+      yield* runGitStdout("GitVcsDriver.readHeadMoves", cwd, GitVcsDriver.HEAD_MOVES_ARGS),
     );
-    return result.exitCode === 0 ? GitVcsDriver.parseHeadMoves(result.stdout) : [];
   });
 
   const countUnmergedCommits: GitVcsDriver.GitVcsDriver["Service"]["countUnmergedCommits"] =

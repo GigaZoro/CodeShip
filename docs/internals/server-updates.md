@@ -244,20 +244,29 @@ without `updateDrain` fall back to `server.watchRestartHold` and `untilListedRes
 ## Recovering interrupted threads
 
 Every automatic resumer (network and overload recovery, usage-limit recovery, restart
-continuation, and another agent's resume such as Chat Doctor's) passes one gate,
+continuation, including bringing back a run a restart cut, and another agent's resume such as Chat
+Doctor's) passes one gate,
 [`resumeVerdict`](../../apps/server/src/orchestration-v2/ResumeEligibility.ts), which the
 orchestrator applies when the continuation is dispatched. A new resumer marks its command as a
-continuation of the run instead of checking eligibility itself. The gate refuses a closed chat, a
-run that a Stop reached, a scope key that a later chat took over, and a run whose own worktree
-branch moved after it stopped. It reads the move from the reflog, so `main` moving does not count.
-A refusal is recorded on the run and is final. A check that cannot run defers the resume instead of
-admitting it.
+continuation of the run instead of checking eligibility itself; only a send from the person, or from
+the chat's own delegator, bypasses it. The gate refuses a closed chat, a run that a person's or an
+agent's Stop reached (a run guard's own abort does not count), a scope key that a later chat took
+over, and a run whose own worktree branch moved after it stopped. It reads the move from the
+reflog, so `main` moving does not count, and neither does a move that left HEAD where it was or one
+made while a chat that settled later still shared the worktree. A run held for its usage limit
+stopped when the hold began. A refusal is recorded on the run and is final, so a usage-limit
+recovery stops re-arming. A check that cannot run, such as a worktree Git cannot read, defers the
+resume instead of admitting it.
 
 Recovery of a scheduled occurrence that a newer occurrence overtook, or whose task or run window
-ended, is skipped and the chat settles, unless the chat's own worktree or a delegate's worktree under
-it holds changed files or commits the default branch lacks. Then the run goes to the gate instead,
-because only that run can land the work and release the claim it took for it. A worktree Git cannot
-read counts as holding work.
+ended, is skipped, unless a repository of the chat or of a delegate under it, in any project, holds
+changed files or commits the remote default branch lacks. A multi-repository task folder counts
+each repository; a project checkout and a fork's worktree do not count. A repository Git cannot
+read, or one with no remote default branch to compare with, counts as holding work. Held work sends
+the run to the gate instead, because only that run can land the work and release the claim it took
+for it, and an agent's queue resume is refused until it does. A clean skip settles the chat, or,
+when a newer occurrence is already queued in it, cancels only the obsolete run and leaves the chat
+open for that occurrence.
 
 Restart continuation is an environment-owned preference, on by default. A
 `settings.json` that fails to decode keeps the default unless its raw text still shows

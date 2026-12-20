@@ -102,7 +102,7 @@ export function abortRecoveryAdmission(
   } as const;
 }
 
-function isSentByThreadDelegator(
+export function isSentByThreadDelegator(
   thread: Pick<OrchestrationV2ThreadProjection["thread"], "lineage" | "delegatedFrom">,
   sender: {
     readonly senderThreadId?: string | undefined;
