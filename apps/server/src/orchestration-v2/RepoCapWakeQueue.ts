@@ -29,7 +29,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { pendingWorkspacePreparation, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isActiveRun } from "./ThreadManagementService.ts";
 
 /**
@@ -328,6 +328,9 @@ export const make = Effect.gen(function* () {
             senderThreadIds: sendersOf(messages, target),
             ...(linkedSenderDrains(messages, target) ? { linkedSenderDrains: true } : {}),
             ...(slotHoldersOnly.has(repository) ? { slotHolderOnly: true } : {}),
+            ...(pendingWorkspacePreparation(runs)?.type === "worktree"
+              ? { createsWorktree: true }
+              : {}),
           },
           () => admit(target, nowMs),
         );

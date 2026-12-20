@@ -12749,6 +12749,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                               OR (r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1))
                         )
                       )
+                      -- While awaitsRepoCapLaunch holds, counting the parent for this child
+                      -- could take the only seat the child needs to start.
+                      OR (
+                        EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id = child.thread_id
+                            AND json_extract(r.payload_json, '$.repoCapLaunch') IS NOT NULL
+                        )
+                        AND NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id = child.thread_id
+                            AND (json_extract(r.payload_json, '$.startedAt') IS NOT NULL
+                              OR r.status NOT IN ('queued', 'cancelled', 'interrupted', 'failed'))
+                        )
+                      )
                     )
                 )
             ) THEN 'active delegate'
@@ -12824,6 +12839,54 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
           AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
           AND json_extract(t.payload_json, '$.settledAt') IS NULL
+          -- A thread whose first message waits held, for a repository slot or after Stop, has
+          -- changed nothing, so it holds no slot, even in a checkout another thread's changes
+          -- fill; the start that releases it is admitted for one. A launch the cap held keeps
+          -- holding none once its messages are cancelled or Stop ended its start before its
+          -- provider started (awaitsRepoCapLaunch), until one waits to start.
+          AND NOT (
+            (
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs r
+                WHERE r.thread_id = t.thread_id
+                  AND r.status = 'queued'
+                  AND json_extract(r.payload_json, '$.queueHeld') IS 1
+              )
+              OR (
+                EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs r
+                  WHERE r.thread_id = t.thread_id
+                    AND json_extract(r.payload_json, '$.repoCapLaunch') IS NOT NULL
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs r
+                  WHERE r.thread_id = t.thread_id
+                    AND r.status = 'queued'
+                    AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                )
+              )
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs r
+              WHERE r.thread_id = t.thread_id
+                AND r.status <> 'queued'
+                AND NOT (
+                  json_extract(r.payload_json, '$.startedAt') IS NULL
+                  AND (
+                    r.status = 'cancelled'
+                    OR (
+                      r.status IN ('interrupted', 'failed')
+                      AND EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_runs launch
+                        WHERE launch.thread_id = t.thread_id
+                          AND json_extract(launch.payload_json, '$.repoCapLaunch') IS NOT NULL
+                      )
+                    )
+                  )
+                )
+            )
+            AND NOT EXISTS (SELECT 1 FROM command_runs c WHERE c.thread_id = t.thread_id)
+          )
       `;
         return rows.map((row) => ({
           threadId: ThreadId.make(row.thread_id),

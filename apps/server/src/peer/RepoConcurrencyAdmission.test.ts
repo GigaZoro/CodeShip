@@ -1093,6 +1093,110 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
+  it.effect.each([4, 0])(
+    "reports red checks on main, not a full machine, for a start on red main with %s free seats",
+    (seats) =>
+      Effect.gen(function* () {
+        const idle = ThreadId.make("thread:no-change");
+        const person = ThreadId.make("thread:person");
+        const redMain = Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+          string: () => Effect.succeed("FAILURE"),
+        });
+        const layer = makeAdmissionLayer({ threads: new Map([[idle, gateThread]]) }).pipe(
+          Layer.provide(Layer.merge(gateSettings("enforce", seats), redMain)),
+        );
+
+        const decision = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          return yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: idle,
+            senderThreadIds: [person],
+          });
+        }).pipe(Effect.provide(layer));
+
+        assert.deepEqual(
+          { allowed: decision.allowed, gateFailure: decision.gateFailure },
+          { allowed: false, gateFailure: "main_red" },
+        );
+      }),
+  );
+
+  it.effect.each([
+    {
+      checks: "FAILURE",
+      start: { gateFailure: "main_red", reservedForDrain: undefined, held: false },
+      reason: "red checks on main",
+    },
+    {
+      checks: "SUCCESS",
+      start: { gateFailure: "machine_full", reservedForDrain: 1, held: true },
+      reason: "a seat reserved for a scheduled drain",
+    },
+  ] as const)(
+    "with the last seat reserved for a waiting drain and checks on main at $checks, a start reports $reason and the drain is admitted",
+    ({ checks, start: expectedStart, reason }) =>
+      Effect.gen(function* () {
+        const mainChecks = Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+          string: () => Effect.succeed(checks),
+        });
+        const records: Array<Record<string, unknown>> = [];
+        const layer = makeAdmissionLayer({}).pipe(
+          Layer.provide(Layer.merge(gateSettings("enforce", 1), mainChecks)),
+          Layer.provide(recordingJournal(records)),
+        );
+        const reasonOf = (message: string) =>
+          message.startsWith("Checks on main are red")
+            ? "red checks on main"
+            : message.includes("One more is reserved for a scheduled drain")
+              ? "a seat reserved for a scheduled drain"
+              : message;
+        const outcome = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const scratch = { projectId: NONGIT_PROJECT_ID };
+          const drain = {
+            projectId: TARGET_PROJECT_ID,
+            scheduledPurpose: "drain",
+            drainTaskId: ScheduledTaskId.make("reviewer"),
+          } as const;
+          // A start without a repository takes the only seat; the drain refused beside it waits.
+          const whileScratchRuns = yield* admission.withReservation(scratch, () =>
+            Effect.all([admission.check(scratch), admission.check(drain)]),
+          );
+          const journaled = records.length;
+          const start = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          const startRecord = records[journaled];
+          const drainAfter = yield* admission.check(drain);
+          return {
+            whileScratchRuns: whileScratchRuns.admitted
+              ? whileScratchRuns.value.map((decision) => decision.gateFailure)
+              : "not admitted",
+            start: {
+              gateFailure: start.gateFailure,
+              reservedForDrain: start.reservedForDrain,
+              held: RepoConcurrencyAdmission.holdsAgentStartAtCap(start),
+            },
+            journal: {
+              gateFailure: startRecord?.gateFailure,
+              reservedForDrain: startRecord?.reservedForDrain,
+            },
+            reason: reasonOf(RepoConcurrencyAdmission.formatRepoConcurrencyFailure(start).message),
+            drainAdmitted: drainAfter.allowed,
+          };
+        }).pipe(Effect.provide(layer));
+        assert.deepEqual(outcome, {
+          whileScratchRuns: ["machine_full", "machine_full"],
+          start: expectedStart,
+          journal: {
+            gateFailure: expectedStart.gateFailure,
+            reservedForDrain: expectedStart.reservedForDrain,
+          },
+          reason,
+          drainAdmitted: true,
+        });
+      }),
+  );
+
   it.effect("admits a linked environment's wake whether or not its sender drains", () =>
     Effect.gen(function* () {
       const finished = ThreadId.make("thread:finished-1");
