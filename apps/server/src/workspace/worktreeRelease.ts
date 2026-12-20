@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeBuffer from "node:buffer";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
@@ -1783,14 +1784,21 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   };
 }, Effect.scoped);
 
+type RegularMetadataRead =
+  | { readonly kind: "ok"; readonly bytes: Buffer }
+  | { readonly kind: "too-large" }
+  | { readonly kind: "not-regular" }
+  | { readonly kind: "error"; readonly error: unknown };
+
 const readRegularMetadataFile = Effect.fn("WorktreeRelease.readRegularMetadataFile")(function* (
   file: string,
   maxBytes: number,
-) {
+): Effect.fn.Return<RegularMetadataRead> {
   return yield* Effect.tryPromise({
-    try: async () => {
+    try: async (): Promise<RegularMetadataRead> => {
       const before = await NodeFSP.lstat(file, { bigint: true });
-      if (!before.isFile() || before.size > BigInt(maxBytes) || before.ino === 0n) return null;
+      if (!before.isFile() || before.ino === 0n) return { kind: "not-regular" };
+      if (before.size > BigInt(maxBytes)) return { kind: "too-large" };
       const expected = Number(before.size);
       const handle = await NodeFSP.open(
         file,
@@ -1807,8 +1815,10 @@ const readRegularMetadataFile = Effect.fn("WorktreeRelease.readRegularMetadataFi
           offset += bytesRead;
         }
         const opened = await handle.stat({ bigint: true });
-        if (!opened.isFile() || offset !== expected || !sameSetupFile(opened, before)) return null;
-        return buffer.subarray(0, expected);
+        if (!opened.isFile()) return { kind: "not-regular" };
+        if (offset > maxBytes) return { kind: "too-large" };
+        if (offset !== expected || !sameSetupFile(opened, before)) return { kind: "not-regular" };
+        return { kind: "ok", bytes: buffer.subarray(0, expected) };
       } finally {
         await handle.close();
       }
@@ -1816,44 +1826,54 @@ const readRegularMetadataFile = Effect.fn("WorktreeRelease.readRegularMetadataFi
     catch: releaseIoError("read worktree metadata", file),
   }).pipe(
     Effect.timeout("5 seconds"),
-    Effect.orElseSucceed(() => null),
+    Effect.catch((error) =>
+      Effect.succeed<RegularMetadataRead>(
+        isWorktreeReleaseIoError(error) &&
+          error.cause instanceof Error &&
+          "code" in error.cause &&
+          error.cause.code === "ELOOP"
+          ? { kind: "not-regular" }
+          : { kind: "error", error },
+      ),
+    ),
   );
 });
+
+const COMMIT_SCISSORS_ADVICE =
+  "Do not modify or remove the line above. Everything below it will be ignored.";
 
 const commitTemplateSentence = (prefix: string) =>
   `Lines starting with '${prefix}' will be ignored, and an empty message aborts the commit.`;
 
+const commitScissorsLine = (prefix: string) =>
+  `${prefix} ------------------------ >8 ------------------------`;
+
 const normalizeCommitMessage = (value: string) => value.replaceAll("\r\n", "\n").replace(/\n$/, "");
 
-const decodeUtf8Strict = (bytes: Uint8Array): string | null => {
-  try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch {
-    return null;
-  }
-};
+const commentText = (lines: readonly string[], prefix: string) =>
+  lines
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => line.slice(prefix.length).trim())
+    .filter(Boolean)
+    .join(" ");
 
 const commitMessagePreserved = Effect.fn("WorktreeRelease.verifyCommitMessage")(function* (
-  bytes: Uint8Array,
+  bytes: Buffer,
   commits: ReadonlySet<string>,
   readHistoryGit: (
     args: string[],
     options?: Parameters<typeof readGit>[2],
   ) => ReturnType<typeof readGit>,
 ) {
-  const draft = decodeUtf8Strict(bytes);
-  if (draft === null) return false;
+  if (!NodeBuffer.isUtf8(bytes)) return false;
+  const draft = bytes.toString("utf8");
   // A power cut can leave the file zero-filled; with no text it holds no message to keep.
   if (draft.replaceAll("\0", "").trim() === "") return true;
   if (draft.includes("\0") || draft.includes("\uFFFD")) return false;
-  const rawMessages = yield* readHistoryGit([
-    "log",
-    "-z",
-    "--no-walk=unsorted",
-    "--format=%B",
-    ...commits,
-    "--",
-  ]);
+  const rawMessages = yield* readHistoryGit(
+    ["log", "-z", "--no-walk=unsorted", "--format=%B", ...commits, "--"],
+    { maxOutputBytes: 16 * 1024 * 1024 },
+  );
   if (!rawMessages.endsWith("\0")) return false;
   const committed = new Set(
     rawMessages
@@ -1863,8 +1883,8 @@ const commitMessagePreserved = Effect.fn("WorktreeRelease.verifyCommitMessage")(
       .map(normalizeCommitMessage),
   );
   if (committed.has(normalizeCommitMessage(draft))) return true;
-  // Editor commits (merge/rebase --continue, commit -e) leave Git's comment template in
-  // COMMIT_EDITMSG; -m/-F commits keep comment lines, so strip only when that template is present.
+  // Editor commits (merge/rebase --continue, commit -e) leave Git's comment or scissors template in
+  // COMMIT_EDITMSG; -m/-F commits keep comment lines, so clean only when Git's template is present.
   const commentString = gitOutputLine(
     yield* readHistoryGit(["config", "--default", "", "--get", "core.commentString"]),
   );
@@ -1875,13 +1895,20 @@ const commitMessagePreserved = Effect.fn("WorktreeRelease.verifyCommitMessage")(
           yield* readHistoryGit(["config", "--default", "#", "--get", "core.commentChar"]),
         );
   if (prefix === "" || prefix === "auto") return false;
-  const comments = draft
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith(prefix))
-    .map((line) => line.slice(prefix.length).trim())
-    .filter(Boolean);
-  if (!comments.join(" ").includes(commitTemplateSentence(prefix))) return false;
-  const stripped = yield* readHistoryGit(["stripspace", "--strip-comments"], { stdin: draft });
+  const lines = draft.split(/\r?\n/);
+  const cutIndex = lines.indexOf(commitScissorsLine(prefix));
+  const hasScissorsTemplate =
+    cutIndex !== -1 &&
+    commentText(lines.slice(cutIndex + 1, cutIndex + 6), prefix).includes(COMMIT_SCISSORS_ADVICE);
+  const bodyLines = hasScissorsTemplate ? lines.slice(0, cutIndex) : lines;
+  const body = hasScissorsTemplate ? bodyLines.join("\n") : draft;
+  if (hasScissorsTemplate) {
+    // commit.cleanup=scissors drops the cut line and below without stripping comments above it.
+    const cleaned = yield* readHistoryGit(["stripspace"], { stdin: body });
+    if (!cleaned.includes("\uFFFD") && committed.has(normalizeCommitMessage(cleaned))) return true;
+  }
+  if (!commentText(bodyLines, prefix).includes(commitTemplateSentence(prefix))) return false;
+  const stripped = yield* readHistoryGit(["stripspace", "--strip-comments"], { stdin: body });
   return !stripped.includes("\uFFFD") && committed.has(normalizeCommitMessage(stripped));
 });
 
@@ -2278,7 +2305,7 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   }
   const tips = new Set([request.head, currentHead]);
   const worktreeTips = new Set([request.head, currentHead]);
-  let commitMessage: Uint8Array | null = null;
+  let commitMessage: Buffer | null = null;
   let setupProof: Awaited<ReturnType<typeof readSetupProof>> = null;
   for (const name of yield* fs.readDirectory(admin)) {
     if (
@@ -2306,9 +2333,15 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       continue;
     }
     if (name === "AUTO_MERGE") {
-      const raw = yield* readRegularMetadataFile(file, 65);
-      if (raw === null) return "worktree metadata requires its owner";
-      const marker = raw.toString("utf8");
+      const read = yield* readRegularMetadataFile(file, 65);
+      if (read.kind === "error")
+        return failedCheckHold(
+          "worktree metadata requires its owner",
+          "reading worktree metadata",
+          read.error,
+        );
+      if (read.kind !== "ok") return "worktree metadata requires its owner";
+      const marker = read.bytes.toString("utf8");
       const tree = (yield* readHistoryGit([
         "rev-parse",
         "--verify",
@@ -2320,16 +2353,28 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     }
     if (name === "MERGE_RR") {
       // With rerere enabled, every commit rewrites MERGE_RR; an empty file tracks no conflict.
-      const marker = yield* readRegularMetadataFile(file, 0);
-      if (marker === null || marker.length !== 0)
+      const read = yield* readRegularMetadataFile(file, 0);
+      if (read.kind === "error")
+        return failedCheckHold(
+          "worktree metadata MERGE_RR requires its owner",
+          "reading worktree metadata",
+          read.error,
+        );
+      if (read.kind !== "ok" || read.bytes.length !== 0)
         return "worktree metadata MERGE_RR requires its owner";
       continue;
     }
     if (name === "REBASE_HEAD") {
       // A completed rebase can leave REBASE_HEAD behind; an active rebase still holds via rebase-merge/rebase-apply.
-      const raw = yield* readRegularMetadataFile(file, 65);
-      if (raw === null) return "worktree metadata REBASE_HEAD requires its owner";
-      const marker = raw.toString("utf8");
+      const read = yield* readRegularMetadataFile(file, 65);
+      if (read.kind === "error")
+        return failedCheckHold(
+          "worktree metadata REBASE_HEAD requires its owner",
+          "reading worktree metadata",
+          read.error,
+        );
+      if (read.kind !== "ok") return "worktree metadata REBASE_HEAD requires its owner";
+      const marker = read.bytes.toString("utf8");
       const hash = marker.endsWith("\n") ? marker.slice(0, -1) : "";
       if (!oid.test(hash) || /^0+$/.test(hash)) return "worktree history could not be inspected";
       const objectType = yield* Effect.result(readHistoryGit(["cat-file", "-t", hash]));
@@ -2341,9 +2386,16 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       continue;
     }
     if (name === "COMMIT_EDITMSG") {
-      const bytes = yield* readRegularMetadataFile(file, 4 * 1024 * 1024);
-      if (bytes === null) return "worktree metadata exceeds inspection limit";
-      commitMessage = bytes;
+      const read = yield* readRegularMetadataFile(file, 4 * 1024 * 1024);
+      if (read.kind === "error")
+        return failedCheckHold(
+          "worktree metadata COMMIT_EDITMSG requires its owner",
+          "reading worktree metadata",
+          read.error,
+        );
+      if (read.kind === "too-large") return "worktree metadata exceeds inspection limit";
+      if (read.kind !== "ok") return "worktree metadata COMMIT_EDITMSG requires its owner";
+      commitMessage = read.bytes;
       continue;
     }
     if (name === "logs") {

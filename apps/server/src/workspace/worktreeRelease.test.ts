@@ -1490,8 +1490,11 @@ it.live.each([
   "commit with rerere enabled",
   "clean merge",
   "conflicted merge with rerere enabled",
+  "conflicted merge with commit.verbose=true",
   "clean rebase with rerere enabled",
   "conflicted rebase resolved with rebase --continue",
+  "conflicted rebase with commit.verbose=true",
+  "conflicted rebase with commit.cleanup=scissors",
   "multi-commit conflicted rebase ending with a clean pick",
 ] as const)("releases a worktree after Git leaves admin metadata from %s", (scenario) =>
   Effect.gen(function* () {
@@ -1513,9 +1516,13 @@ it.live.each([
           "user.email=test@example.invalid",
           "-c",
           "core.editor=true",
+          "-c",
+          "commit.verbose=false",
+          "-c",
+          "commit.cleanup=default",
           ...args,
         ],
-        env: { GIT_EDITOR: "true" },
+        env: { GIT_EDITOR: "true", LC_ALL: "C", LANGUAGE: "C" },
         ...(options?.allowNonZeroExit ? { allowNonZeroExit: true } : {}),
       });
     const commitFile = (
@@ -1546,7 +1553,11 @@ it.live.each([
       yield* commitFile(checkout, "feature.txt", "feature change\n", "feature change");
       yield* runGit(checkout, ["merge", "--no-edit", "main"]);
       expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toBe("feature change\n");
-    } else if (scenario === "conflicted merge with rerere enabled") {
+    } else if (
+      scenario === "conflicted merge with rerere enabled" ||
+      scenario === "conflicted merge with commit.verbose=true"
+    ) {
+      const verbose = scenario === "conflicted merge with commit.verbose=true";
       yield* commitFile(project, "shared.txt", "main version\n", "main shared");
       yield* commitFile(checkout, "shared.txt", "feature version\n", "feature shared");
       const conflict = yield* runGit(checkout, ["-c", "rerere.enabled=true", "merge", "main"], {
@@ -1557,13 +1568,22 @@ it.live.each([
       expect((yield* fs.stat(path.join(admin, "MERGE_RR"))).size).toBeGreaterThan(0n);
       yield* fs.writeFileString(path.join(checkout, "shared.txt"), "resolved merge\n");
       yield* runGit(checkout, ["add", "shared.txt"]);
-      yield* runGit(checkout, ["-c", "rerere.enabled=true", "merge", "--continue"]);
+      yield* runGit(checkout, [
+        "-c",
+        "rerere.enabled=true",
+        ...(verbose ? ["-c", "commit.verbose=true"] : []),
+        "merge",
+        "--continue",
+      ]);
       const mergeRr = path.join(admin, "MERGE_RR");
       expect(yield* fs.exists(mergeRr)).toBe(true);
       expect((yield* fs.stat(mergeRr)).size).toBe(0n);
-      expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toContain(
-        "will be ignored, and an empty message aborts the commit.",
-      );
+      const editMsg = yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"));
+      expect(editMsg).toContain("will be ignored, and an empty message aborts the commit.");
+      if (verbose) {
+        expect(editMsg).toContain("------------------------ >8 ------------------------");
+        expect(editMsg).toContain("diff --git ");
+      }
     } else if (scenario === "clean rebase with rerere enabled") {
       yield* commitFile(project, "main.txt", "main change\n", "main change");
       yield* commitFile(checkout, "feature.txt", "feature change\n", "feature change", [
@@ -1579,12 +1599,21 @@ it.live.each([
       const archive = "refs/archive/worktree-drafts/clean-rebase";
       yield* runGit(project, ["update-ref", archive, preRebase]);
       alsoDurable = [archive];
-    } else if (scenario === "conflicted rebase resolved with rebase --continue") {
+    } else if (
+      scenario === "conflicted rebase resolved with rebase --continue" ||
+      scenario === "conflicted rebase with commit.verbose=true" ||
+      scenario === "conflicted rebase with commit.cleanup=scissors"
+    ) {
+      const verbose = scenario === "conflicted rebase with commit.verbose=true";
+      const scissors = scenario === "conflicted rebase with commit.cleanup=scissors";
       yield* commitFile(project, "shared.txt", "main version\n", "main shared");
-      yield* commitFile(checkout, "shared.txt", "feature version\n", "feature shared", [
-        "-c",
-        "rerere.enabled=true",
-      ]);
+      yield* commitFile(
+        checkout,
+        "shared.txt",
+        "feature version\n",
+        scissors ? "feature shared\n\n#keep-in-scissors" : "feature shared",
+        ["-c", "rerere.enabled=true"],
+      );
       const preRebase = (yield* runGit(checkout, ["rev-parse", "HEAD"])).stdout.trim();
       const conflict = yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "main"], {
         allowNonZeroExit: true,
@@ -1594,13 +1623,29 @@ it.live.each([
       expect((yield* fs.stat(path.join(admin, "MERGE_RR"))).size).toBeGreaterThan(0n);
       yield* fs.writeFileString(path.join(checkout, "shared.txt"), "resolved rebase\n");
       yield* runGit(checkout, ["add", "shared.txt"]);
-      yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "--continue"]);
+      yield* runGit(checkout, [
+        "-c",
+        "rerere.enabled=true",
+        ...(verbose ? ["-c", "commit.verbose=true"] : []),
+        ...(scissors ? ["-c", "commit.cleanup=scissors"] : []),
+        "rebase",
+        "--continue",
+      ]);
       const mergeRr = path.join(admin, "MERGE_RR");
       expect(yield* fs.exists(mergeRr)).toBe(true);
       expect((yield* fs.stat(mergeRr)).size).toBe(0n);
-      expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toContain(
-        "will be ignored, and an empty message aborts the commit.",
-      );
+      expect(yield* fs.exists(path.join(admin, "REBASE_HEAD"))).toBe(true);
+      const editMsg = yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"));
+      if (scissors) {
+        expect(editMsg).toContain("------------------------ >8 ------------------------");
+        expect(editMsg).not.toContain("will be ignored, and an empty message aborts the commit.");
+      } else {
+        expect(editMsg).toContain("will be ignored, and an empty message aborts the commit.");
+      }
+      if (verbose) {
+        expect(editMsg).toContain("------------------------ >8 ------------------------");
+        expect(editMsg).toContain("diff --git ");
+      }
       const archive = "refs/archive/worktree-drafts/conflicted-rebase";
       yield* runGit(project, ["update-ref", archive, preRebase]);
       alsoDurable = [archive];
@@ -1717,9 +1762,16 @@ it.live(
       );
       yield* fs.remove(rebaseHead);
 
-      // A comment-line draft without Git's editor template must stay held.
+      // A comment-line or bare scissors-line draft without Git's template advice must stay held.
       const editMessage = path.join(admin, "COMMIT_EDITMSG");
       yield* fs.writeFileString(editMessage, "base\n\n#1234 unpreserved note\n");
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree contains an unpreserved commit message",
+      );
+      yield* fs.writeFileString(
+        editMessage,
+        "base\n\n# ------------------------ >8 ------------------------\nunpreserved note\n",
+      );
       expect(yield* releaseHold(request, project)).toBe(
         "worktree contains an unpreserved commit message",
       );
@@ -1728,6 +1780,12 @@ it.live(
       yield* fs.writeFile(editMessage, new Uint8Array([0x62, 0x61, 0x73, 0x65, 0xff, 0x0a]));
       expect(yield* releaseHold(request, project)).toBe(
         "worktree contains an unpreserved commit message",
+      );
+
+      // Oversized COMMIT_EDITMSG holds with the inspection limit reason.
+      yield* fs.writeFile(editMessage, new Uint8Array(4 * 1024 * 1024 + 1));
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata exceeds inspection limit",
       );
 
       // core.commentChar/commentString=auto makes the commit-time comment prefix unknowable.
@@ -1782,9 +1840,30 @@ it.live.skipIf(isWindowsHost)(
       const editMessage = path.join(admin, "COMMIT_EDITMSG");
       yield* fs.symlink(msgTarget, editMessage);
       expect(yield* releaseHold(request, project)).toBe(
-        "worktree metadata exceeds inspection limit",
+        "worktree metadata COMMIT_EDITMSG requires its owner",
       );
       yield* fs.remove(editMessage);
       expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost || process.geteuid?.() === 0)(
+  "surfaces the I/O error cause when a worktree metadata file cannot be read",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, admin } = fixture;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      const editMessage = path.join(admin, "COMMIT_EDITMSG");
+      yield* fs.writeFileString(editMessage, "base\n");
+      yield* fs.chmod(editMessage, 0o000);
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const hold = yield* releaseHold(request, project);
+          expect(hold).toMatch(/^worktree metadata COMMIT_EDITMSG requires its owner \(.*EACCES/);
+        }),
+        fs.chmod(editMessage, 0o600).pipe(Effect.ignore),
+      );
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
