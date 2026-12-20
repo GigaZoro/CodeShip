@@ -1,8 +1,17 @@
 diff --git a/dist/staged/bin.js b/dist/staged/bin.js
-index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e98e4c046a 100644
+index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a2f9761e4 100644
 --- a/dist/staged/bin.js
 +++ b/dist/staged/bin.js
-@@ -447,16 +447,20 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
+@@ -408,6 +408,8 @@ var ExecProcess = class {
+ 		handle.once("error", this._onError);
+ 		handle.once("close", this._onClose);
+ 		if (handle.stdin) {
++			// A child that ends before reading all its input fails the rest of the write (EPIPE), and an unheard error ends Node.
++			handle.stdin.on("error", this._onError);
+ 			const { stdin } = options;
+ 			if (typeof stdin === "string") handle.stdin.end(stdin);
+ 			else stdin?.process?.stdout?.pipe(handle.stdin);
+@@ -447,16 +449,20 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
  [...NO_SUBMODULE_RECURSE];
  /**
  * @param {string[]} cmd
@@ -29,7 +38,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  	if (options?.trim === false) return result.stdout;
  	return result.stdout.trimEnd();
  };
-@@ -643,7 +647,8 @@ const WIN32_FILE_NS = "\\\\?\\";
+@@ -643,7 +649,8 @@ const WIN32_FILE_NS = "\\\\?\\";
  * @see https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#win32-file-namespaces
  */
  const WIN32_DEVICE_NS = "\\\\.\\";
@@ -39,7 +48,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  const WIN32_NS_REGEXP = /^\/(\.|\?)/;
  /**
  * Normalize input file path to use POSIX separators
-@@ -651,7 +656,7 @@ const WIN32_NS_REGEXP = /^\/(\.|\?)/;
+@@ -651,7 +658,7 @@ const WIN32_NS_REGEXP = /^\/(\.|\?)/;
  * @returns String
  */
  const normalizePath = (input) => {
@@ -48,7 +57,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  	let normalized = input.split(PATH_SEP_REGEXP).join(path.posix.sep);
  	/** Handle win32 Namespaced paths by changing e.g. \\.\ to //./ */
  	if (input.startsWith(WIN32_FILE_NS) || input.startsWith(WIN32_DEVICE_NS)) normalized = normalized.replace(WIN32_NS_REGEXP, "//$1");
-@@ -819,8 +824,9 @@ const shouldHidePartiallyStagedFiles = (ctx) => ctx.shouldHidePartiallyStaged &&
+@@ -819,13 +826,15 @@ const shouldHidePartiallyStagedFiles = (ctx) => ctx.shouldHidePartiallyStaged &&
  const shouldRestoreUnstagedChanges = (ctx) => (ctx.shouldHideAll || ctx.shouldHideUnstaged || ctx.shouldHidePartiallyStaged) && ctx.hasFilesToHide;
  const shouldRestoreUntrackedFiles = (ctx) => !!ctx.shouldBackup && !!ctx.shouldHideAll;
  const updateIndexSkipped = (ctx) => {
@@ -59,7 +68,14 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  	if (ctx.errors.has(TaskError)) return taskError();
  };
  const restoreUnstagedChangesSkipped = (ctx) => {
-@@ -1569,7 +1575,9 @@ var GitWorkflow = class {
+ 	if (ctx.errors.has(GitError)) return gitError();
+-	if (!ctx.shouldRevert) return false;
++	// After a failed task only a backup puts the unstaged parts back; without one, as on a first commit, their patch must.
++	if (!ctx.shouldRevert || !ctx.shouldBackup) return false;
+ 	if (ctx.errors.has(TaskError)) return taskError();
+ };
+ const restoreOriginalStateEnabled = (ctx) => !!ctx.shouldRevert && !!ctx.shouldBackup && (ctx.errors.has(FailOnChangesError) || ctx.errors.has(TaskError) || ctx.errors.has(RestoreUnstagedChangesError));
+@@ -1569,7 +1578,9 @@ var GitWorkflow = class {
  	* @param {Object} opts
  	*/
  	constructor({ allowEmpty, diff, diffFilter, failOnChanges, gitConfigDir, logger, matchedFiles, maxArgLength, topLevelDir }) {
@@ -70,7 +86,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  			...options,
  			cwd: topLevelDir
  		});
-@@ -1679,16 +1687,18 @@ var GitWorkflow = class {
+@@ -1679,16 +1690,18 @@ var GitWorkflow = class {
  			}
  			if (this.unstagedFiles) {
  				await ensureDir(this.hiddenPath);
@@ -91,7 +107,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  			}
  			if (ctx.shouldBackup) {
  				const stashMessage = `lint-staged automatic backup (${ctx.runId})`;
-@@ -1879,14 +1889,44 @@ var GitWorkflow = class {
+@@ -1879,14 +1892,44 @@ var GitWorkflow = class {
  		} catch (applyError) {
  			debugLog$7("Error while restoring changes:");
  			debugLog$7(applyError);
@@ -143,7 +159,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  				await removeDir(this.hiddenPath);
  				ctx.unstagedPatch = null;
  			} catch (threeWayApplyError) {
-@@ -2406,7 +2446,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2406,7 +2449,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		ctx.errors.add(GitRepoError);
  		throw createError(ctx, GitRepoError);
  	}
@@ -158,7 +174,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  	ctx.shouldBackup = hasInitialCommit && stash;
  	if (!ctx.shouldBackup) thisLogger.warn(skippingBackup(all, hasInitialCommit, diff));
  	if (!ctx.shouldHidePartiallyStaged && !ctx.shouldHideUnstaged && !ctx.shouldHideAll) thisLogger.warn(skippingHidePartiallyChanged());
-@@ -2521,12 +2567,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2521,12 +2570,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		topLevelDir
  	});
  	await git.prepare(ctx);
@@ -175,7 +191,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e9
  	if (updateIndexSkipped(ctx)) thisLogger.log(`${cancelled()} ${dim("Skipped staging changes from tasks…")}`);
  	else await git.updateIndex(ctx);
  	if (shouldRestoreUnstagedChanges(ctx)) {
-@@ -2642,15 +2691,15 @@ const lintStaged = async (options = {}, logger = console) => {
+@@ -2642,15 +2694,15 @@ const lintStaged = async (options = {}, logger = console) => {
  			else if (ctx.errors.has(FailOnChangesError)) {
  				logger.warn(preventedTaskModifications() + "\n");
  				logger.warn(restoreStashExample(ctx.backupHash));
