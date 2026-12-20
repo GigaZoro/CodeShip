@@ -1143,15 +1143,19 @@ const PS_HERE_STRING_OPEN = /^[ \t]*@['\u2018-\u201B][ \t]*$/u;
 const PS_HERE_STRING_CLOSE = /^['\u2018-\u201B]@/u;
 const PS_HERE_STRING_CALL = new RegExp(String.raw`^['\u2018-\u201B]@${PS_CALL}[ \t]*$`, "iu");
 
-function jsonRecord(text: string): Record<string, unknown> | undefined {
+function parsedJson(text: string): unknown {
   try {
-    const parsed: unknown = JSON.parse(text);
-    const unwrapped = typeof parsed === "string" ? JSON.parse(parsed) : parsed;
-    return isRecord(unwrapped) ? unwrapped : undefined;
+    return JSON.parse(text);
   } catch {
     // Unknown shell quoting retains MCP identity but omits unparseable input.
     return undefined;
   }
+}
+
+function deviceInput(content: string): Record<string, unknown> | undefined {
+  const parsed = parsedJson(content);
+  const unwrapped = typeof parsed === "string" ? parsedJson(parsed) : parsed;
+  return isRecord(unwrapped) ? unwrapped : undefined;
 }
 
 interface FallbackCall {
@@ -1161,8 +1165,9 @@ interface FallbackCall {
 
 function fallbackInput(tool: string | undefined, stdin: string): FallbackCall | undefined {
   if (tool === undefined) return undefined;
-  const input = jsonRecord(stdin);
-  return input === undefined ? { tool } : { tool, input };
+  // acp-mcp-call parses stdin once and refuses anything but an object, so a JSON string runs nothing.
+  const input = parsedJson(stdin);
+  return isRecord(input) ? { tool, input } : { tool };
 }
 
 /** The lines before the first that `closes` them, and that line, when only blank lines follow it. */
@@ -1290,7 +1295,7 @@ export function extractMcpToolCallIdentity(
   if (devicePath.startsWith("xd://") && typeof rawInput?.content === "string") {
     const deviceTool = T3_MCP_TITLE_CALL.exec(devicePath.slice("xd://".length))?.groups?.tool;
     if (deviceTool !== undefined && T3_MCP_TOOL_NAMES.has(deviceTool)) {
-      const input = jsonRecord(rawInput.content);
+      const input = deviceInput(rawInput.content);
       return { server: "t3-code", tool: deviceTool, ...(input === undefined ? {} : { input }) };
     }
   }

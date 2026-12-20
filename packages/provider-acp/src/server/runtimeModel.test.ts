@@ -1796,6 +1796,14 @@ describe("extractMcpToolCallIdentity", () => {
       "a here-string whose indented closer does not close it",
       `@'\n{"task":"x"}\n '@ | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -\n'@ | & $env:T3_ACP_MCP_CALL delegate_task -`,
     ],
+    [
+      "a heredoc holding a JSON string, which acp-mcp-call refuses",
+      `"$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - <<'T3_ARGS'\n"{\\"task\\":\\"x\\"}"\nT3_ARGS`,
+    ],
+    [
+      "a piped JSON string, which acp-mcp-call refuses",
+      `'"{\\"task\\":\\"x\\"}"' | & $env:T3_ACP_MCP_CALL delegate_task -`,
+    ],
   ])("recovers the tool without input from %s", (_, command) => {
     expect(fallbackIdentity(command)).toEqual({ server: "t3-code", tool: "delegate_task" });
   });
