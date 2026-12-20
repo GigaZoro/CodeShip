@@ -131,6 +131,9 @@ function CaptureItem({ capture }: { capture: UiCapture }) {
 
 function CounterTable(props: {
   title: string;
+  /** What a row names, for screen readers: a control or a command. */
+  itemHeader: string;
+  emptyLabel: string;
   rows: ReadonlyArray<{ key: string; label: ReactNode; count: number }>;
 }) {
   return (
@@ -138,14 +141,14 @@ function CounterTable(props: {
       <caption className="pb-1 text-left font-medium text-foreground">{props.title}</caption>
       <thead className="sr-only">
         <tr>
-          <th scope="col">{t("Control")}</th>
+          <th scope="col">{props.itemHeader}</th>
           <th scope="col">{t("Count")}</th>
         </tr>
       </thead>
       <tbody>
         {props.rows.length === 0 ? (
           <tr>
-            <td className="text-muted-foreground">{t("No clicks yet")}</td>
+            <td className="text-muted-foreground">{props.emptyLabel}</td>
           </tr>
         ) : (
           props.rows.map((row) => (
@@ -167,9 +170,7 @@ function UsageCounterTables() {
   );
   if (entries.length === 0) {
     return (
-      <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">
-        {t("No clicks counted yet.")}
-      </p>
+      <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">{t("Nothing counted yet.")}</p>
     );
   }
   const commandRows = entries.flatMap(([key, count]) => {
@@ -189,12 +190,19 @@ function UsageCounterTables() {
         <CounterTable
           key={area}
           title={t(AREA_TITLES[area])}
+          itemHeader={t("Control")}
+          emptyLabel={t("No clicks yet")}
           rows={entries
             .filter(([key]) => key.startsWith(`${area}:`))
             .map(([key, count]) => ({ key, label: key.slice(area.length + 1), count }))}
         />
       ))}
-      <CounterTable title={t("Commands")} rows={commandRows} />
+      <CounterTable
+        title={t("Commands")}
+        itemHeader={t("Command")}
+        emptyLabel={t("No commands run yet")}
+        rows={commandRows}
+      />
     </div>
   );
 }
@@ -238,7 +246,7 @@ export function UiFeedbackSettingsSection() {
 
   const clearAll = async () => {
     const confirmed = await requestConfirmDialog(
-      t("Delete every UI feedback capture and reset the click counters?"),
+      t("Delete every UI feedback capture and reset the usage counters?"),
       { variant: "destructive" },
     );
     if (confirmed !== true) return;

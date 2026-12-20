@@ -6850,8 +6850,8 @@ const catalog: MessageCatalog = {
   "delete confirmation": "підтвердження видалення",
   "Delete confirmation": "Підтвердження видалення",
   "Delete draft": "Видалити чернетку",
-  "Delete every UI feedback capture and reset the click counters?":
-    "Видалити всі записи відгуків і скинути лічильники кліків?",
+  "Delete every UI feedback capture and reset the usage counters?":
+    "Видалити всі записи відгуків і скинути лічильники використання?",
   "Delete folder “{name}”?": "Видалити папку «{name}»?",
   "Delete folder…": "Видалити папку…",
   "Delete inactive rotated log files after this many days. Current logs are kept.":
@@ -10985,11 +10985,11 @@ const catalog: MessageCatalog = {
   "No chats settled in this period.": "За цей період жоден чат не завершено.",
   "No checks reported": "Перевірок немає",
   "No checks reported.": "Перевірок немає.",
-  "No clicks counted yet.": "Кліків ще не пораховано.",
   "No clicks yet": "Кліків ще немає",
   "No Codex CLI was found in this environment. T3.CodeShip can download its own copy.":
     "У цьому середовищі не знайдено Codex CLI. T3.CodeShip може завантажити власну копію.",
   "No commands ran.": "Жодна команда не виконувалась.",
+  "No commands run yet": "Команд ще не запускали",
   "No comments yet.": "Коментарів ще немає.",
   "No commits on this branch.": "У цій гілці немає комітів.",
   "No compatible agents found": "Сумісних агентів не знайдено",
@@ -11443,6 +11443,7 @@ const catalog: MessageCatalog = {
   "Notebook preview limited to files under 8 MB.":
     "Попередній перегляд блокнотів доступний для файлів розміром до 8 МБ.",
   "Notes on this stop": "Нотатки до цього етапу",
+  "Nothing counted yet.": "Ще нічого не пораховано.",
   "Nothing detected yet": "Поки нічого не виявлено",
   "Nothing differs on this machine.": "На цьому комп’ютері відмінностей немає.",
   "Nothing has been recorded yet.": "Поки нічого не записано.",

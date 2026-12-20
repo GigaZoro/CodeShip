@@ -966,8 +966,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       );
       return;
     }
-    const jumpIndex = modelPickerJumpIndexFromCommand(command ?? "");
-    if (jumpIndex === null) {
+    const jumpIndex = command === null ? null : modelPickerJumpIndexFromCommand(command);
+    if (command === null || jumpIndex === null) {
       return;
     }
     event.preventDefault();
@@ -983,6 +983,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     }
     const selectedSlug = handleModelSelect(model.slug, model.instanceId);
     if (selectedSlug === null) return;
+    reportShortcutRun(event, command);
     const name = flatModels.find(
       (item) => item.slug === selectedSlug && item.instanceId === model.instanceId,
     )?.name;

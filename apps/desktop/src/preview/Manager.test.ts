@@ -1024,14 +1024,22 @@ describe("PreviewManager", () => {
         const preventDefault = vi.fn();
         beforeInput({ preventDefault } as never, { ...key, key: "T", shift: true } as never);
         expect(preventDefault).toHaveBeenCalledOnce();
-        expect(send).toHaveBeenCalledExactlyOnceWith("desktop:menu-action", "view.reopenClosed");
+        expect(send).toHaveBeenCalledExactlyOnceWith(
+          "desktop:menu-action",
+          "view.reopenClosed",
+          "shortcut",
+        );
 
         yield* manager.setForwardedShortcuts([
           { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
         ]);
         beforeInput({ preventDefault } as never, { ...key, key: "l", shift: false } as never);
         expect(focus).toHaveBeenCalledOnce();
-        expect(send).toHaveBeenLastCalledWith("desktop:menu-action", "preview.focusUrl");
+        expect(send).toHaveBeenLastCalledWith(
+          "desktop:menu-action",
+          "preview.focusUrl",
+          "shortcut",
+        );
         expect(focus.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[1]!);
         beforeInput(
           { preventDefault } as never,
@@ -1135,7 +1143,11 @@ describe("PreviewManager", () => {
                 altKey: false,
               },
             );
-            expect(send).toHaveBeenCalledExactlyOnceWith("desktop:menu-action", "preview.find");
+            expect(send).toHaveBeenCalledExactlyOnceWith(
+              "desktop:menu-action",
+              "preview.find",
+              "shortcut",
+            );
 
             Object.assign(preview.webContents, { focusedFrame: { processId: 1, routingId: 2 } });
             beforeInput(

@@ -1,4 +1,8 @@
-import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/contracts";
+import type {
+  KeybindingCommand,
+  MenuActionOrigin,
+  ResolvedKeybindingsConfig,
+} from "@t3tools/contracts";
 
 import { resolveShortcutCommand, type ShortcutMatchContext } from "../keybindings";
 import { isEditableFocused } from "../lib/editableFocus";
@@ -148,11 +152,10 @@ type MenuActionHandler = () => void;
 const menuActionHandlers = new Map<string, MenuActionHandler[]>();
 let menuActionInstalled = false;
 
-export function dispatchMenuAction(action: string): void {
-  const handler = menuActionHandlers.get(action)?.at(-1);
-  if (handler === undefined) return;
-  reportCommandRun(action, "menu");
-  handler();
+/** Counts every action, including those components hear on `onMenuAction` themselves. */
+export function dispatchMenuAction(action: string, origin: MenuActionOrigin = "menu"): void {
+  reportCommandRun(action, origin === "shortcut" ? "keybinding" : "menu");
+  menuActionHandlers.get(action)?.at(-1)?.();
 }
 
 function ensureMenuActionListener() {

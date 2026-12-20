@@ -492,7 +492,10 @@ function OptionSwitchRow(props: {
   const { descriptor, traits } = props;
   const checked = descriptor.currentValue === true;
   return (
-    <label className={cn(OPTION_ROW, "has-focus-visible:bg-foreground/[0.09]")}>
+    <label
+      className={cn(OPTION_ROW, "has-focus-visible:bg-foreground/[0.09]")}
+      data-ui-usage="run.option"
+    >
       <OptionRowText label={descriptor.label} value={checked ? t("On") : t("Off")} />
       <Switch
         size="sm"
@@ -500,6 +503,7 @@ function OptionSwitchRow(props: {
         onCheckedChange={(next) => traits.changeBoolean(descriptor.id, next)}
         aria-label={descriptor.label}
         data-effort-row
+        data-ui-usage="run.option"
         tabIndex={props.tabStop ? 0 : -1}
       />
     </label>

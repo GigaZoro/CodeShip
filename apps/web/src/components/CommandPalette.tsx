@@ -3201,6 +3201,7 @@ function OpenCommandPaletteDialog(props: {
     ) {
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, command);
       setHighlightedItemValue(null);
       setQuery(">Snooze");
       return;
@@ -3212,6 +3213,7 @@ function OpenCommandPaletteDialog(props: {
     ) {
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, command);
       setHighlightedItemValue(null);
       setQuery(command === "thread.notifications" ? ">notifications" : ">color");
       return;
@@ -3225,6 +3227,7 @@ function OpenCommandPaletteDialog(props: {
       if (highlightedItem?.kind === "action" && highlightedItem.pin) {
         event.preventDefault();
         event.stopPropagation();
+        reportShortcutRun(event, command);
         highlightedItem.pin.toggle();
         return;
       }
@@ -3254,8 +3257,9 @@ function OpenCommandPaletteDialog(props: {
       (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
       event.preventDefault();
       event.stopPropagation();
-      if (matchingItem) {
-        executeItem(matchingItem);
+      if (matchingItem && !matchingItem.disabled) {
+        if (command !== null) reportShortcutRun(event, command);
+        runItem(matchingItem);
       }
       return;
     }
@@ -3396,9 +3400,14 @@ function OpenCommandPaletteDialog(props: {
     if (item.disabled) {
       return;
     }
-    const commandId = paletteItemCommandId(item);
+    // A pick in a submenu finishes a run already counted: by its first-view row, or by the key
+    // or control that opened the palette there.
+    const commandId = currentView === null ? paletteItemCommandId(item) : null;
     if (commandId !== null) reportCommandRun(commandId, "palette");
+    runItem(item);
+  }
 
+  function runItem(item: CommandPaletteActionItem | CommandPaletteSubmenuItem): void {
     if (item.kind === "submenu") {
       pushPaletteView(item);
       return;

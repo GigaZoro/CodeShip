@@ -35,7 +35,7 @@ import {
   syncUsageCounters,
   USAGE_COUNTERS_STORAGE_KEY,
 } from "./usageCounters";
-import { commandUsageKey, resolveUsageTarget } from "./usageTarget";
+import { commandUsageKey, usageKeyForClick } from "./usageTarget";
 
 interface PendingCapture {
   readonly createdAt: string;
@@ -91,7 +91,7 @@ function useUiFeedbackListeners(readRoute: () => string) {
       focusMovedSincePointer = true;
     };
     const onClick = (event: MouseEvent) => {
-      const key = resolveUsageTarget(event.target instanceof Element ? event.target : null);
+      const key = usageKeyForClick(event);
       if (key !== null) recordUsage(key);
     };
     const onStorage = (event: StorageEvent) => {

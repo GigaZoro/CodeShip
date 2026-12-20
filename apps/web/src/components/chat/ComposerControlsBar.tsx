@@ -254,6 +254,7 @@ export function ComposerControlsBar(props: {
           }
         }}
         data-chat-provider-unavailable="true"
+        data-ui-usage="provider-setup"
         className="h-auto min-h-7 max-w-full whitespace-normal wrap-anywhere sm:h-auto"
       >
         <CircleAlertIcon className="size-4" />

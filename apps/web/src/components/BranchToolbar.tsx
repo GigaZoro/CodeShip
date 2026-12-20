@@ -310,7 +310,7 @@ const RunContextSelector = memo(function RunContextSelector({
           isPanel ? (
             <ThreadDetailsControl usageId="run-context" part="select" />
           ) : (
-            <ComposerControl size="xs" />
+            <ComposerControl size="xs" data-ui-usage="run-context" />
           )
         }
         className={isPanel ? undefined : "min-w-0 max-w-full flex-initial justify-start"}

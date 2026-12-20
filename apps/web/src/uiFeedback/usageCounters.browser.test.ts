@@ -105,6 +105,51 @@ describe("usage counters", () => {
     assert.strictEqual(migrated.undated?.since, "2026-11-20T00:00:00.000Z");
   });
 
+  it("keeps the old record when its dated copy cannot be saved", () => {
+    using _test = countersTest();
+    localStorage.removeItem(STORAGE_KEY);
+    const legacy = JSON.stringify({
+      since: "2026-11-20T00:00:00.000Z",
+      counts: { "nav:usage": 4 },
+    });
+    localStorage.setItem(LEGACY_STORAGE_KEY, legacy);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage is full", "QuotaExceededError");
+    });
+    try {
+      syncUsageCounters();
+    } finally {
+      setItem.mockRestore();
+      warn.mockRestore();
+    }
+
+    assert.strictEqual(localStorage.getItem(LEGACY_STORAGE_KEY), legacy);
+  });
+
+  it("drops days that aged out while the tab stayed open before counting", () => {
+    using _test = countersTest();
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ device: "device-1", days: { "2026-10-22": { "nav:usage": 2 } } }),
+    );
+    syncUsageCounters();
+
+    recordUsage("nav:settings", new Date(2026, 11, 21, 12));
+
+    assert.deepStrictEqual(readUsageCounters().days, { "2026-12-21": { "nav:settings": 1 } });
+  });
+
+  it("keeps the device id another tab saved when it clears", () => {
+    using _test = countersTest();
+    readUsageCounters();
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ device: "device-1", days: {} }));
+
+    clearUsageCounters();
+
+    assert.deepStrictEqual(stored(), { device: "device-1", days: {} });
+  });
+
   it("saves an empty record on export, so the device id stays the same", () => {
     using _test = countersTest();
     localStorage.removeItem(STORAGE_KEY);

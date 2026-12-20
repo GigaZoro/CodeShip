@@ -189,7 +189,7 @@ export function useActiveThreadPaletteItems(
       for (const [index, choice] of group.children.entries()) {
         items.push({
           kind: "action",
-          value: `action:thread-preference:${choice.id}`,
+          value: `action:thread-${choice.id}`,
           title: notifications
             ? t("Notifications: {value}", { value: choice.label })
             : t("Color: {value}", { value: choice.label }),

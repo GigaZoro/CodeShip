@@ -57,6 +57,19 @@ describe("pruneUsage", () => {
     });
   });
 
+  it("drops an undated span whose dates cannot be read", () => {
+    const counters = {
+      device: "device-1",
+      days: { "2026-12-20": { a: 1 } },
+      undated: { since: "not a date", until: now.toISOString(), counts: { a: 9 } },
+    };
+
+    assert.deepStrictEqual(pruneUsage(counters, now), {
+      device: "device-1",
+      days: { "2026-12-20": { a: 1 } },
+    });
+  });
+
   it("returns the same counters when nothing is old enough to drop", () => {
     const counters = { device: "device-1", days: { "2026-12-20": { a: 1 } } };
 

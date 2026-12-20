@@ -14,6 +14,7 @@ import { isOpenFavoriteEditorShortcut } from "../../keybindings";
 
 import { announce } from "../../lib/announce";
 import { openRemoteEditorUrl, useRemoteCapableEditors, useRemoteOpenState } from "../../remoteOpen";
+import { reportShortcutRun } from "../../shortcuts/commandRuns";
 import { registerCommands } from "../../shortcuts/dispatcher";
 import { shellEnvironment } from "../../state/shell";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -77,6 +78,7 @@ export function useOpenFavoriteEditorShortcut({
       if (!openInCwd || !preferredEditor) return;
 
       event.preventDefault();
+      reportShortcutRun(event, "editor.openFavorite");
       const label = editorLabelForPlatform(preferredEditor, navigator.platform);
       if (remote.mode === "remote-links") {
         const url = buildRemoteOpenUrl({

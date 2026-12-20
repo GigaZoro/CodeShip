@@ -36,6 +36,12 @@ const INTERACTIVE_SELECTOR = [
   '[role="radio"]',
 ].join(",");
 
+/**
+ * The hidden checkbox a switch or checkbox keeps for forms. A click on their label reaches it as
+ * a second click, after the one the label or the visible control counted.
+ */
+const FORM_MIRROR_SELECTOR = 'input[aria-hidden="true"]';
+
 /** Typing goes into these; their clicks are not choices, so they are never counted. */
 const TEXT_ENTRY_SELECTOR = 'input:not([type="checkbox"]):not([type="radio"]), select, textarea';
 
@@ -68,7 +74,8 @@ function sectionName(control: Element, container: Element): string | null {
 function labeledId(control: Element): string | null {
   const explicit = control.getAttribute(USAGE_ID_ATTRIBUTE);
   if (explicit) return normalizeId(explicit);
-  const shortcut = control.getAttribute("data-composer-shortcut")?.split(/\s+/)[0];
+  // A list built from optional parts can start with a space: " composer.workspace".
+  const shortcut = control.getAttribute("data-composer-shortcut")?.split(/\s+/).find(Boolean);
   return shortcut ? normalizeId(shortcut) : null;
 }
 
@@ -83,7 +90,7 @@ function controlId(control: Element, container: Element): string {
 
 /** The counter key for a click on `target`, or null when it is outside the counted areas. */
 export function resolveUsageTarget(target: Element | null): string | null {
-  if (target === null) return null;
+  if (target === null || target.matches(FORM_MIRROR_SELECTOR)) return null;
   for (const area of USAGE_AREAS) {
     const container = target.closest(AREA_SELECTORS[area]);
     if (container === null) continue;
@@ -93,6 +100,15 @@ export function resolveUsageTarget(target: Element | null): string | null {
     return `${area}:${controlId(control, container)}`;
   }
   return null;
+}
+
+/**
+ * The counter key for a click a person made. Code that calls `element.click()` (a shortcut that
+ * opens a picker) is not a click; the command it runs for is counted where it is dispatched.
+ */
+export function usageKeyForClick(event: Event): string | null {
+  if (!event.isTrusted) return null;
+  return resolveUsageTarget(event.target instanceof Element ? event.target : null);
 }
 
 /**
@@ -108,7 +124,8 @@ export function findUnlabeledUsageControls(root: ParentNode = document): string[
     ];
     for (const container of containers) {
       for (const control of container.querySelectorAll(INTERACTIVE_SELECTOR)) {
-        if (control.matches(TEXT_ENTRY_SELECTOR) || labeledId(control) !== null) continue;
+        if (control.matches(`${TEXT_ENTRY_SELECTOR}, ${FORM_MIRROR_SELECTOR}`)) continue;
+        if (labeledId(control) !== null) continue;
         if (sectionName(control, container) !== null) continue;
         const name =
           control.getAttribute("aria-label") ?? control.textContent?.trim().slice(0, 40) ?? "";

@@ -1,6 +1,7 @@
 import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { subscribeCommandRuns } from "./commandRuns";
 import { dispatchMenuAction, registerCommands, registerMenuAction } from "./dispatcher";
 
 function bindings(entries: ReadonlyArray<[string, KeybindingCommand]>): ResolvedKeybindingsConfig {
@@ -166,5 +167,19 @@ describe("command dispatcher", () => {
 
     expect(newer).toHaveBeenCalledOnce();
     expect(older).toHaveBeenCalledOnce();
+  });
+
+  it("counts every menu action, and a forwarded chord as a keybinding run", () => {
+    const runs: Array<[string, string]> = [];
+    using stack = new DisposableStack();
+    stack.defer(subscribeCommandRuns((command, source) => runs.push([command, source])));
+
+    dispatchMenuAction("test-unhandled");
+    dispatchMenuAction("preview.zoomIn", "shortcut");
+
+    expect(runs).toEqual([
+      ["test-unhandled", "menu"],
+      ["preview.zoomIn", "keybinding"],
+    ]);
   });
 });

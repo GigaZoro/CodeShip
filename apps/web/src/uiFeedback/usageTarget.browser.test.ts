@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
-import { findUnlabeledUsageControls, resolveUsageTarget } from "./usageTarget";
+import { findUnlabeledUsageControls, resolveUsageTarget, usageKeyForClick } from "./usageTarget";
 
 function mount(html: string): HTMLElement {
   const root = document.createElement("div");
@@ -83,6 +84,64 @@ describe("resolveUsageTarget", () => {
     try {
       expect(findUnlabeledUsageControls(root)).toEqual(['composer: button "Attach files"']);
     } finally {
+      root.remove();
+    }
+  });
+
+  it("counts a labeled switch once, not again on the hidden checkbox its label clicks", () => {
+    const root = mount(`
+      <div data-slot="composer-shell">
+        <label data-ui-usage="run.option" id="row">
+          <span>Fast mode</span>
+          <span role="switch" data-ui-usage="run.option"></span>
+          <input type="checkbox" aria-hidden="true" tabindex="-1" id="mirror" />
+        </label>
+      </div>
+    `);
+    try {
+      expect([
+        resolveUsageTarget(target(root, "#row span")),
+        resolveUsageTarget(target(root, "#mirror")),
+        findUnlabeledUsageControls(root),
+      ]).toEqual(["composer:run.option", null, []]);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it("takes the first id of a shortcut list whose first part was left out", () => {
+    const root = mount(`
+      <div data-slot="composer-shell">
+        <button data-composer-shortcut=" composer.workspace" id="run-context">Local</button>
+      </div>
+    `);
+    try {
+      expect([
+        resolveUsageTarget(target(root, "#run-context")),
+        findUnlabeledUsageControls(root),
+      ]).toEqual(["composer:composer.workspace", []]);
+    } finally {
+      root.remove();
+    }
+  });
+});
+
+describe("usageKeyForClick", () => {
+  it("counts a person's click, not one that code makes", async () => {
+    const root = mount(`
+      <div data-slot="composer-shell"><button data-ui-usage="run" id="run">Run</button></div>
+    `);
+    const keys: Array<string | null> = [];
+    const onClick = (event: MouseEvent) => keys.push(usageKeyForClick(event));
+    document.addEventListener("click", onClick, { capture: true });
+    try {
+      const button = target(root, "#run");
+      if (!(button instanceof HTMLButtonElement)) throw new Error("#run is not a button");
+      button.click();
+      await userEvent.click(button);
+      expect(keys).toEqual([null, "composer:run"]);
+    } finally {
+      document.removeEventListener("click", onClick, { capture: true });
       root.remove();
     }
   });

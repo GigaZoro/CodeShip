@@ -1045,4 +1045,22 @@ describe("paletteItemCommandId", () => {
       paletteItemCommandId(row({ value: "project:secret-project" })),
     ]).toEqual([null, null, null]);
   });
+
+  it("counts every choice of one kind as that kind, whichever choice carries the shortcut", () => {
+    expect([
+      paletteItemCommandId(
+        row({ value: "action:thread-snooze:1h", shortcutCommand: "thread.snooze" }),
+      ),
+      paletteItemCommandId(row({ value: "action:thread-snooze:tomorrow" })),
+      paletteItemCommandId(row({ value: "thread-action:tag:add:client-secret" })),
+      paletteItemCommandId(row({ value: "thread-action:pin", shortcutCommand: "thread.pin" })),
+      paletteItemCommandId(row({ value: "thread-action:copy-path" })),
+    ]).toEqual([
+      "action:thread-snooze",
+      "action:thread-snooze",
+      "thread-action:tag",
+      "thread.pin",
+      "thread-action:copy-path",
+    ]);
+  });
 });

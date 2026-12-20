@@ -90,6 +90,6 @@ describe("uiFeedbackMarkdown", () => {
       counters: { device: "device-1", days: {} },
     });
 
-    assert.include(markdown, "No clicks counted yet.");
+    assert.include(markdown, "Nothing counted yet.");
   });
 });

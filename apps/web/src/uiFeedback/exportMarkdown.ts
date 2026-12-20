@@ -129,7 +129,7 @@ function countersSection(counters: UsageCounters, now: Date): string {
     `Device ${code(counters.device)}. Each export holds every kept day, so to merge devices add up the newest export of each device.`,
   ];
   const start = usageStart(counters);
-  if (start === null) return [...lines, "", "No clicks counted yet."].join("\n");
+  if (start === null) return [...lines, "", "Nothing counted yet."].join("\n");
   const weekStart = dayBefore(now, 6);
   lines.push(
     `Counted by local day from ${localDay(start)} to ${localDay(now)}; days older than ${USAGE_RETENTION_DAYS} are dropped. Last 7 days: ${weekStart} to ${localDay(now)}.`,

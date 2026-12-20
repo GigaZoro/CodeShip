@@ -6,8 +6,20 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { reportCommandRun, reportShortcutRun, subscribeCommandRuns } from "./commandRuns";
 
 const SRC = NodePath.join(import.meta.dirname, "..");
-const RESOLVES_SHORTCUT = /\bresolve(?:Chat)?ShortcutCommand\(/;
 const REPORTS_RUN = /\breport(?:Shortcut|Command)Run\(/;
+const RESOLVES = /\b(?:resolve(?:Chat)?ShortcutCommand|matchesCommandShortcut)\(/;
+
+/** `isSidebarToggleShortcut` and the other matchers keybindings.ts builds on a resolver. */
+function commandMatchers(): string[] {
+  const source = NodeFS.readFileSync(NodePath.join(SRC, "keybindings.ts"), "utf8");
+  return [...source.matchAll(/^export function (is\w+Shortcut)\([\s\S]*?^}$/gm)].flatMap(
+    ([body, name]) => (name !== undefined && RESOLVES.test(body) ? [name] : []),
+  );
+}
+
+const RESOLVES_SHORTCUT = new RegExp(
+  `\\b(?:resolve(?:Chat)?ShortcutCommand|${commandMatchers().join("|")})\\(`,
+);
 
 /** Files that resolve a shortcut without running a command the counters should see. */
 const NOT_COUNTED: Readonly<Record<string, string>> = {
@@ -17,6 +29,9 @@ const NOT_COUNTED: Readonly<Record<string, string>> = {
   "components/diffs/diffPanelShortcuts.ts": "resolver only; DiffPanel reports what it runs",
   "components/ProjectPinButton.tsx": "matches the pin key for a highlighted list row",
   "components/settings/AddEnvironmentDialog.tsx": "a jump key picks a listed SSH host",
+  "components/ThreadTerminalDrawer.tsx": "lets app chords pass the terminal to their handlers",
+  "components/ComposerPromptEditorTiptap.tsx": "lets thread navigation chords pass the editor",
+  "lib/terminalCloseShortcut.ts": "stops the window closing; the dispatcher runs terminal.close",
 };
 
 function sourceFiles(dir: string): string[] {
@@ -45,6 +60,12 @@ describe("command runs", () => {
       ["sidebar.toggle", "keybinding"],
       ["go:threads", "menu"],
     ]);
+  });
+
+  it("finds the command matchers keybindings.ts defines", () => {
+    expect(commandMatchers()).toEqual(
+      expect.arrayContaining(["isSidebarToggleShortcut", "isOpenFavoriteEditorShortcut"]),
+    );
   });
 
   it("every keyboard handler that runs a command reports it", () => {

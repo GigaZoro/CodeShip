@@ -73,12 +73,20 @@ export function addUsage(
   };
 }
 
+function undatedEndedBefore(undated: NonNullable<UsageCounters["undated"]>, day: string): boolean {
+  const since = new Date(undated.since);
+  const until = new Date(undated.until);
+  // A span that cannot be placed in time would never age out and would print "Invalid Date".
+  if (Number.isNaN(since.getTime()) || Number.isNaN(until.getTime())) return true;
+  return localDay(until) < day;
+}
+
 /** Drops days, and the undated span, that ended before the retention window around `now`. */
 export function pruneUsage(counters: UsageCounters, now: Date): UsageCounters {
   const oldestKept = dayBefore(now, USAGE_RETENTION_DAYS - 1);
   const staleDays = Object.keys(counters.days).filter((day) => day < oldestKept);
   const staleUndated =
-    counters.undated !== undefined && localDay(new Date(counters.undated.until)) < oldestKept;
+    counters.undated !== undefined && undatedEndedBefore(counters.undated, oldestKept);
   if (staleDays.length === 0 && !staleUndated) return counters;
   const days = Object.fromEntries(
     Object.entries(counters.days).filter(([day]) => day >= oldestKept),
@@ -131,11 +139,13 @@ function emptyCounters(device = state?.device ?? randomUUID()): UsageCounters {
   return { device, days: {} };
 }
 
-function save(counters: UsageCounters): void {
+function save(counters: UsageCounters): boolean {
   try {
     setLocalStorageItem(STORAGE_KEY, counters, UsageCountersDocument);
+    return true;
   } catch (cause) {
     console.warn("Could not save UI usage counters.", cause);
+    return false;
   }
 }
 
@@ -160,11 +170,13 @@ function readStored(now = new Date()): UsageCounters | null {
     const legacy = readLegacy();
     if (legacy === null) return null;
     stored = migrateLegacyCounters(legacy, emptyCounters().device, now);
-    save(stored);
-    try {
-      removeLocalStorageItem(LEGACY_STORAGE_KEY);
-    } catch (cause) {
-      console.warn("Could not remove old UI usage counters.", cause);
+    // Until the dated copy is stored, the old record is the only one.
+    if (save(stored)) {
+      try {
+        removeLocalStorageItem(LEGACY_STORAGE_KEY);
+      } catch (cause) {
+        console.warn("Could not remove old UI usage counters.", cause);
+      }
     }
   }
   return pruneUsage(stored, now);
@@ -194,7 +206,8 @@ function flush(): void {
 }
 
 export function recordUsage(key: string, now = new Date()): void {
-  const current = load();
+  // A tab left open for days would otherwise keep, and count toward the cap, days it no longer shows.
+  const current = pruneUsage(load(), now);
   const day = localDay(now);
   const next = addUsage(current, day, key);
   if (next === current) return;
@@ -230,12 +243,12 @@ export function readUsageCounters(): UsageCounters {
   return load();
 }
 
-/** Resets every count and keeps the device id. */
+/** Resets every count and keeps the device id, the stored one when another tab saved it first. */
 export function clearUsageCounters(): void {
   if (flushTimer !== null) clearTimeout(flushTimer);
   flushTimer = null;
   unsaved = new Map();
-  const cleared = emptyCounters(load().device);
+  const cleared = emptyCounters(readStored()?.device ?? load().device);
   save(cleared);
   publish(cleared);
 }

@@ -387,21 +387,25 @@ export function findHighlightedCommandPaletteItem(
   return null;
 }
 
+const COUNTED_ROW_PREFIXES: ReadonlySet<string> = new Set(["action", "thread-action"]);
+
 /**
- * The id usage counters count when `item` runs: its keybinding command, else its `action:` slug
- * without the parts that name a project, machine or thread. Null for rows that pick a thread,
- * project or file, whose value would name it.
+ * The id usage counters count when `item` runs: its keybinding command, else its kind. Every
+ * choice of one kind (a snooze time, a tag, an environment) counts as that kind, so no key names a
+ * project, machine, folder or tag. Null for rows that pick a thread, project or file.
  */
 export function paletteItemCommandId(item: CommandPaletteItem): string | null {
   if (item.threadRef !== undefined || item.threadSearch !== undefined) return null;
+  const [prefix = "", kind, choice] = item.value.split(":");
+  const kindId = COUNTED_ROW_PREFIXES.has(prefix) && kind ? `${prefix}:${kind}` : null;
+  if (kindId !== null && choice !== undefined) return kindId;
   const command = item.shortcutCommand;
   if (command !== undefined) {
     return (THREAD_JUMP_KEYBINDING_COMMANDS as ReadonlyArray<string>).includes(command)
       ? null
       : command;
   }
-  const [prefix, slug] = item.value.split(":");
-  return prefix === "action" && slug ? `action:${slug}` : null;
+  return kindId;
 }
 
 export function enumerateCommandPaletteItems(

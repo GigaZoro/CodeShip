@@ -368,6 +368,7 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
 
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, "sidebar.toggle");
       toggleSidebar();
     };
 

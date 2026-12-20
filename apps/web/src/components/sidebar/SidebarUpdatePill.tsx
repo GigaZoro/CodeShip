@@ -458,6 +458,7 @@ function SidebarUpdateControl() {
   const updateButton = (
     <button
       type="button"
+      data-ui-usage="update"
       aria-label={tooltip}
       aria-disabled={isInteractionDisabled || undefined}
       className={cn(
