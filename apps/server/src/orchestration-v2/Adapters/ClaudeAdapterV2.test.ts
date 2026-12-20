@@ -43,6 +43,7 @@ import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
+import type { ClaudeHost } from "../../provider/claudeFunding.ts";
 import { claudeOAuthTokenProfileId } from "../../provider/claudeOAuthToken.ts";
 import { ClaudeBillingConfigurationError } from "../../provider/Drivers/ClaudeHome.ts";
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
@@ -12003,7 +12004,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ).toBe(false);
   });
 
-  it("verifies Claude included API-credit session funding and fails closed on payer or env mismatches", async () => {
+  describe("Claude included API-credit session funding", () => {
     const apiCreditKey = "sk-ant-included-api-credit-fixture";
     const nowIso = "2026-12-19T22:00:00.000Z";
     const nowMs = Date.parse(nowIso);
@@ -12066,159 +12067,245 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       },
     });
 
-    // Setup-token, Keychain, and oauth-backed plan accounts pass when Claude reports firstParty + ANTHROPIC_API_KEY;
-    // settings.env.CLAUDE_CODE_ENTRYPOINT is ignored by Claude CLI (process launchEnv governs it).
-    expect(
-      await ClaudeAdapterV2.readClaudeSessionFunding(
-        makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_ENTRYPOINT: "t3-code" } } }),
-        launchEnv,
-        setupTokenExpected,
-        undefined,
-        nowMs,
-        { host: fundingHost, apiCreditKey },
-      ),
-    ).toBe(true);
-    expect(
-      await ClaudeAdapterV2.readClaudeSessionFunding(
-        makeApiCreditQuery({ account: { tokenSource: "claude.ai" } }),
-        launchEnv,
-        regularExpected,
-        undefined,
-        nowMs,
-        { host: fundingHost, apiCreditKey },
-      ),
-    ).toBe(true);
-    expect(
-      await ClaudeAdapterV2.readClaudeSessionFunding(
-        makeApiCreditQuery({ account: { tokenSource: "oauth" } }),
-        launchEnv,
-        regularExpected,
-        undefined,
-        nowMs,
-        { host: fundingHost, apiCreditKey },
-      ),
-    ).toBe(true);
+    const read = (
+      query: ReturnType<typeof makeApiCreditQuery>,
+      env: NodeJS.ProcessEnv,
+      expected: ProviderAdapter.ProviderWorkspaceFundingAccount,
+      key = apiCreditKey,
+    ) =>
+      ClaudeAdapterV2.readClaudeSessionFunding(query, env, expected, undefined, nowMs, {
+        host: fundingHost,
+        apiCreditKey: key,
+      });
 
-    // Rejects blank key, missing/mismatched/mixed-case launchEnv values, masked launchEnv hazards,
-    // non-allowlisted tokenSource, malformed applied config, wrong apiKeySource/provider, and settings overrides.
-    const invalidCases: ReadonlyArray<{
+    // settings.env.CLAUDE_CODE_ENTRYPOINT is ignored by Claude CLI (process launchEnv governs it).
+    it.each([
+      {
+        name: "a setup token whose settings name another entrypoint",
+        query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_ENTRYPOINT: "t3-code" } } }),
+        expected: setupTokenExpected,
+      },
+      {
+        name: "a Keychain login",
+        query: makeApiCreditQuery({ account: { tokenSource: "claude.ai" } }),
+        expected: regularExpected,
+      },
+      {
+        name: "an OAuth login",
+        query: makeApiCreditQuery({ account: { tokenSource: "oauth" } }),
+        expected: regularExpected,
+      },
+    ])(
+      "verifies $name that Claude reports on the first-party API key",
+      async ({ query, expected }) => {
+        expect(await read(query, launchEnv, expected)).toBe(true);
+      },
+    );
+
+    it.each<{
+      readonly name: string;
       readonly query?: ReturnType<typeof makeApiCreditQuery>;
       readonly env?: NodeJS.ProcessEnv;
       readonly expected?: ProviderAdapter.ProviderWorkspaceFundingAccount;
       readonly key?: string;
-    }> = [
-      { key: "" },
-      { key: "   " },
-      { env: { ...launchEnv, ANTHROPIC_API_KEY: "sk-ant-wrong" } },
-      { env: { ...launchEnv, anthropic_api_key: "sk-ant-wrong" } },
-      { env: { CLAUDE_CODE_OAUTH_TOKEN: "", CLAUDE_CODE_ENTRYPOINT: "sdk-ts" } },
-      { env: { ...launchEnv, CLAUDE_CODE_ENTRYPOINT: "t3-code" } },
-      { env: { ...launchEnv, claude_code_entrypoint: "t3-code" } },
-      { env: { ANTHROPIC_API_KEY: apiCreditKey, CLAUDE_CODE_OAUTH_TOKEN: "" } },
-      { env: { ...launchEnv, CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-leak" } },
-      { env: { ...launchEnv, claude_code_oauth_token: "sk-ant-oat01-leak" } },
-      { env: { ...launchEnv, CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } },
-      { env: { ...launchEnv, claude_code_oauth_token_file_descriptor: "3" } },
+    }>([
+      { name: "a blank configured key", key: "" },
+      { name: "a whitespace configured key", key: "   " },
+      { name: "another launch API key", env: { ...launchEnv, ANTHROPIC_API_KEY: "sk-ant-wrong" } },
       {
+        name: "a lower-case launch API key",
+        env: { ...launchEnv, anthropic_api_key: "sk-ant-wrong" },
+      },
+      {
+        name: "a launch env without the API key",
+        env: { CLAUDE_CODE_OAUTH_TOKEN: "", CLAUDE_CODE_ENTRYPOINT: "sdk-ts" },
+      },
+      {
+        name: "another launch entrypoint",
+        env: { ...launchEnv, CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+      },
+      {
+        name: "a lower-case launch entrypoint",
+        env: { ...launchEnv, claude_code_entrypoint: "t3-code" },
+      },
+      {
+        name: "a launch env without the entrypoint",
+        env: { ANTHROPIC_API_KEY: apiCreditKey, CLAUDE_CODE_OAUTH_TOKEN: "" },
+      },
+      {
+        name: "a launch OAuth token",
+        env: { ...launchEnv, CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-leak" },
+      },
+      {
+        name: "a lower-case launch OAuth token",
+        env: { ...launchEnv, claude_code_oauth_token: "sk-ant-oat01-leak" },
+      },
+      {
+        name: "a launch OAuth token file descriptor",
+        env: { ...launchEnv, CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" },
+      },
+      {
+        name: "a lower-case launch OAuth token file descriptor",
+        env: { ...launchEnv, claude_code_oauth_token_file_descriptor: "3" },
+      },
+      {
+        name: "launch custom headers that settings blank",
         env: { ...launchEnv, ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-paid" },
         query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "" } } }),
       },
       {
+        name: "a launch base URL that settings blank",
         env: { ...launchEnv, ANTHROPIC_BASE_URL: "https://proxy.example" },
         query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_BASE_URL: "" } } }),
       },
       {
+        name: "a launch Bedrock switch that settings turn off",
         env: { ...launchEnv, CLAUDE_CODE_USE_BEDROCK: "1" },
         query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_USE_BEDROCK: "0" } } }),
       },
-      { query: makeApiCreditQuery({ account: { apiKeySource: "none" } }) },
-      { query: makeApiCreditQuery({ account: { apiKeySource: "apiKeyHelper" } }) },
-      { query: makeApiCreditQuery({ account: { apiProvider: "bedrock" } }) },
-      { query: makeApiCreditQuery({ account: { tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" } }) },
-      { query: makeApiCreditQuery({ account: { tokenSource: "ANTHROPIC_AUTH_TOKEN" } }) },
-      { query: makeApiCreditQuery({ account: { tokenSource: "gateway" } }) },
-      { query: makeApiCreditQuery({ account: { tokenSource: 123 } }) },
-      { query: makeApiCreditQuery({ applied: { apiProvider: "vertex" } }) },
-      { query: makeApiCreditQuery({ applied: "invalid" }) },
-      { query: makeApiCreditQuery({ applied: null }) },
-      { query: makeApiCreditQuery({ errors: [{ message: "unreadable policy" }] }) },
-      { query: makeApiCreditQuery({ effective: { apiKeyHelper: "/usr/local/bin/key" } }) },
-      { query: makeApiCreditQuery({ effective: { forceLoginMethod: "console" } }) },
       {
+        name: "no reported API key source",
+        query: makeApiCreditQuery({ account: { apiKeySource: "none" } }),
+      },
+      {
+        name: "an API key helper source",
+        query: makeApiCreditQuery({ account: { apiKeySource: "apiKeyHelper" } }),
+      },
+      {
+        name: "a Bedrock provider",
+        query: makeApiCreditQuery({ account: { apiProvider: "bedrock" } }),
+      },
+      {
+        name: "an OAuth token source",
+        query: makeApiCreditQuery({ account: { tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" } }),
+      },
+      {
+        name: "an auth token source",
+        query: makeApiCreditQuery({ account: { tokenSource: "ANTHROPIC_AUTH_TOKEN" } }),
+      },
+      {
+        name: "a gateway token source",
+        query: makeApiCreditQuery({ account: { tokenSource: "gateway" } }),
+      },
+      {
+        name: "a token source that is not text",
+        query: makeApiCreditQuery({ account: { tokenSource: 123 } }),
+      },
+      {
+        name: "an applied Vertex provider",
+        query: makeApiCreditQuery({ applied: { apiProvider: "vertex" } }),
+      },
+      {
+        name: "applied settings that are not an object",
+        query: makeApiCreditQuery({ applied: "invalid" }),
+      },
+      { name: "null applied settings", query: makeApiCreditQuery({ applied: null }) },
+      {
+        name: "settings Claude could not read",
+        query: makeApiCreditQuery({ errors: [{ message: "unreadable policy" }] }),
+      },
+      {
+        name: "a settings API key helper",
+        query: makeApiCreditQuery({ effective: { apiKeyHelper: "/usr/local/bin/key" } }),
+      },
+      {
+        name: "a forced console login",
+        query: makeApiCreditQuery({ effective: { forceLoginMethod: "console" } }),
+      },
+      {
+        name: "a forced login to another organization",
         expected: regularExpected,
         query: makeApiCreditQuery({ effective: { forceLoginOrgUUID: "org-other" } }),
       },
-      { query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_API_KEY: "sk-ant-other" } } }) },
-      { query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_API_KEY: "" } } }) },
-      { query: makeApiCreditQuery({ effective: { env: { anthropic_api_key: "sk-ant-evil" } } }) },
       {
+        name: "another settings API key",
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_API_KEY: "sk-ant-other" } } }),
+      },
+      {
+        name: "a settings API key that blanks the launch one",
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_API_KEY: "" } } }),
+      },
+      {
+        name: "a lower-case settings API key",
+        query: makeApiCreditQuery({ effective: { env: { anthropic_api_key: "sk-ant-evil" } } }),
+      },
+      {
+        name: "a settings OAuth token",
         query: makeApiCreditQuery({
           effective: { env: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-override" } },
         }),
       },
-      { query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } }) },
       {
+        name: "a settings Bedrock switch",
+        query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } }),
+      },
+      {
+        name: "a settings base URL",
         query: makeApiCreditQuery({
           effective: { env: { ANTHROPIC_BASE_URL: "https://proxy.example" } },
         }),
       },
-      { query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_AUTH_TOKEN: "tok" } } }) },
       {
+        name: "a settings auth token",
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_AUTH_TOKEN: "tok" } } }),
+      },
+      {
+        name: "settings custom headers",
         query: makeApiCreditQuery({
           effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "x-api-key: evil" } },
         }),
       },
       {
+        name: "a settings OAuth token file descriptor",
         query: makeApiCreditQuery({
           effective: { env: { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } },
         }),
       },
       {
+        name: "a settings config folder",
         query: makeApiCreditQuery({
           effective: { env: { CLAUDE_CONFIG_DIR: "/Users/test/.claude-other" } },
         }),
       },
-    ];
-    for (const invalid of invalidCases) {
+    ])("refuses $name", async (invalid) => {
       expect(
-        await ClaudeAdapterV2.readClaudeSessionFunding(
+        await read(
           invalid.query ?? makeApiCreditQuery(),
           invalid.env ?? launchEnv,
           invalid.expected ?? setupTokenExpected,
-          undefined,
-          nowMs,
-          { host: fundingHost, apiCreditKey: invalid.key ?? apiCreditKey },
+          invalid.key ?? apiCreditKey,
         ),
       ).toBe(false);
-    }
+    });
 
-    // OAuth sessions also refuse unsafe launchEnv variables even when settings.env tries to blank them.
-    const oauthToken = "sk-ant-oat01-included-credit-fixture";
-    expect(
-      await ClaudeAdapterV2.readClaudeSessionFunding(
-        {
-          initializationResult: async () => ({
-            account: { apiProvider: "firstParty", tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" },
-          }),
-          getSettings: async () => ({
-            effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "" } },
-            sources: [],
-          }),
-          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
-            rate_limits_available: false,
-            rate_limits: null,
-          }),
-        },
-        {
-          CLAUDE_CODE_OAUTH_TOKEN: oauthToken,
-          ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-paid",
-        },
-        setupTokenExpected,
-        undefined,
-        nowMs,
-        { host: fundingHost },
-      ),
-    ).toBe(false);
+    it("refuses an OAuth session whose launch env sets headers its settings blank", async () => {
+      const oauthToken = "sk-ant-oat01-included-credit-fixture";
+      expect(
+        await ClaudeAdapterV2.readClaudeSessionFunding(
+          {
+            initializationResult: async () => ({
+              account: { apiProvider: "firstParty", tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" },
+            }),
+            getSettings: async () => ({
+              effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "" } },
+              sources: [],
+            }),
+            usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+              rate_limits_available: false,
+              rate_limits: null,
+            }),
+          },
+          {
+            CLAUDE_CODE_OAUTH_TOKEN: oauthToken,
+            ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-paid",
+          },
+          setupTokenExpected,
+          undefined,
+          nowMs,
+          { host: fundingHost },
+        ),
+      ).toBe(false);
+    });
   });
 
   describe("Claude session funding on the included-credit and setup-token paths", () => {
@@ -12264,6 +12351,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       path: keyof typeof paths,
       settings: Record<string, unknown>,
       launchEnv?: NodeJS.ProcessEnv,
+      host: ClaudeHost = fundingHost,
     ) =>
       ClaudeAdapterV2.readClaudeSessionFunding(
         {
@@ -12277,7 +12365,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         expected,
         undefined,
         Date.parse(nowIso),
-        { ...paths[path].options, host: fundingHost },
+        { ...paths[path].options, host },
       );
 
     it.each(
@@ -12438,6 +12526,39 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           source === "launch env"
             ? await readFunding(path, { effective: {} }, { ...paths[path].env, ...env })
             : await readFunding(path, { effective: { env } }),
+        ).toBe(verified);
+      },
+    );
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) => [
+        {
+          path,
+          name: "a decomposed",
+          home: "/home/cafe\u0301",
+          folder: undefined,
+          verified: false,
+        },
+        { path, name: "a relative", home: "claude-payer", folder: undefined, verified: false },
+        { path, name: "an empty", home: "", folder: undefined, verified: false },
+        {
+          path,
+          name: "a decomposed",
+          home: "/home/cafe\u0301",
+          folder: "/claude-a",
+          verified: true,
+        },
+      ]),
+    )(
+      "verifies $path for $name server home with config folder $folder: $verified",
+      async ({ path, home, folder, verified }) => {
+        const launchEnv = {
+          ...paths[path].env,
+          HOME: home,
+          ...(folder === undefined ? {} : { CLAUDE_CONFIG_DIR: folder }),
+        };
+        expect(
+          await readFunding(path, { effective: {} }, launchEnv, { home, platform: "linux" }),
         ).toBe(verified);
       },
     );

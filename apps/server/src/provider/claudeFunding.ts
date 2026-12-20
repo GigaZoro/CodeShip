@@ -116,12 +116,13 @@ export interface ClaudeHost {
   readonly platform: NodeJS.Platform;
 }
 
-const isAbsoluteHostPath = (value: string, platform: NodeJS.Platform) =>
-  // A drive-less root resolves against the child's drive, which CodeShip may not share.
-  platform === "win32" ? /^[A-Za-z]:[\\/]/.test(value) : value.startsWith("/");
+// Claude normalizes its config folder to NFC and resolves a relative one, or a drive-less root,
+// against its own working folder and drive; CodeShip reads it trimmed, against its own.
+const isStableAbsolutePath = (value: string, platform: NodeJS.Platform) =>
+  value === value.trim().normalize("NFC") &&
+  (platform === "win32" ? /^[A-Za-z]:[\\/]/.test(value) : value.startsWith("/"));
 
-// Claude reads these as spelled (POSIX names are case-sensitive), untrimmed, against its own
-// working folder and home; CodeShip reads them upper-case, trimmed, against its own.
+// Claude reads these as spelled (POSIX names are case-sensitive); CodeShip reads them upper-case.
 const movesClaudeCredentials = (
   env: Readonly<Record<string, unknown>>,
   key: string,
@@ -133,7 +134,7 @@ const movesClaudeCredentials = (
   if (key !== upper || typeof raw !== "string") return true;
   switch (upper) {
     case "CLAUDE_CONFIG_DIR":
-      return raw !== raw.trim().normalize("NFC") || !isAbsoluteHostPath(raw, host.platform);
+      return !isStableAbsolutePath(raw, host.platform);
     case "CLAUDE_SECURESTORAGE_CONFIG_DIR":
       // Set, even empty, it names the Keychain item Claude logs in from; the payer is read from
       // the item CLAUDE_CONFIG_DIR names.
@@ -155,6 +156,12 @@ export function hasUnsafeClaudeEnvironment(
     options.allowedApiKey && options.allowedApiKey.trim().length > 0
       ? options.allowedApiKey
       : undefined;
+  // Without a config folder both read the one under the home, which must then be as stable.
+  if (
+    env.CLAUDE_CONFIG_DIR === undefined &&
+    !isStableAbsolutePath(options.host.home, options.host.platform)
+  )
+    return true;
   for (const [key, raw] of Object.entries(env)) {
     const upper = key.toUpperCase();
     if (ALTERNATE_BACKEND_ENV_KEYS.has(upper)) {

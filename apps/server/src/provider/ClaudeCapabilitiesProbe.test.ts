@@ -444,6 +444,58 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("refuses setup-token funding under a decomposed home when no config folder is set", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const root = yield* fs.makeTempDirectoryScoped();
+    yield* fs.makeDirectory(path.join(cwd, ".claude"));
+    // No homePath, so Claude reads the folder under the home, in NFC; CodeShip reads it as given.
+    const settings = yield* decodeClaudeSettings({ enabled: true });
+    const token = "sk-ant-oat01-decomposed-home-fixture";
+    const observedAt = "1970-01-01T00:00:00.000Z";
+    const provider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("decomposed_home"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      version: "1",
+      checkedAt: observedAt,
+      auth: {
+        status: "authenticated",
+        profileId: claudeOAuthTokenProfileId({ CLAUDE_CODE_OAUTH_TOKEN: token })!,
+        type: "oauthToken",
+        fundingScope: "workspace",
+      },
+      usageLimits: {
+        checkedAt: observedAt,
+        windows: [],
+        overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+        overageObservedAt: observedAt,
+      },
+      models: [],
+      slashCommands: [],
+      skills: [],
+    };
+    const homeKey = HostProcess.Platform.defaultValue() === "win32" ? "USERPROFILE" : "HOME";
+    const check = (home: string) =>
+      claudeWorkspaceFunding(
+        settings,
+        { [homeKey]: home, CLAUDE_CODE_OAUTH_TOKEN: token },
+        { provider, cwd },
+        () =>
+          Effect.fail(new Error("setup tokens must not spawn probeClaudeCapabilities") as never),
+      ).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+
+    assert.deepEqual(
+      [yield* check(path.join(root, "caf\u00e9")), yield* check(path.join(root, "cafe\u0301"))],
+      ["included", "unknown"],
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("admits a regular Claude login with a $0 monthly spend cap when spend is off", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

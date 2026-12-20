@@ -445,6 +445,23 @@ describe("claudeFunding", () => {
     expect(hasUnsafeClaudeEnvironment(env, { host: windows })).toBe(unsafe);
   });
 
+  it.each([
+    { name: "a decomposed", server: { home: "/home/cafe\u0301", platform: "linux" } },
+    { name: "a relative", server: { home: "claude-payer", platform: "linux" } },
+    { name: "an empty", server: { home: "", platform: "linux" } },
+    { name: "a padded", server: { home: "/home/payer ", platform: "linux" } },
+    { name: "a drive-less Windows", server: { home: "\\Users\\payer", platform: "win32" } },
+  ] as const)("refuses $name server home when no config folder is set", ({ server }) => {
+    expect(hasUnsafeClaudeEnvironment({}, { host: server })).toBe(true);
+  });
+
+  it("accepts a decomposed server home beside an absolute config folder", () => {
+    const server = { home: "/home/cafe\u0301", platform: "linux" } as const;
+    expect(hasUnsafeClaudeEnvironment({ CLAUDE_CONFIG_DIR: "/claude-a" }, { host: server })).toBe(
+      false,
+    );
+  });
+
   it("refuses every backend, settings-file and credential selector the installed Claude Agent SDK reads", () => {
     const bundle = NodeFS.readFileSync(
       NodeModule.createRequire(import.meta.url).resolve("@anthropic-ai/claude-agent-sdk"),
