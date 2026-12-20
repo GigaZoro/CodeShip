@@ -77,13 +77,6 @@ const NEEDS_YOU_REASON_CLASS = {
   request: "review",
 } as const satisfies Record<NeedsYouReason, NeedsYouReasonClass>;
 
-const NEEDS_YOU_REASON_CLASS_RANK = {
-  blocked: 0,
-  failed: 1,
-  stalled: 2,
-  review: 3,
-} as const satisfies Record<NeedsYouReasonClass, number>;
-
 export function needsYouReasonClass(reason: NeedsYouReason): NeedsYouReasonClass {
   return NEEDS_YOU_REASON_CLASS[reason];
 }
@@ -299,7 +292,7 @@ export function collectNeedsYouThreads<
     }
   }
   const rankOf = (thread: T) =>
-    NEEDS_YOU_REASON_CLASS_RANK[NEEDS_YOU_REASON_CLASS[reasonByThread.get(thread)!]];
+    NEEDS_YOU_REASON_CLASSES.indexOf(NEEDS_YOU_REASON_CLASS[reasonByThread.get(thread)!]);
   const sorted = [...sinceByThread.keys()].sort(
     (left, right) =>
       rankOf(left) - rankOf(right) ||

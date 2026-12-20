@@ -1,4 +1,4 @@
-import { selectBlockedMinutesByDay } from "@t3tools/client-runtime/state/needs-you-triage";
+import { selectBlockedMinutesByDay } from "@t3tools/client-runtime/state/needs-you-blocked-minutes";
 import { assert, describe, it } from "vite-plus/test";
 
 import { uiFeedbackMarkdown } from "./exportMarkdown";
@@ -14,6 +14,15 @@ const capture = {
   hasScreenshot: false,
 };
 const now = new Date(2026, 11, 20, 18, 0);
+const emptyBlockedMinutes = {
+  recordedSince: null,
+  summary: selectBlockedMinutesByDay({
+    intervals: [],
+    now: now.getTime(),
+    timeZone: "local",
+    recordedSince: null,
+  }),
+};
 
 describe("uiFeedbackMarkdown", () => {
   it("lists captures oldest first and counters by area, most clicked first", () => {
@@ -30,6 +39,7 @@ describe("uiFeedbackMarkdown", () => {
           "2026-12-01": { "nav:settings": 3 },
         },
       },
+      blockedMinutes: emptyBlockedMinutes,
     });
 
     assert.isBelow(markdown.indexOf(": first"), markdown.indexOf(": second | note"));
@@ -53,6 +63,7 @@ describe("uiFeedbackMarkdown", () => {
           counts: { "nav:usage": 6 },
         },
       },
+      blockedMinutes: emptyBlockedMinutes,
     });
 
     assert.include(markdown, "Device `device-1`.");
@@ -76,6 +87,7 @@ describe("uiFeedbackMarkdown", () => {
           },
         },
       },
+      blockedMinutes: emptyBlockedMinutes,
     });
 
     assert.include(
@@ -89,12 +101,14 @@ describe("uiFeedbackMarkdown", () => {
       now,
       captures: [],
       counters: { device: "device-1", days: {} },
+      blockedMinutes: emptyBlockedMinutes,
     });
 
     assert.include(markdown, "Nothing counted yet.");
+    assert.include(markdown, "No blocked agent-minutes recorded yet.");
   });
 
-  it("includes daily Needs you blocked minutes and 7-day trend when provided", () => {
+  it("includes daily Needs you blocked minutes and 7-day trend", () => {
     const startPrev = new Date(2026, 11, 10, 10, 0).getTime();
     const startCurr = new Date(2026, 11, 20, 10, 0).getTime();
     const summary = selectBlockedMinutesByDay({
@@ -146,17 +160,6 @@ describe("uiFeedbackMarkdown", () => {
         blockedMinutes: { recordedSince: "2026-12-01", summary: flatSummary },
       }),
       "- 7-day trend: flat (0.0 min, 0%) vs prior 7 days (50.0 min)",
-    );
-
-    const emptySummary = selectBlockedMinutesByDay({ now: now.getTime(), timeZone: "local" });
-    assert.include(
-      uiFeedbackMarkdown({
-        now,
-        captures: [],
-        counters: { device: "device-1", days: {} },
-        blockedMinutes: { recordedSince: null, summary: emptySummary },
-      }),
-      "No blocked agent-minutes recorded yet.",
     );
   });
 });

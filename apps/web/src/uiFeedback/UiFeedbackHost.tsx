@@ -33,7 +33,7 @@ import {
   BLOCKED_MINUTES_STORAGE_KEY,
   flushBlockedMinutes,
   observeNeedsYouBlocked,
-  syncBlockedMinutes,
+  reconcileBlockedMinutesFromStorage,
 } from "./needsYouBlockedStore";
 import { REMINDER_HOUR, claimEveningReminder, msUntilNextReminderCheck } from "./reminder";
 import { hasDesktopUiFeedbackBridge, refreshDesktopUiFeedbackExport } from "./uiFeedbackExport";
@@ -104,7 +104,9 @@ function useUiFeedbackListeners(readRoute: () => string) {
     };
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key === USAGE_COUNTERS_STORAGE_KEY) syncUsageCounters();
-      if (event.key === null || event.key === BLOCKED_MINUTES_STORAGE_KEY) syncBlockedMinutes();
+      if (event.key === null || event.key === BLOCKED_MINUTES_STORAGE_KEY) {
+        reconcileBlockedMinutesFromStorage();
+      }
     };
     const flushAll = () => {
       flushUsageCounters();

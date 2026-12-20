@@ -2,8 +2,11 @@ import {
   BLOCKED_MINUTES_RETENTION_DAYS,
   type BlockedMinutesByClass,
   type BlockedMinutesSummary,
-} from "@t3tools/client-runtime/state/needs-you-triage";
-import { NEEDS_YOU_REASON_CLASSES } from "@t3tools/client-runtime/state/thread-inbox";
+} from "@t3tools/client-runtime/state/needs-you-blocked-minutes";
+import {
+  NEEDS_YOU_REASON_CLASSES,
+  type NeedsYouReasonClass,
+} from "@t3tools/client-runtime/state/thread-inbox";
 
 import { COMMAND_SOURCES, type CommandSource } from "../shortcuts/commandRuns";
 import type { UiCapture } from "./captureStore";
@@ -158,6 +161,13 @@ function countersSection(counters: UsageCounters, now: Date): string {
     .trimEnd();
 }
 
+const REASON_CLASS_TITLES: Readonly<Record<NeedsYouReasonClass, string>> = {
+  blocked: "Blocked",
+  failed: "Failed",
+  stalled: "Stalled",
+  review: "Review",
+};
+
 function formatMinutes(value: number): string {
   return value.toFixed(1);
 }
@@ -170,7 +180,7 @@ function formatClassBreakdown(byClass: BlockedMinutesByClass): string {
 
 function formatTrendLine(summary: BlockedMinutesSummary, recordedSince: string | null): string {
   const { last7Days } = summary;
-  if (last7Days.direction === "insufficient-data" || last7Days.previousTotal === null) {
+  if (last7Days.previousTotal === null) {
     const since = recordedSince ? `; recording since ${recordedSince}` : "";
     return `- 7-day trend: not enough history yet (needs 14 days${since})`;
   }
@@ -216,15 +226,19 @@ function blockedMinutesSection(
     formatTrendLine(summary, recordedSince),
   );
   if (summary.days.length > 0) {
+    const classHeaders = NEEDS_YOU_REASON_CLASSES.map(
+      (reasonClass) => REASON_CLASS_TITLES[reasonClass],
+    ).join(" | ");
+    const classSeparators = NEEDS_YOU_REASON_CLASSES.map(() => "---:").join(" | ");
     lines.push(
       "",
       "### Blocked minutes by day",
       "",
-      "| Day | Total (min) | Blocked | Failed | Stalled | Review |",
-      "| --- | ---: | ---: | ---: | ---: | ---: |",
+      `| Day | Total (min) | ${classHeaders} |`,
+      `| --- | ---: | ${classSeparators} |`,
       ...summary.days.map(
         (day) =>
-          `| ${day.day} | ${formatMinutes(day.total)} | ${formatMinutes(day.byClass.blocked)} | ${formatMinutes(day.byClass.failed)} | ${formatMinutes(day.byClass.stalled)} | ${formatMinutes(day.byClass.review)} |`,
+          `| ${day.day} | ${formatMinutes(day.total)} | ${NEEDS_YOU_REASON_CLASSES.map((reasonClass) => formatMinutes(day.byClass[reasonClass])).join(" | ")} |`,
       ),
     );
   }
@@ -234,7 +248,7 @@ function blockedMinutesSection(
 export function uiFeedbackMarkdown(input: {
   readonly captures: ReadonlyArray<UiCapture>;
   readonly counters: UsageCounters;
-  readonly blockedMinutes?: {
+  readonly blockedMinutes: {
     readonly recordedSince: string | null;
     readonly summary: BlockedMinutesSummary;
   };
@@ -243,7 +257,7 @@ export function uiFeedbackMarkdown(input: {
   const captures = input.captures.toSorted((left, right) =>
     left.createdAt.localeCompare(right.createdAt),
   );
-  const sections = [
+  return [
     "# CodeShip UI feedback",
     "",
     `Exported ${input.now.toISOString()}. ${captures.length} capture${captures.length === 1 ? "" : "s"}.`,
@@ -254,10 +268,8 @@ export function uiFeedbackMarkdown(input: {
     captures.length > 0 ? captures.map(captureSection).join("\n\n") : "No captures yet.",
     "",
     countersSection(input.counters, input.now),
-  ];
-  if (input.blockedMinutes !== undefined) {
-    sections.push("", blockedMinutesSection(input.counters.device, input.blockedMinutes));
-  }
-  sections.push("");
-  return sections.join("\n");
+    "",
+    blockedMinutesSection(input.counters.device, input.blockedMinutes),
+    "",
+  ].join("\n");
 }

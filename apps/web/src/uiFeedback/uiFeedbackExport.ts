@@ -1,8 +1,8 @@
-import { selectBlockedMinutesByDay } from "@t3tools/client-runtime/state/needs-you-triage";
+import { selectBlockedMinutesByDay } from "@t3tools/client-runtime/state/needs-you-blocked-minutes";
 
 import { loadUiCaptures } from "./captureStore";
 import { uiFeedbackMarkdown } from "./exportMarkdown";
-import { syncBlockedMinutes } from "./needsYouBlockedStore";
+import { syncBlockedMinutesForExport } from "./needsYouBlockedStore";
 import { syncUsageCounters } from "./usageCounters";
 
 export function hasDesktopUiFeedbackBridge(): boolean {
@@ -10,7 +10,7 @@ export function hasDesktopUiFeedbackBridge(): boolean {
 }
 
 export async function buildUiFeedbackMarkdown(now = new Date()): Promise<string> {
-  const blocked = syncBlockedMinutes(now);
+  const blocked = syncBlockedMinutesForExport(now);
   return uiFeedbackMarkdown({
     captures: await loadUiCaptures(),
     counters: syncUsageCounters(),
@@ -22,6 +22,7 @@ export async function buildUiFeedbackMarkdown(now = new Date()): Promise<string>
         now: now.getTime(),
         timeZone: "local",
         recordedSince: blocked.recordedSince,
+        clearedAtMs: blocked.clearedAtMs,
       }),
     },
     now,
