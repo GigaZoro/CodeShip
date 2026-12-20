@@ -15,6 +15,9 @@ const BUDGET_TEST = "apps/server/src/provider/AgentContextBudget.test.ts";
 const RUN_BUDGET_TEST = `vp test run ${BUDGET_TEST}`;
 const TOOL = "apps/server/src/mcp/toolkits/example.ts";
 const GIT_APPLY_THREE_WAY = '*" apply "*" --3way "*';
+const GIT_APPLY_PLAIN = '*" apply "*" --unidiff-zero /"*';
+const GIT_HIDE = '*" restore --worktree "*';
+const GIT_UNSTAGED_DIFF = '*" --no-textconv "*';
 
 /**
  * Runs `use` in a new repository whose commits go through the real hook, which Git runs with its own
@@ -126,11 +129,13 @@ interface InstalledVpCommit {
 
 /**
  * A git command lint-staged runs whose arguments match the shell pattern `args`, through a `git`
- * script the hook finds first on PATH, which a POSIX shell runs: `instead` runs in its place, or
- * `after` once it ends, in the repository's folder `$repo`.
+ * script the hook finds first on PATH, which a POSIX shell runs: `instead` runs in its place,
+ * `before` ahead of it, or `after` once it ends, in the repository's folder `$repo`. `$PPID` is
+ * lint-staged.
  */
 type GitInterception = { readonly args: string } & (
   | { readonly instead: string }
+  | { readonly before: string }
   | { readonly after: string }
 );
 
@@ -180,7 +185,9 @@ function commitThroughInstalledVp<T>(
           `  echo "$*" >> "${interceptions}"`,
           "instead" in step
             ? `  ${step.instead}`
-            : `  "${realGit}" "$@"; code=$?; ${step.after}; exit $code`,
+            : "before" in step
+              ? `  ${step.before}; exec "${realGit}" "$@"`
+              : `  "${realGit}" "$@"; code=$?; ${step.after}; exit $code`,
           "esac",
           `exec "${realGit}" "$@"`,
           "",
@@ -332,13 +339,33 @@ describe("pre-commit hook", () => {
   );
 
   // With no backup to revert to, lint-staged must not touch the working tree once it cannot keep the
-  // unstaged parts, nor stage anything when it has no record of what the tasks changed.
+  // unstaged parts, nor stage anything when it has no record of what the tasks changed. A signal
+  // ends git without an exit code, which is no answer. lint-staged takes SIGINT as an order to skip
+  // its tasks, so the commit must not go through unchecked.
   it.skipIf(isWindowsHost).each([
-    { step: "writing the unstaged parts' patch", args: '*" diff "*" --output "*' },
-    { step: "hiding the unstaged parts", args: '*" restore --worktree "*' },
+    {
+      step: "writing the unstaged parts' patch fails",
+      interceptGit: { args: '*" diff "*" --output "*', instead: "exit 1" },
+    },
+    {
+      step: "hiding the unstaged parts fails",
+      interceptGit: { args: GIT_HIDE, instead: "exit 1" },
+    },
+    {
+      step: "a signal ends the check for a first commit",
+      interceptGit: { args: '*" log -1 "*', instead: "kill -TERM $$" },
+    },
+    {
+      step: "SIGINT reaches lint-staged while it hides the unstaged parts",
+      interceptGit: { args: GIT_HIDE, before: "kill -INT $PPID" },
+    },
+    {
+      step: "SIGINT reaches lint-staged while it takes the unstaged diff",
+      interceptGit: { args: GIT_UNSTAGED_DIFF, before: "kill -INT $PPID" },
+    },
   ])(
-    "fails the commit and leaves the index and working tree as they were when $step fails",
-    ({ args }) => {
+    "fails the commit and leaves the index and working tree as they were when $step",
+    ({ interceptGit }) => {
       commitTwoPartlyStagedFiles(
         "unstaged\n",
         ({ commit, dir, intercepted, run }) => {
@@ -354,37 +381,51 @@ describe("pre-commit hook", () => {
             "ONE\ntwo\nTHREE\n",
           ]);
         },
-        { interceptGit: { args, instead: "exit 1" } },
+        { interceptGit },
       );
     },
   );
 
-  // Once the unstaged parts are hidden, a failed commit says where they are kept. A signal ends git
-  // without an exit code, which lint-staged read as success.
+  // Once the unstaged parts are hidden, a commit that fails before it puts them back says where they
+  // are kept. A plain restore that a signal ended may have written part of the patch, so lint-staged
+  // must not retry it with a three-way apply.
   it.skipIf(isWindowsHost).each([
     {
       failure: "hiding the unstaged parts fails",
-      args: '*" restore --worktree "*',
-      instead: "exit 1",
+      interceptGit: { args: GIT_HIDE, instead: "exit 1" },
+    },
+    {
+      failure: "taking the unstaged diff fails",
+      interceptGit: { args: GIT_UNSTAGED_DIFF, instead: "exit 1" },
+    },
+    {
+      failure: "staging the task's edit fails",
+      interceptGit: { args: '*" add -- "*', instead: "exit 1" },
+    },
+    {
+      failure: "a signal ends the plain restore",
+      interceptGit: { args: GIT_APPLY_PLAIN, instead: "kill -TERM $$" },
     },
     {
       failure: "a signal ends the three-way restore",
-      args: GIT_APPLY_THREE_WAY,
-      instead: "kill -TERM $$",
+      interceptGit: { args: GIT_APPLY_THREE_WAY, instead: "kill -TERM $$" },
     },
-  ])("fails the commit, keeps the unstaged parts' patch and names it when $failure", (step) => {
-    commitTwoPartlyStagedFiles(
-      "unstaged\n",
-      ({ commit, dir, intercepted }) => {
-        const patches = keptPatches(dir);
-        expect(commit.status).not.toBe(0);
-        expect(intercepted).toBe(true);
-        expect(Object.values(patches)).toEqual([expect.stringContaining("+THREE")]);
-        expect(`${commit.stdout}${commit.stderr}`).toContain(Object.keys(patches)[0]);
-      },
-      { interceptGit: step },
-    );
-  });
+  ])(
+    "fails the commit, keeps the unstaged parts' patch and names it when $failure",
+    ({ interceptGit }) => {
+      commitTwoPartlyStagedFiles(
+        "unstaged\n",
+        ({ commit, dir, intercepted }) => {
+          const patches = keptPatches(dir);
+          expect(commit.status).not.toBe(0);
+          expect(intercepted).toBe(true);
+          expect(Object.values(patches)).toEqual([expect.stringContaining("+THREE")]);
+          expect(`${commit.stdout}${commit.stderr}`).toContain(Object.keys(patches)[0]);
+        },
+        { interceptGit },
+      );
+    },
+  );
 
   // Only Windows separates folders with a backslash; elsewhere it is part of a file's name.
   it.skipIf(isWindowsHost)(
