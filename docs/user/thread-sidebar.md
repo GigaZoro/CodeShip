@@ -231,6 +231,19 @@ worktree while parking is under way, such as terminal input, a branch switch or 
 terminals open. Chats that span several repositories are not parked yet. Change the delay, or turn
 parking off, under **Settings → Threads → Auto-settle**.
 
+If you configure a tracker command with `sidebarAutoParkHandoffCommand`, use
+`T3_PARK_IDEMPOTENCY_KEY` to find or create one tracker item per handoff. CodeShip
+records the key before running the command. If the outcome is uncertain, the
+commit stays pinned and the chat stays active. CodeShip won't run that handoff
+again automatically. Check the key in your tracker before changing the command.
+A different command, a new commit, or new activity starts a separate handoff.
+
+To reconcile an interrupted handoff, first make sure the command has stopped.
+Find its key in the server's parking log and check the tracker. If it succeeded,
+write just the key into `parked-work/op-<key>.receipt` under the server's state
+directory. If the tracker confirms it never ran, remove only that receipt to
+allow another attempt. Leave the receipt alone if the outcome is still unclear.
+
 The **Scheduled tasks** page lists tasks from every environment this app is connected to, and
 each task shows its machine and project. Machines your computer links to (see
 [Remote access](remote-access.md)) that the app can't reach directly appear under **Linked
@@ -641,14 +654,15 @@ request merges into it. When Git cannot read the worktree, settling says its wor
 could not be checked, and automatic settlement leaves the thread active until a
 later check succeeds.
 
-When a thread's worktree folder was removed, automatic settlement checks the
-thread's branch in the project's repository instead, first locally and then on
-the remote. The thread settles once the branch reached the default branch, or its
-merged pull request ends at the branch's latest commit, as a squash merge does.
-Otherwise the thread is parked: a pointer to that commit is saved, so the work
-stays recoverable. When the branch cannot be checked, the thread stays active;
-after a few failed checks T3.CodeShip logs it once and stops checking until the
-thread changes.
+When a worktree folder disappears, CodeShip checks the thread's recorded commit,
+saved pointers, and local and remote branch tips. Deleting a branch does not prove
+delivery. Each tip must have reached the project's current default branch, either
+directly or through a merged pull request for that exact commit and target in
+the same repository. If CodeShip can preserve one outstanding commit, it saves a
+pointer and marks the thread **Parked**. This protects committed work only.
+When CodeShip can't identify or save the work, the thread stays active.
+After several failed checks, CodeShip logs the problem and waits for the thread
+to change. A checkout that lost its Git metadata also stays active.
 
 Automatic settlement keeps that work in view too. Before such a thread you wrote
 in settles on its own, T3.CodeShip commits its changes and opens a pull request,

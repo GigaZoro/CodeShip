@@ -12,6 +12,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { reviewCheckoutProblem } from "../vcs/projectWorktree.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { makeWorktreeRecovery } from "./restoreMissingWorktree.ts";
+import { SAVED_WORK_PREFIX } from "./WorktreeOwnershipStore.ts";
 import { canonicalize, foldedWorkspacePath, withWorkspaceLease } from "./workspaceLease.ts";
 import {
   formatWorkspaceRecoveryNotice,
@@ -145,6 +146,16 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })),
     );
     if (yield* isReserved(worktreePath)) {
+      const reservation = yield* workspaceRow(worktreePath);
+      if (reservation?.releaseStage && reservation.durableRef?.startsWith(SAVED_WORK_PREFIX)) {
+        if (
+          reservation.releaseStage !== "setup" ||
+          reservation.state !== "active" ||
+          (options.entryPoint !== "turn-start" && options.entryPoint !== "send")
+        )
+          return yield* fail("release_pending");
+        return { _tag: "reserved" } as const;
+      }
       if (options.overrideUnheldRelease) {
         if (!(yield* releaseYields(worktreePath))) return yield* fail("release_held");
       } else if (options.entryPoint === "turn-start" || options.entryPoint === "send") {

@@ -180,6 +180,8 @@ const SETTINGS_SEARCH_TERMS = {
   SettingsArchive: [msg("archive"), msg("archived"), msg("restore"), msg("unarchive")],
   SettingsWorktrees: [
     msg("worktree"),
+    msg("Worktree queue"),
+    msg("Unload worktree"),
     msg("branch naming"),
     msg("branch prefix"),
     msg("submodules"),

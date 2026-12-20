@@ -424,7 +424,7 @@ const REPO_CAP_QUEUED_ADVICE =
 /** Why a send to an idle implementation thread was queued instead of started. */
 export function formatRepoCapQueuedReason(decision: RepoConcurrencyDecision): string {
   if (decision.diskShortage) {
-    return `This message is queued until disk space is available. The ${decision.diskShortage.volume} volume has ${decision.diskShortage.freeBytes} bytes free.`;
+    return `This message is queued until disk space is available. ${HostResources.describeDiskShortage(decision.diskShortage)}`;
   }
   return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_QUEUED_ADVICE}`;
 }
@@ -1088,7 +1088,15 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     // already falls back to the source directory when Git cannot locate its metadata.
     const writes =
       input.createsWorktree && metadata.length > 0 ? metadata : [...roots, ...metadata];
-    const diskShortage = yield* checkWorkspaceDisk(writes, destination ?? undefined);
+    const installs = input.createsWorktree
+      ? requestedCount
+      : input.wakeThreadId !== undefined ||
+          input.checkoutPath != null ||
+          input.scheduledPurpose === "drain" ||
+          input.scheduledPurpose === "slot_move"
+        ? "existing"
+        : 0;
+    const diskShortage = yield* checkWorkspaceDisk(writes, destination ?? undefined, installs);
     if (!diskShortage) return { targets };
     const keys = targets[0]?.keys ?? [];
     yield* journal.record({
@@ -2071,7 +2079,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     check,
     seatShares,
     repositoryOf,
-    withReservation,
+    withReservation: Effect.fn("RepoConcurrencyAdmission.withReservation")(
+      (input, use, shouldYield) =>
+        HostResources.withNewWorkspaceDiskReservation(withReservation(input, use, shouldYield)),
+    ),
     lastObservedFleetSeats: Effect.sync(() => lastFleetSeats),
     parkedImplementationSlots,
     recentDecisions: journal.recent,

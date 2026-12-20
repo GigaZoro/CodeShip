@@ -18,6 +18,11 @@ const HANDOFF_TIMEOUT_MS = 60_000;
 const HANDOFF_OUTPUT_BYTES = 16 * 1024;
 const DETAIL_LIMIT = 400;
 const REF_PREFIX = "refs/t3/parked";
+const encodeHandoff = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Tuple([Schema.String, Schema.String, Schema.String, Schema.Number, Schema.String]),
+  ),
+);
 /** What a handoff command inherits of the server's environment, which also holds its credentials. */
 const HANDOFF_ENVIRONMENT = new Set([
   "PATH",
@@ -94,6 +99,7 @@ export interface ParkBranchTipInput {
 
 // Also a ref component, so no dots; the end of a thread id is the part that tells threads apart.
 const safeName = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(-120);
+export const parkedRefPrefix = (threadId: string) => `${REF_PREFIX}/${safeName(threadId)}/`;
 const clip = (value: string) => value.trim().slice(-DETAIL_LIMIT);
 // A hold's detail reaches logs and the decision list, and what a program printed or was given may
 // hold credentials, so it names only the step and how it ended.
@@ -138,7 +144,7 @@ const make = Effect.gen(function* () {
 
   /** Pins a commit under the thread's parked ref and reads the ref back. */
   const pinCommit = Effect.fnUntraced(function* (cwd: string, threadId: string, sha: string) {
-    const ref = `${REF_PREFIX}/${safeName(threadId)}/${sha}`;
+    const ref = `${parkedRefPrefix(threadId)}${sha}`;
     // A symbolic ref at this name would otherwise move the branch it points to.
     yield* git(cwd, ["update-ref", "--no-deref", ref, sha]);
     const written = yield* git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);
@@ -190,6 +196,17 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const digest = (value: string) =>
+    crypto.digest(Digest.sha256, new TextEncoder().encode(value)).pipe(Effect.map(Hex.encode));
+
+  const readReceipt = (file: string) =>
+    fileSystem.readFileString(file).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+    );
+
   const park = Effect.fn("ParkedWork.park")(function* (input: ParkInput) {
     const held = (reason: ParkHoldReason, detail: string): ParkResult => ({
       status: "held",
@@ -205,35 +222,59 @@ const make = Effect.gen(function* () {
     }
 
     return yield* Effect.gen(function* () {
-      // Written after the command succeeded, so a restart before the settle does not run it again.
-      const doneFile = path.join(handoffsDir, safeName(input.threadId));
-      // A digest, since the command can hold a token.
-      const episode = Hex.encode(
-        yield* crypto.digest(
-          Digest.sha256,
-          new TextEncoder().encode([sha, input.activityAtMs, command].join("\n")),
-        ),
+      const commonDir = yield* git(input.worktreePath, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+      ]);
+      const repository = yield* fileSystem.realPath(commonDir);
+      const key = yield* digest(
+        yield* encodeHandoff([repository, input.threadId, sha, input.activityAtMs, command]),
       );
-      const done = yield* fileSystem
-        .readFileString(doneFile)
-        .pipe(Effect.orElseSucceed(() => null));
-      if (done !== episode) {
-        if (!(yield* input.stillIdle)) {
-          return held("wake-raced", `${ref} kept; the chat changed before its handoff`);
-        }
-        yield* runHandoff(input, command, {
-          T3_PARK_THREAD_ID: input.threadId,
-          T3_PARK_TITLE: input.title,
-          T3_PARK_BRANCH: input.branch ?? "",
-          T3_PARK_SHA: sha,
-          T3_PARK_REF: ref,
-          T3_PARK_WORKTREE: input.worktreePath,
-        });
-        yield* fileSystem.makeDirectory(handoffsDir, { recursive: true });
-        yield* fileSystem.writeFileString(doneFile, episode);
+      const receipt = path.join(handoffsDir, `op-${key}.receipt`);
+      const done = yield* readReceipt(receipt);
+      if (done === key) return { status: "parked", sha, ref, handoff: "done" } as const;
+      if (done !== null) {
+        return held("handoff-failed", `Check tracker operation ${key} before retrying the handoff`);
       }
+      // Older markers omit the repository and collapse distinct thread ids into one name. A match
+      // can neither confirm this handoff nor safely authorize another dispatch.
+      const legacy = yield* readReceipt(path.join(handoffsDir, safeName(input.threadId)));
+      if (
+        legacy !== null &&
+        (!/^[a-f0-9]{64}$/.test(legacy) ||
+          legacy === (yield* digest([sha, input.activityAtMs, command].join("\n"))))
+      ) {
+        return held("handoff-failed", `Check the previous tracker handoff for operation ${key}`);
+      }
+      if (!(yield* input.stillIdle)) {
+        return held("wake-raced", `${ref} kept; the chat changed before its handoff`);
+      }
+      yield* fileSystem.makeDirectory(handoffsDir, { recursive: true });
+      // The exclusive, empty receipt claims the operation before any external effect. A crash,
+      // timeout or write failure leaves it held until the tracker outcome is reconciled.
+      const handle = yield* fileSystem.open(receipt, { flag: "wx", mode: 0o600 });
+      yield* handle.sync;
+      if (!onWindows) {
+        const directory = yield* fileSystem.open(handoffsDir);
+        yield* directory.sync;
+      }
+      yield* runHandoff(input, command, {
+        T3_PARK_IDEMPOTENCY_KEY: key,
+        T3_PARK_THREAD_ID: input.threadId,
+        T3_PARK_TITLE: input.title,
+        T3_PARK_BRANCH: input.branch ?? "",
+        T3_PARK_SHA: sha,
+        T3_PARK_REF: ref,
+        T3_PARK_WORKTREE: input.worktreePath,
+      });
+      yield* handle.writeAll(new TextEncoder().encode(key));
+      yield* handle.sync;
       return { status: "parked", sha, ref, handoff: "done" } as const;
-    }).pipe(Effect.catch((error) => Effect.succeed(held("handoff-failed", failureDetail(error)))));
+    }).pipe(
+      Effect.scoped,
+      Effect.catch((error) => Effect.succeed(held("handoff-failed", failureDetail(error)))),
+    );
   });
 
   const parkBranchTip = Effect.fn("ParkedWork.parkBranchTip")(function* (

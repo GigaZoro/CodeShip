@@ -15,6 +15,7 @@ import {
   getWorkspaceInDatabase,
   gitObjectIdPattern,
   isWorktreeReservedInDatabase,
+  SAVED_WORK_PREFIX,
   WorktreeOwnershipStore,
 } from "./WorktreeOwnershipStore.ts";
 
@@ -224,7 +225,13 @@ export const makeOwnershipReads = Effect.gen(function* () {
             : dbPath !== undefined
               ? yield* getWorkspaceInDatabase(dbPath, worktreePath)
               : null;
-        if (row === null || row.state === "quarantined" || row.state === "releasing") return false;
+        if (
+          row === null ||
+          (row.releaseStage && row.durableRef?.startsWith(SAVED_WORK_PREFIX)) ||
+          row.state === "quarantined" ||
+          row.state === "releasing"
+        )
+          return false;
         const variant =
           ownershipStore !== undefined
             ? yield* ownershipStore.findCaseVariantWorkspace(worktreePath)

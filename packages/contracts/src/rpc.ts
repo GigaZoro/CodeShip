@@ -508,6 +508,10 @@ import {
   ManualStepStartChatResult,
 } from "./manualSteps.ts";
 import {
+  WorktreeQueueQuery,
+  WorktreeQueueAction,
+  WorktreeQueuePage,
+  WorktreeQueueError,
   StorageCleanupReport,
   DatabaseReclaimError,
   DatabaseStorageStatus,
@@ -977,6 +981,16 @@ const WsServerDrainForUpdateRpc = Rpc.make(WS_METHODS.serverDrainForUpdate, {
   error: Schema.Union([OrchestrationV2RestartHoldError, EnvironmentAuthorizationError]),
 });
 
+const WsServerWorktreeQueueRpc = Rpc.make(WS_METHODS.serverWorktreeQueue, {
+  payload: WorktreeQueueQuery,
+  success: WorktreeQueuePage,
+  error: Schema.Union([WorktreeQueueError, EnvironmentAuthorizationError]),
+});
+const WsServerWorktreeQueueActionRpc = Rpc.make(WS_METHODS.serverWorktreeQueueAction, {
+  payload: WorktreeQueueAction,
+  success: Schema.Void,
+  error: Schema.Union([WorktreeQueueError, EnvironmentAuthorizationError]),
+});
 const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
   payload: Schema.Struct({}),
   success: StorageCleanupReport,
@@ -2832,6 +2846,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerCommitDesktopUpdateRpc,
   WsServerUpsertKeybindingRpc,
   WsServerRemoveKeybindingRpc,
+  WsServerWorktreeQueueRpc,
+  WsServerWorktreeQueueActionRpc,
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,
   WsServerGetDatabaseStorageRpc,

@@ -35,6 +35,8 @@ import {
   type ServerSettingsPatch,
 } from "@t3tools/contracts/settings";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import * as WorktreeOwnershipStore from "../workspace/WorktreeOwnershipStore.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -876,6 +878,7 @@ const launchedAppThread = (id: string, launcherId: ThreadId) =>
 
 /** The project repository a chat's branch is checked in once its worktree folder is gone. */
 interface FakeRepository {
+  readonly parkedTip?: string;
   readonly localBranches?: Readonly<Record<string, string>>;
   readonly remoteBranches?: Readonly<Record<string, string>>;
   /** Commits the remote default branch holds. */
@@ -898,6 +901,13 @@ interface HarnessOptions {
   readonly branchPullRequest?: GitManager.GitManager["Service"]["branchPullRequest"];
   readonly pullRequestSummary?: PullRequestService.PullRequestService["Service"]["summary"];
   readonly existingWorktreePaths?: ReadonlyArray<string>;
+  readonly missingGitFiles?: ReadonlyArray<string>;
+  readonly scratch?: boolean;
+  readonly workspace?: {
+    readonly owner: string;
+    readonly tip: string;
+    readonly saved?: boolean | "resumed";
+  };
   readonly unmergedWork?: VcsUnmergedWorkResult;
   readonly beforeUnmergedWork?: () => Effect.Effect<void>;
   readonly hasPrimaryRemote?: boolean;
@@ -982,6 +992,10 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
             detail: "cannot lock ref",
           });
         }
+        const prefix = args.find((arg) => arg.startsWith("refs/t3/parked/"));
+        if (prefix && repo.parkedTip) {
+          return gitResult(0, `${repo.parkedTip} ${prefix}${repo.parkedTip}\n`);
+        }
         const unmerged = repo.unmergedByFolder?.[cwd];
         if (unmerged === undefined) return gitResult(0);
         return gitResult(
@@ -1002,6 +1016,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
         return gitResult(repo.landedCommits?.includes(args[2]!) === true ? 0 : 1);
       }
       const ref = args[3]!.replace("^{commit}", "");
+      if (ref === "refs/remotes/origin/main") return gitResult(0, "b".repeat(40));
       const sha = ref.startsWith("refs/remotes/origin/")
         ? repo.remoteBranches?.[ref.slice("refs/remotes/origin/".length)]
         : repo.localBranches?.[ref.replace(/^refs\/heads\//, "")];
@@ -1021,10 +1036,11 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       }
       return gitResult(
         0,
-        Object.entries(repo.remoteBranches ?? {})
-          .filter(([branch]) => args.at(-1) === `refs/heads/${branch}`)
-          .map(([branch, sha]) => `${sha}\trefs/heads/${branch}\n`)
-          .join(""),
+        (args.includes("HEAD") ? `ref: refs/heads/main\tHEAD\n${"b".repeat(40)}\tHEAD\n` : "") +
+          Object.entries(repo.remoteBranches ?? {})
+            .filter(([branch]) => args.at(-1) === `refs/heads/${branch}`)
+            .map(([branch, sha]) => `${sha}\trefs/heads/${branch}\n`)
+            .join(""),
       );
     });
   const scriptRuns =
@@ -1098,8 +1114,61 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
   });
 
   const layerDependencies = Layer.mergeAll(
+    Layer.mock(WorktreeOwnershipStore.WorktreeOwnershipStore)({
+      schemaVersion: WorktreeOwnershipStore.CODESHIP_WORKTREE_OWNERS_V1,
+      bootEpoch: "test",
+      getWorkspace: (worktreePath) =>
+        Effect.succeed(
+          options.workspace === undefined
+            ? null
+            : {
+                id: "workspace",
+                canonicalPath: worktreePath,
+                foldedPath: worktreePath,
+                adminName: null,
+                workspaceKind: "worktree",
+                projectId: PROJECT_ID,
+                branch: null,
+                headState: "detached",
+                lastKnownHeadSha: options.workspace.tip,
+                state: options.workspace.saved === true ? "released" : "active",
+                releaseStage: options.workspace.saved === true ? "released" : null,
+                releaseEpoch: null,
+                durableRef: options.workspace.saved
+                  ? `refs/archive/t3-saved/owner/${options.workspace.tip}`
+                  : null,
+                requestJson: null,
+                holdReason: null,
+                queuedAt: null,
+                createdAt: NOW,
+                updatedAt: NOW,
+              },
+        ),
+      listOwners: () =>
+        Effect.succeed(
+          options.workspace === undefined
+            ? []
+            : [
+                {
+                  workspaceId: "workspace",
+                  threadId: options.workspace.owner,
+                  projectId: PROJECT_ID,
+                  runId: null,
+                  createdAt: NOW,
+                },
+              ],
+        ),
+    }),
+    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+      namedProjectsRoot: "/projects",
+      isScratchProject: () => Effect.succeed(options.scratch === true),
+    }),
     Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-      resolve: () => Effect.succeed(null),
+      resolve: (cwd) =>
+        Effect.succeed(
+          options.snapshot.projects.find((project) => project.workspaceRoot === cwd)
+            ?.repositoryIdentity ?? null,
+        ),
     }),
     Layer.mock(ProjectStore.ProjectStoreV2)({
       listShells: () => Ref.get(snapshots).pipe(Effect.map((snapshot) => snapshot.projects)),
@@ -1334,6 +1403,9 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
             )
           : Effect.succeed(
               (options.existingWorktreePaths?.includes(path) ?? false) ||
+                (path.endsWith("/.git") &&
+                  options.existingWorktreePaths?.includes(path.slice(0, -5)) === true &&
+                  !options.missingGitFiles?.includes(path.slice(0, -5))) ||
                 (path === "/workspace/project/.git" && options.repository?.notARepository !== true),
             ),
     }),
@@ -1966,7 +2038,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
   };
 
   describe("a chat whose worktree folder is gone", () => {
-    const TIP = "branch-tip";
+    const TIP = "a".repeat(40);
     const gone = { branch: "feature", worktreePath: "/worktrees/gone" } as const;
     // The merge rule needs a merged pull request; its head is the tip only when it squashed it.
     const cases = [
@@ -1998,7 +2070,13 @@ describe("ThreadSettlementServiceV2 worker", () => {
         name: "deleted locally and on origin",
         repository: {},
         mergedHead: TIP,
-        outcome: "finished",
+        outcome: "held",
+      },
+      {
+        name: "only a retained tip remains",
+        repository: { parkedTip: TIP },
+        mergedHead: "earlier-head",
+        outcome: "parked",
       },
       {
         name: "failed local git call",
@@ -2038,7 +2116,25 @@ describe("ThreadSettlementServiceV2 worker", () => {
             });
             const parked: Array<ParkedWork.ParkBranchTipInput> = [];
             const fixture = yield* makeHarness({
-              snapshot: makeSnapshot([thread]),
+              snapshot: makeSnapshot(
+                [thread],
+                [
+                  {
+                    ...makeProject(),
+                    repositoryIdentity: {
+                      canonicalKey: "example.test/owner/repository",
+                      locator: {
+                        source: "git-remote",
+                        remoteName: "origin",
+                        remoteUrl: "https://example.test/owner/repository.git",
+                      },
+                      provider: SourceControlProviderKind.make("github"),
+                      owner: "owner",
+                      name: "repository",
+                    },
+                  },
+                ],
+              ),
               settings: setup.settings,
               repository: testCase.repository,
               branchPullRequest: () =>
@@ -2076,6 +2172,88 @@ describe("ThreadSettlementServiceV2 worker", () => {
               );
             }).pipe(Effect.provide(fixture.layer));
           }
+        }),
+    );
+
+    it.effect("holds a missing checkout with no recorded branch", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("gone-detached", { ...gone, branch: null });
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect(yield* Ref.get(fixture.commands)).toEqual([]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
+    it.effect("holds a workspace that lost its gitfile even when Git reports no changes", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("missing-gitfile", gone);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+          existingWorktreePaths: [gone.worktreePath],
+          missingGitFiles: [gone.worktreePath],
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect(yield* Ref.get(fixture.commands)).toEqual([]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
+    it.effect.each([true, false])("ordinary scratch folders still settle (exists %s)", (exists) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("scratch", { ...gone, branch: null });
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+          existingWorktreePaths: exists ? [gone.worktreePath] : [],
+          missingGitFiles: [gone.worktreePath],
+          scratch: true,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
+            thread.id,
+          ]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
+    it.effect.each([
+      { owner: "detached", saved: true, settles: false },
+      { owner: "detached", saved: "resumed" as const, settles: true },
+      { owner: "other", saved: false, settles: false },
+      { owner: "detached", saved: false, settles: true },
+    ])(
+      "uses the recorded head only for its owner and keeps a saved continuation ($owner, saved $saved)",
+      ({ owner, saved, settles }) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const thread = makeThread("detached", { ...gone, branch: null });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+            workspace: { owner, tip: TIP, saved },
+            repository: { landedCommits: [TIP] },
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual(
+              settles ? [thread.id] : [],
+            );
+          }).pipe(Effect.provide(fixture.layer));
         }),
     );
 
@@ -2322,6 +2500,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
             sidebarAutoSettleKeepPullRequests: true,
           },
           existingWorktreePaths: [gone.worktreePath],
+          missingGitFiles: [gone.worktreePath],
           unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
         });
         yield* Effect.gen(function* () {
@@ -2622,6 +2801,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
       yield* TestClock.setTime(Date.parse(NOW));
       const outcome = yield* sweepOnce(idleThread("park-layout"), {
         existingWorktreePaths: [parkWorktree],
+        missingGitFiles: [parkWorktree],
       });
       expect(outcome).toEqual({
         parks: 0,
@@ -3511,6 +3691,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
           "/worktrees/linked/.git",
           "/worktrees/emptied",
         ],
+        missingGitFiles: ["/worktrees/emptied"],
       });
 
       yield* Effect.gen(function* () {

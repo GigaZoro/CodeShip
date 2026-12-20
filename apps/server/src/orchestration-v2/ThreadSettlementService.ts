@@ -48,6 +48,8 @@ import {
   type CommittedBranchCheck,
 } from "./committedBranches.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as WorktreeOwnershipStore from "../workspace/WorktreeOwnershipStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -562,6 +564,8 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const parkedWork = Option.getOrUndefined(yield* Effect.serviceOption(ParkedWork.ParkedWork));
+  const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+  const ownership = yield* WorktreeOwnershipStore.WorktreeOwnershipStore;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const git = yield* GitManager.GitManager;
   const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
@@ -697,6 +701,14 @@ export const make = Effect.gen(function* () {
       threadsHeldUntilMs.delete(thread.id);
       return true;
     };
+    // An ordinary scratch folder needs no Git metadata. A damaged checkout can still hold files
+    // even though Git reports no changes, or resolves a different repository above it.
+    if (!(yield* fileSystem.exists(path.join(cwd, ".git")))) {
+      if (thread.branch === null && (yield* managedFolders.isScratchProject(thread.projectId))) {
+        return release();
+      }
+      return hold(UNMERGED_WORK_RECHECK_MS);
+    }
     const work = yield* gitWorkflow.unmergedWork({ cwd });
     if (work.changedFileCount === 0 && work.unmergedCommitCount === 0) {
       return release();
@@ -796,7 +808,6 @@ export const make = Effect.gen(function* () {
    */
   const checkMissingWorktree = Effect.fnUntraced(function* (
     thread: ProjectionStore.ProjectionSettlementCandidate,
-    branch: string,
     nowMs: number,
   ) {
     const snapshotMs = DateTime.toEpochMillis(thread.updatedAt);
@@ -813,17 +824,72 @@ export const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => false)))
         ? project.workspaceRoot
         : null;
-    const checked =
-      repositoryPath === null
-        ? ({
+    const checked = yield* Effect.gen(function* () {
+      const uncertain = (detail: string) => ({ status: "unknown", tip: null, detail }) as const;
+      if (repositoryPath === null || thread.worktreePath === null) {
+        return uncertain("the project folder is not a repository");
+      }
+      const workspace = yield* ownership.getWorkspace(thread.worktreePath);
+      if (
+        workspace?.releaseStage &&
+        workspace.durableRef?.startsWith(WorktreeOwnershipStore.SAVED_WORK_PREFIX)
+      ) {
+        return uncertain("the checkout is saved for later");
+      }
+      if (
+        workspace !== null &&
+        ((workspace.projectId !== null && workspace.projectId !== thread.projectId) ||
+          (workspace.branch !== null && workspace.branch !== thread.branch) ||
+          workspace.state === "quarantined" ||
+          workspace.state === "releasing")
+      )
+        return uncertain("the workspace identity or state is ambiguous");
+      const recordedTip = workspace?.lastKnownHeadSha ?? null;
+      if (recordedTip !== null) {
+        const owners = yield* ownership.listOwners(thread.worktreePath);
+        if (
+          !owners.some(
+            (owner) =>
+              owner.threadId === thread.id &&
+              owner.workspaceId === workspace?.id &&
+              (owner.projectId === null || owner.projectId === thread.projectId),
+          )
+        ) {
+          return uncertain("the recorded head has no matching owner");
+        }
+      }
+      const expected = project?.repositoryIdentity;
+      if (expected != null) {
+        const actual = yield* identities.resolve(repositoryPath, { refresh: true });
+        if (
+          actual === null ||
+          sourceControlDefinitions.canonicalRepositoryKey(actual.canonicalKey) !==
+            sourceControlDefinitions.canonicalRepositoryKey(expected.canonicalKey)
+        ) {
+          return uncertain("the project repository changed");
+        }
+      }
+      return yield* checkMissingWorktreeBranch(
+        {
+          repositoryPath,
+          threadId: thread.id,
+          branch: thread.branch,
+          recordedTip,
+          repositoryKey: expected?.canonicalKey ?? null,
+          ...(expected == null ? {} : { remoteName: expected.locator.remoteName }),
+        },
+        { driver: gitDriver, branchPullRequest: git.branchPullRequest },
+      );
+    }).pipe(
+      Effect.orElseSucceed(
+        () =>
+          ({
             status: "unknown",
             tip: null,
-            detail: "the project folder is not a repository",
-          } as const)
-        : yield* checkMissingWorktreeBranch(
-            { repositoryPath, branch },
-            { driver: gitDriver, branchPullRequest: git.branchPullRequest },
-          );
+            detail: "reading the workspace or repository identity failed",
+          }) as const,
+      ),
+    );
     if (checked.status === "landed") {
       missingWorktreeUnknownChecks.delete(thread.id);
       return "release" as const;
@@ -880,9 +946,11 @@ export const make = Effect.gen(function* () {
 
   const releasesRemovedWorktree = Effect.fnUntraced(function* (
     thread: ProjectionStore.ProjectionSettlementCandidate,
-    branch: string,
     nowMs: number,
   ) {
+    if (thread.branch === null && (yield* managedFolders.isScratchProject(thread.projectId))) {
+      return "release" as const;
+    }
     if (
       holdsThread(thread.id, nowMs) ||
       missingWorktreeChecksStopped(thread) ||
@@ -891,7 +959,7 @@ export const make = Effect.gen(function* () {
       return "hold" as const;
     }
     missingWorktreeChecksRunning.add(thread.id);
-    return yield* checkMissingWorktree(thread, branch, nowMs).pipe(
+    return yield* checkMissingWorktree(thread, nowMs).pipe(
       Effect.ensuring(Effect.sync(() => missingWorktreeChecksRunning.delete(thread.id))),
     );
   });
@@ -910,10 +978,7 @@ export const make = Effect.gen(function* () {
     const cwd = thread.worktreePath;
     if (cwd === null) return "release" as const;
     if (!(yield* fileSystem.exists(cwd))) {
-      // Work in other repositories than the project's is not tracked by a recorded branch yet.
-      return thread.branch === null
-        ? ("release" as const)
-        : yield* releasesRemovedWorktree(thread, thread.branch, nowMs);
+      return yield* releasesRemovedWorktree(thread, nowMs);
     }
     missingWorktreeUnknownChecks.delete(thread.id);
     missingWorktreeChecksExhausted.delete(thread.id);
@@ -1392,8 +1457,8 @@ export const make = Effect.gen(function* () {
           return null;
         }
         // Chats of a removed folder each answer for their own recorded branch, so none defers.
-        if (thread.branch !== null && !(yield* fileSystem.exists(thread.worktreePath))) {
-          yield* settleOrHold(yield* releasesRemovedWorktree(thread, thread.branch, decisionNowMs));
+        if (!(yield* fileSystem.exists(thread.worktreePath))) {
+          yield* settleOrHold(yield* releasesRemovedWorktree(thread, decisionNowMs));
           return null;
         }
         const worktreePath = thread.worktreePath;

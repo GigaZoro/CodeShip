@@ -1368,6 +1368,326 @@ it.live.skipIf(isWindowsHost)(
     ),
 );
 
+const sealTestInstall = Effect.fn("test.sealInstall")(function* (
+  fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+) {
+  const fs = fixture.fs;
+  const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
+  yield* fs.makeDirectory(NodePath.join(fixture.worktree, ".t3"));
+  yield* fs.writeFileString(NodePath.join(fixture.worktree, ".t3", "setup-done"), marker);
+  yield* fs.makeDirectory(NodePath.join(fixture.worktree, "node_modules"));
+  yield* fs.writeFileString(
+    NodePath.join(fixture.worktree, "node_modules", "installed.js"),
+    "module",
+  );
+  const admin = (yield* fixture.command(fixture.worktree, [
+    "rev-parse",
+    "--absolute-git-dir",
+  ])).stdout.trim();
+  const head = (yield* fixture.command(fixture.worktree, ["rev-parse", "HEAD"])).stdout.trim();
+  yield* Effect.promise(async (signal) =>
+    writeSetupProof(admin, NodePath.join(admin, "pending-setup"), {
+      root: await NodeFSP.realpath(fixture.repo),
+      checkout: setupFileStamp(
+        await NodeFSP.lstat(NodePath.join(fixture.worktree, ".git"), { bigint: true }),
+      ),
+      head,
+      marker,
+      ...(await sealSetupTrees(fixture.worktree, ["node_modules"], signal)),
+      markerMetadataV1: await sealSetupMarkers(fixture.worktree, "setup-done", signal),
+      links: [],
+    }),
+  );
+  return admin;
+});
+
+const savedWorkFixture = Effect.fn("test.savedWorkFixture")(function* (
+  layout: "plain" | "gitlink" | "install" = "plain",
+) {
+  const fixture = yield* cleanupFixture(undefined, true);
+  fixture.disable();
+  const { worktree, command, fs, service } = fixture;
+  const owner = shell({
+    branch: "feature",
+    worktreePath: worktree,
+    status: "completed",
+    latestRunId: RunId.make("saved-run"),
+    latestRunCompletedAt: at(0),
+    settledOverride: "settled",
+    settledReason: "parked",
+    settledAt: at(0),
+  });
+  fixture.setThreads([owner]);
+  if (layout !== "gitlink") {
+    yield* command(worktree, ["rm", "--cached", "vendor/empty"]);
+    yield* fs.remove(NodePath.join(worktree, "vendor"), { recursive: true, force: true });
+  }
+  if (layout === "install") {
+    yield* fs.writeFileString(NodePath.join(worktree, ".gitignore"), ".env\n.t3/\nnode_modules/\n");
+    yield* command(worktree, ["add", ".gitignore"]);
+  }
+  yield* fs.writeFileString(NodePath.join(worktree, "tracked.txt"), "unfinished\n");
+  yield* command(worktree, ["add", "tracked.txt"]);
+  yield* command(worktree, ["commit", "-m", "work in progress"]);
+  const head = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+  if (layout === "install") yield* sealTestInstall(fixture);
+  const list = service.worktreeQueue({}).pipe(Effect.map((page) => page.entries[0]!));
+  const initial = yield* list;
+  expect(initial).toMatchObject({ state: "parked", action: "unload", branch: "feature", head });
+  const unload = service.worktreeQueueAction({
+    threadId: owner.id,
+    generation: initial.generation,
+    action: "unload",
+  });
+  return { ...fixture, owner, head, list, unload };
+});
+
+it.live(
+  "saves a parked branch locally and resumes its exact commit without changing the project",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, worktree, fs, command, repo, head, owner, list, unload } =
+          yield* savedWorkFixture();
+        yield* unload;
+        expect(yield* list).toMatchObject({ state: "queued", action: "cancel", head });
+        const entry = (yield* service.runNow).entries[0];
+        expect(entry?.outcome, entry?.reason).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+        const saved = yield* list;
+        expect(saved).toMatchObject({ state: "saved", head, action: "resume" });
+        expect((yield* command(repo, ["rev-parse", "feature"])).stdout.trim()).toBe(head);
+        const resume = service.worktreeQueueAction({
+          threadId: owner.id,
+          generation: saved.generation,
+          action: "resume",
+        });
+        const main = (yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* command(repo, ["update-ref", "refs/heads/feature", main, head]);
+        expect((yield* Effect.result(resume))._tag).toBe("Failure");
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect((yield* command(repo, ["rev-parse", "feature"])).stdout.trim()).toBe(main);
+        yield* command(repo, ["update-ref", "refs/heads/feature", head, main]);
+        const results = yield* Effect.all([Effect.result(resume), Effect.result(resume)], {
+          concurrency: 2,
+        });
+        expect(results.filter((result) => result._tag === "Success")).toHaveLength(1);
+        expect((yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim()).toBe(head);
+        expect(yield* fs.readFileString(NodePath.join(worktree, "tracked.txt"))).toBe(
+          "unfinished\n",
+        );
+        expect((yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim()).toBe(main);
+      }),
+    ),
+);
+
+it.live("unloads and restores empty gitlinks but preserves files hidden inside them", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { worktree, fs, service, owner, list, unload } = yield* savedWorkFixture("gitlink");
+      const dir = NodePath.join(worktree, "vendor", "empty");
+      const local = NodePath.join(dir, "notes");
+      yield* fs.writeFileString(local, "keep");
+      expect((yield* Effect.result(unload))._tag).toBe("Failure");
+      expect(yield* fs.readFileString(local)).toBe("keep");
+      yield* fs.remove(local);
+      yield* unload;
+      const entry = (yield* service.runNow).entries[0];
+      expect(entry?.outcome, entry?.reason).toBe("removed");
+      yield* service.worktreeQueueAction({
+        threadId: owner.id,
+        generation: (yield* list).generation,
+        action: "resume",
+      });
+      expect(yield* fs.readDirectory(dir)).toEqual([]);
+    }),
+  ),
+);
+
+it.live("unloads a verified install with a local cache backup and holds other ignored files", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { worktree, fs, service, list, unload, ownershipStore } =
+        yield* savedWorkFixture("install");
+      const cache = "node_modules/.vitest-cache";
+      yield* fs.makeDirectory(NodePath.join(worktree, cache));
+      yield* fs.writeFileString(NodePath.join(worktree, cache, "build"), "local cache");
+      const local = NodePath.join(worktree, ".env");
+      yield* fs.writeFileString(local, "private");
+      expect((yield* Effect.result(unload))._tag).toBe("Failure");
+      expect(yield* fs.readFileString(local)).toBe("private");
+      yield* fs.remove(local);
+      yield* unload;
+      expect(yield* list).toMatchObject({ state: "queued", hasBackup: true });
+      const row = yield* ownershipStore.getWorkspace(worktree);
+      const saved = yield* decodeReleaseRequest(row!.requestJson!);
+      expect(saved.savedSetupCaches?.roots).toEqual([cache]);
+      const entry = (yield* service.runNow).entries[0];
+      expect(entry?.outcome, entry?.reason).toBe("removed");
+      expect(yield* fs.readFileString(NodePath.join(saved.savedFiles!, cache, "build"))).toBe(
+        "local cache",
+      );
+    }),
+  ),
+);
+
+it.live.each([".env", "other.txt", "tracked.txt"] as const)(
+  "refuses local data in %s when saving work",
+  (name) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { worktree, fs, list, unload } = yield* savedWorkFixture();
+        const target = NodePath.join(worktree, name);
+        yield* fs.writeFileString(target, "private\n");
+        expect((yield* Effect.result(unload))._tag).toBe("Failure");
+        expect((yield* list).state).toBe("parked");
+        expect(yield* fs.readFileString(target)).toBe("private\n");
+      }),
+    ),
+);
+
+it.live.each(["pin", "private file"] as const)(
+  "keeps the checkout when the %s changes during the unload claim",
+  (change) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const store = yield* WorktreeOwnershipStore;
+        const fs = yield* FileSystem.FileSystem;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        let changed = false;
+        const fixture = yield* savedWorkFixture().pipe(
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...store,
+            claimRelease: (claim) =>
+              store.claimRelease(claim).pipe(
+                Effect.tap((result) =>
+                  Effect.gen(function* () {
+                    if (!result.claimed || claim.stage !== "releasing") return;
+                    if (change === "private file") {
+                      yield* fs.writeFileString(
+                        NodePath.join(claim.worktreePath, ".env"),
+                        "private",
+                      );
+                    } else {
+                      yield* git.execute({
+                        operation: "test.removeSavedPin",
+                        cwd: claim.worktreePath,
+                        args: ["update-ref", "-d", result.workspace.durableRef!],
+                      });
+                    }
+                    changed = true;
+                  }).pipe(Effect.orDie),
+                ),
+              ),
+          }),
+        );
+        yield* fixture.unload;
+        const entry = (yield* fixture.service.runNow).entries[0];
+        expect(changed, entry?.reason).toBe(true);
+        expect(entry?.outcome).toBe("kept");
+        expect(yield* fs.exists(fixture.worktree)).toBe(true);
+        if (change === "private file")
+          expect(yield* fs.readFileString(NodePath.join(fixture.worktree, ".env"))).toBe("private");
+      }),
+    ),
+);
+
+it.live("rejects a new filter before resuming a saved commit", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { service, worktree, fs, owner, repo, list, unload } = yield* savedWorkFixture();
+      yield* unload;
+      expect((yield* service.runNow).entries[0]?.outcome).toBe("removed");
+      const saved = yield* list;
+      yield* fs.writeFileString(
+        NodePath.join(repo, ".git", "info", "attributes"),
+        "tracked.txt filter=custom\n",
+      );
+      const resume = service.worktreeQueueAction({
+        threadId: owner.id,
+        generation: saved.generation,
+        action: "resume",
+      });
+      expect((yield* Effect.result(resume))._tag).toBe("Failure");
+      expect(yield* fs.exists(worktree)).toBe(false);
+      expect((yield* list).state).toBe("saved");
+    }),
+  ),
+);
+
+it.live(
+  "cancelling a saved work request preserves the checkout and rejects a stale generation",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, worktree, fs, owner, list, unload, command } = yield* savedWorkFixture();
+        yield* unload;
+        const queued = yield* list;
+        yield* service.worktreeQueueAction({
+          threadId: owner.id,
+          generation: queued.generation,
+          action: "cancel",
+        });
+        yield* command(worktree, ["commit", "--allow-empty", "-m", "later"]);
+        expect((yield* Effect.result(unload))._tag).toBe("Failure");
+        yield* service.runNow;
+        expect(yield* fs.exists(worktree)).toBe(true);
+        expect((yield* list).state).toBe("parked");
+      }),
+    ),
+);
+
+it.live("keeps a replacement checkout when the release claim had no tracked modes", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const store = yield* WorktreeOwnershipStore;
+      const fs = yield* FileSystem.FileSystem;
+      let replaced = false;
+      const fixture = yield* cleanupFixture(undefined, true).pipe(
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...store,
+          claimRelease: (claim) =>
+            store.claimRelease(claim).pipe(
+              Effect.tap((result) =>
+                Effect.gen(function* () {
+                  if (!result.claimed || claim.stage !== "releasing") return;
+                  const pointer = NodePath.join(claim.worktreePath, ".git");
+                  yield* fs.copyFile(pointer, pointer + ".replacement");
+                  yield* fs.rename(pointer + ".replacement", pointer);
+                  replaced = true;
+                }).pipe(Effect.orDie),
+              ),
+            ),
+        }),
+      );
+      fixture.disable();
+      const runId = RunId.make("finished");
+      const owner = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(0),
+      });
+      fixture.setThreads([owner]);
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      const receipt = (yield* store.getWorkspace(fixture.worktree))!.requestJson!;
+      expect((yield* decodeReleaseRequest(receipt)).trackedModesV1).toBeUndefined();
+      const entry = (yield* fixture.service.runNow).entries[0];
+      expect(replaced, entry?.reason).toBe(true);
+      expect(entry?.outcome).toBe("kept");
+      expect(yield* fs.exists(fixture.worktree)).toBe(true);
+      expect((yield* store.getWorkspace(fixture.worktree))?.requestJson).toBe(receipt);
+    }),
+  ),
+);
+
 it.live.skipIf(isWindowsHost)("releases stricter tracked modes only as queued", () =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -5992,21 +6312,29 @@ it.live("removes a task folder's clean worktrees and keeps the one with uncommit
             ),
           );
           expect(yield* fs.exists(NodePath.join(root, "dist", "api"))).toBe(false);
-          // The checkout is gone, so the folder goes and only the record keeps the metadata in view.
+          // The child registration is incomplete. Its path alone cannot authorize removal.
           expect(
             (yield* service.runNow).entries.filter((entry) => entry.path?.startsWith(root)),
           ).toEqual(
             [
-              { path: NodePath.join(root, "dist", "api"), outcome: "failed" },
-              { path: root, outcome: "removed" },
+              { path: NodePath.join(root, "dist", "api"), outcome: "kept" },
+              { path: root, outcome: "kept" },
             ].map((entry) => expect.objectContaining(entry)),
           );
-          expect(yield* fs.exists(root)).toBe(false);
+          expect(yield* fs.exists(root)).toBe(true);
         }),
       );
       expect((yield* service.runNow).entries).toEqual([
-        expect.objectContaining({ path: NodePath.join(root, "dist", "api"), outcome: "removed" }),
+        expect.objectContaining({ path: NodePath.join(root, "dist", "api"), outcome: "kept" }),
+        expect.objectContaining({ path: root, outcome: "kept" }),
       ]);
+      expect(yield* fs.readFileString(NodePath.join(stuck, "f"))).toBe("x\n");
+      // Simulate the owner resolving the leftover outside cleanup.
+      yield* fs.remove(adminDir, { recursive: true });
+      expect((yield* service.runNow).entries).toEqual([
+        expect.objectContaining({ path: root, outcome: "removed" }),
+      ]);
+      expect(yield* fs.exists(root)).toBe(false);
       expect(yield* fs.exists(adminDir)).toBe(false);
       expect(yield* fs.readFileString(NodePath.join(api.path, "tracked.txt"))).toBe("original\n");
     }),
@@ -9251,10 +9579,12 @@ describe("storage cleanup reports and local file policies", () => {
             expect(yield* fixture.fs.exists(stuck)).toBe(true);
           }),
         );
+        // The missing backlink no longer identifies the failed removal's registration.
         expect((yield* fixture.service.runNow).entries).toEqual([
-          expect.objectContaining({ path: fixture.worktree, outcome: "removed" }),
+          expect.objectContaining({ path: fixture.worktree, outcome: "kept" }),
         ]);
-        expect(yield* fixture.fs.exists(adminDir)).toBe(false);
+        expect(yield* fixture.fs.readFileString(NodePath.join(stuck, "f"))).toBe("x\n");
+        yield* fixture.fs.remove(adminDir, { recursive: true });
         expect((yield* fixture.service.runNow).entries).toEqual([]);
         // An unreadable record may still name leftovers, so it is reported and kept as it is.
         const record = NodePath.join(fixture.config.stateDir, "storage-cleanup-leftovers.json");
@@ -10956,35 +11286,7 @@ it.live.each([
         yield* fixture.command(fixture.repo, ["add", ".gitignore"]);
         yield* fixture.command(fixture.repo, ["commit", "-m", "ignore setup and private"]);
         yield* fixture.command(fixture.worktree, ["merge", "--ff-only", "main"]);
-        const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
-        yield* fs.makeDirectory(NodePath.join(fixture.worktree, ".t3"));
-        yield* fs.writeFileString(NodePath.join(fixture.worktree, ".t3", "setup-done"), marker);
-        yield* fs.makeDirectory(NodePath.join(fixture.worktree, "node_modules"));
-        yield* fs.writeFileString(
-          NodePath.join(fixture.worktree, "node_modules", "installed.js"),
-          "module",
-        );
-        const admin = (yield* fixture.command(fixture.worktree, [
-          "rev-parse",
-          "--absolute-git-dir",
-        ])).stdout.trim();
-        const head = (yield* fixture.command(fixture.worktree, [
-          "rev-parse",
-          "HEAD",
-        ])).stdout.trim();
-        yield* Effect.promise(async (signal) =>
-          writeSetupProof(admin, NodePath.join(admin, "pending-setup"), {
-            root: await NodeFSP.realpath(fixture.repo),
-            checkout: setupFileStamp(
-              await NodeFSP.lstat(NodePath.join(fixture.worktree, ".git"), { bigint: true }),
-            ),
-            head,
-            marker,
-            ...(await sealSetupTrees(fixture.worktree, ["node_modules"], signal)),
-            markerMetadataV1: await sealSetupMarkers(fixture.worktree, "setup-done", signal),
-            links: [],
-          }),
-        );
+        const admin = yield* sealTestInstall(fixture);
         yield* fs.writeFileString(
           NodePath.join(fixture.worktree, "private.txt"),
           "irreplaceable user data",
@@ -11193,35 +11495,7 @@ it.live.each(["terminal", "command", "process start"] as const)(
         yield* fixture.command(fixture.repo, ["add", ".gitignore"]);
         yield* fixture.command(fixture.repo, ["commit", "-m", "ignore setup"]);
         yield* fixture.command(fixture.worktree, ["merge", "--ff-only", "main"]);
-        const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
-        yield* fs.makeDirectory(NodePath.join(fixture.worktree, ".t3"));
-        yield* fs.writeFileString(NodePath.join(fixture.worktree, ".t3", "setup-done"), marker);
-        yield* fs.makeDirectory(NodePath.join(fixture.worktree, "node_modules"));
-        yield* fs.writeFileString(
-          NodePath.join(fixture.worktree, "node_modules", "installed.js"),
-          "module",
-        );
-        const admin = (yield* fixture.command(fixture.worktree, [
-          "rev-parse",
-          "--absolute-git-dir",
-        ])).stdout.trim();
-        const head = (yield* fixture.command(fixture.worktree, [
-          "rev-parse",
-          "HEAD",
-        ])).stdout.trim();
-        yield* Effect.promise(async (signal) =>
-          writeSetupProof(admin, NodePath.join(admin, "pending-setup"), {
-            root: await NodeFSP.realpath(fixture.repo),
-            checkout: setupFileStamp(
-              await NodeFSP.lstat(NodePath.join(fixture.worktree, ".git"), { bigint: true }),
-            ),
-            head,
-            marker,
-            ...(await sealSetupTrees(fixture.worktree, ["node_modules"], signal)),
-            markerMetadataV1: await sealSetupMarkers(fixture.worktree, "setup-done", signal),
-            links: [],
-          }),
-        );
+        yield* sealTestInstall(fixture);
         yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,

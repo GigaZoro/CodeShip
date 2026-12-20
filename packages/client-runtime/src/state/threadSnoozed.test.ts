@@ -13,6 +13,7 @@ import {
   hasUnseenRunFailure,
   pickSnoozePreset,
   resolveSnoozePresets,
+  settledReasonLabel,
   snoozeWakeLabel,
   threadRaisedHandWhileSnoozed,
   threadWokeAt,
@@ -290,6 +291,10 @@ describe("canSnooze", () => {
       ),
     ).toBe(true);
   });
+});
+
+it("labels parked work without attributing every parking to inactivity", () => {
+  expect(settledReasonLabel("parked")).toBe("Parked");
 });
 
 describe("hasQueuedTurnStart", () => {

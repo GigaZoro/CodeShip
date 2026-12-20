@@ -2325,11 +2325,21 @@ async function rebaseOnto(
  * Agents search main before building something, so work parked on another worktree's branch stays invisible until
  * two designs collide at landing.
  */
-function overlappingWorktrees({ cwd, base }) {
-  const changed = (ref) =>
-    git(cwd, ["diff", "--name-only", `${base}...${ref}`], { allowFailure: true })
-      .stdout.split("\n")
-      .filter(Boolean);
+function overlappingWorktrees({ cwd, base, report = () => {} }) {
+  const local = { allowFailure: true, env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } };
+  const changed = (ref) => {
+    const result = git(
+      cwd,
+      ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", `${base}...${ref}`],
+      local,
+    );
+    if (!result.ok) {
+      report("Could not compare all local changes for overlap.");
+      return [];
+    }
+    return result.stdout.split("\n").filter(Boolean);
+  };
+  const seen = new Set();
   const mine = new Set(changed("HEAD"));
   if (mine.size === 0) return [];
   const self = path.resolve(git(cwd, ["rev-parse", "--show-toplevel"]).stdout);
@@ -2344,6 +2354,7 @@ function overlappingWorktrees({ cwd, base }) {
     if (!fields.worktree || fields.bare !== undefined || fields.prunable !== undefined) continue;
     // Git for Windows lists `C:/…`: the lander reads the path as this system writes it.
     const worktree = path.resolve(fields.worktree);
+    if (!landingCheckout(worktree) && fields.HEAD) seen.add(fields.HEAD);
     if (worktree === self || landingCheckout(worktree)) continue;
     if (!fields.HEAD) continue;
     const shared = changed(fields.HEAD).filter((file) => mine.has(file));
@@ -2355,6 +2366,33 @@ function overlappingWorktrees({ cwd, base }) {
         files: shared,
       });
     }
+  }
+  const saved = git(
+    cwd,
+    [
+      "for-each-ref",
+      "--count=257",
+      "--format=%(refname) %(objectname) %(symref)",
+      "refs/archive/t3-saved/",
+    ],
+    local,
+  );
+  const pins = saved.stdout.split("\n");
+  if (!saved.ok || pins.length > 256) report("Could not inspect every saved branch for overlap.");
+  for (const pin of pins.slice(0, 256)) {
+    const [ref, head, symbolic] = pin.split(" ");
+    if (
+      symbolic ||
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) ||
+      seen.has(head) ||
+      !/^refs\/archive\/t3-saved\/[a-f0-9]{64}\//.test(ref) ||
+      !ref.endsWith("/" + head)
+    )
+      continue;
+    seen.add(head);
+    const files = changed(head).filter((file) => mine.has(file));
+    if (files.length > 0)
+      overlaps.push({ branch: `saved ${head.slice(0, 10)}`, worktree: "local queue", files });
   }
   return overlaps;
 }
@@ -4018,7 +4056,7 @@ async function runLanding(
     record.note({ base: checked });
     // Before the rebase, so a conflict still shows it; the relaunch after a rebase listed it already.
     if (!rebased) {
-      const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked }));
+      const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked, report }));
       if (overlap) report(overlap);
     }
     // Another process can move the checkout at any moment; each check below covers what it is now.
@@ -5676,7 +5714,7 @@ const REMOTE_RUN_SHELL = [
   'CHILD_PID=""',
   "RC=1",
   "CLEANED=0",
-  `cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; rm -rf "$TMP_WT" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree prune >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" -c core.packedRefsTimeout=${PACKED_REFS_WAIT_MS} branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" -c core.packedRefsTimeout=${PACKED_REFS_WAIT_MS} update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }`,
+  `cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; rm -rf "$TMP_WT" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" -c core.packedRefsTimeout=${PACKED_REFS_WAIT_MS} branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" -c core.packedRefsTimeout=${PACKED_REFS_WAIT_MS} update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }`,
   // A second stop signal during cleanup must not skip writing `exit`.
   'finish() { trap "" INT TERM; cleanup; printf "%s\\n" "$RC" > "$RUN_DIR/exit.tmp" && mv -f "$RUN_DIR/exit.tmp" "$RUN_DIR/exit"; }',
   "trap finish EXIT",
@@ -6725,7 +6763,7 @@ async function landRemote({
           { allowFailure: true },
         );
         if (localBase) {
-          const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase }));
+          const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase, report }));
           if (overlap) process.stderr.write(`${overlap}\n`);
         }
       } catch (error) {

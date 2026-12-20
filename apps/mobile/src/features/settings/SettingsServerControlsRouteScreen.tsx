@@ -37,6 +37,7 @@ import { DefaultModelSettings } from "./components/DefaultModelSettings";
 import { DatabaseStorageNotice } from "./components/DatabaseStorageNotice";
 import { ListChoiceRow as SettingsChoiceRow } from "../../components/ui/ListChoiceRow";
 import { SettingsSection } from "./components/SettingsSection";
+import { WorktreeQueueSection } from "./components/WorktreeQueueSection";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { IssueTrackerSection } from "./components/IssueTrackerSection";
 import { SourceControlProvidersSection } from "./components/SourceControlProvidersSection";
@@ -621,6 +622,15 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
 
             {props.page === "worktrees" ? (
               <>
+                {!projectSelected &&
+                  selectedTargets.map((environment) =>
+                    environment.serverConfig.environment.capabilities.worktreeQueue === true ? (
+                      <WorktreeQueueSection
+                        key={environment.environmentId}
+                        environment={environment}
+                      />
+                    ) : null,
+                  )}
                 <SettingsSection title={t("New worktrees")}>
                   <SettingsSwitchRow
                     icon="arrow.triangle.branch"

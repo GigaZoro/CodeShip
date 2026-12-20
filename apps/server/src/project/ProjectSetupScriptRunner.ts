@@ -24,6 +24,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import { BRACKETED_PASTE_ON, lineEditorReading } from "../terminal/lineEditor.ts";
@@ -125,7 +126,17 @@ export class ProjectSetupScriptUnsupportedShellError extends Schema.TaggedError<
   }
 }
 
+export class ProjectSetupDiskFullError extends Schema.TaggedError<ProjectSetupDiskFullError>()(
+  "ProjectSetupDiskFullError",
+  { reason: Schema.Literal("disk_full"), freeBytes: Schema.Number, detail: Schema.String },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
 export const ProjectSetupScriptRunnerError = Schema.Union([
+  ProjectSetupDiskFullError,
   ProjectSetupScriptOperationError,
   ProjectSetupScriptProjectNotFoundError,
   ProjectSetupScriptUnsupportedShellError,
@@ -266,6 +277,7 @@ export const make = Effect.gen(function* () {
   const projectFileLoader = yield* T3ProjectFileLoader.T3ProjectFileLoader;
   const random = yield* SecureRandom.SecureRandom;
   const serviceScope = yield* Effect.scope;
+  const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
 
   const observeTerminalCompletion = Effect.fn("ProjectSetupScriptRunner.observeTerminalCompletion")(
     function* (input: {
@@ -522,6 +534,16 @@ export const make = Effect.gen(function* () {
         status: "no-script",
       } as const;
     }
+    if (trigger === "setup") {
+      const shortage = yield* checkWorkspaceDisk([], input.worktreePath);
+      if (shortage) {
+        return yield* new ProjectSetupDiskFullError({
+          reason: "disk_full",
+          freeBytes: shortage.freeBytes,
+          detail: HostResources.describeDiskShortage(shortage),
+        });
+      }
+    }
 
     // Earlier settle shells may still run foreground programs; do not type resumed settles into them.
     const terminalId =
@@ -552,7 +574,8 @@ export const make = Effect.gen(function* () {
       // Project scripts keep the default shell; the preference is for interactive terminals only.
       T3CODE_TERMINAL_SHELL: "",
     };
-    const observe = input.observeCompletion;
+    const observe: ProjectSetupScriptRunnerInput["observeCompletion"] =
+      input.observeCompletion ?? (trigger === "setup" ? {} : undefined);
     const completionToken = observe ? (yield* random.uuidV4()).replaceAll("-", "") : null;
     const echoedWrapperLines: string[] = [];
     // Subscribe before opening so neither startup activity nor the sentinel can race the listeners.
@@ -603,7 +626,7 @@ export const make = Effect.gen(function* () {
       }
       const completionShell = resolveCompletionShell(shell);
       let commandLine = script.command;
-      if (observe && completionToken) {
+      if (observe && completionToken && (completionShell !== null || input.observeCompletion)) {
         if (completionShell === null) {
           yield* terminalManager.closeIdle({ threadId: input.threadId, terminalId });
           return yield* new ProjectSetupScriptUnsupportedShellError({ shell });
@@ -657,9 +680,22 @@ export const make = Effect.gen(function* () {
       Effect.forkIn(serviceScope),
     );
 
-    const completion = observed?.completion.pipe(
+    // Setup can outlive both the launch and its caller. The terminal's own signal
+    // releases disk space even when nobody waits on the public completion effect.
+    const install =
+      trigger === "setup" && observed
+        ? yield* observed.completion.pipe(
+            Effect.tap(({ exitCode }) =>
+              exitCode === 0 ? HostResources.recordWorkspaceInstall : Effect.void,
+            ),
+            HostResources.withWorkspaceDiskReservation,
+            Effect.forkIn(serviceScope, { startImmediately: true }),
+          )
+        : undefined;
+    const completion = (install ? Fiber.join(install) : observed?.completion)?.pipe(
       Effect.onInterrupt(() =>
         Fiber.interrupt(commandWriter).pipe(
+          Effect.andThen(install ? Fiber.interrupt(install) : Effect.void),
           Effect.andThen(Effect.sync(() => readiness.unsubscribe())),
           Effect.andThen(terminalManager.close({ threadId: input.threadId, terminalId })),
           Effect.ignore,
@@ -680,7 +716,7 @@ export const make = Effect.gen(function* () {
       terminalId,
       cwd,
       async: script.async !== false,
-      ...(completion
+      ...(completion && input.observeCompletion
         ? {
             completion,
             cancel: terminalManager
@@ -691,7 +727,11 @@ export const make = Effect.gen(function* () {
     } as const;
   });
 
-  return ProjectSetupScriptRunner.of({ runForThread });
+  return ProjectSetupScriptRunner.of({
+    runForThread: Effect.fn("ProjectSetupScriptRunner.runForThread")((input) =>
+      HostResources.withWorkspaceDiskReservation(runForThread(input)),
+    ),
+  });
 });
 
 export const layer = Layer.effect(ProjectSetupScriptRunner, make);

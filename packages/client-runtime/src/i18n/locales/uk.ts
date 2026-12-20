@@ -3953,6 +3953,8 @@ const catalog: MessageCatalog = {
   "Cancel stack auto-merge": "Скасувати автоматичне злиття стека",
   "Cancel this run?": "Скасувати цей запуск?",
   "Cancel thread settings": "Скасувати налаштування чату",
+  "Cancel unload": "Скасувати вивантаження",
+  "Cancel unload for {branch}": "Скасувати вивантаження {branch}",
   "Cancel update and open": "Скасувати оновлення й відкрити",
   "Cancel voice input": "Скасувати голосове введення",
   "Cancel worktree setup": "Скасувати налаштування worktree",
@@ -5825,6 +5827,7 @@ const catalog: MessageCatalog = {
     "Не вдалося завантажити засіб перегляду тексту. Закрийте файл і спробуйте ще раз.",
   "Could not load the worktree layout commands":
     "Не вдалося завантажити команди налаштування worktree",
+  "Could not load the worktree queue.": "Не вдалося завантажити чергу worktree.",
   "Could not load this chat's analysis": "Не вдалося завантажити аналіз цього чату",
   "Could not load this chat's analysis: {error}":
     "Не вдалося завантажити аналіз цього чату: {error}",
@@ -6282,6 +6285,8 @@ const catalog: MessageCatalog = {
     "Не вдалося змінити налаштування Live Activity для середовища: {detail}",
   "Could not update the environment's Live Activity preference.":
     "Не вдалося змінити налаштування Live Activity для середовища.",
+  "Could not update the worktree. Refresh and try again.":
+    "Не вдалося оновити worktree. Оновіть список і спробуйте ще раз.",
   "Could not update this branch": "Не вдалося оновити цю гілку",
   "Could not update thread": "Не вдалося оновити чат",
   "Could not update viewed files": "Не вдалося оновити переглянуті файли",
@@ -7642,6 +7647,7 @@ const catalog: MessageCatalog = {
   "Error report": "Звіт про помилку",
   "Error text": "Текст помилки",
   Essentials: "Основне",
+  "Estimated {size}": "Орієнтовно {size}",
   "Estimated API-equivalent cost of the turns scheduled task runs started.":
     "Орієнтовна вартість за цінами API для ходів, які почали запуски запланованих завдань.",
   "Evaluate an expression in Visual Studio": "Обчислити вираз у Visual Studio",
@@ -8392,6 +8398,7 @@ const catalog: MessageCatalog = {
   "Finishing setup": "Завершення налаштування",
   "Finishing sign-in...": "Завершення входу...",
   Fire: "Вогонь",
+  "First page": "Перша сторінка",
   "Fit image": "Вмістити зображення",
   "Fit the map to view": "Умістити мапу у вікні",
   "Fit to screen": "Підігнати під екран",
@@ -8449,6 +8456,7 @@ const catalog: MessageCatalog = {
   Folder: "Тека",
   "Folder “{name}” saved": "Папку «{name}» збережено",
   "Folder actions for {name}": "Дії з папкою {name}",
+  "Folder missing": "Папки немає",
   "Folder name": "Назва папки",
   "Folder on {machine}": "Папка на {machine}",
   "Folder on the other machine": "Папка на іншому комп’ютері",
@@ -8803,6 +8811,7 @@ const catalog: MessageCatalog = {
   "Hide location of {name}": "Приховати розташування {name}",
   "Hide model: {provider}, {model}": "Сховати модель: {provider}, {model}",
   "Hide Others": "Сховати інші програми",
+  "Hide queue": "Сховати чергу",
   "Hide requests": "Приховати запити",
   "Hide routes": "Сховати маршрути",
   "Hide secret": "Сховати секрет",
@@ -8954,6 +8963,7 @@ const catalog: MessageCatalog = {
   "If the machine was off or asleep at the time, run once when it is back, unless the next run comes sooner.":
     "Якщо в той час комп’ютер був вимкнений або в режимі сну, запустити один раз, коли він знову працює, якщо наступний запуск не ближче.",
   "Ignore token": "Ігнорувати токен",
+  "Ignored files backed up locally": "Резервну копію ігнорованих файлів збережено локально",
   image: "зображення",
   Image: "Зображення",
   "Image attachment": "Вкладення-зображення",
@@ -9589,7 +9599,8 @@ const catalog: MessageCatalog = {
   "last run {ago}": "останній запуск {ago}",
   "Last run {when}": "Останній запуск {when}",
   "Last run {when} on {machine}": "Останній запуск {when} на {machine}",
-  "Last run {when}. {size} recovered.": "Останній запуск {when}. Звільнено {size}.",
+  "Last run {when}. An estimated {size} recovered.":
+    "Останній запуск {when}. Звільнено орієнтовно {size}.",
   "Last run failed": "Останній запуск завершився помилкою",
   "Last run failed: {error}": "Останній запуск не вдався: {error}",
   "Last run succeeded": "Останній запуск успішний",
@@ -11146,6 +11157,7 @@ const catalog: MessageCatalog = {
   "No matching reviewers": "Немає відповідних рецензентів",
   "No matching threads": "Немає відповідних чатів",
   "No matching users": "Немає відповідних користувачів",
+  "No matching worktrees.": "Відповідних worktree не знайдено.",
   "No MCP servers yet. Add one to give {provider} new tools.":
     "Ще немає MCP-серверів. Додайте один, щоб дати {provider} нові інструменти.",
   "No merge method is available for this repository.":
@@ -11350,6 +11362,7 @@ const catalog: MessageCatalog = {
   "No workflow runs yet": "Запусків робочих процесів ще немає",
   "No workflows yet. Make the first file here, or ask an agent to write one in that folder.":
     "Робочих процесів ще немає. Створіть перший файл тут або попросіть агента записати його в цю папку.",
+  "No worktrees on this page.": "На цій сторінці немає worktree.",
   "nobody answered": "ніхто не відповів",
   "Nobody can be assigned here": "Тут немає кого призначити",
   "Nobody can be assigned here.": "Тут немає кому доручити задачу.",
@@ -11579,6 +11592,8 @@ const catalog: MessageCatalog = {
   "On another machine, so this machine's agent can't read it. Remove it or switch back to send.":
     "Він на іншому комп’ютері, тому агент цього комп’ютера не може його прочитати. Видаліть його або поверніться назад, щоб надіслати.",
   "On demand": "На вимогу",
+  "On disk": "На диску",
+  "On hold": "Призупинено",
   "On macOS": "На macOS",
   "On macOS, memory is short once compressed memory takes this share of it. On Linux and Windows, once less than the reserve is available.":
     "На macOS пам’яті бракує, коли стиснена пам’ять займає таку її частку. На Linux і Windows – коли доступно менше за резерв.",
@@ -12236,7 +12251,7 @@ const catalog: MessageCatalog = {
   "Parent folder": "Батьківська папка",
   "Parent thread": "Батьківський чат",
   "Park idle worktree threads": "Паркувати неактивні чати у worktree",
-  "Parked after going idle": "Запарковано після простою",
+  Parked: "Запарковано",
   parking: "паркування",
   "Parse Errors": "Помилки розбору",
   "Part of {title}": "Частина «{title}»",
@@ -13472,6 +13487,7 @@ const catalog: MessageCatalog = {
   "Release notes": "Нотатки до випуску",
   "Release the model’s memory on the environment after it sits idle.":
     "Звільняти пам’ять моделі в середовищі після простою.",
+  Released: "Звільнено",
   "Released {count} accounts": {
     one: "Знято призупинення: {count} обліковий запис",
     few: "Знято призупинення: {count} облікові записи",
@@ -14053,7 +14069,9 @@ const catalog: MessageCatalog = {
   "Restoring a checkpoint.": "Відновлення контрольної точки.",
   "Restoring your threads…": "Відновлення ваших чатів…",
   "Restoring...": "Відновлення...",
+  "Restoring…": "Відновлення…",
   Resume: "Відновити",
+  "Resume {branch}": "Відновити {branch}",
   'Resume {count} tasks in "{group}"?': {
     one: "Відновити {count} завдання в групі «{group}»?",
     few: "Відновити {count} завдання в групі «{group}»?",
@@ -14505,6 +14523,8 @@ const catalog: MessageCatalog = {
   "Save and enable": "Зберегти й увімкнути",
   "Save and finish": "Зберегти й завершити",
   "Save changes": "Зберегти зміни",
+  "Save commit {commit} on {machine} and queue the working folder for removal after safety checks. Nothing is uploaded. You can cancel until cleanup starts.":
+    "Зберегти коміт {commit} на {machine} та поставити робочу папку в чергу на видалення після перевірок безпеки. Дані нікуди не надсилаються. До початку очищення цю дію можна скасувати.",
   "Save current view…": "Зберегти поточне подання…",
   "Save draft": "Зберегти чернетку",
   "Save file": "Зберегти файл",
@@ -14550,6 +14570,7 @@ const catalog: MessageCatalog = {
   "Saved for all machines": "Збережено для всіх комп’ютерів",
   "Saved issue views": "Збережені подання задач",
   "Saved key · enter a new one to replace": "Ключ збережено · введіть новий, щоб замінити",
+  "Saved locally": "Збережено локально",
   "Saved microphone": "Збережений мікрофон",
   "Saved on {environments}.": "Збережено для: {environments}.",
   "Saved on this device. Select All projects to change it.":
@@ -14677,6 +14698,7 @@ const catalog: MessageCatalog = {
   "Search artifacts": "Шукати артефакти",
   "Search authors": "Пошук авторів",
   "Search authors…": "Пошук авторів…",
+  "Search by branch, project or chat": "Пошук за гілкою, проєктом або чатом",
   "Search checkouts": "Пошук робочих копій",
   "Search commands, projects, and threads": "Пошук команд, проєктів і чатів",
   "Search commands, projects, and threads...": "Пошук команд, проєктів і чатів…",
@@ -14743,6 +14765,7 @@ const catalog: MessageCatalog = {
   "Search threads or projects...": "Пошук чатів або проєктів...",
   "Search threads, including older ones": "Шукати чати, зокрема старіші",
   "Search transcription models": "Пошук моделей транскрипції",
+  "Search worktrees": "Пошук worktree",
   "Search...": "Пошук…",
   "Searched {query}": "Пошук {query}",
   "Searched {query} in {target}": "Пошук {query} у {target}",
@@ -15394,6 +15417,7 @@ const catalog: MessageCatalog = {
     "Показувати натиснуті клавіші та комбінації в нових записах. Поля паролів виключено.",
   "Show preview": "Показати попередній перегляд",
   "Show provider account": "Показати обліковий запис провайдера",
+  "Show queue": "Показати чергу",
   "Show reasoning effort in the composer as its name, such as High, or as bars.":
     "Показувати рівень міркування в полі повідомлення назвою, наприклад «Високий», або смугами.",
   "Show rendered diagram": "Показати діаграму",
@@ -19679,7 +19703,14 @@ const catalog: MessageCatalog = {
   "Unlinking an issue": "Відв’язування задачі",
   "Unlinking pull requests by state": "Відв’язування пул-реквестів за станом",
   "Unlinking…": "Роз’єднання…",
+  Unload: "Вивантажити",
+  "Unload {branch}": "Вивантажити {branch}",
+  "Unload {branch}?": "Вивантажити {branch}?",
+  "Unload a worktree to free disk space. Its branch and saved commit stay on this machine. Resume opens the original chat. Setup runs on your next message.":
+    "Вивантажте worktree, щоб звільнити місце на диску. Гілка й збережений коміт залишаться на цьому комп’ютері. Після відновлення відкриється початковий чат. Налаштування запуститься після вашого наступного повідомлення.",
   "Unload model": "Вивантажувати модель",
+  "Unload queued": "Вивантаження в черзі",
+  "Unload worktree": "Вивантажити worktree",
   "Unlock aspect ratio": "Розблокувати співвідношення сторін",
   "Unlock viewport aspect ratio": "Розблокувати співвідношення сторін області перегляду",
   Unlocked: "Розблоковано",
@@ -20584,6 +20615,8 @@ const catalog: MessageCatalog = {
   "Waiting for approval…": "Очікування схвалення…",
   "waiting for background work": "очікує фонові завдання",
   "Waiting for background work…": "Очікування фонових завдань…",
+  "Waiting for cleanup. Refresh in a minute to check progress.":
+    "Очікуємо на очищення. Оновіть список за хвилину, щоб перевірити стан.",
   "Waiting for collector health.": "Очікування стану збирача.",
   "Waiting for connection…": "Очікування з’єднання…",
   "Waiting for device video…": "Очікування відео з пристрою…",
@@ -20878,6 +20911,7 @@ const catalog: MessageCatalog = {
   "Worktree layout": "Структура worktree",
   "worktree location": "розташування worktree",
   "Worktree location": "Розташування worktree",
+  "Worktree queue": "Черга worktree",
   "Worktree ready": "Worktree готовий",
   "Worktree ready, setup script failed":
     "Worktree готовий, скрипт налаштування завершився помилкою",

@@ -721,6 +721,35 @@ or newer. Git's normal checkout is also used for worktrees on a different drive 
 directory, sparse checkouts, repositories whose attributes use filters such as Git LFS, and
 repositories whose checkout settings changed.
 
+## Worktree queue
+
+On web and desktop, open **Settings → Maintenance & about → Storage & cleanup → Worktree queue**.
+On mobile, open **Settings → Worktrees**. Select the machine that owns the project and choose
+**Show queue**. Search for a branch, project or chat. Reading the list leaves checkouts alone.
+
+**Unload** keeps the local branch and pins the exact commit in the same Git repository.
+It queues just the selected working folder for removal. Nothing is uploaded. A local save
+cannot protect against losing the repository or the machine. Keep a separate backup for that.
+
+Only a completed, idle chat with its own managed checkout can unload. CodeShip checks that
+Git can recreate the files offline. It keeps the folder if it finds uncommitted changes,
+private files such as an ignored `.env`, modified dependencies, or an unsupported checkout.
+A verified project setup can be regenerated. CodeShip backs up recognized build and test caches
+locally before removal. Use `t3 thread backups` to find those files. Empty submodule folders
+can be recreated. Files inside them block removal. Other cleanup preferences cannot weaken these checks.
+
+Use **Cancel unload** until cleanup starts. Refresh after a minute to see the outcome.
+**Resume** restores the saved checkout and opens its original chat. The next message runs
+project setup before the agent starts. If the branch moved, its name was reused or the folder
+is occupied, CodeShip leaves the other work alone and keeps the saved commit.
+If the machine is short of space, you can keep unloading eligible folders. Resume waits
+until the machine has enough free space for a checkout and project setup.
+
+From the CLI, use `t3 thread worktree-queue list` with an optional `--search` or `--after`.
+Use the thread ID and full generation from that list with
+`t3 thread worktree-queue unload <thread> --generation <key>`. Replace `unload` with
+`cancel` or `resume` after refreshing the list. These commands need the owning server online.
+
 ## Storage cleanup
 
 Open **Settings → Maintenance & about → Storage & cleanup** to enable automatic cleanup on one machine or all connected

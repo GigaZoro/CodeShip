@@ -17,6 +17,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   OrchestratorMcpThreadWaitResult,
 } from "@t3tools/contracts/orchestratorMcp";
+import { WorktreeQueueAction, WorktreeQueueQuery } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -1225,6 +1226,111 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
   ),
 );
 
+const runWorktreeQueue = Effect.fn("cli.thread.worktreeQueue")(function* (
+  flags: { readonly baseDir: Option.Option<string>; readonly json: boolean },
+  input: WorktreeQueueAction | WorktreeQueueQuery,
+) {
+  const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+    quietLogs: flags.json,
+  });
+  const live = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+  if (Option.isNone(live))
+    return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+  const queue = yield* Effect.promise(() => import("./worktreeQueue.ts"));
+  const minimumLogLevel = flags.json ? "Error" : config.logLevel;
+  const reply = yield* queue.request(live.value.origin, input).pipe(
+    Effect.timeout("2 minutes"),
+    Effect.scoped,
+    Effect.provide(
+      EnvironmentAuth.layerRuntime.pipe(
+        Layer.provide(ServerConfig.layer(config)),
+        Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
+      ),
+    ),
+    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
+    Effect.mapError(
+      (error) =>
+        new ThreadUsageError({
+          detail:
+            error._tag === "WorktreeQueueError" || error._tag === "EnvironmentAuthorizationError"
+              ? error.message
+              : "action" in input
+                ? "The server did not confirm the change. Check the worktree queue before retrying."
+                : "Could not read the worktree queue. Check that the server is running and up to date.",
+        }),
+    ),
+  );
+  if (flags.json) return yield* printJson(reply);
+  if ("accepted" in reply) {
+    return yield* Console.log(`Server accepted ${reply.action} for thread ${reply.threadId}.`);
+  }
+  if (reply.entries.length === 0) return yield* Console.log("No matching worktrees.");
+  for (const entry of reply.entries) {
+    yield* Console.log(`${entry.project}  ${entry.branch}  [${entry.state}]  ${entry.title}`);
+    yield* Console.log(`  Thread ${entry.threadId}  Generation ${entry.generation}`);
+    yield* Console.log(
+      `  Head ${entry.head ?? "unknown"}  Last activity ${entry.lastActivity}${entry.hasBackup ? "  Backup saved" : ""}`,
+    );
+    if (entry.hold) yield* Console.log(`  Held: ${entry.hold}`);
+    if (entry.action) yield* Console.log(`  Available action: ${entry.action}`);
+  }
+  if (reply.next !== null) yield* Console.log(`Next page: --after ${reply.next}`);
+}, reportThreadErrors);
+
+const queueFlags = { ...projectLocationFlags, json: jsonFlag };
+const decodeWorktreeQueueQuery = Schema.decodeEffect(WorktreeQueueQuery);
+const listWorktreeQueue = Command.make("list", {
+  ...queueFlags,
+  search: Flag.String("search").pipe(
+    Flag.withDescription("Filter by project, branch or thread title."),
+    Flag.optional,
+  ),
+  after: Flag.String("after").pipe(
+    Flag.withDescription("Cursor from the previous page."),
+    Flag.optional,
+  ),
+}).pipe(
+  Command.withDescription(
+    "Show worktree states, available actions, and their required generations.",
+  ),
+  Command.withHandler((flags) =>
+    decodeWorktreeQueueQuery({
+      ...(Option.isSome(flags.search) ? { search: flags.search.value } : {}),
+      ...(Option.isSome(flags.after) ? { after: flags.after.value } : {}),
+    }).pipe(
+      Effect.mapError(
+        () => new ThreadUsageError({ detail: "Use at most 256 characters for --search." }),
+      ),
+      reportThreadErrors,
+      Effect.flatMap((query) => runWorktreeQueue(flags, query)),
+    ),
+  ),
+);
+const changeWorktreeQueue = (action: WorktreeQueueAction["action"], description: string) =>
+  Command.make(action, {
+    ...queueFlags,
+    thread: threadArgument.pipe(Argument.withSchema(ThreadId)),
+    generation: Flag.String("generation").pipe(
+      Flag.withSchema(WorktreeQueueAction.fields.generation),
+      Flag.withDescription("Full generation shown by t3 thread worktree-queue list."),
+    ),
+  }).pipe(
+    Command.withDescription(description),
+    Command.withHandler((flags) =>
+      runWorktreeQueue(flags, { action, threadId: flags.thread, generation: flags.generation }),
+    ),
+  );
+
+const worktreeQueueCommand = Command.make("worktree-queue").pipe(
+  Command.withDescription("Inspect and manage checkouts through the running server."),
+  Command.withSubcommands([
+    listWorktreeQueue,
+    changeWorktreeQueue("unload", "Keep the branch and queue removal of its local checkout."),
+    changeWorktreeQueue("cancel", "Cancel a pending unload."),
+    changeWorktreeQueue("resume", "Restore a saved checkout."),
+  ]),
+);
+
 const worktreeReleaseStatusCommand = Command.make("release-queue", {
   ...projectLocationFlags,
   json: jsonFlag,
@@ -1289,6 +1395,7 @@ export const threadCommand = Command.make("thread").pipe(
     threadShowCommand,
     releaseWorktreeCommand,
     worktreeReleaseStatusCommand,
+    worktreeQueueCommand,
     worktreeBackupsCommand,
   ]),
 );

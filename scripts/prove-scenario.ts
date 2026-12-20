@@ -212,11 +212,7 @@ const withCheckout = Effect.fn("prove.withCheckout")(function* <A, E, R>(
   // Beside this checkout, not in the temp directory, so tooling resolves as it does here.
   const worktree = `${repo}-scenario-${short(sha)}`;
   // A run that was killed left its worktree behind, and git refuses to add over it.
-  const discard = git(["worktree", "remove", "--force", worktree]).pipe(
-    Effect.ignore,
-    Effect.andThen(git(["worktree", "prune"])),
-    Effect.ignore,
-  );
+  const discard = git(["worktree", "remove", "--force", "--", worktree]).pipe(Effect.ignore);
   return yield* Effect.acquireUseRelease(
     discard.pipe(
       Effect.andThen(git(["worktree", "add", "--quiet", "--detach", "--force", worktree, sha])),

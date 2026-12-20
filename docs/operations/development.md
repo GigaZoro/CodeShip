@@ -401,7 +401,9 @@ not download.
 ## Working notes
 
 - **Home.**
-  The fork lives on GitHub (`GigaZoro/CodeShip`, remote `origin`); there is no Azure DevOps repository or `ado` remote.
+  The fork lives on GitHub (`GigaZoro/CodeShip`). Check `git remote get-url origin` before publishing.
+  Azure Boards tracks follow-ups separately. An Azure Repos project or repository does not
+  configure a Git remote or authorize uploading unfinished work.
   `gh` in a checkout defaults to upstream `pingdotgg/t3code`, so pass `-R GigaZoro/CodeShip` for the fork's runs and releases, and check `gh api repos/GigaZoro/CodeShip/actions/workflows` before relying on CI:
   `release-fork.yml` runs no tests, so `check:changed` is the only test gate.
 - **Follow-ups.** The fork's GitHub Issues are off. Implement a suggested fix; what cannot be finished goes in the private Azure DevOps project `CodeShip` through agent-config's `long-term-fix.mjs`, and is started at once.

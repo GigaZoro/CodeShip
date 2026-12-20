@@ -2088,6 +2088,18 @@ export function createServerEnvironmentAtoms<R, E>(
     monitoringFixChatDismissAvailable,
     configValueAtom,
     threadPreferenceCapabilitiesAtom,
+    worktreeQueue: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:worktree-queue",
+      tag: WS_METHODS.serverWorktreeQueue,
+    }),
+    worktreeQueueAction: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:worktree-queue-action",
+      tag: WS_METHODS.serverWorktreeQueueAction,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
+      },
+    }),
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,

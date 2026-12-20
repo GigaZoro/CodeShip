@@ -629,6 +629,43 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
+    it.effect.each(["fork", "terminal", "rollback"] as const)(
+      "%s cannot enter locally saved work before setup completes",
+      (entryPoint) =>
+        Effect.gen(function* () {
+          const root = makeRepo();
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const worktreePath = NodePath.join(worktreesDir, "project", "saved");
+          git(root, "worktree", "add", "-q", "-b", "feat/saved", worktreePath);
+          const store = yield* WorktreeOwnershipStore;
+          yield* store.upsertWorkspace({ worktreePath });
+          yield* store.setReleaseStage({ worktreePath, state: "active", releaseStage: "setup" });
+          const row = (yield* store.getWorkspace(worktreePath))!;
+          const guard = yield* WorkspaceGuard.WorkspaceGuard.pipe(
+            Effect.provide(
+              Layer.fresh(WorkspaceGuard.layer).pipe(
+                Layer.provide(guardDependencies),
+                Layer.provide(
+                  Layer.succeed(WorktreeOwnershipStore, {
+                    ...store,
+                    getWorkspace: () =>
+                      Effect.succeed({
+                        ...row,
+                        durableRef: "refs/archive/t3-saved/generation/head",
+                      }),
+                  }),
+                ),
+                Layer.provide(layerRealGit),
+              ),
+            ),
+          );
+          const exit = yield* Effect.exit(
+            guard.ensure(threadAt(worktreePath, "feat/saved"), { entryPoint }),
+          );
+          assert.strictEqual(reasonOf(exit), "release_pending");
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
     it.effect("fork admits a reserved checkout that is still live", () =>
       Effect.gen(function* () {
         const root = makeRepo();

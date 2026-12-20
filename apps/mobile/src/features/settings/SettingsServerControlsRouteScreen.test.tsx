@@ -1,7 +1,8 @@
 import { DEFAULT_SERVER_SETTINGS, type ServerSettingsPatch } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import type { ReactNode } from "react";
-import { act } from "react";
+import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -11,7 +12,14 @@ const { Children, mocks } = vi.hoisted(() => ({
     branchNaming: { onChange: (_patch: ServerSettingsPatch) => {} },
     updateSettings: vi.fn(),
     alert: vi.fn(),
+    prompt: vi.fn(),
+    queue: vi.fn(),
+    queueAction: vi.fn(),
+    openThread: vi.fn(),
+    canList: true,
+    canAct: true,
     targets: [] as ReturnType<typeof environment>[],
+    targetsChanged: () => {},
     readOnly: new Set<string>(),
     projectSelected: false,
   },
@@ -19,7 +27,7 @@ const { Children, mocks } = vi.hoisted(() => ({
 
 vi.mock("react-native", () => ({
   View: Children,
-  Alert: { alert: mocks.alert },
+  Alert: { alert: mocks.alert, prompt: mocks.prompt },
   Pressable: ({
     children,
     disabled,
@@ -37,7 +45,7 @@ vi.mock("react-native", () => ({
   ),
 }));
 vi.mock("@effect/atom-react", () => ({
-  useAtomValue: () => AsyncResult.success({}),
+  useAtomValue: (atom: unknown) => (typeof atom === "boolean" ? atom : AsyncResult.success({})),
   useAtomSet: () => () => {},
 }));
 vi.mock("../../state/preferences", () => ({
@@ -51,7 +59,10 @@ vi.mock("./components/SourceControlProvidersSection", () => ({
   SourceControlProvidersSection: () => null,
 }));
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
-vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({}) }));
+vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({ isFocused: () => true }) }));
+vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
+  useSelectWorkspaceDetail: () => mocks.openThread,
+}));
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: () => true,
   useEnvironmentsWithScope: () =>
@@ -61,11 +72,18 @@ vi.mock("../../state/session", () => ({
         .filter((environmentId) => !mocks.readOnly.has(environmentId)),
     ),
 }));
-vi.mock("../../state/server", () => ({ serverEnvironment: { updateSettings: {} } }));
+vi.mock("../../state/server", () => ({
+  serverEnvironment: {
+    updateSettings: {},
+    worktreeQueue: Object.assign(mocks.queue, { permissionAtom: () => mocks.canList }),
+    worktreeQueueAction: Object.assign(mocks.queueAction, { permissionAtom: () => mocks.canAct }),
+  },
+}));
 vi.mock("../../state/agentSessions", () => ({ agentSessionSync: {} }));
 vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
 vi.mock("../../state/use-atom-command", () => ({
-  useAtomCommand: () => mocks.updateSettings,
+  useAtomCommand: (command: unknown) =>
+    command === mocks.queue || command === mocks.queueAction ? command : mocks.updateSettings,
 }));
 vi.mock("../threads/thread-settings-options", () => ({
   RUNTIME_MODE_CHOICES: [],
@@ -174,7 +192,15 @@ vi.mock("./components/BranchNamingSettings", () => ({
 }));
 vi.mock("./settings-environment-filter", () => ({
   useSettingsEnvironmentFilter: () => ({
-    selectedTargets: mocks.targets,
+    selectedTargets: useSyncExternalStore(
+      (listener) => {
+        mocks.targetsChanged = listener;
+        return () => {
+          mocks.targetsChanged = () => {};
+        };
+      },
+      () => mocks.targets,
+    ),
     projectGroups: [
       {
         key: "project",
@@ -207,7 +233,11 @@ function environment(environmentId: string, label: string) {
         sidebarAutoSettleOnMerge: false,
       },
       environment: {
-        capabilities: { projectSettingsOverrides: true, threadAutoSettlement: true },
+        capabilities: {
+          projectSettingsOverrides: true,
+          threadAutoSettlement: true,
+          worktreeQueue: false,
+        },
       },
     },
   };
@@ -224,6 +254,12 @@ beforeEach(() => {
   mocks.projectSelected = false;
   mocks.readOnly = new Set();
   mocks.alert.mockReset();
+  mocks.prompt.mockReset();
+  mocks.queue.mockReset();
+  mocks.queueAction.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  mocks.openThread.mockReset();
+  mocks.canList = true;
+  mocks.canAct = true;
   mocks.updateSettings.mockReset();
   mocks.updateSettings.mockResolvedValue(AsyncResult.success(undefined));
 });
@@ -233,6 +269,175 @@ afterEach(() => {
 });
 
 describe("SettingsServerControlsRouteScreen", () => {
+  const item = {
+    threadId: "chat",
+    projectId: "repo",
+    project: "CodeShip",
+    title: "Recover a branch",
+    head: "ab123456" + "a".repeat(32),
+    generation: "c".repeat(64),
+    branch: "feature/disk",
+    state: "local",
+    action: "unload",
+    hold: null,
+    hasBackup: false,
+    lastActivity: "2026-12-10T12:00:00Z",
+  };
+  const queueButton = (label: string) =>
+    [...container.querySelectorAll("button")].find((button) => button.textContent === label);
+  const clickQueue = async (label: string) => {
+    const button = queueButton(label);
+    expect(button, label).toBeDefined();
+    await act(async () => button!.click());
+  };
+
+  it("loads the worktree queue on request and confirms the exact generation before scheduling and cancelling an unload", async () => {
+    mocks.targets[0]!.serverConfig.environment.capabilities.worktreeQueue = true;
+    mocks.queue
+      .mockResolvedValueOnce(AsyncResult.success({ entries: [item], next: null }))
+      .mockResolvedValueOnce(
+        AsyncResult.success({
+          entries: [{ ...item, state: "queued", generation: "d".repeat(64), action: "cancel" }],
+          next: null,
+        }),
+      )
+      .mockResolvedValue(AsyncResult.success({ entries: [item], next: null }));
+    act(() => root.render(<SettingsWorktreesRouteScreen />));
+    expect(mocks.queue).not.toHaveBeenCalled();
+    await clickQueue("Show queue");
+    expect(container.textContent).toContain("feature/disk");
+    expect(container.textContent).toContain("ab123456");
+    await clickQueue("Unload");
+    expect(mocks.queueAction).not.toHaveBeenCalled();
+    const [title, message, buttons] = mocks.alert.mock.calls[0]!;
+    expect(title).toContain("feature/disk");
+    expect(message).toContain("ab123456");
+    await act(async () => buttons[1].onPress());
+    expect(mocks.queueAction.mock.calls[0]?.[0]).toEqual({
+      environmentId: "local",
+      input: { threadId: "chat", generation: item.generation, action: "unload" },
+    });
+    await clickQueue("Cancel unload");
+    expect(mocks.queueAction.mock.calls[1]?.[0]).toEqual({
+      environmentId: "local",
+      input: { threadId: "chat", generation: "d".repeat(64), action: "cancel" },
+    });
+    expect(queueButton("Unload")).toBeDefined();
+  });
+
+  it("ignores a worktree unload confirmation after switching machines", async () => {
+    mocks.targets[0]!.serverConfig.environment.capabilities.worktreeQueue = true;
+    mocks.queue.mockResolvedValueOnce(AsyncResult.success({ entries: [item], next: null }));
+    act(() => root.render(<SettingsWorktreesRouteScreen />));
+    await clickQueue("Show queue");
+    await clickQueue("Unload");
+    const buttons = mocks.alert.mock.calls[0]![2];
+    mocks.targets = [environment("other", "Other")];
+    mocks.targets[0]!.serverConfig.environment.capabilities.worktreeQueue = true;
+    act(() => mocks.targetsChanged());
+    await act(async () => buttons[1].onPress());
+    expect(mocks.queueAction).not.toHaveBeenCalled();
+  });
+
+  it("replaces a worktree queue page and opens the original thread only after a successful resume", async () => {
+    mocks.targets = [environment("other", "Other")];
+    mocks.targets[0]!.serverConfig.environment.capabilities.worktreeQueue = true;
+    mocks.queue
+      .mockResolvedValueOnce(
+        AsyncResult.success({
+          entries: [{ ...item, state: "held", hold: "Local edits", action: null }],
+          next: "cursor",
+        }),
+      )
+      .mockResolvedValue(
+        AsyncResult.success({
+          entries: [{ ...item, state: "saved", action: "resume" }],
+          next: null,
+        }),
+      );
+    const pending = Promise.withResolvers<AsyncResult.Success<void>>();
+    mocks.queueAction.mockReturnValueOnce(pending.promise);
+    act(() => root.render(<SettingsWorktreesRouteScreen />));
+    await clickQueue("Show queue");
+    expect(container.textContent).toContain("Local edits");
+    await clickQueue("Next page");
+    expect(mocks.queue.mock.calls[1]?.[0]).toEqual({
+      environmentId: "other",
+      input: { after: "cursor" },
+    });
+    expect(container.textContent).not.toContain("Local edits");
+    await clickQueue("Search");
+    await act(async () => mocks.prompt.mock.calls[0]![2][1].onPress("  disk  "));
+    expect(mocks.queue.mock.calls[2]?.[0]).toEqual({
+      environmentId: "other",
+      input: { search: "disk" },
+    });
+    await clickQueue("Resume");
+    expect(mocks.openThread).not.toHaveBeenCalled();
+    await act(async () => pending.resolve(AsyncResult.success(undefined)));
+    expect(mocks.queueAction.mock.calls[0]?.[0]).toEqual({
+      environmentId: "other",
+      input: { threadId: "chat", generation: item.generation, action: "resume" },
+    });
+    expect(mocks.openThread).toHaveBeenCalledWith({
+      name: "Thread",
+      params: { environmentId: "other", threadId: "chat" },
+    });
+  });
+
+  it("keeps a failed worktree queue restore visible until refresh and ignores replies after a machine switch", async () => {
+    mocks.targets[0]!.serverConfig.environment.capabilities.worktreeQueue = true;
+    mocks.queue.mockResolvedValue(
+      AsyncResult.success({
+        entries: [{ ...item, state: "saved", action: "resume" }],
+        next: null,
+      }),
+    );
+    const pending = Promise.withResolvers<AsyncResult.Success<void>>();
+    mocks.queueAction
+      .mockResolvedValueOnce({
+        _tag: "Failure",
+        cause: Cause.fail(new Error("The branch changed")),
+      })
+      .mockReturnValueOnce(pending.promise);
+    act(() => root.render(<SettingsWorktreesRouteScreen />));
+    await clickQueue("Show queue");
+    await clickQueue("Resume");
+    expect(container.textContent).toContain("The branch changed");
+    expect(queueButton("Resume")?.disabled).toBe(true);
+    await clickQueue("Refresh");
+    await clickQueue("Resume");
+    mocks.targets = [environment("other", "Other")];
+    mocks.targets[0]!.serverConfig.environment.capabilities.worktreeQueue = true;
+    act(() => mocks.targetsChanged());
+    expect(queueButton("Show queue")).toBeDefined();
+    await act(async () => pending.resolve(AsyncResult.success(undefined)));
+    expect(mocks.openThread).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain("feature/disk");
+  });
+
+  it.each([
+    { supported: false, read: true },
+    { supported: true, read: false },
+  ])("hides the worktree queue when supported=$supported and read=$read", ({ supported, read }) => {
+    mocks.targets[0]!.serverConfig.environment.capabilities.worktreeQueue = supported;
+    mocks.canList = read;
+    act(() => root.render(<SettingsWorktreesRouteScreen />));
+    expect(queueButton("Show queue")).toBeUndefined();
+    expect(mocks.queue).not.toHaveBeenCalled();
+  });
+
+  it("separates worktree queue read access from action access", async () => {
+    mocks.targets[0]!.serverConfig.environment.capabilities.worktreeQueue = true;
+    mocks.canList = true;
+    mocks.canAct = false;
+    mocks.queue.mockResolvedValue(AsyncResult.success({ entries: [item], next: null }));
+    act(() => root.render(<SettingsWorktreesRouteScreen />));
+    await clickQueue("Show queue");
+    expect(container.textContent).toContain("feature/disk");
+    expect(queueButton("Unload")).toBeUndefined();
+  });
+
   it("keeps hiding limited threads independent from their recovery action", async () => {
     mocks.targets[0]!.serverConfig.settings.snoozeLimitedThreads = true;
     act(() => root.render(<SettingsThreadsRouteScreen />));

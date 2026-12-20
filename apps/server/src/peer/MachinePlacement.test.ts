@@ -2749,6 +2749,7 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     readonly pushesTo?: string;
     readonly pushes: Array<string>;
     readonly pushFails?: boolean;
+    readonly savedLocally?: boolean;
   }): MachinePlacement.ResolveAutomaticPlacementInput["git"] => {
     let pushed = false;
     return {
@@ -2756,6 +2757,8 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
         if (args[0] === "branch") return runGit(pushed ? "  origin/feature\n" : "");
         if (args[0] === "symbolic-ref")
           return runGit(input.branch === null ? "" : `${input.branch}\n`);
+        if (args.includes("refs/archive/t3-saved/"))
+          return runGit(input.savedLocally ? "refs/archive/t3-saved/generation/head\n" : "");
         if (args[0] === "for-each-ref") return runGit(`${input.defaultBranch ?? "main"}\n`);
         if (args[0] === "rev-parse") return runGit("origin/main\n");
         return Effect.die(`unexpected git ${args.join(" ")}`);
@@ -2774,6 +2777,19 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
       },
     };
   };
+
+  it.effect("keeps an unpushed branch with locally saved work on its own machine", () =>
+    Effect.gen(function* () {
+      const pushes: Array<string> = [];
+      const placed = yield* place({
+        here: fullHere,
+        peers: [[PEER_A_ID, linuxPeer]],
+        git: unpushedGit({ branch: "cs/feature", pushes, savedLocally: true }),
+      });
+      assert.isUndefined(placed);
+      assert.deepEqual(pushes, []);
+    }),
+  );
 
   it.effect("publishes the parent's unpushed branch once a peer wins, then places there", () =>
     Effect.gen(function* () {

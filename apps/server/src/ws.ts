@@ -3047,6 +3047,9 @@ export const layerWsRpc = (
           Effect.fnUntraced(function* (rule) {
             return yield* keybindings.removeKeybindingRule(rule);
           }),
+        [WS_METHODS.serverWorktreeQueue]: (input) => storageCleanup.worktreeQueue(input),
+        [WS_METHODS.serverWorktreeQueueAction]: (input) =>
+          storageCleanup.worktreeQueueAction(input),
         [WS_METHODS.serverRunStorageCleanup]: () => storageCleanup.runNow,
         [WS_METHODS.serverGetStorageCleanupReport]: () => storageCleanup.reports,
         [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,

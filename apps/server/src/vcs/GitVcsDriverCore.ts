@@ -58,13 +58,13 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
   existingWorkspacePath,
-  foldedWorkspacePath,
   resolveWorkspacePath,
   withWorkspaceLease,
 } from "../workspace/workspaceLease.ts";
 import {
   WorktreeOwnershipStore,
   directoryEntryExists,
+  gitObjectIdPattern,
   isWorktreeReservedInDatabase,
 } from "../workspace/WorktreeOwnershipStore.ts";
 import { familyCheckoutHook } from "./familyWorktreeCheckout.ts";
@@ -79,7 +79,11 @@ import {
   unsetInheritedRepositoryEnv,
 } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
-import { listWindowsRemovalStages, prepareLinkedWorktreeRemoval } from "./worktreeRemoval.ts";
+import {
+  listWindowsRemovalStages,
+  missingWorktreeRegistration,
+  prepareLinkedWorktreeRemoval,
+} from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
   parseRemoteNames,
@@ -8697,6 +8701,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // folder than this path. Resolving it once keeps Git, the Windows deletion
     // in prepareLinkedWorktreeRemoval, and the leftover cleanup below on one directory.
     const target = path.resolve(input.cwd, input.path);
+    const present = directoryEntryExists(target).pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitCommandError({
+            operation: "GitVcsDriver.removeWorktree",
+            command: "git worktree remove",
+            cwd: input.cwd,
+            detail: "Could not inspect the checkout.",
+            cause,
+          }),
+      ),
+    );
+    if (!(yield* present)) return yield* pruneWorktrees({ cwd: input.cwd, path: target });
     const result = yield* prepareLinkedWorktreeRemoval({
       operation: "GitVcsDriver.removeWorktree",
       cwd: input.cwd,
@@ -8736,13 +8753,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return;
     }
     // Threads share paths and outside Git can remove worktrees; already-gone removals are no-ops.
-    const alreadyGone =
-      isMissingWorktreeStderr(result.stderr) &&
-      !(yield* fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false)));
-    if (alreadyGone) {
-      yield* pruneWorktrees({ cwd: input.cwd });
-      return;
-    }
+    const alreadyGone = isMissingWorktreeStderr(result.stderr) && !(yield* present);
+    if (alreadyGone) return yield* pruneWorktrees({ cwd: input.cwd, path: target });
     yield* Effect.logWarning(
       `GitVcsDriver.removeWorktree: git worktree remove exited with code ${result.exitCode} for ${input.path} (stderr length ${result.stderr.length}).`,
     );
@@ -8760,74 +8772,92 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"] = Effect.fn(
     "pruneWorktrees",
   )(function* (input) {
+    const operation = "GitVcsDriver.pruneWorktrees";
+    const { cwd } = input;
+    const refuse = (detail: string, cause?: unknown) =>
+      new GitCommandError({ operation, command: "git worktree remove", cwd, detail, cause });
+    const unreadable = (cause: unknown) =>
+      refuse("Could not verify the missing checkout's Git registration.", cause);
+    // Resolve parent aliases, never a leaf link that could point at a different checkout.
+    const requested = path.resolve(cwd, input.path);
+    const parent = yield* resolveWorkspacePath(path.dirname(requested)).pipe(
+      Effect.mapError(unreadable),
+    );
+    const target = path.join(parent, path.basename(requested));
+    const listing = yield* executeWorktreeList(operation, cwd, [], {
+      maxOutputBytes: 16 * 1024 * 1024,
+    });
+    if (listing.stdoutTruncated) return yield* refuse("Git's worktree list was incomplete.");
+    const matches = listing.stdout
+      .split("\0\0")
+      .map((block) => block.split("\0"))
+      .filter(
+        ([name]) =>
+          name?.startsWith("worktree ") &&
+          path.relative(target, name.slice("worktree ".length)) === "",
+      );
+    if (matches.length === 0) return;
+    const fields = matches[0]!;
+    const head = fields.find((field) => field.startsWith("HEAD "))?.slice("HEAD ".length);
+    if (
+      matches.length !== 1 ||
+      !head ||
+      !gitObjectIdPattern.test(head) ||
+      !fields.some((field) => field === "prunable" || field.startsWith("prunable ")) ||
+      fields.some((field) => field === "locked" || field.startsWith("locked "))
+    )
+      return yield* refuse("The worktree is present, locked, or has an ambiguous registration.");
     if (yield* HostProcess.isWindows) {
-      // An interrupted release from before staging acquired Git locks may still need its registration.
-      // Pin each surviving staged sibling with our own Git lock so unrelated stale worktrees still prune.
-      const listing = yield* executeWorktreeList("GitVcsDriver.pruneWorktrees", input.cwd, []);
-      if (listing.stdoutTruncated) return;
-      let commonWorktreesDir: string | undefined;
-      for (const record of listing.stdout.split("\0\0")) {
-        const [name, ...fields] = record.split("\0");
-        if (
-          !name?.startsWith("worktree ") ||
-          !fields.some((field) => field === "prunable" || field.startsWith("prunable ")) ||
-          fields.some((field) => field === "locked" || field.startsWith("locked "))
-        )
-          continue;
-        const worktreePath = name.slice("worktree ".length);
-        const stages = yield* listWindowsRemovalStages(worktreePath);
-        if (stages === null) return;
-        for (const stage of stages) {
-          const pointer = path.join(stage, ".git");
-          const hasPointer = yield* fileSystem
-            .exists(pointer)
-            .pipe(Effect.orElseSucceed(() => null));
-          if (hasPointer === null) return;
-          if (!hasPointer) continue;
-          const pinned = yield* Effect.gen(function* () {
-            const line = gitOutputLine(yield* fileSystem.readFileString(pointer));
-            if (!line.startsWith("gitdir: ")) return false;
-            const registered = path.resolve(worktreePath, line.slice(8));
-            const admin = yield* existingWorkspacePath(registered);
-            if (commonWorktreesDir === undefined) {
-              const commonStdout = yield* runGitStdout(
-                "GitVcsDriver.pruneWorktrees.commonDir",
-                input.cwd,
-                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-              );
-              const common = yield* existingWorkspacePath(gitOutputLine(commonStdout));
-              commonWorktreesDir = path.join(common, "worktrees");
-            }
-            if (path.relative(path.dirname(admin), commonWorktreesDir) !== "") return false;
-            const backlinkFile = path.join(admin, "gitdir");
-            const back = gitOutputLine(yield* fileSystem.readFileString(backlinkFile));
-            const [resolvedBack, resolvedPointer] = yield* Effect.all([
-              resolveWorkspacePath(path.resolve(admin, back)),
-              resolveWorkspacePath(path.join(worktreePath, ".git")),
-            ]);
-            if (
-              foldedWorkspacePath(resolvedBack.toLowerCase()) !==
-              foldedWorkspacePath(resolvedPointer.toLowerCase())
-            )
-              return false;
-            const lockFile = path.join(admin, "locked");
-            if (!(yield* fileSystem.exists(lockFile))) {
-              yield* fileSystem.link(backlinkFile, lockFile).pipe(
-                Effect.catchIf(
-                  (error) => error.reason._tag === "AlreadyExists",
-                  () => Effect.void,
-                ),
-              );
-            }
-            return yield* fileSystem.exists(lockFile);
-          }).pipe(Effect.orElseSucceed(() => false));
-          if (!pinned) return;
-        }
-      }
+      const stages = yield* listWindowsRemovalStages(target);
+      if (stages === null || stages.length > 0)
+        return yield* refuse("The checkout may have a pending Windows removal.");
     }
-    yield* executeGit("GitVcsDriver.pruneWorktrees", input.cwd, ["worktree", "prune"], {
-      timeoutMs: 15_000,
-      fallbackErrorDetail: "git worktree prune failed",
+    const common = yield* resolveGitCommonDir(cwd);
+    yield* awaitWorktreeIndexRefresh(path.join(common, "worktrees"));
+    const registration = yield* missingWorktreeRegistration(common, target).pipe(
+      Effect.mapError(unreadable),
+    );
+    if (!registration) return yield* refuse("The worktree has unverified Git metadata.");
+    const { admin, tips, commitMessage } = registration;
+    const inspect = (args: string[]) =>
+      executeGit(operation, cwd, ["--git-dir", admin, "--work-tree", cwd, ...args], {
+        env: { GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" },
+      });
+    yield* inspect(["diff-index", "--cached", "--quiet", head, "--"]).pipe(
+      Effect.mapError((cause) => refuse("The missing checkout may have staged changes.", cause)),
+    );
+    if (commitMessage?.length) {
+      const message = yield* inspect(["log", "-z", "-1", "--format=%B", head, "--"]);
+      if (
+        message.stdoutTruncated ||
+        !message.stdout.endsWith("\0") ||
+        !commitMessage.equals(Buffer.from(message.stdout.slice(0, -1)))
+      )
+        return yield* refuse("The checkout contains a draft commit message.");
+    }
+    tips.add(head);
+    const history = yield* inspect([
+      "rev-list",
+      "--max-count=1",
+      ...tips,
+      "--not",
+      "--branches",
+      "--tags",
+      "--remotes",
+    ]);
+    if (history.stdout.trim())
+      return yield* refuse("The checkout has history outside the repository's branches and tags.");
+    // An empty placeholder blocks Git's targeted removal. Never recurse into it.
+    if (yield* directoryEntryExists(target).pipe(Effect.mapError(unreadable))) {
+      const real = yield* existingWorkspacePath(target).pipe(Effect.mapError(unreadable));
+      if (
+        path.relative(real, target) !== "" ||
+        !(yield* removeEmptyDirectory(target).pipe(Effect.mapError(unreadable)))
+      )
+        return yield* refuse("Files remain at the missing checkout.");
+    }
+    yield* runGit(operation, cwd, ["worktree", "remove", "--", target], {
+      timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
     });
   });
 
@@ -9195,8 +9225,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     readBranchBaseRef,
     resolveBranchName,
     listRefs,
-    withManagedWorktree,
-    createWorktree,
+    withManagedWorktree: Effect.fn("GitVcsDriverCore.withManagedWorktree")((input, options, use) =>
+      HostResources.withWorkspaceDiskReservation(withManagedWorktree(input, options, use)),
+    ),
+    createWorktree: Effect.fn("GitVcsDriverCore.createWorktree")((input, options) =>
+      HostResources.withWorkspaceDiskReservation(createWorktree(input, options)),
+    ),
     clearWorktreeCheckoutCache: checkoutCache?.clear ?? Effect.void,
     fetchRefIntoBranch: Effect.fnUntraced(function* (input) {
       return yield* withListRefsInvalidation(input.cwd, fetchRefIntoBranch(input));

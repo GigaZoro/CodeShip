@@ -1109,6 +1109,7 @@ export const layer: Layer.Layer<
         readonly canonical: string;
         readonly branch: string;
         readonly contents: string;
+        readonly saved?: { readonly head: string; readonly ref: string };
       }) {
         const { threadId, worktreePath, canonical, contents } = input;
         const retrySetup = `Checkout ${worktreePath}, branch ${input.branch}. Fix the setup action or turn off its worktree trigger in Settings → Projects → Actions, then send a follow-up.`;
@@ -1154,7 +1155,7 @@ export const layer: Layer.Layer<
                 Effect.uninterruptible,
               );
               if (script) {
-                if (script.async) {
+                if (script.async && !input.saved) {
                   yield* setupTracker.stageStatus(threadId, "agent", "done");
                   yield* Deferred.succeed(ready, undefined);
                 }
@@ -1169,17 +1170,38 @@ export const layer: Layer.Layer<
                 worktreePath,
                 Effect.gen(function* () {
                   yield* setupTracker.markUncancellable(threadId);
-                  if (yield* currentSetupMatches) {
-                    yield* updateReleaseStage({
+                  if (
+                    input.saved &&
+                    ((yield* gitWorkflow.currentBranch(canonical)) !== input.branch ||
+                      (yield* gitWorkflow.resolveCommit({ cwd: canonical, revision: "HEAD" }))
+                        .commitSha !== input.saved.head ||
+                      (yield* gitWorkflow.resolveCommit({
+                        cwd: canonical,
+                        revision: input.saved.ref,
+                      })).commitSha !== input.saved.head)
+                  ) {
+                    return yield* new RecoveredWorktreeSetupError({
+                      detail: "Setup changed the saved branch or commit.",
+                    });
+                  }
+                  const completed =
+                    (yield* currentSetupMatches) &&
+                    (yield* updateReleaseStage({
                       worktreePath: canonical,
                       state: "active",
                       releaseStage: null,
                       requestJson: null,
                       holdReason: null,
                       expectedRequestJson: contents,
+                    }));
+                  if (input.saved && !completed) {
+                    return yield* new RecoveredWorktreeSetupError({
+                      detail:
+                        "The saved checkout changed during setup. Refresh the worktree queue.",
                     });
                   }
-                  if (!script?.async) yield* setupTracker.stageStatus(threadId, "agent", "done");
+                  if (!script?.async || input.saved)
+                    yield* setupTracker.stageStatus(threadId, "agent", "done");
                   yield* setupTracker.finish(threadId, "done");
                   yield* Deferred.succeed(ready, undefined);
                 }).pipe(Effect.uninterruptible),
@@ -1285,6 +1307,28 @@ export const layer: Layer.Layer<
         );
         // WorkspaceGuard owns every checkout without a release record.
         if (!released) return "unreserved" as const;
+        if (released.request.savedWork) {
+          if (
+            released.stage !== "setup" ||
+            !exists ||
+            released.request.savedWork.projectId !== input.thread.projectId
+          )
+            return yield* new RecoveredWorktreeSetupError({
+              detail: "Resume this checkout in the worktree queue before sending a message.",
+            });
+          const current = yield* gitWorkflow.resolveCommit({ cwd: canonical, revision: "HEAD" });
+          const pin = yield* gitWorkflow.resolveCommit({
+            cwd: canonical,
+            revision: released.request.durableRef,
+          });
+          if (
+            current.commitSha !== released.request.head ||
+            pin.commitSha !== released.request.head
+          )
+            return yield* new RecoveredWorktreeSetupError({
+              detail: "The restored checkout no longer matches the saved commit.",
+            });
+        }
         const verifiedRestore = !!(released.request.family || released.request.trackedModesV1);
         const worktreePath = verifiedRestore ? canonical : input.worktreePath;
         if (input.readOnly) return yield* new ReadOnlyWorktreeRecoveryError();
@@ -1373,7 +1417,7 @@ export const layer: Layer.Layer<
             worktreePath,
             branch,
           });
-          yield* gitWorkflow.pruneWorktrees({ cwd });
+          yield* gitWorkflow.pruneWorktrees({ cwd, path: worktreePath });
           const primaryRemoteName = yield* gitWorkflow
             .resolvePrimaryRemoteName(cwd)
             .pipe(Effect.orElseSucceed(() => null));
@@ -1412,6 +1456,9 @@ export const layer: Layer.Layer<
             canonical,
             branch,
             contents: current.contents,
+            ...(current.request.savedWork
+              ? { saved: { head: current.request.head, ref: current.request.durableRef } }
+              : {}),
           };
         });
         if (exists && released?.stage === "setup") {
@@ -1460,7 +1507,7 @@ export const layer: Layer.Layer<
           if ((yield* fileSystem.readDirectory(worktreePath)).length)
             return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
         }
-        yield* gitWorkflow.pruneWorktrees({ cwd });
+        yield* gitWorkflow.pruneWorktrees({ cwd, path: worktreePath });
         const localBranchNames = yield* gitWorkflow.listLocalBranchNames(cwd);
         const primaryRemoteName = gitWorkflow
           .resolvePrimaryRemoteName(cwd)

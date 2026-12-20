@@ -1,6 +1,7 @@
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -390,9 +391,19 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
         ? yield* setAsideZombie(worktreePath, branch)
         : undefined;
     yield* Effect.gen(function* () {
-      // Prune skips locked entries, so a stale managed lock would block its own recreation.
-      if (lock !== null) yield* gitOrFail(cwd, ["worktree", "unlock", lock.entry]);
-      yield* gitWorkflow.pruneWorktrees({ cwd });
+      const unregister = gitWorkflow.pruneWorktrees({ cwd, path: worktreePath });
+      if (lock === null) yield* unregister;
+      else
+        yield* Effect.acquireUseRelease(
+          gitOrFail(cwd, ["worktree", "unlock", lock.entry]),
+          () => unregister,
+          (_, exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.void
+              : gitOrFail(cwd, ["worktree", "lock", "--reason", lock.reason, lock.entry]).pipe(
+                  Effect.ignoreCause({ log: true }),
+                ),
+        );
       yield* recreateCheckout(input);
       if (lock === null) return;
       yield* gitOrFail(cwd, [

@@ -76,6 +76,7 @@ import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { LaunchJournal } from "../scheduledTasks/LaunchJournal.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1790,7 +1791,8 @@ const make = Effect.gen(function* () {
       ),
       Effect.ignoreCause,
       Effect.ensuring(releasePreparation(input.commandId, runId)),
-      Effect.forkIn(preparationScope),
+      HostResources.withWorkspaceDiskReservation,
+      Effect.forkIn(preparationScope, { startImmediately: true }),
     );
   });
 

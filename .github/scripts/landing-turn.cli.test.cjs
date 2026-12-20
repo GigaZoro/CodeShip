@@ -404,6 +404,33 @@ test("a partial clone's rebase that merges main's changes into every pick lands 
   }
 });
 
+test("landing lists a saved commit once with or without its checkout", () => {
+  const { root, git, clone, commit } = setup();
+  try {
+    const mine = clone("mine");
+    const base = git(mine, "rev-parse", "origin/main");
+    const dir = path.join(root, "saved");
+    git(mine, "worktree", "add", "-q", "-b", "saved", dir, base);
+    commit(dir, "saved-only.txt");
+    commit(dir, "shared.txt");
+    commit(mine, "shared.txt");
+    const head = git(dir, "rev-parse", "HEAD");
+    const ref = `refs/archive/t3-saved/${"a".repeat(64)}/${head}`;
+    git(mine, "update-ref", ref, head);
+    const read = () => overlappingWorktrees({ cwd: mine, base });
+    assert.equal(read().length, 1);
+    git(mine, "worktree", "remove", dir);
+    assert.deepEqual(
+      read().map(({ files }) => files),
+      [["shared.txt"]],
+    );
+    git(mine, "update-ref", "-d", ref);
+    assert.deepEqual(read(), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a landing lists other worktrees with unmerged work on the same files, and none that share nothing", async () => {
   const { root, git, clone, commit } = setup();
   try {

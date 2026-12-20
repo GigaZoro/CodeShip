@@ -58,6 +58,7 @@ import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
+import { SAVED_WORK_PREFIX } from "../workspace/WorktreeOwnershipStore.ts";
 import {
   isCheckOrTestCommand,
   isLandCommand,
@@ -1540,6 +1541,20 @@ const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch"
       "refs/remotes",
     ]);
     if (isDefaultBranchName(branch, defaultBranches)) return undefined;
+    // Resuming local work does not authorize publishing its history to place a child.
+    const saved = yield* git.execute({
+      operation: "MachinePlacement.readSavedWork",
+      cwd,
+      args: [
+        "for-each-ref",
+        "--merged=HEAD",
+        "--count=1",
+        "--format=%(refname)",
+        SAVED_WORK_PREFIX,
+      ],
+      env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+    });
+    if (saved.stdout.trim() || saved.stdoutTruncated || saved.stderr.trim()) return undefined;
     const upstream = yield* readLines(
       "MachinePlacement.readParentUpstream",
       ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],

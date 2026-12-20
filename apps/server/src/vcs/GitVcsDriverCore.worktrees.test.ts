@@ -2172,7 +2172,7 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
     }),
   );
 
-  it.effect("preserves an unpinned staged Windows checkout when another checkout prunes", () =>
+  it.effect("refuses to prune a missing Windows checkout with a pending removal stage", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
       const { initialBranch } = yield* initRepoWithCommit(cwd);
@@ -2188,7 +2188,8 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
       });
       const admin = yield* git(checkout, ["rev-parse", "--absolute-git-dir"]);
       yield* fs.rename(checkout, windowsRemovalStage(checkout));
-      yield* driver.pruneWorktrees({ cwd });
+      const result = yield* Effect.result(driver.pruneWorktrees({ cwd, path: checkout }));
+      assert.isTrue(Result.isFailure(result));
       assert.isTrue(yield* fs.exists(path.join(admin.trim(), "HEAD")));
       assert.include(
         yield* git(cwd, ["worktree", "list", "--porcelain"]),
@@ -2197,36 +2198,38 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   );
 
-  it.effect("prunes stale registrations when removing an already-gone worktree", () =>
-    Effect.gen(function* () {
-      const cwd = yield* makeTmpDir();
-      const { initialBranch } = yield* initRepoWithCommit(cwd);
-      const pathService = yield* Path.Path;
-      const fileSystem = yield* FileSystem.FileSystem;
-      const worktreesRoot = yield* makeTmpDir("git-worktrees-");
-      const stalePath = pathService.join(worktreesRoot, "stale");
-      const driver = yield* GitVcsDriver.GitVcsDriver;
+  it.effect(
+    "leaves unrelated missing checkouts intact when removing an already-gone worktree",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const pathService = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+        const stalePath = pathService.join(worktreesRoot, "stale");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
 
-      yield* driver.createWorktree({
-        cwd,
-        path: stalePath,
-        refName: initialBranch,
-        newRefName: "feature/stale",
-      });
-      yield* fileSystem.remove(stalePath, { recursive: true });
+        yield* driver.createWorktree({
+          cwd,
+          path: stalePath,
+          refName: initialBranch,
+          newRefName: "feature/stale",
+        });
+        yield* fileSystem.remove(stalePath, { recursive: true });
 
-      yield* driver.removeWorktree({
-        cwd,
-        path: pathService.join(worktreesRoot, "never-registered"),
-      });
+        yield* driver.removeWorktree({
+          cwd,
+          path: pathService.join(worktreesRoot, "never-registered"),
+        });
 
-      const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
-      assert.notInclude(registered, "stale");
-    }),
+        const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+        assert.include(registered, "branch refs/heads/feature/stale");
+      }),
   );
 
   it.effect(
-    "prunes an unrelated missing worktree while pinning an unpinned staged sibling on Windows",
+    "removes only the requested missing registration and leaves a staged Windows sibling alone",
     () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -2257,13 +2260,77 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
         yield* fileSystem.remove(missingCheckout, { recursive: true });
         yield* fileSystem.rename(stagedCheckout, windowsRemovalStage(stagedCheckout));
 
-        yield* driver.pruneWorktrees({ cwd });
+        yield* driver.pruneWorktrees({ cwd, path: missingCheckout });
 
         const registered = yield* git(cwd, ["worktree", "list", "--porcelain"]);
         assert.notInclude(registered, "branch refs/heads/recover-a");
         assert.include(registered, "branch refs/heads/staged-b");
-        assert.isTrue(yield* fileSystem.exists(pathService.join(stagedAdmin, "locked")));
+        assert.isTrue(yield* fileSystem.exists(pathService.join(stagedAdmin, "HEAD")));
       }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
+  it.effect(
+    "keeps a damaged sibling's staged data and history when clearing a missing checkout",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const root = yield* makeTmpDir("git-worktrees-");
+        const missing = NodePath.join(root, "missing");
+        const damaged = NodePath.join(root, "damaged");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(cwd, ["worktree", "add", "-b", "missing", missing]);
+        yield* git(missing, ["commit", "--allow-empty", "-m", "keep this commit"]);
+        const tip = yield* git(missing, ["rev-parse", "HEAD"]);
+        yield* git(cwd, ["worktree", "add", "-b", "damaged", damaged]);
+        yield* writeTextFile(damaged, "draft", "staged data");
+        yield* git(damaged, ["add", "draft"]);
+        const admin = (yield* git(damaged, ["rev-parse", "--absolute-git-dir"])).trim();
+        const snapshot = () =>
+          ["HEAD", "index", "logs/HEAD", "gitdir"].map((name) =>
+            NodeFS.readFileSync(NodePath.join(admin, name)),
+          );
+        const before = snapshot();
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.remove(missing, { recursive: true });
+        yield* fs.remove(NodePath.join(damaged, ".git"));
+
+        yield* driver.pruneWorktrees({ cwd, path: missing });
+
+        assert.deepEqual(snapshot(), before);
+        assert.strictEqual(
+          yield* fs.readFileString(NodePath.join(damaged, "draft")),
+          "staged data",
+        );
+        const listing = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+        assert.notInclude(listing, "branch refs/heads/missing");
+        assert.include(listing, "branch refs/heads/damaged");
+        assert.equal(yield* git(cwd, ["rev-parse", "refs/heads/missing"]), tip);
+      }),
+  );
+
+  it.effect("keeps the requested missing checkout's only copy of staged work", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const checkout = NodePath.join(yield* makeTmpDir("git-worktrees-"), "missing");
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      yield* git(cwd, ["worktree", "add", "-b", "draft", checkout]);
+      yield* writeTextFile(checkout, "draft", "staged work");
+      yield* git(checkout, ["add", "draft"]);
+      const admin = (yield* git(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+      const fs = yield* FileSystem.FileSystem;
+      const index = yield* fs.readFile(NodePath.join(admin, "index"));
+      yield* fs.remove(checkout, { recursive: true });
+
+      for (const action of [
+        driver.pruneWorktrees({ cwd, path: checkout }),
+        driver.removeWorktree({ cwd, path: checkout, force: true }),
+      ]) {
+        assert.isTrue(Result.isFailure(yield* Effect.result(action)));
+        assert.deepEqual(yield* fs.readFile(NodePath.join(admin, "index")), index);
+      }
+    }),
   );
 
   it.effect("reads localStatus branch names starting with '(' accurately", () =>

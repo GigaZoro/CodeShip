@@ -452,6 +452,9 @@ test(
       git(remoteSeed, "push", "-q", "origin", `${stubTip}:${stagingRef}`);
 
       const remoteCheckout = clone("remote-sigterm-checkout");
+      const offlineCheckout = path.join(root, "offline");
+      git(remoteCheckout, "worktree", "add", "-q", "-b", "offline", offlineCheckout);
+      fs.rmSync(offlineCheckout, { recursive: true });
       const remoteTmp = path.join(root, "remote-sigterm-tmp");
       fs.mkdirSync(remoteTmp, { recursive: true });
       const remoteChildStopped = path.join(root, "remote-child-stopped");
@@ -498,6 +501,10 @@ test(
       assert.equal(fs.readFileSync(remoteChildStopped, "utf8"), "term");
       assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
       assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");
+      assert.match(
+        git(remoteCheckout, "worktree", "list", "--porcelain"),
+        /branch refs\/heads\/offline/,
+      );
       assert.deepEqual(fs.readdirSync(remoteTmp), []);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });

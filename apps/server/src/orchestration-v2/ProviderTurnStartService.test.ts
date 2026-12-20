@@ -4201,6 +4201,90 @@ effectIt.effect(
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
+effectIt.effect.each(["ready", "branch moved", "pin lost"] as const)(
+  "waits for saved work setup before opening a provider (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-saved-setup-" }),
+      );
+      const project = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "checkout");
+      const dbPath = yield* initOwnershipDb(path.join(root, "state"));
+      yield* fs.makeDirectory(project);
+      makeGitProject(project);
+      const branch = "feature/restore";
+      gitSync(project, ["worktree", "add", "-q", "-b", branch, worktreePath]);
+      const head = gitSync(project, ["rev-parse", "HEAD"]).trim();
+      const generation = "a".repeat(64);
+      const durableRef = `refs/archive/t3-saved/${generation}/${head}`;
+      gitSync(project, ["update-ref", durableRef, head]);
+      yield* seedReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "active",
+        releaseStage: "setup",
+        request: {
+          worktreePath,
+          branch,
+          durableRef,
+          head,
+          identity: "v2/original",
+          directoryIdentity: "v2/checkout",
+          threadId: ThreadId.make("thread-native-account-command"),
+          runId: RunId.make("finished"),
+          savedWork: {
+            generation,
+            projectId: ProjectId.make("project-native-account-command"),
+            common: path.join(project, ".git"),
+          },
+        },
+      });
+      const started = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        fileSystem: fs,
+        worktreesDir,
+        worktreePath,
+        workspaceRoot: project,
+        gitWorkflow,
+        failReadsAfterRunning: true,
+        runSetup: () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.as({
+              status: "started",
+              scriptId: "install",
+              scriptName: "Install",
+              scriptCommand: "install",
+              terminalId: "setup-install",
+              cwd: worktreePath,
+              async: true,
+              completion: Deferred.await(done),
+            } as const),
+          ),
+      });
+      const start = yield* harness.start.pipe(Effect.forkScoped);
+      yield* Effect.raceFirst(Deferred.await(started), Fiber.join(start));
+      expect(
+        yield* Deferred.isDone(started),
+        JSON.stringify(harness.projection().turnItems.at(-1)),
+      ).toBe(true);
+      expect(harness.open).not.toHaveBeenCalled();
+      if (scenario === "branch moved") gitSync(worktreePath, ["switch", "-c", "moved"]);
+      if (scenario === "pin lost") gitSync(project, ["update-ref", "-d", durableRef]);
+      yield* Deferred.succeed(done, { exitCode: 0, durationMs: 0 });
+      yield* Fiber.join(start);
+      expect(harness.open).toHaveBeenCalledTimes(scenario === "ready" ? 1 : 0);
+      expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(
+        scenario === "ready" ? null : "setup",
+      );
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
 effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting run", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

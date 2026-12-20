@@ -31,7 +31,7 @@ import { folderHoldersOf, formatFolderHolders } from "../process/windowsFolderHo
 import { matchesSavedCaches } from "../workspace/setupCacheBackup.ts";
 import { verifyCopies, verifySavedPair, type SavedCopy } from "../workspace/worktreeBackup.ts";
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
-import type { ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
+import { gitObjectIdPattern, type ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { removeEmptyDirectory } from "./removeEmptyDirectory.ts";
 
@@ -97,6 +97,68 @@ export const listWindowsRemovalStages = Effect.fn("WorktreeRemoval.listStages")(
   }
   return matches;
 });
+
+// Git omits the registration id from worktree list and skips its normal clean-index
+// check if the checkout is gone. A basename alone never identifies the right index.
+export const missingWorktreeRegistration = (common: string, target: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const registrations = NodePath.join(common, "worktrees");
+      const pointer = NodePath.join(target, ".git");
+      for (const entry of await NodeFSP.readdir(registrations, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const admin = NodePath.join(registrations, entry.name);
+        const file = NodePath.join(admin, "gitdir");
+        const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
+        if (!stat?.isFile() || stat.size > 64 * 1024) continue;
+        const back = gitOutputLine(await NodeFSP.readFile(file, "utf8"));
+        if (NodePath.relative(NodePath.resolve(admin, back), pointer) !== "") continue;
+        const names = await NodeFSP.readdir(admin, { withFileTypes: true });
+        const regular = new Set(names.filter((item) => item.isFile()).map((item) => item.name));
+        if (!["HEAD", "gitdir", "commondir", "index"].every((name) => regular.has(name)))
+          return null;
+        const dir = gitOutputLine(
+          await NodeFSP.readFile(NodePath.join(admin, "commondir"), "utf8"),
+        );
+        if (NodePath.relative(NodePath.resolve(admin, dir), common) !== "") return null;
+        const tips = new Set<string>();
+        let commitMessage: Buffer | undefined;
+        for (const item of names) {
+          const { name } = item;
+          let path = NodePath.join(admin, name);
+          if (item.isDirectory() && name === "refs" && !(await NodeFSP.readdir(path)).length)
+            continue;
+          if (item.isDirectory() && name === "logs") {
+            if ((await NodeFSP.readdir(path)).some((log) => log !== "HEAD")) return null;
+            path = NodePath.join(path, "HEAD");
+          } else if (!item.isFile()) return null;
+          else if (["HEAD", "gitdir", "commondir", "index", setupProofName].includes(name))
+            continue;
+          else if (!["ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG"].includes(name)) return null;
+          const info = await NodeFSP.lstat(path);
+          if (!info.isFile() || info.size > 4 * 1024 * 1024) return null;
+          if (name === "COMMIT_EDITMSG") {
+            commitMessage = await NodeFSP.readFile(path);
+            continue;
+          }
+          for (const line of (await NodeFSP.readFile(path, "utf8"))
+            .split(/\r?\n/)
+            .filter(Boolean)) {
+            const hashes = name === "logs" ? line.split(" ", 2) : line.split("\t", 1);
+            if (name === "logs" && hashes.length !== 2) return null;
+            for (const hash of hashes) {
+              if (!gitObjectIdPattern.test(hash)) return null;
+              if (!/^0+$/.test(hash)) tips.add(hash);
+              if (tips.size > 256) return null;
+            }
+          }
+        }
+        return { admin, tips, commitMessage };
+      }
+      return null;
+    },
+    catch: removalIoError("inspect registration", target),
+  });
 
 export const gitFileIdentity = (file: string) =>
   Effect.tryPromise({
