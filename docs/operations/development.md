@@ -91,10 +91,11 @@ A run under the landing turn stops every remaining step at its first failure ins
 once that cache reaches 1 GiB, runs start a new one, and a cache is removed after three days
 without a run. While the tests run, the step publishes the groups that passed every 15 seconds,
 and again when it ends, even after a timeout or interruption, each time only if HEAD and runtime
-inputs still match. A change to either fails the test step and stops its publishing. A force-killed
-run loses the groups no publish has reached yet: those that passed after its last publish, or whose
-publish failed or found the inputs could not be compared. The summary names a publish that failed,
-and later runs rerun its groups. Retries and rebases across
+inputs still match. A difference while the tests run holds back only that publish, since a test's
+own scratch files come and go; one still there when the tests end fails the test step, which names
+what differs. A force-killed run loses the groups no publish has reached yet: those that passed
+after its last publish, or whose publish failed or found the inputs changed or impossible to
+compare. The summary names a publish that failed, and later runs rerun its groups. Retries and rebases across
 worktrees and chats, each with its own install, reuse a group when the tree's file modes, link
 targets and gitlinks, execute access, the group's inputs, install state, tracked environment, user,
 umask, and host capabilities match, at any commit. A group's inputs are the checkout files its tests
