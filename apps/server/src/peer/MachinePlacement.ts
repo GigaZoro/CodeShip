@@ -58,7 +58,7 @@ import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
-import { SAVED_WORK_PREFIX } from "../workspace/WorktreeOwnershipStore.ts";
+import { gitObjectIdPattern, SAVED_WORK_PREFIX } from "../workspace/WorktreeOwnershipStore.ts";
 import {
   isCheckOrTestCommand,
   isLandCommand,
@@ -1541,20 +1541,6 @@ const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch"
       "refs/remotes",
     ]);
     if (isDefaultBranchName(branch, defaultBranches)) return undefined;
-    // Resuming local work does not authorize publishing its history to place a child.
-    const saved = yield* git.execute({
-      operation: "MachinePlacement.readSavedWork",
-      cwd,
-      args: [
-        "for-each-ref",
-        "--merged=HEAD",
-        "--count=1",
-        "--format=%(refname)",
-        SAVED_WORK_PREFIX,
-      ],
-      env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
-    });
-    if (saved.stdout.trim() || saved.stdoutTruncated || saved.stderr.trim()) return undefined;
     const upstream = yield* readLines(
       "MachinePlacement.readParentUpstream",
       ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
@@ -1563,6 +1549,45 @@ const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch"
     const target = yield* resolvePushTarget(cwd, { branch, hasUpstream: upstream.length > 0 });
     if (target === null || isDefaultBranchName(target.branchName, defaultBranches)) {
       return undefined;
+    }
+    // Resuming work does not authorize publishing it. A pin already on the destination
+    // should not prevent placement of every later branch descended from it.
+    const env = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_NO_REPLACE_OBJECTS: "1" };
+    const saved = yield* git.execute({
+      operation: "MachinePlacement.readSavedWork",
+      cwd,
+      args: ["for-each-ref", "--merged=HEAD", "--format=%(objectname)", SAVED_WORK_PREFIX],
+      env,
+    });
+    if (saved.stdoutTruncated || saved.stderrTruncated || saved.stderr.trim()) return undefined;
+    if (saved.stdout.trim()) {
+      const tips = new Set(saved.stdout.trim().split(/\r?\n/));
+      if (
+        !/^[\w.-]+$/.test(target.remoteName) ||
+        ![...tips].every((tip) => gitObjectIdPattern.test(tip))
+      )
+        return undefined;
+      const privateWork = yield* git.execute({
+        operation: "MachinePlacement.checkSavedWorkAtDestination",
+        cwd,
+        args: [
+          "rev-list",
+          "--max-count=1",
+          "--not",
+          `--remotes=${target.remoteName}`,
+          "--not",
+          "--stdin",
+        ],
+        env,
+        stdin: [...tips].join("\n") + "\n",
+      });
+      if (
+        privateWork.stdoutTruncated ||
+        privateWork.stderrTruncated ||
+        privateWork.stdout.trim() ||
+        privateWork.stderr.trim()
+      )
+        return undefined;
     }
     return branch;
   });

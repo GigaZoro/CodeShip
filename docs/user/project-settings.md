@@ -730,6 +730,9 @@ On mobile, open **Settings → Worktrees**. Select the machine that owns the pro
 **Unload** keeps the local branch and pins the exact commit in the same Git repository.
 It queues just the selected working folder for removal. Nothing is uploaded. A local save
 cannot protect against losing the repository or the machine. Keep a separate backup for that.
+The saved commit stays pinned locally after you resume or cancel. You can list these recovery
+points with `git for-each-ref refs/archive/t3-saved/`. Once a commit reaches the destination
+remote, its local pin no longer keeps new branches on this machine.
 
 Only a completed, idle chat with its own managed checkout can unload. CodeShip checks that
 Git can recreate the files offline. It keeps the folder if it finds uncommitted changes,
@@ -744,6 +747,10 @@ project setup before the agent starts. If the branch moved, its name was reused 
 is occupied, CodeShip leaves the other work alone and keeps the saved commit.
 If the machine is short of space, you can keep unloading eligible folders. Resume waits
 until the machine has enough free space for a checkout and project setup.
+Starting a chat in the existing project only needs the smaller Git safety margin of 1 GiB.
+
+If a worktree folder disappears outside CodeShip, recovery also protects commits left behind
+by an amend, rebase or reset. You can find them with `git for-each-ref refs/archive/t3-orphaned/`.
 
 From the CLI, use `t3 thread worktree-queue list` with an optional `--search` or `--after`.
 Use the thread ID and full generation from that list with

@@ -11,6 +11,7 @@ const {
 const { land, main, pushChecked } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { watchPushRecord } = require("./landing-turn.records.testkit.cjs");
+const { GIT_OUTPUT_MAX_BYTES } = require("./git-history.cjs");
 
 test("a push of a commit checked elsewhere lands that commit while its record shows the push, and stops when its checkout left it", async (t) => {
   const { root, origin, git, clone, commit } = setup();
@@ -417,6 +418,14 @@ test("landing lists a saved commit once with or without its checkout", () => {
     const head = git(dir, "rev-parse", "HEAD");
     const ref = `refs/archive/t3-saved/${"a".repeat(64)}/${head}`;
     git(mine, "update-ref", ref, head);
+    execFileSync("git", ["-C", mine, "update-ref", "--stdin"], {
+      input: Array.from(
+        { length: 257 },
+        (_, index) =>
+          `create refs/archive/t3-saved/${String(index).padStart(64, "0")}/${base} ${base}\n`,
+      ).join(""),
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
+    });
     const read = () => overlappingWorktrees({ cwd: mine, base });
     assert.equal(read().length, 1);
     git(mine, "worktree", "remove", dir);

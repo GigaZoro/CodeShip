@@ -1088,14 +1088,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     // already falls back to the source directory when Git cannot locate its metadata.
     const writes =
       input.createsWorktree && metadata.length > 0 ? metadata : [...roots, ...metadata];
-    const installs = input.createsWorktree
-      ? requestedCount
-      : input.wakeThreadId !== undefined ||
-          input.checkoutPath != null ||
-          input.scheduledPurpose === "drain" ||
-          input.scheduledPurpose === "slot_move"
-        ? "existing"
-        : 0;
+    const installs = input.createsWorktree ? Math.max(1, requestedCount) : "existing";
     const diskShortage = yield* checkWorkspaceDisk(writes, destination ?? undefined, installs);
     if (!diskShortage) return { targets };
     const keys = targets[0]?.keys ?? [];

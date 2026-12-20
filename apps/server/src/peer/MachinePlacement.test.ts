@@ -2749,16 +2749,33 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     readonly pushesTo?: string;
     readonly pushes: Array<string>;
     readonly pushFails?: boolean;
-    readonly savedLocally?: boolean;
+    readonly saved?: "private" | "on origin" | "on another remote" | "mixed";
   }): MachinePlacement.ResolveAutomaticPlacementInput["git"] => {
     let pushed = false;
     return {
-      execute: ({ args }) => {
+      execute: ({ args, stdin }) => {
         if (args[0] === "branch") return runGit(pushed ? "  origin/feature\n" : "");
         if (args[0] === "symbolic-ref")
           return runGit(input.branch === null ? "" : `${input.branch}\n`);
-        if (args.includes("refs/archive/t3-saved/"))
-          return runGit(input.savedLocally ? "refs/archive/t3-saved/generation/head\n" : "");
+        if (args.includes("refs/archive/t3-saved/")) {
+          if (!input.saved) return runGit("");
+          const heads =
+            input.saved === "mixed" ? ["a".repeat(40), "b".repeat(40)] : ["a".repeat(40)];
+          return runGit(heads.join("\n") + "\n");
+        }
+        if (args[0] === "rev-list") {
+          assert.deepEqual(args, [
+            "rev-list",
+            "--max-count=1",
+            "--not",
+            "--remotes=origin",
+            "--not",
+            "--stdin",
+          ]);
+          assert.include(stdin, "a".repeat(40));
+          if (input.saved === "mixed") assert.include(stdin, "b".repeat(40));
+          return runGit(input.saved === "on origin" ? "" : "b".repeat(40) + "\n");
+        }
         if (args[0] === "for-each-ref") return runGit(`${input.defaultBranch ?? "main"}\n`);
         if (args[0] === "rev-parse") return runGit("origin/main\n");
         return Effect.die(`unexpected git ${args.join(" ")}`);
@@ -2778,17 +2795,19 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     };
   };
 
-  it.effect("keeps an unpushed branch with locally saved work on its own machine", () =>
-    Effect.gen(function* () {
-      const pushes: Array<string> = [];
-      const placed = yield* place({
-        here: fullHere,
-        peers: [[PEER_A_ID, linuxPeer]],
-        git: unpushedGit({ branch: "cs/feature", pushes, savedLocally: true }),
-      });
-      assert.isUndefined(placed);
-      assert.deepEqual(pushes, []);
-    }),
+  it.effect.each(["private", "on another remote", "mixed", "on origin"] as const)(
+    "only publishes a descendant if all saved work reached the destination (%s)",
+    (saved) =>
+      Effect.gen(function* () {
+        const pushes: Array<string> = [];
+        const placed = yield* place({
+          here: fullHere,
+          peers: [[PEER_A_ID, linuxPeer]],
+          git: unpushedGit({ branch: "cs/feature", pushes, saved }),
+        });
+        assert.equal(placed, saved === "on origin" ? PEER_A_ID : undefined);
+        assert.deepEqual(pushes, saved === "on origin" ? ["/wt/parent-feature:cs/feature"] : []);
+      }),
   );
 
   it.effect("publishes the parent's unpushed branch once a peer wins, then places there", () =>

@@ -123,6 +123,7 @@ export const missingWorktreeRegistration = (common: string, target: string) =>
         if (NodePath.relative(NodePath.resolve(admin, dir), common) !== "") return null;
         const tips = new Set<string>();
         let commitMessage: Buffer | undefined;
+        let autoMergeTree: string | undefined;
         for (const item of names) {
           const { name } = item;
           let path = NodePath.join(admin, name);
@@ -134,9 +135,33 @@ export const missingWorktreeRegistration = (common: string, target: string) =>
           } else if (!item.isFile()) return null;
           else if (["HEAD", "gitdir", "commondir", "index", setupProofName].includes(name))
             continue;
-          else if (!["ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG"].includes(name)) return null;
+          else if (
+            ![
+              "ORIG_HEAD",
+              "FETCH_HEAD",
+              "COMMIT_EDITMSG",
+              "AUTO_MERGE",
+              "REBASE_HEAD",
+              "MERGE_RR",
+            ].includes(name)
+          )
+            return null;
           const info = await NodeFSP.lstat(path);
           if (!info.isFile() || info.size > 4 * 1024 * 1024) return null;
+          if (name === "MERGE_RR") {
+            if (info.size !== 0) return null;
+            continue;
+          }
+          if (name === "AUTO_MERGE" || name === "REBASE_HEAD") {
+            const marker = await NodeFSP.readFile(path, "utf8");
+            const hash = marker.slice(0, -1);
+            if (!marker.endsWith("\n") || !gitObjectIdPattern.test(hash) || /^0+$/.test(hash))
+              return null;
+            if (name === "AUTO_MERGE") autoMergeTree = hash;
+            else tips.add(hash);
+            if (tips.size > 256) return null;
+            continue;
+          }
           if (name === "COMMIT_EDITMSG") {
             commitMessage = await NodeFSP.readFile(path);
             continue;
@@ -153,7 +178,7 @@ export const missingWorktreeRegistration = (common: string, target: string) =>
             }
           }
         }
-        return { admin, tips, commitMessage };
+        return { admin, tips, commitMessage, autoMergeTree };
       }
       return null;
     },

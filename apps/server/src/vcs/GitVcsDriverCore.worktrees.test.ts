@@ -2309,6 +2309,92 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
       }),
   );
 
+  it.effect.each(["amend", "rebase", "reset"] as const)(
+    "recreates a missing checkout after %s and preserves its previous commit locally",
+    (rewrite) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const checkout = NodePath.join(yield* makeTmpDir("git-worktrees-"), "rewritten");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(cwd, ["worktree", "add", "-b", "topic", checkout]);
+        if (rewrite === "reset") {
+          yield* git(checkout, ["commit", "--allow-empty", "-m", "before reset"]);
+        }
+        yield* writeTextFile(checkout, "feature.txt", "local work");
+        yield* git(checkout, ["add", "feature.txt"]);
+        yield* git(checkout, ["commit", "-m", "original"]);
+        const original = (yield* git(checkout, ["rev-parse", "HEAD"])).trim();
+        if (rewrite === "amend") {
+          yield* git(checkout, ["commit", "--amend", "-m", "revised"]);
+        } else if (rewrite === "reset") {
+          yield* git(checkout, ["reset", "--hard", "HEAD~"]);
+        } else {
+          yield* git(cwd, ["commit", "--allow-empty", "-m", "new base"]);
+          yield* git(checkout, ["rebase", (yield* git(cwd, ["rev-parse", "HEAD"])).trim()]);
+        }
+        const revised = yield* git(checkout, ["rev-parse", "HEAD"]);
+        assert.notEqual(original, revised.trim());
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.remove(checkout, { recursive: true });
+        yield* driver.pruneWorktrees({ cwd, path: checkout });
+        yield* git(cwd, ["worktree", "add", checkout, "topic"]);
+        assert.equal(yield* git(checkout, ["rev-parse", "HEAD"]), revised);
+        if (rewrite === "reset") {
+          assert.isFalse(yield* fs.exists(NodePath.join(checkout, "feature.txt")));
+        } else {
+          assert.equal(
+            yield* fs.readFileString(NodePath.join(checkout, "feature.txt")),
+            "local work",
+          );
+        }
+        const pinned = yield* git(cwd, [
+          "for-each-ref",
+          "--format=%(objectname)",
+          "refs/archive/t3-orphaned/",
+        ]);
+        assert.deepEqual(pinned.trim().split("\n"), [original]);
+      }),
+  );
+
+  it.effect.each([
+    "draft",
+    "auto-merge",
+    "invalid rebase tip",
+    "merge conflict",
+    "pin collision",
+  ] as const)("keeps the missing registration when recovery would lose data (%s)", (risk) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const checkout = NodePath.join(yield* makeTmpDir("git-worktrees-"), "missing");
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      yield* git(cwd, ["worktree", "add", "-b", "topic", checkout]);
+      yield* git(checkout, ["commit", "--allow-empty", "-m", "original"]);
+      const original = (yield* git(checkout, ["rev-parse", "HEAD"])).trim();
+      yield* git(checkout, ["commit", "--allow-empty", "--amend", "-m", "revised"]);
+      const admin = (yield* git(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+      const ref = "refs/archive/t3-orphaned/" + original;
+      if (risk === "draft") yield* writeTextFile(admin, "COMMIT_EDITMSG", "private notes\n");
+      if (risk === "auto-merge") yield* writeTextFile(admin, "AUTO_MERGE", original + "\n");
+      if (risk === "invalid rebase tip") {
+        const tree = (yield* git(checkout, ["rev-parse", "HEAD^{tree}"])).trim();
+        yield* writeTextFile(admin, "REBASE_HEAD", tree + "\n");
+      }
+      if (risk === "merge conflict") yield* writeTextFile(admin, "MERGE_RR", "unresolved");
+      if (risk === "pin collision") yield* git(cwd, ["update-ref", ref, "HEAD"]);
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.remove(checkout, { recursive: true });
+      assert.isTrue(
+        Result.isFailure(yield* Effect.result(driver.pruneWorktrees({ cwd, path: checkout }))),
+      );
+      assert.isTrue(yield* fs.exists(NodePath.join(admin, "index")));
+      if (risk === "pin collision") {
+        assert.equal(yield* git(cwd, ["rev-parse", ref]), yield* git(cwd, ["rev-parse", "HEAD"]));
+      }
+    }),
+  );
+
   it.effect("keeps the requested missing checkout's only copy of staged work", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();

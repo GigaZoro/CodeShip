@@ -8818,35 +8818,65 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.mapError(unreadable),
     );
     if (!registration) return yield* refuse("The worktree has unverified Git metadata.");
-    const { admin, tips, commitMessage } = registration;
+    const { admin, tips, commitMessage, autoMergeTree } = registration;
+    const env = { GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
     const inspect = (args: string[]) =>
-      executeGit(operation, cwd, ["--git-dir", admin, "--work-tree", cwd, ...args], {
-        env: { GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" },
-      });
+      executeGit(operation, cwd, ["--git-dir", admin, "--work-tree", cwd, ...args], { env });
     yield* inspect(["diff-index", "--cached", "--quiet", head, "--"]).pipe(
       Effect.mapError((cause) => refuse("The missing checkout may have staged changes.", cause)),
     );
+    if (autoMergeTree) {
+      const tree = yield* inspect(["rev-parse", "--verify", head + "^{tree}"]);
+      if (tree.stdout.trim() !== autoMergeTree)
+        return yield* refuse("The checkout has an unpreserved auto-merge tree.");
+    }
+    tips.add(head);
     if (commitMessage?.length) {
-      const message = yield* inspect(["log", "-z", "-1", "--format=%B", head, "--"]);
+      // A reset leaves the previous commit's message in COMMIT_EDITMSG.
+      const messages = yield* inspect([
+        "log",
+        "-z",
+        "--no-walk=unsorted",
+        "--format=%B",
+        ...tips,
+        "--",
+      ]);
       if (
-        message.stdoutTruncated ||
-        !message.stdout.endsWith("\0") ||
-        !commitMessage.equals(Buffer.from(message.stdout.slice(0, -1)))
+        messages.stdoutTruncated ||
+        !messages.stdout.endsWith("\0") ||
+        !messages.stdout.split("\0").some((message) => commitMessage.equals(Buffer.from(message)))
       )
         return yield* refuse("The checkout contains a draft commit message.");
     }
-    tips.add(head);
-    const history = yield* inspect([
-      "rev-list",
-      "--max-count=1",
-      ...tips,
-      "--not",
-      "--branches",
-      "--tags",
-      "--remotes",
-    ]);
-    if (history.stdout.trim())
-      return yield* refuse("The checkout has history outside the repository's branches and tags.");
+    // Amend and rebase can leave the last reference to a commit in the missing folder's reflog.
+    const archive = "refs/archive/t3-orphaned/";
+    const remaining = new Set(tips);
+    // rev-list silently skips a tree or blob passed in place of a commit.
+    const commits = [...tips].map((tip) => tip + "^{commit}");
+    for (;;) {
+      const history = yield* inspect([
+        "rev-list",
+        "--max-count=256",
+        ...commits,
+        "--not",
+        "--branches",
+        "--tags",
+        "--remotes",
+        "--glob=" + archive + "*",
+      ]);
+      if (history.stdoutTruncated || history.stderr.trim())
+        return yield* refuse("Could not verify the checkout's history.");
+      if (!history.stdout.trim()) break;
+      const unprotected = history.stdout
+        .trim()
+        .split(/\r?\n/)
+        .filter((tip) => remaining.delete(tip));
+      if (!unprotected.length) return yield* refuse("Could not preserve the checkout's history.");
+      yield* runGit(operation, cwd, ["update-ref", "--no-deref", "--stdin"], {
+        env,
+        stdin: unprotected.map((tip) => `create ${archive}${tip} ${tip}\n`).join(""),
+      }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
+    }
     // An empty placeholder blocks Git's targeted removal. Never recurse into it.
     if (yield* directoryEntryExists(target).pipe(Effect.mapError(unreadable))) {
       const real = yield* existingWorkspacePath(target).pipe(Effect.mapError(unreadable));

@@ -2379,6 +2379,7 @@ function overlappingWorktrees({ cwd, base, report = () => {} }) {
     cwd,
     [
       "for-each-ref",
+      `--no-merged=${base}`,
       "--count=257",
       "--format=%(refname) %(objectname) %(symref)",
       "refs/archive/t3-saved/",

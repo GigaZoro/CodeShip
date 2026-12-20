@@ -1110,37 +1110,40 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
-  it.effect("honors the machine disk floor for new work but leaves an existing chat usable", () =>
-    Effect.gen(function* () {
-      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-      const input = { projectId: NONGIT_PROJECT_ID };
-      const failure = yield* admission.check({ ...input, createsWorktree: true });
-      assert.isFalse(failure.allowed);
-      assert.include(
-        RepoConcurrencyAdmission.formatRepoConcurrencyFailure(failure).message,
-        "93 GiB",
-      );
-      assert.isFalse((yield* admission.check(input)).allowed);
-      assert.isTrue((yield* admission.check({ ...input, checkoutPath: "/existing" })).allowed);
-      assert.isTrue((yield* admission.check({ ...input, scheduledPurpose: "drain" })).allowed);
-      assert.isTrue(
-        (yield* admission.check({ ...input, wakeThreadId: ThreadId.make("existing") })).allowed,
-      );
-    }).pipe(
-      Effect.provide(
-        makeAdmissionLayer({
-          options: { worktreesDirectory: Effect.succeed("/checkout") },
-          statfs: async () => ({
-            blocks: 930 * GIB,
-            bsize: 1,
-            bavail: 20 * GIB,
-            volumeId: "disk",
-            floorBytes: 93 * GIB,
-            reservationBytes: 4 * GIB,
+  it.effect(
+    "reserves the machine disk floor for checkouts and lets a new chat reuse the project",
+    () =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const input = { projectId: NONGIT_PROJECT_ID };
+        const failure = yield* admission.check({ ...input, createsWorktree: true });
+        assert.isFalse(failure.allowed);
+        assert.include(
+          RepoConcurrencyAdmission.formatRepoConcurrencyFailure(failure).message,
+          "93 GiB",
+        );
+        assert.isTrue((yield* admission.check(input)).allowed);
+        assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
+        assert.isTrue((yield* admission.check({ ...input, checkoutPath: "/existing" })).allowed);
+        assert.isTrue((yield* admission.check({ ...input, scheduledPurpose: "drain" })).allowed);
+        assert.isTrue(
+          (yield* admission.check({ ...input, wakeThreadId: ThreadId.make("existing") })).allowed,
+        );
+      }).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            options: { worktreesDirectory: Effect.succeed("/checkout") },
+            statfs: async () => ({
+              blocks: 930 * GIB,
+              bsize: 1,
+              bavail: 20 * GIB,
+              volumeId: "disk",
+              floorBytes: 93 * GIB,
+              reservationBytes: 4 * GIB,
+            }),
           }),
-        }),
+        ),
       ),
-    ),
   );
 
   it.effect(
