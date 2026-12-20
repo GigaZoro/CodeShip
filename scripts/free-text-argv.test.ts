@@ -8,15 +8,16 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import remarkParse from "remark-parse";
 import ts from "typescript-legacy";
+import { unified } from "unified";
 import { describe, expect, it } from "vite-plus/test";
 
 import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
 
 // SentinelOne on a managed Mac kills a node process (exit 137, no output) when its working directory
 // joined with its last argument passes 1 KiB (AB#13767), so instructions pass comments, briefs and
-// tool arguments by file or stdin. agent-config's tools/tests/free-text-argv.test.mjs holds the
-// same rule table: change both together.
+// tool arguments by file or stdin.
 const root = NodePath.resolve(import.meta.dirname, "..");
 const INPUTS = [
   ".agents/skills/**/*.md",
@@ -29,25 +30,29 @@ const INPUTS = [
 // Release notes record what shipped; agents do not follow them.
 const NOT_INSTRUCTIONS = ["docs/release-notes.md", "docs/release-notes.d/*.md"];
 
-const TOKEN = String.raw`(?:'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s;&|<>'"\x60])+`;
-const EXPANSION = String.raw`"?\$(?:\{[^}\n]*\}|\([^)\n]*\)|[A-Za-z_]\w*)"?`;
+// A backtick quotes a command substitution in shell, which is one word however many blanks it holds.
+const TOKEN = String.raw`(?:'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|\x60[^\x60\n]*\x60|[^\s;&|<>'"\x60])+`;
+const EXPANSION = String.raw`"?(?:\$(?:\{[^}\n]*\}|\([^)\n]*\)|[A-Za-z_]\w*)|\x60[^\x60\n]*\x60)"?`;
 // A lone `-` reads stdin; `@path` is the Azure CLI's file form.
 const LONE_DASH = String.raw`-(?![\w-])`;
 const NOT_FILE_FORM = String.raw`(?!${LONE_DASH}|@)`;
 // A redirect after the last argument leaves it last. Each operator reads one way, and a descriptor number
 // follows a blank, as the shell reads them.
 const REDIRECT = String.raw`(?:[ \t]+(?:\d+|\*)|[ \t]*&?)(?:>>?|<<<|<<-|<<(?![-<])|<(?!<))(?:&\d+|[ \t]*[^\s;&|<>)]+)`;
+// An interpreter's options come before its script, or before the code of -c and -e, which is then the
+// first word after them; everything after that word is the script's argv.
+const OPTIONS = String.raw`(?:[ \t]+-[\w-]+(?:=${TOKEN})?)*`;
 const FREE_TEXT_ARGV_RULES = [
   {
     id: "inline-free-text-flag",
     fix: "pass the text with --<flag>-file F, or --<flag> - and the text on stdin",
-    pattern: String.raw`--(?:comment|body|criteria|text|input|reason|description|done|error)(?:=|[ \t]+)${NOT_FILE_FORM}[^\s\x60]`,
+    pattern: String.raw`--(?:comment|body|criteria|text|input|reason|description|done|error)(?:=|[ \t]+)${NOT_FILE_FORM}\S`,
     flags: "u",
   },
   {
     id: "trailing-expansion",
     fix: "pipe the expansion through stdin instead of passing it last to an interpreter script",
-    pattern: String.raw`(?:^|[\s;&|(])(?:node[ \t]+(?!-)${TOKEN}|(?:sh|bash|zsh)[ \t]+(?!-)${TOKEN}|python3?[ \t]+(?:-(?=[ \t])|-[cm][ \t]+${TOKEN}|(?!-)${TOKEN}))(?:[ \t]+${TOKEN})*?[ \t]+(?=["$])(?<!--[\w-]+-file[ \t]+)${EXPANSION}(?:${REDIRECT})*(?:[ \t]*(?:$|[;&|)}\n])|[ \t]+#)`,
+    pattern: String.raw`(?:^|[\s;&|(])(?:node|sh|bash|zsh|python3?)${OPTIONS}[ \t]+(?:-(?=[ \t])|(?!-)${TOKEN})(?:[ \t]+${TOKEN}(?![<>])|${REDIRECT})*?[ \t]+(?=["$\x60])(?<!--[\w-]+-file[ \t]+)${EXPANSION}(?:${REDIRECT})*(?:[ \t]*(?:$|[;&|)}\n])|[ \t]+#)`,
     flags: "u",
   },
   {
@@ -55,7 +60,7 @@ const FREE_TEXT_ARGV_RULES = [
     fix: "end the acp-mcp-call with - and feed the tool's JSON arguments on stdin",
     // PowerShell variable names ignore case; a redirect, comment or closing bracket after the `-` is not an
     // argument. acp-mcp-call reads only stdin, so `@file` is inline too.
-    pattern: String.raw`(?:\bacp-mcp-call(?:\.cmd)?|\$\{?(?:env:)?T3_ACP_MCP_CALL\}?)['"]?[ \t]+(?:['"]?[\w.-]+['"]?|<[^>\s]+>)[ \t]+(?:-[ \t]+)?(?!${LONE_DASH})(?!(?:\d+|\*)[<>])[^\s<>|;&)}\]#]`,
+    pattern: String.raw`(?:\bacp-mcp-call(?:\.cmd)?|\$\{?(?:env:)?T3_ACP_MCP_CALL\}?)['"]?[ \t]+(?:['"]?(?:[\w.-]+|\$\{?(?:env:)?\w+\}?)['"]?|<[^>\s]+>)[ \t]+(?:-[ \t]+)?(?!${LONE_DASH})(?!(?:\d+|\*)[<>])[^\s<>|;&)}\]#]`,
     flags: "iu",
   },
 ].map((rule) => ({ ...rule, re: new RegExp(rule.pattern, rule.flags) }));
@@ -113,54 +118,67 @@ interface Span {
   readonly text: string;
 }
 
-const CODE_SPAN = /(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g;
+// A run of backticks opens a code span only where the run starts, and only a run of the same length closes it.
+const CODE_SPAN = /(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g;
 const codeSpans = ({ line, text }: Span): ReadonlyArray<Span> =>
   Array.from(text.matchAll(CODE_SPAN), (m) => ({ line, text: m[2] ?? "" }));
 
-/**
- * Inline code spans outside fences, and every fenced line. A heredoc body counts too: telling stdin from argv
- * takes more of the shell's grammar than a lint can read without misreading, and a false hit is only reworded.
- */
-function commandSpans(lines: ReadonlyArray<Span>): ReadonlyArray<Span> {
-  const spans: Array<Span> = [];
-  let fence: string | null = null;
-  for (const { line: at, text: line } of lines) {
-    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence) {
-      if (
-        marker &&
-        marker[0] === fence[0] &&
-        marker.length >= fence.length &&
-        !/\S/.test(line.slice(line.indexOf(marker) + marker.length))
-      )
-        fence = null;
-      else spans.push({ line: at, text: line });
-      continue;
-    }
-    // CommonMark: a backtick fence's info string holds no backtick, so ```x``` is a code span.
-    if (
-      marker &&
-      !(marker[0] === "`" && line.slice(line.indexOf(marker) + marker.length).includes("`"))
-    ) {
-      fence = marker;
-      continue;
-    }
-    spans.push(...codeSpans({ line: at, text: line }));
+// A shell line that ends in `\` (POSIX) or in a blank and a backtick (PowerShell) goes on on the next line.
+const CONTINUED = /(?:(?<!\\)\\|[ \t]`)$/u;
+function shellLines(lines: ReadonlyArray<Span>): ReadonlyArray<Span> {
+  const joined: Array<Span> = [];
+  let open: Span | undefined;
+  for (const span of lines) {
+    const current = open
+      ? { line: open.line, text: `${open.text.replace(CONTINUED, " ")}${span.text}` }
+      : span;
+    open = CONTINUED.test(current.text) ? current : undefined;
+    if (!open) joined.push(current);
   }
+  if (open) joined.push(open);
+  return joined;
+}
+
+const markdown = unified().use(remarkParse);
+type MarkdownNode =
+  | ReturnType<typeof markdown.parse>
+  | ReturnType<typeof markdown.parse>["children"][number];
+
+/**
+ * Inline code and every line of a code block, as CommonMark reads them. A heredoc body counts too: telling
+ * stdin from argv takes more of the shell's grammar than a lint can read without misreading, and a false hit
+ * is only reworded.
+ */
+function commandSpans(text: string): ReadonlyArray<Span> {
+  const spans: Array<Span> = [];
+  const visit = (node: MarkdownNode) => {
+    const line = node.position?.start.line ?? 1;
+    if (node.type === "inlineCode") spans.push({ line, text: node.value.replace(/\r?\n/gu, " ") });
+    else if (node.type === "code") {
+      const lines = node.value.split(/\r?\n/u);
+      // A fenced block's code starts on the line after its opening fence; an indented block's on its own.
+      const first = (node.position?.end.line ?? line) - line + 1 > lines.length ? line + 1 : line;
+      spans.push(...shellLines(lines.map((code, i) => ({ line: first + i, text: code }))));
+    } else if ("children" in node) node.children.forEach(visit);
+  };
+  visit(markdown.parse(text));
   return spans;
 }
 
 /**
  * A rendered prompt line as commands: each code span, and the line around them with each span as a word, so
- * a command in a span ends where the span does and a span inside a command still stands as its argument.
+ * a command in a span ends where the span does and a span inside a command still stands as its argument. A
+ * stdin dash or an `@file` span stays itself, so the flag before it still reads as taking a file form.
  */
 const promptCommands = (span: Span): ReadonlyArray<Span> => [
   ...codeSpans(span),
-  { line: span.line, text: span.text.replace(CODE_SPAN, "X") },
+  {
+    line: span.line,
+    text: span.text.replace(CODE_SPAN, (_, __, code: string) =>
+      /^(?:-|@\S+)$/u.test(code) ? code : "X",
+    ),
+  },
 ];
-
-const markdownLines = (text: string): ReadonlyArray<Span> =>
-  text.split(/\r?\n/u).map((line, i) => ({ line: i + 1, text: line }));
 
 const ruleHits = (spans: ReadonlyArray<Span>) =>
   spans.flatMap((span) =>
@@ -170,7 +188,7 @@ const ruleHits = (spans: ReadonlyArray<Span>) =>
     })),
   );
 
-const freeTextArgvHits = (markdown: string) => ruleHits(commandSpans(markdownLines(markdown)));
+const freeTextArgvHits = (text: string) => ruleHits(commandSpans(text));
 
 const ESCAPES: Readonly<Record<string, string>> = {
   n: "\n",
@@ -296,7 +314,7 @@ function renderedLines(source: string): ReadonlyArray<ReadonlyArray<Span>> {
 }
 
 const promptSpans = (source: string) =>
-  renderedLines(source).map((lines) => lines.flatMap(promptCommands));
+  renderedLines(source).map((lines) => shellLines(lines).flatMap(promptCommands));
 
 /** Each hit once, however many of a file's renderings show it. */
 function renderingHits(renderings: ReadonlyArray<ReadonlyArray<Span>>) {
@@ -317,16 +335,21 @@ function trackedInputs(): ReadonlyArray<{
 }> {
   const listed = NodeChildProcess.execFileSync(
     "git",
-    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    [
+      "ls-files",
+      "-z",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+      "--",
+      ...INPUTS.map((glob) => `:(glob)${glob}`),
+      ...NOT_INSTRUCTIONS.map((glob) => `:(glob,exclude)${glob}`),
+    ],
     { cwd: root, encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BYTES, timeout: 60_000 },
   );
   return listed
     .split("\0")
-    .filter(
-      (file) =>
-        INPUTS.some((glob) => NodePath.posix.matchesGlob(file, glob)) &&
-        !NOT_INSTRUCTIONS.some((glob) => NodePath.posix.matchesGlob(file, glob)),
-    )
+    .filter(Boolean)
     .flatMap((file) => {
       const full = NodePath.join(root, file);
       // A sparse checkout leaves some tracked files out of the tree.
@@ -335,7 +358,7 @@ function trackedInputs(): ReadonlyArray<{
       return [
         {
           file,
-          groups: file.endsWith(".md") ? [commandSpans(markdownLines(text))] : promptSpans(text),
+          groups: file.endsWith(".md") ? [commandSpans(text)] : promptSpans(text),
         },
       ];
     });
@@ -357,6 +380,17 @@ describe("free text on the command line", () => {
     expect(flagged(`node tools/rca.mjs decide "$brief" <<<"$x"`)).toEqual(["trailing-expansion"]);
     expect(flagged(`node tools/rca.mjs decide "$brief" # send`)).toEqual(["trailing-expansion"]);
     expect(flagged(`node s "$x" *>&1`)).toEqual(["trailing-expansion"]);
+    for (const trailing of [
+      `node --no-warnings tools/rca.mjs decide "$brief"`,
+      `node --experimental-strip-types scripts/foo.ts "$brief"`,
+      `node -e 'console.log(process.argv[1])' "$brief"`,
+      `node - "$brief"`,
+      `node tools/rca.mjs < /dev/null "$brief"`,
+      `node tools/rca.mjs 2>&1 "$brief"`,
+      `bash -e script.sh "$brief"`,
+      `python3 -u script.py "$brief"`,
+    ])
+      expect(flagged(trailing), trailing).toEqual(["trailing-expansion"]);
     for (const inline of [
       `acp-mcp-call "delegate_task" '{"task":"x"}'`,
       `acp-mcp-call delegate_task '{"prompt":"x"}'`,
@@ -368,6 +402,9 @@ describe("free text on the command line", () => {
       `& $ENV:t3_acp_mcp_call delegate_task '{}'`,
       `& 'C:\\t3\\acp-mcp-call.cmd' delegate_task '{}'`,
       `acp-mcp-call delegate_task @args.json`,
+      `acp-mcp-call "$tool" '{"task":"x"}'`,
+      `acp-mcp-call \${tool} "$json"`,
+      `& $env:T3_ACP_MCP_CALL $tool '{"task":"x"}'`,
     ])
       expect(flagged(inline), inline).toEqual(["inline-acp-arguments"]);
   });
@@ -392,6 +429,11 @@ describe("free text on the command line", () => {
     `{ '{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities - }`,
     `[ acp-mcp-call delegate_task - ]`,
     `node tools/rca.mjs decide --input-file "$brief"`,
+    `node -e "$code"`,
+    `node --input-type=module -e "$code"`,
+    `bash -c "$cmd"`,
+    `acp-mcp-call "$tool" -`,
+    `& $env:T3_ACP_MCP_CALL $tool -`,
   ])("passes %s, which carries no inline free text", (span) => {
     expect(flagged(span)).toEqual([]);
   });
@@ -409,14 +451,127 @@ describe("free text on the command line", () => {
     ],
     ["input redirects from files that start with -", `node s "$x"${"<-a".repeat(26)} word`],
     ["a long run of blanks", `node s "$x"${" ".repeat(32_000)}word`],
+    ["options before the script", `node${" -a".repeat(4000)} s "$x" word`],
+    ["redirects between arguments", `node s${" 2>a".repeat(4000)} "$x" word`],
+    ["backticks between arguments", `node s${" `a".repeat(4001)} "$x" word`],
   ])("checks a span with %s in linear time", (_, span) => {
     const cpuBefore = process.cpuUsage();
 
-    const rules = flagged(span);
+    const hits = ruleHits([{ line: 1, text: span }]);
 
     const cpu = process.cpuUsage(cpuBefore);
-    expect(rules).toEqual([]);
+    expect(hits).toEqual([]);
     expect((cpu.user + cpu.system) / 1000).toBeLessThan(250);
+  });
+
+  it("reads a TypeScript line of unclosed backtick runs in linear time", () => {
+    const line = Array.from({ length: 400 }, (_, i) => "`".repeat(i + 1)).join(" x ");
+    const cpuBefore = process.cpuUsage();
+
+    const commands = promptCommands({ line: 1, text: line });
+
+    const cpu = process.cpuUsage(cpuBefore);
+    expect(commands).toHaveLength(1);
+    expect((cpu.user + cpu.system) / 1000).toBeLessThan(250);
+  });
+
+  it.each([
+    [
+      "a code span that wraps onto the next line",
+      'Run `node ~/.agents/tools/long-term-fix.mjs comment 5\n--comment "done"` when finished.',
+      [[1, "inline-free-text-flag"]],
+    ],
+    [
+      "a code span after one that wraps",
+      "Run `cmd\n--ok`, then `acp-mcp-call delegate_task '{}'`.",
+      [[2, "inline-acp-arguments"]],
+    ],
+    [
+      "prose after a code span that wraps",
+      "Run `cmd\n--ok` (never pass --comment inline) and `acp-mcp-call delegate_task -`.",
+      [],
+    ],
+    [
+      "a code span after an unclosed run of backticks",
+      "Close a fence with ``` and run `acp-mcp-call delegate_task '{}'`.",
+      [[1, "inline-acp-arguments"]],
+    ],
+    [
+      "prose after an unclosed run of backticks",
+      "Do not use ``` (never pass --comment inline); instead run `acp-mcp-call delegate_task -`.",
+      [],
+    ],
+    [
+      "a fence in a list item",
+      "- Run:\n\n  ```sh\n  acp-mcp-call delegate_task '{}'\n  ```",
+      [[4, "inline-acp-arguments"]],
+    ],
+    [
+      "an indented code block",
+      "Run:\n\n    acp-mcp-call delegate_task '{}'",
+      [[3, "inline-acp-arguments"]],
+    ],
+    [
+      "a command substitution after a free-text flag",
+      "```sh\nnode t.mjs comment 5 --comment `cat /tmp/comment.txt`\n```",
+      [
+        [2, "inline-free-text-flag"],
+        [2, "trailing-expansion"],
+      ],
+    ],
+  ])("reads Markdown as CommonMark does: %s", (_, markdown, hits) => {
+    expect(freeTextArgvHits(markdown).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+  });
+
+  it.each([
+    ["before the last argument", 'node a.mjs `which x` "$brief"', [[2, "trailing-expansion"]]],
+    [
+      "as the last argument",
+      "node tools/rca.mjs decide `cat brief.txt`",
+      [[2, "trailing-expansion"]],
+    ],
+    ["as the code of -e", "node -e `cat code.js`", []],
+  ])("reads a backtick command substitution in a fenced command %s", (_, command, hits) => {
+    const fence = ["```sh", command, "```"].join("\n");
+    expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+  });
+
+  it.each([
+    [
+      "a POSIX line continuation",
+      [
+        "```sh",
+        `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" acp-mcp-call delegate_task - \\`,
+        "  <<'T3_ARGS'",
+        "{}",
+        "T3_ARGS",
+        "```",
+      ],
+      [],
+    ],
+    [
+      "a PowerShell line continuation",
+      [
+        "```powershell",
+        "'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities - `",
+        "  *>&1",
+        "```",
+      ],
+      [],
+    ],
+    [
+      "arguments on the continued line",
+      ["```sh", "acp-mcp-call delegate_task - \\", `  '{"task":"x"}'`, "```"],
+      [[2, "inline-acp-arguments"]],
+    ],
+  ])("reads a command continued with %s as one line", (_, fence, hits) => {
+    expect(freeTextArgvHits(fence.join("\n")).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+  });
+
+  it("reads a TypeScript command continued onto the next line as one line", () => {
+    const source =
+      'export const P = ["```sh", "acp-mcp-call delegate_task - \\\\", "  <<\'T3_ARGS\'", "```"].join("\\n");';
+    expect(renderedHits(source)).toEqual([]);
   });
 
   it("reads three backticks that close on their line as a code span, not a fence", () => {
@@ -568,14 +723,20 @@ describe("free text on the command line", () => {
       "a code span inside a fenced command",
       'export const P = ["```sh", \'node a.mjs `which x` "$brief"\', "```"].join("\\n");',
     ],
+    [
+      "a code span after an unclosed run of backticks",
+      "export const P = 'Close with ``` and run `node tools/rca.mjs decide \"$brief\"`';",
+    ],
   ])("reads a command in or around a TypeScript code span: %s", (_, source) => {
     expect(renderedHits(source).map((hit) => hit.rule)).toEqual(["trailing-expansion"]);
   });
 
-  it("reads the prose around a TypeScript code span apart from the span", () => {
-    expect(renderedHits("export const P = 'Run `acp-mcp-call delegate_task - ` now.';")).toEqual(
-      [],
-    );
+  it.each([
+    ["a command", "export const P = 'Run `acp-mcp-call delegate_task - ` now.';"],
+    ["a stdin dash", 'export const P = "Pass --comment `-` and the text on stdin.";'],
+    ["a file form", 'export const P = "Pass --body `@body.json` to az rest.";'],
+  ])("reads the prose around a TypeScript code span that holds %s apart from it", (_, source) => {
+    expect(renderedHits(source)).toEqual([]);
   });
 
   it("exempts a listed span only when nothing else on its line breaks a rule", () => {
