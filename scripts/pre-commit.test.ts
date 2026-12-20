@@ -17,7 +17,7 @@ const TOOL = "apps/server/src/mcp/toolkits/example.ts";
 const GIT_APPLY_THREE_WAY = '*" apply "*" --3way "*';
 const GIT_APPLY_PLAIN = '*" apply "*" --unidiff-zero /"*';
 const GIT_HIDE = '*" restore --worktree "*';
-const GIT_UNSTAGED_DIFF = '*" --no-textconv "*';
+const GIT_UNSTAGED_DIFF = '*" --raw -z --no-renames "*';
 
 /**
  * Runs `use` in a new repository whose commits go through the real hook, which Git runs with its own
@@ -170,10 +170,25 @@ function interceptGit(dir: string, step: GitInterception): string {
   return interceptions;
 }
 
+/** Runs the installed `vp staged` with `args` in `dir`, where it finds `interceptGit`'s script as `git`. */
+const runInstalledVpStaged = (
+  dir: string,
+  env: NodeJS.ProcessEnv,
+  args: ReadonlyArray<string>,
+): NodeChildProcess.SpawnSyncReturns<string> => {
+  const bin = NodePath.join(dir, "node_modules/.bin");
+  return NodeChildProcess.spawnSync(INSTALLED_VP, ["staged", ...args], {
+    cwd: dir,
+    env: { ...env, PATH: `${bin}${NodePath.delimiter}${env.PATH ?? ""}` },
+    encoding: "utf8",
+  });
+};
+
 /**
  * Commits through the hook and the installed `vp`: commits `base`, writes and stages `staged`, then
- * writes `unstaged`. The staged task writes `rewrite.text` to each staged file of `rewrite.files`
- * it is given. `intercepted` says whether `interceptGit` met its command.
+ * writes `unstaged` and runs `beforeCommit`. The staged task writes `rewrite.text` to each staged
+ * file of `rewrite.files` it is given. `intercepted` says whether `interceptGit` met its command.
+ * With `vpStaged`, `vp staged` runs with those arguments in place of the commit and its hook.
  */
 function commitThroughInstalledVp<T>(
   input: {
@@ -181,11 +196,13 @@ function commitThroughInstalledVp<T>(
     readonly staged: Readonly<Record<string, string>>;
     readonly unstaged: Readonly<Record<string, string>>;
     readonly rewrite: { readonly files: ReadonlyArray<string>; readonly text: string };
+    readonly beforeCommit?: (repo: Pick<InstalledVpCommit, "dir" | "run">) => void;
     readonly interceptGit?: GitInterception;
+    readonly vpStaged?: ReadonlyArray<string>;
   },
   use: (repo: InstalledVpCommit) => T,
 ): T {
-  return withHookedRepo(RUN_INSTALLED_VP, ({ dir, git, run, write }) => {
+  return withHookedRepo(RUN_INSTALLED_VP, ({ dir, env, git, run, write }) => {
     const writeAll = (files: Readonly<Record<string, string>>) => {
       for (const [file, text] of Object.entries(files)) write(file, text);
       return Object.keys(files);
@@ -199,8 +216,11 @@ function commitThroughInstalledVp<T>(
     run("commit", "-q", "--no-verify", "-m", "base");
     run("add", "--", ...writeAll(input.staged));
     writeAll(input.unstaged);
+    input.beforeCommit?.({ dir, run });
     const interceptions = input.interceptGit && interceptGit(dir, input.interceptGit);
-    const commit = git("commit", "-q", "-m", "change");
+    const commit = input.vpStaged
+      ? runInstalledVpStaged(dir, env, input.vpStaged)
+      : git("commit", "-q", "-m", "change");
     NodeFS.rmSync(NodePath.join(dir, ".git/index.lock"), { force: true });
     return use({
       commit,
@@ -218,7 +238,10 @@ function commitThroughInstalledVp<T>(
 const commitTwoPartlyStagedFiles = <T>(
   formatted: string,
   use: (repo: InstalledVpCommit) => T,
-  options: { readonly interceptGit?: GitInterception } = {},
+  options: {
+    readonly interceptGit?: GitInterception;
+    readonly vpStaged?: ReadonlyArray<string>;
+  } = {},
 ): T =>
   commitThroughInstalledVp(
     {
@@ -482,19 +505,144 @@ describe("pre-commit hook", () => {
         run("add", "--", "vite.config.ts", "notes.txt");
         write("notes.txt", "unstaged\n");
         const interceptions = interceptGit(dir, { args: GIT_HIDE, before: whileHiding });
-        const bin = NodePath.join(dir, "node_modules/.bin");
 
-        const staged = NodeChildProcess.spawnSync(INSTALLED_VP, ["staged"], {
-          cwd: dir,
-          env: { ...env, PATH: `${bin}${NodePath.delimiter}${env.PATH ?? ""}` },
-          encoding: "utf8",
-        });
+        const staged = runInstalledVpStaged(dir, env, []);
 
         expect(staged.status).not.toBe(0);
         expect(NodeFS.existsSync(interceptions)).toBe(true);
         expect(run("show", ":notes.txt")).toBe("staged");
         expect(NodeFS.readFileSync(NodePath.join(dir, "notes.txt"), "utf8")).toBe("unstaged\n");
       });
+    },
+  );
+
+  // Without a backup only its stash would hide every unstaged edit for --hide-unstaged, so they are
+  // hidden as a partly staged file's are, or putting them back from their patch writes them twice.
+  it.skipIf(isWindowsHost).each([
+    { outcome: "fails", task: "node -e process.exit(1)", status: 1 },
+    { outcome: "passes", task: "node --version", status: 0 },
+  ])(
+    "puts the unstaged part back once before a first commit when a task $outcome in vp staged --hide-unstaged",
+    ({ task, status }) => {
+      withHookedRepo(RUN_INSTALLED_VP, ({ dir, env, run, write }) => {
+        write("vite.config.ts", `export default { staged: { "*": ${JSON.stringify(task)} } };\n`);
+        write("notes.txt", "staged\n");
+        run("add", "--", "vite.config.ts", "notes.txt");
+        write("notes.txt", "staged\nPRIVATE\n");
+
+        const staged = runInstalledVpStaged(dir, env, ["--hide-unstaged"]);
+
+        expect(staged.status, staged.stderr).toBe(status);
+        expect(run("show", ":notes.txt")).toBe("staged");
+        expect(NodeFS.readFileSync(NodePath.join(dir, "notes.txt"), "utf8")).toBe(
+          "staged\nPRIVATE\n",
+        );
+      });
+    },
+  );
+
+  // With --revert the backup puts back the whole original state, so the unstaged parts' patch must
+  // not be applied as well, and the failure must not offer the backup the run then dropped.
+  it.skipIf(isWindowsHost)(
+    "reverts only through the backup, and offers no dropped backup, when a task's edit fails vp staged --fail-on-changes --revert",
+    () => {
+      commitTwoPartlyStagedFiles(
+        "formatted\n",
+        ({ commit, dir, intercepted, run }) => {
+          const read = (file: string) => NodeFS.readFileSync(NodePath.join(dir, file), "utf8");
+          expect(commit.status).not.toBe(0);
+          expect(intercepted).toBe(false);
+          expect(`${commit.stdout}${commit.stderr}`).not.toContain("git stash");
+          expect(run("stash", "list")).toBe("");
+          expect([run("show", ":notes.txt"), run("show", ":other.txt")]).toEqual([
+            "staged",
+            "ONE\ntwo\nthree",
+          ]);
+          expect([read("notes.txt"), read("other.txt")]).toEqual([
+            "unstaged\n",
+            "ONE\ntwo\nTHREE\n",
+          ]);
+        },
+        {
+          interceptGit: { args: GIT_APPLY_PLAIN, before: ":" },
+          vpStaged: ["--fail-on-changes", "--revert"],
+        },
+      );
+    },
+  );
+
+  // Git's output reaches lint-staged in chunks, and a task's edit to another file moves where they
+  // split. A character split across two chunks must not read as an edit to stage.
+  it("commits no unstaged edit of a file whose diff output splits a multibyte character", () => {
+    const unstaged = `${"€".repeat(80_000)}\n`;
+    commitThroughInstalledVp(
+      {
+        base: { "notes.txt": "base\n", "zzz.md": "base\n" },
+        staged: { "notes.txt": "staged\n" },
+        unstaged: { "zzz.md": unstaged },
+        rewrite: { files: ["notes.txt"], text: "formatted\n" },
+      },
+      ({ commit, dir, run }) => {
+        expect(commit.status, commit.stderr).toBe(0);
+        expect([run("show", "HEAD:zzz.md"), run("show", ":zzz.md")]).toEqual(["base", "base"]);
+        expect(NodeFS.readFileSync(NodePath.join(dir, "zzz.md"), "utf8")).toBe(unstaged);
+      },
+    );
+  });
+
+  // A diff driver's textconv shows people a converted text; the patch that keeps the unstaged parts
+  // must hold the file itself.
+  it("keeps the unstaged part of a partly staged file whose diff driver converts it for display", () => {
+    commitThroughInstalledVp(
+      {
+        base: {
+          ".gitattributes": "notes.txt diff=summary\n",
+          "notes.txt": "first\nsecond\n",
+          "other.txt": "one\ntwo\n",
+        },
+        staged: { "notes.txt": "first\nsecond\nstaged\n", "other.txt": "ONE\ntwo\n" },
+        unstaged: { "notes.txt": "first\nPRIVATE\nstaged\n", "other.txt": "ONE\nTWO\n" },
+        rewrite: { files: [], text: "" },
+        beforeCommit: ({ run }) => run("config", "diff.summary.textconv", "head -n 1"),
+      },
+      ({ commit, dir, run }) => {
+        const read = (file: string) => NodeFS.readFileSync(NodePath.join(dir, file), "utf8");
+        expect(commit.status, commit.stderr).toBe(0);
+        expect(run("show", "HEAD:notes.txt")).toBe("first\nsecond\nstaged");
+        expect([read("notes.txt"), read("other.txt")]).toEqual([
+          "first\nPRIVATE\nstaged\n",
+          "ONE\nTWO\n",
+        ]);
+      },
+    );
+  });
+
+  // `git status` marks a change of file type with T. A record it fails to read merges into the one
+  // before it, and the file's unstaged part is then not hidden from the tasks.
+  it.skipIf(isWindowsHost)(
+    "commits no unstaged edit a task reaches through a staged file the working tree made a symlink",
+    () => {
+      commitThroughInstalledVp(
+        {
+          base: { "a.js": "base\n", "b.js": "base\n", "secret.js": "base\n" },
+          staged: { "a.js": "staged\n", "b.js": "staged\n" },
+          unstaged: { "secret.js": "PRIVATE\n" },
+          rewrite: { files: ["a.js", "b.js"], text: "staged\n" },
+          beforeCommit: ({ dir }) => {
+            NodeFS.rmSync(NodePath.join(dir, "b.js"));
+            NodeFS.symlinkSync("secret.js", NodePath.join(dir, "b.js"));
+          },
+        },
+        ({ commit, dir, run }) => {
+          expect(commit.status, commit.stderr).toBe(0);
+          expect([run("show", "HEAD:secret.js"), run("show", ":secret.js")]).toEqual([
+            "base",
+            "base",
+          ]);
+          expect(NodeFS.readFileSync(NodePath.join(dir, "secret.js"), "utf8")).toBe("PRIVATE\n");
+          expect(NodeFS.readlinkSync(NodePath.join(dir, "b.js"))).toBe("secret.js");
+        },
+      );
     },
   );
 
