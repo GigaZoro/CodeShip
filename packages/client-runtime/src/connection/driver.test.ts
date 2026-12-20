@@ -65,13 +65,37 @@ describe("connectOverRoutes", () => {
         detail: "Waiting for approval.",
         verificationCode: "code-shown-on-host",
       });
+      const threeRoutes: ConnectionCatalogEntry = {
+        ...ENTRY,
+        alternateRoutes: [
+          ...(ENTRY.alternateRoutes ?? []),
+          { target: sshTarget("ssh-third"), profile: Option.none() },
+        ],
+      };
+      const lost = proofKeyLostError();
+      const orderings: ReadonlyArray<ReadonlyArray<ConnectionAttemptError>> = [
+        [approval, unreachable, lost],
+        [approval, lost, unreachable],
+        [unreachable, approval, lost],
+        [unreachable, lost, approval],
+        [lost, approval, unreachable],
+        [lost, unreachable, approval],
+      ];
 
-      const failure = yield* failEachRoute({
-        "ssh-first": proofKeyLostError(),
-        "ssh-second": approval,
+      const failures = yield* Effect.forEach(orderings, ([first, second, third]) => {
+        const byId: Record<string, ConnectionAttemptError> = {
+          "ssh-first": first!,
+          "ssh-second": second!,
+          "ssh-third": third!,
+        };
+        return ConnectionDriver.connectOverRoutes(
+          threeRoutes,
+          () => Effect.succeed("answered" as const),
+          (route) => Effect.fail(byId[(route.target as SshConnectionTarget).connectionId]!),
+        ).pipe(Effect.scoped, Effect.flip);
       });
 
-      expect(failure).toBe(approval);
+      expect(failures).toEqual(orderings.map(() => approval));
     }),
   );
 

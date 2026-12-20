@@ -108,7 +108,14 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       Effect.result,
     );
     if (result._tag === "Failure") {
-      if (result.failure._tag === "ConnectionTransientError") transient ??= result.failure;
+      if (result.failure._tag === "ConnectionTransientError") {
+        // Pending approval keeps its verification code ahead of ordinary transient failures.
+        if (
+          transient === undefined ||
+          (result.failure.reason === "approval-pending" && transient.reason !== "approval-pending")
+        )
+          transient = result.failure;
+      }
       // Pairing again restores a refused sign-in, so a refusal outranks a route with no sign-in.
       else if (
         blocked === undefined ||

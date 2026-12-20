@@ -552,6 +552,8 @@ describe("ConnectionCatalogDocument", () => {
     });
 
     it("proves a lost key from a pre-thumbprint token's jkt claim and replaces sibling encrypted and MagicDNS routes", () => {
+      const oldThumbprint = "a".repeat(43);
+      const newThumbprint = "b".repeat(43);
       const makeLegacyToken = (jkt: string) => {
         const payload = Buffer.from(
           JSON.stringify({
@@ -571,8 +573,14 @@ describe("ConnectionCatalogDocument", () => {
           expiresAtEpochMs: 1_000,
         });
       };
-      const legacyDead = makeLegacyToken("old-key");
-      const legacyLive = makeLegacyToken("new-key");
+      const legacyDead = makeLegacyToken(oldThumbprint);
+      const legacyLive = makeLegacyToken(newThumbprint);
+      const legacyMalformed = makeLegacyToken("   ");
+      const replacementCredential = new DpopConnectionCredential({
+        accessToken: "new-token",
+        expiresAtEpochMs: 2_000,
+        proofKeyThumbprint: newThumbprint,
+      });
       const peerRelay = address("https-relay", "https://prod-peer.t3coderelay.com/");
       const magicDnsHttp = address("magic-http", "http://remote.tailnet-1.ts.net:3773/");
       const initial = [https, magicDnsHttp, lan].reduce(
@@ -590,21 +598,30 @@ describe("ConnectionCatalogDocument", () => {
 
       const repaired = registerConnectionInCatalog(
         initial,
-        new BearerConnectionRegistration({ ...peerRelay, credential: newCredential }),
+        new BearerConnectionRegistration({ ...peerRelay, credential: replacementCredential }),
         [https.target, magicDnsHttp.target, lan.target, peerRelay.target],
       );
 
-      expect(credentialOf(repaired, peerRelay.target.connectionId)).toEqual(newCredential);
-      expect(credentialOf(repaired, https.target.connectionId)).toEqual(newCredential);
-      expect(credentialOf(repaired, magicDnsHttp.target.connectionId)).toEqual(newCredential);
+      expect(credentialOf(repaired, peerRelay.target.connectionId)).toEqual(replacementCredential);
+      expect(credentialOf(repaired, https.target.connectionId)).toEqual(replacementCredential);
+      expect(credentialOf(repaired, magicDnsHttp.target.connectionId)).toEqual(
+        replacementCredential,
+      );
       expect(credentialOf(repaired, lan.target.connectionId)).toBeUndefined();
 
       const keptUnchanged = registerConnectionInCatalog(
         savedWith(() => legacyLive),
-        new BearerConnectionRegistration({ ...https, credential: newCredential }),
+        new BearerConnectionRegistration({ ...https, credential: replacementCredential }),
         [https.target, magicDns.target],
       );
       expect(credentialOf(keptUnchanged, magicDns.target.connectionId)).toEqual(legacyLive);
+
+      const keptMalformed = registerConnectionInCatalog(
+        savedWith(() => legacyMalformed),
+        new BearerConnectionRegistration({ ...https, credential: replacementCredential }),
+        [https.target, magicDns.target],
+      );
+      expect(credentialOf(keptMalformed, magicDns.target.connectionId)).toEqual(legacyMalformed);
     });
   });
 

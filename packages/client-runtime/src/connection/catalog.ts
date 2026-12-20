@@ -81,11 +81,14 @@ export class DpopConnectionCredential extends Schema.TaggedClass<DpopConnectionC
   },
 ) {}
 
+// RFC 7638 SHA-256 JWK thumbprints are 32 bytes encoded as 43 unpadded base64url characters.
+const DPOP_THUMBPRINT_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
 const DpopSessionTokenPayload = Schema.fromJsonString(
   Schema.Struct({
     kind: Schema.Literal("session"),
     method: Schema.Literal("dpop-access-token"),
-    jkt: Schema.String.check(Schema.isNonEmpty()),
+    jkt: Schema.String.check(Schema.isPattern(DPOP_THUMBPRINT_PATTERN)),
   }),
 );
 const decodeDpopSessionTokenPayload = Schema.decodeUnknownOption(DpopSessionTokenPayload);

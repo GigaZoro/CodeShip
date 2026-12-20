@@ -571,6 +571,8 @@ describe("RemoteEnvironmentAuthorization", () => {
 
     it.effect("detects a lost key without a request from a pre-thumbprint token's jkt claim", () =>
       Effect.gen(function* () {
+        const oldThumbprint = "a".repeat(43);
+        const newThumbprint = "b".repeat(43);
         const payload = Buffer.from(
           JSON.stringify({
             v: 1,
@@ -578,7 +580,7 @@ describe("RemoteEnvironmentAuthorization", () => {
             sid: "session-1",
             sub: "one-time-token",
             method: "dpop-access-token",
-            jkt: "thumbprint-1",
+            jkt: oldThumbprint,
             rnw: 1,
             iat: 0,
             exp: 1,
@@ -592,7 +594,7 @@ describe("RemoteEnvironmentAuthorization", () => {
           responses: [],
           credentials: [["direct-1", legacyCredential]],
         });
-        yield* Ref.set(harness.thumbprint, "thumbprint-2");
+        yield* Ref.set(harness.thumbprint, newThumbprint);
 
         const failure = yield* authorize.pipe(Effect.flip, Effect.provide(harness.layer));
 
@@ -606,6 +608,7 @@ describe("RemoteEnvironmentAuthorization", () => {
       "renews a pre-thumbprint token whose jkt claim matches this device's current key",
       () =>
         Effect.gen(function* () {
+          const currentThumbprint = "a".repeat(43);
           const payload = Buffer.from(
             JSON.stringify({
               v: 1,
@@ -613,7 +616,7 @@ describe("RemoteEnvironmentAuthorization", () => {
               sid: "session-1",
               sub: "one-time-token",
               method: "dpop-access-token",
-              jkt: "thumbprint-1",
+              jkt: currentThumbprint,
               rnw: 1,
               iat: 0,
               exp: 1,
@@ -627,6 +630,7 @@ describe("RemoteEnvironmentAuthorization", () => {
             responses: [accessToken("renewed-direct-token")],
             credentials: [["direct-1", legacyCredential]],
           });
+          yield* Ref.set(harness.thumbprint, currentThumbprint);
 
           const [authorized, saved] = yield* Effect.all([authorize, stored]).pipe(
             Effect.provide(harness.layer),
@@ -635,9 +639,47 @@ describe("RemoteEnvironmentAuthorization", () => {
           expect(authorized.accessToken).toBe("renewed-direct-token");
           expect(saved).toMatchObject({
             accessToken: "renewed-direct-token",
-            proofKeyThumbprint: "thumbprint-1",
+            proofKeyThumbprint: currentThumbprint,
           });
         }),
+    );
+
+    it.effect("leaves a malformed legacy jkt claim to host-side renewal", () =>
+      Effect.gen(function* () {
+        for (const malformed of ["   ", "short", `${"a".repeat(42)}!`, `${"a".repeat(42)}=`]) {
+          const payload = Buffer.from(
+            JSON.stringify({
+              v: 1,
+              kind: "session",
+              sid: "session-1",
+              sub: "one-time-token",
+              method: "dpop-access-token",
+              jkt: malformed,
+              rnw: 1,
+              iat: 0,
+              exp: 1,
+            }),
+          ).toString("base64url");
+          const legacyCredential = new DpopConnectionCredential({
+            accessToken: `${payload}.signature`,
+            expiresAtEpochMs: 0,
+          });
+          const harness = yield* makeHarness({
+            responses: [authInvalid()],
+            credentials: [["direct-1", legacyCredential]],
+          });
+
+          const failure = yield* authorize.pipe(Effect.flip, Effect.provide(harness.layer));
+
+          expect(failure).toMatchObject({
+            _tag: "ConnectionBlockedError",
+            reason: "authentication",
+            hop: "server",
+          });
+          expect(failure.failureCause).toBeUndefined();
+          expect(requestsTo(harness, "/oauth/token")).toBe(1);
+        }
+      }),
     );
 
     it.effect("renews as before while the key is unchanged", () =>
