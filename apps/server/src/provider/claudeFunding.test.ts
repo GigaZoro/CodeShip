@@ -6,6 +6,7 @@ import {
   classifyClaudeStreamedOverageFunding,
   classifyClaudeUsageFunding,
   hasConflictingClaudeEnvOverride,
+  hasNonEmptyClaudeEnvEntry,
   hasUnsafeClaudeEnvironment,
   hasUnsafeClaudeSettingsTier,
   isClaudeOverageMetered,
@@ -251,6 +252,15 @@ describe("claudeFunding", () => {
       false,
     );
     expect(hasUnsafeClaudeSettingsTier({ forceLoginOrgUUID: ["org-a"] }, "org-b")).toBe(true);
+  });
+
+  it.each([
+    { name: "a blank-looking token", env: { CLAUDE_CODE_OAUTH_TOKEN: " " }, set: true },
+    { name: "a lower-case key", env: { claude_code_oauth_token: "sk-ant-oat01-x" }, set: true },
+    { name: "an empty token", env: { CLAUDE_CODE_OAUTH_TOKEN: "" }, set: false },
+    { name: "no token", env: {}, set: false },
+  ])("treats $name as a set CLAUDE_CODE_OAUTH_TOKEN: $set", ({ env, set }) => {
+    expect(hasNonEmptyClaudeEnvEntry(env, "CLAUDE_CODE_OAUTH_TOKEN")).toBe(set);
   });
 
   it("allows only the exact authorized ANTHROPIC_API_KEY when allowedApiKey is specified", () => {

@@ -5182,6 +5182,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 processQueues.push(processMessages);
                 return {
                   messages,
+                  ...(options?.readWorkspaceFunding === undefined
+                    ? {}
+                    : { readWorkspaceFunding: options.readWorkspaceFunding }),
                   offer: (message: SDKUserMessage) =>
                     Effect.sync(() => {
                       offeredMessages.push(message);
@@ -6705,6 +6708,155 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(layers),
         );
       },
+    );
+
+    const autoFundingAccount: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        email: "plan@example.test",
+        fundingScope: "workspace",
+      },
+      checkedAt: "2026-12-08T12:00:00.000Z",
+    };
+
+    it.effect.each([
+      { name: "a new prompt", resume: false },
+      { name: "a resumed prompt", resume: true },
+    ])(
+      "refuses $name when the included API credit runs out while Claude verifies the payer",
+      ({ resume }) => {
+        const fixtures = consolidatedCreditFixtures([]);
+        let exhausted = false;
+        const balance: ApiCreditBalance.ApiCreditBalance["Service"] = {
+          ...fixtures.balanceService,
+          assertAvailable: (instanceId) =>
+            Effect.suspend(() =>
+              exhausted
+                ? Effect.fail(
+                    new ApiCreditBalance.ApiCreditExhausted({
+                      instanceId,
+                      reason: "Included API credit grant exhausted.",
+                    }),
+                  )
+                : Effect.void,
+            ),
+        };
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          const offered = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: fixtures.environment,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                readWorkspaceFunding: () =>
+                  Effect.sync(() => {
+                    exhausted = true;
+                    return true;
+                  }),
+              });
+              yield* harness.runtime
+                .startTurn({
+                  ...makeClaudeTestTurnInput({
+                    threadId: harness.threadId,
+                    providerThread: harness.providerThread,
+                    now: yield* DateTime.now,
+                    attemptId: RunAttemptId.make(`credit-exhausted-during-payer-check:${resume}`),
+                    text: "Spend the grant",
+                    attachments: [],
+                    nativeThreadHasTurns: resume,
+                  }),
+                  ...(resume ? { resume: true as const } : {}),
+                  workspaceFundingAccount: autoFundingAccount,
+                })
+                .pipe(Effect.ignore);
+              return harness.offeredMessages.length;
+            }),
+          );
+          assert.equal(offered, 0);
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+          Effect.provide(layers),
+        );
+      },
+    );
+
+    // Turn 1 leaves a background task running; turn 2 reuses its process and fails the payer check.
+    const refusePayerOnProcessWithBackgroundWork = Effect.fnUntraced(function* (prefix: string) {
+      const processEnded = yield* Deferred.make<void>();
+      const journal = journaled([]);
+      let payerVerified = true;
+      const harness = yield* makeWakeHarnessWithOptions({
+        close: (messages) => Queue.shutdown(messages),
+        freshQueueOnReopen: true,
+        readWorkspaceFunding: () => Effect.sync(() => payerVerified),
+      }).pipe(
+        Effect.provideService(ApiCreditBalance.ApiCreditBalance, {
+          ...journal,
+          launches: {
+            ...journal.launches,
+            end: () => Deferred.succeed(processEnded, undefined).pipe(Effect.asVoid),
+          },
+        }),
+      );
+      const now = yield* DateTime.now;
+      const turn = (ordinal: number) => ({
+        ...makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make(`${prefix}:${ordinal}`),
+          text: `Request ${ordinal}`,
+          attachments: [],
+          providerTurnOrdinal: ordinal,
+        }),
+        workspaceFundingAccount: autoFundingAccount,
+      });
+      yield* harness.runtime.startTurn(turn(1));
+      yield* harness.offerAndWait(wakeTaskStarted);
+      yield* harness.offerAndWait(turnOneResult);
+      yield* Queue.take(harness.terminalReceipts);
+      payerVerified = false;
+      yield* harness.runtime.startTurn(turn(2)).pipe(Effect.ignore);
+      yield* Deferred.await(processEnded);
+      payerVerified = true;
+      return { harness, turn };
+    });
+
+    it.effect(
+      "settles the background tasks of a reused process whose payer check refuses a turn",
+      () =>
+        Effect.gen(function* () {
+          const pendingAfterRefusal = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const { harness } = yield* refusePayerOnProcessWithBackgroundWork(
+                "refused-payer-reused-process",
+              );
+              return yield* harness.hasPendingBackgroundWork;
+            }),
+          );
+          assert.isFalse(pendingAfterRefusal);
+        }).pipe(Effect.provide(layers)),
+    );
+
+    it.effect(
+      "resumes the session of a process closed by a refused payer check on the next turn",
+      () =>
+        Effect.gen(function* () {
+          const reopened = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const { harness, turn } =
+                yield* refusePayerOnProcessWithBackgroundWork("refused-payer-reopen");
+              yield* harness.runtime.startTurn(turn(3));
+              return {
+                processes: harness.processQueues.length,
+                prompts: harness.offeredMessages.length,
+                resume: harness.getOpenedOptions()?.resume,
+              };
+            }),
+          );
+          assert.deepEqual(reopened, { processes: 2, prompts: 2, resume: WAKE_NATIVE_SESSION });
+        }).pipe(Effect.provide(layers)),
     );
 
     it.effect(
@@ -11999,6 +12151,103 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         nowMs,
       ),
     ).toBe(false);
+  });
+
+  describe("Claude session funding with settings it cannot read cleanly", () => {
+    const nowIso = "2026-12-19T22:00:00.000Z";
+    const apiCreditKey = "sk-ant-unreadable-settings-fixture";
+    const setupToken = "sk-ant-oat01-unreadable-settings-fixture";
+    const expected: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        profileId: claudeOAuthTokenProfileId({ CLAUDE_CODE_OAUTH_TOKEN: setupToken })!,
+        type: "oauthToken",
+        fundingScope: "workspace",
+      },
+      checkedAt: nowIso,
+      usageLimits: {
+        checkedAt: nowIso,
+        windows: [],
+        overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+        overageObservedAt: nowIso,
+      },
+    };
+    const paths = {
+      "included API credits": {
+        env: {
+          ANTHROPIC_API_KEY: apiCreditKey,
+          CLAUDE_CODE_OAUTH_TOKEN: "",
+          CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
+        },
+        account: {
+          apiProvider: "firstParty",
+          apiKeySource: "ANTHROPIC_API_KEY",
+          tokenSource: "none",
+        },
+        options: { apiCreditKey },
+      },
+      "a setup token": {
+        env: { CLAUDE_CODE_OAUTH_TOKEN: setupToken },
+        account: { apiProvider: "firstParty", tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" },
+        options: undefined,
+      },
+    } as const;
+    const readFunding = (
+      path: keyof typeof paths,
+      settings: Record<string, unknown>,
+      launchEnv?: NodeJS.ProcessEnv,
+    ) =>
+      ClaudeAdapterV2.readClaudeSessionFunding(
+        {
+          initializationResult: async () => ({ account: paths[path].account }),
+          getSettings: async () => ({ sources: [], ...settings }),
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+            throw new Error("Neither path reads usage.");
+          },
+        },
+        launchEnv ?? paths[path].env,
+        expected,
+        undefined,
+        Date.parse(nowIso),
+        paths[path].options,
+      );
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) => [
+        { path, name: "clean settings", settings: { effective: {}, errors: [] }, verified: true },
+        {
+          path,
+          name: "errors given as text",
+          settings: { effective: {}, errors: "bad" },
+          verified: false,
+        },
+        {
+          path,
+          name: "errors given as an object",
+          settings: { effective: {}, errors: { message: "unreadable policy" } },
+          verified: false,
+        },
+        {
+          path,
+          name: "an env given as text",
+          settings: { effective: { env: "X=1" } },
+          verified: false,
+        },
+        { path, name: "a null env", settings: { effective: { env: null } }, verified: false },
+      ]),
+    )("verifies $path with $name: $verified", async ({ path, settings, verified }) => {
+      expect(await readFunding(path, settings)).toBe(verified);
+    });
+
+    it("refuses included API credits when the launch carries a blank-looking OAuth token", async () => {
+      expect(
+        await readFunding(
+          "included API credits",
+          { effective: {} },
+          { ...paths["included API credits"].env, CLAUDE_CODE_OAUTH_TOKEN: " " },
+        ),
+      ).toBe(false);
+    });
   });
 
   it.effect("stops an Auto-funded Claude turn when mid-turn telemetry reports paid overage", () =>

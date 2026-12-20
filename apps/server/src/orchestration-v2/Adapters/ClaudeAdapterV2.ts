@@ -1079,6 +1079,20 @@ export async function readClaudeExecutionProfile(query: {
 
 const ALLOWED_API_CREDIT_TOKEN_SOURCES = new Set(["none", "claude.ai", "oauth"]);
 
+// Settings Claude could not read cleanly may hide a payer override, so they verify nothing.
+function readClaudeFundingSettings(config: unknown) {
+  if (
+    !isClaudeNativeToolInputRecord(config) ||
+    (config.errors !== undefined && (!Array.isArray(config.errors) || config.errors.length > 0)) ||
+    !isClaudeNativeToolInputRecord(config.effective)
+  )
+    return undefined;
+  const settings = config.effective;
+  const overrides = settings.env;
+  if (overrides !== undefined && !isClaudeNativeToolInputRecord(overrides)) return undefined;
+  return { settings, overrides: overrides ?? {}, applied: config.applied };
+}
+
 export async function readClaudeSessionFunding(
   query: {
     readonly initializationResult: () => Promise<unknown>;
@@ -1112,14 +1126,10 @@ export async function readClaudeSessionFunding(
       return false;
     const [init, config] = await Promise.all([query.initializationResult(), query.getSettings()]);
     const account = isClaudeNativeToolInputRecord(init) ? init.account : undefined;
-    const hasMalformedApplied =
-      isClaudeNativeToolInputRecord(config) &&
-      config.applied !== undefined &&
-      !isClaudeNativeToolInputRecord(config.applied);
-    const applied =
-      isClaudeNativeToolInputRecord(config) && isClaudeNativeToolInputRecord(config.applied)
-        ? config.applied
-        : undefined;
+    const funding = readClaudeFundingSettings(config);
+    if (funding === undefined) return false;
+    const { settings, overrides, applied: appliedSettings } = funding;
+    const applied = isClaudeNativeToolInputRecord(appliedSettings) ? appliedSettings : undefined;
     // Live Claude CLI still reports `tokenSource: "claude.ai"` when a Keychain login coexists with
     // `ANTHROPIC_API_KEY`, so API-key payer verification keys on `apiKeySource` and `apiProvider`.
     if (
@@ -1129,16 +1139,11 @@ export async function readClaudeSessionFunding(
       (account.tokenSource !== undefined &&
         (typeof account.tokenSource !== "string" ||
           !ALLOWED_API_CREDIT_TOKEN_SOURCES.has(account.tokenSource))) ||
-      !isClaudeNativeToolInputRecord(config) ||
-      (Array.isArray(config.errors) && config.errors.length > 0) ||
-      !isClaudeNativeToolInputRecord(config.effective) ||
-      hasMalformedApplied ||
+      (appliedSettings !== undefined && applied === undefined) ||
       (applied?.apiProvider !== undefined && applied.apiProvider !== "firstParty")
     )
       return false;
-    const settings = config.effective;
     if (hasUnsafeClaudeSettingsTier(settings, expected.auth.workspaceId)) return false;
-    const overrides = isClaudeNativeToolInputRecord(settings.env) ? settings.env : {};
     if (hasConflictingClaudeEnvOverride(launchEnv, overrides)) return false;
     const env = {
       ...launchEnv,
@@ -1168,16 +1173,16 @@ export async function readClaudeSessionFunding(
   }
   const [init, config] = await Promise.all([query.initializationResult(), query.getSettings()]);
   const account = isClaudeNativeToolInputRecord(init) ? init.account : undefined;
+  const funding = readClaudeFundingSettings(config);
   if (
+    funding === undefined ||
     !isClaudeNativeToolInputRecord(account) ||
     account.apiProvider !== "firstParty" ||
     (account.apiKeySource !== undefined && account.apiKeySource !== "none") ||
-    (expected.usageLimits?.plan && account.subscriptionType !== expected.usageLimits.plan) ||
-    !isClaudeNativeToolInputRecord(config) ||
-    (Array.isArray(config.errors) && config.errors.length > 0) ||
-    !isClaudeNativeToolInputRecord(config.effective)
+    (expected.usageLimits?.plan && account.subscriptionType !== expected.usageLimits.plan)
   )
     return false;
+  const { settings, overrides } = funding;
   if (isSetupToken) {
     if (
       (account.tokenSource !== undefined && account.tokenSource !== "CLAUDE_CODE_OAUTH_TOKEN") ||
@@ -1190,9 +1195,7 @@ export async function readClaudeSessionFunding(
   ) {
     return false;
   }
-  const settings = config.effective;
   if (hasUnsafeClaudeSettingsTier(settings, expected.auth.workspaceId)) return false;
-  const overrides = isClaudeNativeToolInputRecord(settings.env) ? settings.env : {};
   if (hasConflictingClaudeEnvOverride(launchEnv, overrides)) return false;
   const expectedId = expected.auth.workspaceId;
   const expectedKey = expected.usageLimits?.accountKey;
@@ -16755,9 +16758,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         ) {
           live.closeRequested = true;
           live.stopping = true;
-          yield* Ref.update(queryContext, (current) => (current === live ? null : current));
-          // A process that never took a prompt created no session a later open could resume.
+          // A process that ran turns stays owned, so its exit settles their background tasks and subagents.
           if (live.lastTurn === null) {
+            yield* Ref.update(queryContext, (current) => (current === live ? null : current));
+            // A process that never took a prompt created no session a later open could resume.
             yield* Ref.update(openedNativeThreads, (current) => {
               if (!current.has(live.nativeThreadId)) return current;
               const updated = new Set(current);
@@ -18059,42 +18063,35 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
             }
             const account = turnInput.workspaceFundingAccount;
-            let apiCreditVerified = false;
             if (account) {
               yield* Effect.gen(function* () {
                 const liveFunding = querySession.query.readWorkspaceFunding;
-                const apiCreditKey = querySession.usingApiCredits
-                  ? adapterOptions.settings.billingKind === "plan" &&
-                    adapterOptions.settings.apiCreditsEnabled
-                    ? settingsSecretLiteral(adapterOptions.settings.apiKey)
-                    : ""
+                // A pay-per-use key is no included grant, so its empty expected key refuses it.
+                const fundingOptions = querySession.usingApiCredits
+                  ? {
+                      apiCreditKey:
+                        adapterOptions.settings.billingKind === "plan" &&
+                        adapterOptions.settings.apiCreditsEnabled
+                          ? settingsSecretLiteral(adapterOptions.settings.apiKey)
+                          : "",
+                    }
                   : undefined;
-                const hasUsableKey = apiCreditKey === undefined || apiCreditKey.trim().length > 0;
-                if (querySession.usingApiCredits && hasUsableKey) {
-                  yield* assertApiCredit(true);
-                  apiCreditVerified = true;
-                }
-                const included =
-                  liveFunding && hasUsableKey
-                    ? yield* (
-                        apiCreditKey === undefined
-                          ? liveFunding(account)
-                          : liveFunding(account, { apiCreditKey })
-                      ).pipe(
-                        Effect.timeout("8 seconds"),
-                        Effect.tapError((cause) =>
-                          Effect.logWarning(
-                            "orchestration-v2.claude-workspace-funding-check-failed",
-                            {
-                              threadId: turnInput.threadId,
-                              runId: turnInput.runId,
-                              causeTag: cause._tag,
-                            },
-                          ),
+                const included = liveFunding
+                  ? yield* liveFunding(account, fundingOptions).pipe(
+                      Effect.timeout("8 seconds"),
+                      Effect.tapError((cause) =>
+                        Effect.logWarning(
+                          "orchestration-v2.claude-workspace-funding-check-failed",
+                          {
+                            threadId: turnInput.threadId,
+                            runId: turnInput.runId,
+                            causeTag: cause._tag,
+                          },
                         ),
-                        Effect.orElseSucceed(() => false),
-                      )
-                    : false;
+                      ),
+                      Effect.orElseSucceed(() => false),
+                    )
+                  : false;
                 if (!included)
                   return yield* ProviderAdapter.executionProfileRefusal(
                     CLAUDE_PROVIDER,
@@ -18338,8 +18335,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       ),
                     ),
                   );
+            // The checks above wait on the CLI, so the grant is checked again just before a prompt can spend it.
+            if (userMessage !== null) yield* assertApiCredit(querySession.usingApiCredits);
             if (userMessage !== null && !turnInput.resume) {
-              if (!apiCreditVerified) yield* assertApiCredit(querySession.usingApiCredits);
               yield* attachTurn;
               yield* offerUserMessage.pipe(
                 // Only a close shuts the prompt queue, and whoever closed the query settles this turn.

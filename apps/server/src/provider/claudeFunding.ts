@@ -63,7 +63,8 @@ export function hasNonEmptyClaudeEnvEntry(
 ): boolean {
   for (const [key, value] of Object.entries(env)) {
     if (key.toUpperCase() !== upperKey) continue;
-    if (isNonEmptyEnvValue(value)) return true;
+    // Untrimmed: whether Claude reads a blank token as a login is not ours to guess.
+    if (value !== undefined && value !== null && value !== "") return true;
   }
   return false;
 }
