@@ -14,6 +14,7 @@ const RUN_INSTALLED_VP = `#!/bin/sh\nexec "${INSTALLED_VP.replaceAll("\\", "/")}
 const BUDGET_TEST = "apps/server/src/provider/AgentContextBudget.test.ts";
 const RUN_BUDGET_TEST = `vp test run ${BUDGET_TEST}`;
 const TOOL = "apps/server/src/mcp/toolkits/example.ts";
+const GIT_APPLY_THREE_WAY = '*" apply "*" --3way "*';
 
 /**
  * Runs `use` in a new repository whose commits go through the real hook, which Git runs with its own
@@ -28,7 +29,9 @@ function withHookedRepo<T>(
     readonly write: (file: string, text: string) => void;
   }) => T,
 ): T {
-  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pre-commit-"));
+  const root = NodeFS.realpathSync(
+    NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pre-commit-")),
+  );
   try {
     const repo = NodePath.join(root, "repo");
     const hooks = NodePath.join(root, "hooks");
@@ -117,14 +120,24 @@ function commitThroughHook(input: {
 interface InstalledVpCommit {
   readonly commit: NodeChildProcess.SpawnSyncReturns<string>;
   readonly dir: string;
+  readonly intercepted: boolean;
   readonly run: (...args: ReadonlyArray<string>) => string;
 }
 
 /**
+ * A git command lint-staged runs whose arguments match the shell pattern `args`, through a `git`
+ * script the hook finds first on PATH, which a POSIX shell runs: `instead` runs in its place, or
+ * `after` once it ends, in the repository's folder `$repo`.
+ */
+type GitInterception = { readonly args: string } & (
+  | { readonly instead: string }
+  | { readonly after: string }
+);
+
+/**
  * Commits through the hook and the installed `vp`: commits `base`, writes and stages `staged`, then
- * writes `unstaged`. The staged task writes `rewrite.text` to the staged file named `rewrite.file`.
- * `lockIndexAfterRestore` locks the index right after lint-staged's three-way restore, through a
- * `git` script the hook finds first on PATH, which a POSIX shell runs.
+ * writes `unstaged`. The staged task writes `rewrite.text` to the staged file `rewrite.file` when
+ * it is given that file. `intercepted` says whether `interceptGit` met its command.
  */
 function commitThroughInstalledVp<T>(
   input: {
@@ -132,7 +145,7 @@ function commitThroughInstalledVp<T>(
     readonly staged: Readonly<Record<string, string>>;
     readonly unstaged: Readonly<Record<string, string>>;
     readonly rewrite: { readonly file: string; readonly text: string };
-    readonly lockIndexAfterRestore?: boolean;
+    readonly interceptGit?: GitInterception;
   },
   use: (repo: InstalledVpCommit) => T,
 ): T {
@@ -144,27 +157,40 @@ function commitThroughInstalledVp<T>(
     write("vite.config.ts", 'export default { staged: { "*": "node format.cjs" } };\n');
     write(
       "format.cjs",
-      `const fs = require("node:fs");\nfor (const file of process.argv.slice(2)) if (require("node:path").basename(file) === ${JSON.stringify(input.rewrite.file)}) fs.writeFileSync(file, ${JSON.stringify(input.rewrite.text)});\n`,
+      `const fs = require("node:fs");\nfor (const file of process.argv.slice(2)) if (require("node:path").relative(__dirname, file) === ${JSON.stringify(input.rewrite.file)}) fs.writeFileSync(file, ${JSON.stringify(input.rewrite.text)});\n`,
     );
     run("add", "--", "vite.config.ts", "format.cjs", ...writeAll(input.base));
     run("commit", "-q", "--no-verify", "-m", "base");
     run("add", "--", ...writeAll(input.staged));
     writeAll(input.unstaged);
-    if (input.lockIndexAfterRestore) {
+    const interceptions = NodePath.join(dir, ".git/intercepted.log");
+    if (input.interceptGit) {
       const realGit = (process.env.PATH ?? "")
         .split(NodePath.delimiter)
         .map((bin) => NodePath.join(bin, "git"))
         .find((candidate) => NodeFS.existsSync(candidate));
       if (!realGit) throw new Error("git is not on PATH");
+      const step = input.interceptGit;
       write(
         "node_modules/.bin/git",
-        `#!/bin/sh\n"${realGit}" "$@"\ncode=$?\ncase " $* " in *" apply "*" --3way "*) : > "${NodePath.join(dir, ".git/index.lock")}" ;; esac\nexit $code\n`,
+        [
+          "#!/bin/sh",
+          `repo="${dir}"`,
+          `case " $* " in ${step.args})`,
+          `  echo "$*" >> "${interceptions}"`,
+          "instead" in step
+            ? `  ${step.instead}`
+            : `  "${realGit}" "$@"; code=$?; ${step.after}; exit $code`,
+          "esac",
+          `exec "${realGit}" "$@"`,
+          "",
+        ].join("\n"),
       );
       NodeFS.chmodSync(NodePath.join(dir, "node_modules/.bin/git"), 0o755);
     }
     const commit = git("commit", "-q", "-m", "change");
     NodeFS.rmSync(NodePath.join(dir, ".git/index.lock"), { force: true });
-    return use({ commit, dir, run });
+    return use({ commit, dir, intercepted: NodeFS.existsSync(interceptions), run });
   });
 }
 
@@ -175,7 +201,7 @@ function commitThroughInstalledVp<T>(
 const commitTwoPartlyStagedFiles = <T>(
   formatted: string,
   use: (repo: InstalledVpCommit) => T,
-  options: { readonly lockIndexAfterRestore?: boolean } = {},
+  options: { readonly interceptGit?: GitInterception } = {},
 ): T =>
   commitThroughInstalledVp(
     {
@@ -187,6 +213,18 @@ const commitTwoPartlyStagedFiles = <T>(
     },
     use,
   );
+
+/** The patches lint-staged kept unstaged parts in, by path. */
+const keptPatches = (dir: string): Readonly<Record<string, string>> => {
+  const runs = NodePath.join(dir, ".git/lint-staged");
+  if (!NodeFS.existsSync(runs)) return {};
+  return Object.fromEntries(
+    NodeFS.readdirSync(runs).flatMap((id) => {
+      const patch = NodePath.join(runs, id, "unstaged.patch");
+      return NodeFS.existsSync(patch) ? [[patch, NodeFS.readFileSync(patch, "utf8")]] : [];
+    }),
+  );
+};
 
 /** The result of a commit the hook let through after running `commands`. */
 const committedAfter = (...commands: ReadonlyArray<string>) => ({
@@ -247,10 +285,7 @@ describe("pre-commit hook", () => {
   // a partly staged file fails the commit and leaves the file for the developer to resolve.
   it("keeps the unstaged part in a patch when a task's edit conflicts with it", () => {
     commitTwoPartlyStagedFiles("formatted\n", ({ commit, dir, run }) => {
-      const runs = NodePath.join(dir, ".git/lint-staged");
-      const patches = NodeFS.readdirSync(runs).map((id) =>
-        NodeFS.readFileSync(NodePath.join(runs, id, "unstaged.patch"), "utf8"),
-      );
+      const patches = Object.values(keptPatches(dir));
       expect(commit.status).not.toBe(0);
       expect(patches).toEqual([expect.stringContaining("+unstaged")]);
       expect(run("status", "--porcelain", "--", "notes.txt")).toBe("UU notes.txt");
@@ -287,10 +322,89 @@ describe("pre-commit hook", () => {
     ({ formatted }) => {
       commitTwoPartlyStagedFiles(
         formatted,
-        ({ run }) => {
+        ({ intercepted, run }) => {
+          expect(intercepted).toBe(true);
           expect(run("show", ":other.txt")).toBe("ONE\ntwo\nthree");
         },
-        { lockIndexAfterRestore: true },
+        { interceptGit: { args: GIT_APPLY_THREE_WAY, after: ': > "$repo/.git/index.lock"' } },
+      );
+    },
+  );
+
+  // With no backup to revert to, lint-staged must not touch the working tree once it cannot keep the
+  // unstaged parts, nor stage anything when it has no record of what the tasks changed.
+  it.skipIf(isWindowsHost).each([
+    { step: "writing the unstaged parts' patch", args: '*" diff "*" --output "*' },
+    { step: "hiding the unstaged parts", args: '*" restore --worktree "*' },
+  ])(
+    "fails the commit and leaves the index and working tree as they were when $step fails",
+    ({ args }) => {
+      commitTwoPartlyStagedFiles(
+        "unstaged\n",
+        ({ commit, dir, intercepted, run }) => {
+          const read = (file: string) => NodeFS.readFileSync(NodePath.join(dir, file), "utf8");
+          expect(commit.status).not.toBe(0);
+          expect(intercepted).toBe(true);
+          expect([run("show", ":notes.txt"), run("show", ":other.txt")]).toEqual([
+            "staged",
+            "ONE\ntwo\nthree",
+          ]);
+          expect([read("notes.txt"), read("other.txt")]).toEqual([
+            "unstaged\n",
+            "ONE\ntwo\nTHREE\n",
+          ]);
+        },
+        { interceptGit: { args, instead: "exit 1" } },
+      );
+    },
+  );
+
+  // Once the unstaged parts are hidden, a failed commit says where they are kept. A signal ends git
+  // without an exit code, which lint-staged read as success.
+  it.skipIf(isWindowsHost).each([
+    {
+      failure: "hiding the unstaged parts fails",
+      args: '*" restore --worktree "*',
+      instead: "exit 1",
+    },
+    {
+      failure: "a signal ends the three-way restore",
+      args: GIT_APPLY_THREE_WAY,
+      instead: "kill -TERM $$",
+    },
+  ])("fails the commit, keeps the unstaged parts' patch and names it when $failure", (step) => {
+    commitTwoPartlyStagedFiles(
+      "unstaged\n",
+      ({ commit, dir, intercepted }) => {
+        const patches = keptPatches(dir);
+        expect(commit.status).not.toBe(0);
+        expect(intercepted).toBe(true);
+        expect(Object.values(patches)).toEqual([expect.stringContaining("+THREE")]);
+        expect(`${commit.stdout}${commit.stderr}`).toContain(Object.keys(patches)[0]);
+      },
+      { interceptGit: step },
+    );
+  });
+
+  // Only Windows separates folders with a backslash; elsewhere it is part of a file's name.
+  it.skipIf(isWindowsHost)(
+    "gives a task the staged file src\\file.js, not src/file.js with its unstaged edit",
+    () => {
+      commitThroughInstalledVp(
+        {
+          base: { "src/file.js": "base\n" },
+          staged: { "src\\file.js": "staged\n" },
+          unstaged: { "src/file.js": "PRIVATE\n" },
+          rewrite: { file: "src/file.js", text: "formatted\n" },
+        },
+        ({ commit, dir, run }) => {
+          expect(commit.status, commit.stderr).toBe(0);
+          expect([run("show", "HEAD:src/file.js"), run("show", ":src/file.js")]).toEqual([
+            "base",
+            "base",
+          ]);
+          expect(NodeFS.readFileSync(NodePath.join(dir, "src/file.js"), "utf8")).toBe("PRIVATE\n");
+        },
       );
     },
   );
