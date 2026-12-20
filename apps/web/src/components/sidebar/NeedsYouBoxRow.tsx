@@ -236,7 +236,10 @@ function QuestionRequest(props: {
       </RequestLine>
       {answers !== null && userInput !== null ? (
         // Buttons answer the question; the row's own click opens the thread.
-        <div className="flex flex-wrap items-center gap-x-3 ps-5 pt-1" onClick={stopRowActivation}>
+        <div
+          className="flex min-w-0 flex-wrap items-center gap-x-3 ps-5 pt-1 wrap-anywhere [--inline-button-text-align:start] [--inline-button-white-space:normal] [&_[data-slot=inline-button]]:max-w-full"
+          onClick={stopRowActivation}
+        >
           {answers.map((answer, index) => (
             <InlineButton
               key={answer.value}

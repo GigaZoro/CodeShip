@@ -4,16 +4,19 @@ import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environ
 import * as shelfHooks from "../state/olderSettledShelf";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/workspaceFocus";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { PendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
 import {
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   type LocalApi,
   ProjectId,
   ProviderInstanceId,
+  RuntimeRequestId,
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
+import { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -29,6 +32,7 @@ import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/en
 import { useConnectedEnvironmentIds, usePrimaryEnvironmentId } from "../state/environments";
 import { useManualSteps } from "../state/manualSteps";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
+import { environmentThreadDetails } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { readLocalApi } from "../localApi";
@@ -962,6 +966,60 @@ it.each([
 );
 
 // regression: AB#13543 a long answer to a question ran past the box's right edge, cut off mid-word.
+it("wraps a long question answer inside the Needs you box at the narrowest list", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const activeProject = project("active");
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([
+    { ...threadShell(activeProject.id, 0), title: "Asking", hasPendingUserInput: true },
+  ]);
+  const requests = Atom.make<PendingThreadRequests>({
+    approvals: [],
+    userInputs: [
+      {
+        requestId: RuntimeRequestId.make("request-schema"),
+        createdAt: "2024-01-01T04:00:00.000Z",
+        questions: [
+          {
+            id: "schema",
+            header: "Schema",
+            question: "Which schemas should the tool use?",
+            multiSelect: false,
+            options: [
+              {
+                label: "Strict schemas that reject unknown fields (Recommended)",
+                description: "Strict",
+              },
+              { label: "Loose", description: "Loose" },
+            ],
+          },
+        ],
+        responseCapability: "live",
+        dismissible: false,
+      },
+    ],
+  });
+  const pending = vi
+    .spyOn(environmentThreadDetails, "pendingRequestsAtom")
+    .mockReturnValue(requests);
+  stack.defer(() => pending.mockRestore());
+  await using screen = await renderSidebarColumn({
+    width: THREAD_LIST_WIDTH.narrowest,
+    height: 772,
+  });
+  const region = screen.getByRole("region", { name: "Needs you" });
+  const answer = region.getByRole("button", { name: /^Strict schemas/ });
+  await expect.element(answer).toBeVisible();
+  const box = region.element().getBoundingClientRect();
+  expect(box.width).toBeLessThan(THREAD_LIST_WIDTH.narrowest);
+  const { left, right } = answer.element().getBoundingClientRect();
+  expect([left >= box.left, right <= box.right]).toEqual([true, true]);
+});
+
 describe("sidebar filter menu", () => {
   it("opens the archived threads page without the command palette", async () => {
     const activeProject = project("active");
