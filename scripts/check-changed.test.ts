@@ -840,15 +840,49 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  // A test's own scratch executables exist only while it runs, so a check then can catch them.
   it.effect(
-    "keeps a run's passes out of the shared cache once its inputs changed, even after they change back",
+    "holds back only that publish when a check while the tests run finds a change gone again by the next",
     () =>
       Effect.gen(function* () {
         const directory = yield* slotDirectory;
         const shared = NodePath.join(directory, "shared");
         const cache = NodePath.join(directory, "private");
         storePass(shared, "earlier");
-        const answers = [["vite.config.ts"]];
+        const answers = [["apps/server/tmp/fake-bin/codex (execute bits none, now 111)"]];
+        const seen = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { finish } = yield* stageTestCache(
+              shared,
+              cache,
+              Effect.sync(() => answers.shift() ?? []),
+            );
+            storePass(cache, "group 1");
+            yield* TestClock.adjust(PUBLISH_INTERVAL);
+            const heldBack = storedPasses(shared);
+            storePass(cache, "group 2");
+            yield* TestClock.adjust(PUBLISH_INTERVAL);
+            const published = storedPasses(shared);
+            return { heldBack, published, changed: (yield* finish).changed };
+          }),
+        );
+        assert.deepStrictEqual(seen, {
+          heldBack: ["earlier"],
+          published: ["earlier", "group 1", "group 2"],
+          changed: [],
+        });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "discards the run and keeps its unpublished passes out when its inputs still differ after the tests",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const shared = NodePath.join(directory, "shared");
+        const cache = NodePath.join(directory, "private");
+        storePass(shared, "earlier");
+        const answers = [[], ["vite.config.ts"]];
         const outcome = yield* Effect.scoped(
           Effect.gen(function* () {
             const { finish } = yield* stageTestCache(
@@ -864,7 +898,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
         );
         assert.deepStrictEqual(
           [outcome.changed, storedPasses(shared)],
-          [["vite.config.ts"], ["earlier"]],
+          [["vite.config.ts"], ["earlier", "group 1"]],
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -5897,7 +5931,10 @@ const stateChangesWithMode = (
     NodeFS.mkdirSync(objects);
     const state = Effect.suspend(() =>
       checkoutState({ root, objects, tree: workingTree(root, objects) }),
-    ).pipe(Effect.provide(NodeServices.layer));
+    ).pipe(
+      Effect.map(({ digest }) => digest),
+      Effect.provide(NodeServices.layer),
+    );
     const before = yield* state;
     expect(yield* state).toBe(before);
     NodeFS.chmodSync(tool, mode);
@@ -5920,7 +5957,10 @@ it.effect("keys the checkout state on the checked tree's link targets, not on it
     NodeFS.mkdirSync(objects);
     const state = Effect.suspend(() =>
       checkoutState({ root, objects, tree: workingTree(root, objects) }),
-    ).pipe(Effect.provide(NodeServices.layer));
+    ).pipe(
+      Effect.map(({ digest }) => digest),
+      Effect.provide(NodeServices.layer),
+    );
     const before = yield* state;
     git("commit", "--allow-empty", "-m", "same tree");
     expect(yield* state).toBe(before);
@@ -6217,7 +6257,28 @@ it.skipIf(isWindowsHost)(
 
     const result = project.run();
     expect(result.status, result.stdout + result.stderr).toBe(1);
-    expect(summaryOf(result.stdout)).toContain("the checkout's file modes or untracked names");
+    expect(summaryOf(result.stdout)).toContain(".env.tool (execute bits 111, now none)");
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "names an executable a test leaves in an ignored folder when it discards the results",
+  () => {
+    using project = launcherFixture();
+    project.write(
+      "fixture.test.ts",
+      `import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+       import { it } from "vite-plus/test";
+       it("leaves a tool behind", () => {
+         mkdirSync("records", { recursive: true });
+         writeFileSync("records/made.sh", "#!/bin/sh\\n");
+         chmodSync("records/made.sh", 0o755);
+       });`,
+    );
+
+    const result = project.run();
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(summaryOf(result.stdout)).toContain("records/made.sh (execute bits none, now 111)");
   },
 );
 
