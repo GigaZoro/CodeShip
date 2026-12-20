@@ -1006,18 +1006,12 @@ describe("RepoConcurrencyAdmission.check", () => {
       ),
   );
 
-  it.effect("journals exempt and repository-less starts too, so every start has a record", () =>
+  it.effect("journals exempt starts without evaluating the gates", () =>
     Effect.gen(function* () {
       const records: Array<Record<string, unknown>> = [];
       const layer = makeAdmissionLayer({}).pipe(
         Layer.provide(gateSettings("shadow", 0)),
-        Layer.provide(
-          Layer.succeed(AdmissionJournal.AdmissionJournal, {
-            recent: Effect.succeed([]),
-            record: (decision) =>
-              Effect.sync(() => void records.push(decision as Record<string, unknown>)),
-          }),
-        ),
+        Layer.provide(recordingJournal(records)),
       );
       yield* Effect.gen(function* () {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
@@ -1164,6 +1158,40 @@ describe("RepoConcurrencyAdmission.check", () => {
       if (first.admitted) assert.isFalse(first.value.admitted);
       assert.isTrue((yield* admission.check({ projectId: OTHER_PROJECT_ID })).allowed);
     }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(gateSettings("enforce", 1))))),
+  );
+
+  it.effect.each(["shadow", "enforce"] as const)(
+    "holds a machine seat for ordinary starts without a repository (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const input = { projectId: NONGIT_PROJECT_ID };
+        const threadId = ThreadId.make("thread:scratch");
+        const activeWorkspaces: ActiveTurnWorkspace[] = [];
+        const records: Array<Record<string, unknown>> = [];
+        const layer = makeAdmissionLayer({
+          activeWorkspaces,
+          threads: new Map([[threadId, { ...gateThread, ...input }]]),
+        }).pipe(Layer.provide(gateSettings(mode, 1)), Layer.provide(recordingJournal(records)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const first = yield* admission.withReservation(input, () =>
+            admission.withReservation(input, () => Effect.void),
+          );
+          assert.isTrue(first.admitted);
+          const full = { allowed: false, gateFailure: "machine_full", activeCount: 1 } as const;
+          if (first.admitted) {
+            assert.isFalse(first.value.admitted);
+            assert.deepInclude(first.value.decision, full);
+          }
+          assert.isTrue((yield* admission.check(input)).allowed);
+          activeWorkspaces.push({ ...input, threadId, worktreePath: null });
+          assert.deepInclude(yield* admission.check(input), full);
+          assert.deepEqual(
+            records.map((record) => record.admittedWithout ?? record.gateFailure),
+            [null, "machine_full", null, "machine_full"],
+          );
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect("reserves a machine seat for a drain without a repository identity", () =>

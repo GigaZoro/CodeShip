@@ -231,7 +231,8 @@ The rest keep their slots as idle chats. Each journal line records `submittedRel
 A submitted chat that wakes takes back its slot as an idle chat would, so its wake competes only with running work.
 
 A run condition that finds no work records `no_work` even on a full machine. Live-run and memory checks still protect the check itself.
-A scheduled drain refused a seat gets priority for one local seat across repositories until it retries, including while it rechecks the queue.
+A scheduled drain that passes a preliminary capacity check has priority for one local seat until it reserves the seat or abandons the start.
+If the machine is full, the drain gets priority across repositories until it retries, including while it rechecks the queue.
 This stops another writer from taking the last seat between attempts. Other free seats remain available.
 A retry that finds no work releases priority. An abandoned retry loses it after two retry intervals or a server restart.
 Look for `reservedForDrain` on a writer's refusal in the admission journal.
@@ -247,7 +248,14 @@ If a machine cannot read its landing history, the tuner leaves the day open and 
 It makes one decision per completed UTC day and keeps the automatic cap between 3 and 8.
 It pools the machines' landing wait counts at each threshold. A median wait under 2 minutes, with at least 4 free check slots at every sample that day, raises the cap by two. A wait under 10 minutes with at least 2 free slots at every sample raises it by one when the two-slot criteria are unmet. A median wait over 60 minutes lowers the cap by two, and a wait over 30 minutes through 60 minutes lowers it by one.
 
-After installing a release with implementation admission, confirm that it writes shadow decisions and record the first-entry timestamp. Run a 24-hour shadow smoke check. Replay the preceding seven days of history using [Repository capacity replay](#repository-capacity-replay) and the landing journal. Compare legacy refusals with the new gates, review the historical memory pressure, and verify that gate reviews and continuations can drain a full buffer before enforcing. Set `T3CODE_IMPLEMENTATION_ADMISSION=enforce` on the server first. Observe it for 48 hours for OOMs, gate p95 within 15% of baseline, and any increase in conflict retries before enabling workstations. Unset the switch and restart to resume shadow mode.
+Both modes apply the machine seat limit, including to projects without a Git repository.
+The staged rollout changes which repository gate applies to ordinary writers.
+Before switching from the fleet cap to the health of main, confirm the server writes shadow decisions and record the first timestamp.
+Run a 24-hour shadow smoke check. Replay the preceding seven days using [Repository capacity replay](#repository-capacity-replay) and the landing journal.
+Compare refusals under both repository gates, review memory pressure, and verify that reviews and continuations can drain a full buffer.
+Set `T3CODE_IMPLEMENTATION_ADMISSION=enforce` on the server first. Observe the change for 48 hours before enabling it on workstations.
+Check for out-of-memory errors, a gate p95 within 15% of baseline, and any increase in conflict retries.
+To restore the fleet cap, unset the switch and restart the server. The machine seat limit still applies.
 
 ## Repository capacity replay
 

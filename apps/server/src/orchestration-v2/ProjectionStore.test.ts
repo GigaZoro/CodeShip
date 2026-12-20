@@ -3411,7 +3411,19 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
         payload,
       });
     const assertBlocked = Effect.fnUntraced(function* (expected: boolean) {
-      assert.equal(yield* store.isBlockedOnThreadWait(threadId), expected);
+      const { statements, tracer } = traceSqlStatements();
+      assert.equal(
+        yield* store.isBlockedOnThreadWait(threadId).pipe(Effect.withTracer(tracer)),
+        expected,
+      );
+      // Admission probes live work without loading the chat shell or retained history.
+      const reads = statements
+        .join("\n")
+        .matchAll(/\b(?:FROM|JOIN)\s+orchestration_v2_projection_(\w+)/gi);
+      assert.deepEqual(
+        new Set(Array.from(reads, (match) => match[1])),
+        new Set(["runs", "turn_items"]),
+      );
       const listed = (yield* store.getShellSnapshot()).threads.find((row) => row.id === threadId);
       for (const shell of [yield* store.getThreadShell(threadId), listed]) {
         assert.equal(shell?.activeRunId, run.id);
