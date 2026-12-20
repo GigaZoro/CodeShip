@@ -3265,8 +3265,13 @@ function OpenCommandPaletteDialog(props: {
       event.preventDefault();
       event.stopPropagation();
       if (matchingItem && !matchingItem.disabled) {
-        if (command !== null) reportShortcutRun(event, command);
-        runItem(matchingItem);
+        if (!isJump) {
+          if (command !== null) reportShortcutRun(event, command);
+          runItem(matchingItem);
+        } else if (!event.nativeEvent.repeat) {
+          // A jump key only picks the row it numbers, so it counts as that pick.
+          executeItem(matchingItem);
+        }
       }
       return;
     }

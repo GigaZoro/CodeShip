@@ -34,14 +34,16 @@ vi.mock("../state/server", async (original) => {
   const { Atom } = await import("effect/reactivity");
   const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
   const { THREAD_JUMP_KEYBINDING_COMMANDS } = await import("@t3tools/contracts");
-  // The default jump bindings are desktop-only; these hold in the browser too.
-  const jumpBindings = compileResolvedKeybindingsConfig(
-    THREAD_JUMP_KEYBINDING_COMMANDS.map((command, index) => ({
+  // The default jump bindings are desktop-only; these hold in the browser too. The theme key
+  // runs a row's displayed shortcut without closing the palette.
+  const bindings = compileResolvedKeybindingsConfig([
+    ...THREAD_JUMP_KEYBINDING_COMMANDS.map((command, index) => ({
       key: `mod+${index + 1}`,
       command,
     })),
-  );
-  return { ...actual, primaryServerKeybindingsAtom: Atom.make(jumpBindings) };
+    { key: "mod+alt+a", command: "theme.select" },
+  ]);
+  return { ...actual, primaryServerKeybindingsAtom: Atom.make(bindings) };
 });
 vi.mock("../hooks/useHandleNewThread", async (original) => {
   const actual = await original<typeof import("../hooks/useHandleNewThread")>();
@@ -532,14 +534,18 @@ describe("CommandPalette usage counts", () => {
     }
   });
 
-  it("counts a listed command's pick once another pick ran in the same palette", async () => {
-    using _cleanup = setup({ projects: [makeProject("Beta")] });
+  it("counts a listed command's pick once a key ran another row in the same palette", async () => {
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    using _cleanup = setup();
     await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
     const runs: Array<[string, string]> = [];
     const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
     try {
-      openCommandPalette({ query: "new thread in", choicesOf: "filePicker.toggle" });
-      await userEvent.click(page.getByRole("option", { name: /^New thread in\.\.\./ }));
+      openCommandPalette({ query: "> change theme", choicesOf: "filePicker.toggle" });
+      await expect
+        .element(page.getByRole("option", { name: /^Change theme/ }))
+        .toMatchTextContent("Ctrl+Alt+A");
+      await userEvent.keyboard("{Control>}{Alt>}a{/Alt}{/Control}");
       await expect.element(page.getByPlaceholder("Search...")).toHaveFocus();
       await userEvent.keyboard("{Backspace}");
       const search = page.getByPlaceholder("Search commands, projects, and threads...");
@@ -548,9 +554,53 @@ describe("CommandPalette usage counts", () => {
       await userEvent.click(page.getByText("Go to file", { exact: true }));
 
       expect(runs).toEqual([
-        ["action:new-thread-in", "palette"],
+        ["theme.select", "keybinding"],
         ["filePicker.toggle", "palette"],
       ]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("counts a jump key in New thread in... as the pick it makes, not as a jump", async () => {
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    using _cleanup = setup({ projects: [makeProject("Beta")] });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    const runs: Array<[string, string]> = [];
+    const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
+    try {
+      openCommandPalette({ open: "new-thread-in" });
+      await expect.element(page.getByRole("option", { name: /Beta/ })).toMatchTextContent("Ctrl+1");
+      await userEvent.keyboard("{Control>}1{/Control}");
+      await vi.waitFor(() => expect(entities.handleNewThread).toHaveBeenCalled());
+
+      expect(runs).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("counts a jump key on a found New thread in <project> row as New thread in...", async () => {
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    // The first project is the default one, whose own "New thread in Acme" row hides its copy.
+    using _cleanup = setup({ projects: [makeProject("Acme"), makeProject("Beta")] });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    const runs: Array<[string, string]> = [];
+    const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
+    try {
+      openCommandPalette({ query: "new thread in beta" });
+      await expect
+        .element(page.getByRole("option", { name: /^New thread in Beta/ }))
+        .toMatchTextContent("Ctrl+2");
+      await userEvent.keyboard("{Control>}2{/Control}");
+      await vi.waitFor(() =>
+        expect(entities.handleNewThread).toHaveBeenCalledWith({
+          environmentId: EnvironmentId.make("local"),
+          projectId: ProjectId.make("Beta"),
+        }),
+      );
+
+      expect(runs).toEqual([["action:new-thread-in", "palette"]]);
     } finally {
       unsubscribe();
     }
