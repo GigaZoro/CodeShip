@@ -18,6 +18,7 @@ import {
 
 const nowIso = "2026-12-13T12:00:00.000Z";
 const nowMs = Date.parse(nowIso);
+const host = { home: "/home/claude-payer", platform: "linux" } as const;
 
 const limitsWith = (
   overage?: ServerProviderUsageLimits["overage"],
@@ -226,18 +227,23 @@ describe("claudeFunding", () => {
   });
 
   it("rejects alternate backends, conflicting overrides, and mismatched forceLoginOrgUUID", () => {
-    expect(hasUnsafeClaudeEnvironment({ claude_code_use_bedrock: "1" })).toBe(true);
-    expect(hasUnsafeClaudeEnvironment({ CLAUDE_CODE_USE_VERTEX: "true" })).toBe(true);
-    expect(hasUnsafeClaudeEnvironment({ CLAUDE_CODE_USE_FOUNDRY: "yes" })).toBe(true);
+    expect(hasUnsafeClaudeEnvironment({ claude_code_use_bedrock: "1" }, { host })).toBe(true);
+    expect(hasUnsafeClaudeEnvironment({ CLAUDE_CODE_USE_VERTEX: "true" }, { host })).toBe(true);
+    expect(hasUnsafeClaudeEnvironment({ CLAUDE_CODE_USE_FOUNDRY: "yes" }, { host })).toBe(true);
     expect(
-      hasUnsafeClaudeEnvironment({
-        CLAUDE_CODE_USE_BEDROCK: "0",
-        CLAUDE_CODE_USE_VERTEX: "false",
-        ANTHROPIC_BASE_URL: "https://api.anthropic.com",
-      }),
+      hasUnsafeClaudeEnvironment(
+        {
+          CLAUDE_CODE_USE_BEDROCK: "0",
+          CLAUDE_CODE_USE_VERTEX: "false",
+          ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+        },
+        { host },
+      ),
     ).toBe(false);
-    expect(hasUnsafeClaudeEnvironment({ anthropic_api_key: "sk-ant-test" })).toBe(true);
-    expect(hasUnsafeClaudeEnvironment({ CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" })).toBe(true);
+    expect(hasUnsafeClaudeEnvironment({ anthropic_api_key: "sk-ant-test" }, { host })).toBe(true);
+    expect(
+      hasUnsafeClaudeEnvironment({ CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" }, { host }),
+    ).toBe(true);
     expect(
       hasConflictingClaudeEnvOverride(
         { CLAUDE_CODE_OAUTH_TOKEN: "tok-a" },
@@ -268,7 +274,7 @@ describe("claudeFunding", () => {
   });
 
   it("allows only the exact authorized ANTHROPIC_API_KEY when allowedApiKey is specified", () => {
-    const allowed = { allowedApiKey: "sk-ant-allowed" } as const;
+    const allowed = { host, allowedApiKey: "sk-ant-allowed" } as const;
     expect(hasUnsafeClaudeEnvironment({ ANTHROPIC_API_KEY: "sk-ant-allowed" }, allowed)).toBe(
       false,
     );
@@ -296,7 +302,10 @@ describe("claudeFunding", () => {
       ),
     ).toBe(true);
     expect(
-      hasUnsafeClaudeEnvironment({ ANTHROPIC_API_KEY: "sk-ant-allowed" }, { allowedApiKey: "   " }),
+      hasUnsafeClaudeEnvironment(
+        { ANTHROPIC_API_KEY: "sk-ant-allowed" },
+        { host, allowedApiKey: "   " },
+      ),
     ).toBe(true);
     expect(
       hasUnsafeClaudeEnvironment(
@@ -356,7 +365,7 @@ describe("claudeFunding", () => {
     expect(
       hasUnsafeClaudeEnvironment(
         { ANTHROPIC_API_KEY: "sk-ant-allowed", [key]: value },
-        { allowedApiKey: "sk-ant-allowed" },
+        { host, allowedApiKey: "sk-ant-allowed" },
       ),
     ).toBe(true);
   });
@@ -371,13 +380,70 @@ describe("claudeFunding", () => {
     "refuses Keychain folder '$store' beside config folder $configDir: $unsafe",
     ({ store, configDir, unsafe }) => {
       expect(
-        hasUnsafeClaudeEnvironment({
-          CLAUDE_SECURESTORAGE_CONFIG_DIR: store,
-          ...(configDir === undefined ? {} : { CLAUDE_CONFIG_DIR: configDir }),
-        }),
+        hasUnsafeClaudeEnvironment(
+          {
+            CLAUDE_SECURESTORAGE_CONFIG_DIR: store,
+            ...(configDir === undefined ? {} : { CLAUDE_CONFIG_DIR: configDir }),
+          },
+          { host },
+        ),
       ).toBe(unsafe);
     },
   );
+
+  it.each([
+    {
+      name: "a lower-case config folder beside the Keychain folder",
+      env: { claude_config_dir: "/claude-b", CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-b" },
+    },
+    {
+      name: "a config and Keychain folder with a trailing space",
+      env: { CLAUDE_CONFIG_DIR: "/claude-a ", CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-a " },
+    },
+    { name: "an empty config folder", env: { CLAUDE_CONFIG_DIR: "" } },
+    { name: "a blank config folder", env: { CLAUDE_CONFIG_DIR: "   " } },
+    { name: "a relative config folder", env: { CLAUDE_CONFIG_DIR: "claude-a" } },
+    { name: "a literal ~ config folder", env: { CLAUDE_CONFIG_DIR: "~/.claude" } },
+    { name: "a decomposed config folder", env: { CLAUDE_CONFIG_DIR: "/cafe\u0301" } },
+    { name: "a lower-case Keychain folder", env: { claude_securestorage_config_dir: "" } },
+    { name: "another home", env: { HOME: "/alternate-user" } },
+    { name: "a lower-case home", env: { home: host.home } },
+    { name: "a home that is not text", env: { HOME: 1 } },
+  ])("refuses $name, which moves the login or settings Claude reads", ({ env }) => {
+    expect(hasUnsafeClaudeEnvironment(env, { host })).toBe(true);
+  });
+
+  it.each([
+    { name: "the payer home", env: { HOME: host.home } },
+    {
+      name: "an absolute config folder beside the payer home",
+      env: { HOME: host.home, CLAUDE_CONFIG_DIR: "/claude-a" },
+    },
+    { name: "a composed config folder", env: { CLAUDE_CONFIG_DIR: "/caf\u00e9" } },
+    { name: "USERPROFILE outside Windows", env: { USERPROFILE: "C:\\Users\\other" } },
+  ])("accepts $name", ({ env }) => {
+    expect(hasUnsafeClaudeEnvironment(env, { host })).toBe(false);
+  });
+
+  it.each([
+    { name: "the payer USERPROFILE", env: { USERPROFILE: "C:\\Users\\payer" }, unsafe: false },
+    { name: "another USERPROFILE", env: { USERPROFILE: "C:\\Users\\other" }, unsafe: true },
+    { name: "another HOME", env: { HOME: "/c/Users/other" }, unsafe: false },
+    {
+      name: "a config folder on a drive",
+      env: { CLAUDE_CONFIG_DIR: "C:\\claude-a" },
+      unsafe: false,
+    },
+    {
+      name: "a config folder with no drive",
+      env: { CLAUDE_CONFIG_DIR: "\\claude-a" },
+      unsafe: true,
+    },
+    { name: "a POSIX config folder", env: { CLAUDE_CONFIG_DIR: "/claude-a" }, unsafe: true },
+  ])("on Windows treats $name as unsafe: $unsafe", ({ env, unsafe }) => {
+    const windows = { home: "C:\\Users\\payer", platform: "win32" } as const;
+    expect(hasUnsafeClaudeEnvironment(env, { host: windows })).toBe(unsafe);
+  });
 
   it("refuses every backend, settings-file and credential selector the installed Claude Agent SDK reads", () => {
     const bundle = NodeFS.readFileSync(
@@ -400,7 +466,7 @@ describe("claudeFunding", () => {
     expect(names).toContain("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR");
     expect(
       [...names].filter(
-        (name) => !toolSwitches.has(name) && !hasUnsafeClaudeEnvironment({ [name]: "1" }),
+        (name) => !toolSwitches.has(name) && !hasUnsafeClaudeEnvironment({ [name]: "1" }, { host }),
       ),
     ).toEqual([]);
   });

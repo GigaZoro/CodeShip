@@ -486,6 +486,9 @@ function makeClaudeTestTurnInput(input: {
   };
 }
 
+// The home Claude payer checks read the login under; a launch env naming another one is refused.
+const fundingHost = { home: "/home/claude-payer", platform: "linux" } as const;
+
 describe("ClaudeAdapterV2 native resume history", () => {
   const entry = (uuid: string, type: string, content: unknown) => ({
     uuid,
@@ -6365,8 +6368,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             closes += 1;
           }),
         readWorkspaceFunding: (expected, fundingOptions) =>
-          DateTime.now.pipe(
-            Effect.flatMap((now) =>
+          Effect.all([DateTime.now, HostProcess.HomeDirectory, HostProcess.Platform]).pipe(
+            Effect.flatMap(([now, home, platform]) =>
               Effect.promise(() =>
                 ClaudeAdapterV2.readClaudeSessionFunding(
                   {
@@ -6393,7 +6396,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   expected,
                   undefined,
                   DateTime.toEpochMillis(now),
-                  fundingOptions,
+                  { ...fundingOptions, host: { home, platform } },
                 ),
               ),
             ),
@@ -11718,6 +11721,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                               }
                             : undefined,
                           DateTime.toEpochMillis(now),
+                          { host: fundingHost },
                         ),
                       ),
                     ),
@@ -11828,6 +11832,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(true);
     expect(
@@ -11837,6 +11842,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(true);
 
@@ -11848,6 +11854,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11857,6 +11864,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11866,6 +11874,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         makeExpected(undefined),
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11875,6 +11884,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         makeExpected({ status: "rejected", disabledReason: "out_of_credits", inUse: false }),
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11884,6 +11894,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         makeExpected({ status: "allowed", inUse: false }),
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11896,6 +11907,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11905,6 +11917,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11914,6 +11927,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
 
@@ -11946,6 +11960,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         regularExpected,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(true);
     expect(
@@ -11955,6 +11970,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         regularExpected,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(true);
     expect(
@@ -11964,6 +11980,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         regularExpected,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11981,6 +11998,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
   });
@@ -12057,7 +12075,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         setupTokenExpected,
         undefined,
         nowMs,
-        { apiCreditKey },
+        { host: fundingHost, apiCreditKey },
       ),
     ).toBe(true);
     expect(
@@ -12067,7 +12085,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         regularExpected,
         undefined,
         nowMs,
-        { apiCreditKey },
+        { host: fundingHost, apiCreditKey },
       ),
     ).toBe(true);
     expect(
@@ -12077,7 +12095,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         regularExpected,
         undefined,
         nowMs,
-        { apiCreditKey },
+        { host: fundingHost, apiCreditKey },
       ),
     ).toBe(true);
 
@@ -12169,7 +12187,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           invalid.expected ?? setupTokenExpected,
           undefined,
           nowMs,
-          { apiCreditKey: invalid.key ?? apiCreditKey },
+          { host: fundingHost, apiCreditKey: invalid.key ?? apiCreditKey },
         ),
       ).toBe(false);
     }
@@ -12198,6 +12216,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         setupTokenExpected,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
   });
@@ -12258,7 +12277,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         expected,
         undefined,
         Date.parse(nowIso),
-        paths[path].options,
+        { ...paths[path].options, host: fundingHost },
       );
 
     it.each(
@@ -12356,6 +12375,69 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 { effective: { env: { CLAUDE_SECURESTORAGE_CONFIG_DIR: store } } },
                 launchEnv,
               ),
+        ).toBe(verified);
+      },
+    );
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) => [
+        {
+          path,
+          name: "a lower-case config folder beside Keychain folder /claude-b",
+          source: "launch env",
+          env: { claude_config_dir: "/claude-b", CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-b" },
+          verified: false,
+        },
+        {
+          path,
+          name: "config and Keychain folder '/claude-a '",
+          source: "launch env",
+          env: { CLAUDE_CONFIG_DIR: "/claude-a ", CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-a " },
+          verified: false,
+        },
+        {
+          path,
+          name: "a relative config folder",
+          source: "launch env",
+          env: { CLAUDE_CONFIG_DIR: "claude-a" },
+          verified: false,
+        },
+        {
+          path,
+          name: "another home",
+          source: "launch env",
+          env: { HOME: "/alternate-user" },
+          verified: false,
+        },
+        {
+          path,
+          name: "another home",
+          source: "settings env",
+          env: { HOME: "/alternate-user" },
+          verified: false,
+        },
+        {
+          path,
+          name: "the payer home",
+          source: "launch env",
+          env: { HOME: fundingHost.home },
+          verified: true,
+        },
+        {
+          path,
+          name: "the payer home",
+          source: "settings env",
+          env: { HOME: fundingHost.home },
+          verified: true,
+        },
+      ]),
+    )(
+      "verifies $path when the $source names $name: $verified",
+      async ({ path, source, env, verified }) => {
+        expect(
+          source === "launch env"
+            ? await readFunding(path, { effective: {} }, { ...paths[path].env, ...env })
+            : await readFunding(path, { effective: { env } }),
         ).toBe(verified);
       },
     );

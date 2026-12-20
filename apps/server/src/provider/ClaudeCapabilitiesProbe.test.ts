@@ -161,7 +161,7 @@ it.effect("verifies Claude's funding for the actual destination and active login
             },
           });
         },
-      );
+      ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
     assert.equal(yield* funding(false), "included");
     assert.equal(yield* funding(false, provider.auth.email, "oauth"), "included");
     assert.equal(yield* funding(false, provider.auth.email, "CLAUDE_CODE_OAUTH_TOKEN"), "unknown");
@@ -248,7 +248,7 @@ it.effect("rejects a saved Claude profile before probing with an injected setup 
           slashCommands: [],
         });
       },
-    );
+    ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
     assert.equal(funding, "unknown");
     assert.equal(probes, 0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -289,7 +289,7 @@ it.effect(
           return Effect.fail(
             new Error("setup tokens must not spawn probeClaudeCapabilities") as never,
           );
-        });
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
 
       // Policy-disabled streamed overage admits setup token as included without spawning.
       const attested = makeProvider({
@@ -383,7 +383,7 @@ it.effect(
 );
 
 it.effect(
-  "refuses setup-token funding for an inherited backend the settings switch off or another Keychain item",
+  "refuses setup-token funding for an inherited backend the settings switch off, another Keychain item or another home",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -425,18 +425,21 @@ it.effect(
         slashCommands: [],
         skills: [],
       };
+      const homeKey = HostProcess.Platform.defaultValue() === "win32" ? "USERPROFILE" : "HOME";
       const check = (inherited: NodeJS.ProcessEnv) =>
         claudeWorkspaceFunding(settings, inherited, { provider, cwd }, () =>
           Effect.fail(new Error("setup tokens must not spawn probeClaudeCapabilities") as never),
-        );
+        ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
 
       assert.deepEqual(
         [
           yield* check(env),
           yield* check({ ...env, CLAUDE_CODE_USE_GATEWAY: "1" }),
           yield* check({ ...env, CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-b" }),
+          yield* check({ ...env, [homeKey]: "/alternate-user" }),
+          yield* check({ ...env, home: homePath }),
         ],
-        ["included", "unknown", "unknown"],
+        ["included", "unknown", "unknown", "unknown", "unknown"],
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -489,7 +492,7 @@ it.effect("admits a regular Claude login with a $0 monthly spend cap when spend 
               },
             },
           }),
-      );
+      ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
     assert.equal(yield* check(undefined), "included");
     assert.equal(yield* check(false), "included");
     assert.equal(yield* check(true), "metered");

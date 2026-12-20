@@ -1243,6 +1243,10 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     )
       return "unknown" as const;
     const homePath = yield* resolveClaudeConfigDirPath(settings, environment, cwd);
+    const host = {
+      home: yield* HostProcess.HomeDirectory,
+      platform: yield* HostProcess.Platform,
+    };
     const tiers = yield* readConfirmedClaudeSettings({
       settings,
       cwd,
@@ -1256,8 +1260,8 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     const effective = { ...environment, ...settingsEnv };
     if (
       // Settings that switch an inherited selector off do not clear it, as on the live payer paths.
-      hasUnsafeClaudeEnvironment(environment) ||
-      hasUnsafeClaudeEnvironment(effective) ||
+      hasUnsafeClaudeEnvironment(environment, { host }) ||
+      hasUnsafeClaudeEnvironment(effective, { host }) ||
       hasConflictingClaudeEnvOverride(environment, settingsEnv) ||
       tiers.value.some(({ settings: tier }) => hasUnsafeClaudeSettingsTier(tier, workspaceId))
     )

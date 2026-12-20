@@ -42,6 +42,14 @@ const FORBIDDEN_AUTH_ENV_KEYS = new Set([
   "CLAUDE_CODE_USE_COWORK_PLUGINS",
 ]);
 
+// Each one moves the folder or Keychain item Claude reads its login and settings from.
+const CREDENTIAL_LOCATION_ENV_KEYS = new Set([
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+  "HOME",
+  "USERPROFILE",
+]);
+
 const OVERRIDE_SENSITIVE_ENV_KEYS = new Set([
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_CODE_OAUTH_TOKEN",
@@ -102,16 +110,49 @@ const readEnvValue = (env: Readonly<Record<string, unknown>>, upperKey: string):
   return undefined;
 };
 
+/** The home CodeShip reads Claude's login and settings under, and the platform that names it. */
+export interface ClaudeHost {
+  readonly home: string;
+  readonly platform: NodeJS.Platform;
+}
+
+const isAbsoluteHostPath = (value: string, platform: NodeJS.Platform) =>
+  // A drive-less root resolves against the child's drive, which CodeShip may not share.
+  platform === "win32" ? /^[A-Za-z]:[\\/]/.test(value) : value.startsWith("/");
+
+// Claude reads these as spelled (POSIX names are case-sensitive), untrimmed, against its own
+// working folder and home; CodeShip reads them upper-case, trimmed, against its own.
+const movesClaudeCredentials = (
+  env: Readonly<Record<string, unknown>>,
+  key: string,
+  upper: string,
+  raw: unknown,
+  host: ClaudeHost,
+): boolean => {
+  if (raw === undefined) return false;
+  if (key !== upper || typeof raw !== "string") return true;
+  switch (upper) {
+    case "CLAUDE_CONFIG_DIR":
+      return raw !== raw.trim().normalize("NFC") || !isAbsoluteHostPath(raw, host.platform);
+    case "CLAUDE_SECURESTORAGE_CONFIG_DIR":
+      // Set, even empty, it names the Keychain item Claude logs in from; the payer is read from
+      // the item CLAUDE_CONFIG_DIR names.
+      return raw !== (env.CLAUDE_CONFIG_DIR ?? "");
+    default:
+      return upper === (host.platform === "win32" ? "USERPROFILE" : "HOME") && raw !== host.home;
+  }
+};
+
 /**
- * Rejects alternate backends, custom routes, other settings files or Keychain items, and every
- * credential source but the allowed API key.
+ * Rejects alternate backends, custom routes, other settings files, homes or Keychain items, and
+ * every credential source but the allowed API key.
  */
 export function hasUnsafeClaudeEnvironment(
   env: Readonly<Record<string, unknown>>,
-  options?: { readonly allowedApiKey?: string },
+  options: { readonly host: ClaudeHost; readonly allowedApiKey?: string },
 ): boolean {
   const allowedApiKey =
-    options?.allowedApiKey && options.allowedApiKey.trim().length > 0
+    options.allowedApiKey && options.allowedApiKey.trim().length > 0
       ? options.allowedApiKey
       : undefined;
   for (const [key, raw] of Object.entries(env)) {
@@ -132,11 +173,8 @@ export function hasUnsafeClaudeEnvironment(
       if (trimmed && URL.parse(trimmed)?.href !== "https://api.anthropic.com/") return true;
       continue;
     }
-    if (upper === "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
-      // Set, even empty, it names the Keychain item Claude logs in from; the payer is read from
-      // the item CLAUDE_CONFIG_DIR names.
-      if (raw === undefined || raw === null) continue;
-      if (raw !== (readEnvValue(env, "CLAUDE_CONFIG_DIR") ?? "")) return true;
+    if (CREDENTIAL_LOCATION_ENV_KEYS.has(upper)) {
+      if (movesClaudeCredentials(env, key, upper, raw, options.host)) return true;
       continue;
     }
     if (upper === "ANTHROPIC_API_KEY" && allowedApiKey !== undefined) {

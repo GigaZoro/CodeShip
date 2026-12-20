@@ -175,6 +175,7 @@ import {
   hasUnsafeClaudeEnvironment,
   hasUnsafeClaudeSettingsTier,
   isClaudeOverageMetered,
+  type ClaudeHost,
 } from "../../provider/claudeFunding.ts";
 import { claudeCredentialPayer, readClaudeCredentials } from "../../provider/claudeLoginExpiry.ts";
 import { claudeOAuthTokenProfileId } from "../../provider/claudeOAuthToken.ts";
@@ -1110,10 +1111,11 @@ export async function readClaudeSessionFunding(
       }
     | undefined,
   nowMs: number,
-  options?: { readonly apiCreditKey?: string },
+  options: { readonly host: ClaudeHost; readonly apiCreditKey?: string },
 ) {
   if (typeof query.getSettings !== "function") return false;
-  if (options?.apiCreditKey !== undefined) {
+  const { host } = options;
+  if (options.apiCreditKey !== undefined) {
     const expectedApiKey = options.apiCreditKey;
     if (
       expectedApiKey.trim().length === 0 ||
@@ -1121,7 +1123,7 @@ export async function readClaudeSessionFunding(
       !allClaudeEnvEntriesMatch(launchEnv, "CLAUDE_CODE_ENTRYPOINT", "sdk-ts") ||
       hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN") ||
       hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR") ||
-      hasUnsafeClaudeEnvironment(launchEnv, { allowedApiKey: expectedApiKey })
+      hasUnsafeClaudeEnvironment(launchEnv, { host, allowedApiKey: expectedApiKey })
     )
       return false;
     const [init, config] = await Promise.all([query.initializationResult(), query.getSettings()]);
@@ -1152,7 +1154,7 @@ export async function readClaudeSessionFunding(
     return (
       allClaudeEnvEntriesMatch(env, "ANTHROPIC_API_KEY", expectedApiKey) &&
       !hasNonEmptyClaudeEnvEntry(env, "CLAUDE_CODE_OAUTH_TOKEN") &&
-      !hasUnsafeClaudeEnvironment(env, { allowedApiKey: expectedApiKey })
+      !hasUnsafeClaudeEnvironment(env, { host, allowedApiKey: expectedApiKey })
     );
   }
   const tokenProfile = claudeOAuthTokenProfileId(launchEnv);
@@ -1214,12 +1216,12 @@ export async function readClaudeSessionFunding(
     )
       return false;
   }
-  if (hasUnsafeClaudeEnvironment(launchEnv)) return false;
+  if (hasUnsafeClaudeEnvironment(launchEnv, { host })) return false;
   const env = {
     ...launchEnv,
     ...overrides,
   };
-  if (hasUnsafeClaudeEnvironment(env)) return false;
+  if (hasUnsafeClaudeEnvironment(env, { host })) return false;
   if (isSetupToken) {
     return classifyClaudeStreamedOverageFunding(expected.usageLimits, nowMs) === "included";
   }
@@ -2812,7 +2814,7 @@ export const layerQueryRunner: Layer.Layer<
                       current: Option.getOrUndefined(current),
                     },
                     DateTime.toEpochMillis(now),
-                    fundingOptions,
+                    { ...fundingOptions, host: { home, platform } },
                   ),
                 catch: (cause) => queryRunnerError(cause, "getWorkspaceFunding"),
               }),
