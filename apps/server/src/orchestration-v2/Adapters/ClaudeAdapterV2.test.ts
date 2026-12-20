@@ -23218,6 +23218,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ["Bash", "while steered before and during its report", "local_bash"],
     ["Bash", "after a steer folded into the root turn before its marker", "local_bash"],
     ["Bash", "with its report answered in the task's own notification turn", "local_bash"],
+    ["Bash", "before another task finishes during the report", "local_bash"],
   ] as const)(
     "keeps the original turn open after explicitly awaiting native %s notified %s",
     ([tool, notificationTiming, taskType]) =>
@@ -23272,6 +23273,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             !hasEcho ||
             twoDiscarded ||
             notificationTiming === "before its marker";
+          const serviceEndsDuringReport =
+            notificationTiming === "before another task finishes during the report";
+          const startsService = preservesService || serviceEndsDuringReport;
           const completedBeforeHook = notificationTiming === "before its launch hook";
           const completedBeforeMark =
             completedBeforeHook || notificationTiming === "before its marker";
@@ -23376,7 +23380,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               }),
             );
           }
-          if (preservesService) {
+          if (startsService) {
             yield* harness.offerAndWait(
               claudeSdkFrame({
                 ...wakeTaskStarted,
@@ -23771,7 +23775,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             claudeSdkFrame({
               type: "system",
               subtype: "background_tasks_changed",
-              tasks: preservesService
+              tasks: startsService
                 ? [
                     { task_id: serviceId, task_type: "local_bash", description: "Dev server" },
                     ...(queuedNativeWake
@@ -23974,14 +23978,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           // The CLI folds the report prompt into the turn the task's notification opened.
           const reportInWake =
             notificationTiming === "with its report answered in the task's own notification turn";
-          if (!hasEcho) {
-            yield* harness.offerAndWait(
-              claudeSdkFrame({
-                type: "command_lifecycle",
-                command_uuid: reportUuid,
-                state: "started",
-              }),
+          const reportLifecycle = (state: "started" | "completed") =>
+            harness.offerAndWait(
+              claudeSdkFrame({ type: "command_lifecycle", command_uuid: reportUuid, state }),
             );
+          if (!hasEcho || serviceEndsDuringReport) yield* reportLifecycle("started");
+          if (serviceEndsDuringReport) {
+            yield* harness.offerAndWait(serviceNotice);
+            assert.lengthOf(harness.offeredMessages, reportIndex + 1);
+          }
+          if (!hasEcho) {
             yield* TestClock.adjust("5 minutes");
             assert.lengthOf(harness.terminalEvents(), 0);
             yield* harness.offerAndWait(
@@ -23995,26 +24001,25 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             );
             yield* TestClock.adjust("5 minutes");
             assert.lengthOf(harness.terminalEvents(), 0);
-            yield* harness.offerAndWait(
-              claudeSdkFrame({
-                type: "command_lifecycle",
-                command_uuid: reportUuid,
-                state: "completed",
-              }),
-            );
-          }
-          if (hasEcho && !providerFailed) {
+          } else if (!providerFailed) {
             yield* harness.offerAndWait(
               claudeSdkFrame({
                 ...makeAssistantTextFrame({
                   uuid: "00000000-0000-4000-8000-000000000611",
                   text: finalReport,
                 }),
-                ...finalEcho,
+                ...(serviceEndsDuringReport ? {} : finalEcho),
               }),
             );
             assert.lengthOf(harness.terminalEvents(), 0);
           }
+          if (!hasEcho || serviceEndsDuringReport) yield* reportLifecycle("completed");
+          const resultEcho = serviceEndsDuringReport
+            ? {
+                user_message_uuids: [reportUuid],
+                origin: { kind: "task-notification", producer: "session-task" },
+              }
+            : finalEcho;
           yield* harness.offerAndWait(
             claudeSdkFrame({
               ...makeResultFrame({
@@ -24025,13 +24030,22 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   : {}),
                 ...(reportInWake ? { origin: { kind: "task-notification" as const } } : {}),
               }),
-              ...(hasEcho ? finalEcho : {}),
+              ...(hasEcho ? resultEcho : {}),
             }),
           );
           if (!hasEcho) yield* TestClock.adjust("5 minutes");
+          if (serviceEndsDuringReport) {
+            // The first deadline observes report progress. The next one fails a lost result.
+            yield* TestClock.adjust("10 minutes");
+            assert.lengthOf(harness.terminalEvents(), 1);
+          }
           const terminal = yield* Queue.take(harness.terminalReceipts);
           assert.equal(terminal.providerTurnId, providerTurnId);
-          assert.equal(terminal.status, hasEcho && !providerFailed ? "completed" : "failed");
+          assert.equal(
+            terminal.status,
+            hasEcho && !providerFailed ? "completed" : "failed",
+            terminal.failure?.message,
+          );
           assert.lengthOf(harness.offeredMessages, steered ? 4 : steeredBeforeMark ? 3 : 2);
           assert.lengthOf(harness.continuationRequests, 0);
           assert.deepEqual(
