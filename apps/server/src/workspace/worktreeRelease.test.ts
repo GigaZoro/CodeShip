@@ -404,7 +404,11 @@ const sealedCheckout = (
     return { fs, path, root, project, checkout, modules, admin, head, git };
   });
 
-const queueRelease = (fixture: { root: string; checkout: string }, runId = "finished") =>
+const queueRelease = (
+  fixture: { root: string; checkout: string },
+  runId = "finished",
+  options?: { readonly alsoDurable?: readonly string[] },
+) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
     return yield* queueWorktreeRelease({
@@ -413,6 +417,7 @@ const queueRelease = (fixture: { root: string; checkout: string }, runId = "fini
       runId,
       worktreePath: fixture.checkout,
       durableRef: "refs/heads/main",
+      ...(options?.alsoDurable ? { alsoDurable: options.alsoDurable } : {}),
     });
   });
 
@@ -1479,4 +1484,307 @@ it.live("holds a checkout whose runless provider-native subagents name each othe
 
     expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each([
+  "commit with rerere enabled",
+  "clean merge",
+  "conflicted merge with rerere enabled",
+  "clean rebase with rerere enabled",
+  "conflicted rebase resolved with rebase --continue",
+  "multi-commit conflicted rebase ending with a clean pick",
+] as const)("releases a worktree after Git leaves admin metadata from %s", (scenario) =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, admin } = fixture;
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const runGit = (
+      cwd: string,
+      args: readonly string[],
+      options?: { readonly allowNonZeroExit?: boolean },
+    ) =>
+      driver.execute({
+        operation: "test.worktreeRelease.gitMetadata",
+        cwd,
+        args: [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "-c",
+          "core.editor=true",
+          ...args,
+        ],
+        env: { GIT_EDITOR: "true" },
+        ...(options?.allowNonZeroExit ? { allowNonZeroExit: true } : {}),
+      });
+    const commitFile = (
+      cwd: string,
+      fileName: string,
+      contents: string,
+      message: string,
+      extraConfig: readonly string[] = [],
+    ) =>
+      Effect.gen(function* () {
+        yield* fs.writeFileString(path.join(cwd, fileName), contents);
+        yield* runGit(cwd, ["add", fileName]);
+        yield* runGit(cwd, [...extraConfig, "commit", "-m", message]);
+      });
+
+    let alsoDurable: readonly string[] | undefined;
+
+    if (scenario === "commit with rerere enabled") {
+      yield* commitFile(checkout, "work.txt", "rerere work\n", "rerere commit", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+    } else if (scenario === "clean merge") {
+      yield* commitFile(project, "main.txt", "main change\n", "main change");
+      yield* commitFile(checkout, "feature.txt", "feature change\n", "feature change");
+      yield* runGit(checkout, ["merge", "--no-edit", "main"]);
+      expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toBe("feature change\n");
+    } else if (scenario === "conflicted merge with rerere enabled") {
+      yield* commitFile(project, "shared.txt", "main version\n", "main shared");
+      yield* commitFile(checkout, "shared.txt", "feature version\n", "feature shared");
+      const conflict = yield* runGit(checkout, ["-c", "rerere.enabled=true", "merge", "main"], {
+        allowNonZeroExit: true,
+      });
+      expect(conflict.exitCode).not.toBe(0);
+      expect(yield* fs.exists(path.join(admin, "MERGE_HEAD"))).toBe(true);
+      expect((yield* fs.stat(path.join(admin, "MERGE_RR"))).size).toBeGreaterThan(0n);
+      yield* fs.writeFileString(path.join(checkout, "shared.txt"), "resolved merge\n");
+      yield* runGit(checkout, ["add", "shared.txt"]);
+      yield* runGit(checkout, ["-c", "rerere.enabled=true", "merge", "--continue"]);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+      expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toContain(
+        "will be ignored, and an empty message aborts the commit.",
+      );
+    } else if (scenario === "clean rebase with rerere enabled") {
+      yield* commitFile(project, "main.txt", "main change\n", "main change");
+      yield* commitFile(checkout, "feature.txt", "feature change\n", "feature change", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      const preRebase = (yield* runGit(checkout, ["rev-parse", "HEAD"])).stdout.trim();
+      yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "main"]);
+      expect(yield* fs.exists(path.join(admin, "AUTO_MERGE"))).toBe(true);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+      const archive = "refs/archive/worktree-drafts/clean-rebase";
+      yield* runGit(project, ["update-ref", archive, preRebase]);
+      alsoDurable = [archive];
+    } else if (scenario === "conflicted rebase resolved with rebase --continue") {
+      yield* commitFile(project, "shared.txt", "main version\n", "main shared");
+      yield* commitFile(checkout, "shared.txt", "feature version\n", "feature shared", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      const preRebase = (yield* runGit(checkout, ["rev-parse", "HEAD"])).stdout.trim();
+      const conflict = yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "main"], {
+        allowNonZeroExit: true,
+      });
+      expect(conflict.exitCode).not.toBe(0);
+      expect(yield* fs.exists(path.join(admin, "rebase-merge"))).toBe(true);
+      expect((yield* fs.stat(path.join(admin, "MERGE_RR"))).size).toBeGreaterThan(0n);
+      yield* fs.writeFileString(path.join(checkout, "shared.txt"), "resolved rebase\n");
+      yield* runGit(checkout, ["add", "shared.txt"]);
+      yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "--continue"]);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+      expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toContain(
+        "will be ignored, and an empty message aborts the commit.",
+      );
+      const archive = "refs/archive/worktree-drafts/conflicted-rebase";
+      yield* runGit(project, ["update-ref", archive, preRebase]);
+      alsoDurable = [archive];
+    } else {
+      yield* commitFile(project, "shared.txt", "main version\n", "main shared");
+      yield* commitFile(checkout, "shared.txt", "feature version\n", "first conflicted commit", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      yield* commitFile(checkout, "second.txt", "second file\n", "second clean commit", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      const preRebase = (yield* runGit(checkout, ["rev-parse", "HEAD"])).stdout.trim();
+      const conflict = yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "main"], {
+        allowNonZeroExit: true,
+      });
+      expect(conflict.exitCode).not.toBe(0);
+      yield* fs.writeFileString(path.join(checkout, "shared.txt"), "resolved multi rebase\n");
+      yield* runGit(checkout, ["add", "shared.txt"]);
+      yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "--continue"]);
+      expect(yield* fs.exists(path.join(admin, "AUTO_MERGE"))).toBe(true);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+      expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toContain(
+        "first conflicted commit",
+      );
+      const archive = "refs/archive/worktree-drafts/multi-rebase";
+      yield* runGit(project, ["update-ref", archive, preRebase]);
+      alsoDurable = [archive];
+    }
+
+    yield* runGit(project, ["merge", "--ff-only", "feature"]);
+    yield* queueRelease(fixture, "finished", alsoDurable ? { alsoDurable } : undefined);
+    const request = yield* readQueuedRequest(checkout);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "holds active merge/rebase metadata, non-empty MERGE_RR, invalid REBASE_HEAD, and unpreserved comment drafts",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, admin, head, git } = fixture;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(request, project)).toBeNull();
+
+      const mergeRr = path.join(admin, "MERGE_RR");
+      yield* fs.writeFileString(mergeRr, `${"a".repeat(40)}\tshared.txt\0`);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata MERGE_RR requires its owner",
+      );
+      yield* fs.remove(mergeRr);
+
+      yield* fs.makeDirectory(mergeRr);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata MERGE_RR requires its owner",
+      );
+      yield* fs.remove(mergeRr, { recursive: true });
+
+      for (const fileName of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] as const) {
+        const marker = path.join(admin, fileName);
+        yield* fs.writeFileString(marker, fileName === "MERGE_HEAD" ? `${head}\n` : "");
+        expect(yield* releaseHold(request, project)).toBe(
+          `worktree metadata ${fileName} requires its owner`,
+        );
+        yield* fs.remove(marker);
+      }
+
+      for (const dirName of ["rebase-merge", "rebase-apply"] as const) {
+        const dir = path.join(admin, dirName);
+        yield* fs.makeDirectory(dir);
+        expect(yield* releaseHold(request, project)).toBe(
+          `worktree metadata ${dirName} requires its owner`,
+        );
+        yield* fs.remove(dir, { recursive: true });
+      }
+
+      const rebaseHead = path.join(admin, "REBASE_HEAD");
+      const tree = yield* git(checkout, "rev-parse", "HEAD^{tree}");
+      for (const badContent of [
+        `${tree}\n`,
+        head,
+        "ref: refs/heads/main\n",
+        `${"0".repeat(40)}\n`,
+      ]) {
+        yield* fs.writeFileString(rebaseHead, badContent);
+        expect(yield* releaseHold(request, project)).toBe(
+          "worktree history could not be inspected",
+        );
+      }
+      yield* fs.writeFileString(rebaseHead, `${head}\n`);
+      expect(yield* releaseHold(request, project)).toBeNull();
+      yield* fs.remove(rebaseHead);
+
+      // An unpreserved commit named only by REBASE_HEAD still holds release.
+      const unpreserved = yield* git(
+        checkout,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit-tree",
+        tree,
+        "-m",
+        "unpreserved rebase tip",
+      );
+      yield* fs.writeFileString(rebaseHead, `${unpreserved}\n`);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree has commits outside the durable ref",
+      );
+      yield* fs.remove(rebaseHead);
+
+      // A comment-line draft without Git's editor template must stay held.
+      const editMessage = path.join(admin, "COMMIT_EDITMSG");
+      yield* fs.writeFileString(editMessage, "base\n\n#1234 unpreserved note\n");
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree contains an unpreserved commit message",
+      );
+
+      // Invalid UTF-8 bytes in COMMIT_EDITMSG stay held.
+      yield* fs.writeFile(editMessage, new Uint8Array([0x62, 0x61, 0x73, 0x65, 0xff, 0x0a]));
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree contains an unpreserved commit message",
+      );
+
+      // core.commentChar/commentString=auto makes the commit-time comment prefix unknowable.
+      yield* git(project, "config", "--local", "core.commentString", "#");
+      yield* git(project, "config", "--local", "core.commentChar", "#");
+      yield* fs.writeFileString(
+        editMessage,
+        "base\n\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n",
+      );
+      expect(yield* releaseHold(request, project)).toBeNull();
+      yield* git(project, "config", "--local", "core.commentString", "auto");
+      yield* git(project, "config", "--local", "core.commentChar", "auto");
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree contains an unpreserved commit message",
+      );
+      yield* git(project, "config", "--local", "--unset", "core.commentChar");
+      yield* git(project, "config", "--local", "--unset", "core.commentString");
+      yield* fs.remove(editMessage);
+      expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "holds symlinked MERGE_RR, REBASE_HEAD, and COMMIT_EDITMSG metadata files",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, root, project, checkout, admin, head } = fixture;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+
+      const emptyTarget = path.join(root, "empty-target");
+      yield* fs.writeFileString(emptyTarget, "");
+      const mergeRr = path.join(admin, "MERGE_RR");
+      yield* fs.symlink(emptyTarget, mergeRr);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata MERGE_RR requires its owner",
+      );
+      yield* fs.remove(mergeRr);
+
+      const oidTarget = path.join(root, "oid-target");
+      yield* fs.writeFileString(oidTarget, `${head}\n`);
+      const rebaseHead = path.join(admin, "REBASE_HEAD");
+      yield* fs.symlink(oidTarget, rebaseHead);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata REBASE_HEAD requires its owner",
+      );
+      yield* fs.remove(rebaseHead);
+
+      const msgTarget = path.join(root, "msg-target");
+      yield* fs.writeFileString(msgTarget, "base\n");
+      const editMessage = path.join(admin, "COMMIT_EDITMSG");
+      yield* fs.symlink(msgTarget, editMessage);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata exceeds inspection limit",
+      );
+      yield* fs.remove(editMessage);
+      expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );

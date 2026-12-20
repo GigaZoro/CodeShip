@@ -1783,35 +1783,106 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   };
 }, Effect.scoped);
 
-const readAutoMergeMarker = Effect.fn("WorktreeRelease.readAutoMergeMarker")(function* (
+const readRegularMetadataFile = Effect.fn("WorktreeRelease.readRegularMetadataFile")(function* (
   file: string,
+  maxBytes: number,
 ) {
   return yield* Effect.tryPromise({
     try: async () => {
       const before = await NodeFSP.lstat(file, { bigint: true });
-      if (!before.isFile() || before.size > 65n || before.ino === 0n) return null;
+      if (!before.isFile() || before.size > BigInt(maxBytes) || before.ino === 0n) return null;
+      const expected = Number(before.size);
       const handle = await NodeFSP.open(
         file,
-        NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+        NodeFS.constants.O_RDONLY |
+          (NodeFS.constants.O_NOFOLLOW ?? 0) |
+          (NodeFS.constants.O_NONBLOCK ?? 0),
       );
       try {
-        const buffer = Buffer.alloc(66);
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-        if (
-          BigInt(bytesRead) !== before.size ||
-          !sameSetupFile(await handle.stat({ bigint: true }), before)
-        )
-          return null;
-        return buffer.subarray(0, bytesRead).toString("utf8");
+        const buffer = Buffer.alloc(expected + 1);
+        let offset = 0;
+        while (offset < buffer.length) {
+          const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+          if (bytesRead === 0) break;
+          offset += bytesRead;
+        }
+        const opened = await handle.stat({ bigint: true });
+        if (!opened.isFile() || offset !== expected || !sameSetupFile(opened, before)) return null;
+        return buffer.subarray(0, expected);
       } finally {
         await handle.close();
       }
     },
-    catch: releaseIoError("read auto-merge marker", file),
+    catch: releaseIoError("read worktree metadata", file),
   }).pipe(
     Effect.timeout("5 seconds"),
     Effect.orElseSucceed(() => null),
   );
+});
+
+const commitTemplateSentence = (prefix: string) =>
+  `Lines starting with '${prefix}' will be ignored, and an empty message aborts the commit.`;
+
+const normalizeCommitMessage = (value: string) => value.replaceAll("\r\n", "\n").replace(/\n$/, "");
+
+const decodeUtf8Strict = (bytes: Uint8Array): string | null => {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+};
+
+const commitMessagePreserved = Effect.fn("WorktreeRelease.verifyCommitMessage")(function* (
+  bytes: Uint8Array,
+  commits: ReadonlySet<string>,
+  readHistoryGit: (
+    args: string[],
+    options?: Parameters<typeof readGit>[2],
+  ) => ReturnType<typeof readGit>,
+) {
+  const draft = decodeUtf8Strict(bytes);
+  if (draft === null) return false;
+  // A power cut can leave the file zero-filled; with no text it holds no message to keep.
+  if (draft.replaceAll("\0", "").trim() === "") return true;
+  if (draft.includes("\0") || draft.includes("\uFFFD")) return false;
+  const rawMessages = yield* readHistoryGit([
+    "log",
+    "-z",
+    "--no-walk=unsorted",
+    "--format=%B",
+    ...commits,
+    "--",
+  ]);
+  if (!rawMessages.endsWith("\0")) return false;
+  const committed = new Set(
+    rawMessages
+      .slice(0, -1)
+      .split("\0")
+      .filter((message) => !message.includes("\uFFFD"))
+      .map(normalizeCommitMessage),
+  );
+  if (committed.has(normalizeCommitMessage(draft))) return true;
+  // Editor commits (merge/rebase --continue, commit -e) leave Git's comment template in
+  // COMMIT_EDITMSG; -m/-F commits keep comment lines, so strip only when that template is present.
+  const commentString = gitOutputLine(
+    yield* readHistoryGit(["config", "--default", "", "--get", "core.commentString"]),
+  );
+  const prefix =
+    commentString !== ""
+      ? commentString
+      : gitOutputLine(
+          yield* readHistoryGit(["config", "--default", "#", "--get", "core.commentChar"]),
+        );
+  if (prefix === "" || prefix === "auto") return false;
+  const comments = draft
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => line.slice(prefix.length).trim())
+    .filter(Boolean);
+  if (!comments.join(" ").includes(commitTemplateSentence(prefix))) return false;
+  const stripped = yield* readHistoryGit(["stripspace", "--strip-comments"], { stdin: draft });
+  return !stripped.includes("\uFFFD") && committed.has(normalizeCommitMessage(stripped));
 });
 
 const windowsInspectionHold = (
@@ -2181,8 +2252,8 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   const { request, projectRoot, cwd, admin, common, staged } = input;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const readHistoryGit = (args: string[]) =>
-    readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args);
+  const readHistoryGit = (args: string[], options?: Parameters<typeof readGit>[2]) =>
+    readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args, options);
   const repositoryHold = yield* releaseRepositoryHold(request, staged ? projectRoot : cwd, common);
   if (repositoryHold) return repositoryHold;
   const anchors = yield* releaseAnchors(request, readHistoryGit);
@@ -2206,6 +2277,8 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     if (hold) return hold;
   }
   const tips = new Set([request.head, currentHead]);
+  const worktreeTips = new Set([request.head, currentHead]);
+  let commitMessage: Uint8Array | null = null;
   let setupProof: Awaited<ReturnType<typeof readSetupProof>> = null;
   for (const name of yield* fs.readDirectory(admin)) {
     if (
@@ -2233,8 +2306,9 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       continue;
     }
     if (name === "AUTO_MERGE") {
-      const marker = yield* readAutoMergeMarker(file);
-      if (marker === null) return "worktree metadata requires its owner";
+      const raw = yield* readRegularMetadataFile(file, 65);
+      if (raw === null) return "worktree metadata requires its owner";
+      const marker = raw.toString("utf8");
       const tree = (yield* readHistoryGit([
         "rev-parse",
         "--verify",
@@ -2242,6 +2316,34 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       ])).trim();
       if (!oid.test(tree) || marker !== tree + "\n")
         return "worktree has an unpreserved auto-merge tree";
+      continue;
+    }
+    if (name === "MERGE_RR") {
+      // With rerere enabled, every commit rewrites MERGE_RR; an empty file tracks no conflict.
+      const marker = yield* readRegularMetadataFile(file, 0);
+      if (marker === null || marker.length !== 0)
+        return "worktree metadata MERGE_RR requires its owner";
+      continue;
+    }
+    if (name === "REBASE_HEAD") {
+      // A completed rebase can leave REBASE_HEAD behind; an active rebase still holds via rebase-merge/rebase-apply.
+      const raw = yield* readRegularMetadataFile(file, 65);
+      if (raw === null) return "worktree metadata REBASE_HEAD requires its owner";
+      const marker = raw.toString("utf8");
+      const hash = marker.endsWith("\n") ? marker.slice(0, -1) : "";
+      if (!oid.test(hash) || /^0+$/.test(hash)) return "worktree history could not be inspected";
+      const objectType = yield* Effect.result(readHistoryGit(["cat-file", "-t", hash]));
+      if (Result.isFailure(objectType) || objectType.success.trim() !== "commit")
+        return "worktree history could not be inspected";
+      tips.add(hash);
+      worktreeTips.add(hash);
+      if (tips.size > 256) return "worktree history exceeds inspection limit";
+      continue;
+    }
+    if (name === "COMMIT_EDITMSG") {
+      const bytes = yield* readRegularMetadataFile(file, 4 * 1024 * 1024);
+      if (bytes === null) return "worktree metadata exceeds inspection limit";
+      commitMessage = bytes;
       continue;
     }
     if (name === "logs") {
@@ -2252,37 +2354,32 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
           return "worktree has private reflogs";
       if (!logs.includes("HEAD")) continue;
       file = path.join(file, "HEAD");
-    } else if (!["ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG"].includes(name))
+    } else if (!["ORIG_HEAD", "FETCH_HEAD"].includes(name))
       return `worktree metadata ${name} requires its owner`;
     const stat = yield* lstatReleaseEntry(file);
     if (stat.size > 4 * 1024 * 1024 || !stat.isFile())
       return "worktree metadata exceeds inspection limit";
     const contents = yield* fs.readFileString(file);
-    if (name === "COMMIT_EDITMSG") {
-      // A power cut can leave the file zero-filled; with no text it holds no message to keep.
-      if (contents.replaceAll("\0", "").trim() === "") continue;
-      if (
-        contents.replaceAll("\r\n", "\n") !==
-        (yield* readHistoryGit(["log", "-1", "--format=format:%B", "HEAD"])).replaceAll(
-          "\r\n",
-          "\n",
-        )
-      )
-        return "worktree contains an unpreserved commit message";
-      continue;
-    }
     for (const line of contents.split(/\r?\n/).filter(Boolean)) {
       const hashes = name === "logs" ? line.split(" ", 2) : [line.split("\t")[0]!];
       if (name === "logs" && hashes.length !== 2) return "worktree history could not be inspected";
       for (const hash of hashes) {
         if (!oid.test(hash)) return "worktree history could not be inspected";
-        if (!/^0+$/.test(hash)) tips.add(hash);
+        if (!/^0+$/.test(hash)) {
+          tips.add(hash);
+          if (name !== "FETCH_HEAD") worktreeTips.add(hash);
+        }
       }
       if (tips.size > 256) return "worktree history exceeds inspection limit";
     }
   }
   if ((yield* readHistoryGit(["rev-list", "--max-count=1", ...tips, "--not", ...anchors])).trim())
     return "worktree has commits outside the durable ref";
+  if (
+    commitMessage !== null &&
+    !(yield* commitMessagePreserved(commitMessage, worktreeTips, readHistoryGit))
+  )
+    return "worktree contains an unpreserved commit message";
   return { setupProof };
 });
 
