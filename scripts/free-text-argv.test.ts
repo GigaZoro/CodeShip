@@ -55,16 +55,34 @@ interface Word {
 
 const BLANK = /\s/u;
 const ENDS_WORD = /[\s;&|()<>]/u;
-const OPERATOR = /&&|\|\||;;|\|&|[;&|()]/y;
+const OPERATOR = /;;&|;;|;&|&&|\|\||\|&|[;&|(]/y;
 // A descriptor number or PowerShell's `*` right before the operator belongs to it, as `&` does to `&>`.
 const REDIRECT = /(?:\d+|\*)?(?:<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)|&>>?/y;
 // Instructions write `<name>` for a value to fill in, which a shell would read as two redirects; a name
 // glued to a word after it, as in `<in>out` or `<in>"$out"`, is two redirects.
 const PLACEHOLDER = /<[A-Za-z][^\s<>]*>(?![\w"'$])/y;
-const VARIABLE = /^\$(?:(?:env:)?[A-Za-z_]\w*|[\d@*#?$!-])$/u;
+// PowerShell variable names ignore case.
+const VARIABLE = /^\$(?:(?:env:)?[A-Za-z_]\w*|[\d@*#?$!-])$/iu;
 const PROCESS_SUBSTITUTION = /[<>]\(/y;
+// A POSIX parameter whose name a pattern follows, as in `${x#'}'}`: a single quote there quotes even in a
+// double-quoted string, where after `-`, `=`, `?` or `+` it is a plain character.
+const PATTERN_PARAMETER = /(?:[#!](?=[\w@*#?$!-]))?(?:[A-Za-z_]\w*|\d+|[@*#?$!-])(?=[#%/^,])/y;
 // A bracket standing alone ends a command too, as in `[ cmd - ]` or a PowerShell `{ ... }` block.
 const BRACKETS = new Set(["{", "}", "[", "]", "[[", "]]"]);
+// Reserved words after which the next word still starts a command, so may be `case`.
+const PREFIX_WORDS = new Set(["!", "if", "elif", "then", "else", "while", "until", "do"]);
+// A case reads its subject, then `in`, then each item's patterns up to a `)`.
+const AFTER_CASE_WORD = {
+  subject: "in",
+  in: "pattern",
+  pattern: "patterns",
+  patterns: "patterns",
+} as const;
+const CASE_ITEM_ENDS = new Set([";;", ";&", ";;&"]);
+
+type Nesting =
+  | { readonly kind: "group" }
+  | { readonly kind: "case"; phase: keyof typeof AFTER_CASE_WORD | "body" };
 
 interface CommandFrame {
   readonly kind: "command";
@@ -75,26 +93,41 @@ interface CommandFrame {
    * process substitution, which passes a path.
    */
   readonly opened: number;
-  /** Subshell parentheses open in these commands, which a `)` closes before it can end a substitution. */
-  groups: number;
-  /** POSIX `case` commands open in these commands, whose patterns end in a `)` that ends no substitution. */
-  cases: number;
+  /** Where its commands start, after the substitution's opening delimiter. */
+  readonly interior: number;
+  readonly parent: CommandFrame | undefined;
+  /** A POSIX backtick substitution in a double-quoted string, whose `\"` quotes as `"` does. */
+  readonly escapedQuotes: boolean;
+  /** Subshells and POSIX `case` commands open in these commands, innermost last. */
+  readonly nest: Array<Nesting>;
+  /** Only reserved words such as `then` so far in this command, so the next word may be `case`. */
+  atStart: boolean;
   words: Array<Word>;
-  word: { readonly start: number; readonly redirect: boolean } | undefined;
+  /** `text` holds the word up to `from`, each substitution in it as its delimiters alone. */
+  word:
+    | { readonly start: number; readonly redirect: boolean; text: string; from: number }
+    | undefined;
 }
 interface ParameterFrame {
   readonly kind: "parameter";
   readonly opened: number;
-  /** In a double-quoted string, where a single quote is a plain character. */
+  /** In a double-quoted string. */
   readonly quoted: boolean;
+  /** A single quote quotes: outside a double-quoted string, or in a pattern. */
+  readonly singleQuotes: boolean;
 }
-type Frame = CommandFrame | { readonly kind: "double-quote" } | ParameterFrame;
+interface DoubleQuoteFrame {
+  readonly kind: "double-quote";
+  /** Opened and closed by `\"`, in a POSIX backtick substitution in a double-quoted string. */
+  readonly escaped: boolean;
+}
+type Frame = CommandFrame | DoubleQuoteFrame | ParameterFrame;
 
 /**
  * The simple commands of a line as `shell` reads it, redirect targets and whole expansions marked, and each
  * substitution's commands as commands of their own. A single quote nothing closes is a plain character; any
  * other open construct runs to the end of the line. One pass with a stack: each search for a closing quote is
- * memoized, so the reader stays linear.
+ * memoized and a word copies no substitution's commands, so the reader stays linear.
  */
 function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<Word>> {
   const posix = shell === "posix";
@@ -112,29 +145,91 @@ function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<
   const commands: Array<ReadonlyArray<Word>> = [];
   // Where each substitution and `${...}` that closed ends, by where it opens.
   const closedAt = new Map<number, number>();
-  const command = (stop: CommandFrame["stop"], opened: number): CommandFrame => ({
-    kind: "command",
-    stop,
-    opened,
-    groups: 0,
-    cases: 0,
-    words: [],
-    word: undefined,
-  });
+  const stack: Array<Frame> = [];
+  let i = 0;
+  let owner: CommandFrame | undefined;
+  const open = (
+    stop: CommandFrame["stop"],
+    opened: number,
+    interior: number,
+    escapedQuotes = false,
+  ) => {
+    owner = {
+      kind: "command",
+      stop,
+      opened,
+      interior,
+      parent: owner,
+      escapedQuotes,
+      nest: [],
+      atStart: true,
+      words: [],
+      word: undefined,
+    };
+    stack.push(owner);
+    i = interior;
+  };
+  const collapse = (frame: CommandFrame, end: number) => {
+    const word = frame.parent?.word;
+    if (!word) return;
+    word.text += line.slice(word.from, frame.interior);
+    word.from = end;
+  };
+  const close = (width = 1) => {
+    const frame = stack.pop()!;
+    if (frame.kind === "command") {
+      collapse(frame, i);
+      owner = frame.parent;
+    }
+    if (frame.kind !== "double-quote" && frame.opened >= 0) closedAt.set(frame.opened, i + width);
+    i += width;
+  };
+  const startWord = (frame: CommandFrame, redirect: boolean) => {
+    frame.word = { start: i, redirect, text: "", from: i };
+  };
   const endCommand = (frame: CommandFrame) => {
     if (frame.words.length > 0) commands.push(frame.words);
     frame.words = [];
+    frame.atStart = true;
+  };
+  const readWord = (frame: CommandFrame, text: string) => {
+    const top = frame.nest[frame.nest.length - 1];
+    const atStart = frame.atStart;
+    frame.atStart = atStart && PREFIX_WORDS.has(text);
+    if (top?.kind === "case" && top.phase !== "body") {
+      if (top.phase === "pattern" && text === "esac") frame.nest.pop();
+      else top.phase = AFTER_CASE_WORD[top.phase];
+    } else if (atStart && text === "case") frame.nest.push({ kind: "case", phase: "subject" });
+    else if (atStart && text === "esac" && top?.kind === "case") frame.nest.pop();
+  };
+  const readOperator = (frame: CommandFrame, operator: string) => {
+    const top = frame.nest[frame.nest.length - 1];
+    if (operator === "(") {
+      if (top?.kind === "case" && top.phase === "pattern") top.phase = "patterns";
+      else frame.nest.push({ kind: "group" });
+    } else if (CASE_ITEM_ENDS.has(operator) && top?.kind === "case" && top.phase === "body") {
+      top.phase = "pattern";
+    }
+  };
+  // A `)` ends a case pattern or a subshell before it can end a substitution; a case it finds unfinished
+  // ends with it.
+  const closesNest = (frame: CommandFrame) => {
+    let top = frame.nest[frame.nest.length - 1];
+    while (top?.kind === "case" && top.phase !== "pattern" && top.phase !== "patterns") {
+      frame.nest.pop();
+      top = frame.nest[frame.nest.length - 1];
+    }
+    if (top?.kind === "group") frame.nest.pop();
+    else if (top) top.phase = "body";
+    return top !== undefined;
   };
   const endWord = (frame: CommandFrame, at: number) => {
-    const { start, redirect } = frame.word!;
+    const { start, redirect, text: head, from } = frame.word!;
     frame.word = undefined;
-    const text = line.slice(start, at);
+    const text = head + line.slice(from, at);
     if (!redirect && BRACKETS.has(text)) return endCommand(frame);
     if (!text) return;
-    if (posix && !redirect && frame.words.length === 0) {
-      if (text === "case") frame.cases++;
-      else if (text === "esac" && frame.cases > 0) frame.cases--;
-    }
+    if (posix && !redirect) readWord(frame, text);
     // A backtick substitution in a double-quoted string escapes the quotes of its own words.
     const quote = /^\\?"/u.exec(text)?.[0] ?? "";
     const cut = text.length >= 2 * quote.length && text.endsWith(quote) ? quote.length : 0;
@@ -142,26 +237,17 @@ function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<
       VARIABLE.test(text.slice(cut, text.length - cut)) || closedAt.get(start + cut) === at - cut;
     frame.words.push({ text, redirect, expansion });
   };
-  const stack: Array<Frame> = [command(undefined, -1)];
-  let i = 0;
-  const close = () => {
-    const frame = stack.pop()!;
-    if (frame.kind !== "double-quote" && frame.opened >= 0) closedAt.set(frame.opened, i + 1);
-    i++;
-  };
+  open(undefined, -1, 0);
   // A substitution, a POSIX `${...}` and a PowerShell `${name}` start in a word, a double-quoted string or
   // a `${...}`.
   const startsExpansion = () => {
     const top = stack[stack.length - 1]!;
-    if (line[i] === "$" && line[i + 1] === "(") {
-      stack.push(command(")", i));
-      i += 2;
-    } else if (posix && line[i] === "`") {
-      stack.push(command("`", i));
-      i += 1;
-    } else if (posix && line[i] === "$" && line[i + 1] === "{") {
-      const quoted = top.kind === "double-quote" || (top.kind === "parameter" && top.quoted);
-      stack.push({ kind: "parameter", opened: i, quoted });
+    const quoted = top.kind === "double-quote" || (top.kind === "parameter" && top.quoted);
+    if (line[i] === "$" && line[i + 1] === "(") open(")", i, i + 2);
+    else if (posix && line[i] === "`") open("`", i, i + 1, quoted);
+    else if (posix && line[i] === "$" && line[i + 1] === "{") {
+      const singleQuotes = !quoted || matchesAt(PATTERN_PARAMETER, i + 2);
+      stack.push({ kind: "parameter", opened: i, quoted, singleQuotes });
       i += 2;
     } else if (!posix && line[i] === "$" && line[i + 1] === "{") {
       const end = after("}", i + 1);
@@ -174,59 +260,62 @@ function shellCommands(line: string, shell: Shell): ReadonlyArray<ReadonlyArray<
     const frame = stack[stack.length - 1]!;
     const char = line[i]!;
     if (frame.kind === "double-quote") {
-      if (char === escape || (!posix && char === '"' && line[i + 1] === '"')) i += 2;
-      else if (char === '"') close();
+      if (frame.escaped && line.startsWith('\\"', i)) close(2);
+      else if (char === escape || (!posix && char === '"' && line[i + 1] === '"')) i += 2;
+      else if (char === '"' && !frame.escaped) close();
       else if (!startsExpansion()) i++;
     } else if (frame.kind === "parameter") {
       if (char === "\\") i += 2;
       else if (char === "}") close();
-      else if (char === "'" && !frame.quoted) i = after("'", i);
+      else if (char === "'" && frame.singleQuotes) i = after("'", i);
       else if (char === '"') {
-        stack.push({ kind: "double-quote" });
+        stack.push({ kind: "double-quote", escaped: false });
         i++;
       } else if (!startsExpansion()) i++;
     } else if (frame.word) {
-      if (char === escape) i += 2;
+      if (frame.escapedQuotes && line.startsWith('\\"', i)) {
+        stack.push({ kind: "double-quote", escaped: true });
+        i += 2;
+      } else if (char === escape) i += 2;
       else if (posix && char === "`" && frame.stop === "`") endWord(frame, i);
       else if (!posix && (char === "(" || (char === "@" && line[i + 1] === "("))) {
-        stack.push(command(")", i));
-        i += char === "(" ? 1 : 2;
+        open(")", i, i + (char === "(" ? 1 : 2));
       } else if (char === "'") i = after("'", i);
       else if (char === '"') {
-        stack.push({ kind: "double-quote" });
+        stack.push({ kind: "double-quote", escaped: false });
         i++;
       } else if (char === "<" && matchesAt(PLACEHOLDER, i)) i = PLACEHOLDER.lastIndex;
       else if (ENDS_WORD.test(char)) endWord(frame, i);
       else if (!startsExpansion()) i++;
     } else if (BLANK.test(char)) i++;
     else if (char === "#") break;
-    else if (
-      frame.stop === "`"
-        ? char === "`"
-        : char === frame.stop && frame.groups === 0 && frame.cases === 0
-    ) {
+    else if (char === "`" && frame.stop === "`") {
       endCommand(frame);
       close();
+    } else if (char === ")") {
+      const nested = posix && closesNest(frame);
+      endCommand(frame);
+      if (!nested && frame.stop === ")") close();
+      else i++;
     } else if (posix && matchesAt(PROCESS_SUBSTITUTION, i)) {
-      frame.word = { start: i, redirect: false };
-      stack.push(command(")", -1));
-      i += 2;
+      startWord(frame, false);
+      open(")", -1, i + 2);
     } else if (!matchesAt(PLACEHOLDER, i) && matchesAt(REDIRECT, i)) {
       i = REDIRECT.lastIndex;
       while (i < line.length && BLANK.test(line[i]!)) i++;
-      frame.word = { start: i, redirect: true };
+      startWord(frame, true);
     } else if ((posix || char !== "(") && matchesAt(OPERATOR, i)) {
       const operator = line.slice(i, OPERATOR.lastIndex);
       i = OPERATOR.lastIndex;
-      if (operator === "(") frame.groups++;
-      else if (operator === ")" && frame.groups > 0) frame.groups--;
+      if (posix) readOperator(frame, operator);
       endCommand(frame);
-    } else frame.word = { start: i, redirect: false };
+    } else startWord(frame, false);
   }
   for (const frame of stack.reverse()) {
     if (frame.kind !== "command") continue;
     if (frame.word) endWord(frame, line.length);
     endCommand(frame);
+    collapse(frame, line.length);
   }
   return commands;
 }
@@ -886,6 +975,7 @@ describe("free text on the command line", () => {
     `out="$(case "$x" in a) node tools/rca.mjs decide "$brief";; esac)"`,
     `node s $(case "$x" in a) echo 1;; esac) "$brief"`,
     `node s "$brief" <in>"$out"`,
+    `node s "$Env:BRIEF"`,
   ])("flags %s, whose last argument is an expansion", (span) => {
     expect(flagged(span)).toEqual(["trailing-expansion"]);
   });
@@ -954,6 +1044,16 @@ describe("free text on the command line", () => {
     ["PowerShell braced variables nothing closes", `node s "$x" ${"${a ".repeat(8000)}word`],
     ["PowerShell parentheses nothing closes", `node s ${"(a ".repeat(8000)}"$x" word`],
     ["case patterns in a substitution", `echo $(${"case a in b) ".repeat(4000)}"$x" word`],
+    ["nested PowerShell parentheses holding words", `node s ${'("" '.repeat(8000)}"$x" word`],
+    [
+      "closed nested PowerShell parentheses",
+      `node s ${'("" '.repeat(4000)}${")".repeat(4000)} word`,
+    ],
+    ["nested PowerShell array subexpressions", `node s ${'@("" '.repeat(4000)}"$x" word`],
+    [
+      "closed nested substitutions holding words",
+      `node s ${'$("" '.repeat(4000)}${")".repeat(4000)} word`,
+    ],
   ])("checks a span with %s in linear time", (_, span) => {
     const cpuBefore = process.cpuUsage();
 
@@ -1138,6 +1238,21 @@ describe("free text on the command line", () => {
       'out="`node tools/rca.mjs decide \\"$brief\\"`"',
       [[2, "trailing-expansion"]],
     ],
+    [
+      "in a double-quoted string, with a # in its escaped quotes",
+      'out="`node tools/rca.mjs decide \\"a # b\\" \\"$brief\\"`"',
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "in a double-quoted string, with a ; in its escaped quotes",
+      'out="`node tools/rca.mjs decide \\"a; b\\" \\"$brief\\"`"',
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "in a double-quoted string, with a parameter expansion in its escaped quotes",
+      `out="\`node s \\"\${x:-don't}\\" 'a' \\"$brief\\"\`"`,
+      [[2, "trailing-expansion"]],
+    ],
   ])("reads a backtick command substitution in a fenced command %s", (_, command, hits) => {
     const fence = ["```sh", command, "```"].join("\n");
     expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
@@ -1157,6 +1272,88 @@ describe("free text on the command line", () => {
       expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
     },
   );
+
+  it.each([
+    [
+      "before acp-mcp-call's arguments",
+      `echo "\${x#'"'}"; acp-mcp-call delegate_task '{"task":"x"}'`,
+      [[2, "inline-acp-arguments"]],
+    ],
+    ["before the last argument", `node s "\${x#'"'}" "$brief"`, [[2, "trailing-expansion"]]],
+    ["holding a brace in a prefix pattern", `node s "\${x#'}'}"`, [[2, "trailing-expansion"]]],
+    ["holding a brace in a suffix pattern", `node s "\${x%%'}'}"`, [[2, "trailing-expansion"]]],
+    ["holding a brace in a replaced pattern", `node s "\${x/'}'/a}"`, [[2, "trailing-expansion"]]],
+    ["of a length", `node s "\${#x}" "$brief"`, [[2, "trailing-expansion"]]],
+  ])(
+    "reads a single quote in a double-quoted parameter pattern as a quote %s",
+    (_, command, hits) => {
+      const fence = ["```sh", command, "```"].join("\n");
+      expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+    },
+  );
+
+  it.each([
+    ["with no patterns", `node s $(case "$x" in esac) "$brief"`, [[2, "trailing-expansion"]]],
+    [
+      "after then",
+      `out="$(if true; then case "$x" in a) acp-mcp-call delegate_task '{"task":"x"}';; esac; fi)"`,
+      [[2, "inline-acp-arguments"]],
+    ],
+    [
+      "after then, before the last argument",
+      `node s $(if true; then case "$x" in a) echo 1;; esac; fi) "$brief"`,
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "after do",
+      `node s $(for f in a; do case "$f" in a) echo 1;; esac; done) "$brief"`,
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "after else",
+      `node s $(if false; then :; else case "$x" in a) echo 1;; esac; fi) "$brief"`,
+      [[2, "trailing-expansion"]],
+    ],
+    ["after !", `node s $(! case "$x" in a) false;; esac) "$brief"`, [[2, "trailing-expansion"]]],
+    [
+      "in a subshell",
+      `out="$( (case "$x" in a) echo 1;; esac); acp-mcp-call delegate_task '{}')"`,
+      [[2, "inline-acp-arguments"]],
+    ],
+    [
+      "in a subshell, before the last argument",
+      `out="$( (case "$x" in a) echo 1;; esac); node tools/rca.mjs decide "$brief")"`,
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "with case as a pattern",
+      `node s $(case "$x" in a|case) echo 1;; esac) "$brief"`,
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "with esac as a pattern",
+      `out="$(case "$x" in a|esac) echo 1;; b) acp-mcp-call delegate_task '{}';; esac)"`,
+      [[2, "inline-acp-arguments"]],
+    ],
+    [
+      "with patterns that fall through",
+      `node s $(case "$x" in a) echo 1;& b) echo 2;;& *) echo 3;; esac) "$brief"`,
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "with a parenthesized pattern",
+      `node s $(case "$x" in (a) echo 1;; esac) "$brief"`,
+      [[2, "trailing-expansion"]],
+    ],
+    [
+      "inside another case",
+      `node s $(case "$x" in a) case "$y" in b) echo 1;; esac;; esac) "$brief"`,
+      [[2, "trailing-expansion"]],
+    ],
+  ])("reads a case command in a substitution %s", (_, command, hits) => {
+    const fence = ["```sh", command, "```"].join("\n");
+    expect(freeTextArgvHits(fence).map((hit) => [hit.line, hit.rule])).toEqual(hits);
+  });
 
   it.each([
     [
