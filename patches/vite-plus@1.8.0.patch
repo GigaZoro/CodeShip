@@ -1,8 +1,24 @@
 diff --git a/dist/staged/bin.js b/dist/staged/bin.js
-index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a2f9761e4 100644
+index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e5cd0e898 100644
 --- a/dist/staged/bin.js
 +++ b/dist/staged/bin.js
-@@ -408,6 +408,8 @@ var ExecProcess = class {
+@@ -297,11 +297,12 @@ function combineSignals(signals) {
+ 	return controller.signal;
+ }
+ async function readStream(stream) {
+-	let output = "";
++	// Decoded whole: a multibyte character split across two chunks decodes as replacement characters.
++	const chunks = [];
+ 	try {
+-		for await (const chunk of stream) output += chunk.toString();
++		for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+ 	} catch {}
+-	return output;
++	return Buffer.concat(chunks).toString();
+ }
+ var ExecProcess = class {
+ 	_process;
+@@ -408,6 +409,8 @@ var ExecProcess = class {
  		handle.once("error", this._onError);
  		handle.once("close", this._onClose);
  		if (handle.stdin) {
@@ -11,7 +27,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  			const { stdin } = options;
  			if (typeof stdin === "string") handle.stdin.end(stdin);
  			else stdin?.process?.stdout?.pipe(handle.stdin);
-@@ -447,16 +449,20 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
+@@ -447,16 +450,20 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
  [...NO_SUBMODULE_RECURSE];
  /**
  * @param {string[]} cmd
@@ -38,7 +54,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  	if (options?.trim === false) return result.stdout;
  	return result.stdout.trimEnd();
  };
-@@ -643,7 +649,8 @@ const WIN32_FILE_NS = "\\\\?\\";
+@@ -643,7 +650,8 @@ const WIN32_FILE_NS = "\\\\?\\";
  * @see https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#win32-file-namespaces
  */
  const WIN32_DEVICE_NS = "\\\\.\\";
@@ -48,7 +64,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  const WIN32_NS_REGEXP = /^\/(\.|\?)/;
  /**
  * Normalize input file path to use POSIX separators
-@@ -651,7 +658,7 @@ const WIN32_NS_REGEXP = /^\/(\.|\?)/;
+@@ -651,7 +659,7 @@ const WIN32_NS_REGEXP = /^\/(\.|\?)/;
  * @returns String
  */
  const normalizePath = (input) => {
@@ -57,7 +73,14 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  	let normalized = input.split(PATH_SEP_REGEXP).join(path.posix.sep);
  	/** Handle win32 Namespaced paths by changing e.g. \\.\ to //./ */
  	if (input.startsWith(WIN32_FILE_NS) || input.startsWith(WIN32_DEVICE_NS)) normalized = normalized.replace(WIN32_NS_REGEXP, "//$1");
-@@ -819,13 +826,15 @@ const shouldHidePartiallyStagedFiles = (ctx) => ctx.shouldHidePartiallyStaged &&
+@@ -815,18 +823,21 @@ const getInitialState = ({ failOnChanges = false, hideAll = false, hideUnstaged
+ 	} else if (initialState.shouldHideUnstaged) initialState.shouldHidePartiallyStaged = false;
+ 	return initialState;
+ };
+-const shouldHidePartiallyStagedFiles = (ctx) => ctx.shouldHidePartiallyStaged && ctx.hasFilesToHide;
++// Only the backup's stash hides every unstaged edit for --hide-unstaged and --hide-all; without one
++// they are hidden as a partly staged file's are, or putting them back from their patch doubles them.
++const shouldHidePartiallyStagedFiles = (ctx) => (ctx.shouldHidePartiallyStaged || !ctx.shouldBackup) && ctx.hasFilesToHide;
  const shouldRestoreUnstagedChanges = (ctx) => (ctx.shouldHideAll || ctx.shouldHideUnstaged || ctx.shouldHidePartiallyStaged) && ctx.hasFilesToHide;
  const shouldRestoreUntrackedFiles = (ctx) => !!ctx.shouldBackup && !!ctx.shouldHideAll;
  const updateIndexSkipped = (ctx) => {
@@ -70,12 +93,44 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  const restoreUnstagedChangesSkipped = (ctx) => {
  	if (ctx.errors.has(GitError)) return gitError();
 -	if (!ctx.shouldRevert) return false;
-+	// After a failed task only a backup puts the unstaged parts back; without one, as on a first commit, their patch must.
-+	if (!ctx.shouldRevert || !ctx.shouldBackup) return false;
- 	if (ctx.errors.has(TaskError)) return taskError();
+-	if (ctx.errors.has(TaskError)) return taskError();
++	// Reverting to the backup puts the unstaged parts back; without that, as on a first commit, their patch must.
++	if (restoreOriginalStateEnabled(ctx)) return ctx.errors.has(TaskError) ? taskError() : true;
  };
  const restoreOriginalStateEnabled = (ctx) => !!ctx.shouldRevert && !!ctx.shouldBackup && (ctx.errors.has(FailOnChangesError) || ctx.errors.has(TaskError) || ctx.errors.has(RestoreUnstagedChangesError));
-@@ -1569,7 +1578,9 @@ var GitWorkflow = class {
+ const restoreOriginalStateSkipped = (ctx) => {
+@@ -1528,7 +1539,9 @@ const GIT_DIFF_ARGS = [
+ 	"--src-prefix=a/",
+ 	"--dst-prefix=b/",
+ 	"--patch",
+-	"--submodule=short"
++	"--submodule=short",
++	// A diff driver's textconv turns a file into text for people; patches must hold the file itself.
++	"--no-textconv"
+ ];
+ const GIT_APPLY_ARGS = [
+ 	"-v",
+@@ -1563,13 +1576,28 @@ const QUOTES_REGEXP = /^"(.*)"$/;
+ * @returns {string[]}
+ */
+ const cleanGitStashOutput = (lines) => lines.map((line) => line.replace(QUOTES_REGEXP, "$1"));
+-const GIT_STATUS_Z_REGEXP = /\x00(?=[ AMDRCU?!]{2} |$)/;
++/**
++* Splits `git status -z` into its records. A rename or copy in either column names its source in
++* the next field, kept in the record as `to`NUL`from`.
++*/
++const parseGitStatusZ = (output) => {
++	const fields = output.split("\0");
++	const records = [];
++	for (let index = 0; index < fields.length; index++) {
++		if (!fields[index]) continue;
++		const renamed = /[RC]/.test(fields[index].slice(0, 2));
++		records.push(renamed ? `${fields[index]}\0${fields[++index]}` : fields[index]);
++	}
++	return records;
++};
+ var GitWorkflow = class {
+ 	/**
  	* @param {Object} opts
  	*/
  	constructor({ allowEmpty, diff, diffFilter, failOnChanges, gitConfigDir, logger, matchedFiles, maxArgLength, topLevelDir }) {
@@ -86,7 +141,21 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  			...options,
  			cwd: topLevelDir
  		});
-@@ -1679,16 +1690,18 @@ var GitWorkflow = class {
+@@ -1639,11 +1667,11 @@ var GitWorkflow = class {
+ 		* renamed file, the file names are separated by a NUL character
+ 		* (e.g. `to`\0`from`)
+ 		*/
+-		const unstagedFiles = (await this.execGit([
++		const unstagedFiles = parseGitStatusZ(await this.execGit([
+ 			"status",
+ 			"-z",
+ 			"--untracked-files=no"
+-		])).split(GIT_STATUS_Z_REGEXP).filter((line) => {
++		])).filter((line) => {
+ 			const [index, workingTree] = line;
+ 			const updatedInIndex = index !== " ";
+ 			const updatedInWorkingTree = workingTree !== " ";
+@@ -1679,16 +1707,18 @@ var GitWorkflow = class {
  			}
  			if (this.unstagedFiles) {
  				await ensureDir(this.hiddenPath);
@@ -107,7 +176,27 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  			}
  			if (ctx.shouldBackup) {
  				const stashMessage = `lint-staged automatic backup (${ctx.runId})`;
-@@ -1879,14 +1892,44 @@ var GitWorkflow = class {
+@@ -1762,8 +1792,7 @@ var GitWorkflow = class {
+ 				...GIT_DIFF_ARGS,
+ 				"--raw",
+ 				"-z",
+-				"--no-renames",
+-				"--no-textconv"
++				"--no-renames"
+ 			], { trim: false });
+ 		} catch (error) {
+ 			ctx.errors.add(GitError);
+@@ -1794,8 +1823,7 @@ var GitWorkflow = class {
+ 				...GIT_DIFF_ARGS,
+ 				"--raw",
+ 				"-z",
+-				"--no-renames",
+-				"--no-textconv"
++				"--no-renames"
+ 			], { trim: false });
+ 			const before = parseGitDiffRawWithPatch(ctx.unstagedDiff);
+ 			const after = parseGitDiffRawWithPatch(diff);
+@@ -1879,14 +1907,44 @@ var GitWorkflow = class {
  		} catch (applyError) {
  			debugLog$7("Error while restoring changes:");
  			debugLog$7(applyError);
@@ -159,7 +248,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  				await removeDir(this.hiddenPath);
  				ctx.unstagedPatch = null;
  			} catch (threeWayApplyError) {
-@@ -2406,7 +2449,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2406,7 +2464,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		ctx.errors.add(GitRepoError);
  		throw createError(ctx, GitRepoError);
  	}
@@ -174,7 +263,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  	ctx.shouldBackup = hasInitialCommit && stash;
  	if (!ctx.shouldBackup) thisLogger.warn(skippingBackup(all, hasInitialCommit, diff));
  	if (!ctx.shouldHidePartiallyStaged && !ctx.shouldHideUnstaged && !ctx.shouldHideAll) thisLogger.warn(skippingHidePartiallyChanged());
-@@ -2521,12 +2570,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2521,12 +2585,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		topLevelDir
  	});
  	await git.prepare(ctx);
@@ -191,16 +280,19 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..74a8e8de2568f4764ae9d90f51d80e3a
  	if (updateIndexSkipped(ctx)) thisLogger.log(`${cancelled()} ${dim("Skipped staging changes from tasks…")}`);
  	else await git.updateIndex(ctx);
  	if (shouldRestoreUnstagedChanges(ctx)) {
-@@ -2642,15 +2694,15 @@ const lintStaged = async (options = {}, logger = console) => {
+@@ -2641,16 +2708,17 @@ const lintStaged = async (options = {}, logger = console) => {
+ 			else if (ctx.errors.has(ApplyEmptyCommitError)) logger.warn(preventedEmptyCommit());
  			else if (ctx.errors.has(FailOnChangesError)) {
  				logger.warn(preventedTaskModifications() + "\n");
- 				logger.warn(restoreStashExample(ctx.backupHash));
+-				logger.warn(restoreStashExample(ctx.backupHash));
 -			} else if (ctx.errors.has(RestoreUnstagedChangesError)) {
 -				if (ctx.unstagedPatch) {
 -					logger.warn(unstagedChangesBackupStashLocation());
 -					logger.warn(ctx.unstagedPatch);
 -				}
 -			} else if (ctx.errors.has(GitError) || cleanupSkipped(ctx)) {
++				// Offered only while kept: reverting to the backup drops it.
++				if (ctx.shouldBackup && cleanupSkipped(ctx)) logger.warn(restoreStashExample(ctx.backupHash));
 +			} else if (!ctx.errors.has(RestoreUnstagedChangesError) && !ctx.errors.has(HideUnstagedChangesError) && (ctx.errors.has(GitError) || cleanupSkipped(ctx))) {
  				logger.error(gitError());
  				if (ctx.shouldBackup) logger.error(restoreStashExample(ctx.backupHash) + "\n");
