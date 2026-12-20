@@ -67,6 +67,7 @@ import {
   type AcpToolCallState,
 } from "./runtimeModel.ts";
 import { flattenSelectChoices } from "./sessionConfig.ts";
+import { isAntigravityAgent, makeAntigravitySessionMeta } from "./antigravitySessionMeta.ts";
 
 const MAX_SHOWN_TOOL_CALL_IDS = 256;
 
@@ -170,7 +171,10 @@ export interface AcpSessionRuntimeOptions {
   readonly additionalDirectories?: ReadonlyArray<string>;
   /** The thread's other folders, sent the same way when the agent advertises the capability. */
   readonly extraRoots?: ReadonlyArray<string>;
-  /** Session `_meta`, chosen from the negotiated agent before each session setup or activation. */
+  /**
+   * Session `_meta`, chosen from the negotiated agent before each session setup or activation.
+   * Without it, an Antigravity agent gets `makeAntigravitySessionMeta()`.
+   */
   readonly sessionMeta?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => EffectAcpSchema.NewSessionRequest["_meta"] | undefined;
@@ -2469,7 +2473,13 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     initializeResult: EffectAcpSchema.InitializeResponse,
     activationOptions?: AcpSessionActivationOptions,
   ) => {
-    const meta = (activationOptions?.sessionMeta ?? options.sessionMeta)?.(initializeResult);
+    const sessionMeta = activationOptions?.sessionMeta ?? options.sessionMeta;
+    const meta =
+      sessionMeta !== undefined
+        ? sessionMeta(initializeResult)
+        : isAntigravityAgent(initializeResult)
+          ? makeAntigravitySessionMeta()
+          : undefined;
     const additionalDirectories = [
       ...(options.additionalDirectories ?? []),
       ...(initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories == null
