@@ -75,15 +75,6 @@ function compareVersions(left: ReadonlyArray<number>, right: ReadonlyArray<numbe
 // `agy acp` 1.5.1 offers every model to every ACP client; older runtimes allowlist editors.
 export const OPEN_MODEL_ACCESS_RELEASE = [1, 5, 1] as const;
 
-/**
- * From 1.4.2 (still on 1.5.2) the runtime creates or overwrites skills/system/run-workflow/SKILL.md
- * in the workspace unless `run_workflow` is disabled. Older builds leave the file alone.
- */
-function antigravityWritesRunWorkflowSkill(version: string | null | undefined): boolean {
-  const parsed = parseAntigravityVersion(version);
-  return parsed !== undefined && compareVersions(parsed, [1, 4, 2]) >= 0;
-}
-
 // `agy acp` 1.5.0 steers a running turn with the next prompt; the 1.4 harness queues it.
 const PROMPT_STEERING_RELEASE = [1, 5, 0] as const;
 
@@ -111,26 +102,25 @@ export const antigravityAppendsSystemPrompt = (
   );
 };
 
+/**
+ * Runtimes from 1.4.2 on create or overwrite skills/system/run-workflow/SKILL.md in the workspace
+ * unless `run_workflow` is disabled. T3 Code accepts nothing older, so every session turns the
+ * tool off, a custom build with an unreadable version included.
+ */
 export function antigravitySessionMeta(
   initializeResult: EffectAcpSchema.InitializeResponse,
   systemPromptAppend?: string,
-): EffectAcpSchema.NewSessionRequest["_meta"] | undefined {
-  const disabledTools = antigravityWritesRunWorkflowSkill(initializeResult.agentInfo?.version)
-    ? (["run_workflow"] as const)
-    : undefined;
+) {
   const systemPrompt =
     systemPromptAppend !== undefined && antigravityAppendsSystemPrompt(initializeResult)
       ? { append: systemPromptAppend }
       : undefined;
-  if (disabledTools === undefined && systemPrompt === undefined) {
-    return undefined;
-  }
   return {
     antigravity: {
-      ...(disabledTools !== undefined ? { disabledTools: [...disabledTools] } : {}),
+      disabledTools: ["run_workflow"],
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
     },
-  };
+  } satisfies EffectAcpSchema.NewSessionRequest["_meta"];
 }
 
 export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(function* (
