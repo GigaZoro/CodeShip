@@ -546,6 +546,7 @@ export const OrchestratorMcpTaskCancelResult = Schema.Struct({
 });
 export type OrchestratorMcpTaskCancelResult = typeof OrchestratorMcpTaskCancelResult.Type;
 
+export const ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH = 120;
 export const ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES = 60;
 const ORCHESTRATOR_MCP_COMMAND_MAX_TIMEOUT_MINUTES = 720;
 
@@ -558,7 +559,13 @@ export const OrchestratorMcpRunCommandInput = Schema.Struct({
       }),
     ),
   ),
-  label: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+  label: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH)).pipe(
+      Schema.annotateEncoded({
+        description: `${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH} characters max. Use text.slice(0,${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH}).`,
+      }),
+    ),
+  ),
   timeoutMinutes: Schema.optional(
     Schema.Int.check(
       Schema.isBetween({ minimum: 1, maximum: ORCHESTRATOR_MCP_COMMAND_MAX_TIMEOUT_MINUTES }),

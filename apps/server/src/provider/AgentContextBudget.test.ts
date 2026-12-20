@@ -298,6 +298,13 @@ it.effect("keeps previously published tool inputs available", () =>
         publishedSchema = withoutOptionalFields(inputSchema, ["clientRequestId"]);
       } else if (name === "t3_command_run") {
         publishedSchema = withoutOptionalFields(inputSchema, ["expectedAssertion"]);
+        // Pinned clients sent the same string before the label gained help text.
+        const { description, ...label } = publishedSchema.properties.label as Record<
+          string,
+          unknown
+        >;
+        expect(description).toContain("120 characters");
+        publishedSchema.properties.label = label;
       } else if (name === "delegate_task") {
         publishedSchema = withoutOptionalFields(inputSchema, [
           "reviewTarget",

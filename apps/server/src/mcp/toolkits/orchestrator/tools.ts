@@ -1,6 +1,7 @@
 import { OrchestratorMcpEnvironmentTarget } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationV2StopWorkflowInput } from "@t3tools/contracts/orchestrationV2";
 import {
+  ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH,
   OrchestratorMcpAskUserInput,
   OrchestratorMcpAskUserResult,
   OrchestratorMcpCapabilitiesInput,
@@ -185,7 +186,8 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 const CommandRunTool = Tool.make("t3_command_run", {
   description:
-    'Run tests, builds, installs, pushes or other finite commands in Full access and default mode. Survives restarts and wakes you with exit code and tail. Stop via task_cancel. Use your shell for servers or watchers. Uses bash or zsh on macOS and Linux (otherwise /bin/sh), Windows PowerShell 5.1 on Windows (no `&&` or `||`, strips inner quotes). For POSIX use `shell: "bash"` (Git Bash on Windows, accepts C:/ paths). In PowerShell chain with `; if ($LASTEXITCODE) { exit $LASTEXITCODE }`. There a `bash` or `sh` runs Git Bash, WSL through `wsl`. Nested programs need Git Bash’s full path.',
+    `Label limit ${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH} characters. ` +
+    'Run finite commands in Full access and default mode. Survives restarts, sends exit code and tail. Stop via task_cancel. Never run dev servers or watchers here. Runs bash or zsh on macOS and Linux, else /bin/sh. Windows PowerShell 5.1 on Windows (no `&&` or `||`, strips inner quotes). For POSIX (grep, status=$?) set `shell: "bash"` (Git Bash, C:/ paths). Chain PowerShell with `; if ($LASTEXITCODE) { exit $LASTEXITCODE }`. There a `bash` or `sh` runs Git Bash, WSL through `wsl`. Child apps need Git Bash’s full path.',
   parameters: OrchestratorMcpRunCommandInput,
   success: OrchestratorMcpRunCommandResult,
   failure: OrchestratorMcpFailure,

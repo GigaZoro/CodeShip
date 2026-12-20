@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import type { ProviderOptionSelection } from "@t3tools/contracts/model";
+import { ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
 
@@ -30,7 +31,10 @@ Ordinary coding tasks need no T3 tools.
 - Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Do not repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
   `### Background work you wait on
 
-Run every test suite (unit or integration), build, install, push, deploy, long script or until-loop with \`t3_command_run\`, unless you know it ends within seconds. Your first call to such a command is a \`t3_command_run\` call, never a shell call. Do not run one in your own shell, in the foreground, with a short wait or in the background, even when the shell tool offers its own background mode; a suite's length is unknown until it has run, so do not start it in your shell to find out. It keeps running through a T3.CodeShip restart, and its end wakes you once with the exit code and the last output, so end your turn instead of waiting or polling. \`task_status\` and \`task_cancel\` take its \`taskId\`. Keep native background shells for work you leave running, such as dev servers and watchers.`,
+Run every test suite (unit or integration), build, install, push, deploy, long script or until-loop with \`t3_command_run\`, unless you know it ends within seconds. Call it first. Never try a suite in your shell, even briefly or in background mode. Its length is unknown. It survives restarts and wakes you once with exit code and last output. End your turn instead of waiting or polling. \`task_status\` and \`task_cancel\` take its \`taskId\`. Use only your own background shell for dev servers and watchers.
+
+- For POSIX syntax like \`grep\` or \`status=$?\`, pass \`shell: "bash"\` on Windows.
+- The \`t3_command_run\` \`label\` limit is ${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH} characters. In JS always write \`label: "…".slice(0,${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH})\`, even for a user-supplied label. Never estimate the length. A longer label rejects the entire run.`,
 ];
 
 // Bump when an instruction change must reach running threads (a security fix, say); it rebuilds every pin.

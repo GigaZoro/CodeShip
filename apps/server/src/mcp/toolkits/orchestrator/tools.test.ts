@@ -42,6 +42,19 @@ it("names every shell t3_command_run can report in its description", () => {
   }
 });
 
+it("advertises and enforces the optional command label limit before launch", () => {
+  const tool = OrchestratorToolkit.tools.t3_command_run;
+  const decode = Schema.decodeUnknownOption(tool.parametersSchema);
+  const input = { command: "echo once", clientRequestId: "once" };
+  expect(decode(input)._tag).toBe("Some");
+  expect(decode({ ...input, label: "a".repeat(120) })._tag).toBe("Some");
+  expect(decode({ ...input, label: "a".repeat(121) })._tag).toBe("None");
+  expect(Tool.getDescription(tool)).toMatch(/label.{0,16}120 characters/i);
+  expect(advertisedJsonSchema(tool)).toMatchObject({
+    properties: { label: { description: expect.stringContaining("120 characters") } },
+  });
+});
+
 it("keeps a single Vitest assertion typed and optional at command admission", () => {
   const decode = Schema.decodeUnknownOption(
     OrchestratorToolkit.tools.t3_command_run.parametersSchema,

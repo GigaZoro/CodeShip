@@ -49,6 +49,7 @@ it("keeps distinct provider targets and their required options in a short coordi
 it("sends a command the agent waits on to t3_command_run, which outlives a restart", () => {
   const section = T3_CODE_ORCHESTRATION_INSTRUCTIONS.split("### Background work you wait on")[1];
   expect(section).toContain("`t3_command_run`");
+  expect(section).toMatch(/`label`.{0,30}120 characters/);
   expect(section).toContain("dev servers and watchers");
   expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).not.toContain("t3_background_wait");
 });
