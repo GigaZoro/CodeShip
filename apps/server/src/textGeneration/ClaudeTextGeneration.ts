@@ -629,8 +629,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
                   reasoningTokens: 0,
                 },
               })),
+          success ? "success" : "failure",
         );
-        if (success) yield* balances.value.recordSuccess(modelSelection.instanceId);
       }
       return {
         stdout: normalizedStdout,

@@ -95,6 +95,18 @@ it.each([
 });
 
 const grantInstance = ProviderInstanceId.make("claude_api");
+const checkTokens = [
+  {
+    model: "example",
+    totals: {
+      uncachedInputTokens: 1,
+      cachedInputTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 1,
+      reasoningTokens: 0,
+    },
+  },
+] as const;
 const grantConfig = {
   linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
   grantUsd: 10,
@@ -210,22 +222,36 @@ it.effect.each([
         .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
       yield* balance.meter;
       assert.isUndefined(waiting.pollUnsafe(), "Do not spend against an unsettled receipt");
-      yield* finish([
-        {
-          model: "example",
-          totals: {
-            uncachedInputTokens: 1,
-            cachedInputTokens: 0,
-            cacheCreationTokens: 0,
-            outputTokens: 1,
-            reasoningTokens: 0,
-          },
-        },
-      ]);
+      yield* finish(checkTokens);
       assert.equal((yield* Fiber.join(waiting))._tag, allowed ? "Success" : "Failure");
       const settled = (yield* balance.meter).get(grantInstance);
       assert.equal(settled?.spendUsd, price);
       assert.equal(settled?.stopKind, allowed ? undefined : "grant_reached");
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  { source: "text_generation", price: 0.25, stopped: false },
+  { source: "credit_check", price: 9, stopped: true },
+] as const)(
+  "settles $source before a snapshot without another admission or meter read",
+  ({ source, price, stopped }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(layerWithSpend(Effect.succeed(0), undefined, () => Effect.succeed([price]))),
+      );
+      yield* balance.configure(grantInstance, grantConfig);
+      yield* confirmTestBilling(balance, grantInstance, "receipt-key", grantConfig.cycleEnd);
+      const finish = yield* balance.beginCheck(grantInstance, source, "receipt-key");
+      yield* finish(checkTokens);
+      const snapshot = yield* balance.snapshot(grantInstance);
+      assert.equal(snapshot?.spendUsd, price);
+      assert.isFalse(snapshot?.unpricedUsage);
+      assert.equal(snapshot?.grantStopped === true, stopped);
+      assert.equal(snapshot?.balanceState, stopped ? "exhausted" : "available");
+      assert.equal(snapshot?.stopKind, stopped ? "grant_reached" : undefined);
+      assert.equal((yield* balance.meter).get(grantInstance)?.spendUsd, price);
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );
 
@@ -305,7 +331,13 @@ it.effect(
       const late = yield* warm.beginCheck(grantInstance, "text_generation", "receipt-key");
       yield* TestClock.setTime(Date.parse(grantConfig.cycleEnd));
       yield* warm.assertAvailable(grantInstance);
-      yield* late(receipt);
+      yield* warm.recordFailure(
+        grantInstance,
+        "claudeAgent",
+        new Error("Credit balance is too low."),
+      );
+      yield* late(receipt, "success");
+      assert.equal((yield* warm.snapshot(grantInstance))?.stopKind, "provider_refused");
       assert.equal((yield* warm.meter).get(grantInstance)?.spendUsd, 0);
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );

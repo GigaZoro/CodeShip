@@ -14,7 +14,6 @@ const valid = Schema.is(Tokens);
 
 export type AuxiliarySource = "text_generation" | "credit_check";
 export type AuxiliaryUsage = typeof Tokens.Type;
-export type FinishCheck = (usage: AuxiliaryUsage | "not_sent") => Effect.Effect<void>;
 
 function complete(usage: AuxiliaryUsage): boolean {
   return (
@@ -83,7 +82,7 @@ export const makeApiCreditCheckUsage = Effect.gen(function* () {
       INSERT INTO api_credit_check_usage (instance_id, cycle_end, source, started_at)
       VALUES (${instanceId}, ${cycleEnd}, ${source}, ${now}) RETURNING check_id`;
       if (!row) return yield* Effect.die("Missing API credit check receipt");
-      const finish: FinishCheck = (usage) =>
+      const finish = (usage: AuxiliaryUsage | "not_sent") =>
         usage === "not_sent"
           ? settle(row.check_id, 0)
           : !complete(usage)

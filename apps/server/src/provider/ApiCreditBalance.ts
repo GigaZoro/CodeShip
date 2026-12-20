@@ -26,8 +26,13 @@ import { makeClaudeLaunchJournal } from "./claudeLaunchJournal.ts";
 import {
   makeApiCreditCheckUsage,
   type AuxiliarySource,
-  type FinishCheck,
+  type AuxiliaryUsage,
 } from "./apiCreditCheckUsage.ts";
+
+type FinishCheck = (
+  usage: AuxiliaryUsage | "not_sent",
+  outcome?: "success" | "failure",
+) => Effect.Effect<void>;
 
 export class ApiCreditExhausted extends Schema.TaggedError<ApiCreditExhausted>()(
   "ApiCreditExhausted",
@@ -317,7 +322,9 @@ export const make = Effect.gen(function* () {
             }
           : row.balance_state === "exhausted"
             ? { stopKind: "provider_refused" as const }
-            : {}),
+            : grantStopOnly && row.check_spend_usd >= grantCapUsd(row.grant_usd)
+              ? { stopKind: "grant_reached" as const }
+              : {}),
     };
   });
   const configure = Effect.fn("ApiCreditBalance.configure")(function* (
@@ -767,13 +774,20 @@ export const make = Effect.gen(function* () {
         }),
         (receipt) => receipt.release,
       );
-      const finish: FinishCheck = (usage) =>
+      const finish: FinishCheck = (usage, outcome) =>
         meterLock
           .withPermit(
             Effect.gen(function* () {
               if (active.get(instanceId) !== slot) return;
-              yield* reservation.finish(usage).pipe(Effect.ensuring(release));
-            }),
+              yield* reservation.finish(usage);
+              if (usage === "not_sent") return;
+              // A failed call can still report billable tokens. Settle them before readers
+              // see the finished receipt, and count missing tokens as unknown from now on.
+              active.delete(instanceId);
+              const settled = (yield* meterUnlocked()).get(instanceId);
+              if (outcome === "success" && settled?.cycleEnd === slot.cycleEnd)
+                yield* record(instanceId, "available", null);
+            }).pipe(Effect.ensuring(release)),
           )
           .pipe(Effect.uninterruptible);
       return finish;

@@ -240,19 +240,21 @@ export const layer = Layer.effect(
               }),
             ),
           );
-          yield* finish([
-            {
-              model: result.model,
-              totals: {
-                uncachedInputTokens: result.inputTokens,
-                cachedInputTokens: result.cachedInputTokens,
-                cacheCreationTokens: result.cacheWriteInputTokens,
-                outputTokens: result.outputTokens,
-                reasoningTokens: 0,
+          yield* finish(
+            [
+              {
+                model: result.model,
+                totals: {
+                  uncachedInputTokens: result.inputTokens,
+                  cachedInputTokens: result.cachedInputTokens,
+                  cacheCreationTokens: result.cacheWriteInputTokens,
+                  outputTokens: result.outputTokens,
+                  reasoningTokens: 0,
+                },
               },
-            },
-          ]);
-          yield* balances.recordSuccess(instanceId);
+            ],
+            "success",
+          );
           yield* balances.assertAvailable(instanceId);
         }).pipe(Effect.scoped, Effect.provide(context), Effect.mapError(publicFailure(instanceId)));
       }),
