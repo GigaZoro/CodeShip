@@ -1065,6 +1065,187 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       }),
   );
 
+  it.effect(
+    "recovers pending gate reports after CLI rejection and interrupted acknowledgement",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const folder = NodePath.join(stateDir, "gate-reports");
+        NodeFS.mkdirSync(folder, { recursive: true });
+        const file = NodePath.join(folder, "0.json");
+        const attemptId = NodeCrypto.randomUUID();
+        const report = JSON.stringify({
+          attemptId,
+          stage: "pre_push",
+          producer: "codeship_gate",
+          code: "exit_7",
+          class: "required_operation_failed",
+          occurredAt: "2026-12-01T10:00:00.000Z",
+        });
+        NodeFS.writeFileSync(file, report);
+        NodeFS.writeFileSync(NodePath.join(folder, "overflow"), "");
+        const fs = yield* FileSystem.FileSystem;
+        const drain = () =>
+          Effect.gen(function* () {
+            const done = yield* Deferred.make<void>();
+            yield* withServer(() => Deferred.await(done)).pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                remove: (target, options) =>
+                  fs
+                    .remove(target, options)
+                    .pipe(
+                      Effect.tap(() =>
+                        NodePath.dirname(target) === folder &&
+                        NodeFS.readdirSync(folder).length === 0
+                          ? Deferred.succeed(done, undefined)
+                          : Effect.void,
+                      ),
+                    ),
+              }),
+            );
+          });
+        yield* drain();
+        assert.isFalse(NodeFS.existsSync(file));
+        NodeFS.writeFileSync(file, report);
+        const damaged = NodePath.join(folder, "1.json");
+        NodeFS.writeFileSync(damaged, "private diagnostic");
+        NodeFS.utimesSync(damaged, 1, 1);
+        NodeFS.writeFileSync(NodePath.join(folder, "2.json"), report.replace("exit_7", "exit_3"));
+        yield* drain();
+        assert.deepEqual(NodeFS.readdirSync(folder), []);
+        assert.deepEqual(
+          yield* sql`SELECT class,code FROM failure_events WHERE attempt_id=${attemptId}`,
+          [{ class: "required_operation_failed", code: "exit_7" }],
+        );
+        assert.deepEqual(
+          yield* sql`SELECT reason FROM failure_deadletter WHERE digest LIKE 'gate:%' ORDER BY reason`,
+          [
+            { reason: "gate_queue_full" },
+            { reason: "gate_report_collision" },
+            { reason: "invalid_gate_report" },
+          ],
+        );
+      }),
+  );
+
+  it.effect.each([
+    { outcome: "conflict", queued: false },
+    { outcome: "check-failed", queued: false },
+    { outcome: "conflict", queued: true },
+    { outcome: "check-failed", queued: true },
+  ] as const)(
+    "delivers the landing script's $outcome without a CLI (queued=$queued)",
+    ({ outcome, queued }) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-gate-" + outcome + "-" + queued);
+        const { baseDir } = yield* ServerConfig.ServerConfig;
+        const sql = yield* SqlClient.SqlClient;
+        NodeFS.copyFileSync(
+          NodePath.resolve(
+            import.meta.dirname,
+            "../../../../.github/scripts/required-operation.cjs",
+          ),
+          NodePath.join(chat.workspace, "report.cjs"),
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "landing-turn.cjs"),
+          [
+            `process.env.T3CODE_HOME = ${JSON.stringify(baseDir)};`,
+            queued ? "delete process.env.T3CODE_GATE_REPORT;" : "",
+            `require("./report.cjs").reportRequiredOutcome("landing", 1, () => ${queued ? "({status:1})" : "process.exit(9)"}, { outcome: "${outcome}" });`,
+            "process.exitCode = 1;",
+          ].join("\n"),
+        );
+        const started = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), keyed({ command: "node landing-turn.cjs land" }))
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        );
+        assert.equal((yield* commandRow(started.taskId))?.exit_code, 1);
+        const ref = NodeCrypto.createHash("sha256").update(started.taskId).digest("hex");
+        const conflict = outcome === "conflict";
+        assert.deepEqual(
+          yield* sql`SELECT attempt_id,class,code FROM failure_events
+        WHERE json_extract(evidence,'$.taskId')=${started.taskId}`,
+          [
+            {
+              attempt_id: (conflict ? "landing-conflict:" : "landing:") + ref,
+              class: conflict ? "cancelled" : "required_operation_failed",
+              code: "exit_1",
+            },
+          ],
+        );
+      }),
+  );
+
+  it.effect(
+    "records a failed check before a landing, without running the landing or reporting a later success",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-gate-chain");
+        const sql = yield* SqlClient.SqlClient;
+        const ran = NodePath.join(chat.workspace, "landings");
+        NodeFS.writeFileSync(NodePath.join(chat.workspace, "check.cjs"), "process.exitCode = 7;");
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "landing-turn.cjs"),
+          'require("node:fs").appendFileSync("landings","x");',
+        );
+        const land = "node landing-turn.cjs land";
+        const before = isWindowsHost
+          ? "node check.cjs; if ($LASTEXITCODE) { exit $LASTEXITCODE }; "
+          : "node check.cjs && ";
+        const run = (command: string) =>
+          withServer((runner) =>
+            runner
+              .run(callerOf(chat.threadId), keyed({ command }))
+              .pipe(Effect.tap(() => nextWake(chat.threadId))),
+          );
+        const failed = yield* run(before + land);
+        assert.equal((yield* commandRow(failed.taskId))?.exit_code, 7);
+        assert.isFalse(NodeFS.existsSync(ran));
+        const success = yield* run(land);
+        assert.equal((yield* commandRow(success.taskId))?.exit_code, 0);
+        assert.equal(NodeFS.readFileSync(ran, "utf8"), "x");
+        assert.deepEqual(
+          yield* sql`SELECT class,code,json_extract(evidence,'$.taskId') AS task FROM failure_events
+        WHERE json_extract(evidence,'$.threadId')=${chat.threadId} AND stage='landing'`,
+          [
+            {
+              class: "required_operation_failed",
+              code: "missing_gate_report",
+              task: failed.taskId,
+            },
+          ],
+        );
+      }),
+  );
+
+  it.effect("recovers a failed landing without a reporter exactly once across two restarts", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("command-missing-reporter");
+      const sql = yield* SqlClient.SqlClient;
+      NodeFS.writeFileSync(
+        NodePath.join(chat.workspace, "landing-turn.cjs"),
+        'require("node:fs").appendFileSync("attempts", "x"); process.exitCode = 143;',
+      );
+      const started = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "node landing-turn.cjs land" })),
+      );
+      yield* withServer(() => nextWake(chat.threadId));
+      const receipts = yield* withServer((runner) => runner.receipts(chat.threadId, 20));
+      assert.equal(receipts[0]?.exitCode, 143);
+      assert.equal(NodeFS.readFileSync(NodePath.join(chat.workspace, "attempts"), "utf8"), "x");
+      const ref = NodeCrypto.createHash("sha256").update(started.taskId).digest("hex");
+      assert.deepEqual(
+        yield* sql`SELECT attempt_id,stage,class FROM failure_events
+          WHERE attempt_id IN (${"landing:" + ref}, ${"landing-conflict:" + ref}, ${"command:" + started.taskId})`,
+        [{ attempt_id: "landing:" + ref, stage: "landing", class: "required_operation_failed" }],
+      );
+    }),
+  );
+
   it.effect.skipIf(isWindowsHost)(
     "leaves a receipt with its exit code, the commit it started at and its reported tail's hash",
     () =>
@@ -1985,6 +2166,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             ...(landing
               ? [
                   `T3CODE_COMMAND_ATTEMPT=${NodeCrypto.createHash("sha256").update(refused.taskId).digest("hex")}`,
+                  `T3CODE_GATE_REPORT=${NodePath.join(NodePath.dirname(refused.logPath), "landing-report.json")}`,
                 ]
               : []),
             `T3CODE_THREAD_ID=${chat.threadId}`,

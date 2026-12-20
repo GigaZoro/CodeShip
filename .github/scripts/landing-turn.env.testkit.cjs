@@ -12,6 +12,8 @@ delete process.env.T3_LANDING_REMOTE_HOST;
 delete process.env.T3_LANDING_REMOTE_DIR;
 delete process.env.T3_LANDING_REMOTE_WORKER;
 delete process.env.T3CODE_COMMAND_ATTEMPT;
+delete process.env.T3CODE_GATE_REPORT;
+delete process.env.T3CODE_CLI_PATH;
 
 // A landing keeps its checkouts in the user's cache folder; the tests' go to one of their own, gone with the process.
 const cache = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-cache-")));

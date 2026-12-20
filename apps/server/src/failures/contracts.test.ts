@@ -69,6 +69,39 @@ it("requires a terminal repository gate or an explicit marker", () => {
   expect(requiredOperation("vp run check:changed")).toBe("repository_gate");
 });
 
+it.each<readonly [string, string | null]>([
+  ["cd repo && T3_REQUIRED_OPERATION=ci node ci.mjs", "ci"],
+  ["cd 'x && y'; env MODE=test T3_REQUIRED_OPERATION=packaging node package", "packaging"],
+  ["cd .\nT3_REQUIRED_OPERATION='migration' node migrate", "migration"],
+  ["bash -lc 'cd repo && T3_REQUIRED_OPERATION=delivery ./publish'", "delivery"],
+  ["env T3_REQUIRED_OPERATION=ci node .github/scripts/landing-turn.cjs land", "landing"],
+  ["cd repo && T3_REQUIRED_OPERATION=delivery vp run check:changed", "repository_gate"],
+  ['powershell -Command "cd repo; vp.cmd run check:changed"', "repository_gate"],
+  [String.raw`cmd /c node .github\scripts\landing-turn.cjs land`, "landing"],
+  ['bash -c "node .github/scripts/landing-turn.cjs land-rebased"', "landing"],
+  [
+    String.raw`pwsh.exe -NoProfile -NonInteractive -Command "cd repo; vp.cmd run check:changed"`,
+    "repository_gate",
+  ],
+  [String.raw`cmd.exe /d /s /c "cd repo && node .github\scripts\landing-turn.cjs land"`, "landing"],
+  [
+    String.raw`& 'C:\Program Files\nodejs\node.exe' .github\scripts\landing-turn.cjs land`,
+    "landing",
+  ],
+  [String.raw`bash -c 'printf "%s" "T3_REQUIRED_OPERATION=ci node ci.mjs"'`, null],
+  ["cd repo && /usr/bin/env -- T3_REQUIRED_OPERATION=ci node ci.mjs", "ci"],
+  ["echo 'cd repo && T3_REQUIRED_OPERATION=ci node ci.mjs'", null],
+  ["printf '%s' T3_REQUIRED_OPERATION=ci node ci.mjs", null],
+  ["cd repo && T3_REQUIRED_OPERATION=ci # no command", null],
+  ["T3_REQUIRED_OPERATION=ci T3_REQUIRED_OPERATION=delivery launch", null],
+  ["T3_REQUIRED_OPERATION=ci run; T3_REQUIRED_OPERATION=migration run", null],
+  ["echo ok # ; T3_REQUIRED_OPERATION=delivery publish", null],
+  ["'T3_REQUIRED_OPERATION=ci' node test", null],
+  ["T3_REQUIRED_OPERATION=ci2 build", null],
+])("freezes the required operation at a command position in %s", (command, operation) => {
+  expect(requiredOperation(command)).toBe(operation);
+});
+
 it.effect("joins reports and proof to their own occurrence or fix chat", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;

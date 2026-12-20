@@ -1,3 +1,4 @@
+import { drainGateReports, readLandingReport, recordLandingEnd } from "../failures/gateReports.ts";
 import { landingAttemptRef, requiredOperation } from "../failures/requiredOperation.ts";
 // @effect-diagnostics nodeBuiltinImport:off - A command outlives the server, so it starts detached and unreferenced, outside every Effect scope.
 import * as NodeChildProcess from "node:child_process";
@@ -233,6 +234,7 @@ interface CommandRunRow {
   readonly run_id: string;
   readonly label: string | null;
   readonly command: string;
+  readonly required_operation: ReturnType<typeof requiredOperation>;
   /** The shell it asked for; null is the platform's own. */
   readonly shell: "bash" | null;
   readonly cwd: string;
@@ -721,7 +723,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
-  const { logsDir } = yield* ServerConfig.ServerConfig;
+  const { logsDir, stateDir } = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
   const home = yield* HostProcess.HomeDirectory;
   const hostname = yield* HostProcess.Hostname;
@@ -1386,8 +1388,10 @@ const make = Effect.gen(function* () {
     return !hasScope;
   });
 
-  const writeRow = (row: CommandRunRow) =>
-    sql`
+  const landingReportPath = (row: CommandRunRow) => path.join(row.directory, "landing-report.json");
+
+  const writeRow = (row: CommandRunRow) => {
+    const update = sql`
       UPDATE command_runs
       SET pid = ${row.pid}, process_identity = ${row.process_identity}, unit = ${row.unit},
         status = ${row.status}, exit_code = ${row.exit_code}, ended_at = ${row.ended_at},
@@ -1402,6 +1406,20 @@ const make = Effect.gen(function* () {
         cpu_seconds = ${row.cpu_seconds}
       WHERE task_id = ${row.task_id}
     `;
+    if (
+      row.required_operation !== "landing" ||
+      !(
+        (row.status === "exited" && row.exit_code !== null) ||
+        (row.status === "lost" && row.lost_reason === "no-pid")
+      )
+    )
+      return update;
+    return readLandingReport(fs, path, stateDir, landingReportPath(row), row.task_id).pipe(
+      Effect.flatMap((report) =>
+        sql.withTransaction(update.pipe(Effect.tap(() => recordLandingEnd(sql, row, report)))),
+      ),
+    );
+  };
 
   /** A command is watched until its end is delivered. */
   const remember = (row: CommandRunRow) => {
@@ -3052,11 +3070,15 @@ const make = Effect.gen(function* () {
         );
       const launched = yield* launch(
         row,
-        requiredOperation(row.command) === "landing"
-          ? {
-              ...commandEnv,
-              T3CODE_COMMAND_ATTEMPT: landingAttemptRef(taskId),
-            }
+        row.required_operation === "landing"
+          ? overrideEnvironment(
+              commandEnv,
+              {
+                T3CODE_COMMAND_ATTEMPT: landingAttemptRef(taskId),
+                T3CODE_GATE_REPORT: landingReportPath(row),
+              },
+              platform,
+            )
           : commandEnv,
       ).pipe(
         Effect.catchCause((cause) => {
@@ -3409,6 +3431,7 @@ const make = Effect.gen(function* () {
                       run_id: parentRun.id,
                       label: input.label ?? null,
                       command: input.command,
+                      required_operation: requiredOperation(input.command),
                       shell: input.shell ?? null,
                       cwd,
                       directory,
@@ -3466,7 +3489,7 @@ const make = Effect.gen(function* () {
                           ${row.command}, ${row.shell}, ${row.cwd}, ${row.directory}, ${row.pid},
                           ${row.process_identity}, ${row.unit}, ${row.status}, ${row.exit_code},
                           ${row.started_at}, ${row.deadline_at}, ${row.ended_at}, ${row.delivered_at},
-                          ${requiredOperation(row.command)}
+                          ${row.required_operation}
                         )
                       `,
                         ),
@@ -3892,6 +3915,10 @@ const make = Effect.gen(function* () {
             ),
           ),
         );
+        const pendingReports = drainGateReports(fs, path, sql, stateDir).pipe(
+          Effect.catch(() => Effect.logError("gate-report.drain-failed")),
+        );
+        yield* Effect.forkScoped(pendingReports.pipe(Effect.repeat(Schedule.spaced("1 minute"))));
         const watchedOnce = watchOnce.pipe(Effect.ignoreCause({ log: true }));
         yield* watchedOnce;
         const pruned = prune.pipe(Effect.ignoreCause({ log: true }));

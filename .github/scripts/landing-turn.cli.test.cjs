@@ -525,3 +525,74 @@ test("a watched landing links its receipt to the command without promoting a reb
     ],
   );
 });
+
+function isolatedGateQueue(t) {
+  const home = fs.mkdtempSync(process.env.T3CODE_HOME + "-outbox-");
+  const old = process.env.T3CODE_HOME;
+  process.env.T3CODE_HOME = home;
+  t.after(() => {
+    process.env.T3CODE_HOME = old;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const errors = [];
+  t.mock.method(process.stderr, "write", (text) => errors.push(text) > 0);
+  return { folder: path.join(home, "userdata", "gate-reports"), errors };
+}
+
+test("a missing CLI leaves the original gate report for the server without rerunning the gate", (t) => {
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const { folder, errors } = isolatedGateQueue(t);
+  let sent;
+  reportRequiredOutcome("pre_push", 7, (_cmd, _args, options) => {
+    sent = options.input;
+    return {
+      status: null,
+      error: Object.assign(new Error("private diagnostic"), { code: "ENOENT" }),
+    };
+  });
+  assert.equal(fs.existsSync(folder), true);
+  const reports = fs.readdirSync(folder);
+  assert.equal(reports.length, 1);
+  assert.equal(fs.readFileSync(path.join(folder, reports[0]), "utf8"), sent);
+  assert.equal(JSON.parse(sent).code, "exit_7");
+  assert.doesNotMatch(errors.join(""), /private diagnostic/);
+});
+
+test("a full gate queue preserves all pending reports and emits one local health marker", (t) => {
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const { folder, errors } = isolatedGateQueue(t);
+  fs.mkdirSync(folder, { recursive: true });
+  for (let index = 0; index < 256; index++)
+    fs.writeFileSync(path.join(folder, index + ".json"), String(index));
+  const attempts = [];
+  const send = (_cmd, _args, options) => {
+    attempts.push(JSON.parse(options.input).code);
+    throw new Error("private diagnostic");
+  };
+  reportRequiredOutcome("pre_push", 7, send);
+  reportRequiredOutcome("landing", 143, send);
+  assert.deepEqual(attempts, ["exit_7", "exit_143"]);
+  assert.equal(fs.readdirSync(folder).length, 257);
+  assert.equal(fs.statSync(path.join(folder, "overflow")).size, 0);
+  for (let index = 0; index < 256; index++)
+    assert.equal(fs.readFileSync(path.join(folder, index + ".json"), "utf8"), String(index));
+  assert.doesNotMatch(errors.join(""), /private diagnostic/);
+});
+
+test("gate delivery can use an installed shim outside PATH and keeps the report until acknowledged", (t) => {
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const { folder } = isolatedGateQueue(t);
+  const shim = path.join(process.env.T3CODE_HOME, "with spaces", "t3.cmd");
+  process.env.T3CODE_CLI_PATH = shim;
+  t.after(() => {
+    delete process.env.T3CODE_CLI_PATH;
+  });
+  let attempted;
+  reportRequiredOutcome("pre_push", 1, (file, args, options) => {
+    attempted = { file, args, options };
+    return { status: 0 };
+  });
+  assert.equal(attempted.options.env?.T3_GATE_CLI ?? attempted.file, shim);
+  assert.equal(attempted.args.join(" ").includes(shim), false);
+  assert.equal(fs.readFileSync(path.join(folder, "0.json"), "utf8"), attempted.options.input);
+});

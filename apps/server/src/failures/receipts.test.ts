@@ -14,6 +14,7 @@ import failureTurnIdentity from "../persistence/CodeShipMigrations/086_FailureTu
 import overflowReceipts from "../persistence/CodeShipMigrations/089_OverflowReceipts.ts";
 import nativeCommands from "../persistence/CodeShipMigrations/091_NativeCommandFailures.ts";
 import commandOwnership from "../persistence/CodeShipMigrations/090_CommandFailureOwnership.ts";
+import landingReceipts from "../persistence/CodeShipMigrations/101_LandingFailureReceipts.ts";
 import subagentFailureReceipts from "../persistence/CodeShipMigrations/097_SubagentFailureReceipts.ts";
 import { recoverySchema } from "./recovery.ts";
 import { failureRetention, failureSchema, ledgerStateSchema } from "./ledger.ts";
@@ -738,13 +739,43 @@ it("recognizes a watched landing receipt and detects a missing admission trigger
     ('before','chat','exited',1,'${at}',NULL,NULL,'node .github/scripts/landing-turn.cjs land','2026-12-02T08:30:00.000Z');
     UPDATE command_runs SET status='timed_out' WHERE task_id='deadline';
     UPDATE command_runs SET status='lost' WHERE task_id='lost'`);
-  expect(checkCapture(db, now).coverage).toEqual({ expected: 2, observed: 2 });
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 3, observed: 2 });
   db.exec(
     "UPDATE failure_events SET attempt_id=replace(attempt_id,'landing:', 'landing-conflict:'),class='cancelled' WHERE stage='landing' AND producer='codeship_gate'",
   );
-  expect(checkCapture(db, now).coverage).toEqual({ expected: 2, observed: 2 });
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 3, observed: 2 });
   db.exec("DROP TRIGGER failure_event_admission");
   expect(Object.values(checkCapture(db, now).drills)).toContain(false);
+});
+
+it("credits the original landing owner only when its receipt has the right provenance", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const now = Date.parse(at) + 600000;
+  const ref = NodeCrypto.createHash("sha256").update("legacy").digest("hex");
+  db.exec(`INSERT INTO command_runs VALUES('legacy','chat','exited',1,'${at}','landing',NULL,'land','${at}');
+    INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence) VALUES
+      ('command:legacy','codeship','landing','required_operation_failed','exited','${at}','{"threadId":"chat","taskId":"legacy"}')`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
+  db.exec("UPDATE failure_events SET evidence='{}'");
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 0 });
+  db.exec(`UPDATE failure_events SET attempt_id='landing:${ref}'`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 0 });
+  db.exec("UPDATE failure_events SET producer='codeship_gate'");
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("audits the stored owner once, without reinterpreting a historical command as a landing", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  db.prepare(
+    "INSERT INTO command_runs VALUES(?, 'chat', 'running', NULL, ?, NULL, NULL, ?, ?)",
+  ).run("original", at, "cd repo && node .github/scripts/landing-turn.cjs land", at);
+  db.exec("UPDATE command_runs SET status='exited',exit_code=1");
+  const now = Date.parse(at) + 600000;
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
+  db.exec("DELETE FROM failure_events");
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 0 });
 });
 
 it("fails every drill when retention would remove records without evidence", async () => {
@@ -1012,16 +1043,52 @@ it("reports native command failures and keeps unrelated unclassified exits separ
   expect(checkCapture(db, now).coverage).toEqual({ expected: 3, observed: 2 });
 });
 
-it("keeps a no-pid landing card out of the runner and card samples", async () => {
+it("detects one missing no-pid landing even when its command card is also present", async () => {
   const { checkCapture } = await import("./captureCheck.ts");
   using db = openAuditLedger();
   db.exec(`INSERT INTO command_runs VALUES('lost','t','running',NULL,'${at}','landing','no-pid','node .github/scripts/landing-turn.cjs land','${at}');
     UPDATE command_runs SET status='lost';
     INSERT INTO orchestration_v2_projection_turn_items VALUES
       ('card','t','run','${at}','failed','subagent','{"subagentId":"lost","origin":"app_owned","command":{"command":"land"}}')`);
-  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 0, observed: 0 });
+  expect(checkCapture(db, Date.parse(at) + 600000).coverage).toEqual({ expected: 1, observed: 0 });
   expect(receiptPage(db, 0).receipts).toEqual([]);
 });
+
+it.effect(
+  "restores missing landing reports without changing existing outcomes on resume or replay",
+  () =>
+    withLedgerFile((db) =>
+      Effect.gen(function* () {
+        const ref = (id: string) => NodeCrypto.createHash("sha256").update(id).digest("hex");
+        db.exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<257)
+        INSERT INTO command_runs SELECT 'lost'||i,'t','exited',143,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'landing',NULL FROM seq;
+        INSERT INTO command_runs SELECT 'conflict','t','exited',1,ended_at,'landing',NULL FROM command_runs LIMIT 1;
+        INSERT INTO command_runs SELECT 'success','t','exited',0,ended_at,'landing',NULL FROM command_runs LIMIT 1;
+        INSERT INTO command_runs SELECT 'cancel','t','stopped',NULL,ended_at,'landing',NULL FROM command_runs LIMIT 1;
+        INSERT INTO command_runs SELECT 'unknown','t','lost',NULL,ended_at,'landing','no-pid' FROM command_runs LIMIT 1;
+        INSERT INTO command_runs VALUES ('old','t','exited',1,'2000-01-01','landing',NULL);
+        INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at) VALUES
+          ('landing-conflict:${ref("conflict")}','codeship_gate','landing','cancelled','exit_1','${at}'),
+          ('landing:${ref("lost1")}','codeship_gate','landing','required_operation_failed','exit_143','${at}')`);
+        const first = yield* landingReceipts.step(undefined);
+        expect(first.next).toBeDefined();
+        yield* landingReceipts.step(undefined);
+        expect((yield* landingReceipts.step(first.next)).next).toBeUndefined();
+        yield* landingReceipts.step(first.next);
+        expect(
+          db
+            .prepare("SELECT code, count(*) n FROM failure_events GROUP BY code ORDER BY code")
+            .all(),
+        ).toEqual([
+          { code: "exit_1", n: 1 },
+          { code: "exit_143", n: 1 },
+          { code: "launch_unconfirmed", n: 1 },
+          { code: "missing_gate_report", n: 256 },
+        ]);
+        expect(db.prepare("SELECT sum(events) n FROM failure_daily").get()?.n).toBe(259);
+      }),
+    ),
+);
 
 it.effect("matches a historical no-pid landing card to its own CLI report", () =>
   withLedgerFile((db) =>

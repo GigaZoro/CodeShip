@@ -238,6 +238,7 @@ import CodeShipMigration0097 from "./CodeShipMigrations/097_SubagentFailureRecei
 import CodeShipMigration0098 from "./CodeShipMigrations/098_PendingRemoteLaunches.ts";
 import CodeShipMigration0099 from "./CodeShipMigrations/099_CommandQueuedAt.ts";
 import CodeShipMigration0100 from "./CodeShipMigrations/100_ApiCreditBillingProtection.ts";
+import CodeShipMigration0101 from "./CodeShipMigrations/101_LandingFailureReceipts.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -463,6 +464,7 @@ const codeShipMigrationEntries = [
   [98, "PendingRemoteLaunches", CodeShipMigration0098],
   [99, "CommandQueuedAt", CodeShipMigration0099],
   [100, "ApiCreditBillingProtection", CodeShipMigration0100],
+  [101, "LandingFailureReceipts", CodeShipMigration0101],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

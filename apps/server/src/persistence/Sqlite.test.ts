@@ -13,11 +13,14 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { drainGateReports } from "../failures/gateReports.ts";
+import { landingAttemptRef } from "../failures/requiredOperation.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { migrationManifest, runMigrations } from "./Migrations.ts";
@@ -120,6 +123,60 @@ it.effect("drops planner statistics a database already has", () => {
     Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
   );
 });
+
+it.effect(
+  "uses queued landing reports before backfill and acknowledges them only after upgrade",
+  () =>
+    Effect.gen(function* () {
+      using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "queued-landing-"));
+      const dbPath = NodePath.join(temp.path, "state.sqlite");
+      const folder = NodePath.join(temp.path, "gate-reports");
+      NodeFS.mkdirSync(folder);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toCodeShipMigrationInclusive: 100 });
+        for (const [slot, task] of ["failed", "conflict"].entries()) {
+          const conflict = task === "conflict";
+          const stamp = (yield* sql<{
+            stamp: string;
+          }>`SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS stamp`)[0]!.stamp;
+          yield* sql`INSERT INTO command_runs (task_id,thread_id,run_id,command,cwd,directory,status,exit_code,started_at,deadline_at,ended_at,required_operation)
+          VALUES (${task},'thread','run','node landing-turn.cjs land',${temp.path},${temp.path},'exited',1,${stamp},${stamp},${stamp},'landing')`;
+          NodeFS.writeFileSync(
+            NodePath.join(folder, slot + ".json"),
+            JSON.stringify({
+              attemptId: (conflict ? "landing-conflict:" : "landing:") + landingAttemptRef(task),
+              producer: "codeship_gate",
+              stage: "landing",
+              class: conflict ? "cancelled" : "required_operation_failed",
+              code: "exit_1",
+              occurredAt: stamp,
+            }),
+          );
+        }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+      const open = () =>
+        SqlitePersistence.layerFromPath(dbPath).pipe(Layer.provide(NodeServices.layer));
+      yield* Effect.void.pipe(Effect.provide(open()));
+      assert.deepEqual(NodeFS.readdirSync(folder).sort(), ["0.json", "1.json"]);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const check = Effect.gen(function* () {
+          assert.deepEqual(yield* sql`SELECT class,code FROM failure_events ORDER BY class`, [
+            { class: "cancelled", code: "exit_1" },
+            { class: "required_operation_failed", code: "exit_1" },
+          ]);
+          assert.deepEqual(yield* sql`SELECT reason FROM failure_deadletter`, []);
+        });
+        yield* check;
+        yield* drainGateReports(fs, path, sql, temp.path);
+        yield* check;
+        assert.deepEqual(NodeFS.readdirSync(folder), []);
+      }).pipe(Effect.provide(open()));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect("upgrades an existing database on a read-write worker connection", () => {
   const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-upgrade-"));

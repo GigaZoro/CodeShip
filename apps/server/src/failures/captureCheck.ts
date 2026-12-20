@@ -16,7 +16,7 @@ import {
 import { writeReport } from "./report.ts";
 import { receiptPage } from "./receipts.ts";
 import { identifyFailureCause } from "./causeKey.ts";
-import { landingAttemptRef, requiredOperation } from "./requiredOperation.ts";
+import { landingAttemptRef } from "./requiredOperation.ts";
 
 const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
@@ -154,10 +154,24 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
     attempts.add(String(row.attempt));
   // The relay accepts 556 samples. Cards share the 256 command slots, including
   // commands with no runner row, leaving 100 each for turns, schedules and delegates.
-  const commands = new Set<string>();
+  const commands = new Map<string, boolean>();
+  // The original ownership migration could preserve a failed card as a command
+  // receipt. Only that same task and thread can stand in for the gate reporter.
+  const gateReceipt = db.prepare(`SELECT 1 FROM failure_events WHERE stage='landing' AND (
+    (producer='codeship_gate' AND ((attempt_id=? AND class='required_operation_failed')
+      OR (attempt_id=? AND class='cancelled'))) OR
+    (attempt_id=? AND producer='codeship' AND class='required_operation_failed'
+      AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.taskId')=?
+        AND json_extract(evidence,'$.threadId')=? END)) LIMIT 1`);
+  const landingRecorded = (task: string, thread: string) => {
+    const ref = landingAttemptRef(task);
+    return Boolean(
+      gateReceipt.get("landing:" + ref, "landing-conflict:" + ref, "command:" + task, task, thread),
+    );
+  };
   const command = commandFailureSql("c");
   for (const row of db
-    .prepare(`SELECT json_extract(i.payload_json,'$.subagentId') task_id
+    .prepare(`SELECT json_extract(i.payload_json,'$.subagentId') task_id,i.thread_id,c.task_id IS NULL AS orphan
       FROM orchestration_v2_projection_turn_items i
       LEFT JOIN command_runs c ON c.thread_id=i.thread_id AND c.task_id=CASE WHEN json_valid(i.payload_json)
         THEN json_extract(i.payload_json,'$.subagentId') END
@@ -165,27 +179,31 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
         AND i.type='subagent' AND i.status='failed' AND i.updated_at BETWEEN ? AND ?
         AND (${card}) AND NOT ${command.cli}
       ORDER BY i.updated_at DESC LIMIT 100`)
-    .all(from, until))
-    commands.add("command:" + String(row.task_id));
+    .all(from, until)) {
+    const task = String(row.task_id);
+    commands.set(
+      task,
+      seen("command:" + task) || (row.orphan === 1 && landingRecorded(task, String(row.thread_id))),
+    );
+  }
 
   for (const row of db
-    .prepare(`SELECT ${commandAttemptSql("c")} AS attempt,task_id,command,status,required_operation,
+    .prepare(`SELECT ${commandAttemptSql("c")} AS attempt,task_id,thread_id,required_operation,
       ${command.landingOutcome} AS landing_outcome FROM command_runs c
     WHERE ended_at BETWEEN ? AND ? AND started_at>=?
     AND (status IN ('lost','timed_out','unstarted') OR (status='exited' AND exit_code IS NOT 0)) ORDER BY ended_at DESC LIMIT 256`)
     .all(since, until, installed)) {
     if (commands.size >= 256) break;
-    const operation = row.required_operation ?? requiredOperation(String(row.command));
-    if (operation === "landing" && row.landing_outcome) {
-      if (row.status === "exited") {
-        const ref = landingAttemptRef(String(row.task_id));
-        commands.add(
-          seen("landing-conflict:" + ref) ? "landing-conflict:" + ref : "landing:" + ref,
-        );
-      }
-    } else commands.add(String(row.attempt));
+    // A null operation is an explicit classification. A newer parser cannot change the
+    // identity the runner passed to a command already in flight or to its reporter.
+    const task = String(row.task_id);
+    commands.set(
+      task,
+      row.required_operation === "landing" && row.landing_outcome
+        ? landingRecorded(task, String(row.thread_id))
+        : seen(String(row.attempt)),
+    );
   }
-  for (const attempt of commands) attempts.add(attempt);
 
   // A delegate's node id lives in the payload. Its turn item has a separate id and may already be in the sample.
   // A delegate without a turn item still owes its own receipt, so it stays in the denominator,
@@ -209,8 +227,9 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
     attempts.add(typeof child.attempt === "string" && !seen(own) ? child.attempt : own);
   }
   let observed = 0;
+  for (const captured of commands.values()) if (captured) observed++;
   for (const id of attempts) if (seen(id)) observed++;
-  return { drills, coverage: { expected: attempts.size, observed } };
+  return { drills, coverage: { expected: attempts.size + commands.size, observed } };
 }
 
 export function captureAudit(path: string, now: number) {
