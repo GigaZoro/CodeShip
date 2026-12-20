@@ -6846,26 +6846,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     // Turn 1 leaves a background task running; turn 2 reuses its process and fails the payer check.
-    const refusePayerOnProcessWithBackgroundWork = Effect.fnUntraced(function* (
-      prefix: string,
-      close: (messages: Queue.Queue<SDKMessage>) => Effect.Effect<void>,
-    ) {
-      const processEnded = yield* Deferred.make<void>();
-      const journal = journaled([]);
+    const refusePayerOnProcessWithBackgroundWork = Effect.fnUntraced(function* (prefix: string) {
+      let closes = 0;
       let payerVerified = true;
       const harness = yield* makeWakeHarnessWithOptions({
-        close,
+        close: () =>
+          Effect.sync(() => {
+            closes += 1;
+          }),
         freshQueueOnReopen: true,
         readWorkspaceFunding: () => Effect.sync(() => payerVerified),
-      }).pipe(
-        Effect.provideService(ApiCreditBalance.ApiCreditBalance, {
-          ...journal,
-          launches: {
-            ...journal.launches,
-            end: () => Deferred.succeed(processEnded, undefined).pipe(Effect.asVoid),
-          },
-        }),
-      );
+      }).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, journaled([])));
       const now = yield* DateTime.now;
       const turn = (ordinal: number) => ({
         ...makeClaudeTestTurnInput({
@@ -6886,90 +6877,40 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       payerVerified = false;
       yield* harness.runtime.startTurn(turn(2)).pipe(Effect.ignore);
       payerVerified = true;
-      const rosters = () =>
-        harness.events.flatMap((event) =>
-          event.type === "provider_thread.updated" ? [event] : [],
-        );
-      // Roster updates reach the harness after the adapter emits them; whoever ends the task clears it.
-      const rosterCleared = harness.until(
-        () => rosters().at(-1)?.providerThread.pendingBackgroundTasks?.length === 0,
-      );
-      const lostReports = () =>
-        rosters().flatMap((event) =>
-          event.lostBackgroundTasks === undefined
-            ? []
-            : [
-                event.lostBackgroundTasks.map((task) => [
-                  task.taskId,
-                  event.lostBackgroundTasksCause,
-                ]),
-              ],
-        );
-      return { harness, turn, processEnded, rosterCleared, lostReports };
+      return { harness, turn, closes: () => closes };
     });
-    const endProcessOnClose = (messages: Queue.Queue<SDKMessage>) => Queue.shutdown(messages);
 
     it.effect(
-      "reports the background work of a reused process whose payer check refuses a turn",
+      "keeps a reused process and its background work when its payer check refuses a turn",
       () =>
         Effect.gen(function* () {
-          const settled = yield* Effect.scoped(
+          const kept = yield* Effect.scoped(
             Effect.gen(function* () {
-              const { harness, processEnded, rosterCleared, lostReports } =
-                yield* refusePayerOnProcessWithBackgroundWork(
-                  "refused-payer-reused-process",
-                  endProcessOnClose,
-                );
-              yield* Deferred.await(processEnded);
-              yield* rosterCleared;
-              return { pending: yield* harness.hasPendingBackgroundWork, lost: lostReports() };
-            }),
-          );
-          assert.deepEqual(settled, { pending: false, lost: [[[WAKE_TASK_ID, undefined]]] });
-        }).pipe(Effect.provide(layers)),
-    );
-
-    it.effect(
-      "reports the background work of a refused process once when a new process replaces it",
-      () =>
-        Effect.gen(function* () {
-          const lost = yield* Effect.scoped(
-            Effect.gen(function* () {
-              const { harness, turn, rosterCleared, lostReports } =
-                yield* refusePayerOnProcessWithBackgroundWork(
-                  "refused-payer-replaced",
-                  () => Effect.void,
-                );
-              yield* harness.runtime.startTurn(turn(3));
-              yield* rosterCleared;
-              return lostReports();
-            }),
-          );
-          assert.deepEqual(lost, [[[WAKE_TASK_ID, undefined]]]);
-        }).pipe(Effect.provide(layers)),
-    );
-
-    it.effect(
-      "resumes the session of a process closed by a refused payer check on the next turn",
-      () =>
-        Effect.gen(function* () {
-          const reopened = yield* Effect.scoped(
-            Effect.gen(function* () {
-              const { harness, turn, processEnded } = yield* refusePayerOnProcessWithBackgroundWork(
-                "refused-payer-reopen",
-                endProcessOnClose,
+              const { harness, closes } = yield* refusePayerOnProcessWithBackgroundWork(
+                "refused-payer-reused-process",
               );
-              yield* Deferred.await(processEnded);
-              yield* harness.runtime.startTurn(turn(3));
-              return {
-                processes: harness.processQueues.length,
-                prompts: harness.offeredMessages.length,
-                resume: harness.getOpenedOptions()?.resume,
-              };
+              return { closes: closes(), pending: yield* harness.hasPendingBackgroundWork };
             }),
           );
-          assert.deepEqual(reopened, { processes: 2, prompts: 2, resume: WAKE_NATIVE_SESSION });
+          assert.deepEqual(kept, { closes: 0, pending: true });
         }).pipe(Effect.provide(layers)),
+    );
+
+    it.effect("prompts the kept process on the turn after a refused payer check", () =>
+      Effect.gen(function* () {
+        const next = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { harness, turn } =
+              yield* refusePayerOnProcessWithBackgroundWork("refused-payer-next-turn");
+            yield* harness.runtime.startTurn(turn(3));
+            return {
+              processes: harness.processQueues.length,
+              prompts: harness.offeredMessages.length,
+            };
+          }),
+        );
+        assert.deepEqual(next, { processes: 1, prompts: 2 });
+      }).pipe(Effect.provide(layers)),
     );
 
     it.effect(
