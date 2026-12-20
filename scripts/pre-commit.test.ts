@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const HOOK = NodePath.resolve(import.meta.dirname, "../.vite-hooks/pre-commit");
@@ -113,38 +114,79 @@ function commitThroughHook(input: {
   });
 }
 
+interface InstalledVpCommit {
+  readonly commit: NodeChildProcess.SpawnSyncReturns<string>;
+  readonly dir: string;
+  readonly run: (...args: ReadonlyArray<string>) => string;
+}
+
 /**
- * Commits through the hook and the installed `vp` with two partly staged files, `notes.txt` and
- * `other.txt`, whose staged and unstaged edits are on different lines. The staged task rewrites
- * `notes.txt` as `formatted` and leaves `other.txt` alone.
+ * Commits through the hook and the installed `vp`: commits `base`, writes and stages `staged`, then
+ * writes `unstaged`. The staged task writes `rewrite.text` to the staged file named `rewrite.file`.
+ * `lockIndexAfterRestore` locks the index right after lint-staged's three-way restore, through a
+ * `git` script the hook finds first on PATH, which a POSIX shell runs.
  */
-function commitTwoPartlyStagedFiles<T>(
-  formatted: string,
-  use: (repo: {
-    readonly commit: NodeChildProcess.SpawnSyncReturns<string>;
-    readonly dir: string;
-    readonly run: (...args: ReadonlyArray<string>) => string;
-  }) => T,
+function commitThroughInstalledVp<T>(
+  input: {
+    readonly base: Readonly<Record<string, string>>;
+    readonly staged: Readonly<Record<string, string>>;
+    readonly unstaged: Readonly<Record<string, string>>;
+    readonly rewrite: { readonly file: string; readonly text: string };
+    readonly lockIndexAfterRestore?: boolean;
+  },
+  use: (repo: InstalledVpCommit) => T,
 ): T {
   return withHookedRepo(RUN_INSTALLED_VP, ({ dir, git, run, write }) => {
+    const writeAll = (files: Readonly<Record<string, string>>) => {
+      for (const [file, text] of Object.entries(files)) write(file, text);
+      return Object.keys(files);
+    };
     write("vite.config.ts", 'export default { staged: { "*": "node format.cjs" } };\n');
     write(
       "format.cjs",
-      `for (const file of process.argv.slice(2).filter((file) => file.endsWith("notes.txt"))) require("node:fs").writeFileSync(file, ${JSON.stringify(formatted)});\n`,
+      `const fs = require("node:fs");\nfor (const file of process.argv.slice(2)) if (require("node:path").basename(file) === ${JSON.stringify(input.rewrite.file)}) fs.writeFileSync(file, ${JSON.stringify(input.rewrite.text)});\n`,
     );
-    write("notes.txt", "base\n");
-    write("other.txt", "one\ntwo\nthree\n");
-    run("add", "--", "vite.config.ts", "format.cjs", "notes.txt", "other.txt");
+    run("add", "--", "vite.config.ts", "format.cjs", ...writeAll(input.base));
     run("commit", "-q", "--no-verify", "-m", "base");
-    write("notes.txt", "staged\n");
-    write("other.txt", "ONE\ntwo\nthree\n");
-    run("add", "--", "notes.txt", "other.txt");
-    write("notes.txt", "unstaged\n");
-    write("other.txt", "ONE\ntwo\nTHREE\n");
-
-    return use({ commit: git("commit", "-q", "-m", "change"), dir, run });
+    run("add", "--", ...writeAll(input.staged));
+    writeAll(input.unstaged);
+    if (input.lockIndexAfterRestore) {
+      const realGit = (process.env.PATH ?? "")
+        .split(NodePath.delimiter)
+        .map((bin) => NodePath.join(bin, "git"))
+        .find((candidate) => NodeFS.existsSync(candidate));
+      if (!realGit) throw new Error("git is not on PATH");
+      write(
+        "node_modules/.bin/git",
+        `#!/bin/sh\n"${realGit}" "$@"\ncode=$?\ncase " $* " in *" apply "*" --3way "*) : > "${NodePath.join(dir, ".git/index.lock")}" ;; esac\nexit $code\n`,
+      );
+      NodeFS.chmodSync(NodePath.join(dir, "node_modules/.bin/git"), 0o755);
+    }
+    const commit = git("commit", "-q", "-m", "change");
+    NodeFS.rmSync(NodePath.join(dir, ".git/index.lock"), { force: true });
+    return use({ commit, dir, run });
   });
 }
+
+/**
+ * Two partly staged files, `notes.txt` and `other.txt`, whose staged and unstaged edits are on
+ * different lines. The staged task rewrites `notes.txt` as `formatted` and leaves `other.txt` alone.
+ */
+const commitTwoPartlyStagedFiles = <T>(
+  formatted: string,
+  use: (repo: InstalledVpCommit) => T,
+  options: { readonly lockIndexAfterRestore?: boolean } = {},
+): T =>
+  commitThroughInstalledVp(
+    {
+      base: { "notes.txt": "base\n", "other.txt": "one\ntwo\nthree\n" },
+      staged: { "notes.txt": "staged\n", "other.txt": "ONE\ntwo\nthree\n" },
+      unstaged: { "notes.txt": "unstaged\n", "other.txt": "ONE\ntwo\nTHREE\n" },
+      rewrite: { file: "notes.txt", text: formatted },
+      ...options,
+    },
+    use,
+  );
 
 /** The result of a commit the hook let through after running `commands`. */
 const committedAfter = (...commands: ReadonlyArray<string>) => ({
@@ -217,7 +259,8 @@ describe("pre-commit hook", () => {
   });
 
   // lint-staged puts unstaged parts back with `git apply --3way` once a task's edit touches one, and
-  // that apply stages every part it restores; patches/vite-plus@1.8.0.patch puts the index back.
+  // that apply stages every part it restores; patches/vite-plus@1.8.0.patch runs it on a copy of the
+  // index and carries back only its conflicts.
   it.each([
     { edit: "conflicts with", formatted: "formatted\n", committed: "one\ntwo\nthree" },
     { edit: "matches", formatted: "unstaged\n", committed: "ONE\ntwo\nthree" },
@@ -233,6 +276,53 @@ describe("pre-commit hook", () => {
       });
     },
   );
+
+  // Without its own index the restore's corrections are a second write that can fail, as when
+  // another git process holds the index's lock, after the apply has staged the unstaged parts.
+  it.skipIf(isWindowsHost).each([
+    { edit: "conflicts with", formatted: "formatted\n" },
+    { edit: "matches", formatted: "unstaged\n" },
+  ])(
+    "keeps another file's unstaged part out of the index when the index is locked after a task's edit $edit one",
+    ({ formatted }) => {
+      commitTwoPartlyStagedFiles(
+        formatted,
+        ({ run }) => {
+          expect(run("show", ":other.txt")).toBe("ONE\ntwo\nthree");
+        },
+        { lockIndexAfterRestore: true },
+      );
+    },
+  );
+
+  // Git reads a pathspec as a glob, so `file[1].txt` also names `file1.txt`.
+  it.each([
+    {
+      label: "is partly staged beside a file a task's edit restores with a three-way apply",
+      base: { "file[1].txt": "one\ntwo\n", "file1.txt": "base\n", "notes.txt": "base\n" },
+      staged: { "file[1].txt": "ONE\ntwo\n", "notes.txt": "staged\n" },
+      unstaged: {
+        "file[1].txt": "ONE\nTWO\n",
+        "file1.txt": "PRIVATE\n",
+        "notes.txt": "unstaged\n",
+      },
+      rewrite: { file: "notes.txt", text: "unstaged\n" },
+    },
+    {
+      label: "is staged and rewritten by a task",
+      base: { "file[1].txt": "base\n", "file1.txt": "base\n" },
+      staged: { "file[1].txt": "staged\n" },
+      unstaged: { "file1.txt": "PRIVATE\n" },
+      rewrite: { file: "file[1].txt", text: "formatted\n" },
+    },
+  ])("commits no unstaged edit of file1.txt when file[1].txt $label", (input) => {
+    commitThroughInstalledVp(input, ({ commit, dir, run }) => {
+      expect(commit.status, commit.stderr).toBe(0);
+      expect(run("show", "HEAD:file1.txt")).toBe("base");
+      expect(run("show", ":file1.txt")).toBe("base");
+      expect(NodeFS.readFileSync(NodePath.join(dir, "file1.txt"), "utf8")).toBe("PRIVATE\n");
+    });
+  });
 
   describe("agent context budget", () => {
     // Each JSON the budget test imports gets a case below, so a new one fails until the hook knows it.

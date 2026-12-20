@@ -1,8 +1,43 @@
 diff --git a/dist/staged/bin.js b/dist/staged/bin.js
-index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..091c47a64b987f54ce5b90b148465f5036b50cab 100644
+index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..543398b861a092fed66f49375c5e659743854c3d 100644
 --- a/dist/staged/bin.js
 +++ b/dist/staged/bin.js
-@@ -1881,12 +1881,32 @@ var GitWorkflow = class {
+@@ -447,15 +447,18 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
+ [...NO_SUBMODULE_RECURSE];
+ /**
+ * @param {string[]} cmd
+-* @param {{ cwd?: string, env?: NodeJS.ProcessEnv, trim?: boolean }} [options]
++* @param {{ cwd?: string, env?: NodeJS.ProcessEnv, input?: string, trim?: boolean }} [options]
+ * @returns {Promise<string>}
+ */
+ const execGit = async (cmd, options) => {
+ 	debugLog$17("Running git command:", cmd);
+-	const result = await exec$1("git", [...NO_SUBMODULE_RECURSE, ...cmd], { nodeOptions: {
+-		env: options?.env,
+-		cwd: options?.cwd
+-	} });
++	const result = await exec$1("git", [...NO_SUBMODULE_RECURSE, ...cmd], {
++		stdin: options?.input,
++		nodeOptions: {
++			env: options?.env,
++			cwd: options?.cwd
++		}
++	});
+ 	if (result.exitCode > 0) throw new Error(result.stderr.trimEnd(), { cause: result });
+ 	if (options?.trim === false) return result.stdout;
+ 	return result.stdout.trimEnd();
+@@ -1569,7 +1572,9 @@ var GitWorkflow = class {
+ 	* @param {Object} opts
+ 	*/
+ 	constructor({ allowEmpty, diff, diffFilter, failOnChanges, gitConfigDir, logger, matchedFiles, maxArgLength, topLevelDir }) {
+-		this.execGit = (args, options = {}) => execGit(args, {
++		// File names go to Git as pathspecs, which it reads as globs: `file[1].txt` would also name
++		// `file1.txt`, whose unstaged edits the patch, the hide and `git add` would then take.
++		this.execGit = (args, options = {}) => execGit(["--literal-pathspecs", ...args], {
+ 			...options,
+ 			cwd: topLevelDir
+ 		});
+@@ -1881,12 +1886,40 @@ var GitWorkflow = class {
  			debugLog$7(applyError);
  			debugLog$7("Retrying with 3-way merge");
  			try {
@@ -13,30 +48,38 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..091c47a64b987f54ce5b90b148465f50
 -					unstagedPatch
 -				]);
 +				// `--3way` implies `--index`: it stages the unstaged changes it restores, so the commit
-+				// would take them. Put the index back, except the conflicts left to resolve.
-+				const stagedTree = await this.execGit(["write-tree"]);
++				// would take them. Run it on a copy of the index and carry over only the conflicts left to
++				// resolve, in one write, so a failure leaves the index as the tasks staged it.
++				const restoreIndex = { env: { GIT_INDEX_FILE: path.join(this.hiddenPath, "index") } };
++				await fsPromises.copyFile(await this.execGit([
++					"rev-parse",
++					"--path-format=absolute",
++					"--git-path",
++					"index"
++				]), restoreIndex.env.GIT_INDEX_FILE);
 +				try {
 +					await this.execGit([
 +						"apply",
 +						...GIT_APPLY_ARGS,
 +						"--3way",
 +						unstagedPatch
-+					]);
++					], restoreIndex);
 +				} finally {
-+					const unmerged = new Set(parseGitZOutput(await this.execGit([
-+						"diff",
-+						"--name-only",
-+						"--diff-filter=U",
++					const conflicts = parseGitZOutput(await this.execGit([
++						"ls-files",
++						"--unmerged",
 +						"-z"
-+					])));
-+					const restored = processRenames(this.unstagedFiles, false).filter((file) => !unmerged.has(file));
-+					if (restored.length) await this.execGit([
-+						"reset",
-+						"-q",
-+						stagedTree,
-+						"--",
-+						...restored.map((file) => `:(literal)${file}`)
-+					]);
++					], restoreIndex));
++					await fsPromises.rm(restoreIndex.env.GIT_INDEX_FILE);
++					if (conflicts.length) {
++						const noObject = "0".repeat(conflicts[0].split(" ")[1].length);
++						const paths = new Set(conflicts.map((entry) => entry.slice(entry.indexOf("\t") + 1)));
++						await this.execGit([
++							"update-index",
++							"-z",
++							"--index-info"
++						], { input: [...[...paths].map((file) => `0 ${noObject}\t${file}`), ...conflicts].map((line) => `${line}\0`).join("") });
++					}
 +				}
  				await removeDir(this.hiddenPath);
  				ctx.unstagedPatch = null;
