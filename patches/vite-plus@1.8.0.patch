@@ -1,5 +1,5 @@
 diff --git a/dist/staged/bin.js b/dist/staged/bin.js
-index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..a02057d2c40fc4c3070de037aa6ebb79abad7e57 100644
+index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..4151f70f41caafd716ce132ed8ea42e98e4c046a 100644
 --- a/dist/staged/bin.js
 +++ b/dist/staged/bin.js
 @@ -447,16 +447,20 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
@@ -70,9 +70,32 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..a02057d2c40fc4c3070de037aa6ebb79
  			...options,
  			cwd: topLevelDir
  		});
-@@ -1881,12 +1889,40 @@ var GitWorkflow = class {
+@@ -1679,16 +1687,18 @@ var GitWorkflow = class {
+ 			}
+ 			if (this.unstagedFiles) {
+ 				await ensureDir(this.hiddenPath);
+-				ctx.unstagedPatch = path.join(this.hiddenPath, PATCH_UNSTAGED);
++				const unstagedPatch = path.join(this.hiddenPath, PATCH_UNSTAGED);
+ 				const files = processRenames(this.unstagedFiles);
+ 				await this.execGit([
+ 					"diff",
+ 					...GIT_DIFF_ARGS,
+ 					"--output",
+-					ctx.unstagedPatch,
++					unstagedPatch,
+ 					"--",
+ 					...files
+ 				]);
++				// Named once written: until the run puts the unstaged parts back, they are kept only here.
++				ctx.unstagedPatch = unstagedPatch;
+ 			}
+ 			if (ctx.shouldBackup) {
+ 				const stashMessage = `lint-staged automatic backup (${ctx.runId})`;
+@@ -1879,14 +1889,44 @@ var GitWorkflow = class {
+ 		} catch (applyError) {
+ 			debugLog$7("Error while restoring changes:");
  			debugLog$7(applyError);
- 			debugLog$7("Retrying with 3-way merge");
+-			debugLog$7("Retrying with 3-way merge");
  			try {
 -				await this.execGit([
 -					"apply",
@@ -80,6 +103,9 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..a02057d2c40fc4c3070de037aa6ebb79
 -					"--3way",
 -					unstagedPatch
 -				]);
++				// A plain apply that a signal ended, or that did not start, may have written part of the patch.
++				if (typeof applyError.cause?.exitCode !== "number") throw applyError;
++				debugLog$7("Retrying with 3-way merge");
 +				// `--3way` implies `--index`: it stages the unstaged changes it restores, so the commit
 +				// would take them. Run it on a copy of the index and carry over only the conflicts left to
 +				// resolve, in one write, so a failure leaves the index as the tasks staged it.
@@ -117,7 +143,22 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..a02057d2c40fc4c3070de037aa6ebb79
  				await removeDir(this.hiddenPath);
  				ctx.unstagedPatch = null;
  			} catch (threeWayApplyError) {
-@@ -2521,7 +2557,8 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2406,7 +2446,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+ 		ctx.errors.add(GitRepoError);
+ 		throw createError(ctx, GitRepoError);
+ 	}
+-	const hasInitialCommit = await execGit(["log", "-1"], { cwd: topLevelDir }).then(() => true).catch(() => false);
++	// Only a git that exits with a code answers; one that a signal ended, or that did not start, did not look.
++	const hasInitialCommit = await execGit(["log", "-1"], { cwd: topLevelDir }).then(() => true, (error) => {
++		if (typeof error.cause?.exitCode === "number") return false;
++		debugLog$2("Failed to look for a first commit:", error);
++		ctx.errors.add(GitError);
++		throw createError(ctx, GitError);
++	});
+ 	ctx.shouldBackup = hasInitialCommit && stash;
+ 	if (!ctx.shouldBackup) thisLogger.warn(skippingBackup(all, hasInitialCommit, diff));
+ 	if (!ctx.shouldHidePartiallyStaged && !ctx.shouldHideUnstaged && !ctx.shouldHideAll) thisLogger.warn(skippingHidePartiallyChanged());
+@@ -2521,12 +2567,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		topLevelDir
  	});
  	await git.prepare(ctx);
@@ -127,12 +168,32 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..a02057d2c40fc4c3070de037aa6ebb79
  	if (abortController.signal.aborted || ctx.errors.size > 0) thisLogger.log(`${cancelled()} ${dim(`Skipped running tasks…`)}`);
  	else await git.runTasks(ctx, tasks, {
  		abortController,
-@@ -2642,7 +2679,7 @@ const lintStaged = async (options = {}, logger = console) => {
+ 		concurrent
+ 	});
++	// SIGINT skips or ends the tasks without failing them, which would let the commit through unchecked.
++	if (abortController.signal.aborted) ctx.errors.add(TaskError);
+ 	if (updateIndexSkipped(ctx)) thisLogger.log(`${cancelled()} ${dim("Skipped staging changes from tasks…")}`);
+ 	else await git.updateIndex(ctx);
+ 	if (shouldRestoreUnstagedChanges(ctx)) {
+@@ -2642,15 +2691,15 @@ const lintStaged = async (options = {}, logger = console) => {
  			else if (ctx.errors.has(FailOnChangesError)) {
  				logger.warn(preventedTaskModifications() + "\n");
  				logger.warn(restoreStashExample(ctx.backupHash));
 -			} else if (ctx.errors.has(RestoreUnstagedChangesError)) {
-+			} else if (ctx.errors.has(RestoreUnstagedChangesError) || ctx.errors.has(HideUnstagedChangesError)) {
- 				if (ctx.unstagedPatch) {
- 					logger.warn(unstagedChangesBackupStashLocation());
- 					logger.warn(ctx.unstagedPatch);
+-				if (ctx.unstagedPatch) {
+-					logger.warn(unstagedChangesBackupStashLocation());
+-					logger.warn(ctx.unstagedPatch);
+-				}
+-			} else if (ctx.errors.has(GitError) || cleanupSkipped(ctx)) {
++			} else if (!ctx.errors.has(RestoreUnstagedChangesError) && !ctx.errors.has(HideUnstagedChangesError) && (ctx.errors.has(GitError) || cleanupSkipped(ctx))) {
+ 				logger.error(gitError());
+ 				if (ctx.shouldBackup) logger.error(restoreStashExample(ctx.backupHash) + "\n");
+ 			}
++			// A failed run that did not put the unstaged parts back leaves them only in this patch.
++			if (ctx.unstagedPatch) {
++				logger.warn(unstagedChangesBackupStashLocation());
++				logger.warn(ctx.unstagedPatch);
++			}
+ 			printTaskOutput(ctx, logger);
+ 			return false;
+ 		}
