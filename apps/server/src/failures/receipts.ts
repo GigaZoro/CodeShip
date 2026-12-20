@@ -41,7 +41,12 @@ function category(row: LocalRow) {
   if (row.class === "required_operation_failed")
     return row.stage === "scheduled_final" ? "schedule" : "gate";
   if (row.class === "contract_violation") return "contract";
-  if (row.class === "usage_limit" || row.class === "cancelled" || row.class === "command_duplicate")
+  if (
+    row.class === "usage_limit" ||
+    row.class === "cancelled" ||
+    row.class === "command_duplicate" ||
+    row.class === "expected_red"
+  )
     return "metric";
   switch (row.class) {
     case "heal":

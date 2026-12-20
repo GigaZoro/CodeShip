@@ -65,6 +65,33 @@ describe("settleRefusals", () => {
       { unmergedWork: { checkFailed: "boom" }, receipts: [passed] },
       1,
     ],
+    [
+      "a declared reproduction that unexpectedly passed",
+      {
+        unmergedWork: landed,
+        receipts: [
+          { ...passed, command: "vp test run demo.test.ts", assertionOutcome: "unexpected_pass" },
+          passed,
+        ],
+      },
+      1,
+    ],
+    [
+      "a separate passing run after a recorded reproduction",
+      {
+        unmergedWork: landed,
+        receipts: [
+          { ...passed, command: "vitest run demo.test.ts" },
+          {
+            ...passed,
+            command: "vitest run demo.test.ts",
+            exitCode: 1,
+            assertionOutcome: "matched",
+          },
+        ],
+      },
+      0,
+    ],
     ["no receipts", { unmergedWork: landed, receipts: [] }, 1],
     [
       "a newest check that failed after an older pass",

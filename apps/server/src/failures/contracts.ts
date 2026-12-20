@@ -24,15 +24,21 @@ export const recordFixClaim = Effect.fn("FailureLedger.fixClaim")(function* (
     AND json_extract(pr.value,'$.repository') IS NOT NULL
     AND coalesce(json_extract(pr.value,'$.endedWatch.headSha'),json_extract(pr.value,'$.watch.headSha')) IS NOT NULL LIMIT 1`;
   if (landed) return;
-  const receipts = yield* sql<{ command: string; status: string; exit_code: number | null }>`
-    SELECT command,status,exit_code FROM command_runs
+  const receipts = yield* sql<{
+    command: string;
+    status: string;
+    exit_code: number | null;
+    expected_assertion: string | null;
+  }>`
+    SELECT command,status,exit_code,expected_assertion FROM command_runs
     WHERE thread_id=${message.threadId} AND ended_at BETWEEN ${fix.started_at} AND ${occurredAt}
     ORDER BY ended_at DESC
   `;
   const proof = receipts.find(
     ({ command }) => isCheckOrTestCommand(command) || isLandingOrCheckRun(command),
   );
-  if (proof?.status === "exited" && proof.exit_code === 0) return;
+  if (proof?.status === "exited" && proof.exit_code === 0 && proof.expected_assertion === null)
+    return;
   yield* sql`INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
     VALUES(${"fix:" + message.id},'codeship','fix_report','contract_violation','unverified_fix',${occurredAt},
       json_object('threadId',${message.threadId},'messageId',${message.id}))

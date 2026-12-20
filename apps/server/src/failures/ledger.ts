@@ -13,7 +13,6 @@ export const turnAttemptSql = `CASE WHEN (${retry}) >= 1 THEN 'turn-retry:'||jso
         ELSE 'turn:'||i.turn_item_id END`;
 export const scheduleAttemptSql = (row: "NEW" | "s") =>
   `'schedule:'||${row}.run_id||':'||${row}.started_at`;
-export const commandAttemptSql = (row: "NEW" | "c") => `'command:'||${row}.task_id`;
 
 // A subagent row is a delegate unless it is a command card, whose runner row owns the failure.
 const delegateSubagentSql = (row: string) => `CASE WHEN ${row}.origin='app_owned'
@@ -69,7 +68,7 @@ export const commandCaptureTrigger = `CREATE TRIGGER failure_required_command AF
     WHEN ${terminal.runner}
     BEGIN
       INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
-      VALUES(${commandAttemptSql("NEW")},'codeship',${terminal.stage},${terminal.kind},
+      VALUES('command:'||NEW.task_id,'codeship',${terminal.stage},${terminal.kind},
         ${terminal.code},coalesce(NEW.ended_at,${now}),json_object('threadId',NEW.thread_id,'taskId',NEW.task_id))
       ON CONFLICT(attempt_id) DO NOTHING;
     END`;

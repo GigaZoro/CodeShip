@@ -68,6 +68,19 @@ it("reads the page, dead letters and head from one snapshot during a concurrent 
   }
 });
 
+it("exports matched reproductions separately from unexpected passes and other command failures", () => {
+  using db = openLedger();
+  const insert =
+    db.prepare(`INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
+    VALUES(?,'codeship','command_run',?,?,?,'{"threadId":"private-thread"}')`);
+  insert.run("command:private-reproduction", "expected_red", "assertion_matched", at);
+  insert.run("command:private-pass", "contract_violation", "unexpected_pass", at);
+  insert.run("command:private-failure", "command_failed", "exit_1", at);
+  const { receipts } = receiptPage(db, 0);
+  expect(receipts.map((r) => r.kind)).toEqual(["metric", "contract", "runtime"]);
+  expect(JSON.stringify(receipts)).not.toContain("private-");
+});
+
 it("adopts only verified effort mismatches and never exports local diagnostic values", () => {
   using db = openLedger();
   db.exec(
@@ -763,6 +776,34 @@ it("credits the original landing owner only when its receipt has the right prove
   expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 0 });
   db.exec("UPDATE failure_events SET producer='codeship_gate'");
   expect(checkCapture(db, now).coverage).toEqual({ expected: 1, observed: 1 });
+});
+
+it("audits the declared assertion outcome before its command card arrives", async () => {
+  const { checkCapture } = await import("./captureCheck.ts");
+  using db = openAuditLedger();
+  const now = Date.parse(at) + 600000;
+  db.exec(`ALTER TABLE command_runs ADD COLUMN expected_assertion TEXT;
+    ALTER TABLE command_runs ADD COLUMN assertion_outcome TEXT;
+    INSERT INTO command_runs VALUES
+      ('red','chat','exited',1,'${at}',NULL,NULL,'vitest run file.test.js','${at}','intent1','matched'),
+      ('pass','chat','exited',0,'${at}',NULL,NULL,'vitest run file.test.js','${at}','intent2','unexpected_pass'),
+      ('wrong','chat','exited',1,'${at}',NULL,NULL,'vitest run file.test.js','${at}','intent3','unconfirmed'),
+      ('green','chat','exited',0,'${at}',NULL,NULL,'vitest run file.test.js','${at}',NULL,NULL);
+    INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
+    SELECT 'command:'||task_id,'codeship','command_run','command_failed','exited',ended_at,
+      json_object('taskId',task_id,'threadId',thread_id) FROM command_runs WHERE exit_code=1`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 3, observed: 1 });
+  db.exec(`UPDATE failure_events SET class='expected_red',code='assertion_matched' WHERE attempt_id='command:red';
+    INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
+      VALUES('command:pass','codeship','command_run','contract_violation','unexpected_pass','${at}',
+      '{"taskId":"pass","threadId":"chat"}')`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 3, observed: 3 });
+  db.exec(`INSERT INTO orchestration_v2_projection_turn_items VALUES
+    ('card','chat','run','${at}','failed','subagent','{"origin":"app_owned","subagentId":"pass","command":{"command":"vitest run file.test.js"}}')`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 3, observed: 3 });
+  db.exec(`UPDATE failure_events SET class='expected_red',code='assertion_matched' WHERE attempt_id='command:wrong';
+    UPDATE failure_events SET evidence='{"threadId":"another","taskId":"pass"}' WHERE attempt_id='command:pass'`);
+  expect(checkCapture(db, now).coverage).toEqual({ expected: 3, observed: 1 });
 });
 
 it("audits the stored owner once, without reinterpreting a historical command as a landing", async () => {

@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
@@ -31,6 +32,7 @@ import {
   releaseFifoHolder,
   signalProcessGroup,
 } from "@t3tools/shared/processGroup";
+import { overrideEnvironment } from "@t3tools/shared/shell";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
@@ -58,6 +60,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
 import * as ServerConfig from "../config.ts";
+import { readThreadAnalysis } from "../monitoring/ThreadAnalysisReader.ts";
+import { analyzeThread } from "../monitoring/ThreadAnalyzer.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -1062,6 +1066,177 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         const row = yield* commandRow(started.taskId);
         assert.equal(row?.status, "exited");
         assert.isNotNull(row?.delivered_at);
+      }),
+  );
+
+  it.effect(
+    "accepts only the declared Vitest assertion, once, and counts only unexpected failures toward monitoring",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("vitest-reproduction");
+        const sql = yield* SqlClient.SqlClient;
+        const platform = yield* HostProcess.Platform;
+        const file = NodePath.join(chat.workspace, "choice.test.js");
+        const fixture = `describe("choice", () => {
+  it("uses the default", () => {
+    expect(false).toBe(true);
+  });
+  it.skip("unrelated", () => {});
+});`;
+        const vitest = NodePath.join(
+          NodePath.dirname(
+            NodeModule.createRequire(import.meta.resolve("vite-plus/test")).resolve(
+              "vitest/package.json",
+            ),
+          ),
+          "vitest.mjs",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "vitest.config.mjs"),
+          "export default { test: { globals:true } };",
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, isWindowsHost ? "vitest.cmd" : "vitest"),
+          isWindowsHost
+            ? '@node "%FIXTURE_VITEST%" %*\r\n'
+            : '#!/bin/sh\nexec node "$FIXTURE_VITEST" "$@"\n',
+          { mode: 0o700 },
+        );
+        const shell = providerShell((_cwd, inherited) =>
+          Effect.succeed(
+            overrideEnvironment(
+              inherited,
+              {
+                PATH:
+                  chat.workspace + NodePath.delimiter + (inherited.PATH ?? inherited.Path ?? ""),
+                FIXTURE_VITEST: vitest,
+              },
+              platform,
+            ),
+          ),
+        );
+        const expectedAssertion = { testName: "choice > uses the default", line: 3, column: 19 };
+        const command = "vitest run choice.test.js";
+        const run = (
+          source: string,
+          declaration: typeof expectedAssertion | null = expectedAssertion,
+        ) =>
+          Effect.gen(function* () {
+            NodeFS.writeFileSync(file, source);
+            const input = keyed({
+              command,
+              ...(declaration && { expectedAssertion: declaration }),
+            });
+            const started = yield* withServer((runner) =>
+              runner.run(callerOf(chat.threadId), input),
+            ).pipe(Effect.provide(shell));
+            yield* withServer(() => nextWake(chat.threadId));
+            const [receipt] = yield* withServer((runner) => runner.receipts(chat.threadId, 1));
+            const task = yield* taskOf(chat.threadId, started.taskId);
+            assert.equal(receipt?.taskId, started.taskId);
+            return { input, started, task, receipt };
+          });
+        const first = yield* run(fixture);
+        assert.equal(first.receipt?.exitCode, 1);
+        assert.equal(first.receipt?.assertionOutcome, "matched", first.task?.result ?? undefined);
+        assert.equal(first.task?.status, "completed");
+        assert.include(first.task?.result ?? "", "Exited with code 1");
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const replay = yield* runner.run(callerOf(chat.threadId), first.input);
+            assert.equal(replay.taskId, first.started.taskId);
+            const changed = yield* runner
+              .run(callerOf(chat.threadId), {
+                ...first.input,
+                expectedAssertion: { ...expectedAssertion, column: 20 },
+              })
+              .pipe(Effect.flip);
+            assert.equal(changed.code, "invalid_request");
+          }),
+        );
+        for (let i = 0; i < 2; i++)
+          assert.equal((yield* run(fixture)).receipt?.assertionOutcome, "matched");
+        const fixed = fixture.replace("expect(false)", "expect(true)");
+        const misses = [
+          yield* run(fixture, { ...expectedAssertion, column: 20 }),
+          yield* run("const broken = ;"),
+          yield* run(fixed),
+        ];
+        assert.deepEqual(
+          misses.map(({ task, receipt }) => [
+            task?.status,
+            receipt?.exitCode,
+            receipt?.assertionOutcome,
+          ]),
+          [
+            ["failed", 1, "unconfirmed"],
+            ["failed", 1, "unconfirmed"],
+            ["failed", 0, "unexpected_pass"],
+          ],
+        );
+        assert.deepEqual(
+          yield* sql`SELECT class, count(*) AS n FROM failure_events WHERE json_extract(evidence,'$.threadId')=${chat.threadId} AND stage='command_run' GROUP BY class ORDER BY class`,
+          [
+            { class: "command_failed", n: 2 },
+            { class: "contract_violation", n: 1 },
+            { class: "expected_red", n: 3 },
+          ],
+        );
+        const green = yield* run(fixed, null);
+        assert.equal(green.receipt?.exitCode, 0);
+        assert.equal(green.receipt?.assertionOutcome, undefined);
+        assert.equal(green.task?.status, "completed");
+        const receipts = yield* withServer((runner) => runner.receipts(chat.threadId, 7));
+        assert.deepEqual(
+          receipts.find((r) => r.taskId === first.started.taskId),
+          first.receipt,
+        );
+        yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.settledOverride','settled','$.settledAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE thread_id=${chat.threadId}`;
+        const analysis = yield* readThreadAnalysis(chat.threadId);
+        assert.isNotNull(analysis);
+        const summary = analyzeThread({ ...analysis!, turns: [] }).summary;
+        assert.deepEqual([summary.commands.count, summary.commands.failed], [7, 3]);
+        assert.equal(
+          summary.findings.find((finding) => finding.code === "failing_commands")?.count,
+          3,
+        );
+      }),
+  );
+
+  it.effect(
+    "rejects declarations on gates, wrappers and commands with additional actions before dispatch",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("assertion-scope");
+        const sql = yield* SqlClient.SqlClient;
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            for (const command of [
+              "vp run check:changed",
+              "cd repo && T3_REQUIRED_OPERATION=ci vp test run choice.test.js",
+              "bash -c 'vp test run choice.test.js'",
+              "vp test run choice.test.js && echo success",
+              "vp test run ../other.test.js",
+              "vp test run choice.test.js --reporter=default",
+            ]) {
+              const result = yield* runner
+                .run(
+                  callerOf(chat.threadId),
+                  keyed({
+                    command,
+                    expectedAssertion: { testName: "sample", line: 3, column: 19 },
+                  }),
+                )
+                .pipe(Effect.result);
+              assert.equal(result._tag, "Failure", command);
+              if (result._tag === "Failure") assert.equal(result.failure.code, "invalid_request");
+            }
+          }),
+        );
+        assert.deepEqual(
+          yield* sql`SELECT task_id FROM command_runs WHERE thread_id=${chat.threadId}`,
+          [],
+        );
       }),
   );
 

@@ -2,7 +2,6 @@
 import * as NodeSqlite from "node:sqlite";
 import * as DateTime from "effect/DateTime";
 import {
-  commandAttemptSql,
   commandFailureSql,
   delegateTurnSql,
   failedTurnSql,
@@ -169,9 +168,44 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
       gateReceipt.get("landing:" + ref, "landing-conflict:" + ref, "command:" + task, task, thread),
     );
   };
+  // This read-only CLI also audits databases that have not yet upgraded to assertion receipts.
+  const assertions = db
+    .prepare("SELECT 1 FROM pragma_table_info('command_runs') WHERE name='assertion_outcome'")
+    .get();
+  const declared = assertions ? "c.expected_assertion IS NOT NULL" : "0";
+  const fields = `c.required_operation,c.exit_code,${declared} AS declared,
+    ${assertions ? "c.assertion_outcome" : "NULL"} AS assertion_outcome`;
+  const commandReceipt = db.prepare(`SELECT stage,class,code FROM failure_events
+    WHERE attempt_id=? AND producer='codeship'
+    AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.threadId')=?
+      AND json_extract(evidence,'$.taskId')=? END`);
+  const commandRecorded = (row: Record<string, unknown>) => {
+    const task = String(row.task_id);
+    const thread = String(row.thread_id);
+    if (row.required_operation === "landing" && row.landing_outcome)
+      return landingRecorded(task, thread);
+    const event = commandReceipt.get("command:" + task, thread, task);
+    if (row.orphan === 1) return event !== undefined || landingRecorded(task, thread);
+    if (!event || event.stage !== (row.required_operation ?? "command_run")) return false;
+    if (row.required_operation !== null) return event.class === "required_operation_failed";
+    if (row.declared === 1 && row.exit_code === 0)
+      return (
+        row.assertion_outcome === "unexpected_pass" &&
+        event.class === "contract_violation" &&
+        event.code === "unexpected_pass"
+      );
+    if (row.assertion_outcome === "matched")
+      return (
+        row.declared === 1 &&
+        row.exit_code === 1 &&
+        event.class === "expected_red" &&
+        event.code === "assertion_matched"
+      );
+    return event.class === "command_failed";
+  };
   const command = commandFailureSql("c");
   for (const row of db
-    .prepare(`SELECT json_extract(i.payload_json,'$.subagentId') task_id,i.thread_id,c.task_id IS NULL AS orphan
+    .prepare(`SELECT json_extract(i.payload_json,'$.subagentId') task_id,i.thread_id,c.task_id IS NULL AS orphan,${fields}
       FROM orchestration_v2_projection_turn_items i
       LEFT JOIN command_runs c ON c.thread_id=i.thread_id AND c.task_id=CASE WHEN json_valid(i.payload_json)
         THEN json_extract(i.payload_json,'$.subagentId') END
@@ -180,29 +214,18 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
         AND (${card}) AND NOT ${command.cli}
       ORDER BY i.updated_at DESC LIMIT 100`)
     .all(from, until)) {
-    const task = String(row.task_id);
-    commands.set(
-      task,
-      seen("command:" + task) || (row.orphan === 1 && landingRecorded(task, String(row.thread_id))),
-    );
+    commands.set(String(row.task_id), commandRecorded(row));
   }
 
   for (const row of db
-    .prepare(`SELECT ${commandAttemptSql("c")} AS attempt,task_id,thread_id,required_operation,
+    .prepare(`SELECT task_id,thread_id,${fields},
       ${command.landingOutcome} AS landing_outcome FROM command_runs c
     WHERE ended_at BETWEEN ? AND ? AND started_at>=?
-    AND (status IN ('lost','timed_out','unstarted') OR (status='exited' AND exit_code IS NOT 0)) ORDER BY ended_at DESC LIMIT 256`)
+    AND (status IN ('lost','timed_out','unstarted') OR (status='exited' AND (exit_code IS NOT 0 OR (${declared})))) ORDER BY ended_at DESC LIMIT 256`)
     .all(since, until, installed)) {
     if (commands.size >= 256) break;
-    // A null operation is an explicit classification. A newer parser cannot change the
-    // identity the runner passed to a command already in flight or to its reporter.
-    const task = String(row.task_id);
-    commands.set(
-      task,
-      row.required_operation === "landing" && row.landing_outcome
-        ? landingRecorded(task, String(row.thread_id))
-        : seen(String(row.attempt)),
-    );
+    // A null operation is a frozen classification too. Never reinterpret an old command.
+    commands.set(String(row.task_id), commandRecorded(row));
   }
 
   // A delegate's node id lives in the payload. Its turn item has a separate id and may already be in the sample.

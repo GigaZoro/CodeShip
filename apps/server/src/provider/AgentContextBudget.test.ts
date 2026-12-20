@@ -296,6 +296,8 @@ it.effect("keeps previously published tool inputs available", () =>
       const work = ["workKey", "kind", "round"];
       if (name === "terminal_write" || name === "run_scheduled_task_now") {
         publishedSchema = withoutOptionalFields(inputSchema, ["clientRequestId"]);
+      } else if (name === "t3_command_run") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["expectedAssertion"]);
       } else if (name === "delegate_task") {
         publishedSchema = withoutOptionalFields(inputSchema, [
           "reviewTarget",

@@ -1,3 +1,11 @@
+import {
+  assertionFile,
+  assertionOutcome,
+  assertionRef,
+  assertionReporter,
+  recordAssertion,
+  reporterName,
+} from "./expectedAssertion.ts";
 import { drainGateReports, readLandingReport, recordLandingEnd } from "../failures/gateReports.ts";
 import { landingAttemptRef, requiredOperation } from "../failures/requiredOperation.ts";
 // @effect-diagnostics nodeBuiltinImport:off - A command outlives the server, so it starts detached and unreferenced, outside every Effect scope.
@@ -235,6 +243,8 @@ interface CommandRunRow {
   readonly label: string | null;
   readonly command: string;
   readonly required_operation: ReturnType<typeof requiredOperation>;
+  readonly expected_assertion: string | null;
+  readonly assertion_outcome: NonNullable<OrchestratorMcpCommandReceipt["assertionOutcome"]> | null;
   /** The shell it asked for; null is the platform's own. */
   readonly shell: "bash" | null;
   readonly cwd: string;
@@ -1403,9 +1413,11 @@ const make = Effect.gen(function* () {
         head_commit = ${row.head_commit}, head_branch = ${row.head_branch},
         push_tracking_ref = ${row.push_tracking_ref}, push_baseline_tip = ${row.push_baseline_tip},
         output_tail_sha256 = ${row.output_tail_sha256},
-        cpu_seconds = ${row.cpu_seconds}
+        cpu_seconds = ${row.cpu_seconds}, assertion_outcome = ${row.assertion_outcome}
       WHERE task_id = ${row.task_id}
     `;
+    if (row.assertion_outcome === "matched" || row.assertion_outcome === "unexpected_pass")
+      return sql.withTransaction(recordAssertion(sql, row).pipe(Effect.andThen(update)));
     if (
       row.required_operation !== "landing" ||
       !(
@@ -1441,6 +1453,22 @@ const make = Effect.gen(function* () {
     yield* writeRow(row);
     remember(row);
     if (row.delivered_at !== null) yield* releaseHolder(row.directory);
+  });
+
+  const recordExit = Effect.fn("CommandRunner.recordExit")(function* (
+    row: CommandRunRow,
+    exit: { readonly code: number | null; readonly endedAt: string | undefined },
+  ) {
+    const ended: CommandRunRow = {
+      ...row,
+      status: "exited",
+      exit_code: exit.code,
+      ended_at: exit.endedAt ?? (yield* nowIso),
+      assertion_outcome:
+        row.expected_assertion === null ? null : yield* assertionOutcome(fs, path, row, exit.code),
+    };
+    yield* settle(ended);
+    return ended;
   });
 
   // The checkout of the folder, not one the server inherited, and no config from a planted bare repo.
@@ -1560,6 +1588,15 @@ const make = Effect.gen(function* () {
     const memoryFailure = memoryKill ? memoryKillFailure(memoryKill) : undefined;
     const text = [
       ending,
+      ...(row.assertion_outcome === "matched"
+        ? [
+            "The declared assertion failed as expected. Run a separate passing check to verify a fix.",
+          ]
+        : row.assertion_outcome === "unexpected_pass"
+          ? ["Unexpected pass. The declared failing assertion was not reproduced."]
+          : row.assertion_outcome === "unconfirmed"
+            ? ["The test runner did not confirm the declared assertion."]
+            : []),
       ...(row.queued_at === null
         ? []
         : [
@@ -1664,7 +1701,8 @@ const make = Effect.gen(function* () {
     const status =
       closed !== undefined
         ? chatClosed(closed).status
-        : isCleanExit(row)
+        : row.assertion_outcome === "matched" ||
+            (row.expected_assertion === null && isCleanExit(row))
           ? "completed"
           : row.status === "stopped"
             ? "cancelled"
@@ -2136,14 +2174,7 @@ const make = Effect.gen(function* () {
             return claimStopping(row);
           }
           if (exit !== undefined) {
-            const ended: CommandRunRow = {
-              ...row,
-              status: "exited",
-              exit_code: exit.code,
-              ended_at: exit.endedAt ?? (yield* nowIso),
-            };
-            yield* settle(ended);
-            return claimStopping(ended);
+            return claimStopping(yield* recordExit(row, exit));
           }
           if (overdue && !awaitsIdentity(row, now)) {
             const ended: CommandRunRow = { ...row, status: "timed_out", ended_at: yield* nowIso };
@@ -2154,14 +2185,7 @@ const make = Effect.gen(function* () {
             // The wrapper may publish its status between the first read and its process exiting.
             const late = yield* readExitStatus(row);
             if (late !== undefined) {
-              const ended: CommandRunRow = {
-                ...row,
-                status: "exited",
-                exit_code: late.code,
-                ended_at: late.endedAt ?? (yield* nowIso),
-              };
-              yield* settle(ended);
-              return claimStopping(ended);
+              return claimStopping(yield* recordExit(row, late));
             }
             return claimStopping(yield* recordLoss(row, loss));
           }
@@ -2333,13 +2357,7 @@ const make = Effect.gen(function* () {
     const exit =
       row.status === "running" ? yield* readExitStatus(row).pipe(Effect.result) : undefined;
     if (exit?._tag === "Success" && exit.success !== undefined) {
-      const exited: CommandRunRow = {
-        ...row,
-        status: "exited",
-        exit_code: exit.success.code,
-        ended_at: exit.success.endedAt ?? (yield* nowIso),
-      };
-      yield* settle(exited);
+      yield* recordExit(row, exit.success);
       return;
     }
     const stopped: CommandRunRow = {
@@ -2530,12 +2548,22 @@ const make = Effect.gen(function* () {
    * On Linux under systemd it also leaves the server's cgroup, in the agents slice.
    */
   const launch = Effect.fn("CommandRunner.launch")(function* (
-    { directory, task_id, command, shell, cwd }: CommandRunRow,
+    { directory, task_id, command: requested, shell, cwd, expected_assertion }: CommandRunRow,
     /** The command's whole environment, as the calling agent's own shell commands get it. */
     commandEnv: Readonly<Record<string, string>>,
   ) {
     const logPath = path.join(directory, LOG_FILE);
     const statusPath = path.join(directory, STATUS_FILE);
+    let command = requested;
+    if (expected_assertion !== null) {
+      const file = path.join(directory, reporterName);
+      yield* fs.writeFileString(file, assertionReporter(task_id), { flag: "wx", mode: 0o600 });
+      const argument =
+        windows && shell !== "bash"
+          ? escapePowerShellStringLiteral(file)
+          : "'" + (windows ? file.replaceAll("\\", "/") : file).replaceAll("'", "'\\''") + "'";
+      command += " --reporter=default --reporter=" + argument;
+    }
     if (Object.entries(commandEnv).some((entry) => entry.join("=").includes("\0"))) {
       return yield* new CommandLaunchError({
         detail: "An environment variable for the command contains a NUL character.",
@@ -3216,6 +3244,18 @@ const make = Effect.gen(function* () {
     ) {
       if (input.command.includes("\0"))
         return yield* failure("invalid_request", "A command cannot contain a NUL character.");
+      const operation = requiredOperation(input.command);
+      const testFile =
+        input.expectedAssertion === undefined ? undefined : assertionFile(input.command);
+      if (
+        input.expectedAssertion !== undefined &&
+        (!testFile || operation !== null || isLandingOrCheckCommand(input.command))
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Declare an assertion only for a single relative test file with `vp test run FILE` or `vitest run FILE`. Run required checks without expectedAssertion.",
+        );
+      }
       yield* adopted;
       const parent = yield* threads
         .getThreadRecords(scope.thread.threadId, ["runs", "subagents"])
@@ -3401,10 +3441,24 @@ const make = Effect.gen(function* () {
               const prepared = yield* lock
                 .withPermits(1)(
                   Effect.gen(function* () {
-                    const existing = yield* sql<{ readonly task_id: string }>`
-                    SELECT task_id FROM command_runs WHERE task_id = ${taskId}
+                    const expected =
+                      testFile !== undefined && input.expectedAssertion !== undefined
+                        ? assertionRef(taskId, path.resolve(cwd, testFile), input.expectedAssertion)
+                        : null;
+                    const [existing] = yield* sql<{ readonly expected_assertion: string | null }>`
+                    SELECT expected_assertion FROM command_runs WHERE task_id = ${taskId}
                   `;
-                    if (existing.length > 0) return undefined;
+                    if (existing) {
+                      if (existing.expected_assertion !== expected)
+                        return yield* failure(
+                          "invalid_request",
+                          clientRequestIdReusedMessage(input.clientRequestId, {
+                            what: "command",
+                            text: "a different assertion declaration",
+                          }),
+                        );
+                      return undefined;
+                    }
                     // Its first request could not start it, and its task has yet to record why.
                     const ending = unstartedEnds.get(taskId);
                     if (ending !== undefined) return yield* unstarted(ending);
@@ -3431,7 +3485,9 @@ const make = Effect.gen(function* () {
                       run_id: parentRun.id,
                       label: input.label ?? null,
                       command: input.command,
-                      required_operation: requiredOperation(input.command),
+                      required_operation: operation,
+                      expected_assertion: expected,
+                      assertion_outcome: null,
                       shell: input.shell ?? null,
                       cwd,
                       directory,
@@ -3483,13 +3539,13 @@ const make = Effect.gen(function* () {
                         INSERT INTO command_runs (
                           task_id, thread_id, run_id, label, command, shell, cwd, directory, pid,
                           process_identity, unit, status, exit_code, started_at, deadline_at,
-                          ended_at, delivered_at, required_operation
+                          ended_at, delivered_at, required_operation, expected_assertion
                         ) VALUES (
                           ${row.task_id}, ${row.thread_id}, ${row.run_id}, ${row.label},
                           ${row.command}, ${row.shell}, ${row.cwd}, ${row.directory}, ${row.pid},
                           ${row.process_identity}, ${row.unit}, ${row.status}, ${row.exit_code},
                           ${row.started_at}, ${row.deadline_at}, ${row.ended_at}, ${row.delivered_at},
-                          ${row.required_operation}
+                          ${row.required_operation}, ${row.expected_assertion}
                         )
                       `,
                         ),
@@ -3960,11 +4016,12 @@ const make = Effect.gen(function* () {
           | "queued_at"
           | "ended_at"
           | "output_tail_sha256"
+          | "assertion_outcome"
           | "cpu_seconds"
         >
       >`
         SELECT task_id, label, command, cwd, directory, worktree, head_commit, status, exit_code,
-          started_at, queued_at, ended_at, output_tail_sha256, cpu_seconds
+          started_at, queued_at, ended_at, output_tail_sha256, assertion_outcome, cpu_seconds
         FROM command_runs WHERE thread_id = ${threadId} ORDER BY rowid DESC LIMIT ${limit}
       `.pipe(
         Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
@@ -3979,6 +4036,7 @@ const make = Effect.gen(function* () {
         head: row.head_commit,
         status: row.status,
         exitCode: row.exit_code,
+        ...(row.assertion_outcome === null ? {} : { assertionOutcome: row.assertion_outcome }),
         ...(row.queued_at === null ? {} : { queuedAt: row.queued_at }),
         startedAt: row.started_at,
         endedAt: row.ended_at,

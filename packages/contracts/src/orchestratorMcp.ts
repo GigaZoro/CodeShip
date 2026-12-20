@@ -571,6 +571,16 @@ export const OrchestratorMcpRunCommandInput = Schema.Struct({
       description: "Runs the command, unchanged, in bash on every OS: Git Bash on Windows.",
     }),
   ),
+  expectedAssertion: Schema.optional(
+    Schema.Struct({
+      testName: TrimmedNonEmptyString.check(Schema.isMaxLength(512)),
+      line: PositiveInt,
+      column: PositiveInt,
+    }).annotate({
+      description:
+        "Failing-first only. For `vp test run FILE` or `vitest run FILE` alone, give the full test name (suite > test) and 1-based assertion position. Never for gates.",
+    }),
+  ),
   // A transport or agent retry is a new tool call, so only this key tells it from a second run.
   clientRequestId: OrchestratorMcpClientRequestId.pipe(
     Schema.annotateEncoded({
@@ -617,6 +627,7 @@ export const OrchestratorMcpCommandReceipt = Schema.Struct({
   head: Schema.NullOr(Schema.String).annotate({
     description: "The commit checked out there when the command started.",
   }),
+  assertionOutcome: Schema.optional(Schema.Literals(["matched", "unexpected_pass", "unconfirmed"])),
   status: OrchestratorMcpCommandRunStatus,
   exitCode: Schema.NullOr(Schema.Int),
   queuedAt: Schema.optional(IsoDateTime).annotate({

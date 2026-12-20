@@ -42,6 +42,27 @@ it("names every shell t3_command_run can report in its description", () => {
   }
 });
 
+it("keeps a single Vitest assertion typed and optional at command admission", () => {
+  const decode = Schema.decodeUnknownOption(
+    OrchestratorToolkit.tools.t3_command_run.parametersSchema,
+  );
+  const input = { command: "vp test run choice.test.ts", clientRequestId: "once" };
+  const expectedAssertion = { testName: "choice > uses the default", line: 4, column: 19 };
+  expect(decode({ ...input, expectedAssertion })).toMatchObject({
+    value: { ...input, expectedAssertion },
+  });
+  for (const invalid of [
+    true,
+    "fail",
+    { ...expectedAssertion, line: 0 },
+    { ...expectedAssertion, column: 1.5 },
+    { ...expectedAssertion, testName: "" },
+    { line: 1, column: 1 },
+  ]) {
+    expect(decode({ ...input, expectedAssertion: invalid })._tag).toBe("None");
+  }
+});
+
 // A retried call is a new tool call: only the caller's key tells it from a second run.
 it("requires the clientRequestId a retried t3_command_run reuses to find its command", () => {
   const tool = OrchestratorToolkit.tools.t3_command_run;

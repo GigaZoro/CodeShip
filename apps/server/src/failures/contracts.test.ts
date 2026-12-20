@@ -108,7 +108,7 @@ it.effect("joins reports and proof to their own occurrence or fix chat", () =>
     yield* sql`CREATE TABLE failure_events(attempt_id PRIMARY KEY,producer,stage,class,code,occurred_at,evidence)`;
     yield* sql`CREATE TABLE monitoring_fix_chats(thread_id PRIMARY KEY,started_at)`;
     yield* sql`CREATE TABLE orchestration_v2_projection_threads(thread_id PRIMARY KEY,payload_json)`;
-    yield* sql`CREATE TABLE command_runs(thread_id,ended_at,command,status,exit_code)`;
+    yield* sql`CREATE TABLE command_runs(thread_id,ended_at,command,status,exit_code,expected_assertion)`;
     yield* sql`CREATE TABLE scheduled_task_runs(run_id PRIMARY KEY,thread_id,outcome,reported_outcome,prompt_message_id)`;
     for (let n = 0; n < 10; n++) {
       const threadId = "chat" + n;
@@ -123,7 +123,7 @@ it.effect("joins reports and proof to their own occurrence or fix chat", () =>
       );
       yield* sql`INSERT INTO monitoring_fix_chats VALUES(${threadId},'2026-12-01')`;
       if (n % 2 !== 0)
-        yield* sql`INSERT INTO command_runs VALUES(${threadId},'2026-12-02','vp test run','exited',0)`;
+        yield* sql`INSERT INTO command_runs VALUES(${threadId},'2026-12-02','vp test run','exited',0,${n === 1 ? "declared" : null})`;
       yield* recordFixClaim(
         sql,
         { id: "msg" + n, threadId, text: "Fixed the reported defect." },
@@ -145,7 +145,7 @@ it.effect("joins reports and proof to their own occurrence or fix chat", () =>
     }>`SELECT code,count(*) n FROM failure_events GROUP BY code ORDER BY code`;
     expect(rows).toEqual([
       { code: "missing_run_receipt", n: 5 },
-      { code: "unverified_fix", n: 5 },
+      { code: "unverified_fix", n: 6 },
     ]);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
