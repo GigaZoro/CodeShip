@@ -154,6 +154,21 @@ describe("command dispatcher", () => {
     expect(command).toHaveBeenCalledOnce();
   });
 
+  it("counts a key once, for the scope that ran its command, and not when every scope declined", () => {
+    const runs: Array<[string, string]> = [];
+    using stack = new DisposableStack();
+    stack.defer(subscribeCommandRuns((command, source) => runs.push([command, source])));
+    stack.defer(registerCommands({ "chat.new": vi.fn() }, { keybindings }));
+    stack.defer(registerCommands({ "chat.new": () => false }, { keybindings }));
+    stack.defer(registerCommands({ "chat.newLocal": () => false }, { keybindings }));
+
+    press("k");
+    press("j");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", repeat: true }));
+
+    expect(runs).toEqual([["chat.new", "keybinding"]]);
+  });
+
   it("routes a menu action to its newest handler", () => {
     const older = vi.fn();
     const newer = vi.fn();

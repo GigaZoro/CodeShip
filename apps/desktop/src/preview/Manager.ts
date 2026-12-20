@@ -1625,6 +1625,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
             wc.reload(),
           ).pipe(Effect.ignore),
         );
+        // Only for the renderer's usage count: the page reloads here, and no renderer handler
+        // takes this action.
+        if (host && !host.isDestroyed() && !input.isAutoRepeat) {
+          host.send(MENU_ACTION_CHANNEL, "preview.refresh", "shortcut");
+        }
         return;
       }
     };

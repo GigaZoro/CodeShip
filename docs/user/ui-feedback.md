@@ -23,9 +23,10 @@ it for secrets before you save: it is kept with the capture.
 The app counts clicks on each nav rail destination, each thread details control and each composer
 control, including the choices in the composer's model picker. It also counts each command you
 run, and how you ran it: with its keybinding, from the command palette, or from the desktop app's
-menu bar. A shortcut you press while a page in the Browser panel has focus counts as a keybinding.
-Each choice a command offers, such as a snooze time, adds to that one command, and a command you
-reach through steps in the palette counts once.
+menu bar. A shortcut you press while a page in the Browser panel has focus, and a shortcut shown in
+the menu bar, counts as a keybinding. Each choice a command offers, such as a snooze time, adds to
+that one command; when the command's key opened those choices in the palette, your pick there
+does not count it again. A command you reach through steps in the palette counts once.
 
 Counts are kept per day for the last 60 days; older days are dropped. The app stores only the
 counts, keyed by the ids the app gives its controls and commands. It never stores what you typed,

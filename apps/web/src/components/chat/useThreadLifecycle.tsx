@@ -788,7 +788,10 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       return false;
     if (!appAtomRegistry.get(threadEnvironment.setPreferences.permissionAtom(environmentId)))
       return false;
-    openCommandPalette({ query: `>${preference}` });
+    openCommandPalette({
+      query: `>${preference}`,
+      choicesOf: preference === "notifications" ? "thread.notifications" : "thread.color",
+    });
   }
 
   const shortcuts = {
@@ -822,7 +825,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return false;
       if (!activeThreadShell || !serverConfigLoaded || activeThreadSnoozed) return false;
       if (!canSnooze(activeThreadShell, { now: new Date().toISOString() })) return false;
-      openCommandPalette({ query: ">Snooze" });
+      openCommandPalette({ query: ">Snooze", choicesOf: "thread.snooze" });
     },
     "thread.notifications": ({ event }) => openThreadPreferenceChoices(event, "notifications"),
     "thread.color": ({ event }) => openThreadPreferenceChoices(event, "color"),

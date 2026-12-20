@@ -846,6 +846,10 @@ describe("PreviewManager", () => {
         (manager) =>
           Effect.gen(function* () {
             const preview = makeFaviconWebContents();
+            const send = vi.fn();
+            Object.assign(preview.webContents, {
+              hostWebContents: { isDestroyed: () => false, send },
+            });
             fromId.mockReturnValue(preview.webContents);
             yield* manager.createTab("tab_refresh");
             yield* manager.registerWebview("tab_refresh", 42);
@@ -856,6 +860,10 @@ describe("PreviewManager", () => {
             );
             expect(preventDefault).toHaveBeenCalledTimes(expected ? 1 : 0);
             expect(preview.reload).toHaveBeenCalledTimes(expected ? 1 : 0);
+            // The renderer only counts the reload; it never sees the key itself.
+            expect(send.mock.calls).toEqual(
+              expected ? [["desktop:menu-action", "preview.refresh", "shortcut"]] : [],
+            );
           }),
         platform,
       ),

@@ -169,7 +169,8 @@ function readStored(now = new Date()): UsageCounters | null {
   if (stored === null) {
     const legacy = readLegacy();
     if (legacy === null) return null;
-    stored = migrateLegacyCounters(legacy, emptyCounters().device, now);
+    // Pruned first, so a span that cannot be placed in time is never stored.
+    stored = pruneUsage(migrateLegacyCounters(legacy, emptyCounters().device, now), now);
     // Until the dated copy is stored, the old record is the only one.
     if (save(stored)) {
       try {

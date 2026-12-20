@@ -60,6 +60,7 @@ import {
   type DesktopWslState,
   type EnvironmentId,
   type FilesystemBrowseResult,
+  type KeybindingCommand,
   SourceControlProviderKind,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   resolveEnvironmentMachineKind,
@@ -540,6 +541,9 @@ function OpenCommandPaletteDialog(props: {
   );
   const linkedThreadSearch = initialSearch.linkedThreadSearch;
   const [opensOnRecentThreads] = useState(() => props.openIntent?.kind === "recent-threads");
+  const [countedChoicesOf, setCountedChoicesOf] = useState<KeybindingCommand | null>(() =>
+    props.openIntent?.kind === "search" ? (props.openIntent.choicesOf ?? null) : null,
+  );
   const [newThreadMachineId] = useState(() =>
     props.openIntent?.kind === "new-thread-in" ? (props.openIntent.environmentId ?? null) : null,
   );
@@ -3202,6 +3206,7 @@ function OpenCommandPaletteDialog(props: {
       event.preventDefault();
       event.stopPropagation();
       reportShortcutRun(event, command);
+      setCountedChoicesOf(command);
       setHighlightedItemValue(null);
       setQuery(">Snooze");
       return;
@@ -3214,6 +3219,7 @@ function OpenCommandPaletteDialog(props: {
       event.preventDefault();
       event.stopPropagation();
       reportShortcutRun(event, command);
+      setCountedChoicesOf(command);
       setHighlightedItemValue(null);
       setQuery(command === "thread.notifications" ? ">notifications" : ">color");
       return;
@@ -3400,10 +3406,11 @@ function OpenCommandPaletteDialog(props: {
     if (item.disabled) {
       return;
     }
-    // A pick in a submenu finishes a run already counted: by its first-view row, or by the key
-    // or control that opened the palette there.
+    // A pick in a submenu, or a choice its command's key listed, finishes a run already counted:
+    // by its first-view row, or by the key or control that opened the palette there.
     const commandId = currentView === null ? paletteItemCommandId(item) : null;
-    if (commandId !== null) reportCommandRun(commandId, "palette");
+    if (commandId !== null && commandId !== countedChoicesOf)
+      reportCommandRun(commandId, "palette");
     runItem(item);
   }
 

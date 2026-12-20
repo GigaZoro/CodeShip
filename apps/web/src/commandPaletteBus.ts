@@ -1,4 +1,8 @@
-import type { EnvironmentId, PullRequestLinkedThreadsResult } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  KeybindingCommand,
+  PullRequestLinkedThreadsResult,
+} from "@t3tools/contracts";
 
 import type { DraftId } from "./composerDraftStore";
 import { dispatchCommandPalette, isCommandPaletteMounted } from "./commandPaletteStore";
@@ -16,6 +20,8 @@ export interface CommandPaletteOpenDetail {
   readonly draftId?: DraftId | null;
   readonly query?: string;
   readonly linkedThreads?: CommandPaletteLinkedThreads;
+  /** With query: the command whose key listed its choices; the key already counted the run. */
+  readonly choicesOf?: KeybindingCommand;
 }
 
 export function openCommandPalette(detail: CommandPaletteOpenDetail = {}): void {
@@ -37,6 +43,7 @@ export function openCommandPalette(detail: CommandPaletteOpenDetail = {}): void 
       _tag: "OpenSearch",
       query: detail.query,
       ...(detail.linkedThreads ? { linkedThreads: detail.linkedThreads } : {}),
+      ...(detail.choicesOf ? { choicesOf: detail.choicesOf } : {}),
     });
   } else {
     dispatchCommandPalette({ _tag: "SetOpen", open: true });

@@ -96,6 +96,8 @@ export type CommandPaletteOpenIntent =
       readonly kind: "search";
       readonly query: string;
       readonly linkedThreads?: CommandPaletteLinkedThreads;
+      /** The command whose key listed its choices here; the key already counted the run. */
+      readonly choicesOf?: KeybindingCommand;
     };
 
 export interface CommandPaletteUiState {
@@ -116,6 +118,7 @@ export type CommandPaletteUiAction =
       readonly _tag: "OpenSearch";
       readonly query: string;
       readonly linkedThreads?: CommandPaletteLinkedThreads;
+      readonly choicesOf?: KeybindingCommand;
     }
   | { readonly _tag: "OpenAddProject"; readonly draftId?: DraftId }
   | { readonly _tag: "OpenNewThreadIn"; readonly environmentId?: EnvironmentId }
@@ -171,6 +174,7 @@ export function reduceCommandPaletteUiState(
         kind: "search",
         query: action.query,
         ...(action.linkedThreads ? { linkedThreads: action.linkedThreads } : {}),
+        ...(action.choicesOf ? { choicesOf: action.choicesOf } : {}),
       });
     case "OpenAddProject":
       return openWithIntent({
@@ -230,6 +234,8 @@ export interface CommandPaletteItem {
   readonly titleLeadingContent?: ReactNode;
   readonly titleTrailingContent?: ReactNode;
   readonly shortcutCommand?: KeybindingCommand;
+  /** Set on every choice a command lists (a snooze time, a color): picking one runs that command. */
+  readonly choiceOf?: KeybindingCommand;
   readonly secondary?: boolean;
 }
 
@@ -390,22 +396,20 @@ export function findHighlightedCommandPaletteItem(
 const COUNTED_ROW_PREFIXES: ReadonlySet<string> = new Set(["action", "thread-action"]);
 
 /**
- * The id usage counters count when `item` runs: its keybinding command, else its kind. Every
- * choice of one kind (a snooze time, a tag, an environment) counts as that kind, so no key names a
- * project, machine, folder or tag. Null for rows that pick a thread, project or file.
+ * The id usage counters count when `item` runs: the command it is a choice of or runs, else its
+ * kind without the ids after it, so no key names a project, machine, folder or tag. Null for rows
+ * that pick a thread, project or file.
  */
 export function paletteItemCommandId(item: CommandPaletteItem): string | null {
   if (item.threadRef !== undefined || item.threadSearch !== undefined) return null;
-  const [prefix = "", kind, choice] = item.value.split(":");
-  const kindId = COUNTED_ROW_PREFIXES.has(prefix) && kind ? `${prefix}:${kind}` : null;
-  if (kindId !== null && choice !== undefined) return kindId;
-  const command = item.shortcutCommand;
+  const command = item.choiceOf ?? item.shortcutCommand;
   if (command !== undefined) {
     return (THREAD_JUMP_KEYBINDING_COMMANDS as ReadonlyArray<string>).includes(command)
       ? null
       : command;
   }
-  return kindId;
+  const [prefix = "", kind] = item.value.split(":");
+  return COUNTED_ROW_PREFIXES.has(prefix) && kind ? `${prefix}:${kind}` : null;
 }
 
 export function enumerateCommandPaletteItems(

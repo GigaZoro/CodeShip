@@ -105,6 +105,20 @@ describe("usage counters", () => {
     assert.strictEqual(migrated.undated?.since, "2026-11-20T00:00:00.000Z");
   });
 
+  it("never saves an old record whose start cannot be placed in time", () => {
+    using _test = countersTest();
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.setItem(
+      LEGACY_STORAGE_KEY,
+      JSON.stringify({ since: "not a date", counts: { "nav:usage": 4 } }),
+    );
+
+    const migrated = syncUsageCounters();
+
+    assert.deepStrictEqual(stored(), { device: migrated.device, days: {} });
+    assert.strictEqual(localStorage.getItem(LEGACY_STORAGE_KEY), null);
+  });
+
   it("keeps the old record when its dated copy cannot be saved", () => {
     using _test = countersTest();
     localStorage.removeItem(STORAGE_KEY);

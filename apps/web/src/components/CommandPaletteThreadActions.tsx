@@ -189,13 +189,14 @@ export function useActiveThreadPaletteItems(
       for (const [index, choice] of group.children.entries()) {
         items.push({
           kind: "action",
-          value: `action:thread-${choice.id}`,
+          value: `action:thread-preference:${choice.id}`,
           title: notifications
             ? t("Notifications: {value}", { value: choice.label })
             : t("Color: {value}", { value: choice.label }),
           searchTerms: [...searchTerms, choice.id, choice.label],
           icon: <Icon className={ITEM_ICON_CLASS} />,
           ...(index === 0 ? { shortcutCommand } : {}),
+          choiceOf: shortcutCommand,
           run: async () => {
             const command = threadPreferenceCommand(choice.id, thread.id, randomUUID);
             if (command)
@@ -268,6 +269,7 @@ export function useActiveThreadPaletteItems(
           icon: <AlarmClockIcon className={ITEM_ICON_CLASS} />,
           // The shortcut lists the presets rather than picking one, so only the first row shows it.
           ...(index === 0 ? { shortcutCommand: "thread.snooze" as const } : {}),
+          choiceOf: "thread.snooze",
           run: async () => {
             const picked = pickSnoozePreset(
               presets,
@@ -285,6 +287,7 @@ export function useActiveThreadPaletteItems(
         searchTerms: ["snooze", "later", "remind", "custom", "thread"],
         title: t("Snooze: Custom…"),
         icon: <AlarmClockIcon className={ITEM_ICON_CLASS} />,
+        choiceOf: "thread.snooze",
         run: async () => {
           const choice = await requestCustomSnooze();
           if (choice) await snoozeWith(choice.snoozedUntil);

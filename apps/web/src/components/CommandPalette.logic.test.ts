@@ -1046,21 +1046,33 @@ describe("paletteItemCommandId", () => {
     ]).toEqual([null, null, null]);
   });
 
-  it("counts every choice of one kind as that kind, whichever choice carries the shortcut", () => {
+  it("counts every choice a command lists as that command, and other choices as their kind", () => {
     expect([
       paletteItemCommandId(
-        row({ value: "action:thread-snooze:1h", shortcutCommand: "thread.snooze" }),
+        row({
+          value: "action:thread-snooze:1h",
+          shortcutCommand: "thread.snooze",
+          choiceOf: "thread.snooze",
+        }),
       ),
-      paletteItemCommandId(row({ value: "action:thread-snooze:tomorrow" })),
+      paletteItemCommandId(
+        row({ value: "action:thread-snooze:custom", choiceOf: "thread.snooze" }),
+      ),
+      paletteItemCommandId(
+        row({ value: "action:thread-preference:color:red", choiceOf: "thread.color" }),
+      ),
+      paletteItemCommandId(
+        row({ value: "action:workspace-focus:-1", shortcutCommand: "workspace.focusPrevious" }),
+      ),
       paletteItemCommandId(row({ value: "thread-action:tag:add:client-secret" })),
       paletteItemCommandId(row({ value: "thread-action:pin", shortcutCommand: "thread.pin" })),
-      paletteItemCommandId(row({ value: "thread-action:copy-path" })),
     ]).toEqual([
-      "action:thread-snooze",
-      "action:thread-snooze",
+      "thread.snooze",
+      "thread.snooze",
+      "thread.color",
+      "workspace.focusPrevious",
       "thread-action:tag",
       "thread.pin",
-      "thread-action:copy-path",
     ]);
   });
 });

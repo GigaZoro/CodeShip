@@ -894,7 +894,9 @@ describe("DesktopWindow", () => {
         yield* desktopWindow.runMainContentsCommand("toggleDevTools");
         yield* desktopWindow.dispatchMenuAction("open-settings");
 
-        assert.deepEqual(fakeWindow.send.mock.calls, [["desktop:menu-action", "open-settings"]]);
+        assert.deepEqual(fakeWindow.send.mock.calls, [
+          ["desktop:menu-action", "open-settings", "menu"],
+        ]);
         assert.equal(popup.send.mock.calls.length, 0);
         assert.equal(fakeWindow.reload.mock.calls.length, 1);
         assert.equal(fakeWindow.reloadIgnoringCache.mock.calls.length, 1);
@@ -991,7 +993,7 @@ describe("DesktopWindow", () => {
       yield* Effect.gen(function* () {
         const windows = yield* DesktopWindow.DesktopWindow;
         yield* windows.dispatchMenuAction("open-settings");
-        assert.deepEqual(main.send.mock.calls, [["desktop:menu-action", "open-settings"]]);
+        assert.deepEqual(main.send.mock.calls, [["desktop:menu-action", "open-settings", "menu"]]);
         assert.equal(auxiliary.send.mock.calls.length, 0);
         assert.equal(yield* Ref.get(createCount), 1);
         assert.strictEqual(yield* windows.ensureMain, main.window);

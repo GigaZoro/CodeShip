@@ -14,6 +14,7 @@ import {
   __setClientSettingsForTests,
   getClientSettings,
 } from "../hooks/useSettings";
+import { subscribeCommandRuns } from "../shortcuts/commandRuns";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
 import { CommandPalette } from "./CommandPalette";
@@ -472,5 +473,25 @@ describe("CommandPalette open intents", () => {
     openCommandPalette({ query: "> fleet status strip" });
     await userEvent.click(page.getByText("Hide fleet status strip"));
     expect(getClientSettings().sidebarFleetStripEnabled).toBe(false);
+  });
+});
+
+describe("CommandPalette usage counts", () => {
+  it("counts a picked command once, and not again when that command's key listed it", async () => {
+    using _cleanup = setup();
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    const runs: Array<[string, string]> = [];
+    const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
+    try {
+      openCommandPalette({ query: "> go to file" });
+      await userEvent.click(page.getByText("Go to file", { exact: true }));
+      // As the snooze key does: the key counted the run, then listed its choices.
+      openCommandPalette({ query: "> go to file", choicesOf: "filePicker.toggle" });
+      await userEvent.click(page.getByText("Go to file", { exact: true }));
+
+      expect(runs).toEqual([["filePicker.toggle", "palette"]]);
+    } finally {
+      unsubscribe();
+    }
   });
 });
