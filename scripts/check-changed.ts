@@ -158,6 +158,19 @@ export const argumentBatches = (
   return batches;
 };
 
+// An endpoint security agent on some Macs kills a process whose working directory and last
+// argument together pass 1 KiB, so the test-name pattern, which grows with each changed file,
+// goes before the test files.
+export const compilerCoverageArgs = (tests: ReadonlyArray<string>, pattern: string) => [
+  "test",
+  "run",
+  "--maxWorkers",
+  "1",
+  "-t",
+  pattern,
+  ...tests,
+];
+
 const batched = <S>(
   items: ReadonlyArray<string>,
   step: (batch: Array<string>, part: string) => S,
@@ -3201,15 +3214,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
-        ...isolatedCommand(`react compiler (${compilerFiles} files)${part}`, [
-          "test",
-          "run",
-          "--maxWorkers",
-          "1",
-          ...compilerApps.map((app) => app.test),
-          "-t",
-          batch.join("|"),
-        ]),
+        ...isolatedCommand(
+          `react compiler (${compilerFiles} files)${part}`,
+          compilerCoverageArgs(
+            compilerApps.map((app) => app.test),
+            batch.join("|"),
+          ),
+        ),
         serial: true,
         slowTest: true,
         // One Vitest process for every compiler file: no per-file growth, the landing's budget when it gives one.

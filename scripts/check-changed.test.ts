@@ -34,6 +34,7 @@ import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform
 import {
   argumentBatches,
   adjacentTests,
+  compilerCoverageArgs,
   changedPaths,
   changedWhileCheckingMessage,
   changesLintRules,
@@ -2700,6 +2701,26 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       ["cc"],
       ["dddddddddddd"],
       ["e"],
+    ]);
+  });
+
+  it("passes the React Compiler test-name pattern before the coverage test files", () => {
+    const tests = [
+      "apps/web/src/reactCompilerCoverage.test.ts",
+      "apps/mobile/src/reactCompilerCoverage.test.ts",
+    ];
+    const pattern = Array.from(
+      { length: 72 },
+      (_, index) => `compiles apps/web/src/components/Changed${index}\\.tsx$`,
+    ).join("|");
+    assert.deepStrictEqual(compilerCoverageArgs(tests, pattern), [
+      "test",
+      "run",
+      "--maxWorkers",
+      "1",
+      "-t",
+      pattern,
+      ...tests,
     ]);
   });
 
