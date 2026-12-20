@@ -41,8 +41,10 @@ shared component. A new composer banner or notice uses the `ComposerBanner` slot
 
 ## Claim a slot or remove one
 
-The user reads these surfaces all day, so each holds a fixed number of things. A new feature takes
-an existing slot, or removes something to make room; it does not add one more always-visible item.
+The user reads these surfaces all day, so each holds a fixed number of things. **Removal-first:**
+propose a removal or merge before proposing any new always-visible UI item, control, badge, or
+section. A new feature claims an existing slot or removes something to make room; it does not add
+one more always-visible item.
 
 - A thread notice goes through the one notice slot,
   [`resolveThreadNoticeSlot`](../../apps/web/src/components/chat/threadNoticeSlot.logic.ts), which
@@ -51,16 +53,21 @@ an existing slot, or removes something to make room; it does not add one more al
   [`resolveThreadRowStatus`](../../apps/web/src/components/sidebar/threadRowStatus.tsx), and its
   single row marker goes through
   [`pickRowMarker`](../../packages/client-runtime/src/state/sidebarRowMarker.ts) (with overflow
-  markers moving to `ThreadHoverCard`), not a second badge or dot.
+  markers moving to `ThreadHoverCard`, reachable by keyboard focus on web and long-press on
+  mobile), not a second badge or dot.
 - A thread detail goes in
   [`THREAD_DETAILS_ITEMS`](../../apps/web/src/components/chat/threadDetailsItems.ts), hidden by
   default unless it replaces a default row.
 - A rail destination goes in `SIDEBAR_NAV_DESTINATIONS`, and a composer control in
-  `COMPOSER_RESTING_CONTROLS`.
+  `COMPOSER_RESTING_CONTROLS` (non-resting controls in `COMPOSER_NON_RESTING_CONTROLS`).
 
-[`uiSlotLimits.test.ts`](../../apps/web/src/uiSlotLimits.test.ts) caps the default-visible thread
-details, the rail and the composer controls at rest. A change that raises a limit quotes the
-user's agreement in its description.
+[`uiSlotLimits.test.ts`](../../apps/web/src/uiSlotLimits.test.ts) ratchets the caps on
+default-visible thread details, the nav rail, and composer controls at rest: a cap may only go down,
+and the test fails if the live count drops below its cap so every removal lowers the cap
+permanently. Raising a cap requires the user's explicit agreement, quoted in the change description.
+Every hidden-by-default thread-details item, non-resting composer control, and rail destination
+stays reachable from the command palette (with its shortcut where one exists), guarded by
+[`CommandPaletteReachability.browser.test.tsx`](../../apps/web/src/components/CommandPaletteReachability.browser.test.tsx).
 
 ## Handlers in large components
 

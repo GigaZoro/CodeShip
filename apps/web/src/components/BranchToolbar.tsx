@@ -628,6 +628,7 @@ export const BranchToolbar = memo(function BranchToolbar({
           <BranchToolbarBranchSelector
             key={branchSelectorKey}
             forceNewWorktree={forceNewWorktree}
+            ref={branchSelectorRef}
             displayMode="panel"
             className="w-full"
             environmentId={environmentId}

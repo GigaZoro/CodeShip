@@ -2782,6 +2782,7 @@ const catalog: MessageCatalog = {
   "Add provider": "Додати провайдера",
   "Add review comment": "Додати коментар до рев’ю",
   "Add route": "Додати маршрут",
+  "Add scripts in project settings": "Додайте скрипти в налаштуваннях проєкту",
   "Add secret provider": "Додати провайдера секретів",
   "Add server": "Додати сервер",
   "Add server to {provider}": "Додати сервер до {provider}",
@@ -3652,6 +3653,7 @@ const catalog: MessageCatalog = {
   "Available after the first message.": "Доступно після першого повідомлення.",
   "Available for Git repositories.": "Доступно для репозиторіїв Git.",
   "Available from a thread.": "Доступно з чату.",
+  "Available in Git repositories": "Доступно в репозиторіях Git",
   "Available models": "Доступні моделі",
   "Available once the thread's worktree is set up.":
     "Буде доступно, коли worktree чату буде налаштовано.",
@@ -4042,6 +4044,8 @@ const catalog: MessageCatalog = {
   "Change environment settings": "Зміна налаштувань середовища",
   "Change in Machines & access": "Змінити в розділі «Комп’ютери й доступ»",
   "Change labels": "Змінити мітки",
+  "Change permissions": "Змінити дозволи",
+  "Change reasoning effort": "Змінити зусилля міркування",
   "Change repository": "Змінити репозиторій",
   "Change request": "Запит на зміну",
   "Change request {number}": "Запит на зміну {number}",
@@ -4069,6 +4073,7 @@ const catalog: MessageCatalog = {
   "Change theme": "Змінити тему",
   "Change thread color": "Змінити колір чату",
   "Change thread notifications": "Змінити сповіщення чату",
+  "Change workspace mode": "Змінити режим робочого простору",
   Changed: "Змінено",
   "Changed {count} files": {
     one: "Змінено {count} файл",
@@ -4503,6 +4508,7 @@ const catalog: MessageCatalog = {
   "Choose icon": "Виберіть значок",
   "Choose light variant, {length} options, currently {label}":
     "Виберіть світлий варіант, варіантів: {length}, зараз {label}",
+  "Choose machine": "Обрати комп’ютер",
   "Choose machine…": "Вибрати комп’ютер…",
   "Choose model": "Виберіть модель",
   "Choose models": "Виберіть моделі",
@@ -7498,6 +7504,7 @@ const catalog: MessageCatalog = {
     "Увімкніть розширення T3.CodeShip, щоб дозволити знімки активного вікна. Ви можете вимкнути його тут будь-коли.",
   "Enable this environment to open simulators and emulators, whether they run here or on a remote device host.":
     "Увімкніть це середовище, щоб відкривати симулятори й емулятори, незалежно від того, чи працюють вони тут, чи на віддаленому хості пристроїв.",
+  "Enable voice dictation in Settings": "Увімкніть голосове диктування в налаштуваннях",
   "Enable word wrap": "Увімкнути перенесення слів",
   Enabled: "Увімкнено",
   "Enabling stack auto-merge...": "Увімкнення автоматичного злиття стека…",
@@ -8543,6 +8550,7 @@ const catalog: MessageCatalog = {
   "Forward a port": "Переспрямувати порт",
   "Forward localhost:{port}": "Переспрямувати localhost:{port}",
   "Forward localhost:{port} to this machine": "Переспрямувати localhost:{port} на цей комп’ютер",
+  "Forward port": "Перенаправити порт",
   "Forward port {port} from {environment}":
     "Переспрямувати порт {port} із середовища {environment}",
   "Forward to this machine, for any app here":
@@ -10226,6 +10234,7 @@ const catalog: MessageCatalog = {
   "Machine colors": "Кольори комп’ютерів",
   "Machine folders still list a project under each machine it is on. This decides how it shows in filters and the project picker.":
     "Папки комп’ютерів, як і раніше, показують проєкт під кожним комп’ютером, де він є. Це визначає, як він відображається у фільтрах і виборі проєкту.",
+  "Machine is fixed after the first message": "Комп’ютер закріплюється після першого повідомлення",
   "Machine load": "Навантаження машини",
   "Machine not in this app": "Комп’ютера немає в цьому застосунку",
   "Machine offline": "Машина офлайн",
@@ -10272,6 +10281,7 @@ const catalog: MessageCatalog = {
   "Manage {provider}": "Керувати: {provider}",
   "Manage access": "Керування доступом",
   "Manage capture": "Керувати захопленням",
+  "Manage ChatGPT dots and Claude Duets": "Керувати точками ChatGPT і Claude Duets",
   "manage environments": "керування середовищами",
   "Manage environments": "Керувати середовищами",
   "Manage folders": "Керувати папками",
@@ -10280,6 +10290,7 @@ const catalog: MessageCatalog = {
   "Manage on GitHub": "Керувати на GitHub",
   "Manage OpenRouter": "Керувати OpenRouter",
   "Manage OpenRouter dictation": "Керувати диктуванням OpenRouter",
+  "Manage project scripts": "Керувати скриптами проєкту",
   "Manage providers": "Керування провайдерами",
   "Manage queued messages": "Опрацювати повідомлення в черзі",
   "Manage relay": "Керування ретранслятором",
@@ -11198,6 +11209,8 @@ const catalog: MessageCatalog = {
   "No open threads": "Немає відкритих чатів",
   "No other environments are published to your account yet. Publish one from another device and it will show up here.":
     "У вашому обліковому записі ще немає інших опублікованих середовищ. Опублікуйте одне з іншого пристрою, і воно з’явиться тут.",
+  "No other machines available for this project":
+    "Для цього проєкту немає інших доступних комп’ютерів",
   "No other repositories": "Немає інших репозиторіїв",
   "No other tasks on this machine.": "Інших завдань на цьому комп’ютері немає.",
   "No output.": "Немає виводу.",
@@ -11274,6 +11287,7 @@ const catalog: MessageCatalog = {
   "No run was active while delegates, commands or background tasks ran.":
     "Жоден запуск не був активний, поки працювали делегати, команди чи фонові завдання.",
   "No run was started for this request.": "Для цього запиту запуск не розпочато.",
+  "No running servers in this thread": "У цьому чаті немає запущених серверів",
   "No runs recorded for this chat.": "Для цього чату немає записаних запусків.",
   "No runs yet.": "Запусків ще немає.",
   "No saved remote environments": "Немає збережених віддалених середовищ",
@@ -11675,6 +11689,7 @@ const catalog: MessageCatalog = {
   "Only approve a sign-in you just started.": "Схвалюйте лише той вхід, який ви щойно почали.",
   "Only apps you approve can use it. You can turn it off in Settings.":
     "Користуватися нею можуть лише схвалені вами застосунки. Вимкнути її можна в налаштуваннях.",
+  "Only available before the first message": "Доступно лише до першого повідомлення",
   "Only available in the desktop app.": "Доступно лише в десктопному застосунку.",
   "Only available route": "Єдиний доступний варіант",
   "Only built-in themes show artwork, so this theme shows the version pill.":
@@ -11823,6 +11838,7 @@ const catalog: MessageCatalog = {
   "Open in file viewer": "Відкрити в засобі перегляду файлів",
   "Open in integrated browser": "Відкрити у вбудованому браузері",
   "Open in main view": "Відкрити в основній області",
+  "Open in preview": "Відкрити в попередньому перегляді",
   "Open in right panel": "Відкрити в правій панелі",
   "Open in Safari": "Відкрити в Safari",
   "Open in side panel": "Відкрити в бічній панелі",
@@ -11939,6 +11955,7 @@ const catalog: MessageCatalog = {
   "Open source for {name} ({id})": "Відкрити вихідний код {name} ({id})",
   "open source licenses": "ліцензії відкритого коду",
   "Open source licenses": "Ліцензії з відкритим кодом",
+  "Open stashed prompts": "Відкрити відкладені запити",
   "Open subagent": "Відкрити субагента",
   "Open subagent {label}": "Відкрити субагента {label}",
   "Open subagent thread": "Відкрити чат субагента",
@@ -14408,6 +14425,7 @@ const catalog: MessageCatalog = {
   "Run provider skill": "Запустити навичку провайдера",
   "Run scheduled when the window closes; no run started yet.":
     "Запуск заплановано на момент закриття вікна; запуск ще не розпочато.",
+  "Run script: {name}": "Запустити скрипт: {name}",
   "Run Script: {script}": "Запустити скрипт: {script}",
   "Run setup again": "Запустити налаштування знову",
   "Run setup script": "Запустити скрипт налаштування",
@@ -15946,6 +15964,7 @@ const catalog: MessageCatalog = {
     "Починати нові чати в проєкті, який ви використовували останнім на цьому пристрої.",
   "Start new worktrees from remote by default":
     "За замовчуванням створювати нові worktree з віддаленої гілки",
+  "Start or finish dictation": "Почати або завершити диктування",
   "Start or reconnect an environment before adding a project.":
     "Запустіть середовище або підключіться до нього знову, перш ніж додавати проєкт.",
   "Start recording the preview browser": "Почати запис браузера попереднього перегляду",
@@ -16059,6 +16078,7 @@ const catalog: MessageCatalog = {
   "Stash again once its chip resolves.": "Збережіть ще раз, коли мітка буде оброблена.",
   "Stash entry may come back": "Збережений запис може повернутися",
   "Stash is full": "Сховище відкладених запитів заповнене",
+  "Stash prompt": "Відкласти запит",
   "Stashed files belong to another environment": "Збережені файли належать іншому середовищу",
   "Stashed images did not attach": "Збережені зображення не додано",
   "Stashed images were not saved": "Збережені зображення не збережено",
@@ -18585,6 +18605,7 @@ const catalog: MessageCatalog = {
   "Thread preferences": "Налаштування чату",
   "Thread search is unavailable on this server.": "Пошук чатів недоступний на цьому сервері.",
   "Thread search results": "Результати пошуку чатів",
+  "Thread servers": "Сервери чату",
   "Thread settings": "Налаштування чату",
   "Thread stalled": "Чат завис",
   "Thread title": "Назва чату",
@@ -19501,6 +19522,7 @@ const catalog: MessageCatalog = {
   "Type {command} instead.": "Натомість введіть {command}.",
   "Type {id} to lift this charge stop.": "Введіть {id}, щоб зняти блокування після списання.",
   "Type a port number to forward it": "Введіть номер порту для переспрямування",
+  "Type a prompt to stash it": "Введіть запит, щоб відкласти його",
   "Type a URL above, or run a dev script. Local servers this thread starts will show up here automatically.":
     "Введіть URL вище або запустіть dev-скрипт. Локальні сервери, які запускає цей чат, з’являться тут автоматично.",
   "type and press return": "введіть і натисніть return",
@@ -20257,6 +20279,7 @@ const catalog: MessageCatalog = {
   "Use only letters, numbers, hyphens, and underscores.":
     "Використовуйте лише літери, цифри, дефіси та підкреслення.",
   "Use only WSL": "Використовувати лише WSL",
+  "Use previous worktree": "Використати попередній worktree",
   "Use regular expression": "Використати регулярний вираз",
   "Use regular sign-in instead": "Натомість використовувати звичайний вхід",
   "Use remote version of {ref}": "Використати віддалену версію {ref}",
@@ -20899,6 +20922,8 @@ const catalog: MessageCatalog = {
   "Workspace and Git controls:": "Керування робочим простором і Git:",
   "Workspace folder: {folder}. Check the link's path or locate the file in Files.":
     "Папка робочого простору: {folder}. Перевірте шлях у посиланні або знайдіть файл у розділі «Файли».",
+  "Workspace mode is fixed after the first message":
+    "Режим робочого простору закріплюється після першого повідомлення",
   "Workspace panel": "Панель робочого простору",
   "Workspace panel: {title}": "Панель робочого простору: {title}",
   "Workspace path": "Шлях до робочого простору",

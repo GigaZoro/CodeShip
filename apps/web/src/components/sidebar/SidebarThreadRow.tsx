@@ -615,6 +615,13 @@ function SidebarThreadTooltip({
         );
       case "failed":
         return renderErrorRow(kind);
+      case "doneUnread":
+        return (
+          <div key={kind} data-hover-marker={kind} className="flex min-w-0 items-center gap-2">
+            <CircleCheckIcon aria-hidden className="size-3 shrink-0 text-success-foreground" />
+            <div className="min-w-0 truncate text-foreground/75">{t("Finished")}</div>
+          </div>
+        );
       case "runningChildren":
         return (
           <SidebarThreadRunningChildren
@@ -718,6 +725,10 @@ function SidebarThreadTooltip({
         ) : null;
       case "provider":
         return renderProviderRow(kind);
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
     }
   };
 

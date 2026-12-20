@@ -360,6 +360,12 @@ export interface ChatComposerHandle {
   /** Moves a non-empty draft to the stash. The draft clears at once when the stash accepts it. */
   stashDraft: () => void;
   openStash: () => void;
+  /** Stashes a non-empty draft, or opens the stash menu when stashed prompts exist. */
+  triggerStash: () => void;
+  canStash: () => boolean;
+  hasDraftToStash: () => boolean;
+  toggleDictation: () => void;
+  canDictate: () => boolean;
   readSnapshot: () => {
     value: string;
     cursor: number;
@@ -3520,6 +3526,38 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
       },
       openStash: () => setIsStashMenuOpen(true),
+      triggerStash: () => {
+        const hasDraft =
+          promptRef.current.trim().length > 0 ||
+          composerImagesRef.current.length > 0 ||
+          composerFilesRef.current.length > 0;
+        if (hasDraft) {
+          void stashCurrentPromptStable();
+        } else if (stashQueue.length > 0) {
+          setIsStashMenuOpen(true);
+        }
+      },
+      canStash: () =>
+        promptRef.current.trim().length > 0 ||
+        composerImagesRef.current.length > 0 ||
+        composerFilesRef.current.length > 0 ||
+        stashQueue.length > 0,
+      hasDraftToStash: () =>
+        promptRef.current.trim().length > 0 ||
+        composerImagesRef.current.length > 0 ||
+        composerFilesRef.current.length > 0,
+      toggleDictation: () => {
+        if (speechInput.state.phase === "recording") {
+          void speechInput.stop();
+          return;
+        }
+        const canStart = speechInput.state.phase === "idle" || speechInput.state.phase === "error";
+        if (canStart && speechInput.available && !dictationDisabled) {
+          void speechInput.start();
+        }
+      },
+      canDictate: () =>
+        speechInput.state.phase === "recording" || (speechInput.available && !dictationDisabled),
       readSnapshot: () => {
         return readComposerSnapshotStable();
       },
@@ -3683,6 +3721,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       compactThreadContextStable,
       stashCurrentPromptStable,
       setIsStashMenuOpen,
+      stashQueue.length,
+      speechInput.available,
+      speechInput.state.phase,
+      speechInput.start,
+      speechInput.stop,
+      dictationDisabled,
     ],
   );
 

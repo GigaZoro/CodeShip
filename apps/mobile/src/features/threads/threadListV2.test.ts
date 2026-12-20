@@ -1,4 +1,4 @@
-import { resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
+import { pickRowMarker, resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import { createInboxReturnTracker } from "@t3tools/client-runtime/state/thread-inbox";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -37,6 +37,7 @@ import { threadJumpTarget } from "../keyboard/threadKeyboardShortcuts";
 import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,
+  formatThreadListV2LongPressTitle,
   getThreadListV2OrderedSection,
   layoutThreadListV2RowMenuActions,
   resolveThreadListV2SnoozeMenuSelection,
@@ -2566,5 +2567,76 @@ describe("queued messages keep a settled thread active", () => {
       ["settled", "slim"],
     ]);
     expect(layout.settledCount).toBe(1);
+  });
+});
+
+describe("formatThreadListV2LongPressTitle", () => {
+  it("exposes every overflow row marker in ROW_MARKER_PRIORITY order after any settled reason", () => {
+    const picked = pickRowMarker(
+      {
+        needsYou: true,
+        pr: true,
+        machineOffline: true,
+        runningChildren: true,
+        queued: true,
+        scheduled: true,
+        pinned: true,
+        machine: true,
+        project: true,
+        tags: true,
+        color: true,
+        provider: true,
+      },
+      { machine: false, project: false },
+    );
+    expect(picked.primary).toBe("needsYou");
+
+    const title = formatThreadListV2LongPressTitle({
+      settledReason: "Settled after PR merged",
+      overflow: picked.overflow,
+      labels: {
+        pr: "PR #42 · Open",
+        machineOffline: "Offline",
+        runningChildren: "2 child chats running",
+        queued: "Messages queued to send",
+        scheduled: "Scheduled",
+        pinned: "Pinned",
+        machine: "Remote box",
+        project: "CodeShip",
+        tags: "ops, urgent",
+        color: "Red",
+        provider: "Codex",
+      },
+      extra: ["Notifications muted"],
+    });
+
+    expect(title).toBe(
+      [
+        "Settled after PR merged",
+        "PR #42 · Open",
+        "Offline",
+        "2 child chats running",
+        "Messages queued to send",
+        "Scheduled",
+        "Pinned",
+        "Remote box",
+        "CodeShip",
+        "ops, urgent",
+        "Red",
+        "Codex",
+        "Notifications muted",
+      ].join(" · "),
+    );
+  });
+
+  it("returns undefined when neither a settled reason nor overflow markers exist", () => {
+    expect(
+      formatThreadListV2LongPressTitle({
+        settledReason: null,
+        overflow: [],
+        labels: {},
+        extra: [null, "   "],
+      }),
+    ).toBeUndefined();
   });
 });

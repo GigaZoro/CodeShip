@@ -34,6 +34,7 @@ import { useComposerDraftStore } from "../../composerDraftStore";
 import { snoozeWakeLabel } from "../Sidebar.snooze";
 import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadOutboxStore } from "../../threadOutboxStore";
+import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { TooltipProvider } from "../ui/tooltip";
 import { SortableThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
 import { publishStatusMoment } from "./statusMomentStore";
@@ -358,6 +359,98 @@ describe("SidebarThreadRow marker priority", () => {
         "provider",
       ]);
     });
+  });
+
+  it("opens ThreadHoverCard with all overflow markers on keyboard focus and dismisses on Escape", async () => {
+    using env = setup();
+    const threadId = ThreadId.make("thread-focus-markers");
+    const thread = makeShell(remoteEnvId, {
+      id: threadId,
+      title: "Keyboard focus row",
+      pinnedAt: DateTime.makeUnsafe("2026-11-27T01:00:00.000Z"),
+      tags: ["ops", "urgent"],
+      color: "red",
+      notificationLevel: "muted",
+      pullRequests: [makePrLink(42, "Keyboard focus row")],
+      pendingRuntimeRequest: {
+        requestId: RuntimeRequestId.make("req-focus"),
+        kind: "command",
+        title: "Run deploy",
+        detail: null,
+        createdAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
+      } as never,
+      status: "running",
+      latestRunId: RunId.make("run-focus-markers"),
+      activeRunId: RunId.make("run-focus-markers"),
+    });
+    mockConnectionByEnvironmentId.set(remoteEnvId, {
+      environmentId: remoteEnvId,
+      environmentLabel: "Remote box",
+      connectionState: "offline",
+      lastSeenAt: Date.parse("2026-11-27T00:00:00.000Z"),
+    });
+    useComposerDraftStore
+      .getState()
+      .setPrompt(scopeThreadRef(remoteEnvId, threadId), "Unsent follow-up");
+    useThreadOutboxStore.setState({
+      messages: [
+        {
+          id: "queued-focus",
+          environmentId: remoteEnvId,
+          threadId,
+          prompt: "Next step",
+          attachments: [],
+          createdAt: "2026-11-27T00:00:00.000Z",
+        },
+      ] as never,
+    });
+    env.registry.set(
+      scheduledTasksAtom,
+      AsyncResult.success<ScheduledTaskListResult>({ tasks: [makeScheduledTask(threadId)] }),
+    );
+
+    await using screen = await render(
+      <RegistryContext.Provider value={env.registry}>
+        <SharedTooltipProvider>
+          <ul>
+            <SortableThreadRow {...makeRowProps({ thread, isPinned: true })} />
+          </ul>
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    const row = screen.getByTestId("sidebar-row-card");
+    await userEvent.keyboard("{Tab}");
+    await expect.element(row).toHaveFocus();
+
+    await vi.waitFor(() => {
+      const hoverCard = document.querySelector('[data-slot="tooltip-popup"]');
+      expect(hoverCard).not.toBeNull();
+      expect(row.element().getAttribute("aria-describedby")).toContain(hoverCard!.id);
+      const hoverMarkers = Array.from(hoverCard!.querySelectorAll("[data-hover-marker]")).map(
+        (node) => node.getAttribute("data-hover-marker"),
+      );
+      expect(hoverMarkers).toEqual([
+        "pr",
+        "machineOffline",
+        "draft",
+        "queued",
+        "scheduled",
+        "pinned",
+        "machine",
+        "project",
+        "tags",
+        "color",
+        "notifications",
+        "provider",
+      ]);
+    });
+
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+    });
+    await expect.element(row).toHaveFocus();
   });
 
   it("enforces PR over offline machine, and offline machine over draft", async () => {

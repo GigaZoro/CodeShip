@@ -15,14 +15,14 @@ import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import type { ComposerThreadTarget, DraftId } from "../../composerDraftStore";
 import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
 import { type EnvMode, type EnvironmentOption } from "../BranchToolbar.logic";
-import { BranchToolbar } from "../BranchToolbar";
+import { BranchToolbar, type BranchToolbarHandle } from "../BranchToolbar";
 import GitActionsControl from "../GitActionsControl";
 import ProjectScriptsControl from "../ProjectScriptsControl";
 import type {
   ProjectScriptSaveInput,
   ProjectScriptSaveResult,
 } from "@t3tools/client-runtime/state/projectScriptSaves";
-import { useState, type ComponentProps } from "react";
+import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { ThreadAgentActionsPanel } from "./ThreadAgentActionsPanel";
 import { ThreadAgentStatusPanel } from "./ThreadAgentStatusPanel";
 import { ThreadMachineLoadPanel } from "./ThreadMachineLoadPanel";
@@ -55,6 +55,7 @@ import { usePreviewAvailable } from "../../browser/previewRuntime";
 import { useEnvironmentScope } from "../../state/session";
 import { ThreadAssistantsControl } from "./ThreadAssistantsControl";
 import { useProject, useServerConfigs } from "../../state/entities";
+import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
@@ -126,6 +127,12 @@ interface ThreadDetailsPanelProps extends Pick<
     /** Why the agent cannot take a message now, or null when it can. */
     readonly unavailableReason: string | null;
   } | null;
+  /** Opens a folded workspace or branch control when invoked from a shortcut or the command palette. */
+  pendingControlRequest?: {
+    readonly threadKey: string;
+    readonly control: "host" | "workspace" | "branch" | "previousWorktree";
+    readonly nonce: number;
+  } | null;
 }
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
@@ -138,19 +145,92 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   // The card opens information-first: the controls fold again for every thread.
   const threadKey = `${props.environmentId}:${props.threadId}`;
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [appliedControlNonce, setAppliedControlNonce] = useState(0);
+  const handledControlNonceRef = useRef(0);
+  const workspaceBranchToolbarRef = useRef<BranchToolbarHandle>(null);
+  const panelBranchToolbarRef = useRef<BranchToolbarHandle>(null);
   // The panel outlives a thread switch, so leaving a thread forgets that it was expanded.
   if (expandedKey !== null && expandedKey !== threadKey) setExpandedKey(null);
+  const pendingControlRequest = props.pendingControlRequest ?? null;
+  if (
+    pendingControlRequest !== null &&
+    pendingControlRequest.threadKey === threadKey &&
+    pendingControlRequest.nonce !== appliedControlNonce
+  ) {
+    setAppliedControlNonce(pendingControlRequest.nonce);
+    if (expandedKey !== threadKey) setExpandedKey(threadKey);
+  }
+  const activeThreadRef = { environmentId: props.environmentId, threadId: props.threadId };
+  const popoverOpen = useRightPanelStore((state) =>
+    selectThreadPanelOpen(state, activeThreadRef, "popover", isDraft),
+  );
   const controlsExpanded = expandedKey === threadKey;
   // A draft picks its machine and branch here before it is sent, so it keeps those controls open.
   const foldsControls =
     !isDraft &&
     THREAD_DETAILS_ITEMS.some((item) => isFoldedThreadDetailsItem(item) && visible[item.id]);
   const showControls = isDraft || controlsExpanded;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the requested workspace or branch control inside the details card after expanding it
+  useEffect(() => {
+    if (
+      pendingControlRequest === null ||
+      pendingControlRequest.threadKey !== threadKey ||
+      handledControlNonceRef.current === pendingControlRequest.nonce ||
+      !showControls
+    ) {
+      return;
+    }
+    const cardMounted =
+      popoverOpen || document.querySelector("[data-thread-details-card]") !== null;
+    if (!cardMounted) {
+      useRightPanelStore
+        .getState()
+        .setThreadPanelPopoverOpen(
+          { environmentId: props.environmentId, threadId: props.threadId },
+          true,
+        );
+      return;
+    }
+    handledControlNonceRef.current = pendingControlRequest.nonce;
+    let innerFrame = 0;
+    const outerFrame = window.requestAnimationFrame(() => {
+      innerFrame = window.requestAnimationFrame(() => {
+        if (pendingControlRequest.control === "branch") {
+          panelBranchToolbarRef.current?.openBranchPicker();
+          return;
+        }
+        if (pendingControlRequest.control === "previousWorktree") {
+          (
+            workspaceBranchToolbarRef.current ?? panelBranchToolbarRef.current
+          )?.usePreviousWorktree();
+          return;
+        }
+        const command =
+          pendingControlRequest.control === "host" ? "composer.host" : "composer.workspace";
+        const trigger = document.querySelector<HTMLButtonElement>(
+          `[data-thread-details-card] button[data-composer-shortcut~="${command}"]:not(:disabled)`,
+        );
+        if (!trigger) return;
+        trigger.focus({ preventScroll: true });
+        trigger.click();
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(outerFrame);
+      if (innerFrame !== 0) window.cancelAnimationFrame(innerFrame);
+    };
+  }, [
+    pendingControlRequest,
+    threadKey,
+    props.environmentId,
+    props.threadId,
+    popoverOpen,
+    showControls,
+  ]);
   const t3File = useT3ProjectFileState(
     props.environmentId,
     props.activeProjectScripts && visible.scripts ? props.gitCwd : null,
   );
-  const activeThreadRef = { environmentId: props.environmentId, threadId: props.threadId };
   const assistants = useBrowserAssistants();
   const previewAvailable = usePreviewAvailable(props.environmentId);
   const canOperatePreview = useEnvironmentScope(props.environmentId, AuthPreviewOperateScope);
@@ -277,6 +357,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               <div className="flex flex-col">
                 {show.environment ? (
                   <BranchToolbar
+                    ref={workspaceBranchToolbarRef}
                     layout="panel"
                     panelSection="workspace"
                     availableEnvironments={props.availableEnvironments}
@@ -331,7 +412,12 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             >
               <div className="flex flex-col">
                 {show.branch ? (
-                  <BranchToolbar layout="panel" panelSection="branch" {...branchToolbarProps} />
+                  <BranchToolbar
+                    ref={panelBranchToolbarRef}
+                    layout="panel"
+                    panelSection="branch"
+                    {...branchToolbarProps}
+                  />
                 ) : null}
                 {show.pullRequests ? (
                   <ThreadDetailsThreadPrRows

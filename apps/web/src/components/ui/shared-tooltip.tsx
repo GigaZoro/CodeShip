@@ -200,12 +200,19 @@ export function SharedTooltipProvider({ children }: { children: ReactNode }) {
   });
 
   const activeAnchor = state?.open ? state.anchor : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- links the active trigger DOM element to the shared tooltip popup via aria-describedby
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- links the active trigger DOM element via aria-describedby and dismisses on Escape (WCAG 1.4.13)
   useEffect(() => {
     if (!activeAnchor) return;
     setAriaDescribedBy(activeAnchor, popupId, true);
-    return () => setAriaDescribedBy(activeAnchor, popupId, false);
-  }, [activeAnchor, popupId]);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") api.dismiss(activeAnchor);
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      setAriaDescribedBy(activeAnchor, popupId, false);
+    };
+  }, [activeAnchor, api, popupId]);
 
   return (
     <SharedTooltipContext value={api}>
@@ -284,14 +291,16 @@ export function useSharedTooltip(
     onPointerLeave: (event) => api.leave(event.currentTarget, event.relatedTarget),
     // Keyboard focus shows it at once, as Base UI does.
     onFocus: (event) => {
-      // A wrapper's handler sees focus bubble from the control inside it, so check the focused element.
+      // A non-focusable wrapper (e.g. <span> around <button>) opens on bubbled child focus;
+      // a focusable trigger (e.g. a thread row with nested buttons) only opens for its own focus.
+      if (event.target !== event.currentTarget && event.currentTarget.tabIndex >= 0) return;
       const focused = event.target instanceof Element ? event.target : event.currentTarget;
       if (enabled && focused.matches(":focus-visible")) {
         anchorRef.current = event.currentTarget;
         api.show(event.currentTarget, content, true);
       }
     },
-    onBlur: (event) => api.hide(event.currentTarget),
+    onBlur: (event) => api.dismiss(event.currentTarget),
     onPointerDown: (event) => api.dismiss(event.currentTarget),
   };
 }

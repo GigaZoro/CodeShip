@@ -139,6 +139,8 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import { ChangeBreakdownGrid } from "./pullRequest/ChangeBreakdownGrid";
 import { useOpenLink } from "~/browser/useOpenLink";
+import { publishGitActionsPaletteTarget } from "./chat/chatPaletteTarget";
+import { useStableCallback } from "~/hooks/useStableCallback";
 
 /** The folder a Git actions control acts on: a thread's own folder or a tracked repository. */
 export interface GitActionsTarget {
@@ -160,6 +162,8 @@ interface GitActionsViewProps {
   showChanges?: boolean;
   onOpenChanges?: () => void;
   workspaceMutationId?: string | null;
+  /** When set, publishes live Git actions for this thread key to the command palette. */
+  publishPaletteThreadKey?: string;
 }
 
 interface GitActionsControlProps extends GitActionsViewProps {
@@ -973,6 +977,7 @@ function CheckoutGitActionsControl({
   showChanges = true,
   onOpenChanges,
   workspaceMutationId = null,
+  publishPaletteThreadKey,
 }: GitActionsControlProps) {
   const gitCwd = target?.cwd ?? null;
   const panelAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -1386,6 +1391,37 @@ function CheckoutGitActionsControl({
       );
     })();
   };
+  const runMenuItemStable = useStableCallback(runMenuItem);
+  const openPublishDialogStable = useStableCallback(() => setIsPublishDialogOpen(true));
+  const initializeGitStable = useStableCallback(initializeGit);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offers this thread's Git actions to the command palette while mounted
+  useEffect(() => {
+    if (!publishPaletteThreadKey || !gitCwd) return;
+    return publishGitActionsPaletteTarget({
+      threadKey: publishPaletteThreadKey,
+      isRepo,
+      canWriteSourceControl,
+      isBusy: isGitActionRunning,
+      menuItems: gitActionMenuItems,
+      canPublishRepository,
+      statusError: gitStatusError ?? null,
+      runMenuItem: runMenuItemStable,
+      openPublishDialog: openPublishDialogStable,
+      initializeGit: initializeGitStable,
+    });
+  }, [
+    publishPaletteThreadKey,
+    gitCwd,
+    isRepo,
+    canWriteSourceControl,
+    isGitActionRunning,
+    gitActionMenuItems,
+    canPublishRepository,
+    gitStatusError,
+    runMenuItemStable,
+    openPublishDialogStable,
+    initializeGitStable,
+  ]);
   const idPrefix = useId();
   const commitMessageId = `${idPrefix}-commit-message`;
   const gitItems = (
@@ -1863,7 +1899,7 @@ function CheckoutGitActionsControl({
       </Dialog>
 
       {/* Its discovery query should stop when the Git actions row that opens it is hidden. */}
-      {showActions ? (
+      {showActions || isPublishDialogOpen ? (
         <PublishRepositoryDialog
           open={isPublishDialogOpen}
           onOpenChange={setIsPublishDialogOpen}

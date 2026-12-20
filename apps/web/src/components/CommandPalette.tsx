@@ -216,6 +216,7 @@ import { resolvePastedPath } from "@t3tools/shared/path";
 import {
   dispatchCommandPalette,
   getCommandPaletteReturnFocus,
+  runPendingCommandPaletteAction,
   useCommandPaletteMount,
   useCommandPaletteStore,
 } from "../commandPaletteStore";
@@ -309,6 +310,11 @@ import {
   PORT_FORWARD_GROUP_PREFIX,
   useCommandPalettePortForwardItem,
 } from "./CommandPalettePortForwardItems";
+import {
+  GIT_ACTIONS_GROUP_PREFIX,
+  THREAD_SERVERS_GROUP_PREFIX,
+  useCommandPaletteThreadDetailsAndComposerItems,
+} from "./CommandPaletteThreadDetailsItems";
 import {
   CommandPaletteVirtualizedResults,
   scrollCommandPaletteRowIntoView,
@@ -484,6 +490,7 @@ function CommandPaletteDialog(props: {
       data-palette-mode={props.mode}
       data-testid="command-palette"
       finalFocus={() => {
+        if (runPendingCommandPaletteAction()) return false;
         if (restoreWorkspaceFocusFromPalette()) return false;
         const returnFocus = getCommandPaletteReturnFocus();
         if (returnFocus === false) return false;
@@ -689,7 +696,15 @@ function OpenCommandPaletteDialog(props: {
         delegatedUnderParent,
       ),
   );
-  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const primaryKeybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const activeThreadScriptKeybindings =
+    activeThreadServerConfig?.keybindings.filter((binding) =>
+      binding.command.startsWith("script."),
+    ) ?? [];
+  const keybindings =
+    activeThreadScriptKeybindings.length > 0 && activeThread?.environmentId !== primaryEnvironmentId
+      ? [...primaryKeybindings, ...activeThreadScriptKeybindings]
+      : primaryKeybindings;
   const nextNeedsYou = nextNeedsYouThread(
     useAtomValue(environmentThreadShells.needsYouThreadsAtom).threads,
     activeThread ? { environmentId: activeThread.environmentId, threadId: activeThread.id } : null,
@@ -932,6 +947,30 @@ function OpenCommandPaletteDialog(props: {
   const currentThreadActionItems = useCommandPaletteThreadActions({
     threadRef: activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
     projectCwd: currentProjectCwd,
+  });
+  const activeRouteThreadKey = previewPanelThreadRef
+    ? scopedThreadKey(previewPanelThreadRef)
+    : null;
+  const activeProjectGroupForDetails =
+    (contextualProjectRef
+      ? projectGroups.find((group) =>
+          group.memberProjectRefs.some(
+            (ref) =>
+              ref.environmentId === contextualProjectRef.environmentId &&
+              ref.projectId === contextualProjectRef.projectId,
+          ),
+        )
+      : null) ?? null;
+  const {
+    items: threadDetailsAndComposerItems,
+    gitActionsItem,
+    threadServersItem,
+  } = useCommandPaletteThreadDetailsAndComposerItems({
+    routeThreadKey: activeRouteThreadKey,
+    activeThread: activeThread ?? null,
+    activeProjectKey: activeProjectGroupForDetails?.projectKey ?? null,
+    composerHandleRef,
+    navigate,
   });
   const currentProjectCwdForBrowse =
     browseEnvironmentId && currentProjectEnvironmentId === browseEnvironmentId
@@ -1752,6 +1791,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (portForwardItem) actionItems.push(portForwardItem);
+  actionItems.push(...threadDetailsAndComposerItems);
 
   const promptLinkTarget = paletteRouteTarget
     ? paletteRouteTarget.kind === "server"
@@ -2333,17 +2373,25 @@ function OpenCommandPaletteDialog(props: {
             ]
           : currentView?.groups[0]?.value.startsWith(PORT_FORWARD_GROUP_PREFIX) && portForwardItem
             ? portForwardItem.groups
-            : machineThreadGroup !== null &&
-                currentView?.groups[0]?.value === machineThreadGroup.value
-              ? [machineThreadGroup]
-              : currentView?.groups[0]?.value === "themes"
-                ? changeThemeItem.groups
-                : currentView?.groups[0]?.value === "appearance"
-                  ? changeAppearanceItem.groups
-                  : (currentView?.groups ??
-                    (opensOnRecentThreads && deferredQuery === "" && recentThreadItems.length > 0
-                      ? rootGroups.filter((group) => group.value === RECENT_THREADS_GROUP)
-                      : rootGroups));
+            : currentView?.groups[0]?.value.startsWith(GIT_ACTIONS_GROUP_PREFIX) &&
+                gitActionsItem?.kind === "submenu"
+              ? gitActionsItem.groups
+              : currentView?.groups[0]?.value.startsWith(THREAD_SERVERS_GROUP_PREFIX) &&
+                  threadServersItem?.kind === "submenu"
+                ? threadServersItem.groups
+                : machineThreadGroup !== null &&
+                    currentView?.groups[0]?.value === machineThreadGroup.value
+                  ? [machineThreadGroup]
+                  : currentView?.groups[0]?.value === "themes"
+                    ? changeThemeItem.groups
+                    : currentView?.groups[0]?.value === "appearance"
+                      ? changeAppearanceItem.groups
+                      : (currentView?.groups ??
+                        (opensOnRecentThreads &&
+                        deferredQuery === "" &&
+                        recentThreadItems.length > 0
+                          ? rootGroups.filter((group) => group.value === RECENT_THREADS_GROUP)
+                          : rootGroups));
 
   const isLinkedThreadSearch =
     linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;

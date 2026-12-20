@@ -232,6 +232,8 @@ import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
 import { GuestPendingMessages } from "./chat/GuestShareControls";
 import { useDeviceState } from "~/state/device";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
+import GitActionsControl from "./GitActionsControl";
+import { publishChatPaletteTarget } from "./chat/chatPaletteTarget";
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
 import { isEditableFocused } from "../lib/editableFocus";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
@@ -1253,6 +1255,11 @@ export default function ChatView(props: ChatViewProps) {
     !embedded && canMaximizeRightPanel && rightPanelState.maximized === true;
   const inlineRightPanelOwnsTitleBar = rightPanelOpen && !shouldUsePlanSidebarSheet;
   const [threadPanelPopoverHandle] = useState(PopoverCreateHandle);
+  const [pendingDetailsControlRequest, setPendingDetailsControlRequest] = useState<{
+    readonly threadKey: string;
+    readonly control: "host" | "workspace" | "branch" | "previousWorktree";
+    readonly nonce: number;
+  } | null>(null);
   const [chatCanvasStore] = useState(createChatCanvasStore);
 
   const latestRunSettled = isLatestRunSettled(activeLatestRun, activeRuntime);
@@ -3512,6 +3519,86 @@ export default function ChatView(props: ChatViewProps) {
   const threadHasChanges = gitStatus?.isRepo
     ? gitStatus.hasWorkingTreeChanges || gitStatus.hasCommitsAhead
     : null;
+  const requestDetailsControlStable = useStableCallback(
+    (control: "host" | "workspace" | "branch" | "previousWorktree") => {
+      setPendingDetailsControlRequest((current) => ({
+        threadKey: routeThreadKey,
+        control,
+        nonce: (current?.nonce ?? 0) + 1,
+      }));
+    },
+  );
+  const openHostControlStable = useStableCallback(() => {
+    if (showComposerContextStrip) {
+      composerRef.current?.openControl("composer.host");
+      return;
+    }
+    requestDetailsControlStable("host");
+  });
+  const openWorkspaceControlStable = useStableCallback(() => {
+    if (showComposerContextStrip) {
+      composerRef.current?.openControl("composer.workspace");
+      return;
+    }
+    requestDetailsControlStable("workspace");
+  });
+  const openBranchPickerStable = useStableCallback(() => {
+    if (showComposerContextStrip && branchToolbarRef.current) {
+      branchToolbarRef.current.openBranchPicker();
+      return;
+    }
+    requestDetailsControlStable("branch");
+  });
+  const usePreviousWorktreeStable = useStableCallback(() => {
+    if (showComposerContextStrip && branchToolbarRef.current) {
+      branchToolbarRef.current.usePreviousWorktree();
+      return;
+    }
+    requestDetailsControlStable("previousWorktree");
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offers this thread's workspace and composer controls to the command palette while mounted
+  useEffect(() => {
+    if (embedded || !activeThread) return;
+    return publishChatPaletteTarget({
+      threadKey: routeThreadKey,
+      environmentId: activeThread.environmentId,
+      threadId: activeThread.id,
+      projectId: activeThread.projectId,
+      openInCwd: gitCwd,
+      showOpenInPicker,
+      availableEditors,
+      scripts: activeProject ? activeProjectScripts : [],
+      canOperateTerminal,
+      runProjectScript: runProjectScriptStable,
+      isGitRepo,
+      offersWorkspaceModes: workspaceModesOffered,
+      envLocked,
+      canChangeEnvironment,
+      openHostControl: openHostControlStable,
+      openWorkspaceControl: openWorkspaceControlStable,
+      openBranchPicker: openBranchPickerStable,
+      usePreviousWorktree: usePreviousWorktreeStable,
+    });
+  }, [
+    embedded,
+    activeThread,
+    routeThreadKey,
+    gitCwd,
+    showOpenInPicker,
+    availableEditors,
+    activeProject,
+    activeProjectScripts,
+    canOperateTerminal,
+    runProjectScriptStable,
+    isGitRepo,
+    workspaceModesOffered,
+    envLocked,
+    canChangeEnvironment,
+    openHostControlStable,
+    openWorkspaceControlStable,
+    openBranchPickerStable,
+    usePreviousWorktreeStable,
+  ]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offers this thread's agent actions to the command palette while the main chat view shows it
   useEffect(() => {
     // The palette acts on the routed thread; an embedded chat would replace its target.
@@ -4574,7 +4661,25 @@ export default function ChatView(props: ChatViewProps) {
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
                   }}
+                  pendingControlRequest={pendingDetailsControlRequest}
                 />
+
+                {gitCwd !== null &&
+                activeProject !== null &&
+                serverConfig !== null &&
+                serverConfig !== undefined &&
+                !isScratchProject(activeProject, serverConfig.scratchWorkspaceRoot) ? (
+                  <GitActionsControl
+                    showActions={false}
+                    showChanges={false}
+                    publishPaletteThreadKey={routeThreadKey}
+                    gitCwd={gitCwd}
+                    name={activeProject.title}
+                    workspaceMutationId={workspaceRevision.revision}
+                    activeThreadRef={activeThreadRef}
+                    {...(draftId ? { draftId } : {})}
+                  />
+                ) : null}
 
                 <PullRequestThreadDialogHost
                   threadKey={activeThreadKey}
