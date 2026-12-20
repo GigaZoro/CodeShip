@@ -65,7 +65,7 @@ const IN_PROGRESS_ITEM_STATUSES: ReadonlySet<string> = new Set(["pending", "runn
 type AgentStatusShell = ThreadStatusInput &
   Pick<
     EnvironmentThreadShell,
-    "latestRun" | "pendingBackgroundTasks" | "updatedAt" | "stalledAfterMs"
+    "latestRun" | "pendingBackgroundTasks" | "undeliveredResults" | "updatedAt" | "stalledAfterMs"
   >;
 
 /** What the agent is doing, from the same work entries the timeline labels. */
@@ -102,7 +102,9 @@ export function ThreadAgentStatusPanel(props: {
 
   let activity: { readonly text: string; readonly command: boolean } | null = null;
   const waitedOn =
-    status.kind === "waitingOnWork" ? waitingOnWorkLabel(shell.pendingBackgroundTasks) : null;
+    status.kind === "waitingOnWork"
+      ? waitingOnWorkLabel(shell.pendingBackgroundTasks, shell.undeliveredResults)
+      : null;
   if (waitedOn !== null) {
     activity = { text: waitedOn, command: false };
   } else if ((status.kind === "working" || status.kind === "waitingOnWork") && structure !== null) {

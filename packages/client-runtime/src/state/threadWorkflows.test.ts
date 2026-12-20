@@ -3,8 +3,12 @@ import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 
 import {
   canForkProjectedAssistantItem,
+  canPromoteQueuedRun,
+  canSendQueuedRunNow,
+  deriveQueuedRunWaitReason,
   deriveThreadQueueWorkflowState,
   getUserQueuedThreadRuns,
+  queuedRunWaitReasonLabel,
   resolveLatestMergeBackRun,
   threadCanSteer,
   threadSupportsProviderHandoff,
@@ -585,4 +589,440 @@ describe("thread workflows", () => {
       expect(resolveLatestMergeBackRun(projection)).toBeNull();
     },
   );
+
+  it.each([
+    [{ queueHeldByUpdateDrain: true }, "update_drain", "Waiting for update"],
+    [{ queueWaitingForQuota: true }, "quota", "Waiting for usage limit"],
+    [{ queueHeldByRepoCap: true }, "repo_cap", "Waiting for repository slot"],
+    [{ queueHeldByFailure: "run:prev" as never }, "failure", "Paused after error"],
+    [{ queueHeldByRestart: true }, "restart", "Paused after restart"],
+    [{ queueHeld: true }, "held", "Paused"],
+  ] as const)(
+    "classifies and labels queued run wait reason %o as %s",
+    (flags, expectedReason, expectedLabel) => {
+      expect(deriveQueuedRunWaitReason(flags)).toBe(expectedReason);
+      expect(queuedRunWaitReasonLabel(expectedReason)).toBe(expectedLabel);
+      const state = deriveThreadQueueWorkflowState({
+        thread: { id: "thread", activeProviderThreadId: null },
+        runs: [{ id: "queued", status: "queued", userMessageId: "message", ordinal: 1, ...flags }],
+        messages: [{ id: "message", text: "status?" }],
+        providerThreads: [],
+        providerTurns: [],
+        providerSessions: [],
+      } as never);
+      expect(state.queuedRuns[0]?.waitReason).toBe(expectedReason);
+    },
+  );
+
+  it("omits waitReason when a queued run has no hold flag", () => {
+    expect(deriveQueuedRunWaitReason({})).toBeNull();
+  });
+
+  it("propagates update_drain and disables canSendNow for subsequent queued messages on an idle thread", () => {
+    const state = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "queued-1",
+          status: "queued",
+          userMessageId: "message-1",
+          ordinal: 1,
+          queueHeldByUpdateDrain: true,
+        },
+        { id: "queued-2", status: "queued", userMessageId: "message-2", ordinal: 2 },
+      ],
+      messages: [
+        { id: "message-1", text: "first", createdBy: "user", creationSource: "web" },
+        { id: "message-2", text: "second", createdBy: "user", creationSource: "web" },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+
+    expect(state.canSendNow).toBe(false);
+    expect(state.queuedRuns.map((entry) => entry.waitReason)).toEqual([
+      "update_drain",
+      "update_drain",
+    ]);
+  });
+
+  it("keeps person messages eligible during an automatic drain that holds an agent message, while a held person message blocks both", () => {
+    const automaticDrain = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "queued-agent",
+          status: "queued",
+          userMessageId: "message-agent",
+          ordinal: 1,
+          queueHeldByUpdateDrain: true,
+        },
+        {
+          id: "queued-mobile-person",
+          status: "queued",
+          userMessageId: "message-person",
+          ordinal: 2,
+        },
+      ],
+      messages: [
+        { id: "message-agent", text: "agent note", createdBy: "agent", creationSource: "mcp" },
+        { id: "message-person", text: "user note", createdBy: "user", creationSource: "mobile" },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+
+    expect(automaticDrain.canSendNow).toBe(true);
+    expect(automaticDrain.queuedRuns.map((entry) => entry.waitReason)).toEqual([
+      "update_drain",
+      undefined,
+    ]);
+
+    const fullDrain = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "queued-person",
+          status: "queued",
+          userMessageId: "message-person",
+          ordinal: 1,
+          queueHeldByUpdateDrain: true,
+        },
+        {
+          id: "queued-agent",
+          status: "queued",
+          userMessageId: "message-agent",
+          ordinal: 2,
+        },
+      ],
+      messages: [
+        { id: "message-person", text: "user note", createdBy: "user", creationSource: "web" },
+        { id: "message-agent", text: "agent note", createdBy: "agent", creationSource: "mcp" },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+
+    expect(fullDrain.canSendNow).toBe(false);
+    expect(fullDrain.queuedRuns.map((entry) => entry.waitReason)).toEqual([
+      "update_drain",
+      "update_drain",
+    ]);
+  });
+
+  it("reports held and keeps canSendNow enabled after restart recovery clears obsolete update-drain flags", () => {
+    const recovered = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "queued-recovered",
+          status: "queued",
+          userMessageId: "message-recovered",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [
+        { id: "message-recovered", text: "status?", createdBy: "user", creationSource: "web" },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+
+    expect(recovered.canSendNow).toBe(true);
+    expect(recovered.queuedRuns.map((entry) => entry.waitReason)).toEqual(["held"]);
+  });
+
+  it("enforces per-row steering ownership so an agent message cannot steer into a promoted person's active turn", () => {
+    const state = deriveThreadQueueWorkflowState({
+      thread: { id: "thread:mixed", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "run:person-active",
+          status: "starting",
+          userMessageId: "message:person-active",
+          ordinal: 2,
+          activeAttemptId: null,
+          demandId: "demand:person-active",
+        },
+        {
+          id: "run:agent-queued",
+          status: "queued",
+          userMessageId: "message:agent-queued",
+          ordinal: 1,
+          queueHeldByUpdateDrain: true,
+          demandId: "demand:agent-other",
+        },
+        {
+          id: "run:owner-queued",
+          status: "queued",
+          userMessageId: "message:owner-queued",
+          ordinal: 3,
+        },
+        {
+          id: "run:same-demand-agent",
+          status: "queued",
+          userMessageId: "message:same-demand-agent",
+          ordinal: 4,
+          demandId: "demand:person-active",
+        },
+        {
+          id: "run:guest-readonly",
+          status: "queued",
+          userMessageId: "message:guest-readonly",
+          ordinal: 5,
+          readOnlyGuestShare: true,
+        },
+      ],
+      messages: [
+        {
+          id: "message:person-active",
+          text: "mobile prompt",
+          createdBy: "user",
+          creationSource: "mobile",
+        },
+        {
+          id: "message:agent-queued",
+          text: "agent note",
+          createdBy: "agent",
+          creationSource: "mcp",
+        },
+        {
+          id: "message:owner-queued",
+          text: "owner follow-up",
+          createdBy: "user",
+          creationSource: "web",
+        },
+        {
+          id: "message:same-demand-agent",
+          text: "same-demand agent",
+          createdBy: "agent",
+          creationSource: "mcp",
+        },
+        {
+          id: "message:guest-readonly",
+          text: "guest follow-up",
+          createdBy: "user",
+          creationSource: "web",
+          context: { guest: { text: "guest follow-up" } },
+        },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+
+    expect(state.canSendNow).toBe(false);
+    expect(state.canPromoteToSteer).toBe(true);
+    const byId = new Map(state.queuedRuns.map((entry) => [String(entry.run.id), entry]));
+    const agent = byId.get("run:agent-queued")!;
+    const owner = byId.get("run:owner-queued")!;
+    const sameDemand = byId.get("run:same-demand-agent")!;
+    const guest = byId.get("run:guest-readonly")!;
+
+    expect(agent.canPromoteToSteer).toBe(false);
+    expect(canPromoteQueuedRun(state, agent)).toBe(false);
+    expect(canSendQueuedRunNow(state, agent)).toBe(false);
+
+    expect(owner.canPromoteToSteer).toBe(true);
+    expect(canPromoteQueuedRun(state, owner)).toBe(true);
+
+    expect(sameDemand.canPromoteToSteer).toBe(true);
+    expect(canPromoteQueuedRun(state, sameDemand)).toBe(true);
+
+    expect(guest.canPromoteToSteer).toBe(false);
+    expect(canPromoteQueuedRun(state, guest)).toBe(false);
+  });
+
+  it("rejects steering for explicit null demandId and structured-output requests unless skipping compaction", () => {
+    const baseProjection = {
+      thread: { id: "thread:strict-steer", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "run:active",
+          status: "starting",
+          userMessageId: "message:active",
+          ordinal: 1,
+          activeAttemptId: null,
+          demandId: "demand:active",
+        },
+        {
+          id: "run:null-demand",
+          status: "queued",
+          userMessageId: "message:null-demand",
+          ordinal: 2,
+          demandId: null,
+        },
+        {
+          id: "run:structured-output",
+          status: "queued",
+          userMessageId: "message:structured-output",
+          ordinal: 3,
+          outputSchema: { type: "object" },
+        },
+      ],
+      messages: [
+        {
+          id: "message:active",
+          role: "user",
+          text: "normal turn",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        {
+          id: "message:null-demand",
+          role: "user",
+          text: "null demand turn",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        {
+          id: "message:structured-output",
+          role: "user",
+          text: "json turn",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      ],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+
+    const normalState = deriveThreadQueueWorkflowState(baseProjection);
+    const byId = new Map(normalState.queuedRuns.map((entry) => [String(entry.run.id), entry]));
+    expect(byId.get("run:null-demand")?.canPromoteToSteer).toBe(false);
+    expect(canPromoteQueuedRun(normalState, byId.get("run:null-demand")!)).toBe(false);
+    expect(byId.get("run:structured-output")?.canPromoteToSteer).toBe(false);
+    expect(canPromoteQueuedRun(normalState, byId.get("run:structured-output")!)).toBe(false);
+
+    // Compaction skip stops the compacting run instead of joining it, so outputSchema is allowed
+    // there while explicit null demand still fails accounting ownership.
+    const compactState = deriveThreadQueueWorkflowState({
+      ...(baseProjection as object),
+      messages: [
+        {
+          id: "message:active",
+          role: "user",
+          text: "/compact",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        {
+          id: "message:null-demand",
+          role: "user",
+          text: "null demand turn",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        {
+          id: "message:structured-output",
+          role: "user",
+          text: "json turn",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      ],
+    } as never);
+    expect(compactState.promoteSkipsCompaction).toBe(true);
+    const compactById = new Map(
+      compactState.queuedRuns.map((entry) => [String(entry.run.id), entry]),
+    );
+    expect(compactById.get("run:null-demand")?.canPromoteToSteer).toBe(false);
+    expect(compactById.get("run:structured-output")?.canPromoteToSteer).toBe(true);
+  });
+
+  it("blocks ordinary queued steering while Stop is pending but still allows skipping compaction", () => {
+    const activeTurn = (
+      status: "starting" | "running",
+      activeText: string,
+      interruptRunId: string | null,
+    ) =>
+      deriveThreadQueueWorkflowState({
+        thread: { id: "thread:stop-steer", activeProviderThreadId: "provider-thread:1" },
+        runs: [
+          {
+            id: "run:active",
+            status,
+            userMessageId: "message:active",
+            ordinal: 1,
+            activeAttemptId: status === "running" ? "attempt:1" : null,
+          },
+          {
+            id: "run:queued",
+            status: "queued",
+            userMessageId: "message:queued",
+            ordinal: 2,
+          },
+        ],
+        messages: [
+          {
+            id: "message:active",
+            role: "user",
+            text: activeText,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          {
+            id: "message:queued",
+            role: "user",
+            text: "Follow up",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        ],
+        providerThreads: [
+          {
+            id: "provider-thread:1",
+            appThreadId: "thread:stop-steer",
+            providerSessionId: "session:1",
+          },
+        ],
+        providerTurns:
+          status === "running" ? [{ runAttemptId: "attempt:1", status: "running" }] : [],
+        providerSessions: [
+          {
+            id: "session:1",
+            status: "running",
+            capabilities: { turns: { supportsActiveSteering: true } },
+          },
+        ],
+        turnItems:
+          interruptRunId === null
+            ? []
+            : [{ id: "item:stop", runId: interruptRunId, type: "run_interrupt_request" }],
+      } as never);
+
+    for (const status of ["starting", "running"] as const) {
+      const normal = activeTurn(status, "normal turn", null);
+      expect(normal.canPromoteToSteer).toBe(true);
+      expect(canPromoteQueuedRun(normal, normal.queuedRuns[0]!)).toBe(true);
+
+      const stopping = activeTurn(status, "normal turn", "run:active");
+      expect(stopping.canPromoteToSteer).toBe(false);
+      expect(stopping.queuedRuns[0]?.canPromoteToSteer).toBeUndefined();
+      expect(canPromoteQueuedRun(stopping, stopping.queuedRuns[0]!)).toBe(false);
+
+      const earlierStop = activeTurn(status, "normal turn", "run:older");
+      expect(earlierStop.canPromoteToSteer).toBe(true);
+      expect(canPromoteQueuedRun(earlierStop, earlierStop.queuedRuns[0]!)).toBe(true);
+    }
+
+    const stoppingCompaction = activeTurn("running", "/compact", "run:active");
+    expect(stoppingCompaction.promoteSkipsCompaction).toBe(true);
+    expect(stoppingCompaction.canPromoteToSteer).toBe(true);
+    expect(canPromoteQueuedRun(stoppingCompaction, stoppingCompaction.queuedRuns[0]!)).toBe(true);
+  });
 });

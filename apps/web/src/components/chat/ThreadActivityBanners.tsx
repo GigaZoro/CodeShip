@@ -5,6 +5,7 @@ import type {
   OrchestrationV2ProviderGoal,
   OrchestrationV2ProviderSession,
   OrchestrationV2Subagent,
+  OrchestrationV2UndeliveredResultSummary,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -16,6 +17,7 @@ import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-ru
 import {
   presentPendingBackgroundWork,
   presentProviderGoal,
+  presentUndeliveredResults,
   type RunStopPresentation,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { childThreadInputsTitle } from "@t3tools/client-runtime/state/threads";
@@ -387,6 +389,64 @@ export function backgroundWorkNowItem(
         </InlineButton>
       </>
     ),
+  };
+}
+
+/**
+ * Finished delegated tasks and commands whose results have not yet been delivered to this thread.
+ * Never offers Stop, which belongs strictly to executing work and would discard saved results.
+ */
+export function undeliveredResultsNowItem(
+  input: {
+    readonly threadId: ThreadId;
+    readonly summary: OrchestrationV2UndeliveredResultSummary | null | undefined;
+    readonly onOpenThread: (threadId: ThreadId) => void;
+  },
+  resolve: typeof t = t,
+): ThreadNowItem | null {
+  const presentation = presentUndeliveredResults(input.summary, resolve);
+  if (presentation === null) return null;
+  const [only] =
+    presentation.items.length === 1 && presentation.count === 1 ? presentation.items : [];
+  const onlyThreadId = only?.childThreadId;
+  const allCommands =
+    input.summary?.counts !== undefined
+      ? input.summary.counts.subagent === 0 && input.summary.counts.command > 0
+      : presentation.items.every((item) => item.kind === "command");
+  return {
+    id: `undelivered-results:${input.threadId}`,
+    icon: allCommands ? <TerminalIcon /> : <CircleDashedIcon />,
+    title: presentation.title,
+    rows: only
+      ? undefined
+      : presentation.items.map((item) => (
+          <li key={item.taskId} className="flex min-w-0 items-center gap-2.5">
+            <span className="min-w-0 flex-1 truncate">
+              <span className="text-foreground/80">{item.label}</span>
+            </span>
+            <span className="shrink-0">{resolve(msg("Finished · waiting to continue"))}</span>
+            {item.childThreadId === undefined ? null : (
+              <InlineButton
+                tone="muted"
+                aria-label={t("Open {task}", { task: item.label })}
+                onClick={() => input.onOpenThread(item.childThreadId!)}
+              >
+                {t("Open")}
+              </InlineButton>
+            )}
+          </li>
+        )),
+    actions:
+      only !== undefined ? (
+        <>
+          <span className="shrink-0">{resolve(msg("Finished · waiting to continue"))}</span>
+          {onlyThreadId === undefined ? null : (
+            <InlineButton tone="muted" onClick={() => input.onOpenThread(onlyThreadId)}>
+              {t("Open")}
+            </InlineButton>
+          )}
+        </>
+      ) : undefined,
   };
 }
 

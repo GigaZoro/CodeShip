@@ -717,6 +717,126 @@ describe("queue detail atoms", () => {
     detail.push(withSession(true));
     expect(detail.read().workflow?.canStopAndSend).toBe(true);
   });
+
+  it("invalidates queued steering when a run_interrupt_request lands while keeping identity through streamed text", () => {
+    const activeRun = {
+      id: RunId.make("active"),
+      threadId: v2ThreadId,
+      ordinal: 1,
+      providerInstanceId: v2Projection.thread.providerInstanceId,
+      modelSelection: v2Projection.thread.modelSelection,
+      providerThreadId: "provider-thread",
+      userMessageId: MessageId.make("active-msg"),
+      rootNodeId: null,
+      activeAttemptId: "attempt",
+      status: "running" as const,
+      requestedAt: v2Now,
+      startedAt: v2Now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const queuedRun = {
+      ...activeRun,
+      id: RunId.make("queued"),
+      ordinal: 2,
+      userMessageId: MessageId.make("queued-msg"),
+      activeAttemptId: null,
+      status: "queued" as const,
+      startedAt: null,
+    };
+    const initial = {
+      ...withItem(assistant),
+      thread: { ...v2Projection.thread, activeProviderThreadId: "provider-thread" },
+      runs: [activeRun, queuedRun],
+      messages: [
+        {
+          id: MessageId.make("active-msg"),
+          threadId: v2ThreadId,
+          runId: activeRun.id,
+          nodeId: null,
+          role: "user" as const,
+          text: "Do work",
+          attachments: [],
+          streaming: false,
+          createdAt: v2Now,
+          updatedAt: v2Now,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+        },
+        {
+          id: MessageId.make("queued-msg"),
+          threadId: v2ThreadId,
+          runId: queuedRun.id,
+          nodeId: null,
+          role: "user" as const,
+          text: "Steer me",
+          attachments: [],
+          streaming: false,
+          createdAt: v2Now,
+          updatedAt: v2Now,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+        },
+      ],
+      providerTurns: [{ id: "turn", runAttemptId: "attempt", status: "running" }],
+      providerThreads: [
+        {
+          id: "provider-thread",
+          appThreadId: v2ThreadId,
+          providerSessionId: "session",
+        },
+      ],
+      providerSessions: [
+        {
+          id: "session",
+          status: "running",
+          capabilities: {
+            turns: { supportsActiveSteering: true, supportsInterrupt: true },
+          },
+        },
+      ],
+    } as never;
+
+    using detail = setup(initial);
+    const before = detail.read().workflow;
+    expect(before?.canPromoteToSteer).toBe(true);
+    expect(before?.queuedRuns[0]?.canPromoteToSteer).toBe(true);
+
+    // Streaming text replacement on an assistant turn item keeps the cached workflow identity.
+    detail.apply({
+      id: EventId.make("event-stream-chunk"),
+      type: "turn-item.updated",
+      threadId: v2ThreadId,
+      occurredAt: later,
+      payload: { ...assistant, text: "Still streaming...", updatedAt: later },
+    });
+    expect(detail.read().workflow).toBe(before);
+
+    // Appending a run_interrupt_request invalidates the cache and disables ordinary steering.
+    detail.apply({
+      id: EventId.make("event-stop-request"),
+      type: "turn-item.updated",
+      threadId: v2ThreadId,
+      occurredAt: later,
+      payload: {
+        id: TurnItemId.make("item-stop-request"),
+        threadId: v2ThreadId,
+        runId: activeRun.id,
+        runAttemptId: null,
+        nodeId: null,
+        type: "run_interrupt_request",
+        status: "running",
+        message: "User stopped the run",
+        createdAt: later,
+        updatedAt: later,
+      },
+    } as never);
+    const afterStop = detail.read().workflow;
+    expect(afterStop).not.toBe(before);
+    expect(afterStop?.canPromoteToSteer).toBe(false);
+    expect(afterStop?.queuedRuns[0]?.canPromoteToSteer).toBeUndefined();
+  });
 });
 
 describe("derived thread state through a streamed message", () => {

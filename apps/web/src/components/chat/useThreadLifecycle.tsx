@@ -87,6 +87,7 @@ import {
   childInputNowItem,
   goalNowItem,
   runStopNowItem,
+  undeliveredResultsNowItem,
 } from "./ThreadActivityBanners";
 import { useForceStopThread } from "./useForceStopThread";
 import { useAtomValue } from "@effect/atom-react";
@@ -132,6 +133,7 @@ interface ThreadLifecycleInput {
   /** Also true while the server prepares, starts, or queues a run this client did not send. */
   readonly runIsLive: boolean;
   readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItem>[0]["tasks"];
+  readonly undeliveredResults?: Parameters<typeof undeliveredResultsNowItem>[0]["summary"];
   readonly turnItems: Parameters<typeof backgroundWorkNowItem>[0]["turnItems"];
   readonly subagents: Parameters<typeof backgroundWorkNowItem>[0]["subagents"];
   readonly activePendingApproval: PendingThreadRequests["activePendingApproval"];
@@ -692,6 +694,16 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
         t,
       )
     : null;
+  const undeliveredWorkNow = activeThread
+    ? undeliveredResultsNowItem(
+        {
+          threadId: activeThread.id,
+          summary: input.undeliveredResults,
+          onOpenThread: onOpenRelatedThreadStable,
+        },
+        t,
+      )
+    : null;
   const stall = useThreadStall(activeThreadShell);
   const stalledNow =
     activeThread && stall
@@ -861,6 +873,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     // A Stop that went unanswered needs the user; one in progress is the thread's work.
     attentionNow: runStop?.state === "unresponsive" ? runStopNow : childInputNow,
     workNow: runStop?.state === "stopping" ? runStopNow : (backgroundWorkNow ?? stalledNow),
+    undeliveredWorkNow,
     childInputNow,
     goalNow,
     handleSwitchCheckoutToThread,

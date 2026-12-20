@@ -304,6 +304,7 @@ describe("runMigrations", () => {
           [100, "ApiCreditBillingProtection"],
           [101, "LandingFailureReceipts"],
           [102, "CommandAssertions"],
+          [103, "UndeliveredSubagentsIndex"],
         ]);
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },

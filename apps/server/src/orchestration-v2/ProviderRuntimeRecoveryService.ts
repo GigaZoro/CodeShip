@@ -1074,8 +1074,22 @@ export const make = Effect.gen(function* () {
           continue;
         }
         if (!requeued) {
-          // Existing holds keep their owner across a restart.
-          if (run.queueHeld === true || idleQuotaWait) continue;
+          // Existing holds keep their owner across a restart, minus any obsolete update-drain flag.
+          if (run.queueHeld === true || idleQuotaWait) {
+            if (run.queueHeldByUpdateDrain === true) {
+              const { queueHeldByUpdateDrain: _staleDrain, ...withoutDrain } = run;
+              events.push({
+                id: yield* allocateEventId(),
+                type: "run.updated",
+                threadId: projection.thread.id,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: withoutDrain,
+              });
+            }
+            continue;
+          }
           // A run queued solely for update drain when no active run was cut starts right after restart.
           if (run.queueHeldByUpdateDrain === true && runs.every((cut) => cut.status === "queued"))
             continue;
@@ -1100,7 +1114,12 @@ export const make = Effect.gen(function* () {
           )
             continue;
         }
-        const { queueHeldByRestart: _byRestart, queueHeldByFailure: _byFailure, ...unmarked } = run;
+        const { queueHeldByUpdateDrain: _staleDrain, ...withoutDrain } = run;
+        const {
+          queueHeldByRestart: _byRestart,
+          queueHeldByFailure: _byFailure,
+          ...unmarked
+        } = withoutDrain;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -1112,7 +1131,7 @@ export const make = Effect.gen(function* () {
           payload: requeued
             ? { ...unmarked, status: "queued", queueHeld: true, queuePosition: index + 1 }
             : {
-                ...run,
+                ...withoutDrain,
                 status: "queued",
                 queueHeld: true,
                 ...(continueAfterRestart ? { queueHeldByRestart: true } : {}),

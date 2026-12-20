@@ -9,6 +9,8 @@ import {
   type OrchestrationV2TaskCommand,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2UndeliveredResultItem,
+  type OrchestrationV2UndeliveredResultSummary,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
@@ -48,12 +50,14 @@ const TERMINAL_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "rolled_back",
 ]);
 
-// waiting is completed work awaiting checkpoints; exclude rolled_back entirely because provider threads are not run-tied.
+// waiting is completed work awaiting checkpoints; queued has not started a new turn yet;
+// exclude rolled_back entirely because provider threads are not run-tied.
 const SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "cancelled",
   "completed",
   "failed",
   "interrupted",
+  "queued",
   "waiting",
 ]);
 
@@ -200,6 +204,7 @@ export interface RunningChildThreadInput {
   readonly pendingBackgroundTasks?:
     | ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>
     | undefined;
+  readonly undeliveredResults?: Pick<OrchestrationV2UndeliveredResultSummary, "count"> | undefined;
 }
 
 /** A request the run stops for; auth refreshes resolve themselves and async questions do not block. */
@@ -225,7 +230,8 @@ export function isRunningChildThread(thread: RunningChildThreadInput): boolean {
     CHILD_RUN_ACTIVE_STATUSES.has(thread.status) ||
     blocksOnRequest(thread) ||
     (thread.status !== "failed" &&
-      backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []))
+      (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ||
+        (thread.undeliveredResults?.count ?? 0) > 0))
   );
 }
 
@@ -271,6 +277,38 @@ export function monitorHoldsWakeCompletion(
 }
 
 type PendingBackgroundWorkRun = Pick<OrchestrationV2Run, "id" | "ordinal" | "status">;
+
+export const UNDELIVERED_RESULTS_SAMPLE_LIMIT = 5;
+
+export type UndeliveredDelegatedResultRun = Pick<OrchestrationV2Run, "id" | "status"> & {
+  readonly userMessageId?: OrchestrationV2Run["userMessageId"] | undefined;
+  readonly delegatedCompletion?:
+    | {
+        readonly disposition: NonNullable<OrchestrationV2Run["delegatedCompletion"]>["disposition"];
+        readonly delivery?:
+          | NonNullable<OrchestrationV2Run["delegatedCompletion"]>["delivery"]
+          | undefined;
+      }
+    | undefined;
+};
+
+export type UndeliveredDelegatedResultSubagent = Pick<
+  OrchestrationV2Subagent,
+  | "id"
+  | "runId"
+  | "origin"
+  | "status"
+  | "title"
+  | "childThreadId"
+  | "completionDelivery"
+  | "completedAt"
+  | "updatedAt"
+> & {
+  readonly remoteChild?:
+    | Pick<OrchestrationV2RemoteTaskChild, "environmentId" | "threadId" | "label">
+    | undefined;
+  readonly command?: Pick<OrchestrationV2TaskCommand, "command"> | undefined;
+};
 
 type PendingBackgroundWorkPullRequest = Pick<
   ThreadPullRequestLink,
@@ -408,6 +446,130 @@ export function pendingBackgroundTurnItems<Item extends PendingBackgroundWorkTur
         item.runId === null ||
         !rolledBackRunIds.has(String(item.runId))),
   );
+}
+
+const MAX_UNDELIVERED_LABEL_CHARS = 200;
+
+const ACTIVE_DELIVERY_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+function trimUndeliveredLabel(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > MAX_UNDELIVERED_LABEL_CHARS
+    ? trimmed.slice(0, MAX_UNDELIVERED_LABEL_CHARS).trimEnd()
+    : trimmed;
+}
+
+/**
+ * Compact summary of finished app-owned delegated tasks and commands whose results have not yet
+ * been delivered back to this thread. Kept separate from `derivePendingBackgroundWork` so finished
+ * results never inherit live execution authority.
+ */
+export function deriveUndeliveredDelegatedResults(input: {
+  readonly subagents?: ReadonlyArray<UndeliveredDelegatedResultSubagent> | undefined;
+  readonly runs?: ReadonlyArray<UndeliveredDelegatedResultRun> | undefined;
+}): OrchestrationV2UndeliveredResultSummary | undefined {
+  if (!input.subagents?.length) return undefined;
+  const runs = input.runs ?? [];
+  const runById = new Map(runs.map((run) => [String(run.id), run]));
+  const activeDeliveryMessageIds = new Set(
+    runs
+      .filter((run) => ACTIVE_DELIVERY_RUN_STATUSES.has(run.status) && run.userMessageId != null)
+      .map((run) => String(run.userMessageId)),
+  );
+  // A live wake run is already delivering its claimed cohort, so those tasks are no longer owed.
+  const deliveringTaskIds = new Set<string>();
+  if (activeDeliveryMessageIds.size > 0) {
+    for (const run of runs) {
+      const delivery = run.delegatedCompletion?.delivery;
+      if (delivery != null && activeDeliveryMessageIds.has(String(delivery.messageId))) {
+        for (const taskId of delivery.taskIds) deliveringTaskIds.add(String(taskId));
+      }
+    }
+  }
+
+  const candidates: Array<{
+    readonly completedAt: DateTime.Utc;
+    readonly completedMs: number;
+    readonly item: OrchestrationV2UndeliveredResultItem;
+  }> = [];
+
+  for (const task of input.subagents) {
+    if (task.origin !== "app_owned" || !isTerminalDelegatedTaskStatus(task.status)) continue;
+    const state = task.completionDelivery?.state;
+    if (state !== "pending" && state !== "claimed") continue;
+    const taskId = String(task.id);
+    if (state === "claimed" && deliveringTaskIds.has(taskId)) continue;
+    if (task.runId !== null) {
+      const ownerRun = runById.get(String(task.runId));
+      if (ownerRun !== undefined) {
+        if (ownerRun.status === "rolled_back") continue;
+        const disposition = ownerRun.delegatedCompletion?.disposition;
+        if (disposition === "stopped" || disposition === "disposed") continue;
+      }
+    }
+    const kind = task.command !== undefined ? ("command" as const) : ("subagent" as const);
+    const completedAt = task.completedAt ?? task.updatedAt;
+    const label = trimUndeliveredLabel(task.title) ?? trimUndeliveredLabel(task.command?.command);
+    candidates.push({
+      completedAt,
+      completedMs: DateTime.toEpochMillis(completedAt),
+      item: {
+        taskId,
+        kind,
+        ...(label === undefined ? {} : { label }),
+        ...(kind === "subagent" && task.childThreadId != null
+          ? { childThreadId: task.childThreadId }
+          : {}),
+        ...(kind === "subagent" && task.remoteChild !== undefined
+          ? {
+              remoteChild: {
+                environmentId: task.remoteChild.environmentId,
+                threadId: task.remoteChild.threadId,
+                label: trimUndeliveredLabel(task.remoteChild.label) ?? "",
+              },
+            }
+          : {}),
+        completedAt,
+      },
+    });
+  }
+
+  if (candidates.length === 0) return undefined;
+  candidates.sort(
+    (left, right) =>
+      left.completedMs - right.completedMs || left.item.taskId.localeCompare(right.item.taskId),
+  );
+  const seenTaskIds = new Set<string>();
+  const seenChildThreadIds = new Set<ThreadId>();
+  const items: Array<OrchestrationV2UndeliveredResultItem> = [];
+  let oldestCompletedAt: DateTime.Utc | undefined;
+  let subagentCount = 0;
+  let commandCount = 0;
+  for (const candidate of candidates) {
+    if (seenTaskIds.has(candidate.item.taskId)) continue;
+    if (candidate.item.kind === "subagent" && candidate.item.childThreadId !== undefined) {
+      if (seenChildThreadIds.has(candidate.item.childThreadId)) continue;
+      seenChildThreadIds.add(candidate.item.childThreadId);
+    }
+    seenTaskIds.add(candidate.item.taskId);
+    oldestCompletedAt ??= candidate.completedAt;
+    if (candidate.item.kind === "command") commandCount += 1;
+    else subagentCount += 1;
+    items.push(candidate.item);
+  }
+  if (items.length === 0) return undefined;
+  return {
+    count: items.length,
+    counts: { subagent: subagentCount, command: commandCount },
+    ...(oldestCompletedAt === undefined ? {} : { oldestCompletedAt }),
+    items: items.slice(0, UNDELIVERED_RESULTS_SAMPLE_LIMIT),
+  };
 }
 
 export function derivePendingBackgroundWork(input: {

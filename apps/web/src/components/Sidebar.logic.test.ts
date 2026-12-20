@@ -466,6 +466,24 @@ describe("resolveThreadStatusPill", () => {
     }
   });
 
+  it("shows waiting (not pulsing Starting) for an idle thread with a queued run", () => {
+    expect(
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          runtime: {
+            ...baseThread.runtime,
+            status: "queued",
+            activeRunId: null,
+          },
+        },
+      }),
+    ).toMatchObject({
+      label: "Waiting",
+      pulse: false,
+    });
+  });
+
   it("shows waiting for an idle thread with pending background tasks", () => {
     expect(
       resolveThreadStatusPill({

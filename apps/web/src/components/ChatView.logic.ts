@@ -17,6 +17,7 @@ import { COMPACT_COMMAND_PATTERN } from "@t3tools/client-runtime/state/context-w
 import {
   deriveBlockedOnThreadWait,
   derivePendingBackgroundWork,
+  deriveUndeliveredDelegatedResults,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   latestUnheldRun,
@@ -1112,9 +1113,12 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   }
   const latestUserMessageChanged =
     input.localDispatch.latestUserMessageId !== (input.latestUserMessageId ?? null);
-  if (input.phase === "connecting" || derivePhase(input.runtime ?? null) === "connecting") {
+  if (input.runtime?.status === "queued") {
     // A message queued behind other work, such as an idle compaction the shell hides, has landed.
-    return input.runtime?.status === "queued" && latestUserMessageChanged;
+    return latestUserMessageChanged;
+  }
+  if (input.phase === "connecting" || derivePhase(input.runtime ?? null) === "connecting") {
+    return false;
   }
 
   const latestRun = input.latestRun ?? null;
@@ -1607,6 +1611,7 @@ export function presentThreadShellFromProjection(
   const runtime = deriveThreadRuntime({ ...projection, updatedAt });
   const pendingRuntimeRequest =
     projection.runtimeRequests.findLast((request) => request.status === "pending") ?? null;
+  const undeliveredResults = deriveThreadUndeliveredResults(projection);
   // Direct links can hydrate detail before the thread enters the shell index.
   return {
     ...presentThreadShell(
@@ -1624,6 +1629,8 @@ export function presentThreadShellFromProjection(
           turnItems: projection.turnItems,
         }),
         pendingBackgroundTasks: deriveThreadPendingBackgroundTasks(projection),
+        ...(projection.runs.some((run) => run.status === "queued") ? { hasQueuedRuns: true } : {}),
+        ...(undeliveredResults === undefined ? {} : { undeliveredResults }),
         pendingRuntimeRequest,
         latestVisibleMessage: null,
         latestUserMessageAt:
@@ -1697,6 +1704,15 @@ export function deriveThreadPendingBackgroundTasks(projection: ThreadStructure |
       pullRequests: projection.thread.pullRequests,
     }),
   ];
+}
+
+/** Finished delegated tasks and commands whose results are still waiting to wake this thread. */
+export function deriveThreadUndeliveredResults(projection: ThreadStructure | null) {
+  if (projection === null) return undefined;
+  return deriveUndeliveredDelegatedResults({
+    subagents: projection.subagents,
+    runs: projection.runs,
+  });
 }
 
 /**

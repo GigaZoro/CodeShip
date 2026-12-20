@@ -1,3 +1,4 @@
+import { isThreadWaitingOnWork } from "@t3tools/client-runtime/state/thread-status";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -142,5 +143,23 @@ describe("waitingOnWorkLabel", () => {
 
   it("names nothing when the run waits on none of them", () => {
     expect(waitingOnWorkLabel([devServer])).toBeNull();
+  });
+});
+
+describe("running parent with undelivered sibling", () => {
+  it("reports working instead of waitingOnWork while an interruptible parent run is active", () => {
+    const waitingOnWork = isThreadWaitingOnWork({
+      runtime: { status: "running" },
+      undeliveredResults: { count: 1 },
+    });
+    expect(waitingOnWork).toBe(false);
+    expect(
+      deriveThreadAgentStatus({
+        ...base,
+        runtimeStatus: "running",
+        activityStartedAt: "2026-01-01T10:05:00.000Z",
+        waitingOnWork,
+      }),
+    ).toMatchObject({ kind: "working", activeSince: "2026-01-01T10:05:00.000Z" });
   });
 });

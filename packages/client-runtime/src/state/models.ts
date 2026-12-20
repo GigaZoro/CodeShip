@@ -133,6 +133,27 @@ export function threadRuntimeIsActive(runtime: ThreadStructureRuntime | null | u
   return runtime !== null && runtime !== undefined && threadRunStatusIsActive(runtime.status);
 }
 
+/**
+ * The server refuses merge-back while the target thread has active or queued work. Checking
+ * `hasQueuedRuns` and `latestRun.status` alongside `runtime.status` stays accurate even when a
+ * queued or active run (such as a `waiting` run) is held, older than a completed run, or parked
+ * at `idle` by held background work.
+ */
+export function threadShellBlocksMergeBack(
+  target:
+    | Pick<EnvironmentThreadShell, "runtime" | "latestRun" | "hasQueuedRuns">
+    | null
+    | undefined,
+): boolean {
+  return (
+    threadRuntimeIsActive(target?.runtime) ||
+    target?.hasQueuedRuns === true ||
+    target?.runtime?.status === "queued" ||
+    target?.latestRun?.status === "queued" ||
+    (target?.latestRun != null && threadRunStatusIsActive(target.latestRun.status))
+  );
+}
+
 export function threadRuntimeCanArchive(runtime: ThreadRuntimeSummary | null | undefined): boolean {
   if (runtime?.status === "queued") return runtime.activeRunId === null;
   return (
@@ -144,11 +165,7 @@ export function threadRuntimeCanArchive(runtime: ThreadRuntimeSummary | null | u
 
 function threadRunStatusIsActive(status: ThreadRuntimeSummary["status"]): boolean {
   return (
-    status === "preparing" ||
-    status === "queued" ||
-    status === "starting" ||
-    status === "running" ||
-    status === "waiting"
+    status === "preparing" || status === "starting" || status === "running" || status === "waiting"
   );
 }
 
@@ -183,6 +200,7 @@ export interface EnvironmentThreadShell extends Pick<
   readonly activeProviderThreadId: OrchestrationV2ThreadShell["activeProviderThreadId"];
   readonly latestRun: ThreadRunSummary | null;
   readonly runtime: ThreadRuntimeSummary | null;
+  readonly hasQueuedRuns?: boolean | undefined;
   readonly blockedOnThreadWait?: boolean;
   readonly latestUserMessageAt: string | null;
   readonly latestUserAuthoredMessageAt?: string | null;
@@ -196,6 +214,7 @@ export interface EnvironmentThreadShell extends Pick<
   readonly pendingBackgroundTasks: ReadonlyArray<
     NonNullable<OrchestrationV2ThreadShell["pendingBackgroundTasks"]>[number]
   >;
+  readonly undeliveredResults?: OrchestrationV2ThreadShell["undeliveredResults"] | undefined;
   readonly providerInstanceHistory: ReadonlyArray<ProviderInstanceId>;
   readonly goal: OrchestrationV2ProviderGoal | null;
   readonly itemCount: number;
@@ -264,8 +283,20 @@ function terminalRunStatus(status: OrchestrationV2RunStatus): boolean {
 // server suppresses the roster while an interruptible activity run exists, so a
 // remaining roster is stronger than checkpoint-oriented waiting.
 function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary | null {
+  const hasLiveOrQueuedRun =
+    thread.activeRunId !== null ||
+    thread.activityRunStatus === "preparing" ||
+    thread.activityRunStatus === "starting" ||
+    thread.activityRunStatus === "running" ||
+    thread.activityRunStatus === "waiting" ||
+    thread.status === "preparing" ||
+    thread.status === "starting" ||
+    thread.status === "running" ||
+    thread.status === "waiting" ||
+    thread.status === "queued";
   const parkAtIdle =
-    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) &&
+    (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ||
+      (!hasLiveOrQueuedRun && (thread.undeliveredResults?.count ?? 0) > 0)) &&
     thread.status !== "failed";
   if (thread.latestRunId === null && !parkAtIdle) {
     return null;
@@ -353,6 +384,7 @@ export function presentThreadShell(
     activeProviderThreadId: thread.activeProviderThreadId,
     latestRun,
     runtime,
+    ...(thread.hasQueuedRuns === true ? { hasQueuedRuns: true } : {}),
     blockedOnThreadWait: thread.blockedOnThreadWait ?? false,
     latestUserMessageAt: nullableIso(thread.latestUserMessageAt),
     ...(thread.latestUserAuthoredMessageAt === undefined
@@ -372,6 +404,9 @@ export function presentThreadShell(
     pendingGuestMessageCount: thread.pendingGuestMessageCount ?? 0,
     hasActionableProposedPlan: thread.hasActionableProposedPlan,
     pendingBackgroundTasks: thread.pendingBackgroundTasks ?? [],
+    ...(thread.undeliveredResults === undefined
+      ? {}
+      : { undeliveredResults: thread.undeliveredResults }),
     providerInstanceHistory: thread.providerInstanceHistory ?? [],
     goal: thread.goal ?? null,
     itemCount: thread.itemCount,

@@ -121,7 +121,9 @@ function queueWorkflowStatesEqual(
     left.queuedRuns.every(
       (queued, index) =>
         queued.run === right.queuedRuns[index]!.run &&
-        queued.message === right.queuedRuns[index]!.message,
+        queued.message === right.queuedRuns[index]!.message &&
+        queued.waitReason === right.queuedRuns[index]!.waitReason &&
+        queued.canPromoteToSteer === right.queuedRuns[index]!.canPromoteToSteer,
     )
   );
 }
@@ -478,10 +480,28 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-assistant-message-text:${key}`));
   });
 
+  const turnItemsChangedForInterruptRequest = (
+    previous: OrchestrationV2ThreadProjection["turnItems"],
+    current: OrchestrationV2ThreadProjection["turnItems"],
+  ): boolean => {
+    if (previous === current) return false;
+    const replacedIndex = getProjectionArrayReplacementIndex(previous, current);
+    if (replacedIndex === undefined) return true;
+    const before = previous[replacedIndex]!;
+    const after = current[replacedIndex]!;
+    return before.type === "run_interrupt_request" || after.type === "run_interrupt_request";
+  };
+
   const queueWorkflowAtomFamily = Atom.family((key: string) => {
     let previous: Pick<
       OrchestrationV2ThreadProjection,
-      "thread" | "runs" | "messages" | "providerThreads" | "providerSessions" | "providerTurns"
+      | "thread"
+      | "runs"
+      | "messages"
+      | "providerThreads"
+      | "providerSessions"
+      | "providerTurns"
+      | "turnItems"
     > | null = null;
     let value: ThreadQueueWorkflowState | null = null;
     return Atom.make((get) => {
@@ -489,20 +509,38 @@ export function createEnvironmentThreadDetailAtoms<E>(
       if (projection === null) {
         previous = null;
         value = null;
-      } else if (
-        previous === null ||
-        projection.thread !== previous.thread ||
-        projection.runs !== previous.runs ||
-        projection.messages !== previous.messages ||
-        projection.providerThreads !== previous.providerThreads ||
-        projection.providerSessions !== previous.providerSessions ||
-        projection.providerTurns !== previous.providerTurns
-      ) {
-        const next = deriveThreadQueueWorkflowState(projection);
-        if (value === null || !queueWorkflowStatesEqual(value, next)) value = next;
-        const { thread, runs, messages, providerThreads, providerSessions, providerTurns } =
-          projection;
-        previous = { thread, runs, messages, providerThreads, providerSessions, providerTurns };
+      } else {
+        if (
+          previous === null ||
+          projection.thread !== previous.thread ||
+          projection.runs !== previous.runs ||
+          projection.messages !== previous.messages ||
+          projection.providerThreads !== previous.providerThreads ||
+          projection.providerSessions !== previous.providerSessions ||
+          projection.providerTurns !== previous.providerTurns ||
+          turnItemsChangedForInterruptRequest(previous.turnItems, projection.turnItems)
+        ) {
+          const next = deriveThreadQueueWorkflowState(projection);
+          if (value === null || !queueWorkflowStatesEqual(value, next)) value = next;
+        }
+        const {
+          thread,
+          runs,
+          messages,
+          providerThreads,
+          providerSessions,
+          providerTurns,
+          turnItems,
+        } = projection;
+        previous = {
+          thread,
+          runs,
+          messages,
+          providerThreads,
+          providerSessions,
+          providerTurns,
+          turnItems,
+        };
       }
       return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue:${key}`));

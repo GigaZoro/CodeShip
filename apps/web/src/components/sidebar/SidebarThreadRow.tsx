@@ -18,6 +18,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-status";
 import {
   backgroundWorkKindLabel,
+  presentUndeliveredResults,
   previewHeldBackgroundWork,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { ThreadHoverCard } from "../ThreadHoverCard";
@@ -344,13 +345,16 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
   const count = threadWaitingOnCount(thread);
   if (count === 0) return null;
   const preview = previewHeldBackgroundWork(thread.pendingBackgroundTasks ?? []);
+  const undelivered = presentUndeliveredResults(thread.undeliveredResults, t);
+  const overflow =
+    preview.overflow + Math.max(0, (undelivered?.count ?? 0) - (undelivered?.items.length ?? 0));
   return (
     <div className="flex min-w-0 items-start gap-2">
       <CircleDashedIcon aria-hidden className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1 space-y-1">
         <div className="text-foreground/75">
           {isFailedThreadHoldingWork(thread) ? (
-            failedHoldingWorkLabel(count)
+            failedHoldingWorkLabel(preview.held.length)
           ) : (
             <HeldWorkHeadline items={preview.held} fallback={threadWaitingLabel(count)} />
           )}
@@ -370,10 +374,18 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
               />
             </li>
           ))}
+          {undelivered?.items.map((item) => (
+            <li key={item.taskId} className="flex min-w-0 items-baseline gap-1.5">
+              <span className="min-w-0 truncate text-foreground/85">{item.label}</span>
+              <span className="shrink-0 text-muted-foreground">
+                {t("Finished · waiting to continue")}
+              </span>
+            </li>
+          ))}
         </ul>
-        {preview.overflow > 0 ? (
+        {overflow > 0 ? (
           <div className="text-muted-foreground">
-            {tn(preview.overflow, "+{count} more", "+{count} more")}
+            {tn(overflow, "+{count} more", "+{count} more")}
           </div>
         ) : null}
       </div>

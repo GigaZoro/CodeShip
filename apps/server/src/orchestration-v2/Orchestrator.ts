@@ -178,6 +178,8 @@ import * as Stream from "effect/Stream";
 import { AccountRouting, MIN_FAILOVER_WAIT_MS } from "./AccountRouting.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
+  drainHoldsStart,
+  getDrainStateRef,
   isDrainingRef,
   type StartedBy,
   tryAdmitStartRef,
@@ -3886,6 +3888,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
+  const reconcileQueuedDrainHolds = Effect.fn("Orchestrator.reconcileQueuedDrainHolds")(function* (
+    threadId: ThreadId,
+    projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  ) {
+    const drainState = yield* getDrainStateRef(updateDrain);
+    const updates: Array<OrchestrationV2Run> = [];
+    for (const run of projection.runs) {
+      if (run.status !== "queued") continue;
+      const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+      if (message !== undefined && isBufferedProviderNotification(message)) continue;
+      const author = message === undefined ? "automatic" : drainStartedBy(message);
+      const refusedByDrain = drainHoldsStart(drainState, author);
+      if (refusedByDrain) {
+        if (run.queueHeld !== true && run.queueHeldByUpdateDrain !== true) {
+          updates.push({ ...run, queueHeldByUpdateDrain: true });
+        }
+      } else if (run.queueHeldByUpdateDrain === true) {
+        const { queueHeldByUpdateDrain: _byDrain, ...withoutDrain } = run;
+        updates.push(withoutDrain);
+      }
+    }
+    if (updates.length === 0) return new Map<RunId, OrchestrationV2Run>();
+    const now = yield* DateTime.now;
+    yield* writeSystemEvents(
+      updates.map((run) => ({
+        type: "run.updated" as const,
+        threadId,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: run,
+      })),
+    );
+    return new Map(updates.map((run) => [run.id, run] as const));
+  });
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(function* (
     threadId: ThreadId,
     options?: {
@@ -3977,9 +4015,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (storedQueuedRun === undefined) {
           return;
         }
+        const selectedUserMessageId = storedQueuedRun.userMessageId;
         selectedRunId = storedQueuedRun.id;
         const storedMessage = projection.messages.find(
-          (candidate) => candidate.id === storedQueuedRun.userMessageId,
+          (candidate) => candidate.id === selectedUserMessageId,
         );
         if (
           !(yield* tryAdmitStartRef(
@@ -3989,25 +4028,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) {
           if (storedMessage === undefined || !isBufferedProviderNotification(storedMessage)) {
             options?.onUpdateDrainRefused?.();
-            if (
-              storedQueuedRun.queueHeld !== true &&
-              storedQueuedRun.queueHeldByUpdateDrain !== true
-            ) {
-              const now = yield* DateTime.now;
-              yield* writeSystemEvents([
-                {
-                  type: "run.updated",
-                  threadId,
-                  runId: storedQueuedRun.id,
-                  providerInstanceId: storedQueuedRun.providerInstanceId,
-                  occurredAt: now,
-                  payload: { ...storedQueuedRun, queueHeldByUpdateDrain: true },
-                },
-              ]);
-            }
+            // Reconcile every queued run against the active drain scope on refusal too, so e.g.
+            // person messages behind a refused automatic run lose stale holds after a full drain lifts.
+            yield* reconcileQueuedDrainHolds(threadId, projection);
             return;
           }
         }
+        // Clear stale drain holds on queued runs whose author is now admitted (e.g. after drain
+        // releases or relaxes), while keeping any still-refused runs marked.
+        const reconciledRuns = yield* reconcileQueuedDrainHolds(threadId, projection);
+        storedQueuedRun = reconciledRuns.get(storedQueuedRun.id) ?? storedQueuedRun;
         const withQueuedModel = (run: OrchestrationV2Run) => {
           const message = projection.messages.find(
             (candidate) => candidate.id === run.userMessageId,
@@ -4032,7 +4062,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const pending = storedQueuedRun;
         const quotaWait = Effect.gen(function* () {
           if (options?.admitRepoCapRun) return;
-          if (!pending.queueWaitingForQuota) {
+          if (!pending.queueWaitingForQuota || pending.queueHeldByUpdateDrain === true) {
+            const { queueHeldByUpdateDrain: _byDrain, ...withoutDrain } = pending;
             yield* writeSystemEvents([
               {
                 type: "run.updated",
@@ -4040,7 +4071,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 runId: pending.id,
                 providerInstanceId: pending.providerInstanceId,
                 occurredAt: yield* DateTime.now,
-                payload: { ...pending, queueWaitingForQuota: true },
+                payload: { ...withoutDrain, queueWaitingForQuota: true },
               },
             ]);
           }
@@ -5775,6 +5806,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           Effect.gen(function* () {
             // The run-update listener does not replay completions a restart cut it off from.
             const { runs, thread } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+            // Reconcile stale drain flags even when an active turn blocks queue start, so a
+            // drain ending mid-turn clears "Waiting for update" immediately.
+            if (
+              thread.archivedAt === null &&
+              thread.deletedAt === null &&
+              runs.some((run) => run.status === "queued" && run.queueHeldByUpdateDrain === true)
+            ) {
+              const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+                messageRoles: ["user"],
+              });
+              yield* reconcileQueuedDrainHolds(threadId, { runs, messages });
+            }
             const latest = latestExecutedRun(runs);
             // A restart cut run that nothing resumes leaves its queue held by the restart for good.
             if (
@@ -17677,6 +17720,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const { steerWhenReadyRunId: _, ...queued } = updatedRun;
       updatedRun = queued;
     }
+    const editedAttachments =
+      command.attachments === undefined ? {} : { attachments: command.attachments };
+    const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
+    const editor = command.editedBy ?? {};
+    const updatedMessage = withoutGuestAttribution({
+      ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
+      text: command.text,
+      ...editedAttachments,
+      ...(command.context ? { context: command.context } : {}),
+      ...editor,
+      updatedAt: now,
+    });
+    // A provenance-changing edit (e.g. a person editing an agent's queued message during an
+    // automatic drain) can change whether the active drain still blocks this row.
+    if (!isBufferedProviderNotification(updatedMessage)) {
+      const drainState = yield* getDrainStateRef(updateDrain);
+      const refusedByDrain = drainHoldsStart(drainState, drainStartedBy(updatedMessage));
+      if (refusedByDrain) {
+        if (updatedRun.queueHeld !== true && updatedRun.queueHeldByUpdateDrain !== true) {
+          updatedRun = { ...updatedRun, queueHeldByUpdateDrain: true };
+        }
+      } else if (updatedRun.queueHeldByUpdateDrain === true) {
+        const { queueHeldByUpdateDrain: _byDrain, ...withoutDrain } = updatedRun;
+        updatedRun = withoutDrain;
+      }
+    }
     if (updatedRun !== queuedRun) {
       yield* emitEvent({
         type: "run.updated",
@@ -17688,10 +17757,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: updatedRun,
       });
     }
-    const editedAttachments =
-      command.attachments === undefined ? {} : { attachments: command.attachments };
-    const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
-    const editor = command.editedBy ?? {};
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -17699,14 +17764,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(queuedRun.rootNodeId === null ? {} : { nodeId: queuedRun.rootNodeId }),
       providerInstanceId: queuedRun.providerInstanceId,
       occurredAt: now,
-      payload: withoutGuestAttribution({
-        ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
-        text: command.text,
-        ...editedAttachments,
-        ...(command.context ? { context: command.context } : {}),
-        ...editor,
-        updatedAt: now,
-      }),
+      payload: updatedMessage,
     });
     if (queuedTurnItem !== undefined && queuedTurnItem.type === "user_message") {
       yield* emitEvent({
@@ -22392,9 +22450,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         const now = yield* DateTime.now;
         const queued = projection.runs.filter((run) => run.status === "queued");
-        const draining = yield* isUpdateDraining;
+        const drainState = yield* getDrainStateRef(updateDrain);
+        const draining = drainHoldsStart(drainState, "automatic");
         // Resuming the queue or Send now is a start asked for by hand; during an update drain,
-        // release manual holds but keep the queue held by update drain and skip reviving cut runs.
+        // release manual holds, keep runs whose author the drain blocks held, and skip reviving cut runs.
         const revived = draining
           ? false
           : yield* reviveLatestRestartCutRun(
@@ -22420,7 +22479,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         for (const stored of queued) {
           const run = routedRun?.id === stored.id ? routedRun : stored;
           const position = sendNowOrder?.findIndex((other) => other.id === run.id);
-          const unheld = releaseQueueByUser(run, latestFailure, draining);
+          const message = projection.messages.find(
+            (candidate) => candidate.id === run.userMessageId,
+          );
+          const author = message === undefined ? "automatic" : drainStartedBy(message);
+          const unheld = releaseQueueByUser(
+            run,
+            latestFailure,
+            drainHoldsStart(drainState, author),
+          );
           yield* emit(
             events,
             command,
@@ -22574,8 +22641,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
   ) {
-    if (command.type === "message.dispatch" && command.steerFollowUpOfRunId !== undefined) return;
     const threadId = commandThreadId(command);
+    // Revalidate newly committed drain holds after commitCommand: if a drain released while this
+    // dispatch was in flight, resumeQueuedRuns could have queried before the row existed, and
+    // startNextQueuedRun returns early when another turn is active on the thread.
+    if (
+      storedEvents.some(
+        ({ event }) =>
+          event.threadId === threadId &&
+          (event.type === "run.created" || event.type === "run.updated") &&
+          event.payload.status === "queued" &&
+          event.payload.queueHeldByUpdateDrain === true,
+      )
+    ) {
+      const { runs, thread } = yield* projectionStore
+        .getThreadRecords(threadId, ["runs"])
+        .pipe(mapDispatchError(command));
+      if (
+        thread.archivedAt === null &&
+        thread.deletedAt === null &&
+        runs.some((run) => run.status === "queued" && run.queueHeldByUpdateDrain === true)
+      ) {
+        const { messages } = yield* projectionStore
+          .getThreadRecords(threadId, ["messages"], { messageRoles: ["user"] })
+          .pipe(mapDispatchError(command));
+        yield* mapDispatchError(command)(reconcileQueuedDrainHolds(threadId, { runs, messages }));
+      }
+    }
+    if (command.type === "message.dispatch" && command.steerFollowUpOfRunId !== undefined) return;
     if (
       !storedEvents.some(
         ({ event }) =>

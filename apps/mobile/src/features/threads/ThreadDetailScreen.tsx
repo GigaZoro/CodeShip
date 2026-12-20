@@ -77,6 +77,7 @@ import {
   limitRecoveryOwnsSnooze,
   presentPendingBackgroundWork,
   presentProviderGoal,
+  presentUndeliveredResults,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { resolveSubagentPillSegment } from "@t3tools/client-runtime/state/thread-subagents";
 import {
@@ -780,6 +781,14 @@ function ThreadDetailBody(
     props.selectedThread.pendingBackgroundTasks,
     t,
   );
+  const undeliveredResults = presentUndeliveredResults(props.selectedThread.undeliveredResults, t);
+  const openBackgroundWork = () => {
+    Keyboard.dismiss();
+    navigation.navigate("ThreadBackgroundWork", {
+      environmentId: props.environmentId,
+      threadId: props.selectedThread.id,
+    });
+  };
   const extensionStatus = props.extensionStatuses?.length
     ? {
         label: t("Pi · {statuses}", {
@@ -799,18 +808,35 @@ function ThreadDetailBody(
       accessibilityLabel: `${pendingBackgroundWork.title}: ${pendingBackgroundWork.items
         .map((item) => item.label)
         .join(", ")}`,
-      onOpen: () => {
-        Keyboard.dismiss();
-        navigation.navigate("ThreadBackgroundWork", {
-          environmentId: props.environmentId,
-          threadId: props.selectedThread.id,
-        });
-      },
+      onOpen: openBackgroundWork,
       action: {
         label: statusPending ? t("Stopping...") : t("Stop"),
         accessibilityLabel: t("Stop background work"),
         disabled: !props.canOperateThread || statusPending,
         onPress: () => void runStatusAction("stop"),
+      },
+    };
+  })();
+  const undeliveredLine = ((): ThreadStatusLineModel | null => {
+    if (undeliveredResults === null || contentPresentationKind !== "ready") return null;
+    const summaryCounts = props.selectedThread.undeliveredResults?.counts;
+    const allCommands =
+      summaryCounts !== undefined
+        ? summaryCounts.subagent === 0 && summaryCounts.command > 0
+        : undeliveredResults.items.every((item) => item.kind === "command");
+    return {
+      key: "undelivered",
+      icon: allCommands ? "terminal" : "person.2",
+      label: undeliveredResults.title,
+      accessibilityLabel: `${undeliveredResults.title}: ${undeliveredResults.items
+        .map((item) => item.label)
+        .join(", ")}`,
+      onOpen: openBackgroundWork,
+      action: {
+        label: t("Details"),
+        accessibilityLabel: t("Open background work"),
+        disabled: false,
+        onPress: openBackgroundWork,
       },
     };
   })();
@@ -850,7 +876,9 @@ function ThreadDetailBody(
       },
     };
   })();
-  const statusLines = [backgroundLine, lifecycleLine].filter((line) => line !== null);
+  const statusLines = [backgroundLine, undeliveredLine, lifecycleLine].filter(
+    (line) => line !== null,
+  );
   const floatingStatus = ((): FloatingWorkingStatus | null => {
     const connectionStatus = connectionFloatingStatus(
       {

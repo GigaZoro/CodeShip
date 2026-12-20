@@ -7,7 +7,11 @@ import {
   makeQueuedRunsAtom,
 } from "@t3tools/client-runtime/queued-run-edit";
 import type { ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
-import { deriveThreadQueueWorkflowState } from "@t3tools/client-runtime/state/thread-workflows";
+import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
+import {
+  canPromoteQueuedRun,
+  deriveThreadQueueWorkflowState,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type ChatAttachment,
@@ -18,6 +22,7 @@ import {
   type MessageId,
   type ModelSelection,
   type OrchestrationMessageContext,
+  type OrchestrationV2ThreadProjection,
   type PreviewAnnotationPayload,
   type RunId,
   type ScopedThreadRef,
@@ -29,6 +34,7 @@ import {
   restoreAttachmentOnlyBootstrapPrompt,
   stripAttachmentOnlyBootstrapPrompt,
 } from "@t3tools/shared/composerContextReferences";
+import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import type { RefObject } from "react";
 import { useAssetUrls } from "../../assets/assetUrls";
@@ -110,6 +116,10 @@ interface QueuedRunEditContent {
 const isDraftOwnedRecord = (record: ComposerContextRecord) =>
   record.kind === "thread" || record.kind === "environment";
 
+type SubmitQueuedRunEditResult =
+  | { readonly error: string }
+  | { readonly error: null; readonly sequence: number | null };
+
 async function submitQueuedRunEdit(input: {
   readonly environmentId: EnvironmentId;
   readonly draftTarget: ComposerThreadTarget;
@@ -118,7 +128,7 @@ async function submitQueuedRunEdit(input: {
   readonly modelSelection?: ModelSelection;
   readonly editQueuedRun: ReturnType<typeof useEditQueuedRunCommand>;
   readonly draftChanged: () => boolean;
-}): Promise<string | null> {
+}): Promise<SubmitQueuedRunEditResult> {
   const { environmentId, draftTarget, editing, content } = input;
   const editText = content.prompt.trim();
   const newAttachments = [...content.images, ...content.files];
@@ -151,8 +161,11 @@ async function submitQueuedRunEdit(input: {
       readImage: readFileAsDataUrl,
       uploadFiles,
     });
-    if (input.draftChanged())
-      return t(msg("Draft changed while preparing this message. Review it and save again."));
+    if (input.draftChanged()) {
+      return {
+        error: t(msg("Draft changed while preparing this message. Review it and save again.")),
+      };
+    }
     // The edit draft owns thread and machine mentions, so a chip removed while editing is dropped.
     const keptRecords = (editing.context?.records ?? []).filter(
       (record) =>
@@ -198,10 +211,74 @@ async function submitQueuedRunEdit(input: {
         },
       },
     });
-    return result._tag === "Failure" ? t("Could not save the edited queued message.") : null;
+    if (result._tag === "Failure") {
+      return { error: t("Could not save the edited queued message.") };
+    }
+    return {
+      error: null,
+      sequence: typeof result.value?.sequence === "number" ? result.value.sequence : null,
+    };
   } catch (error) {
-    return thrownErrorMessage(error, t) ?? t(msg("Could not save the edited queued message."));
+    return {
+      error: thrownErrorMessage(error, t) ?? t(msg("Could not save the edited queued message.")),
+    };
   }
+}
+
+const EDITED_PROJECTION_WAIT_TIMEOUT_MS = 5_000;
+
+type EditedProjectionResult =
+  | { readonly _tag: "ready"; readonly projection: OrchestrationV2ThreadProjection }
+  | { readonly _tag: "gone" }
+  | { readonly _tag: "sync_failed" };
+
+function classifyEditedThreadState(
+  state: EnvironmentThreadState,
+  targetSequence: number | null,
+): EditedProjectionResult | null {
+  if (state.status === "deleted") return { _tag: "gone" };
+  const projection = Option.getOrNull(state.data);
+  if (targetSequence === null || targetSequence <= 0) {
+    if (Option.isSome(state.error)) return { _tag: "sync_failed" };
+    return projection === null ? { _tag: "sync_failed" } : { _tag: "ready", projection };
+  }
+  if (state.sequence >= targetSequence && projection !== null) {
+    return { _tag: "ready", projection };
+  }
+  if (Option.isSome(state.error)) return { _tag: "sync_failed" };
+  return null;
+}
+
+// Reads sequence, status, error, and projection from one EnvironmentThreadState so
+// unmount/remount transitions cannot pair an acknowledged sequence with a stale projection.
+function waitForEditedProjection(
+  threadRef: ScopedThreadRef,
+  targetSequence: number | null,
+): Promise<EditedProjectionResult> {
+  const stateAtom = environmentThreadDetails.stateAtom(threadRef);
+  const immediate = classifyEditedThreadState(appAtomRegistry.get(stateAtom), targetSequence);
+  if (immediate !== null) return Promise.resolve(immediate);
+  return new Promise((resolve) => {
+    let settled = false;
+    let cancel: (() => void) | null = null;
+    const finish = (result: EditedProjectionResult) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      cancel?.();
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => {
+      const latest = classifyEditedThreadState(appAtomRegistry.get(stateAtom), targetSequence);
+      finish(latest ?? { _tag: "sync_failed" });
+    }, EDITED_PROJECTION_WAIT_TIMEOUT_MS);
+    const check = (state: EnvironmentThreadState) => {
+      const outcome = classifyEditedThreadState(state, targetSequence);
+      if (outcome !== null) finish(outcome);
+    };
+    cancel = appAtomRegistry.subscribe(stateAtom, check);
+    check(appAtomRegistry.get(stateAtom));
+  });
 }
 
 function useEditQueuedRunCommand() {
@@ -430,18 +507,35 @@ export function useQueuedRunEdit(input: {
   });
 
   // The same move as the queued row's "Send now" while a turn runs.
-  const steerSavedRun = async (edited: EditingQueuedRun) => {
-    const projection = appAtomRegistry.get(
-      environmentThreadDetails.quietThreadAtom({ environmentId, threadId: edited.threadId }),
-    )?.projection;
-    if (!projection) return;
-    const workflow = deriveThreadQueueWorkflowState(projection);
+  const steerSavedRun = async (edited: EditingQueuedRun, editedSequence: number | null) => {
+    const threadRef = { environmentId, threadId: edited.threadId };
+    const synced = await waitForEditedProjection(threadRef, editedSequence);
+    if (synced._tag === "gone") return;
+    if (synced._tag === "sync_failed") {
+      // Alternate-submit can outlive the view that started it, so report via the global toast.
+      const title = appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef))?.title;
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title: t("Queued message saved, not sent now"),
+          description:
+            title === undefined
+              ? t("The edited message was saved, but the thread could not sync to send it now.")
+              : t(
+                  "The edited message in “{title}” was saved, but the thread could not sync to send it now.",
+                  { title },
+                ),
+          data: { source: "user-action" },
+        }),
+      );
+      return;
+    }
+    const workflow = deriveThreadQueueWorkflowState(synced.projection);
     const queued = workflow.queuedRuns.find(({ run }) => run.id === edited.runId);
     if (
       queued === undefined ||
       workflow.activeRun === null ||
-      !workflow.canPromoteToSteer ||
-      (queued.run.freshContext === true && !workflow.promoteSkipsCompaction)
+      !canPromoteQueuedRun(workflow, queued)
     ) {
       return;
     }
@@ -496,7 +590,7 @@ export function useQueuedRunEdit(input: {
         draftBeforeSave,
         useComposerDraftStore.getState().getComposerDraft(draftTarget),
       );
-    const error = await submitQueuedRunEdit({
+    const saveResult = await submitQueuedRunEdit({
       environmentId,
       draftTarget,
       editing,
@@ -507,6 +601,8 @@ export function useQueuedRunEdit(input: {
       editQueuedRun: editQueuedRunCommand,
       draftChanged,
     });
+    const error = saveResult.error;
+    const editedSequence = saveResult.error === null ? saveResult.sequence : null;
     const changedAfterSave = error === null && draftChanged();
     setThreadError(
       editing.threadId,
@@ -546,7 +642,7 @@ export function useQueuedRunEdit(input: {
     // A plain submit means "Update queued message"; only the opposite-action shortcut or
     // modifier-click asks to steer, as it does for a new follow-up.
     if (submission?.submissionIntent === "alternate" && submission.dispatchMode === "steer") {
-      await steerSavedRun(editing);
+      await steerSavedRun(editing, editedSequence);
     }
   };
 

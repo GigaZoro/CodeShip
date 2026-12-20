@@ -851,6 +851,7 @@ type ThreadStatusInput = Pick<
 > & {
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
+  undeliveredResults?: SidebarThreadSummary["undeliveredResults"] | undefined;
   blockedOnThreadWait?: boolean | undefined;
 };
 
@@ -1759,15 +1760,14 @@ export function resolveThreadStatusPill(input: {
   ) {
     return input.stalled === true ? statusPill("stalled") : statusPill("working", true);
   }
-  if (
-    thread.runtime?.status === "preparing" ||
-    thread.runtime?.status === "starting" ||
-    thread.runtime?.status === "queued"
-  ) {
+  if (thread.runtime?.status === "preparing" || thread.runtime?.status === "starting") {
     return input.stalled === true ? statusPill("stalled") : statusPill("starting", true);
   }
   if (isThreadWaitingOnWork(thread)) {
     return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
+  }
+  if (thread.runtime?.status === "queued") {
+    return statusPill("waiting");
   }
   // A failed run goes to the inbox even while background work holds the thread.
   if (hasUnseenRunFailure(thread)) {

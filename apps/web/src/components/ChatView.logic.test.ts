@@ -17,6 +17,7 @@ import {
   snapshotComposerSend,
   withMessageContext,
   deriveThreadPendingBackgroundTasks,
+  deriveThreadUndeliveredResults,
   resolveProactiveTurnDiffAction,
   waitForRevertedMessage,
 } from "./ChatView.logic";
@@ -40,6 +41,7 @@ import {
   CommandId,
   EnvironmentId,
   MessageId,
+  NodeId,
   ProjectId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderInstanceId,
@@ -1300,7 +1302,7 @@ describe("snapshotComposerSend", () => {
 });
 
 describe("deriveTimelineWorking", () => {
-  it.each(["preparing", "starting", "queued"] as const)(
+  it.each(["preparing", "starting"] as const)(
     "restores activity from a persisted %s session without a local send",
     (status) => {
       const state = {
@@ -1319,6 +1321,17 @@ describe("deriveTimelineWorking", () => {
       ).toBe(false);
     },
   );
+
+  it("does not fabricate working state for an idle queued run", () => {
+    expect(
+      deriveTimelineWorking({
+        phase: derivePhase({ ...readySession, status: "queued" }),
+        isSendBusy: false,
+        isCompacting: false,
+        runlessWorkStartedAt: null,
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("planComposerTurn", () => {
@@ -1645,6 +1658,75 @@ describe("deriveThreadPendingBackgroundTasks", () => {
         }),
       ),
     ).toEqual([{ taskId: "task-1", kind: "background_task" }]);
+  });
+
+  it("keeps finished delegated subagents awaiting delivery until a live wake run delivers them", () => {
+    const subagentId = NodeId.make("node:prior");
+    const wakeMessageId = MessageId.make("message:wake");
+    const completedRunWithDelivery = {
+      ...run(1, "completed"),
+      delegatedCompletion: {
+        disposition: "open",
+        nextGeneration: 2,
+        delivery: { generation: 1, messageId: wakeMessageId, taskIds: [subagentId] },
+      },
+    };
+    const subagent = {
+      id: subagentId,
+      threadId: base.thread.id,
+      runId: completedRunWithDelivery.id,
+      parentNodeId: null,
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: "codex",
+      providerInstanceId: base.thread.providerInstanceId,
+      providerThreadId: null,
+      childThreadId: ThreadId.make("thread:prior"),
+      nativeTaskRef: null,
+      prompt: "Check prior art",
+      title: "Worktree queue · prior art",
+      model: null,
+      status: "completed",
+      result: "Done",
+      completionDelivery: { state: "claimed", observedByRunId: null },
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    };
+
+    // Visible in undeliveredResults (never pendingBackgroundTasks) while idle or while the wake run is queued.
+    const queuedProjection = projection({
+      runs: [
+        completedRunWithDelivery,
+        { ...run(2, "queued"), userMessageId: wakeMessageId, queueHeldByUpdateDrain: true },
+      ],
+      subagents: [subagent],
+    });
+    expect(deriveThreadPendingBackgroundTasks(queuedProjection)).toEqual([]);
+    expect(deriveThreadUndeliveredResults(queuedProjection)).toEqual({
+      count: 1,
+      counts: { subagent: 1, command: 0 },
+      oldestCompletedAt: now,
+      items: [
+        {
+          taskId: String(subagentId),
+          kind: "subagent",
+          label: "Worktree queue · prior art",
+          childThreadId: ThreadId.make("thread:prior"),
+          completedAt: now,
+        },
+      ],
+    });
+
+    // Hidden once the wake run is actively running.
+    expect(
+      deriveThreadUndeliveredResults(
+        projection({
+          runs: [completedRunWithDelivery, { ...run(2, "running"), userMessageId: wakeMessageId }],
+          subagents: [subagent],
+        }),
+      ),
+    ).toBeUndefined();
   });
 });
 

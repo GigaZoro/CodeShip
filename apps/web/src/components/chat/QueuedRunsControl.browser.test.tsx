@@ -508,3 +508,64 @@ it("tells the user why Send now was rejected", async () => {
   await page.getByRole("button", { name: "Send now" }).click();
   await vi.waitFor(() => expect(page.getByText(reason).element()).toBeVisible());
 });
+
+it("shows why an idle queued run is waiting and hides Send now during update drain", async () => {
+  setup();
+  state.workflow = {
+    activeRun: null,
+    canSendNow: true,
+    canPromoteToSteer: false,
+    queuedRuns: [
+      {
+        run: { id: "run:drain", userMessageId: "message:drain", queueHeldByUpdateDrain: true },
+        text: "status?",
+        attachments: [],
+        waitReason: "update_drain",
+      },
+      {
+        run: { id: "run:held", userMessageId: "message:held", queueHeld: true },
+        text: "paused message",
+        attachments: [],
+        waitReason: "held",
+      },
+    ],
+  };
+  const controlRef = { current: null as { steerNext: (repeat: boolean) => boolean } | null };
+  await using _screen = await renderQueue({ ref: controlRef as never });
+
+  await expect.element(page.getByText("Waiting for update", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("Paused", { exact: true })).toBeVisible();
+  // Only the paused message offers Send now; the update-drain message hides it and ignores steerNext.
+  expect(page.getByRole("button", { name: "Send now" }).elements()).toHaveLength(1);
+  expect(controlRef.current?.steerNext(false)).toBe(false);
+});
+
+it("hides Send now and ignores steerNext for a non-steerable agent row while a turn is active", async () => {
+  setup();
+  state.workflow = {
+    activeRun: { id: "run:person-starting", status: "starting" },
+    canSendNow: false,
+    canPromoteToSteer: true,
+    queuedRuns: [
+      {
+        run: { id: "run:agent", userMessageId: "message:agent", queueHeldByUpdateDrain: true },
+        text: "agent note",
+        attachments: [],
+        waitReason: "update_drain",
+        canPromoteToSteer: false,
+      },
+      {
+        run: { id: "run:owner", userMessageId: "message:owner" },
+        text: "owner steer",
+        attachments: [],
+        canPromoteToSteer: true,
+      },
+    ],
+  };
+  const controlRef = { current: null as { steerNext: (repeat: boolean) => boolean } | null };
+  await using _screen = await renderQueue({ ref: controlRef as never });
+
+  // Only the eligible owner row offers Send now; the non-steerable agent head ignores steerNext.
+  expect(page.getByRole("button", { name: "Send now" }).elements()).toHaveLength(1);
+  expect(controlRef.current?.steerNext(false)).toBe(false);
+});

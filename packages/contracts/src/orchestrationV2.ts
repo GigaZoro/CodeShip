@@ -1873,6 +1873,41 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
 );
 export type OrchestrationV2PendingBackgroundTask = typeof OrchestrationV2PendingBackgroundTask.Type;
 
+export const OrchestrationV2UndeliveredResultKind = Schema.Literals(["subagent", "command"]);
+export type OrchestrationV2UndeliveredResultKind = typeof OrchestrationV2UndeliveredResultKind.Type;
+
+export const OrchestrationV2UndeliveredResultItem = Schema.Struct({
+  taskId: TrimmedNonEmptyString,
+  kind: OrchestrationV2UndeliveredResultKind,
+  label: Schema.optional(TrimmedNonEmptyString),
+  childThreadId: Schema.optional(ThreadId),
+  remoteChild: Schema.optional(
+    Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId, label: Schema.String }),
+  ),
+  completedAt: Schema.optional(Schema.DateTimeUtc),
+});
+export type OrchestrationV2UndeliveredResultItem = typeof OrchestrationV2UndeliveredResultItem.Type;
+
+/**
+ * Compact summary of finished app-owned delegated tasks and commands whose results have not yet
+ * been delivered back to this thread. Kept separate from `pendingBackgroundTasks` so finished
+ * results never inherit live execution authority.
+ */
+export const OrchestrationV2UndeliveredResultSummary = Schema.Struct({
+  count: NonNegativeInt,
+  /** Exact per-kind totals across all undelivered items, even when `items` is truncated. */
+  counts: Schema.optional(
+    Schema.Struct({
+      subagent: NonNegativeInt,
+      command: NonNegativeInt,
+    }),
+  ),
+  oldestCompletedAt: Schema.optional(Schema.DateTimeUtc),
+  items: Schema.Array(OrchestrationV2UndeliveredResultItem),
+});
+export type OrchestrationV2UndeliveredResultSummary =
+  typeof OrchestrationV2UndeliveredResultSummary.Type;
+
 export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   cursorStoreCwd: Schema.optional(TrimmedNonEmptyString),
   modelSelection: Schema.optional(ModelSelection),
@@ -1951,6 +1986,7 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestrationV2PendingBackgroundTask)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  undeliveredResults: Schema.optional(OrchestrationV2UndeliveredResultSummary),
   contextUsage: Schema.optional(Schema.NullOr(ThreadTokenUsageSnapshot)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -3198,6 +3234,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestRunBackgroundWake: Schema.optional(Schema.Boolean),
   /** Queued messages are held and wait for the person to resume them. */
   queueHeld: Schema.optional(Schema.Boolean),
+  /** Any queued run still exists on this thread, regardless of whether it is held or behind a newer run. */
+  hasQueuedRuns: Schema.optional(Schema.Boolean),
   activeRunId: Schema.NullOr(RunId),
   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   activityRunStatus: Schema.optional(
@@ -3226,6 +3264,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestrationV2PendingBackgroundTask)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  undeliveredResults: Schema.optional(OrchestrationV2UndeliveredResultSummary),
   providerInstanceHistory: Schema.optional(Schema.Array(ProviderInstanceId)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -3285,14 +3324,19 @@ const LIVE_SHELL_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new S
 export function isLiveSubagentShell(
   thread: Pick<
     OrchestrationV2ThreadShell,
-    "activityRunStatus" | "status" | "pendingRuntimeRequest" | "pendingBackgroundTasks"
+    | "activityRunStatus"
+    | "status"
+    | "pendingRuntimeRequest"
+    | "pendingBackgroundTasks"
+    | "undeliveredResults"
   >,
 ): boolean {
   return (
     (thread.activityRunStatus ?? null) !== null ||
     LIVE_SHELL_STATUSES.has(thread.status) ||
     thread.pendingRuntimeRequest !== null ||
-    (thread.pendingBackgroundTasks?.length ?? 0) > 0
+    (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+    (thread.undeliveredResults?.count ?? 0) > 0
   );
 }
 

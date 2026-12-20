@@ -106,12 +106,15 @@ function ThreadSyncLine({ phase }: { readonly phase: ThreadSyncPhase }) {
 export function ThreadNow({
   attention,
   work,
+  undeliveredWork = null,
   syncPhase,
   goal,
 }: {
   /** Something that needs you elsewhere, such as a subagent's question. */
   readonly attention: ThreadNowItem | null;
   readonly work: ThreadNowItem | null;
+  /** Finished delegated tasks or commands waiting for delivery back to this thread. */
+  readonly undeliveredWork?: ThreadNowItem | null;
   readonly syncPhase: ThreadSyncPhase | null;
   readonly goal: ThreadNowItem | null;
 }): ReactNode {
@@ -119,6 +122,7 @@ export function ThreadNow({
     <>
       {attention ? <ThreadNowLine item={attention} announce /> : null}
       {work ? <ThreadNowLine item={work} /> : null}
+      {undeliveredWork ? <ThreadNowLine item={undeliveredWork} /> : null}
       {syncPhase ? <ThreadSyncLine phase={syncPhase} /> : null}
       {goal ? <ThreadNowLine item={goal} /> : null}
     </>

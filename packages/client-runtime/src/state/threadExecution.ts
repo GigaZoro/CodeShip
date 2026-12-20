@@ -31,6 +31,8 @@ import {
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2LimitRecovery,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2UndeliveredResultKind,
+  type OrchestrationV2UndeliveredResultSummary,
   orchestrationV2RunWorkStartedAt,
   REASONING_EFFORT_OPTION_IDS,
   type RunId,
@@ -40,6 +42,7 @@ import {
   backgroundTaskHoldsCompletion,
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
+  deriveUndeliveredDelegatedResults,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   DEFAULT_VARIANT_CHOICE_ID,
@@ -502,16 +505,27 @@ export function deriveThreadStructureRuntime(
       pullRequests: projection.thread.pullRequests,
     }),
   );
-  // A pull request watch can hold a thread that never ran.
-  if (latestRun === null && !backgroundWorkHoldsRun) return null;
+  const hasUndeliveredResults =
+    (deriveUndeliveredDelegatedResults({
+      subagents: projection.subagents,
+      runs: projection.runs,
+    })?.count ?? 0) > 0;
+  // A pull request watch or undelivered delegated result can hold a thread between runs.
+  if (latestRun === null && !backgroundWorkHoldsRun && !hasUndeliveredResults) return null;
   const activeRunId =
     latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
+  const hasLiveOrQueuedRun =
+    activeRunId !== null ||
+    liveActivityRun !== null ||
+    activityRun?.status === "queued" ||
+    latestRun?.status === "queued";
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
   const sessionError = providerSession?.lastError ?? null;
   return {
     status: usageLimitedRun
       ? "failed"
-      : backgroundWorkHoldsRun && latestRunProjection?.status !== "failed"
+      : (backgroundWorkHoldsRun || (!hasLiveOrQueuedRun && hasUndeliveredResults)) &&
+          latestRunProjection?.status !== "failed"
         ? "idle"
         : (activityRun?.status ?? "idle"),
     activeRunId,
@@ -659,7 +673,7 @@ export function threadRuntimeHasInterruptibleRun(
   runtime: ThreadStructureRuntime | null | undefined,
 ): boolean {
   return (
-    threadRuntimeIsActive(runtime) &&
+    (threadRuntimeIsActive(runtime) || runtime?.status === "queued") &&
     runtime?.activeRunId !== null &&
     runtime?.activeRunId !== undefined
   );
@@ -792,6 +806,22 @@ export interface PendingBackgroundWorkPresentation {
   readonly waiting: boolean;
 }
 
+export interface UndeliveredResultPresentationItem {
+  readonly taskId: string;
+  readonly kind: OrchestrationV2UndeliveredResultKind;
+  readonly label: string;
+  readonly childThreadId: ThreadId | undefined;
+  readonly remote:
+    | { readonly environmentId: EnvironmentId; readonly threadId: ThreadId; readonly label: string }
+    | undefined;
+}
+
+export interface UndeliveredResultsPresentation {
+  readonly title: string;
+  readonly count: number;
+  readonly items: ReadonlyArray<UndeliveredResultPresentationItem>;
+}
+
 function joinWithAnd(parts: ReadonlyArray<string>, resolve: typeof t): string {
   if (parts.length <= 1) return parts.join("");
   return resolve("{head} and {last}", {
@@ -880,6 +910,87 @@ export function presentPendingBackgroundWork(
       : resolve("Running {groups}", { groups: joined }),
     items,
     waiting,
+  };
+}
+
+/** Finished delegated tasks and commands whose results are still waiting to wake this thread. */
+export function presentUndeliveredResults(
+  summary: OrchestrationV2UndeliveredResultSummary | null | undefined,
+  resolve: typeof t = t,
+): UndeliveredResultsPresentation | null {
+  if (summary == null || summary.count === 0) return null;
+  const items = summary.items
+    .map((item): UndeliveredResultPresentationItem => {
+      const raw = item.label?.trim();
+      const label =
+        raw === undefined
+          ? undefined
+          : item.kind === "subagent"
+            ? formatSubagentDisplayTitle(raw).trim()
+            : commandDisplayText(raw);
+      return {
+        taskId: item.taskId,
+        kind: item.kind,
+        label:
+          label === undefined || label.length === 0
+            ? resolve(BACKGROUND_WORK_KINDS[item.kind].singular)
+            : label,
+        childThreadId: item.childThreadId,
+        remote: item.remoteChild,
+      };
+    })
+    .sort(
+      (left, right) =>
+        BACKGROUND_WORK_KINDS[left.kind].order - BACKGROUND_WORK_KINDS[right.kind].order,
+    );
+  const [only] = items;
+  if (summary.count === 1 && only !== undefined) {
+    const named = only.label !== resolve(BACKGROUND_WORK_KINDS[only.kind].singular);
+    return {
+      title: named
+        ? resolve(msg("Waiting to continue · {label}"), { label: only.label })
+        : resolve(msg("Waiting to continue")),
+      count: 1,
+      items,
+    };
+  }
+  if (summary.counts !== undefined) {
+    const groups: Array<string> = [];
+    if (summary.counts.subagent > 0) {
+      groups.push(backgroundWorkCount("subagent", summary.counts.subagent));
+    }
+    if (summary.counts.command > 0) {
+      groups.push(backgroundWorkCount("command", summary.counts.command));
+    }
+    if (groups.length > 0) {
+      return {
+        title: resolve(msg("Waiting to continue · {groups}"), {
+          groups: joinWithAnd(groups, resolve),
+        }),
+        count: summary.count,
+        items,
+      };
+    }
+  }
+  if (summary.count > items.length) {
+    return {
+      title: tn(
+        summary.count,
+        "Waiting to continue · {count} task",
+        "Waiting to continue · {count} tasks",
+      ),
+      count: summary.count,
+      items,
+    };
+  }
+  const counts = new Map<OrchestrationV2UndeliveredResultKind, number>();
+  for (const item of items) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1);
+  const groups = Array.from(counts, ([kind, count]) => backgroundWorkCount(kind, count));
+  const joined = joinWithAnd(groups, resolve);
+  return {
+    title: resolve(msg("Waiting to continue · {groups}"), { groups: joined }),
+    count: summary.count,
+    items,
   };
 }
 

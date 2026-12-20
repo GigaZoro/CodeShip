@@ -1,4 +1,9 @@
 import {
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+  type EnvironmentThreadState,
+  type EnvironmentThreadStatus,
+} from "@t3tools/client-runtime/state/threads";
+import {
   EnvironmentId,
   ChatAttachmentId,
   ComposerContextId,
@@ -6,17 +11,23 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
+  TurnItemId,
+  type OrchestrationV2ThreadProjection,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
 import { useImperativeHandle, type RefObject } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
-import { toastManager } from "../ui/toast";
+import { ToastProvider, toastManager } from "../ui/toast";
 
-import { act, render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
+import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { useComposerDraftStore, useComposerThreadDraft } from "../../composerDraftStore";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { INLINE_TERMINAL_CONTEXT_PLACEHOLDER } from "../../lib/terminalContext";
@@ -36,20 +47,27 @@ interface RunStatus {
   readonly status: string;
   readonly modelSelection?: { readonly instanceId: ProviderInstanceId; readonly model: string };
   readonly activeAttemptId?: string;
+  readonly userMessageId?: MessageId;
+  readonly demandId?: string | null;
 }
 
 const mocks = await vi.hoisted(async () => {
-  const { Atom } = await import("effect/reactivity");
+  const { AsyncResult, Atom } = await import("effect/reactivity");
+  const { EMPTY_ENVIRONMENT_THREAD_STATE } = await import("@t3tools/client-runtime/state/threads");
   return {
-    editQueuedRun: vi.fn<(value: unknown) => Promise<{ readonly _tag: "Success" | "Failure" }>>(),
+    editQueuedRun: vi.fn<
+      (value: unknown) => Promise<{
+        readonly _tag: "Success" | "Failure";
+        readonly value?: { readonly sequence?: number };
+      }>
+    >(),
     promoteQueuedRun: vi.fn<(value: unknown) => Promise<{ readonly _tag: "Success" }>>(),
     promoteCommand: {},
-    // The projection's runs and messages per thread, written by each test to stand in for the server.
-    threadRuns: Atom.family((_key: string) =>
-      Atom.make<ReadonlyArray<RunStatus> | null>(null).pipe(Atom.keepAlive),
-    ),
-    threadMessages: Atom.family((_key: string) =>
-      Atom.make<ReadonlyArray<unknown>>([]).pipe(Atom.keepAlive),
+    // Real EnvironmentThreadState atom per thread, feeding the real createEnvironmentThreadDetailAtoms.
+    threadState: Atom.family((_key: string) =>
+      Atom.make<AsyncResult.AsyncResult<EnvironmentThreadState, never>>(
+        AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE),
+      ).pipe(Atom.keepAlive),
     ),
   };
 });
@@ -67,54 +85,17 @@ const runsKey = (ref: ScopedThreadRef) => `${ref.environmentId}:${ref.threadId}`
 
 vi.mock("../../state/threads", async () => {
   const { Atom } = await import("effect/reactivity");
-  const { ProviderInstanceId: MockProviderInstanceId } = await import("@t3tools/contracts");
-  const key = (ref: ScopedThreadRef) => `${ref.environmentId}:${ref.threadId}`;
+  const { createEnvironmentThreadDetailAtoms } =
+    await import("@t3tools/client-runtime/state/threads");
   return {
     threadEnvironment: {
       snapshotAtom: () => Atom.make(null),
       editQueuedRun: {},
       promoteQueuedRun: mocks.promoteCommand,
     },
-    environmentThreadDetails: {
-      statusAtom: () => Atom.make("ready"),
-      quietThreadAtom: (ref: ScopedThreadRef) =>
-        Atom.make((get) => {
-          const runs = get(mocks.threadRuns(key(ref)));
-          if (runs === null) return null;
-          const defaultRunSelection = {
-            instanceId: MockProviderInstanceId.make("codex"),
-            model: "gpt-5.4",
-          };
-          // A Claude-like session whose running turn takes steering.
-          return {
-            projection: {
-              thread: {
-                id: ref.threadId,
-                activeProviderThreadId: null,
-                modelSelection: {
-                  instanceId: MockProviderInstanceId.make("codex"),
-                  model: "current-model",
-                },
-              },
-              runs: runs.map((run) => ({ modelSelection: defaultRunSelection, ...run })),
-              messages: get(mocks.threadMessages(key(ref))),
-              providerThreads: [],
-              providerSessions: [
-                {
-                  id: "session",
-                  status: "running",
-                  capabilities: { turns: { supportsActiveSteering: true } },
-                },
-              ],
-              providerTurns: runs.flatMap((run) =>
-                run.activeAttemptId
-                  ? [{ runAttemptId: run.activeAttemptId, status: "running" }]
-                  : [],
-              ),
-            },
-          };
-        }),
-    },
+    environmentThreadDetails: createEnvironmentThreadDetailAtoms((environmentId, threadId) =>
+      mocks.threadState(`${environmentId}:${threadId}`),
+    ),
     environmentThreadShells: {
       threadShellAtom: () => Atom.make(null),
     },
@@ -128,8 +109,105 @@ const RUN = RunId.make("run-1");
 
 type HookResult = ReturnType<typeof useQueuedRunEdit>;
 
+const TEST_NOW = DateTime.makeUnsafe("2026-03-01T12:00:00.000Z");
+
+function makeProjection(
+  ref: ScopedThreadRef,
+  input: {
+    readonly runs: ReadonlyArray<RunStatus>;
+    readonly messages?: ReadonlyArray<unknown>;
+    readonly turnItems?: ReadonlyArray<unknown>;
+  },
+): OrchestrationV2ThreadProjection {
+  const base = makeThreadProjectionFixture();
+  return {
+    ...base,
+    thread: {
+      ...base.thread,
+      id: ref.threadId,
+      activeProviderThreadId: null,
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "current-model" },
+    },
+    runs: input.runs.map((run) => ({
+      modelSelection: savedContent("").modelSelection,
+      ...run,
+    })) as unknown as OrchestrationV2ThreadProjection["runs"],
+    messages: (input.messages ?? []) as unknown as OrchestrationV2ThreadProjection["messages"],
+    providerThreads: [],
+    providerSessions: [
+      {
+        id: "session",
+        status: "running",
+        capabilities: { turns: { supportsActiveSteering: true } },
+      },
+    ] as unknown as OrchestrationV2ThreadProjection["providerSessions"],
+    providerTurns: input.runs.flatMap((run) =>
+      run.activeAttemptId ? [{ runAttemptId: run.activeAttemptId, status: "running" }] : [],
+    ) as unknown as OrchestrationV2ThreadProjection["providerTurns"],
+    turnItems: (input.turnItems ?? []) as unknown as OrchestrationV2ThreadProjection["turnItems"],
+  };
+}
+
+function setThreadState(
+  ref: ScopedThreadRef,
+  input: {
+    readonly status?: EnvironmentThreadStatus;
+    readonly sequence?: number;
+    readonly error?: string | null;
+    readonly runs?: ReadonlyArray<RunStatus> | null;
+    readonly messages?: ReadonlyArray<unknown>;
+    readonly turnItems?: ReadonlyArray<unknown>;
+  },
+) {
+  const data =
+    input.runs === null
+      ? Option.none<OrchestrationV2ThreadProjection>()
+      : Option.some(
+          makeProjection(ref, {
+            runs: input.runs ?? [],
+            ...(input.messages ? { messages: input.messages } : {}),
+            ...(input.turnItems ? { turnItems: input.turnItems } : {}),
+          }),
+        );
+  appAtomRegistry.set(
+    mocks.threadState(runsKey(ref)),
+    AsyncResult.success({
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      status: input.status ?? "live",
+      sequence: input.sequence ?? 0,
+      error: input.error == null ? Option.none() : Option.some(input.error),
+      data,
+    }),
+  );
+}
+
+function makeUserMessage(
+  ref: ScopedThreadRef,
+  input: {
+    readonly id: MessageId;
+    readonly text: string;
+    readonly createdBy: "user" | "agent";
+    readonly creationSource: "web" | "mcp";
+  },
+) {
+  return {
+    id: input.id,
+    threadId: ref.threadId,
+    runId: null,
+    nodeId: null,
+    role: "user" as const,
+    text: input.text,
+    attachments: [],
+    streaming: false,
+    createdAt: TEST_NOW,
+    updatedAt: TEST_NOW,
+    createdBy: input.createdBy,
+    creationSource: input.creationSource,
+  };
+}
+
 function setRuns(ref: ScopedThreadRef, status: string) {
-  appAtomRegistry.set(mocks.threadRuns(runsKey(ref)), [{ id: RUN, status }]);
+  setThreadState(ref, { runs: [{ id: RUN, status }] });
 }
 
 function Harness(props: {
@@ -172,12 +250,27 @@ function Harness(props: {
   ) : null;
 }
 
+function setThreadMessages(ref: ScopedThreadRef, messages: ReadonlyArray<unknown>) {
+  const current = appAtomRegistry.get(mocks.threadState(runsKey(ref)));
+  if (!AsyncResult.isSuccess(current)) throw new Error("thread state is not loaded");
+  appAtomRegistry.set(
+    mocks.threadState(runsKey(ref)),
+    AsyncResult.success({
+      ...current.value,
+      data: Option.map(current.value.data, (projection) => ({
+        ...projection,
+        messages: messages as unknown as OrchestrationV2ThreadProjection["messages"],
+      })),
+    }),
+  );
+}
+
 function view(
   threadRef: ScopedThreadRef,
   hook: { current: HookResult | null },
-  messages: ReadonlyArray<unknown> = [],
+  messages?: ReadonlyArray<unknown>,
 ) {
-  appAtomRegistry.set(mocks.threadMessages(runsKey(threadRef)), messages);
+  if (messages) setThreadMessages(threadRef, messages);
   return (
     <AppAtomRegistryProvider>
       <Harness threadRef={threadRef} hookRef={hook} />
@@ -192,8 +285,6 @@ function setup() {
   useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
   setRuns(THREAD_A, "queued");
   setRuns(THREAD_B, "queued");
-  appAtomRegistry.set(mocks.threadMessages(runsKey(THREAD_A)), []);
-  appAtomRegistry.set(mocks.threadMessages(runsKey(THREAD_B)), []);
   return { hook: { current: null as HookResult | null } };
 }
 
@@ -301,10 +392,12 @@ describe("useQueuedRunEdit", () => {
       mocks.editQueuedRun.mockResolvedValue({ _tag: "Success" });
       mocks.promoteQueuedRun.mockResolvedValue({ _tag: "Success" });
       const activeRun = RunId.make("run-active");
-      appAtomRegistry.set(mocks.threadRuns(runsKey(THREAD_A)), [
-        { id: activeRun, status: "running", activeAttemptId: "attempt-1" },
-        { id: RUN, status: "queued" },
-      ]);
+      setThreadState(THREAD_A, {
+        runs: [
+          { id: activeRun, status: "running", activeAttemptId: "attempt-1" },
+          { id: RUN, status: "queued" },
+        ],
+      });
       await using _screen = await render(view(THREAD_A, hook));
       await beginChangedEdit(hook);
       await act(() => requireHook(hook).saveEdit(savedContent("changed"), () => {}, submission));
@@ -320,6 +413,308 @@ describe("useQueuedRunEdit", () => {
       expect(mocks.editQueuedRun.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.promoteQueuedRun.mock.invocationCallOrder[0]!,
       );
+    },
+  );
+
+  it("alternate-submit after editing skips promotion when the queued row is ineligible to steer", async () => {
+    const { hook } = setup();
+    mocks.editQueuedRun.mockResolvedValue({ _tag: "Success" });
+    mocks.promoteQueuedRun.mockResolvedValue({ _tag: "Success" });
+    const activeRun = RunId.make("run-active");
+    setThreadState(THREAD_A, {
+      runs: [
+        {
+          id: activeRun,
+          status: "running",
+          activeAttemptId: "attempt-1",
+          demandId: "demand:owner",
+        },
+        { id: RUN, status: "queued", demandId: "demand:other" },
+      ],
+    });
+    await using _screen = await render(view(THREAD_A, hook));
+    await beginChangedEdit(hook);
+    await act(() =>
+      requireHook(hook).saveEdit(savedContent("changed"), () => {}, {
+        dispatchMode: "steer",
+        submissionIntent: "alternate",
+      }),
+    );
+    expect(mocks.editQueuedRun).toHaveBeenCalledOnce();
+    expect(mocks.promoteQueuedRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { scenario: "mounted_projection_first", expectsPromote: true },
+    { scenario: "mounted_ack_first", expectsPromote: true },
+    { scenario: "remounted_with_cache", expectsPromote: true },
+    { scenario: "remounted_without_cache", expectsPromote: true },
+    { scenario: "remounted_with_stop", expectsPromote: false },
+  ] as const)(
+    "alternate-submit reads one atomic EnvironmentThreadState across delivery and remount lifecycles ($scenario)",
+    async ({ scenario, expectsPromote }) => {
+      const { hook } = setup();
+      mocks.promoteQueuedRun.mockResolvedValue({ _tag: "Success" });
+      const activeRun = RunId.make("run-active");
+      const messageId = MessageId.make("message-1");
+      const activeMessage = makeUserMessage(THREAD_A, {
+        id: MessageId.make("message-active"),
+        text: "Active turn",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const agentEditedMessage = makeUserMessage(THREAD_A, {
+        id: messageId,
+        text: "original",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const personEditedMessage = makeUserMessage(THREAD_A, {
+        id: messageId,
+        text: "changed",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const runs: ReadonlyArray<RunStatus> = [
+        {
+          id: activeRun,
+          status: "running",
+          activeAttemptId: "attempt-1",
+          userMessageId: activeMessage.id,
+          demandId: "demand:active",
+        },
+        { id: RUN, status: "queued", userMessageId: messageId },
+      ];
+      const stopTurnItems =
+        scenario === "remounted_with_stop"
+          ? [
+              {
+                id: TurnItemId.make("item-stop"),
+                threadId: THREAD_A.threadId,
+                runId: activeRun,
+                runAttemptId: null,
+                nodeId: null,
+                type: "run_interrupt_request" as const,
+                status: "running" as const,
+                message: "User stopped the run",
+                createdAt: TEST_NOW,
+                updatedAt: TEST_NOW,
+              },
+            ]
+          : [];
+
+      setThreadState(THREAD_A, {
+        status: "live",
+        sequence: 10,
+        runs,
+        messages: [
+          activeMessage,
+          scenario === "remounted_with_stop" ? personEditedMessage : agentEditedMessage,
+        ],
+      });
+
+      let resolveEdit!: (value: {
+        readonly _tag: "Success";
+        readonly value: { readonly sequence: number };
+      }) => void;
+      mocks.editQueuedRun.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveEdit = resolve;
+          }),
+      );
+
+      await using screen = await render(view(THREAD_A, hook));
+      await beginChangedEdit(hook);
+      const setThreadError = vi.fn();
+      const savePromise = requireHook(hook).saveEdit(savedContent("changed"), setThreadError, {
+        dispatchMode: "steer",
+        submissionIntent: "alternate",
+      });
+      await vi.waitFor(() => expect(mocks.editQueuedRun).toHaveBeenCalledOnce());
+
+      if (scenario.startsWith("remounted_")) {
+        // Release the view's thread subscriptions mid-save, then simulate cached/empty state on remount.
+        await screen.rerender(<AppAtomRegistryProvider>{null}</AppAtomRegistryProvider>);
+        if (scenario === "remounted_without_cache") {
+          setThreadState(THREAD_A, { status: "empty", sequence: 0, runs: null });
+        } else {
+          setThreadState(THREAD_A, {
+            status: "cached",
+            sequence: 10,
+            runs,
+            messages: [
+              activeMessage,
+              scenario === "remounted_with_stop" ? personEditedMessage : agentEditedMessage,
+            ],
+          });
+        }
+        await screen.rerender(view(THREAD_A, hook));
+      }
+
+      if (scenario === "mounted_projection_first") {
+        await act(async () => {
+          setThreadState(THREAD_A, {
+            status: "live",
+            sequence: 11,
+            runs,
+            messages: [activeMessage, personEditedMessage],
+          });
+          resolveEdit({ _tag: "Success", value: { sequence: 11 } });
+          await savePromise;
+        });
+      } else {
+        await act(async () => {
+          resolveEdit({ _tag: "Success", value: { sequence: 11 } });
+          await Promise.resolve();
+        });
+        expect(mocks.promoteQueuedRun).not.toHaveBeenCalled();
+        await act(async () => {
+          setThreadState(THREAD_A, {
+            status: "live",
+            sequence: 11,
+            runs,
+            messages: [activeMessage, personEditedMessage],
+            turnItems: stopTurnItems,
+          });
+          await savePromise;
+        });
+      }
+
+      expect(setThreadError).toHaveBeenCalledWith(THREAD_A.threadId, null);
+      expect(setThreadError).toHaveBeenCalledOnce();
+      if (expectsPromote) {
+        expect(mocks.promoteQueuedRun).toHaveBeenCalledExactlyOnceWith({
+          environmentId: ENV,
+          input: { threadId: THREAD_A.threadId, queuedRunId: RUN, targetRunId: activeRun },
+        });
+      } else {
+        expect(mocks.promoteQueuedRun).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([
+    { failure: "stream_error", remount: false },
+    { failure: "stream_error", remount: true },
+    { failure: "timeout", remount: false },
+    { failure: "timeout", remount: true },
+  ] as const)(
+    "shows persistent toast feedback without reading stale eligibility on $failure (remount: $remount)",
+    async ({ failure, remount }) => {
+      const { hook } = setup();
+      mocks.promoteQueuedRun.mockResolvedValue({ _tag: "Success" });
+      const activeRun = RunId.make("run-active");
+      const messageId = MessageId.make("message-1");
+      const activeMessage = makeUserMessage(THREAD_A, {
+        id: MessageId.make("message-active"),
+        text: "Active turn",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const personMessage = makeUserMessage(THREAD_A, {
+        id: messageId,
+        text: "original",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const runs: ReadonlyArray<RunStatus> = [
+        {
+          id: activeRun,
+          status: "running",
+          activeAttemptId: "attempt-1",
+          userMessageId: activeMessage.id,
+        },
+        { id: RUN, status: "queued", userMessageId: messageId },
+      ];
+      // Pre-edit projection is already eligible, proving failure handling refuses stale sequence 10 state.
+      setThreadState(THREAD_A, {
+        status: "live",
+        sequence: 10,
+        runs,
+        messages: [activeMessage, personMessage],
+      });
+
+      let resolveEdit!: (value: {
+        readonly _tag: "Success";
+        readonly value: { readonly sequence: number };
+      }) => void;
+      mocks.editQueuedRun.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveEdit = resolve;
+          }),
+      );
+
+      const addedToastIds: Array<string> = [];
+      const originalAdd = toastManager.add.bind(toastManager);
+      using _toastSpy = vi.spyOn(toastManager, "add").mockImplementation((options) => {
+        const id = originalAdd(options);
+        addedToastIds.push(id);
+        return id;
+      });
+      using _toastCleanup = {
+        [Symbol.dispose]: () => {
+          for (const id of addedToastIds) toastManager.close(id);
+        },
+      };
+
+      await using screen = await render(<ToastProvider>{view(THREAD_A, hook)}</ToastProvider>);
+      await beginChangedEdit(hook);
+      const savePromise = requireHook(hook).saveEdit(savedContent("changed"), () => {}, {
+        dispatchMode: "steer",
+        submissionIntent: "alternate",
+      });
+      await vi.waitFor(() => expect(mocks.editQueuedRun).toHaveBeenCalledOnce());
+
+      if (remount) {
+        // Simulate ChatView unmounting and remounting while ToastProvider stays mounted in the app shell.
+        await screen.rerender(
+          <ToastProvider>
+            <AppAtomRegistryProvider>{null}</AppAtomRegistryProvider>
+          </ToastProvider>,
+        );
+        await screen.rerender(<ToastProvider>{view(THREAD_A, hook)}</ToastProvider>);
+      }
+
+      if (failure === "timeout") {
+        using _timers = fakeTimers();
+        await act(async () => {
+          resolveEdit({ _tag: "Success", value: { sequence: 11 } });
+          await Promise.resolve();
+        });
+        expect(mocks.promoteQueuedRun).not.toHaveBeenCalled();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(5_000);
+          await savePromise;
+        });
+      } else {
+        await act(async () => {
+          resolveEdit({ _tag: "Success", value: { sequence: 11 } });
+          await Promise.resolve();
+        });
+        expect(mocks.promoteQueuedRun).not.toHaveBeenCalled();
+        await act(async () => {
+          setThreadState(THREAD_A, {
+            status: "synchronizing",
+            sequence: 10,
+            error: "Stream disconnected",
+            runs,
+            messages: [activeMessage, personMessage],
+          });
+          await savePromise;
+        });
+      }
+
+      expect(mocks.promoteQueuedRun).not.toHaveBeenCalled();
+      await expect.element(screen.getByText("Queued message saved, not sent now")).toBeVisible();
+      await expect
+        .element(
+          screen.getByText(
+            "The edited message was saved, but the thread could not sync to send it now.",
+          ),
+        )
+        .toBeVisible();
     },
   );
 

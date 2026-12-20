@@ -5,7 +5,10 @@ import * as DateTime from "effect/DateTime";
 import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
+  deriveUndeliveredDelegatedResults,
+  isRunningChildThread,
   monitorHoldsWakeCompletion,
+  UNDELIVERED_RESULTS_SAMPLE_LIMIT,
 } from "./orchestrationV2PendingBackgroundWork.ts";
 
 describe("backgroundWorkHoldsCompletion", () => {
@@ -599,5 +602,199 @@ describe("derivePendingBackgroundWork kinds", () => {
         }),
       ).toEqual([]);
     });
+  });
+
+  it("derives compact undelivered delegated results separately from executing background work", () => {
+    const startedAt = DateTime.makeUnsafe("2026-12-20T12:18:18.201Z");
+    const completedFirst = DateTime.makeUnsafe("2026-12-20T12:26:51.210Z");
+    const completedSecond = DateTime.makeUnsafe("2026-12-20T12:30:16.500Z");
+    const wakeMessageId = "message:wake" as never;
+    const subagents = [
+      {
+        id: "node:rethink" as never,
+        runId: "run-1" as never,
+        origin: "app_owned" as const,
+        status: "completed" as const,
+        title: "Worktree queue · first principles",
+        childThreadId: "thread:rethink" as never,
+        completionDelivery: { state: "claimed" as const, observedByRunId: null },
+        completedAt: completedFirst,
+        updatedAt: completedFirst,
+      },
+      {
+        id: "node:cmd" as never,
+        runId: "run-1" as never,
+        origin: "app_owned" as const,
+        status: "completed" as const,
+        title: "check:changed",
+        childThreadId: null,
+        command: { command: "vp run check:changed" },
+        completionDelivery: { state: "pending" as const, observedByRunId: null },
+        completedAt: completedSecond,
+        updatedAt: completedSecond,
+      },
+      {
+        id: "node:delivered" as never,
+        runId: "run-1" as never,
+        origin: "app_owned" as const,
+        status: "completed" as const,
+        title: "Worktree queue · builder",
+        childThreadId: "thread:builder" as never,
+        completionDelivery: { state: "delivered" as const, observedByRunId: null },
+        completedAt: startedAt,
+        updatedAt: startedAt,
+      },
+      {
+        id: "node:native" as never,
+        runId: "run-1" as never,
+        origin: "provider_native" as const,
+        status: "completed" as const,
+        title: "Native agent",
+        childThreadId: null,
+        completionDelivery: { state: "claimed" as const, observedByRunId: null },
+        completedAt: startedAt,
+        updatedAt: startedAt,
+      },
+    ];
+    const openOwner = {
+      id: "run-1" as never,
+      status: "completed" as const,
+      delegatedCompletion: {
+        disposition: "open" as const,
+        delivery: { generation: 1, messageId: wakeMessageId, taskIds: ["node:rethink" as never] },
+      },
+    };
+
+    const summary = deriveUndeliveredDelegatedResults({
+      runs: [openOwner, { id: "run-2" as never, status: "completed" }],
+      subagents,
+    });
+
+    expect(summary).toEqual({
+      count: 2,
+      counts: { subagent: 1, command: 1 },
+      oldestCompletedAt: completedFirst,
+      items: [
+        {
+          taskId: "node:rethink",
+          kind: "subagent",
+          label: "Worktree queue · first principles",
+          childThreadId: "thread:rethink",
+          completedAt: completedFirst,
+        },
+        {
+          taskId: "node:cmd",
+          kind: "command",
+          label: "check:changed",
+          completedAt: completedSecond,
+        },
+      ],
+    });
+    expect(
+      isRunningChildThread({
+        archivedAt: null,
+        deletedAt: null,
+        status: "completed",
+        pendingRuntimeRequest: null,
+        pendingBackgroundTasks: [],
+        undeliveredResults: summary,
+      }),
+    ).toBe(true);
+
+    // Still retained when a later run is queued (update drain) or rolled back.
+    for (const laterStatus of ["queued", "rolled_back"] as const) {
+      expect(
+        deriveUndeliveredDelegatedResults({
+          runs: [openOwner, { id: "run-2" as never, status: laterStatus }],
+          subagents,
+        }),
+      ).toEqual(summary);
+    }
+
+    // Once a live wake run is actively delivering the claimed task, only the unreserved pending task remains.
+    expect(
+      deriveUndeliveredDelegatedResults({
+        runs: [
+          openOwner,
+          { id: "run-3" as never, status: "running", userMessageId: wakeMessageId },
+        ],
+        subagents,
+      }),
+    ).toEqual({
+      count: 1,
+      counts: { subagent: 0, command: 1 },
+      oldestCompletedAt: completedSecond,
+      items: [
+        {
+          taskId: "node:cmd",
+          kind: "command",
+          label: "check:changed",
+          completedAt: completedSecond,
+        },
+      ],
+    });
+
+    // Caps the sample while preserving exact per-kind totals and capping remoteChild labels.
+    const many = [
+      ...Array.from({ length: UNDELIVERED_RESULTS_SAMPLE_LIMIT }, (_, index) => ({
+        id: `node:many-${index}` as never,
+        runId: "run-1" as never,
+        origin: "app_owned" as const,
+        status: "completed" as const,
+        title: `Task ${index}`,
+        childThreadId: `thread:many-${index}` as never,
+        ...(index === 0
+          ? {
+              remoteChild: {
+                environmentId: "env:remote" as never,
+                threadId: "thread:remote" as never,
+                label: "r".repeat(20_000),
+              },
+            }
+          : {}),
+        completionDelivery: { state: "pending" as const, observedByRunId: null },
+        completedAt: DateTime.add(completedFirst, { seconds: index }),
+        updatedAt: DateTime.add(completedFirst, { seconds: index }),
+      })),
+      {
+        id: "node:many-cmd" as never,
+        runId: "run-1" as never,
+        origin: "app_owned" as const,
+        status: "completed" as const,
+        title: "vp test",
+        childThreadId: null,
+        command: { command: "vp test" },
+        completionDelivery: { state: "pending" as const, observedByRunId: null },
+        completedAt: DateTime.add(completedFirst, { seconds: UNDELIVERED_RESULTS_SAMPLE_LIMIT }),
+        updatedAt: DateTime.add(completedFirst, { seconds: UNDELIVERED_RESULTS_SAMPLE_LIMIT }),
+      },
+    ];
+    const capped = deriveUndeliveredDelegatedResults({ runs: [openOwner], subagents: many });
+    expect(capped?.count).toBe(UNDELIVERED_RESULTS_SAMPLE_LIMIT + 1);
+    expect(capped?.counts).toEqual({ subagent: UNDELIVERED_RESULTS_SAMPLE_LIMIT, command: 1 });
+    expect(capped?.items).toHaveLength(UNDELIVERED_RESULTS_SAMPLE_LIMIT);
+    expect(capped?.items[0]?.remoteChild?.label.length).toBe(200);
+
+    // Excluded once the owning run's cohort is stopped or disposed, or the owner run rolled back.
+    for (const owner of [
+      {
+        id: "run-1" as never,
+        status: "completed" as const,
+        delegatedCompletion: { disposition: "stopped" as const },
+      },
+      {
+        id: "run-1" as never,
+        status: "completed" as const,
+        delegatedCompletion: { disposition: "disposed" as const },
+      },
+      { id: "run-1" as never, status: "rolled_back" as const },
+    ]) {
+      expect(
+        deriveUndeliveredDelegatedResults({
+          runs: [owner, { id: "run-2" as never, status: "completed" }],
+          subagents,
+        }),
+      ).toBeUndefined();
+    }
   });
 });

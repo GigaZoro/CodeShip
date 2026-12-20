@@ -12,9 +12,17 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { presentThreadShell, resolveThreadWorkingStartedAt } from "./models.ts";
+import {
+  presentThreadShell,
+  resolveThreadWorkingStartedAt,
+  threadShellBlocksMergeBack,
+} from "./models.ts";
 import { v2Projection, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
-import { deriveLatestThreadRun, deriveThreadRuntime } from "./threadExecution.ts";
+import {
+  deriveLatestThreadRun,
+  deriveThreadRuntime,
+  threadRuntimeHasInterruptibleRun,
+} from "./threadExecution.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import { derivePendingThreadRequests } from "./threadRequests.ts";
 import { canSnooze, effectiveSnoozed } from "./threadSettled.ts";
@@ -224,6 +232,98 @@ describe("V2 client presentation", () => {
     expect(shell.pendingBackgroundTasks).toEqual([
       { taskId: "bg-1", description: "Watch build", kind: "monitor", awaited: true },
     ]);
+  });
+
+  it("keeps a running parent interruptible when a finished sibling awaits delivery", () => {
+    const runId = RunId.make("run-live-parent");
+    const undeliveredResults = {
+      count: 1,
+      counts: { subagent: 1, command: 0 },
+      items: [{ taskId: "node:sibling", kind: "subagent" as const, label: "Sibling" }],
+    };
+    const shell = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      latestRunId: runId,
+      activeRunId: runId,
+      activityRunStatus: "running",
+      status: "running",
+      pendingBackgroundTasks: [],
+      undeliveredResults,
+    });
+
+    expect(shell.runtime).toMatchObject({ status: "running", activeRunId: runId });
+    expect(threadRuntimeHasInterruptibleRun(shell.runtime)).toBe(true);
+    expect(shell.undeliveredResults).toEqual(undeliveredResults);
+  });
+
+  it("keeps a queued parent out of idle and blocks Bring back even with undelivered results or live background work", () => {
+    const queuedRunId = RunId.make("run-queued-parent");
+    const undeliveredResults = {
+      count: 1,
+      counts: { subagent: 1, command: 0 },
+      items: [{ taskId: "node:sibling", kind: "subagent" as const, label: "Sibling" }],
+    };
+
+    const queuedWithUndelivered = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      latestRunId: queuedRunId,
+      activeRunId: null,
+      status: "queued",
+      pendingBackgroundTasks: [],
+      undeliveredResults,
+    });
+    expect(queuedWithUndelivered.runtime?.status).toBe("queued");
+    expect(threadShellBlocksMergeBack(queuedWithUndelivered)).toBe(true);
+
+    const queuedWithLiveBackground = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      latestRunId: queuedRunId,
+      activeRunId: null,
+      status: "queued",
+      pendingBackgroundTasks: [{ taskId: "bg-1", kind: "subagent", description: "Running child" }],
+    });
+    expect(queuedWithLiveBackground.runtime?.status).toBe("idle");
+    expect(queuedWithLiveBackground.latestRun?.status).toBe("queued");
+    expect(threadShellBlocksMergeBack(queuedWithLiveBackground)).toBe(true);
+
+    const idleWithUndelivered = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      latestRunId: RunId.make("run-done"),
+      activeRunId: null,
+      status: "completed",
+      pendingBackgroundTasks: [],
+      undeliveredResults,
+    });
+    expect(idleWithUndelivered.runtime?.status).toBe("idle");
+    expect(threadShellBlocksMergeBack(idleWithUndelivered)).toBe(false);
+
+    // An older drain-held or manually held queued run behind a newer completed run still sets
+    // `hasQueuedRuns`, so Bring back stays blocked even though `latestRun` and `runtime` completed.
+    const completedWithOlderQueuedRun = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      latestRunId: RunId.make("run-person-completed"),
+      activeRunId: null,
+      status: "completed",
+      hasQueuedRuns: true,
+      pendingBackgroundTasks: [],
+    });
+    expect(completedWithOlderQueuedRun.runtime?.status).toBe("completed");
+    expect(completedWithOlderQueuedRun.latestRun?.status).toBe("completed");
+    expect(completedWithOlderQueuedRun.hasQueuedRuns).toBe(true);
+    expect(threadShellBlocksMergeBack(completedWithOlderQueuedRun)).toBe(true);
+
+    // A persisted `waiting` run whose live background work parks `runtime.status` at `idle`
+    // still blocks merge-back on the server (`isActiveRun`), so the client guard matches.
+    const waitingWithLiveBackground = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      latestRunId: RunId.make("run-waiting-parent"),
+      activeRunId: null,
+      status: "waiting",
+      pendingBackgroundTasks: [{ taskId: "bg-wait", kind: "subagent", description: "Child" }],
+    });
+    expect(waitingWithLiveBackground.runtime?.status).toBe("idle");
+    expect(waitingWithLiveBackground.latestRun?.status).toBe("waiting");
+    expect(threadShellBlocksMergeBack(waitingWithLiveBackground)).toBe(true);
   });
 
   it("derives execution summaries without wrapping or copying the projection", () => {

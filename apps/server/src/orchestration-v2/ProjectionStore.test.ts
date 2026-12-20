@@ -70,6 +70,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { identifyFailureCause } from "../failures/causeKey.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { isLiveCallerShell } from "../mcp/threadAccess.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
   buildBoundedThreadProjection,
@@ -11730,6 +11731,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]) {
         assert.equal(heldShell.latestRunId, runId);
         assert.equal(heldShell.status, "completed");
+        assert.equal(heldShell.queueHeld, true);
+        assert.equal(heldShell.hasQueuedRuns, true);
       }
 
       yield* projectionStore.apply({
@@ -11752,6 +11755,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]) {
         assert.isNull(onlyHeldShell.latestRunId);
         assert.equal(onlyHeldShell.status, "idle");
+        assert.equal(onlyHeldShell.hasQueuedRuns, true);
       }
 
       yield* projectionStore.apply({
@@ -18101,6 +18105,348 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           waiting: true,
         })).find((row) => row.id === threadId);
         assert.isUndefined(afterPriorWork?.scheduledTaskFallbackModelSelections);
+      }),
+  );
+
+  it.effect(
+    "keeps finished delegated tasks awaiting delivery in shells and settlement until delivered",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:undelivered-delegates");
+        const run1Id = RunId.make("run:undelivered-delegates:1");
+        const run2Id = RunId.make("run:undelivered-delegates:2");
+        const queuedRunId = RunId.make("run:undelivered-delegates:3");
+        const subagentId = NodeId.make("node:undelivered-delegates:subagent");
+        const childThreadId = ThreadId.make("thread:undelivered-delegates:child");
+        const at = DateTime.makeUnsafe("2026-12-20T12:25:00.000Z");
+        const later = DateTime.makeUnsafe("2026-12-20T12:30:00.000Z");
+
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: at,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project:undelivered-delegates"),
+            title: "Undelivered delegates",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: at,
+            updatedAt: at,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:run1"),
+          type: "run.updated",
+          threadId,
+          runId: run1Id,
+          providerInstanceId,
+          occurredAt: at,
+          payload: {
+            id: run1Id,
+            threadId,
+            ordinal: 1,
+            userMessageId: MessageId.make("message:undelivered-delegates:1"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "completed",
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: at,
+            startedAt: at,
+            completedAt: at,
+            checkpointId: null,
+            contextHandoffId: null,
+            delegatedCompletion: {
+              disposition: "open",
+              nextGeneration: 2,
+              delivery: {
+                generation: 1,
+                messageId: MessageId.make("message:undelivered-delegates:wake"),
+                taskIds: [subagentId],
+              },
+            },
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:run2"),
+          type: "run.updated",
+          threadId,
+          runId: run2Id,
+          providerInstanceId,
+          occurredAt: at,
+          payload: {
+            id: run2Id,
+            threadId,
+            ordinal: 2,
+            userMessageId: MessageId.make("message:undelivered-delegates:2"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "completed",
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: at,
+            startedAt: at,
+            completedAt: at,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const subagentPayload = {
+          id: subagentId,
+          threadId,
+          runId: run1Id,
+          parentNodeId: NodeId.make("node:undelivered-delegates:root"),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId,
+          nativeTaskRef: null,
+          prompt: "Inspect prior art",
+          title: "Worktree queue · prior art",
+          model: null,
+          status: "completed" as const,
+          result: "Done",
+          completionDelivery: { state: "claimed" as const, observedByRunId: null },
+          startedAt: at,
+          completedAt: later,
+          updatedAt: later,
+        };
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:subagent-claimed"),
+          type: "subagent.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: subagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: later,
+          payload: subagentPayload,
+        });
+
+        const expectedUndelivered = {
+          count: 1,
+          counts: { subagent: 1, command: 0 },
+          oldestCompletedAt: later,
+          items: [
+            {
+              taskId: String(subagentId),
+              kind: "subagent" as const,
+              label: "Worktree queue · prior art",
+              childThreadId,
+              completedAt: later,
+            },
+          ],
+        };
+        const shellIdle = yield* store.getThreadShell(threadId);
+        const [candidateIdle] = yield* store.getSettlementCandidates(threadId);
+        // Finished results stay separate from pendingBackgroundTasks so they never grant live MCP authority.
+        assert.deepEqual(shellIdle?.pendingBackgroundTasks, []);
+        assert.deepEqual(shellIdle?.undeliveredResults, expectedUndelivered);
+        assert.isFalse(isLiveCallerShell(shellIdle, providerInstanceId));
+        assert.equal(shellIdle?.status, "completed");
+        assert.deepEqual(candidateIdle?.pendingBackgroundTasks, shellIdle?.pendingBackgroundTasks);
+        yield* assertShellIndexCoversShells();
+
+        // SQL and TS must agree on claimed cohort membership and cap oversized remote labels.
+        const straySubagentId = NodeId.make("node:undelivered-delegates:stray");
+        const strayAt = DateTime.add(later, { seconds: 1 });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:subagent-stray"),
+          type: "subagent.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: straySubagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: strayAt,
+          payload: {
+            ...subagentPayload,
+            id: straySubagentId,
+            childThreadId: null,
+            remoteChild: {
+              environmentId: EnvironmentId.make("env:remote"),
+              threadId: ThreadId.make("thread:remote-child"),
+              label: "m".repeat(500),
+            },
+            title: "Stray claimed sibling",
+            completedAt: strayAt,
+            updatedAt: strayAt,
+          },
+        });
+        const wakeRunId = RunId.make("run:undelivered-delegates:wake");
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:wake-running"),
+          type: "run.updated",
+          threadId,
+          runId: wakeRunId,
+          providerInstanceId,
+          occurredAt: strayAt,
+          payload: {
+            id: wakeRunId,
+            threadId,
+            ordinal: 4,
+            userMessageId: MessageId.make("message:undelivered-delegates:wake"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "running",
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: strayAt,
+            startedAt: strayAt,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const shellDuringWake = yield* store.getThreadShell(threadId);
+        // Only `subagentId` is in `delivery.taskIds`; `straySubagentId` remains owed and its remote label is capped.
+        assert.equal(shellDuringWake?.undeliveredResults?.count, 1);
+        assert.equal(
+          shellDuringWake?.undeliveredResults?.items[0]?.taskId,
+          String(straySubagentId),
+        );
+        assert.equal(shellDuringWake?.undeliveredResults?.items[0]?.remoteChild?.label.length, 200);
+        yield* assertShellIndexCoversShells();
+
+        // Finish the wake run and clear the stray task so the rest of the lifecycle checks stay isolated.
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:wake-completed"),
+          type: "run.updated",
+          threadId,
+          runId: wakeRunId,
+          providerInstanceId,
+          occurredAt: strayAt,
+          payload: {
+            id: wakeRunId,
+            threadId,
+            ordinal: 4,
+            userMessageId: MessageId.make("message:undelivered-delegates:wake"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "completed",
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: strayAt,
+            startedAt: strayAt,
+            completedAt: strayAt,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:stray-delivered"),
+          type: "subagent.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: straySubagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: strayAt,
+          payload: {
+            ...subagentPayload,
+            id: straySubagentId,
+            childThreadId: null,
+            title: "Stray claimed sibling",
+            completionDelivery: { state: "delivered" as const, observedByRunId: null },
+            completedAt: strayAt,
+            updatedAt: strayAt,
+          },
+        });
+
+        // Both the shell read and `may_be_live` hit the sparse partial index instead of scanning settled rows.
+        const sql = yield* SqlClient.SqlClient;
+        const plan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT subagent.thread_id
+          FROM orchestration_v2_projection_subagents subagent
+          WHERE subagent.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+            AND subagent.completion_delivery_state IN ('pending', 'claimed')
+            AND subagent.origin = 'app_owned'
+        `;
+        assert.isTrue(
+          plan.some((row) =>
+            row.detail.includes("orchestration_v2_projection_subagents_undelivered_idx"),
+          ),
+          `Expected partial undelivered index in query plan, got: ${plan.map((r) => r.detail).join(" | ")}`,
+        );
+
+        // Sending a follow-up queued during update drain keeps the finished task visible.
+        const queuedAt = DateTime.add(later, { seconds: 5 });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:run3-queued"),
+          type: "run.updated",
+          threadId,
+          runId: queuedRunId,
+          providerInstanceId,
+          occurredAt: queuedAt,
+          payload: {
+            id: queuedRunId,
+            threadId,
+            ordinal: 5,
+            userMessageId: MessageId.make("message:undelivered-delegates:3"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "queued",
+            queueHeldByUpdateDrain: true,
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: queuedAt,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const shellQueued = yield* store.getThreadShell(threadId);
+        assert.deepEqual(shellQueued?.pendingBackgroundTasks, []);
+        assert.deepEqual(shellQueued?.undeliveredResults, expectedUndelivered);
+        assert.equal(shellQueued?.status, "queued");
+        yield* assertShellIndexCoversShells();
+
+        // Once delivered, the finished task clears undeliveredResults everywhere.
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:subagent-delivered"),
+          type: "subagent.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: subagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: DateTime.add(later, { seconds: 10 }),
+          payload: {
+            ...subagentPayload,
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            updatedAt: DateTime.add(later, { seconds: 10 }),
+          },
+        });
+        const shellDelivered = yield* store.getThreadShell(threadId);
+        assert.deepEqual(shellDelivered?.pendingBackgroundTasks, []);
+        assert.isUndefined(shellDelivered?.undeliveredResults);
+        yield* assertShellIndexCoversShells();
       }),
   );
 });

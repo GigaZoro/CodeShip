@@ -48,11 +48,11 @@ export function resolveThreadStatus(thread: ThreadStatusInput): ThreadStatus {
   }
   if (
     thread.runtime !== null &&
-    ["preparing", "queued", "starting", "running", "waiting"].includes(thread.runtime.status)
+    ["preparing", "starting", "running", "waiting"].includes(thread.runtime.status)
   ) {
     return "working";
   }
-  if (thread.runtime?.status === "idle") {
+  if (thread.runtime?.status === "idle" || thread.runtime?.status === "queued") {
     return "waiting";
   }
   if (thread.runtime?.status === "failed") {
@@ -128,11 +128,18 @@ export function isThreadWaitingOnWork(thread: {
   readonly pendingBackgroundTasks?:
     | ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>
     | undefined;
+  readonly undeliveredResults?:
+    | Pick<NonNullable<EnvironmentThreadShell["undeliveredResults"]>, "count">
+    | undefined;
 }): boolean {
+  const status = thread.runtime?.status;
+  const hasExecutingRun =
+    status === "preparing" || status === "starting" || status === "running" || status === "waiting";
   return (
-    (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) ||
-    (thread.runtime?.status !== "failed" &&
-      backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []))
+    (status === "running" && thread.blockedOnThreadWait === true) ||
+    (status !== "failed" &&
+      (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ||
+        (!hasExecutingRun && (thread.undeliveredResults?.count ?? 0) > 0)))
   );
 }
 
@@ -140,11 +147,17 @@ type HeldWorkInput = {
   readonly pendingBackgroundTasks?:
     | ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>
     | undefined;
+  readonly undeliveredResults?:
+    | Pick<NonNullable<EnvironmentThreadShell["undeliveredResults"]>, "count">
+    | undefined;
 };
 
 /** How many child threads and tasks the thread's run waits on, as "Waiting on N" counts them. */
 export function threadWaitingOnCount(thread: HeldWorkInput): number {
-  return (thread.pendingBackgroundTasks ?? []).filter(backgroundTaskHoldsCompletion).length;
+  return (
+    (thread.pendingBackgroundTasks ?? []).filter(backgroundTaskHoldsCompletion).length +
+    (thread.undeliveredResults?.count ?? 0)
+  );
 }
 
 export type HeldWorkItemState = "offline" | "needs_approval" | "needs_input" | "failed" | "stalled";
@@ -210,7 +223,7 @@ export function offlineWorkHeadline(
     : t("Waiting on {machine} · offline", { machine: remote.label });
 }
 
-/** A failed run that still holds work. A usage limit is not a failure, as `resolveThreadStatus` says. */
+/** A failed run that still holds executing work. A usage limit is not a failure, as `resolveThreadStatus` says. */
 export function isFailedThreadHoldingWork(
   thread: HeldWorkInput & {
     readonly runtime: Pick<
@@ -222,7 +235,7 @@ export function isFailedThreadHoldingWork(
   return (
     thread.runtime?.status === "failed" &&
     thread.runtime.lastErrorClass !== "usage_limit" &&
-    threadWaitingOnCount(thread) > 0
+    (thread.pendingBackgroundTasks ?? []).filter(backgroundTaskHoldsCompletion).length > 0
   );
 }
 

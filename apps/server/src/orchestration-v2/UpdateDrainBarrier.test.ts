@@ -974,3 +974,592 @@ it.effect(
       yield* releaseDrain(lease);
     }).pipe(Effect.provide(makeLayerTest())),
 );
+
+it.effect(
+  "marks every queued user run held when full drain blocks startNextQueuedRun and clears them once drain lifts",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const parent = yield* seedLiveParent("drain-multi-queued");
+
+      // Queue two user messages behind the live run before full drain starts (neither is marked held yet).
+      for (const index of [1, 2] as const) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`command:msg:drain-multi-${index}`),
+          threadId: parent.threadId,
+          messageId: MessageId.make(`message:drain-multi:${index}`),
+          text: `Queued ${index}`,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+          modelSelection,
+        });
+      }
+
+      const beforeDrain = yield* orchestrator.getThreadProjection(parent.threadId);
+      const queuedBeforeDrain = beforeDrain.runs.filter((run) => run.status === "queued");
+      assert.equal(queuedBeforeDrain.length, 2);
+      for (const run of queuedBeforeDrain) {
+        assert.equal(run.queueHeldByUpdateDrain, undefined);
+      }
+
+      // Acquire full drain while the parent is still running, then finish the parent run.
+      const lease = yield* acquireDrain(drain);
+      const parentRun = beforeDrain.runs.find((candidate) => candidate.id === parent.runId)!;
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:settle-parent:drain-multi-queued"),
+        events: [
+          {
+            id: EventId.make("event:settle-parent-run:drain-multi-queued"),
+            type: "run.updated",
+            threadId: parent.threadId,
+            runId: parent.runId,
+            nodeId: parent.rootNodeId,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...parentRun, status: "completed", completedAt: now },
+          },
+        ],
+      });
+
+      yield* orchestrator.resumeQueuedRuns;
+
+      const whileDraining = yield* orchestrator.getThreadProjection(parent.threadId);
+      const queuedWhileDraining = whileDraining.runs.filter((run) => run.status === "queued");
+      assert.equal(queuedWhileDraining.length, 2);
+      for (const run of queuedWhileDraining) {
+        assert.equal(run.queueHeldByUpdateDrain, true);
+      }
+
+      const promoted = yield* Effect.forkChild(
+        waitForRunStarting(parent.threadId, queuedWhileDraining[0]!.id),
+        { startImmediately: true },
+      );
+      yield* releaseDrain(lease);
+      yield* Fiber.join(promoted);
+
+      const afterRelease = yield* orchestrator.getThreadProjection(parent.threadId);
+      const firstRun = afterRelease.runs.find((run) => run.id === queuedWhileDraining[0]!.id);
+      const secondRun = afterRelease.runs.find((run) => run.id === queuedWhileDraining[1]!.id);
+      assert.equal(firstRun?.status, "starting");
+      assert.equal(firstRun?.queueHeldByUpdateDrain, undefined);
+      assert.equal(secondRun?.status, "queued");
+      assert.equal(secondRun?.queueHeldByUpdateDrain, undefined);
+    }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect(
+  "clears stale drain holds on person rows when a manual drain ends inside an automatic drain, even while an automatic head remains refused",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const threadId = yield* createIdleThread("drain-mixed-author-nested");
+
+      const automaticLease = yield* acquireDrain(drain, "automatic");
+      const manualLease = yield* acquireDrain(drain, "everything");
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:drain-mixed-agent"),
+        threadId,
+        messageId: MessageId.make("message:drain-mixed:agent"),
+        text: "Agent follow-up",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        modelSelection,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:drain-mixed-person"),
+        threadId,
+        messageId: MessageId.make("message:drain-mixed:person"),
+        text: "Mobile user follow-up",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "mobile",
+        modelSelection,
+      });
+
+      const duringManual = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(duringManual.runs.length, 2);
+      const agentRun = duringManual.runs[0]!;
+      const personRun = duringManual.runs[1]!;
+      assert.equal(agentRun.queueHeldByUpdateDrain, true);
+      assert.equal(personRun.queueHeldByUpdateDrain, true);
+
+      // End the manual drain while the automatic drain stays active. Resuming hits the refused
+      // agent head, yet must still reconcile and clear the person row's stale drain hold.
+      yield* releaseDrain(manualLease);
+      yield* orchestrator.resumeQueuedRuns;
+
+      const duringAutomatic = yield* orchestrator.getThreadProjection(threadId);
+      const automaticAgentRun = duringAutomatic.runs.find((run) => run.id === agentRun.id);
+      const automaticPersonRun = duringAutomatic.runs.find((run) => run.id === personRun.id);
+      assert.equal(automaticAgentRun?.status, "queued");
+      assert.equal(automaticAgentRun?.queueHeldByUpdateDrain, true);
+      assert.equal(automaticPersonRun?.status, "queued");
+      assert.equal(automaticPersonRun?.queueHeldByUpdateDrain, undefined);
+
+      // Send now on the mobile person's message succeeds while the automatic drain still holds the agent row.
+      const promoted = yield* Effect.forkChild(waitForRunStarting(threadId, personRun.id), {
+        startImmediately: true,
+      });
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make("command:send-now:drain-mixed-person"),
+        threadId,
+        runId: personRun.id,
+      });
+      yield* Fiber.join(promoted);
+
+      const afterSendNow = yield* orchestrator.getThreadProjection(threadId);
+      const startedPersonRun = afterSendNow.runs.find((run) => run.id === personRun.id)!;
+      assert.equal(startedPersonRun.status, "starting");
+      assert.equal(
+        afterSendNow.runs.find((run) => run.id === agentRun.id)?.queueHeldByUpdateDrain,
+        true,
+      );
+
+      // Even after the newer promoted user run completes while the older agent message remains
+      // drain-held, both shell readers report `hasQueuedRuns: true` so merge-back stays blocked.
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const completedAt = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:complete-person:drain-mixed-nested"),
+        events: [
+          {
+            id: EventId.make("event:complete-person:drain-mixed-nested"),
+            type: "run.updated",
+            threadId,
+            runId: personRun.id,
+            providerInstanceId: instanceId,
+            occurredAt: completedAt,
+            payload: { ...startedPersonRun, status: "completed", completedAt },
+          },
+        ],
+      });
+      const afterPersonComplete = yield* orchestrator.getThreadProjection(threadId);
+      const sqlShell = (yield* projectionStore.getShellSnapshot()).threads.find(
+        (row) => row.id === threadId,
+      )!;
+      const memoryShell = ProjectionStore.threadShellFromProjection(afterPersonComplete);
+      for (const shell of [sqlShell, memoryShell]) {
+        assert.equal(shell.latestRunId, personRun.id);
+        assert.equal(shell.status, "completed");
+        assert.equal(shell.hasQueuedRuns, true);
+      }
+
+      const agentPromoted = yield* Effect.forkChild(waitForRunStarting(threadId, agentRun.id), {
+        startImmediately: true,
+      });
+      yield* releaseDrain(automaticLease);
+      yield* Fiber.join(agentPromoted);
+
+      const afterAllStarted = yield* orchestrator.getThreadProjection(threadId);
+      const clearedSqlShell = (yield* projectionStore.getShellSnapshot()).threads.find(
+        (row) => row.id === threadId,
+      )!;
+      const clearedMemoryShell = ProjectionStore.threadShellFromProjection(afterAllStarted);
+      for (const shell of [clearedSqlShell, clearedMemoryShell]) {
+        assert.isUndefined(shell.hasQueuedRuns);
+      }
+    }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect(
+  "startup recovery strips obsolete queueHeldByUpdateDrain when converting a queued run into a manual hold",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const parent = yield* seedLiveParent("drain-recovery-manual-hold");
+
+      const lease = yield* acquireDrain(drain);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:drain-recovery-manual-hold"),
+        threadId: parent.threadId,
+        messageId: MessageId.make("message:drain-recovery-manual-hold"),
+        text: "Queued behind live turn during drain",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+      });
+
+      // Mark the queued run with queueHeldByUpdateDrain as can happen before a restart cuts the active run.
+      const beforeRestart = yield* orchestrator.getThreadProjection(parent.threadId);
+      const queuedBefore = beforeRestart.runs.find((run) => run.status === "queued")!;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:mark-drain:drain-recovery-manual-hold"),
+        events: [
+          {
+            id: EventId.make("event:mark-drain:drain-recovery-manual-hold"),
+            type: "run.updated",
+            threadId: parent.threadId,
+            runId: queuedBefore.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...queuedBefore, queueHeldByUpdateDrain: true },
+          },
+        ],
+      });
+      yield* releaseDrain(lease);
+
+      // Reconcile on startup with automatic continuation disabled (`ServerSettings.layerTest()` default).
+      yield* recovery.reconcile("startup");
+
+      const afterRecovery = yield* orchestrator.getThreadProjection(parent.threadId);
+      const recoveredQueued = afterRecovery.runs.find((run) => run.id === queuedBefore.id)!;
+      assert.equal(recoveredQueued.status, "queued");
+      assert.equal(recoveredQueued.queueHeld, true);
+      assert.equal(recoveredQueued.queueHeldByUpdateDrain, undefined);
+
+      // Because the stale drain flag was cleared, Send now can start the held run immediately.
+      const started = yield* Effect.forkChild(
+        waitForRunStarting(parent.threadId, queuedBefore.id),
+        {
+          startImmediately: true,
+        },
+      );
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make("command:send-now:drain-recovery-manual-hold"),
+        threadId: parent.threadId,
+        runId: queuedBefore.id,
+      });
+      yield* Fiber.join(started);
+    }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect(
+  "startup recovery clears a stale update-drain flag on an already-held queued run of an otherwise idle thread (upgrade path)",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const threadId = yield* createIdleThread("drain-upgrade-stale-held");
+
+      const lease = yield* acquireDrain(drain);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:drain-upgrade-stale-held"),
+        threadId,
+        messageId: MessageId.make("message:drain-upgrade-stale-held"),
+        text: "Held before upgrade with stale drain flag",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+      });
+      // Hold the run before releasing the drain so drain-release cleanup does not run yet; then
+      // persist the pre-upgrade double-held shape with drain inactive to simulate a cold boot.
+      const queuedRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      const { queueHeldByUpdateDrain: _dropDrain, ...heldOnly } = queuedRun;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:hold-before-release:drain-upgrade-stale-held"),
+        events: [
+          {
+            id: EventId.make("event:hold-before-release:drain-upgrade-stale-held"),
+            type: "run.updated",
+            threadId,
+            runId: queuedRun.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...heldOnly, queueHeld: true },
+          },
+        ],
+      });
+      yield* releaseDrain(lease);
+      yield* eventSink.write({
+        commandId: CommandId.make("command:seed-legacy-held-drain:drain-upgrade-stale-held"),
+        events: [
+          {
+            id: EventId.make("event:seed-legacy-held-drain:drain-upgrade-stale-held"),
+            type: "run.updated",
+            threadId,
+            runId: queuedRun.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...heldOnly, queueHeld: true, queueHeldByUpdateDrain: true },
+          },
+        ],
+      });
+
+      assert.include(yield* projectionStore.getRecoveryThreadIds("runtime"), threadId);
+
+      yield* recovery.reconcile("startup");
+
+      const afterUpgrade = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      assert.equal(afterUpgrade.status, "queued");
+      assert.equal(afterUpgrade.queueHeld, true);
+      assert.equal(afterUpgrade.queueHeldByUpdateDrain, undefined);
+
+      // Once cleared, the ordinary held-queue boot optimization excludes this thread again.
+      assert.notInclude(yield* projectionStore.getRecoveryThreadIds("runtime"), threadId);
+
+      const started = yield* Effect.forkChild(waitForRunStarting(threadId, queuedRun.id), {
+        startImmediately: true,
+      });
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make("command:send-now:drain-upgrade-stale-held"),
+        threadId,
+        runId: queuedRun.id,
+      });
+      yield* Fiber.join(started);
+    }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect(
+  "clears stale update-drain flags when an automatic drain releases while a promoted person run is still active",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const threadId = yield* createIdleThread("drain-release-during-active-turn");
+
+      const automaticLease = yield* acquireDrain(drain, "automatic");
+      const manualLease = yield* acquireDrain(drain, "everything");
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:drain-active-agent"),
+        threadId,
+        messageId: MessageId.make("message:drain-active:agent"),
+        text: "Agent message",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        modelSelection,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:drain-active-person"),
+        threadId,
+        messageId: MessageId.make("message:drain-active:person"),
+        text: "Person mobile message",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "mobile",
+        modelSelection,
+      });
+
+      const duringManual = yield* orchestrator.getThreadProjection(threadId);
+      const agentRun = duringManual.runs[0]!;
+      const personRun = duringManual.runs[1]!;
+
+      yield* releaseDrain(manualLease);
+      yield* orchestrator.resumeQueuedRuns;
+
+      const personPromoted = yield* Effect.forkChild(waitForRunStarting(threadId, personRun.id), {
+        startImmediately: true,
+      });
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make("command:send-now:drain-active-person"),
+        threadId,
+        runId: personRun.id,
+      });
+      yield* Fiber.join(personPromoted);
+
+      // The person run is actively starting while the agent row remains drain-held.
+      assert.include(yield* projectionStore.getRecoveryThreadIds("queued-runs"), threadId);
+
+      // Release the automatic drain while the person run is STILL active.
+      const drainCleared = yield* Effect.forkChild(
+        eventSink.stream({ threadId, eventType: "run.updated" }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" &&
+              stored.event.payload.id === agentRun.id &&
+              stored.event.payload.queueHeldByUpdateDrain === undefined,
+          ),
+          Stream.runHead,
+        ),
+        { startImmediately: true },
+      );
+      yield* releaseDrain(automaticLease);
+      assert.isTrue(Option.isSome(yield* Fiber.join(drainCleared)));
+
+      const afterRelease = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(afterRelease.runs.find((run) => run.id === personRun.id)?.status, "starting");
+      const agentAfter = afterRelease.runs.find((run) => run.id === agentRun.id);
+      assert.equal(agentAfter?.status, "queued");
+      assert.equal(agentAfter?.queueHeldByUpdateDrain, undefined);
+
+      // Once cleared, the active thread no longer appears in queued-runs recovery candidates.
+      assert.notInclude(yield* projectionStore.getRecoveryThreadIds("queued-runs"), threadId);
+    }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect(
+  "revalidates a newly committed update-drain flag when automatic drain releases while the dispatch is in flight behind an active turn",
+  () =>
+    Effect.gen(function* () {
+      const capabilitiesEntered = yield* Deferred.make<void>();
+      const releaseCapabilities = yield* Deferred.make<void>();
+      let blockNextCapabilities = false;
+      const pausingAdapter = {
+        ...adapter,
+        getCapabilities: () =>
+          blockNextCapabilities
+            ? Deferred.succeed(capabilitiesEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseCapabilities)),
+                Effect.as(CodexProviderCapabilitiesV2),
+              )
+            : Effect.succeed(CodexProviderCapabilitiesV2),
+      } as ProviderAdapter.ProviderAdapterV2["Service"];
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const drain = yield* UpdateDrain.UpdateDrain;
+        const parent = yield* seedLiveParent("drain-inflight-active-turn");
+
+        const automaticLease = yield* acquireDrain(drain, "automatic");
+        // Pause the agent dispatch after updateDraining is observed (true), before commitCommand.
+        blockNextCapabilities = true;
+        const dispatchFiber = yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("command:msg:drain-inflight-agent"),
+            threadId: parent.threadId,
+            messageId: MessageId.make("message:drain-inflight:agent"),
+            text: "Agent message racing drain release",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+            modelSelection,
+          })
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(capabilitiesEntered);
+        blockNextCapabilities = false;
+
+        // Release the automatic drain and run recovery BEFORE the in-flight dispatch commits.
+        yield* releaseDrain(automaticLease);
+        yield* orchestrator.resumeQueuedRuns;
+
+        yield* Deferred.succeed(releaseCapabilities, undefined);
+        yield* Fiber.join(dispatchFiber);
+
+        const afterCommit = yield* orchestrator.getThreadProjection(parent.threadId);
+        assert.equal(afterCommit.runs.find((run) => run.id === parent.runId)?.status, "running");
+        const queuedAgent = afterCommit.runs.find((run) => run.status === "queued");
+        assert.isDefined(queuedAgent);
+        assert.equal(queuedAgent?.queueHeldByUpdateDrain, undefined);
+        assert.notInclude(
+          yield* projectionStore.getRecoveryThreadIds("queued-runs"),
+          parent.threadId,
+        );
+      }).pipe(Effect.provide(makeLayerTest(pausingAdapter)));
+    }),
+);
+
+it.effect(
+  "reconciles queueHeldByUpdateDrain when a text-only queued-run.edit changes provenance during an automatic drain",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const threadId = yield* createIdleThread("drain-edit-provenance");
+
+      const automaticLease = yield* acquireDrain(drain, "automatic");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:drain-edit-agent"),
+        threadId,
+        messageId: MessageId.make("message:drain-edit:agent"),
+        text: "Agent queued prompt",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        modelSelection,
+      });
+
+      const beforeEdit = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      assert.equal(beforeEdit.status, "queued");
+      assert.equal(beforeEdit.queueHeldByUpdateDrain, true);
+
+      // A person editing the text changes provenance to user/web, which automatic drain allows.
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("command:edit:drain-edit-person"),
+        threadId,
+        runId: beforeEdit.id,
+        text: "Edited by person",
+        editedBy: { createdBy: "user", creationSource: "web" },
+      });
+
+      const afterPersonEdit = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      assert.equal(afterPersonEdit.status, "queued");
+      assert.equal(afterPersonEdit.queueHeldByUpdateDrain, undefined);
+
+      // Changing provenance back to agent re-applies the automatic drain hold.
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("command:edit:drain-edit-agent-again"),
+        threadId,
+        runId: beforeEdit.id,
+        text: "Edited by agent",
+        editedBy: { createdBy: "agent", creationSource: "mcp" },
+      });
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(threadId)).runs[0]?.queueHeldByUpdateDrain,
+        true,
+      );
+
+      // Changing back to person clears the hold again and allows immediate queued-run.start.
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("command:edit:drain-edit-person-again"),
+        threadId,
+        runId: beforeEdit.id,
+        text: "Edited by person again",
+        editedBy: { createdBy: "user", creationSource: "web" },
+      });
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(threadId)).runs[0]?.queueHeldByUpdateDrain,
+        undefined,
+      );
+
+      const started = yield* Effect.forkChild(waitForRunStarting(threadId, beforeEdit.id), {
+        startImmediately: true,
+      });
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make("command:send-now:drain-edit-person"),
+        threadId,
+        runId: beforeEdit.id,
+      });
+      yield* Fiber.join(started);
+
+      yield* releaseDrain(automaticLease);
+    }).pipe(Effect.provide(makeLayerTest())),
+);

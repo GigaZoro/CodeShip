@@ -212,7 +212,7 @@ export function linkedThreadFailure(
   }
 }
 
-const WORKING_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+const WORKING_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 
 /** Whether the thread has work under way, for the note that stands where its composer would. */
 export function isLinkedThreadWorking(projection: OrchestrationV2ThreadProjection): boolean {

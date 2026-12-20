@@ -19,6 +19,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import {
   deriveThreadPendingBackgroundTasks,
+  deriveThreadUndeliveredResults,
   presentThreadShellFromProjection,
 } from "./ChatView.logic";
 import { deriveAvailableRevertTurnCounts } from "@t3tools/client-runtime/state/thread-rewind";
@@ -1654,6 +1655,11 @@ export default function ChatView(props: ChatViewProps) {
     activeProviderThread,
   );
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
+  // The shell reads all undelivered tasks in SQL; a windowed detail projection can omit older ones.
+  const undeliveredResults =
+    activeThreadShell !== null
+      ? activeThreadShell.undeliveredResults
+      : deriveThreadUndeliveredResults(serverProjection);
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??
     runlessWorkStartedAt;
@@ -2668,6 +2674,7 @@ export default function ChatView(props: ChatViewProps) {
     activeBranchMismatchKey,
     attentionNow,
     workNow,
+    undeliveredWorkNow,
     childInputNow,
     goalNow,
     handleSwitchCheckoutToThread,
@@ -2701,6 +2708,7 @@ export default function ChatView(props: ChatViewProps) {
     // A waiting run is checkpoint drain; Stop there reaches its background work.
     runIsLive: (isWorking && activeRuntime?.status !== "waiting") || phase === "connecting",
     pendingBackgroundTasks,
+    undeliveredResults,
     turnItems: serverProjection?.turnItems ?? EMPTY_TURN_ITEMS,
     subagents: serverProjection?.subagents ?? EMPTY_SUBAGENTS,
     activePendingApproval,
@@ -3749,7 +3757,11 @@ export default function ChatView(props: ChatViewProps) {
 
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
   const hasThreadNow =
-    attentionNow !== null || workNow !== null || goalNow !== null || shownThreadSyncPhase !== null;
+    attentionNow !== null ||
+    workNow !== null ||
+    undeliveredWorkNow !== null ||
+    goalNow !== null ||
+    shownThreadSyncPhase !== null;
   const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
@@ -3793,6 +3805,7 @@ export default function ChatView(props: ChatViewProps) {
           key={routeThreadKey}
           attention={attentionNow}
           work={workNow}
+          undeliveredWork={undeliveredWorkNow}
           syncPhase={shownThreadSyncPhase}
           goal={goalNow}
         />

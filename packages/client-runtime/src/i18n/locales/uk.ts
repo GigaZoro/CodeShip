@@ -8429,6 +8429,7 @@ const catalog: MessageCatalog = {
   "Finish voice input": "Завершити голосове введення",
   finished: "завершено",
   Finished: "Завершено",
+  "Finished · waiting to continue": "Завершено · очікує продовження",
   "Finished paragraphs": "Завершені абзаци",
   "Finished recordings will be sent to {destination} for transcription. You can switch back to This device at any time.":
     "Завершені записи надсилатимуться в {destination} для транскрипції. Ви можете будь-коли повернутися до «Цей пристрій».",
@@ -11823,6 +11824,7 @@ const catalog: MessageCatalog = {
   "Open attachment": "Відкрити вкладення",
   "Open attachment on {host}": "Відкрити вкладення на {host}",
   "Open automation": "Відкрити автоматизацію",
+  "Open background work": "Відкрити фонові завдання",
   "Open beside the run": "Відкрити поруч із запуском",
   "Open browser": "Відкрити браузер",
   "Open browser in a profile": "Відкрити браузер у профілі",
@@ -12397,6 +12399,8 @@ const catalog: MessageCatalog = {
   "Pause when host is locked": "Призупиняти, коли хост заблоковано",
   Paused: "Призупинено",
   "Paused · {grant} grant": "Призупинено · грант {grant}",
+  "Paused after error": "Призупинено після помилки",
+  "Paused after restart": "Призупинено після перезапуску",
   "Paused at {step}": "Призупинено на кроці {step}",
   "Pauses probes for idle clients, locked hosts, or low power mode.":
     "Призупиняє перевірки для неактивних клієнтів, заблокованих хостів або режиму низького енергоспоживання.",
@@ -12959,6 +12963,7 @@ const catalog: MessageCatalog = {
     "Повідомлення {position} із {total} у черзі, не надіслано",
   "Queued message is no longer queued": "Повідомлення більше не в черзі",
   "Queued message not updated": "Повідомлення в черзі не оновлено",
+  "Queued message saved, not sent now": "Повідомлення з черги збережено, не надіслано зараз",
   "queued, {count} ahead": "у черзі, попереду: {count}",
   "queued, next in line": "у черзі, наступний запуск",
   "Quick actions for change request #{number}": "Швидкі дії для запиту на зміни №{number}",
@@ -17110,6 +17115,10 @@ const catalog: MessageCatalog = {
     "Середовище чернетки недоступне для редагування розшифровки.",
   "The earlier edit was saved. Review your newer changes and save again.":
     "Попередні правки збережено. Перевірте новіші зміни й збережіть знову.",
+  "The edited message in “{title}” was saved, but the thread could not sync to send it now.":
+    "Відредаговане повідомлення в «{title}» збережено, але чат не вдалося синхронізувати, щоб надіслати його зараз.",
+  "The edited message was saved, but the thread could not sync to send it now.":
+    "Відредаговане повідомлення збережено, але чат не вдалося синхронізувати, щоб надіслати його зараз.",
   "The editor did not open.": "Редактор не відкрився.",
   "the environment": "середовище",
   "The environment could not authorize the connection.":
@@ -20707,6 +20716,7 @@ const catalog: MessageCatalog = {
   "waiting for host state": "очікування стану хоста",
   "Waiting for host state": "Очікування стану від хоста",
   "Waiting for installer": "Очікування інсталятора",
+  "Waiting for repository slot": "Очікування слота репозиторію",
   "Waiting for sample": "Очікування вибірки",
   "Waiting for shortcut permission": "Очікування дозволу на скорочення",
   "Waiting for shortcut permission. Approve the desktop prompt if one appears.":
@@ -20723,6 +20733,8 @@ const catalog: MessageCatalog = {
   "Waiting for the T3 Connect sign-in to load.": "Очікування завантаження входу T3 Connect.",
   "Waiting for these environments: {names}": "Очікуємо на ці середовища: {names}",
   "Waiting for this connection's permissions.": "Очікування дозволів цього підключення.",
+  "Waiting for update": "Очікування оновлення",
+  "Waiting for usage limit": "Очікування ліміту використання",
   "Waiting for you": "Очікування вас",
   "Waiting for your answer": "Очікують вашої відповіді",
   "Waiting for your computer…": "Очікування вашого комп’ютера…",
@@ -20754,6 +20766,15 @@ const catalog: MessageCatalog = {
   "Waiting on approvals": "Очікування підтверджень",
   "Waiting on helpers": "Очікування помічників",
   "Waiting on you": "Очікує на вас",
+  "Waiting to continue": "Очікує продовження",
+  "Waiting to continue · {count} tasks": {
+    one: "Очікує продовження · {count} завдання",
+    few: "Очікує продовження · {count} завдання",
+    many: "Очікує продовження · {count} завдань",
+    other: "Очікує продовження · {count} завдання",
+  },
+  "Waiting to continue · {groups}": "Очікує продовження · {groups}",
+  "Waiting to continue · {label}": "Очікує продовження · {label}",
   "Waiting to sync": "Очікування синхронізації",
   "Waiting to sync with its environment": "Очікування синхронізації із середовищем",
   "Waits for background work": "Очікує фонові завдання",

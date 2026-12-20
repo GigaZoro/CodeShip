@@ -4,7 +4,14 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { deriveThreadQueueWorkflowState } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  canPromoteQueuedRun,
+  canSendQueuedRunNow,
+  deriveQueuedRunWaitReason,
+  deriveThreadQueueWorkflowState,
+  queuedRunWaitReasonLabel,
+  type QueuedRunWaitReason,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import {
@@ -127,10 +134,10 @@ export function QueuedRunsControl({
   const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
   // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
-  const canSendRun = (freshContext: boolean) =>
-    workflow?.canSendNow === true ||
-    (workflow?.canPromoteToSteer === true &&
-      (!freshContext || workflow.promoteSkipsCompaction === true));
+  // Update drain blocks starting queued runs, and cross-owner rows cannot steer into a live turn.
+  const canSendEntry = (entry: (typeof queued)[number] | undefined) =>
+    entry !== undefined &&
+    (canSendQueuedRunNow(workflow, entry) || canPromoteQueuedRun(workflow, entry));
   const queuedImageUrlById = new Map(
     queuedImageAttachmentUrls.flatMap((url, index) => {
       const resource = queuedImageAttachmentResources[index];
@@ -141,33 +148,38 @@ export function QueuedRunsControl({
     (message) => message.inputIntent === "queued_turn" && !acknowledgedMessageIds.has(message.id),
   );
   const items = [
-    ...queued.map(({ run, text, attachments, context, message }, serverIndex) => ({
-      key: run.id,
-      message,
-      runId: run.id,
-      messageId: run.userMessageId,
-      freshContext: run.freshContext === true,
-      serverIndex,
-      text,
-      // A guest's message keeps the guest's words; the owner can cancel it, not rewrite it.
-      editable: context?.guest === undefined,
-      attachments,
-      thumbnails: attachments.filter(isImageAttachment).map<ChatImageAttachment>((attachment) => {
-        const previewUrl = queuedImageUrlById.get(attachment.id);
-        return {
-          ...attachment,
-          type: "image",
-          ...(previewUrl ? { previewUrl } : {}),
-        };
-      }),
-      pending: false,
-    })),
+    ...queued.map((entry, serverIndex) => {
+      const { run, text, attachments, context, message, waitReason } = entry;
+      return {
+        key: run.id,
+        message,
+        runId: run.id,
+        messageId: run.userMessageId,
+        canSend: canSendEntry(entry),
+        waitReason: waitReason ?? deriveQueuedRunWaitReason(run),
+        serverIndex,
+        text,
+        // A guest's message keeps the guest's words; the owner can cancel it, not rewrite it.
+        editable: context?.guest === undefined,
+        attachments,
+        thumbnails: attachments.filter(isImageAttachment).map<ChatImageAttachment>((attachment) => {
+          const previewUrl = queuedImageUrlById.get(attachment.id);
+          return {
+            ...attachment,
+            type: "image",
+            ...(previewUrl ? { previewUrl } : {}),
+          };
+        }),
+        pending: false,
+      };
+    }),
     ...optimisticQueued.map((message) => ({
       key: message.id,
       message: undefined,
       runId: null,
       messageId: null,
-      freshContext: false,
+      canSend: false,
+      waitReason: null as QueuedRunWaitReason | null,
       serverIndex: null,
       text: message.text,
       editable: true,
@@ -178,18 +190,16 @@ export function QueuedRunsControl({
   ];
 
   const sendQueuedMessage = async (queuedRunId: RunId) => {
-    const freshContext = queued.some(
-      ({ run }) => run.id === queuedRunId && run.freshContext === true,
-    );
-    if (!canSendRun(freshContext) || steerInFlightRef.current) return;
+    const entry = queued.find(({ run }) => run.id === queuedRunId);
+    if (!entry || !canSendEntry(entry) || steerInFlightRef.current) return;
     steerInFlightRef.current = true;
     setBusyRunId(queuedRunId);
-    const result = workflow?.canSendNow
+    const result = canSendQueuedRunNow(workflow, entry)
       ? await resume({
           environmentId: props.environmentId,
           input: { threadId: props.threadId, runId: queuedRunId },
         })
-      : activeRun !== null
+      : activeRun !== null && canPromoteQueuedRun(workflow, entry)
         ? await promote({
             environmentId: props.environmentId,
             input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun.id },
@@ -213,7 +223,7 @@ export function QueuedRunsControl({
   useImperativeHandle(ref, () => ({
     steerNext(repeat) {
       const next = queued[0];
-      if (!next || !canSendRun(next.run.freshContext === true)) return false;
+      if (!next || !canSendEntry(next)) return false;
       if (!repeat && busyRunId === null) void sendQueuedMessage(next.run.id);
       return true;
     },
@@ -349,7 +359,13 @@ export function QueuedRunsControl({
                 onOpenThread={props.onOpenThread}
                 onImageExpand={props.onImageExpand}
               >
-                {canSendRun(item.freshContext) && !isEditing ? (
+                {item.waitReason !== null && !item.pending && !isEditing ? (
+                  <span className="flex items-center gap-1 px-1">
+                    <Clock3Icon aria-hidden className="size-3" />
+                    {queuedRunWaitReasonLabel(item.waitReason, t)}
+                  </span>
+                ) : null}
+                {item.canSend && !isEditing ? (
                   <>
                     <SharedTooltipTrigger
                       render={<span className="flex shrink-0" />}
