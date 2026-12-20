@@ -522,12 +522,19 @@ const reproduceModes = (
     serverUmask,
   );
 
-// Runs before the backup, so a checkout that cannot be released leaves none behind.
-const checkModes = Effect.fn("WorktreeRelease.checkModes")(function* (request: ReleaseRequest) {
+// Runs before the backup, so a checkout that cannot be released leaves none behind. A request
+// this one replaces keeps its backup, so its copies of pnpm aliases are counted from `backups`.
+const checkModes = Effect.fn("WorktreeRelease.checkModes")(function* (
+  request: ReleaseRequest,
+  backups: string,
+) {
   if (windowsSetupHost) return undefined;
   const cwd = request.worktreePath;
   const index = yield* trackedIndex(cwd);
-  const files = yield* inspectTrackedModes(cwd, index, true, request.posixUmask);
+  const files = yield* inspectTrackedModes(cwd, index, true, {
+    serverUmask: request.posixUmask,
+    backups,
+  });
   if (!files.length) return undefined;
   if (!(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args))))
     return yield* modeError(cwd, familyHookUnavailable);
@@ -585,7 +592,8 @@ const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
     const cwd = request.worktreePath;
     const hold = umaskHold(request);
     if (hold) return hold;
-    if (!saved) return yield* trackedPosixMetadataHold(cwd, index);
+    const backups = request.savedFiles && NodePath.dirname(request.savedFiles);
+    if (!saved) return yield* trackedPosixMetadataHold(cwd, index, { backups });
     if (
       windowsSetupHost ||
       saved.binding !== modeBinding(request) ||
@@ -595,7 +603,7 @@ const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
     )
       return "tracked permissions belong to a different checkout or release request";
     yield* readGit(cwd, ["diff-index", "--cached", "--quiet", request.head, "--"]);
-    const current = yield* inspectTrackedModes(cwd, index);
+    const current = yield* inspectTrackedModes(cwd, index, true, { backups });
     if (!sameTrackedFiles(current, saved.files))
       return "tracked files or their permissions changed since release was queued";
     return null;
@@ -612,7 +620,11 @@ const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
 );
 
 export const trackedPosixMetadataHold = Effect.fn("WorktreeRelease.trackedPosixMetadataHold")(
-  function* (cwd: string, index?: string, options?: { readonly allowFlagged?: boolean }) {
+  function* (
+    cwd: string,
+    index?: string,
+    options?: { readonly allowFlagged?: boolean; readonly backups?: string | undefined },
+  ) {
     if (windowsSetupHost) return null;
     const records = index ?? (yield* trackedIndex(cwd));
     const symlinks = options?.allowFlagged
@@ -629,6 +641,7 @@ export const trackedPosixMetadataHold = Effect.fn("WorktreeRelease.trackedPosixM
           cwd,
           {
             tracked: records,
+            backups: options?.backups,
             ...(symlinks !== undefined ? { allowFlagged: true, symlinks } : {}),
           },
           signal,
@@ -1901,7 +1914,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       ? { directoryIdentity: yield* checkoutDirectoryIdentity(cwd) }
       : {}),
   });
-  const modes = yield* checkModes(request).pipe(Effect.mapError(modeFailure(cwd)));
+  const modes = yield* checkModes(request, yield* existingWorkspacePath(directory)).pipe(
+    Effect.mapError(modeFailure(cwd)),
+  );
   const extras = input.saveIgnored
     ? null
     : yield* captureSetupExtras(cwd).pipe(

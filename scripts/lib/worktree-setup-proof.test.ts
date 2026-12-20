@@ -133,29 +133,102 @@ async function trackedCheckout(names: readonly string[]) {
   return {
     root,
     temp,
-    inspect: () =>
-      inspectPosixMetadata(root, { tracked, serverUmask: 0o022 }, AbortSignal.timeout(30_000)),
+    inspect: (backups?: string) =>
+      inspectPosixMetadata(
+        root,
+        { tracked, serverUmask: 0o022, backups },
+        AbortSignal.timeout(30_000),
+      ),
   };
 }
 
+const camSource = "modules/cam/src/index.ts";
+const camAlias =
+  "node_modules/.pnpm/@acme+cam@file+modules+cam/node_modules/@acme/cam/src/index.ts";
+
+// Hard-links the checkout's tracked `source` to `name` below `directory`.
+async function linkSource(
+  checkout: Awaited<ReturnType<typeof trackedCheckout>>,
+  directory: string,
+  name = camAlias,
+  source = camSource,
+) {
+  const alias = NodePath.join(directory, name);
+  await NodeFSP.mkdir(NodePath.dirname(alias), { recursive: true });
+  await NodeFSP.link(NodePath.join(checkout.root, source), alias);
+}
+
 it.skipIf(isWindowsHost)(
-  "names the pnpm package folder whose tracked files a file: dependency hard-linked",
+  "accepts a tracked file whose only other name is its pnpm file: alias in the checkout",
   async () => {
-    const checkout = await trackedCheckout(["modules/cam/src/index.ts"]);
-    const alias = NodePath.join(
-      checkout.root,
-      "node_modules/.pnpm/@acme+cam@file+modules+cam/node_modules/@acme/cam/src/index.ts",
-    );
-    await NodeFSP.mkdir(NodePath.dirname(alias), { recursive: true });
-    await NodeFSP.link(NodePath.join(checkout.root, "modules/cam/src/index.ts"), alias);
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+
+    const evidence = checkout.inspect();
+
+    await expect(evidence).resolves.toMatch(/^[a-f0-9]{64}$/);
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "accepts the pnpm file: alias copies that release backups and a requeued release's backup hard-linked",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+    const backups = NodePath.join(checkout.temp, "worktree-releases");
+    for (const saved of ["saved-first", "saved-requeued"])
+      await linkSource(checkout, NodePath.join(backups, saved));
+
+    const evidence = checkout.inspect(backups);
+
+    await expect(evidence).resolves.toMatch(/^[a-f0-9]{64}$/);
+  },
+);
+
+const camLinkFix =
+  'unverified hard links at "modules/cam/src/index.ts". Its other name is "node_modules/.pnpm/@acme+cam@file+modules+cam/node_modules/@acme/cam/src/index.ts": pnpm linked the package folder "modules/cam" into node_modules. Replace each tracked file in that folder with its own copy (cp -p it to a new name, then move the copy over it). That changes the setup output, so release with --save-ignored.';
+
+it.skipIf(isWindowsHost)(
+  "names the pnpm package folder when a tracked file it linked also has a name outside the checkout",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+    await linkSource(checkout, checkout.temp, "elsewhere.ts");
 
     const refusal = checkout.inspect();
 
-    await expect(refusal).rejects.toStrictEqual(
-      new TrackedMetadataRefusal(
-        'unverified hard links at "modules/cam/src/index.ts". Its other name is "node_modules/.pnpm/@acme+cam@file+modules+cam/node_modules/@acme/cam/src/index.ts": pnpm linked the package folder "modules/cam" into node_modules. Replace each tracked file in that folder with its own copy (cp -p it to a new name, then move the copy over it). That changes the setup output, so release with --save-ignored.',
-      ),
-    );
+    await expect(refusal).rejects.toStrictEqual(new TrackedMetadataRefusal(camLinkFix));
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "holds a backup name that is not a saved copy of the pnpm file: alias",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+    const backups = NodePath.join(checkout.temp, "worktree-releases");
+    await linkSource(checkout, NodePath.join(backups, "saved-first"), "renamed.ts");
+
+    const refusal = checkout.inspect(backups);
+
+    await expect(refusal).rejects.toStrictEqual(new TrackedMetadataRefusal(camLinkFix));
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "holds a backup copy that a release backup reaches only through a symlink",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+    const backups = NodePath.join(checkout.temp, "worktree-releases");
+    const elsewhere = NodePath.join(checkout.temp, "elsewhere");
+    await linkSource(checkout, elsewhere);
+    await NodeFSP.mkdir(backups);
+    await NodeFSP.symlink(elsewhere, NodePath.join(backups, "saved-first"));
+
+    const refusal = checkout.inspect(backups);
+
+    await expect(refusal).rejects.toStrictEqual(new TrackedMetadataRefusal(camLinkFix));
   },
 );
 
@@ -163,22 +236,35 @@ const genericLinkFix =
   "Another name links to the same data: replace it with its own copy (cp -p it to a new name, then move the copy over it). If find -samefile shows that name is an ignored file in the checkout, release with --save-ignored.";
 
 it.skipIf(isWindowsHost)(
-  "gives the generic fix for a hard link that no pnpm file: dependency made",
+  "holds a pnpm file: alias that the checkout reaches only through a symlinked node_modules",
   async () => {
-    const checkout = await trackedCheckout(["modules/cam/src/index.ts"]);
-    const alias = NodePath.join(
-      checkout.root,
-      "node_modules/.pnpm/cam@1.0.0/node_modules/cam/src/index.ts",
-    );
-    await NodeFSP.mkdir(NodePath.dirname(alias), { recursive: true });
-    await NodeFSP.link(NodePath.join(checkout.root, "modules/cam/src/index.ts"), alias);
+    const checkout = await trackedCheckout([camSource]);
+    const outside = NodePath.join(checkout.temp, "outside-modules");
+    await linkSource(checkout, outside, camAlias.slice("node_modules/".length));
+    await NodeFSP.symlink(outside, NodePath.join(checkout.root, "node_modules"));
 
     const refusal = checkout.inspect();
 
     await expect(refusal).rejects.toStrictEqual(
-      new TrackedMetadataRefusal(
-        `unverified hard links at "modules/cam/src/index.ts". ${genericLinkFix}`,
-      ),
+      new TrackedMetadataRefusal(`unverified hard links at "${camSource}". ${genericLinkFix}`),
+    );
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "gives the generic fix for a hard link that no pnpm file: dependency made",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(
+      checkout,
+      checkout.root,
+      "node_modules/.pnpm/cam@1.0.0/node_modules/cam/src/index.ts",
+    );
+
+    const refusal = checkout.inspect();
+
+    await expect(refusal).rejects.toStrictEqual(
+      new TrackedMetadataRefusal(`unverified hard links at "${camSource}". ${genericLinkFix}`),
     );
   },
 );
@@ -187,15 +273,17 @@ it.skipIf(isWindowsHost)(
   "gives the generic fix when a linked package folder is too long to name in full",
   async () => {
     const folder = Array.from({ length: 4 }, (_, i) => String(i).repeat(100)).join("/");
-    const checkout = await trackedCheckout([`${folder}/index.ts`]);
-    const alias = NodePath.join(
+    const source = `${folder}/index.ts`;
+    const checkout = await trackedCheckout([source]);
+    await linkSource(
+      checkout,
       checkout.root,
       "node_modules/.pnpm/cam@file+long/node_modules/cam/index.ts",
+      source,
     );
-    await NodeFSP.mkdir(NodePath.dirname(alias), { recursive: true });
-    await NodeFSP.link(NodePath.join(checkout.root, folder, "index.ts"), alias);
+    await linkSource(checkout, checkout.temp, "elsewhere.ts", source);
 
-    const display = JSON.stringify(`${folder}/index.ts`);
+    const display = JSON.stringify(source);
     const shortened = `${display.slice(0, 140)}...${display.slice(-217)}`;
 
     const refusal = checkout.inspect();

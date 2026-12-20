@@ -169,38 +169,97 @@ def verify_blob(fd, st, oid):
     require(st.st_ctime_ns == os.fstat(fd).st_ctime_ns, "tracked file changed")
     os.lseek(fd, 0, os.SEEK_SET)
 
-def pnpm_alias(st):
-    # A pnpm file: dependency hard-links a tracked package folder into its virtual store. Only
-    # those aliases are searched, so a hold the release worker repeats every minute stays cheap.
-    parts = current_path.split(b"/")
-    store = b"node_modules/.pnpm/"
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+def under(fd, parts):
+    # Never follows a symlink, so a name it finds lives in that folder itself.
+    held = []
     try:
-        with os.scandir(store) as entries:
-            linked = [entry.name for entry in entries if b"@file+" in entry.name]
-        for name in linked:
-            modules = store + name + b"/node_modules/"
-            packages = []
-            with os.scandir(modules) as entries:
-                for entry in entries:
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
-                    if not entry.name.startswith(b"@"):
-                        packages.append(entry.name)
-                        continue
-                    with os.scandir(entry.path) as scoped:
-                        packages += [entry.name + b"/" + package.name for package in scoped
-                                     if package.is_dir(follow_symlinks=False)]
-            for package in packages:
-                for depth in range(1, len(parts)):
-                    alias = modules + package + b"/" + b"/".join(parts[depth:])
-                    try:
-                        if os.path.samestat(os.stat(alias, follow_symlinks=False), st):
-                            return alias, b"/".join(parts[:depth])
-                    except (FileNotFoundError, NotADirectoryError):
-                        pass
-    except (MetadataHold, OSError):
-        pass
-    return None
+        for part in parts[:-1]:
+            fd = os.open(part, directory_flags, dir_fd=fd)
+            held.append(fd)
+        return os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+    except OSError:
+        return None
+    finally:
+        for fd in held:
+            os.close(fd)
+# A folder that cannot be listed adds no name, so a link it would explain still holds.
+def folders(fd, parts):
+    held = []
+    try:
+        for part in parts:
+            fd = os.open(part, directory_flags, dir_fd=fd)
+            held.append(fd)
+        with os.scandir(fd) as entries:
+            return [os.fsencode(entry.name) for entry in entries if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+    finally:
+        for fd in held:
+            os.close(fd)
+
+pnpm_packages = backups = None
+def pnpm_linked(root):
+    # A pnpm file: dependency hard-links a tracked package folder into the checkout's own
+    # virtual store. Only those package folders are searched, so a check repeated every
+    # minute stays cheap.
+    global pnpm_packages
+    if pnpm_packages is None:
+        pnpm_packages = []
+        store = (b"node_modules", b".pnpm")
+        for name in folders(root, store):
+            if b"@file+" not in name:
+                continue
+            modules = store + (name, b"node_modules")
+            for package in folders(root, modules):
+                if package.startswith(b"@"):
+                    pnpm_packages += [modules + (package, scoped) for scoped in folders(root, modules + (package,))]
+                else:
+                    pnpm_packages.append(modules + (package,))
+    return pnpm_packages
+def saved_copies(aliases, st, wanted):
+    # A release backup mirrors the checkout's paths in its own saved-* folder, and a requeued
+    # release keeps the backup of the request it replaced.
+    global backups
+    if backups is None:
+        backups = (None, [])
+        if spec.get("backups"):
+            try:
+                fd = os.open(spec["backups"], directory_flags)
+            except OSError:
+                pass
+            else:
+                backups = (fd, [name for name in folders(fd, ()) if name.startswith(b"saved-")])
+    fd, names = backups
+    found = 0
+    for name in names:
+        for alias in aliases:
+            copy = under(fd, (name,) + alias)
+            if copy and os.path.samestat(copy, st):
+                found += 1
+        if found >= wanted:
+            break
+    return found
+def verify_links(root, st):
+    # Setup recreates the checkout's pnpm aliases, and release backups keep their copies.
+    # Any other name, or one reached through a symlink, holds the tracked file.
+    parts = current_path.split(b"/")
+    aliases = []
+    folder = None
+    for package in pnpm_linked(root):
+        for depth in range(1, len(parts)):
+            alias = package + tuple(parts[depth:])
+            if b"/".join(alias).lower() == current_path.lower():
+                continue
+            other = under(root, alias)
+            if other and os.path.samestat(other, st):
+                aliases.append(alias)
+                folder = folder or b"/".join(parts[:depth])
+    others = st.st_nlink - 1 - len(aliases)
+    if aliases and others > 0:
+        others -= saved_copies(aliases, st, others)
+    if not aliases or others != 0:
+        raise MetadataHold("unverified hard links", (b"/".join(aliases[0]), folder) if aliases else None)
 
 saved_modes = []
 def inspect_tracked(root, root_st):
@@ -233,7 +292,7 @@ def inspect_tracked(root, root_st):
         require(st.st_uid == os.geteuid() and st.st_gid == group, "unexpected owner or group")
         require(stat.S_IMODE(st.st_mode) == mode, "nonstandard permissions")
         if not stat.S_ISDIR(st.st_mode) and st.st_nlink != 1:
-            raise MetadataHold("unverified hard links", pnpm_alias(st))
+            verify_links(root, st)
         require(not value or value == provenance, "foreign provenance")
     def walk(parent, entries, depth):
         global current_path
@@ -613,6 +672,8 @@ export async function inspectPosixMetadata(
         symlinks?: boolean;
         captureModes?: true | "all";
         serverUmask?: number | undefined;
+        /** The release backups folder, whose saved copies of pnpm aliases count as known links. */
+        backups?: string | undefined;
       }
     | { modeFiles: readonly object[]; destination: string; serverUmask?: number | undefined },
   signal: AbortSignal,
@@ -632,6 +693,7 @@ export async function inspectPosixMetadata(
                 tracked: true,
                 captureModes: selection.captureModes,
                 serverUmask: selection.serverUmask,
+                ...(selection.backups ? { backups: selection.backups } : {}),
                 ...(selection.allowFlagged ? { allowFlagged: true } : {}),
                 ...(selection.symlinks === undefined ? {} : { symlinks: selection.symlinks }),
               }

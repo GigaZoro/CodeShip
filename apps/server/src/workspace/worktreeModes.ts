@@ -40,10 +40,13 @@ export const inspectTrackedModes = Effect.fn("WorktreeRelease.inspectTrackedMode
   cwd: string,
   tracked: string,
   captureModes: true | "all" = true,
-  serverUmask?: number,
+  options: {
+    readonly serverUmask?: number | undefined;
+    readonly backups?: string | undefined;
+  } = {},
 ) {
   const report = yield* Effect.tryPromise({
-    try: (signal) => inspectPosixMetadata(cwd, { tracked, captureModes, serverUmask }, signal),
+    try: (signal) => inspectPosixMetadata(cwd, { tracked, captureModes, ...options }, signal),
     catch: (cause) =>
       modeError(cwd, cause instanceof Error ? cause.message : "Inspection failed.", cause),
   });

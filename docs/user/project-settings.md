@@ -843,9 +843,8 @@ in the release receipt and tests a fresh copy. The server checks again before re
 On a follow-up, CodeShip restores those permissions only for the same path and Git blob.
 If a check fails, the command refuses before it saves anything. For a file's owner,
 permissions, hard links or provenance, the refusal names the path and the step that clears it.
-For example, when pnpm hard-links a tracked package folder into
-`node_modules` through a `file:` dependency, replace each tracked file in that folder with its
-own copy, then release with `--save-ignored`.
+A tracked file that a pnpm `file:` dependency hard-links into the checkout's own
+`node_modules` does not stop a release, because setup links it again.
 You do not need to grant group write access to release the checkout.
 
 For a checkout with verified CodeShip setup, the release command can recreate the verified

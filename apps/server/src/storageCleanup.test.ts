@@ -1305,23 +1305,52 @@ const packageRelease = Effect.fn("test.packageRelease")(function* () {
 const withLinkLimit = (limit: bigint, link = NodeFSP.link) =>
   Effect.provideService(BackupLinks, { limit: async () => limit, link });
 
+const pnpmAlias = "node_modules/.pnpm/pkg@file+modules+pkg/node_modules/pkg/src/index.ts";
+
+// A pnpm file: dependency hard-links the tracked package folder into the virtual store.
+const pnpmLinkedRelease = Effect.fn("test.pnpmLinkedRelease")(function* () {
+  const fixture = yield* packageRelease();
+  const { fs, worktree, repo, command } = fixture;
+  const tracked = NodePath.join(worktree, "modules/pkg/src/index.ts");
+  yield* fs.makeDirectory(NodePath.dirname(tracked), { recursive: true });
+  yield* fs.writeFileString(tracked, "export {};\n");
+  yield* command(worktree, ["add", "modules/pkg"]);
+  yield* command(worktree, ["commit", "-m", "local package"]);
+  yield* command(repo, ["merge", "--ff-only", "feature"]);
+  const alias = NodePath.join(worktree, pnpmAlias);
+  yield* fs.makeDirectory(NodePath.dirname(alias), { recursive: true });
+  yield* fs.link(tracked, alias);
+  return { ...fixture, tracked };
+});
+
 it.live.skipIf(isWindowsHost)(
-  "refuses a pnpm-linked package folder before any backup and names the fix that releases it",
+  "releases a checkout whose pnpm file: dependency hard-linked tracked files, requeued too",
   () =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { fs, worktree, command, input, config } = yield* packageRelease();
-        const tracked = NodePath.join(worktree, "modules/pkg/src/index.ts");
-        yield* fs.makeDirectory(NodePath.dirname(tracked), { recursive: true });
-        yield* fs.writeFileString(tracked, "export {};\n");
-        yield* command(worktree, ["add", "modules/pkg"]);
-        yield* command(worktree, ["commit", "-m", "local package"]);
-        const alias = NodePath.join(
-          worktree,
-          "node_modules/.pnpm/pkg@file+modules+pkg/node_modules/pkg/src/index.ts",
-        );
-        yield* fs.makeDirectory(NodePath.dirname(alias), { recursive: true });
-        yield* fs.link(tracked, alias);
+        const { fs, worktree, tracked, input, service } = yield* pnpmLinkedRelease();
+
+        const first = yield* queueWorktreeRelease(input);
+        const requeued = yield* queueWorktreeRelease(input);
+        const links = (yield* Effect.promise(() => NodeFSP.lstat(tracked))).nlink;
+        const release = (yield* service.runNow).entries[0];
+
+        expect(links).toBe(4);
+        expect(release?.outcome, release?.reason).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+        for (const saved of [first.savedFiles!, requeued.savedFiles!])
+          expect(yield* fs.readFileString(NodePath.join(saved, pnpmAlias))).toBe("export {};\n");
+      }),
+    ),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "refuses a pnpm-linked tracked file that also has a name outside the checkout before any backup",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, repo, tracked, input, config } = yield* pnpmLinkedRelease();
+        yield* fs.link(tracked, NodePath.join(repo, "elsewhere.ts"));
         const releases = NodePath.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
         const before = yield* fs.readDirectory(releases);
         let links = 0;
@@ -1333,7 +1362,7 @@ it.live.skipIf(isWindowsHost)(
         const refusal = yield* Effect.flip(queueWorktreeRelease(input).pipe(counted));
 
         expect(refusal.message).toContain(
-          'unverified hard links at "modules/pkg/src/index.ts". Its other name is "node_modules/.pnpm/pkg@file+modules+pkg/node_modules/pkg/src/index.ts": pnpm linked the package folder "modules/pkg" into node_modules. Replace each tracked file in that folder with its own copy (cp -p it to a new name, then move the copy over it). That changes the setup output, so release with --save-ignored.',
+          `unverified hard links at "modules/pkg/src/index.ts". Its other name is "${pnpmAlias}": pnpm linked the package folder "modules/pkg" into node_modules. Replace each tracked file in that folder with its own copy (cp -p it to a new name, then move the copy over it). That changes the setup output, so release with --save-ignored.`,
         );
         expect(links).toBe(0);
         expect(yield* fs.readDirectory(releases)).toEqual(before);
